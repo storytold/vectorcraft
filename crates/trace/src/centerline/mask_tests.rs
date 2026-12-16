@@ -53,10 +53,10 @@ fn stadium_and_l_keep_long_center_runs() {
     });
     let lines = mask_centerlines(&stadium, 140, 50, 0.5, 0.0).unwrap();
     assert!(lines.iter().any(|line| line.path.bounds().unwrap().width() > 70.0));
-    let longest=lines.iter().max_by(|a,b|a.path.bounds().unwrap().width().total_cmp(&b.path.bounds().unwrap().width())).unwrap();
-    let bounds=longest.path.bounds().unwrap();
-    assert!((bounds.x0-longest.width/2.0-13.0).abs()<3.0,"round cap left extent: {bounds:?}, {}",longest.width);
-    assert!((bounds.x1+longest.width/2.0-127.0).abs()<3.0,"round cap right extent: {bounds:?}, {}",longest.width);
+    let longest = lines.iter().max_by(|a, b| a.path.bounds().unwrap().width().total_cmp(&b.path.bounds().unwrap().width())).unwrap();
+    let bounds = longest.path.bounds().unwrap();
+    assert!((bounds.x0 - longest.width / 2.0 - 13.0).abs() < 3.0, "round cap left extent: {bounds:?}, {}", longest.width);
+    assert!((bounds.x1 + longest.width / 2.0 - 127.0).abs() < 3.0, "round cap right extent: {bounds:?}, {}", longest.width);
     let shape = mask(100, 100, |x, y| ((10..26).contains(&x) && (10..90).contains(&y)) || ((10..90).contains(&x) && (74..90).contains(&y)));
     let lines = mask_centerlines(&shape, 100, 100, 0.5, 0.0).unwrap();
     assert!(lines.iter().any(|line| {

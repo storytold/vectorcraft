@@ -18,9 +18,11 @@ fn rectangle_replacement_is_stroked_at_its_thickness_and_undoable() {
     let before = s.doc().unwrap().history.undo.len();
     let out = s.execute(COMMAND, &json!({})).unwrap();
     assert!(out["count"].as_u64().unwrap() > 0);
+    let ids = out["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the command must return the paths it creates");
     let doc = &s.doc().unwrap().doc;
     assert!(doc.node(NodeId(source)).is_none());
-    for id in out["ids"].as_array().unwrap() {
+    for id in ids {
         let n = doc.node(NodeId(id.as_u64().unwrap())).unwrap();
         assert!(n.appearance.fill().unwrap().paint.is_none());
         let stroke = n.appearance.stroke().unwrap();
@@ -43,9 +45,11 @@ fn keep_original_and_variable_width_preserve_source_and_write_profile() {
         .as_u64()
         .unwrap();
     let out = s.execute(COMMAND, &json!({"keepOriginal":true,"variableWidth":true})).unwrap();
+    let ids = out["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the tapered outline must create stroked paths");
     assert!(s.doc().unwrap().doc.node(NodeId(source)).is_some());
     let mut varies = false;
-    for id in out["ids"].as_array().unwrap() {
+    for id in ids {
         let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
         let profile = node.appearance.stroke().unwrap().profile.as_ref().unwrap();
         assert!(profile.points.len() >= 2);
@@ -138,12 +142,11 @@ fn translated_multi_shape_outputs_remain_in_document_coordinates() {
     s.execute("object.move", &json!({"ids":[a,b],"dx":100,"dy":100})).unwrap();
     let before = s.doc().unwrap().history.undo.len();
     let out = s.execute(COMMAND, &json!({"ids":[a,b]})).unwrap();
-    let bounds: Vec<_> = out["ids"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|id| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap().bounds().unwrap())
-        .collect();
+    let ids = out["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the translated shapes must create stroked paths");
+    let bounds: Vec<_> =
+        ids.iter().map(|id| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap().bounds().unwrap()).collect();
+    assert!(!bounds.is_empty());
     assert!(bounds.iter().all(|r| r.y0 > 140.0 && r.y1 < 156.0));
     assert!(bounds.iter().any(|r| r.x0 > 140.0 && r.x0 < 200.0));
     assert!(bounds.iter().any(|r| r.x0 > 300.0));
@@ -174,8 +177,10 @@ fn stadium_round_caps_recover_the_painted_end_extents() {
     s.execute("select.set", &json!({"ids":[rect,left,right]})).unwrap();
     s.execute("object.pathfinder.unite", &json!({})).unwrap();
     let result = s.execute(COMMAND, &json!({})).unwrap();
+    let ids = result["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the stadium must create a stroked path");
     let mut matches_extent = false;
-    for id in result["ids"].as_array().unwrap() {
+    for id in ids {
         let n = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
         let stroke = n.appearance.stroke().unwrap();
         assert_eq!(stroke.cap, vectorcraft_doc::LineCap::Round);
