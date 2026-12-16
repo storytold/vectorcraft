@@ -398,6 +398,7 @@ impl Writer<'_> {
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
+        let enclosing_filter = std::mem::take(&mut self.filter_context);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
@@ -408,6 +409,7 @@ impl Writer<'_> {
             }
         }
         self.pattern_nest -= 1;
+        self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
@@ -477,7 +479,7 @@ impl Writer<'_> {
                 };
                 ("radialGradient", "radial-gradient", attrs)
             }
-            GradientKind::Linear | GradientKind::Freeform | GradientKind::Conic => (
+            GradientKind::Linear | GradientKind::Freeform | GradientKind::Conic | GradientKind::Contour => (
                 "linearGradient",
                 "linear-gradient",
                 format!(" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", self.num(s.x), self.num(s.y), self.num(e.x), self.num(e.y)),
@@ -830,6 +832,107 @@ impl Writer<'_> {
         }
     }
 
+    pub(super) fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, rule: FillRule, props: &Props, fill: bool) {
+        if g.has_only_transparent_stops() {
+            if self.filter_context.check_clear_bounds() && !path.elements().is_empty() {
+                let outline = PathData::from_bezpath(path);
+                // Use the filled region's bounds when we can measure it within the sampling
+                // limit. Otherwise keep the same path geometry as the first-stop fallback.
+                if vectorcraft_effects::contour::ContourRaster::can_sample(path)
+                    && let Some(contour) = g.contour().filter(|c| c.valid())
+                    && let Ok(region) = craft_pathops::try_normalize(&outline, rule)
+                {
+                    if let Some(shape) = region.bounds().filter(|s| s.width() > 0.0 && s.height() > 0.0) {
+                        self.clear_contour_bounds(contour.bounds(shape));
+                    }
+                } else {
+                    self.clear_contour_path(&outline, rule);
+                }
+            }
+            return;
+        }
+        if self.write_contour_image(g, path, rule == FillRule::EvenOdd, props, fill).is_some() {
+            return;
+        }
+        let Some(stop) = g.gradient.stops.first() else {
+            self.warn("a contour gradient could not be rasterized and was left out");
+            return;
+        };
+        self.warn("a contour gradient could not be rasterized and uses its first color stop");
+        let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
+        let mut props = props.clone();
+        props.push(("fill", self.paint(&paint, None)));
+        props.push(("fill-opacity", fmt_num(f64::from(stop.opacity), 3)));
+        if rule == FillRule::EvenOdd {
+            props.push(("fill-rule", "evenodd".into()));
+        }
+        let attrs = self.attrs(&props);
+        let d = self.path_d(&PathData::from_bezpath(path), self.xf);
+        self.line(&format!("<path d=\"{d}\"{attrs}/>"));
+    }
+
+    /// A live filter can generate output from clear input and use its bounding box for units.
+    /// Keep the bounds of a skipped contour image as transparent geometry.
+    fn clear_contour_bounds(&mut self, bounds: Rect) {
+        if !bounds.is_finite() {
+            return;
+        }
+        self.filter_context.note_filter_dependent_art();
+        if self.filter_context.active {
+            let geometry = self.contour_rect_attrs(bounds);
+            let attrs = self.attrs(&vec![("fill-opacity", "0".into())]);
+            self.line(&format!("<rect{geometry}{attrs} pointer-events=\"none\"/>"));
+        }
+    }
+
+    fn clear_contour_path(&mut self, path: &PathData, rule: FillRule) {
+        self.filter_context.note_filter_dependent_art();
+        if !self.filter_context.active {
+            return;
+        }
+        let d = self.path_d(path, self.xf);
+        let mut props = vec![("fill-opacity", "0".into())];
+        if rule == FillRule::EvenOdd {
+            props.push(("fill-rule", "evenodd".into()));
+        }
+        let attrs = self.attrs(&props);
+        self.line(&format!("<path d=\"{d}\"{attrs} pointer-events=\"none\"/>"));
+    }
+
+    fn contour_rect_attrs(&self, bounds: Rect) -> String {
+        let (x, y, w, h) = (self.num(bounds.x0), self.num(bounds.y0), self.num(bounds.width()), self.num(bounds.height()));
+        let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
+        format!(" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}")
+    }
+
+    fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
+        let [a, b, c, d, _, _] = self.xf.as_coeffs();
+        let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
+        let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(g, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
+            return Some(());
+        };
+        if !raster.has_visible_samples {
+            self.clear_contour_bounds(raster.bounds);
+            return Some(());
+        }
+        let png = craft_image_codecs::Image::from_raw(
+            raster.width.into(),
+            raster.height.into(),
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            raster.rgba,
+        )
+        .ok()
+        .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
+        self.warn("contour gradients are exported as raster images");
+        self.note_gradient_paint(g);
+        let href = self.blob_href(&ImageBlob::new("image/png", png));
+        let geometry = self.contour_rect_attrs(raster.bounds);
+        let attrs = self.attrs(props);
+        self.line(&format!("<image{geometry}{attrs} preserveAspectRatio=\"none\" xlink:href=\"{}\"/>", xml_escape(&href)));
+        Some(())
+    }
+
     /// Raster effects (drop shadow, glows, Gaussian blur, feather) as SVG filters: one `<g filter>`
     /// per effect, the first effect innermost (the reference app's stacking order). A drop shadow
     /// with Darkness can use a live filter for a uniform RGB source. Other source colors and
@@ -861,8 +964,13 @@ impl Writer<'_> {
             self.line(&format!("<g transform=\"{}\">", exact_matrix(space)));
             self.depth += 1;
         }
-        let opened = self.open_filters(n, &n.appearance.effects);
+        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects);
+        let enclosing_filter = live_filter_written
+            .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
         self.node_body(&inner);
+        if let Some(context) = enclosing_filter {
+            self.filter_context = context;
+        }
         self.close_filters(opened);
         if moved || turned.is_some() {
             self.xf = xf;
@@ -879,15 +987,16 @@ impl Writer<'_> {
     }
 
     /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
-    /// stroke's) on `n`, outermost last effect; returns how many to close.
-    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect]) -> usize {
+    /// stroke's) on `n`, outermost last effect. Returns how many groups to close and whether
+    /// a live SVG filter was written.
+    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect]) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
         let fx = vectorcraft_effects::raster_effects(effects);
         if self.tiny() {
             if !fx.is_empty() {
                 self.warn("SVG Tiny 1.2 has no filters: shadows, glows, blurs and feathers are left out");
             }
-            return 0;
+            return (0, false);
         }
         let bounds = n.visual_bounds_with(&self.symbol_lookup.unmeasured());
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -897,6 +1006,7 @@ impl Writer<'_> {
                 + 2.0;
         let region = bounds.map(|b| self.xf.transform_rect_bbox(b).inflate(reach, reach));
         let mut opened = 0;
+        let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
         let live = if std::ptr::eq(effects, n.appearance.effects.as_slice()) { live_svg_filter(effects) } else { None };
         let turned = self.turned_filter_space(live.as_ref());
@@ -933,6 +1043,7 @@ impl Writer<'_> {
                 if let Some(def) = &def {
                     self.def(1, def);
                     self.line(&format!("<g filter=\"url(#{fid})\">"));
+                    live_filter_written = true;
                     self.depth += 1;
                     opened += 1;
                 }
@@ -1045,7 +1156,7 @@ impl Writer<'_> {
             self.depth += 1;
             opened += 1;
         }
-        opened
+        (opened, live_filter_written)
     }
 
     pub(super) fn close_filters(&mut self, opened: usize) {

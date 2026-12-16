@@ -37,8 +37,8 @@ pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use expand::expand;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
 pub use outline::{
-    OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed, trimmed_stroke_hit,
-    trimmed_stroke_hit_segment,
+    OUTLINE_TOL, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
+    trimmed_stroke_hit, trimmed_stroke_hit_segment,
 };
 
 /// Export warning when a simpler filled outline keeps a stroke's inner lobes.
@@ -434,11 +434,12 @@ fn outline_by(
     tol: f64,
     trim: bool,
 ) -> BezPath {
+    // A zero-reach profile would only trace coincident edges, even at the display width floor.
+    if line.elements().is_empty() || width <= 0.0 || !width.is_finite() || st.profile_max() == 0.0 {
+        return BezPath::new();
+    }
     if let Some(profile) = &st.profile {
         return profile_outline(line, profile, st, width, tol, trim).0;
-    }
-    if line.elements().is_empty() || width <= 0.0 || !width.is_finite() {
-        return BezPath::new();
     }
     let tol = tol.max(1e-4);
     match st.dash.as_ref().and_then(|d| dash(line, d)) {

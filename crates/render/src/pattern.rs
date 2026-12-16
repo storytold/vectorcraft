@@ -100,6 +100,7 @@ struct TileEntry {
     failed: u64,
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
+    contour_fallbacks: usize,
     /// Whether an image in the art failed to draw while the tile was drawn: each frame that draws
     /// from the tile counts it again ([`images_left_out`]).
     image_left_out: bool,
@@ -271,7 +272,14 @@ pub(crate) fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
 
 /// Rasterize `region` (pattern space) of the infinite tiling into a `w`×`h` pixmap, colours as
 /// `ink` paints them.
-fn rasterize(r: &mut Renderer, f: &Frame, def: &PatternDef, region: Rect, size: (u16, u16), images: (bool, bool, bool)) -> (Pixmap, bool, bool) {
+fn rasterize(
+    r: &mut Renderer,
+    f: &Frame,
+    def: &PatternDef,
+    region: Rect,
+    size: (u16, u16),
+    images: (bool, bool, bool),
+) -> (Pixmap, bool, bool, usize) {
     let marks = std::cell::Cell::new(false);
     let tile = TileDraw {
         ink: f.ink,
@@ -289,7 +297,7 @@ fn rasterize(r: &mut Renderer, f: &Frame, def: &PatternDef, region: Rect, size: 
     if tests::REPORT_LOBE_FALLBACK.take() {
         note_lobe_fallback();
     }
-    (image, left_out, marks.get())
+    (image, left_out, marks.get(), r.stats.contour_fallbacks)
 }
 
 #[derive(Default)]
@@ -338,6 +346,7 @@ fn rasterize_as<T>(
     r.check_symbols(doc);
     let symbols = doc.symbol_boxes().quick();
     // Each tile pass gets a fresh work allowance, including both planes of a swatch.
+    r.stats.contour_fallbacks = 0;
     r.begin_frame();
     let px_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
     // A tile drawn for a proof that preserves the colors' numbers shows its images through that
@@ -415,7 +424,7 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
 
 /// Set a pattern paint on `ctx` (its current transform maps the paint's user space to pixels), as
 /// frame `f` paints it.
-pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame) -> bool {
+pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame, contour_fallbacks: &mut usize) -> bool {
     let (doc, ink) = (f.doc, f.ink);
     let missing = || f.editor_paint([128, 128, 128, 255]);
     let Some(def) = doc.pattern(name) else {
@@ -459,7 +468,9 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
                         && e.deps.as_ref().is_none_or(|d| d.current(doc))
                 })
-                .map(|e| (e.pixmap.clone(), e.sx, e.sy, e.failed, e.image_left_out, e.draft_sensitive, e.editor_marks, e.lobe_fallback))
+                .map(|e| {
+                    (e.pixmap.clone(), e.sx, e.sy, (e.failed, e.contour_fallbacks), e.image_left_out, e.draft_sensitive, e.editor_marks, e.lobe_fallback)
+                })
         })
     };
     // A tile drawn at stored quality that Low-quality 3D cannot change is shown in draft frames too;
@@ -475,7 +486,17 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             marks.set(true);
         }
     };
-    let kept = |(pm, sx, sy, failed, image_left_out, _, editor_marks, lobe_fallback)| {
+    let mut kept = |(pm, sx, sy, (failed, fallbacks), image_left_out, _, editor_marks, lobe_fallback): (
+        Arc<Pixmap>,
+        f64,
+        f64,
+        (u64, usize),
+        bool,
+        bool,
+        bool,
+        bool,
+    )| {
+        *contour_fallbacks += fallbacks;
         keep_marks(editor_marks);
         crate::paint::add_decode_failures(failed);
         if lobe_fallback {
@@ -498,7 +519,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let still_in_draft = STILL_IN_DRAFT.with(std::cell::Cell::get);
             let (tile, lobe_fallback) =
                 with_lobe_fallback(|| with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images)));
-            let Some((pm, image_left_out, editor_marks)) = tile else {
+            let Some((pm, image_left_out, editor_marks, fallbacks)) = tile else {
                 // Nested too deep to draw a tile: a draft shows the tile kept at stored quality.
                 let Some(still) = still else {
                     // The tiles around this grey are not kept for later drafts, which draw them
@@ -515,6 +536,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 return true;
             };
             keep_marks(editor_marks);
+            *contour_fallbacks += fallbacks;
             let failed = crate::paint::decode_failures() - before;
             if image_left_out {
                 IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
@@ -543,6 +565,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     pixmap: pm.clone(),
                     failed,
                     lobe_fallback,
+                    contour_fallbacks: fallbacks,
                     image_left_out,
                     draft_sensitive,
                     editor_marks,

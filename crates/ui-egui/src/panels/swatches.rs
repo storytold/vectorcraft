@@ -949,6 +949,7 @@ pub(super) fn kind_icons(paint: &Paint, global: bool, spot: bool) -> Vec<(IconSp
                 GradientKind::Conic => "dc-grad-conic",
                 GradientKind::Diamond => "dc-grad-diamond",
                 GradientKind::Freeform => "dc-grad-freeform",
+                GradientKind::Contour => "dc-contour",
             };
             vec![(svg(icon), describe(paint, global, spot))]
         }

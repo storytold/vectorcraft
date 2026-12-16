@@ -446,6 +446,7 @@ fn gradient_key(g: &Gradient) -> Option<GradientKey<'_>> {
         GradientKind::Freeform => 2,
         GradientKind::Conic => 3,
         GradientKind::Diamond => 4,
+        GradientKind::Contour => 5,
     };
     let method = match g.method {
         GradientMethod::Classic => 0,

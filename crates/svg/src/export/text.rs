@@ -101,11 +101,17 @@ impl Writer<'_> {
                 || r.style.diacritic_vertical != 0.0
                 || vectorcraft_doc::CompositeFont::named(&doc.composite_fonts, &r.style.font_family).is_some()
         }) || std::iter::once(&t.para).chain(&t.paras).any(|p| p.tabs.iter().any(|tab| !tab.leader.is_empty()));
+        let contour_text =
+            t.runs.iter().any(|r| [&r.style.fill, &r.style.stroke].iter().any(|p| matches!(p, Paint::Gradient(g) if g.contour().is_some())));
+        if contour_text && !self.opts.outline_text {
+            self.warn("type with contour gradient character paint is exported as outlines and images");
+        }
         let outlined = self.opts.outline_text
             || t.vertical
             || !t.ruby.is_empty()
             || t.stacks_warichu()
             || (inline && matches!(t.kind, TextKind::OnPath { .. }))
+            || contour_text
             || unwritable;
         // Every writer below draws this one layout of the type.
         let db = vectorcraft_text::FontDb::global();

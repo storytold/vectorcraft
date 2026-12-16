@@ -290,6 +290,16 @@ fn emf_clips_gradients_and_images() {
     assert_eq!((count(&k, 35), count(&k, 36)), (3, 3));
 }
 
+#[test]
+fn emf_reports_the_flat_color_fallback_for_a_contour_gradient() {
+    let gradient = Gradient { kind: vectorcraft_color::GradientKind::Contour, ..Gradient::default() };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let shape = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 30.0));
+    let out = emf(&doc_with(100.0, 100.0, vec![path(shape, paint, Paint::None, 0.0)]));
+    assert!(out.warnings.iter().any(|w| w.contains("contour") && w.contains("one colour")), "{:?}", out.warnings);
+    assert_eq!(count(&kinds(&emf_records(&out.bytes)), 81), 0, "a contour is not exported as a linear gradient bitmap");
+}
+
 /// Gradient images stop at a budget of pixels in all: the gradients past it are written as one
 /// color each, with a warning, and the ones before it keep their images.
 #[test]

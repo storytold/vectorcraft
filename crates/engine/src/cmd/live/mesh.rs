@@ -170,6 +170,7 @@ impl MeshCreate {
         }
         let Self { rows, cols, app, highlight, .. } = self;
         let mesh = match n.appearance.fill_paint() {
+            Paint::Gradient(g) if g.contour().is_some() => return Err("a contour gradient cannot become a gradient mesh"),
             // Sample in the object's own coordinates, over the drawn bounds of its fill.
             Paint::Gradient(g) => bounds.and_then(|b| {
                 let sample = gradient_sampler(&g, b, d);

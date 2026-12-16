@@ -44,6 +44,7 @@ pub struct Job {
 
 pub struct Done {
     pub key: CacheKey,
+    pub contour_fallback: bool,
     /// The document rendered, and the options it was rendered with.
     pub doc: Arc<Document>,
     pub opts: RenderOptions,
@@ -94,6 +95,7 @@ pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFram
         doc: job.doc,
         opts: job.opts,
         img: frame.img,
+        contour_fallback: frame.contour_fallback,
         ms,
         moved: frame.moved,
         reused: frame.reused,

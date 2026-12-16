@@ -962,7 +962,7 @@ fn sample_image_blob(blob: &ImageBlob, px: Point, object: (u32, u32), raster_sam
         let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
         return Some(Color::cmyk(c, m, y, k));
     }
-    let [r, g, b, _] = blob.sample_object(px.x, px.y, object, raster_sample)?;
+    let [r, g, b, _] = blob.sample_object_srgb(px.x, px.y, object, raster_sample)?;
     let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb([r, g, b].map(|v| f32::from(v) / 255.0));
     Some(Color::rgb(r, g, b))
 }
@@ -1705,6 +1705,27 @@ mod tests {
         d.node_mut(id).unwrap().set_image_corners(q).unwrap();
         let left = PointerEvent::new(PointerKind::Down, 4.0, 5.0);
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &left)), "#0000ff");
+    }
+
+    #[test]
+    fn clicking_an_image_samples_its_profile_converted_color() {
+        use vectorcraft_color::cms::{self, IccProfile, Intent};
+        let raw = [200u8, 60, 40];
+        let profile = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let srgb = raw.map(|v| f32::from(v) / 255.0);
+        let converted = IccProfile::from_bytes(None, &profile).unwrap().to_srgb(&srgb, Intent::RelativeColorimetric).unwrap();
+        let converted = converted.map(|v| v.clamp(0.0, 1.0));
+        assert!(converted.iter().zip(srgb).any(|(&a, b)| (a - b).abs() > 8.0 / 255.0));
+
+        for (icc, expected) in [(Some(profile), converted), (None, srgb)] {
+            let image = craft_image_codecs::Image::from_u8(3, 3, craft_image_codecs::ChannelLayout::Rgb, raw.repeat(9)).unwrap().with_icc(icc);
+            let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+            let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &opts).unwrap();
+            let color = sample_image_blob(&ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3), 3).unwrap();
+            let Color::Rgb { r, g, b } = color else { panic!("expected RGB, got {color:?}") };
+            let actual = cms::active().rgb_to_srgb([r, g, b]);
+            assert!(actual.iter().zip(expected).all(|(&a, b)| (a - b).abs() <= 1.0 / 255.0), "sampled {actual:?}, expected {expected:?}");
+        }
     }
 
     /// A linked PDF page (a placed document) gives the color its art shows under the pointer, to a

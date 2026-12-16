@@ -11,6 +11,19 @@ use super::*;
 use crate::tests::panel_harness::{Place, Shown, floated};
 
 #[test]
+fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
+    let mut rig = Rig::new(app(json!({"gradient": {}})));
+    assert!(rig.fixture.by_label("Contour Gradient").is_none());
+    rig.app().run("prefs.set", json!({"key":"showContourGradient", "value":true})).unwrap();
+    rig.fixture.settle();
+    rig.click("Contour Gradient");
+    rig.click("Outward");
+    let paint = current(&rig.app()).unwrap().contour().unwrap();
+    assert_eq!(paint.direction, ContourDirection::Outward);
+    assert!(rig.number("Distance").is_some());
+}
+
+#[test]
 fn text_range_fill_drafts_use_only_selected_characters() {
     for (start, end) in [(0, 2), (2, 4), (1, 3)] {
         let mut app = app(json!({"gradient": {"stops": [

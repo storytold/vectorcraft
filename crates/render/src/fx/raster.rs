@@ -164,6 +164,7 @@ pub(crate) struct PixelEntry {
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
+    pub(super) contour_fallbacks: usize,
     pub(crate) stamp: u64,
 }
 
