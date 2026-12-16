@@ -61,6 +61,7 @@ mod drag_tool_switch;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
+mod ease_arc_ends;
 mod editcolors;
 mod effectedit;
 mod emptytype;
@@ -183,6 +184,7 @@ mod recovery;
 mod reflecthit;
 mod registration;
 mod repeat_edit;
+mod repeater;
 mod save;
 mod saveoptions;
 mod scalestrokes;
@@ -263,6 +265,7 @@ mod trap;
 mod turn_direction;
 mod typearea;
 mod typeglyphbounds;
+mod typepath;
 mod typescale;
 mod typeundo;
 mod undo_during_drag;
@@ -383,6 +386,63 @@ fn clear_history_keeps_a_drag_in_progress_in_the_document() {
     let st = s.doc().unwrap();
     assert_eq!(st.doc.node(a).unwrap().geometric_bounds().unwrap().x0, 40.0);
     assert!(st.history.undo.is_empty() && st.history.redo.is_empty());
+}
+
+#[test]
+fn preview_count_increases_for_every_call_including_errors() {
+    let mut s = session();
+    let before = s.preview_count();
+    assert!(s.preview("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).is_err());
+    assert_eq!(s.preview_count(), before + 1, "a call without an interaction still counts");
+
+    s.begin_interaction("Rectangle").unwrap();
+    for x in [1, 2] {
+        let before = s.preview_count();
+        s.preview("shape.rectangle", &json!({"x": x, "y": 0, "width": 5, "height": 5})).unwrap();
+        assert_eq!(s.preview_count(), before + 1, "each successful call counts once");
+    }
+    let before = s.preview_count();
+    assert!(s.preview("nope", &json!({})).is_err());
+    assert_eq!(s.preview_count(), before + 1, "a failed command still counts");
+}
+
+#[test]
+fn preview_count_increases_for_deferred_pointer_previews() {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    s.begin_interaction("Panel scrub").unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 30.0, 35.0), v).unwrap();
+    for x in [60.0, 90.0] {
+        let before = s.preview_count();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, x, 35.0), v).unwrap();
+        assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_some(), "the drag queues a deferred preview");
+        assert!(s.preview_count() > before, "each queued preview increases the count");
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0, 10.0, "the move waits for release");
+    }
+    s.pointer(&PointerEvent::new(PointerKind::Up, 90.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0 > 10.0, "release applies the queued move");
+}
+
+#[test]
+fn preview_count_is_unchanged_by_deferred_preview_overlays() {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    s.begin_interaction("Panel scrub").unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 30.0, 35.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 60.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_some(), "the drag queues a deferred preview");
+
+    let before = s.preview_count();
+    assert!(!s.overlays(v).is_empty(), "the canvas draws feedback for the queued preview");
+    assert_eq!(s.preview_count(), before, "drawing the canvas leaves the preview count unchanged");
+    s.pointer(&PointerEvent::new(PointerKind::Up, 60.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0 > 10.0, "measuring feedback leaves the move queued for release");
 }
 
 #[test]
@@ -5288,6 +5348,60 @@ fn corner_widgets_pick_corners_across_paths_through_the_session() {
     assert_eq!(click(&mut s, 190.0, 110.0, cmd), (Some([(0, 0)].into()), None), "a Ctrl/Cmd-click leaves the picks");
 }
 
+/// Through the session, with a rounded corner of an octagon still picked, dragging the widget of
+/// another corner rounds that corner alone: the picked corner keeps its radius, at the start of
+/// the drag and after it.
+#[test]
+fn dragging_another_corner_keeps_a_rounded_picked_corner() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let c = Point::new(400.0, 300.0);
+    let anchors: Vec<serde_json::Value> = (0..8)
+        .map(|k| {
+            let a = (22.5 + 45.0 * k as f64).to_radians();
+            json!({"x": c.x + 150.0 * a.cos(), "y": c.y + 150.0 * a.sin()})
+        })
+        .collect();
+    let id = NodeId(s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap());
+    s.select_tool("directSelection", v).unwrap();
+    let radius = |s: &Session, k: usize| vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().radius(k);
+    // The center of corner `k`'s widget, and whether it is picked.
+    let widget = |s: &Session, k: usize| {
+        let st = s.doc().unwrap();
+        let w = vectorcraft_tools::corners::CornerWidgets::of(&st.doc, &st.selection, v.zoom, true).unwrap();
+        let i = w.corners().iter().position(|&c| c == k).unwrap();
+        w.visible_on().nth(i).map(|(_, at, picked)| (at, picked)).unwrap()
+    };
+    // Presses corner `k`'s widget and drags it 20 pt toward the center in steps, checking corner
+    // `keep`'s radius after each step.
+    let drag = |s: &mut Session, k: usize, keep: Option<(usize, f64)>| {
+        let (at, _) = widget(s, k);
+        let dir = (c - at).normalize();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        for step in [5.0, 10.0, 20.0] {
+            let p = at + dir * step;
+            s.pointer(&PointerEvent::new(PointerKind::Drag, p.x, p.y), v).unwrap();
+            if let Some((other, r)) = keep {
+                assert!((radius(s, other) - r).abs() < 1e-9, "corner {other} keeps radius {r} at step {step}, not {}", radius(s, other));
+            }
+        }
+        let p = at + dir * 20.0;
+        s.pointer(&PointerEvent::new(PointerKind::Up, p.x, p.y), v).unwrap();
+    };
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    drag(&mut s, 0, None);
+    let first = radius(&s, 0);
+    assert!(first > 0.0, "the first corner rounds");
+    // Pick the rounded corner again by its anchors, as the user leaves it selected.
+    let picked: Vec<(usize, usize)> =
+        vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().anchors_of(&[0].into()).into_iter().collect();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+    assert!(widget(&s, 0).1 && !widget(&s, 2).1, "corner 0 picked, corner 2 not");
+    drag(&mut s, 2, Some((0, first)));
+    assert!(radius(&s, 2) > 0.0, "the dragged corner rounds");
+    assert!((radius(&s, 0) - first).abs() < 1e-9, "the picked corner keeps its radius");
+}
+
 #[test]
 fn path_commands_reject_bad_anchors_before_modifying_geometry() {
     let mut s = session();
@@ -5506,4 +5620,416 @@ fn a_compound_path_has_holes_where_its_paths_overlap() {
     assert_eq!(hit(50.0, 50.0), None, "the overlap is a hole");
     assert_eq!(hit(3.0, 3.0), Some(c), "the square's corner is filled");
     assert_eq!(hit(110.0, 50.0), Some(c), "the diamond's point outside the square is filled");
+}
+
+/// Direct commands in a panel preview replay with that preview, or disappear when it is replaced or canceled.
+#[test]
+fn panel_preview_journals_direct_commands_only_when_kept() {
+    for preview in ["none", "single", "batch"] {
+        for ending in ["commit", "cancel", "replace", "failed preview"] {
+            let mut s = session();
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            s.begin_interaction("Move").unwrap();
+            let batch = json!({
+                "label": "Panel move", "fileAccess": false, "requireSavePath": true, "artboard": 0,
+                "commands": [{"command": "object.move", "params": {"dx": 10, "dy": 0}}]
+            });
+            match preview {
+                "single" => {
+                    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+                }
+                "batch" => {
+                    s.preview("command.batch", &batch).unwrap();
+                }
+                _ => {}
+            }
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            let journal = s.journal.len();
+            assert!(s.execute("object.move", &json!({"dx": "invalid"})).is_err());
+            assert_eq!(s.doc().unwrap().doc, shown, "a refused direct edit leaves the preview unchanged");
+            assert_eq!(s.journal.len(), journal, "a refused edit adds no journal entry");
+            match ending {
+                "cancel" => s.cancel_interaction().unwrap(),
+                "replace" => {
+                    s.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+                    s.commit_interaction().unwrap();
+                }
+                "failed preview" => {
+                    assert!(s.preview("object.move", &json!({"dx": "invalid"})).is_err());
+                    s.commit_interaction().unwrap();
+                }
+                _ => s.commit_interaction().unwrap(),
+            }
+            if preview == "batch" && ending == "commit" {
+                let (_, params) = s.journal.since(0).last().unwrap();
+                let mut options = params.clone();
+                let commands = options.as_object_mut().unwrap().remove("commands").unwrap();
+                let mut expected_options = batch.clone();
+                expected_options.as_object_mut().unwrap().remove("commands");
+                for key in ["artboard", "fileAccess", "requireSavePath"] {
+                    expected_options.as_object_mut().unwrap().remove(key);
+                }
+                assert_eq!(options, expected_options, "only the label applies to the combined batch");
+                let steps = commands.as_array().unwrap();
+                assert_eq!(steps[0]["fileAccess"], batch["fileAccess"]);
+                assert_eq!(steps[0]["requireSavePath"], batch["requireSavePath"]);
+                assert!(steps[1..].iter().all(|step| step.get("fileAccess").is_none() && step.get("requireSavePath").is_none()));
+                assert!(
+                    commands.as_array().unwrap().iter().all(|step| step["command"] != "command.batch"),
+                    "the committed steps can replay without nesting"
+                );
+            }
+            let mut replay = Session::new();
+            for (command, params) in s.journal.since(0) {
+                replay.replay(command, params).unwrap();
+            }
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replay reproduces the document after {ending}");
+            if ending != "commit" {
+                assert_ne!(s.doc().unwrap().doc, shown, "{ending} discards the direct edits with the old preview");
+            }
+        }
+    }
+}
+
+/// Preview restrictions apply to its steps while later standalone saves keep their original options.
+#[test]
+fn panel_preview_direct_saves_keep_standalone_options() {
+    for file_access in [false, true] {
+        for require_path in [false, true] {
+            for to_file in [false, true] {
+                let dir = vectorcraft_testkit::TempDir::new("preview-save-options");
+                let path = dir.join("copy.vectorcraft");
+                let mut s = session();
+                rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+                s.begin_interaction("Panel move").unwrap();
+                s.preview(
+                    "command.batch",
+                    &json!({
+                        "fileAccess": file_access, "requireSavePath": require_path,
+                        "commands": [{"command": "object.move", "params": {"dx": 10, "dy": 0}}]
+                    }),
+                )
+                .unwrap();
+                let params = if to_file { json!({"path": path}) } else { json!({}) };
+                let saved = s.execute("document.save", &params).unwrap();
+                assert!(saved.get(if to_file { "path" } else { "dataBase64" }).is_some());
+                s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+                s.commit_interaction().unwrap();
+                if to_file {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                let mut replay = Session::new();
+                for (id, params) in s.journal.since(0) {
+                    replay.replay(id, params).unwrap();
+                }
+                assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "standalone save replays with its original options");
+                assert_eq!(replay.doc().unwrap().path, s.doc().unwrap().path);
+                assert_eq!(path.exists(), to_file, "replay writes a standalone file save");
+            }
+        }
+    }
+}
+
+/// Appended standalone commands keep their own artboard defaults when a batch preview names another board.
+#[test]
+fn panel_preview_direct_commands_keep_standalone_artboards() {
+    for command in
+        ["select.allOnArtboard", "artboard.fitToArt", "artboard.fitToSelection", "edit.pasteInPlace", "edit.pasteInFront", "edit.pasteInBack"]
+    {
+        let key = if command.starts_with("artboard.") { "index" } else { "artboard" };
+        for params in [json!({}), json!({key: 0}), json!({key: 1})] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+            let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+            for board in &boards {
+                rect(&mut s, board.x0 + 10.0, board.y0 + 10.0, 20.0, 20.0);
+            }
+            s.execute("edit.copy", &json!({})).unwrap();
+            s.begin_interaction("Panel move").unwrap();
+            s.preview(
+                "command.batch",
+                &json!({"artboard": 1, "commands": [
+                    {"command": "select.allOnArtboard", "params": {}},
+                    {"command": "object.move", "params": {"dx": 5, "dy": 0}}
+                ]}),
+            )
+            .unwrap();
+            s.execute(command, &params).unwrap();
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            s.commit_interaction().unwrap();
+            let mut replay = Session::new();
+            for (id, params) in s.journal.since(0) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(replay.doc().unwrap().selection, s.doc().unwrap().selection, "{command}: selection replays");
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{command}: standalone defaults and explicit boards replay");
+        }
+    }
+}
+
+/// Restoring either an owned or joined scope invalidates preview snapshots; accepting it keeps them usable.
+#[test]
+fn scope_restoration_discards_stale_panel_interactions() {
+    for joined in [false, true] {
+        for cancel in [false, true] {
+            let mut s = session();
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            let original = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            if joined {
+                s.begin_undo_group();
+            }
+            let scope = s.begin_undo_scope().unwrap();
+            s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+            s.begin_interaction("Move").unwrap();
+            s.preview("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            s.end_undo_scope(scope, cancel);
+            if cancel {
+                assert!(!s.in_interaction(), "restoring the scope discards its preview snapshot");
+                assert!(s.preview("object.move", &json!({"dx": 30, "dy": 0})).is_err(), "a late update cannot revive the canceled scope");
+                s.commit_interaction().unwrap();
+                s.cancel_interaction().unwrap();
+                assert_eq!(s.doc().unwrap().doc, original, "late terminal events keep the restored document");
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo, "late terminal events add no stale undo target");
+            } else {
+                assert!(s.in_interaction(), "accepting the scope keeps its preview snapshot valid");
+                s.commit_interaction().unwrap();
+                assert_eq!(s.doc().unwrap().doc, shown, "commit keeps the valid preview");
+            }
+            if joined {
+                s.end_undo_group(false);
+            }
+        }
+    }
+}
+
+/// A standalone Fit keeps board 0 when replayed beside direct edits, even with several boards selected.
+#[test]
+fn panel_preview_fit_targets_survive_batch_conversion() {
+    for source in ["preview", "direct", "batch"] {
+        for params in [json!({}), json!(null), json!({"index": 1}), json!({"indices": [0, 1]})] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+            let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+            for board in &boards {
+                rect(&mut s, board.x0 + 10.0, board.y0 + 10.0, 20.0, 20.0);
+            }
+            s.select_tool("artboard", ViewInfo::default()).unwrap();
+            s.set_tool_option("selected", &json!([0, 1]));
+            s.begin_interaction("Fit").unwrap();
+            if source == "preview" {
+                s.preview("artboard.fitToArt", &params).unwrap();
+            } else {
+                if source == "batch" {
+                    s.preview("command.batch", &json!({"commands": [{"command": "object.move", "params": {"dx": 1, "dy": 0}}]})).unwrap();
+                } else {
+                    s.preview("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+                }
+                s.execute("artboard.fitToArt", &params).unwrap();
+            }
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            assert!(s.execute("artboard.fitToArt", &json!({"index": 99})).is_err());
+            assert_eq!(s.doc().unwrap().doc, shown, "a refused fit leaves the shown document alone");
+            s.commit_interaction().unwrap();
+            let mut replay = Session::new();
+            replay.select_tool("artboard", ViewInfo::default()).unwrap();
+            replay.set_tool_option("selected", &json!([0, 1]));
+            for (id, params) in s.journal.since(0) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{source} {params}: fit targets survive conversion");
+        }
+    }
+}
+
+/// Scope rollback restores tentative defaults without bringing back the preview's obsolete document.
+#[test]
+fn scope_restoration_cleans_up_tentative_paints() {
+    for joined in [false, true] {
+        for ending in ["cancel", "accept", "failed preview"] {
+            let mut s = session();
+            s.prefs.new_art_basic = true;
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            let original = s.doc().unwrap().doc.clone();
+            let paint = s.paint.clone();
+            if joined {
+                s.begin_undo_group();
+            }
+            let scope = s.begin_undo_scope().unwrap();
+            s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+            s.begin_interaction("Fill").unwrap();
+            s.preview("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+            assert_ne!(s.paint.fill, paint.fill, "the preview changes the new-art fill");
+            if ending == "failed preview" {
+                assert!(s.preview("paint.setFill", &json!({"color": "invalid", "defaultsOnly": true})).is_err());
+            }
+            let identity = Arc::downgrade(&s.doc().unwrap().interaction.as_ref().unwrap().selection);
+            s.end_undo_scope(scope, ending != "accept");
+            if ending == "accept" {
+                assert!(s.in_interaction(), "accepting the scope leaves the preview open");
+                assert!(!s.doc().unwrap().was_canceled(&identity), "accepting records no cancellation");
+                assert_ne!(s.paint.fill, paint.fill, "accepting keeps its tentative paint");
+            } else {
+                assert!(!s.in_interaction(), "canceling the scope discards its obsolete preview");
+                let state = s.doc().unwrap();
+                assert!(state.was_canceled(&identity), "scope rollback records the discarded preview's cancellation");
+                assert_eq!(state.canceled_paints(&identity), Some((&paint.fill, &paint.stroke)), "the record retains the starting paints");
+                assert_eq!(s.doc().unwrap().doc, original, "the scope baseline stays restored");
+                assert_eq!(s.paint.fill, paint.fill, "scope cancellation restores the tentative fill");
+                assert!(s.pending_paint.is_none(), "a discarded preview leaves no paint waiting to be remembered");
+            }
+            s.cancel_interaction().unwrap();
+            assert!(s.doc().unwrap().was_canceled(&identity), "the final cancel keeps the cancellation identity");
+            assert_eq!(s.paint.fill, paint.fill, "a late cancel keeps the original fill");
+            if joined {
+                s.end_undo_group(false);
+            }
+        }
+    }
+}
+
+/// A queued tool preview replaces earlier panel edits just as an eager tool preview does.
+#[test]
+fn deferred_tool_previews_discard_replaced_panel_edits() {
+    use vectorcraft_tools::Action;
+    for (previous, params) in [("object.move", json!({"dx": 10, "dy": 0})), ("shape.rectangle", json!({"x": 30, "y": 30, "width": 20, "height": 20}))]
+    {
+        for realtime in [false, true] {
+            for ending in ["commit", "cancel", "failed preview"] {
+                let mut s = session();
+                let moved_id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+                let original = s.doc().unwrap().doc.clone();
+                s.prefs.real_time_drawing = realtime;
+                s.begin_interaction("Panel scrub").unwrap();
+                s.preview(previous, &params).unwrap();
+                s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+                let rollbacks = s.doc().unwrap().rollbacks;
+                s.apply_actions(vec![Action::Begin("Tool move".into()), Action::Preview("object.move".into(), json!({"dx": 30, "dy": 0}))]).unwrap();
+                assert_eq!(s.doc().unwrap().rollbacks > rollbacks, previous == "shape.rectangle", "discarding allocated nodes advances rollbacks");
+                if !realtime {
+                    assert_eq!(s.doc().unwrap().doc, original, "queuing a replacement restores the snapshot before discarding direct edits");
+                }
+                match ending {
+                    "cancel" => {
+                        s.apply_actions(vec![Action::Cancel]).unwrap();
+                    }
+                    "failed preview" => {
+                        s.apply_actions(vec![Action::Preview("object.move".into(), json!({"dx": "invalid"})), Action::Commit]).unwrap();
+                    }
+                    _ => {
+                        s.apply_actions(vec![Action::Commit]).unwrap();
+                    }
+                }
+                let mut replay = Session::new();
+                for (id, params) in s.journal.since(0) {
+                    replay.replay(id, params).unwrap();
+                }
+                assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{realtime} {ending}: replay matches the tool result");
+                if ending != "commit" {
+                    assert_eq!(s.doc().unwrap().doc, original, "cancellation or failure discards every preview edit");
+                } else {
+                    let before = original.node(moved_id).unwrap().geometric_bounds().unwrap();
+                    let after = s.doc().unwrap().doc.node(moved_id).unwrap().geometric_bounds().unwrap();
+                    assert!((after.x0 - before.x0 - 30.0).abs() < 1e-9, "release applies the queued move to the original shape");
+                    assert_eq!(after.y0, before.y0, "replacement discards the earlier vertical move");
+                }
+            }
+        }
+    }
+}
+
+/// A direct edit replaces an unapplied tool preview without adding phantom replay commands.
+#[test]
+fn review_queued_preview_before_direct_edit() {
+    use vectorcraft_tools::Action;
+    for realtime in [false, true] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+        s.prefs.real_time_drawing = realtime;
+        s.begin_interaction("Panel").unwrap();
+        s.apply_actions(vec![Action::Begin("Move".into()), Action::Preview("object.move".into(), json!({"dx": 30, "dy": 0}))]).unwrap();
+        s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+        let shown = s.doc().unwrap().doc.clone();
+        s.apply_actions(vec![Action::Commit]).unwrap();
+        assert_eq!(s.doc().unwrap().doc, shown);
+        let mut replay = Session::new();
+        for (id, params) in s.journal.since(0) {
+            replay.replay(id, params).unwrap();
+        }
+        assert_eq!(replay.doc().unwrap().doc, shown);
+    }
+}
+
+#[test]
+fn review_copy_is_not_a_queued_preview() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let b = rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.begin_interaction("Panel").unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copies = s.copies;
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("command.batch", &json!({"commands": []})).unwrap();
+    assert_eq!(s.copies, copies, "settling does not execute Copy again");
+    assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+}
+
+#[test]
+fn review_combined_selection_paints() {
+    for basic in [true, false] {
+        let mut s = session();
+        s.prefs.new_art_basic = basic;
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let red = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.execute("paint.setFill", &json!({"color": "#0000ff", "defaultsOnly": true})).unwrap();
+        rect(&mut s, 150.0, 10.0, 40.0, 40.0);
+        s.take_shape_drawn();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("select.set", &json!({"ids": [red.0]})).unwrap();
+        rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+        s.commit_interaction().unwrap();
+        let mut replay = Session::new();
+        replay.prefs.new_art_basic = basic;
+        for (id, params) in s.journal.since(0) {
+            replay.replay(id, params).unwrap();
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "standalone selection paints survive replay");
+        assert!(!replay.take_shape_drawn(), "replay suppresses shape notifications");
+    }
+}
+
+#[test]
+fn review_appended_shape_notifies_transform_panel() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.take_shape_drawn();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.commit_interaction().unwrap();
+    assert!(s.take_shape_drawn(), "the appended rectangle notifies the panel");
+}
+
+#[test]
+fn review_combined_appearance_updates_keep_new_art_inheritance() {
+    let mut s = session();
+    s.prefs.new_art_basic = false;
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.commit_interaction().unwrap();
+    let mut replay = Session::new();
+    replay.prefs.new_art_basic = false;
+    for (id, params) in s.journal.since(0) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "standalone appearance edits update the next shape on replay");
 }

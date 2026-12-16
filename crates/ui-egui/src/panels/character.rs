@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
-use craft::behavior::EditEvent;
+use craft::behavior::{CancelReason, EditEvent, Mixed, Preview};
 use craft::font_manager::axes::{FontAxis, NamedInstance};
 use craft::font_manager::picker::{FilterLayout, FontScript};
 use craft::keymap::CommandRef;
@@ -33,14 +33,15 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, SymbolPart, TextKind};
+use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, Selection, SymbolPart, TextKind};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::clipboard::Clipboard;
 use vectorcraft_tools::{Mods, ToolKey};
 
-// PLAN: assumed crate::edits::{apply_edits, apply_event, EditPath} (wg.A16, widgets-w13).
+// PLAN: assumed crate::edits::{apply_event, EditPath} (wg.A16, widgets-w13).
+use super::Live;
 use crate::VectorcraftApp;
-use crate::edits::{EditPath, apply_edits, apply_event};
+use crate::edits::{EditPath, apply_event, commit_panel_preview, end_preview, removed_preview_may_commit, settle_open_preview, settle_other_preview};
 use crate::font_menu;
 
 /// The stored character style: the selected range's (or the caret's) while the Type
@@ -51,42 +52,43 @@ pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft
     let state = app.session.active()?;
     // Hover changes the canvas, but the picker compares its next row click against the committed font. The
     // range is clamped to that document's text too, which a preview's reflow of a threaded story shortens.
-    let doc = state.interaction.as_ref().filter(|_| app.font_preview_owner.is_some()).map_or(&state.doc, |preview| &preview.doc);
+    text_style_in(app, state, field_range_doc(app, state))
+}
+
+/// [`text_style`] read from `doc`.
+fn text_style_in(app: &VectorcraftApp, state: &DocState, doc: &vectorcraft_doc::Document) -> Option<(CharStyle, vectorcraft_doc::ParaStyle)> {
     if let Some((id, a, b)) = editing_in(app, doc)
         && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
     {
         return Some((vectorcraft_text::edit::insertion_style(&t.runs, a, b), t.para_at(t.paragraphs_in(a, a).start).clone()));
     }
-    let NodeKind::Text(t) = &first_selected_text_node_in(state, doc)?.kind else { return None };
+    let NodeKind::Text(t) = &first_selected_text_node_in(doc, &state.selection)?.kind else { return None };
     Some((t.first_style(), t.para_at(0).clone()))
+}
+
+fn character_field_doc<'a>(app: &VectorcraftApp, state: &'a DocState) -> &'a vectorcraft_doc::Document {
+    state.interaction.as_ref().filter(|_| font_menu::owns_preview(app)).map_or(&state.doc, |preview| &preview.doc)
+}
+
+/// The document whose text the Type tool's range names for the fields: the one a font preview began from, else
+/// [`edited_doc`].
+fn field_range_doc<'a>(app: &VectorcraftApp, state: &'a DocState) -> &'a vectorcraft_doc::Document {
+    if font_menu::owns_preview(app) { character_field_doc(app, state) } else { edited_doc(state) }
 }
 
 /// The character style [`font_menu::font_fields`] shows: [`text_style`]'s, or, during a wheel run over them, the
 /// style the selected characters have in the notch's preview, which can move them on to the next frame of their
 /// story. The family picker cancels a wheel run whose field is given a family other than the run's first or latest.
-/// The family field of [`controls`] reports a wheel run only when it ends, so no preview changes its value.
+/// The preview supplies the family and style readout throughout the wheel run.
 pub(crate) fn font_field_style(app: &VectorcraftApp) -> Option<CharStyle> {
     let preview = || {
         let state = app.session.active()?;
-        let run = state.interaction.as_ref().filter(|it| it.label == font_menu::PREVIEW_LABEL && app.font_preview_owner.is_none())?;
+        let run = state.interaction.as_ref().filter(|it| it.label == font_menu::PREVIEW_LABEL && !font_menu::owns_preview(app))?;
         // At a caret the run sets the whole frame, so the characters left there have its style.
-        let (id, a, _) = editing_in(app, &run.doc).filter(|&(_, a, b)| b > a)?;
-        let story = run.doc.story_of(id);
-        let edited = story.iter().position(|&frame| frame == id)?;
-        let mut offset = a;
-        for &frame in story.iter().take(edited) {
-            let NodeKind::Text(text) = &run.doc.node(frame)?.kind else { return None };
-            offset += vectorcraft_text::edit::runs_len(&text.runs);
-        }
-        for &frame in &story {
-            let NodeKind::Text(text) = &state.doc.node(frame)?.kind else { return None };
-            let len = vectorcraft_text::edit::runs_len(&text.runs);
-            if offset < len {
-                return Some(vectorcraft_text::edit::insertion_style(&text.runs, offset, len));
-            }
-            offset -= len;
-        }
-        None
+        let range = editing_in(app, &run.doc).filter(|&(_, a, b)| b > a)?;
+        let (frame, a, b) = reflowed(&run.doc, &state.doc, range).first().copied()?;
+        let NodeKind::Text(text) = &state.doc.node(frame)?.kind else { return None };
+        Some(vectorcraft_text::edit::insertion_style(&text.runs, a, b))
     };
     preview().or_else(|| text_style(app).map(|(style, _)| style))
 }
@@ -101,13 +103,13 @@ pub(crate) fn first_selected_text(app: &VectorcraftApp) -> Option<&vectorcraft_d
 
 /// The node of [`first_selected_text`]: the first text object among the selected objects and
 /// their descendants, in selection order, then paint order within each selected object.
-pub(crate) fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Node> {
+fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Node> {
     let st = app.session.active()?;
-    first_selected_text_node_in(st, &st.doc)
+    first_selected_text_node_in(&st.doc, &st.selection)
 }
 
-fn first_selected_text_node_in<'a>(state: &DocState, doc: &'a vectorcraft_doc::Document) -> Option<&'a vectorcraft_doc::Node> {
-    for node in state.selection.objects.iter().filter_map(|id| doc.node(*id)) {
+pub(super) fn first_selected_text_node_in<'a>(doc: &'a Document, selection: &Selection) -> Option<&'a vectorcraft_doc::Node> {
+    for node in selection.objects.iter().filter_map(|id| doc.node(*id)) {
         let mut text = None;
         node.walk(&mut |n| {
             if text.is_none() && matches!(n.kind, NodeKind::Text(_)) {
@@ -222,23 +224,35 @@ pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) ->
 }
 
 /// Call `f` with each character style the panels act on, as [`shared_styles`] describes: the
-/// caret's style at a Type tool caret, else each piece of the runs the Type tool's selection
+/// caret's style with the caret's paragraph at a Type tool caret, else each piece of the runs the Type tool's selection
 /// covers, else of every run of every frame of the selected stories.
 fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
     let Some(st) = app.session.active() else {
         return;
     };
-    let text = |id: NodeId| match st.doc.node(id).map(|n| &n.kind) {
+    let doc = character_field_doc(app, st);
+    let text = |id: NodeId| match doc.node(id).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) => Some(t),
         _ => None,
     };
-    if let Some((id, a, b)) = text_editing(app) {
-        let Some(t) = text(id) else {
+    if let Some(range @ (id, start, end)) = editing_in(app, field_range_doc(app, st)) {
+        let pieces = shown_characters(st, range);
+        if end <= start && font_menu::owns_preview(app) {
+            if let Some(t) = text(id) {
+                let para = t.plain_text().get(..start).map_or(0, |s| s.bytes().filter(|&c| c == b'\n').count());
+                f(t, t.para_at(para), &vectorcraft_text::edit::insertion_style(&t.runs, start, end), false);
+            }
             return;
-        };
-        if b <= a {
-            let para = t.plain_text().get(..a).map_or(0, |s| s.bytes().filter(|&c| c == b'\n').count());
-            f(t, t.para_at(para), &vectorcraft_text::edit::insertion_style(&t.runs, a, b), false);
+        }
+        if end <= start {
+            if let Some(&(id, a, b)) = pieces.first()
+                && let Some(t) = text(id)
+                && let Some((frame, caret, _)) = shown_paragraphs(app).and_then(|pieces| pieces.first().copied())
+                && let Some(paragraph_text) = text(frame)
+            {
+                let para = paragraph_text.para_at(paragraph_text.paragraphs_in(caret, caret).start);
+                f(t, para, &vectorcraft_text::edit::insertion_style(&t.runs, a, b), false);
+            }
             return;
         }
         match text_story(app) {
@@ -248,10 +262,16 @@ fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObje
                     each_paragraph_run(t, None, |para, style, inline| f(t, para, style, inline));
                 }
             }
-            None => each_paragraph_run(t, Some((a, b)), |para, style, inline| f(t, para, style, inline)),
+            None => {
+                for (id, a, b) in pieces {
+                    if let Some(t) = text(id) {
+                        each_paragraph_run(t, Some((a, b)), |para, style, inline| f(t, para, style, inline));
+                    }
+                }
+            }
         }
     } else {
-        for t in selected_story_texts(app) {
+        for t in story_frames(st).iter().filter_map(|id| text(*id)) {
             each_paragraph_run(t, None, |para, style, inline| f(t, para, style, inline));
         }
     }
@@ -346,7 +366,7 @@ fn run_format_after_typing(app: &mut VectorcraftApp, mut p: Value, editing: Opti
         p["start"] = json!(a);
         p["end"] = json!(b);
     }
-    app.run("text.setRangeStyle", p)
+    run_on_text(app, "text.setRangeStyle", p)
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -388,12 +408,13 @@ fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64,
     // whether a drag or Select All, whose end lies past the text, selected them.
     let o = app.session.tool_options();
     let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
-    let editing = text_editing(app).map(|(id, a, b)| {
+    let doc = field_range_doc(app, st);
+    let editing = editing_in(app, doc).map(|(id, a, b)| {
         let (a, b, len) = if unapplied_typing(app, st) {
             let (a, b) = (offset("start"), offset("end"));
             pending_text_len(st, id).map_or((a, b, None), |len| (a.min(len), b.min(len), Some(len)))
         } else {
-            let len = st.doc.node(id).and_then(|node| match &node.kind {
+            let len = doc.node(id).and_then(|node| match &node.kind {
                 NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
                 _ => None,
             });
@@ -467,27 +488,30 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
         range_style(app, json!({"kerning": value}));
         return;
     }
-    let Some(NodeKind::Text(t)) = app.session.active().and_then(|st| st.doc.node(id)).map(|n| &n.kind) else { return };
+    let Some(NodeKind::Text(t)) = app.session.active().and_then(|st| edited_doc(st).node(id)).map(|n| &n.kind) else { return };
     let Some((target, before)) = vectorcraft_text::edit::caret_kerning_target(&t.plain_text(), a) else { return };
     let params = if before {
         json!({"id": id.0, "start": target.start, "end": target.end, "kerningBefore": value.as_f64().unwrap_or(0.0)})
     } else {
         json!({"id": id.0, "start": target.start, "end": target.end, "kerning": value})
     };
-    app.run("text.setRangeStyle", params).ok();
+    run_on_text(app, "text.setRangeStyle", params).ok();
 }
 
 /// The kerning at the caret, in 1/1000 em, using the layout the canvas draws: the pair before it,
-/// or at the start of a line the space before the character after it.
+/// or at the start of a line the space before the character after it. While a field's gesture previews, the pair is the
+/// one [`set_kerning`] sets, in the frame the preview moved it to.
 fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
-    let (id, a, b) = text_editing(app)?;
+    let state = app.session.active()?;
+    let range_doc = field_range_doc(app, state);
+    let (id, a, b) = editing_in(app, range_doc)?;
     if a != b {
         return None;
     }
-    let NodeKind::Text(t) = &app.session.active()?.doc.node(id)?.kind else { return None };
-    let text = t.plain_text();
-    let (target, before) = vectorcraft_text::edit::caret_kerning_target(&text, a)?;
-    let start = target.start;
+    let NodeKind::Text(edited) = &range_doc.node(id)?.kind else { return None };
+    let (target, before) = vectorcraft_text::edit::caret_kerning_target(&edited.plain_text(), a)?;
+    let (id, start, a) = shown_pieces(state, (id, target.start, target.end)).first().copied()?;
+    let NodeKind::Text(t) = &character_field_doc(app, state).node(id)?.kind else { return None };
     let style = vectorcraft_text::edit::style_at(&t.runs, start + 1);
     if before {
         return Some((style.kerning_before, false));
@@ -495,7 +519,6 @@ fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
     if let Some(v) = style.kerning {
         return Some((v, false));
     }
-    let state = app.session.active()?;
     let key = (state.uid, state.revision, id, a);
     // PLAN: assumed app.canvas.caret_kerning: Option<((u64, u64, NodeId, usize), f64)> (ty.S18).
     if let Some((cached_key, value)) = app.canvas.caret_kerning
@@ -573,7 +596,20 @@ fn pick_face<'a>(styles: &'a [String], bold: bool, italic: bool, like: &str) -> 
 /// to its regular weight (upright) when it already is bold (italic). No fake bold or slant: a family
 /// without that face is left as it is, and the message says so (#724).
 pub(crate) fn toggle_face(app: &mut VectorcraftApp, face: Face) -> Result<Value, String> {
-    let (s, _) = text_style(app).ok_or("select some type first")?;
+    // A face missing from the text on show leaves the field's preview open for cancellation.
+    if let Some(st) = app.session.active().filter(|st| gesture_base(st).is_some()) {
+        toggled_face(text_style_in(app, st, &st.doc), face)?;
+    }
+    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    text_editing_kept(app)?;
+    let name = toggled_face(text_style(app), face)?;
+    style(app, json!({ "style": name }));
+    Ok(json!({ "style": name }))
+}
+
+/// The face [`toggle_face`] sets on text of `style`, or the message when the family has none.
+fn toggled_face(style: Option<(CharStyle, vectorcraft_doc::ParaStyle)>, face: Face) -> Result<String, String> {
+    let (s, _) = style.ok_or("select some type first")?;
     let styles = vectorcraft_text::FontDb::global().styles(&s.font_family);
     let (bold, _, italic, _) = face_of(&s.font_style);
     let (want_bold, want_italic) = match face {
@@ -589,9 +625,7 @@ pub(crate) fn toggle_face(app: &mut VectorcraftApp, face: Face) -> Result<Value,
         };
         return Err(format!("{} has no {} style", s.font_family, wanted));
     };
-    let name = name.to_string();
-    style(app, json!({ "style": name }));
-    Ok(json!({ "style": name }))
+    Ok(name.to_string())
 }
 
 /// The Character panel fields that the Highlight Font Name, Highlight Font Size (Type › Size ›
@@ -686,13 +720,213 @@ pub(crate) fn range_style(app: &mut VectorcraftApp, p: Value) {
         q["start"] = json!(a);
         q["end"] = json!(b);
     }
-    app.run("text.setRangeStyle", q).ok();
+    run_on_text(app, "text.setRangeStyle", q).ok();
+}
+
+// ---------- gestures over threaded type ----------
+
+/// The undo step of a field's gesture over threaded type, named as the text commands name theirs.
+const GESTURE_LABEL: &str = "Character";
+
+/// Applies one event of a field that sets the type, through `apply`, which runs a value's command with [`run_on_text`].
+/// A gesture is one undo step ([`apply_event`]). A value can move characters of threaded type from one frame to another,
+/// and the Type tool's range names bytes of its own frame. So while the Type tool edits one frame of a threaded story,
+/// each value of a gesture is a preview on the text the gesture began with, and the release runs the last value's
+/// command on that text. A change to the Type tool's target keeps the preview as its own undo step. A target change
+/// or a closed interaction stops later values and leaves typing open. A cancel ends only a preview the gesture owns.
+pub(crate) fn apply_text_event<V: Clone>(app: &mut VectorcraftApp, event: &EditEvent<V>, apply: impl Fn(&mut VectorcraftApp, &V)) {
+    if let EditEvent::Begin { id, .. } = event
+        && !app.settled_previews.contains(id)
+    {
+        settle_other_preview(app, Some(id));
+    }
+    let id = event.id().filter(|id| {
+        !app.settled_previews.contains(id) && (app.edit_previews.contains_key(id) || (!app.edit_scopes.contains_key(id) && edits_threaded_frame(app)))
+    });
+    let Some(id) = id else { return apply_event(app, event, &EditPath::Scope, &mut |app, value, _| apply(app, value)) };
+    let retargeted = matches!(event, EditEvent::Update { .. } | EditEvent::Commit { .. })
+        && app.edit_previews.get(&id).is_some_and(|open| crate::edits::is_open(open, app) && !open.matches_text_target(app));
+    if retargeted {
+        settle_open_preview(app, id);
+        app.settled_previews.insert(id);
+    }
+    if retargeted || app.edit_previews.get(&id).is_some_and(|open| !crate::edits::is_open(open, app)) {
+        if matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. }) {
+            app.edit_previews.remove(&id);
+            app.settled_previews.remove(&id);
+        }
+        if matches!(event, EditEvent::Commit { .. }) {
+            app.canvas.committed_preview = false;
+        }
+        return;
+    }
+    // Typing in progress is kept as its own undo step: the value previews on the text it leaves.
+    if matches!(event, EditEvent::Update { .. } | EditEvent::Commit { .. }) {
+        end_typing(app);
+    }
+    let owned = removed_preview_may_commit(app, id);
+    if matches!(event, EditEvent::Cancel { .. }) && !owned {
+        app.edit_previews.remove(&id);
+        app.settled_previews.remove(&id);
+        return;
+    }
+    apply_event(app, event, &EditPath::Preview, &mut |app, value, phase| match phase {
+        Live::Dragging => {
+            if let Err(e) = begin_gesture_preview(app) {
+                app.status(e);
+                return;
+            }
+            app.text_preview = true;
+            apply(app, value);
+            app.text_preview = false;
+        }
+        Live::Released => {
+            // A press on the canvas can also keep a preview the gesture joins without recording it.
+            if std::mem::take(&mut app.canvas.committed_preview) {
+                return;
+            }
+            if owned {
+                end_preview(app, CancelReason::Dismissed);
+            } else {
+                font_menu::cancel_preview(app);
+            }
+            apply(app, value);
+        }
+    });
+}
+
+/// Whether a field can preview edits to one frame of a threaded story. It can do so with no open interaction,
+/// during typing or a field's gesture, or during a font picker hover that the gesture dismisses.
+fn edits_threaded_frame(app: &VectorcraftApp) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    (st.interaction.as_ref().is_none_or(|it| it.label == "Typing") || gesture_base(st).is_some() || font_menu::owns_preview(app))
+        && text_story(app).is_none()
+        && text_editing(app).is_some_and(|(id, ..)| st.doc.story_of(id).len() >= 2)
+}
+
+/// Opens the interaction a gesture previews on ([`gesture_base`]). A command from outside the gesture runs as its own
+/// undo step under it, as it does under a dialog's preview.
+fn begin_gesture_preview(app: &mut VectorcraftApp) -> Result<(), String> {
+    font_menu::cancel_preview(app);
+    app.begin_interaction(GESTURE_LABEL)?;
+    if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
+        it.label = GESTURE_LABEL.into();
+        it.dialog = true;
+        it.dialog_preview = false;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+    }
+    Ok(())
+}
+
+/// The document the gesture in progress previews on ([`apply_text_event`]).
+fn gesture_base(st: &DocState) -> Option<&Arc<vectorcraft_doc::Document>> {
+    st.interaction.as_ref().filter(|it| it.label == GESTURE_LABEL && it.dialog && !it.dialog_preview).map(|it| &it.doc)
+}
+
+/// The document a command on the Type tool's text changes: the one a field's gesture previews on, whose frames can hold
+/// other characters than they show, else the document.
+pub(crate) fn edited_doc(st: &DocState) -> &Arc<vectorcraft_doc::Document> {
+    gesture_base(st).unwrap_or(&st.doc)
+}
+
+/// Runs `cmd` with `params` on the text the Type tool edits: as the preview of the gesture whose value
+/// [`apply_text_event`] applies, else as a command, whose result it returns.
+pub(crate) fn run_on_text(app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<Value, String> {
+    if std::mem::take(&mut app.text_preview) {
+        return super::try_live_run(app, GESTURE_LABEL, cmd, params, Live::Dragging).map(|()| Value::Null);
+    }
+    app.run(cmd, params)
+}
+
+/// The length of the text of frame `id`, in bytes.
+fn frame_len(doc: &vectorcraft_doc::Document, id: NodeId) -> usize {
+    match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => vectorcraft_text::edit::runs_len(&t.runs),
+        _ => 0,
+    }
+}
+
+/// Where document `to` holds the characters that `range` (a frame and bytes of its text) covers in document `from`,
+/// whose story reads the same and flows through its frames differently: the bytes of each frame, in thread order.
+fn reflowed(from: &vectorcraft_doc::Document, to: &vectorcraft_doc::Document, range: (NodeId, usize, usize)) -> Vec<(NodeId, usize, usize)> {
+    let (id, a, b) = range;
+    let story = from.story_of(id);
+    let before: usize = story.iter().take_while(|&&frame| frame != id).map(|&frame| frame_len(from, frame)).sum();
+    let (start, end) = (before + a, before + b);
+    let (mut pieces, mut at) = (Vec::new(), 0);
+    for frame in story {
+        let next = at + frame_len(to, frame);
+        if start.max(at) < end.min(next) {
+            pieces.push((frame, start.max(at) - at, end.min(next) - at));
+        }
+        if next >= end {
+            break;
+        }
+        at = next;
+    }
+    pieces
+}
+
+/// [`reflowed`] `range` of [`edited_doc`] in the document on show.
+fn shown_pieces(st: &DocState, range: (NodeId, usize, usize)) -> Vec<(NodeId, usize, usize)> {
+    gesture_base(st).filter(|base| !Arc::ptr_eq(base, &st.doc)).map_or_else(|| vec![range], |base| reflowed(base, &st.doc, range))
+}
+
+/// The characters whose style the panels show while the Type tool edits text, as frames and bytes of the document on
+/// show: the editing `range`, or the characters it covers where a gesture's preview moved them. At a caret the preview gives
+/// the character whose style the caret takes.
+fn shown_characters(st: &DocState, (id, a, b): (NodeId, usize, usize)) -> Vec<(NodeId, usize, usize)> {
+    let moved = gesture_base(st).and_then(|base| {
+        let range = if b > a {
+            (id, a, b)
+        } else {
+            let NodeKind::Text(t) = &base.node(id)?.kind else { return None };
+            let text = t.plain_text();
+            if a == 0 { (id, 0, vectorcraft_text::edit::next_char(&text, 0)) } else { (id, vectorcraft_text::edit::prev_char(&text, a), a) }
+        };
+        Some(shown_pieces(st, range)).filter(|pieces| !pieces.is_empty())
+    });
+    moved.unwrap_or_else(|| vec![(id, a, b)])
+}
+
+/// The paragraphs the Paragraph panel shows while the Type tool edits text, as frames and bytes of the document on show
+/// that touch them ([`vectorcraft_doc::TextObject::paragraphs_in`]): [`text_editing`], or where a gesture's preview moved
+/// them.
+pub(crate) fn shown_paragraphs(app: &VectorcraftApp) -> Option<Vec<(NodeId, usize, usize)>> {
+    let st = app.session.active()?;
+    let (id, a, b) = text_editing(app)?;
+    let Some(base) = gesture_base(st).filter(|base| !Arc::ptr_eq(base, &st.doc)) else { return Some(vec![(id, a, b)]) };
+    // Map the byte at the range's end to include its paragraph, even when it starts in the next frame.
+    let mut pieces = reflowed(base, &st.doc, (id, a, b + 1));
+    let mapped: usize = pieces.iter().map(|&(_, start, end)| end - start).sum();
+    if let Some((last, rest)) = pieces.split_last_mut() {
+        // Each piece ends at its last included byte. At the story's end, keep the final caret position.
+        for piece in rest {
+            piece.2 -= 1;
+        }
+        if mapped == b + 1 - a {
+            last.2 -= 1;
+        }
+    } else {
+        // The caret is at the end of the story.
+        let last = st.doc.story_of(id).last().copied().unwrap_or(id);
+        let len = frame_len(&st.doc, last);
+        pieces.push((last, len, len));
+    }
+    Some(pieces)
 }
 
 // ---------- Type tool editing glue (selection, clipboard, keys) ----------
 
-/// The text object the Type tool is editing and its selection (clamped to the text).
+/// The text object the Type tool is editing and its selection, clamped to the text a command on it changes
+/// ([`edited_doc`]).
 pub(crate) fn text_editing(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    editing_in(app, edited_doc(app.session.active()?))
+}
+
+/// The Type tool's selection clamped to the text on show, including the field preview.
+pub(crate) fn text_editing_shown(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
     editing_in(app, &app.session.active()?.doc)
 }
 
@@ -707,12 +941,22 @@ pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, 
 /// preview edits, so the document is read while it lasts; a caller begins its preview's interaction
 /// first, which keeps the typing in the document, Real-time Drawing off included.
 pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
-    let st = app.session.active()?;
-    Some(st.interaction.as_ref().filter(|it| it.label != "Typing").map_or(&*st.doc, |it| &*it.doc))
+    Some(preview_base_with_selection(app.session.active()?).0)
+}
+
+/// The document and object selection from the same preview baseline.
+pub(super) fn preview_base_with_selection(st: &DocState) -> (&Document, &Selection) {
+    match st.interaction.as_ref().filter(|it| it.label != "Typing") {
+        Some(it) => (&it.doc, &it.selection),
+        None => (&st.doc, &st.selection),
+    }
 }
 
 /// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
-fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(NodeId, usize, usize)> {
+pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId, usize, usize)> {
+    if !app.session.tool_has_text_selection() {
+        return None;
+    }
     let o = app.session.tool_options();
     let id = NodeId(o.get("editing")?.as_u64()?);
     let len = match &doc.node(id)?.kind {
@@ -723,13 +967,34 @@ fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(
     Some((id, g("start"), g("end")))
 }
 
-/// [`text_editing`] after [`end_typing`], for an edit of the text: the selection is read in the
-/// text with the typing applied, which Real-time Drawing off leaves unapplied until then. When the
-/// typing can't be kept, the error (also shown in the status bar), so the edit stops instead of
-/// acting on a selection in the text without the typing.
+/// [`text_editing`] for an edit, after keeping typing and an owned text-field preview as separate undo
+/// steps. A font hover is dismissed. A failure appears in the status bar and stops the edit.
 pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
     try_end_typing(app)?;
+    if app.text_preview {
+        return Ok(text_editing(app));
+    }
+    font_menu::dismiss_preview(app);
+    let gesture = text_field_preview_gesture(app);
+    if gesture.is_some() || app.session.active().and_then(gesture_base).is_some() {
+        let kept = commit_panel_preview(app, gesture).map_err(|e| e.to_string());
+        app.sync_views();
+        match kept {
+            Ok(Some(pick)) => pick.apply(app),
+            Ok(None) => {}
+            Err(e) => {
+                app.status(e.clone());
+                return Err(e);
+            }
+        }
+    }
     Ok(text_editing(app))
+}
+
+/// The Font Family wheel or Tabs X gesture that owns the last write to the open interaction.
+fn text_field_preview_gesture(app: &VectorcraftApp) -> Option<craft::behavior::GestureId> {
+    let is_font = app.session.active()?.interaction.as_ref()?.label == font_menu::PREVIEW_LABEL;
+    if is_font { app.edit_previews.keys().copied().find(|&id| removed_preview_may_commit(app, id)) } else { super::tabs::owned_position_gesture(app) }
 }
 
 /// The frames of the threaded story whose whole text the Type tool has selected after Select All,
@@ -903,7 +1168,10 @@ pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
             }
         }
     }
-    let Ok(Some((id, a, b))) = text_editing_kept(app) else { return false };
+    if try_end_typing(app).is_err() {
+        return false;
+    }
+    let Some((id, a, b)) = app.session.active().and_then(|st| editing_in(app, &st.doc)) else { return false };
     let story = text_story(app);
     // An empty selection has nothing to copy, unless the story's text is in the other frames.
     if a == b && (story.is_none() || app.session.active().is_none_or(|st| st.doc.story_text(id).is_empty())) {
@@ -912,6 +1180,9 @@ pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
     // After Select All in threaded text: the whole story.
     let range = story.is_none().then_some(a..b);
     let Some(clip) = app.session.active().and_then(|st| Clipboard::of_type(st, id, range)) else { return false };
+    if cut && text_editing_kept(app).is_err() {
+        return false;
+    }
     app.session.clipboard = clip;
     // The desktop clipboard must own the same styled art as the internal clipboard. An egui
     // plain-text copy would replace its formats, so let the publisher provide both text and
@@ -1029,7 +1300,7 @@ pub(crate) fn axes_cmd(app: &mut VectorcraftApp, axes: Value) {
                 q["start"] = json!(a);
                 q["end"] = json!(b);
             }
-            app.run("text.setRangeStyle", q).ok();
+            run_on_text(app, "text.setRangeStyle", q).ok();
         }
         Ok(None) => {
             let mut p = json!({ "fontAxes": axes });
@@ -1085,13 +1356,19 @@ fn number(v: f32) -> f64 {
 
 /// The unit the type lengths show in.
 pub(crate) fn type_unit(app: &VectorcraftApp) -> DocUnit {
-    doc_unit(app.session.type_unit())
+    input_unit(app, app.session.type_unit())
 }
 
 /// `unit` as the controls' length unit: pixels are points in the document.
 pub(crate) fn doc_unit(unit: vectorcraft_doc::Unit) -> DocUnit {
     // PLAN: assumed canvas::rulers::unit_kind(Unit) -> UnitKind (canvas-w15).
     DocUnit::new(crate::canvas::rulers::unit_kind(unit), 72.0)
+}
+
+/// Apply the picas bare-number preference without changing the displayed unit.
+fn input_unit(app: &VectorcraftApp, unit: vectorcraft_doc::Unit) -> DocUnit {
+    let unit = doc_unit(unit);
+    if app.session.prefs.numbers_without_units_are_points && unit.kind == UnitKind::Picas { unit.bare_in(UnitKind::Points) } else { unit }
 }
 
 /// How many of `unit` a point is.
@@ -1141,7 +1418,7 @@ fn axis_values(app: &VectorcraftApp) -> (Option<Vec<AxisSetting>>, Vec<[u8; 4]>)
 pub(crate) fn values(app: &mut VectorcraftApp) -> CharacterValues {
     let single = |v: Option<f64>| v.map(|v| v as f32);
     let mode = shared(app, |s| (s.optical_kerning, s.kerning));
-    let at_caret = if text_editing(app).is_some_and(|(_, a, b)| a == b) { caret_kerning(app) } else { None };
+    let at_caret = caret_kerning(app);
     let optical = mode.is_some_and(|(optical, _)| optical);
     let (kerning, auto_kerning) = match at_caret {
         Some((v, true)) => (Some(if optical { Kerning::Optical } else { Kerning::Metrics }), Some(v as f32)),
@@ -1293,7 +1570,15 @@ fn apply_character_event(app: &mut VectorcraftApp, event: EditEvent<CharacterCha
         }
         return;
     }
-    apply_event(app, &event, &EditPath::Scope, &mut |app, change, _| apply(app, change));
+    // Style navigation is local to the list. Only an accepted choice edits the document, even with previews off.
+    let event = match event {
+        EditEvent::Begin { before: Mixed::Same(CharacterChange::Style(_)), .. }
+        | EditEvent::Update { value: CharacterChange::Style(_), .. }
+        | EditEvent::Cancel { before: Some(Mixed::Same(CharacterChange::Style(_))), .. } => return,
+        EditEvent::Commit { before, after: after @ CharacterChange::Style(_), .. } => EditEvent::set(before, after, tl!("Style").into(), None),
+        event => event,
+    };
+    apply_text_event(app, &event, apply);
 }
 
 /// The controls over the selected type, with the row groups `rows`: the Character panel shows
@@ -1323,9 +1608,11 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let mut controls = CharacterControls::new(tl!("Character"), &values, &[], &styles)
         .unit(unit)
+        .leading_unit(input_unit(app, app.session.east_asian_type_unit()))
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
+        .preview_font_choices(app.session.prefs.font_preview)
         .anti_alias_methods(&ANTI_ALIAS_METHODS)
         .edit_target(target);
     if let Some(languages) = &languages {
@@ -1336,24 +1623,36 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let out = controls.show(ui);
     hold.store(app, &before);
-    let CharacterControlsOutput { picker, preview_family, preview_style, edits, .. } = out;
+    let CharacterControlsOutput { picker, preview_family, preview_style, size_picker, preview_size, style_picker, preview_face_style, edits, .. } =
+        out;
     if let Some(owner) = picker {
         font_menu::apply_preview(app, owner, preview_family, preview_style.as_deref());
+    }
+    if let Some(owner) = size_picker {
+        font_menu::apply_style_preview(app, owner, preview_size.map(|size| json!({"size": number(size)})));
+    }
+    if let Some(owner) = style_picker {
+        font_menu::apply_style_preview(app, owner, preview_face_style.map(|style| json!({"style": style})));
     }
     for event in edits {
         apply_character_event(app, event);
     }
 }
 
+/// Whether the panel has a text context, including a text-editing caret or text in selected groups.
+pub(crate) fn has_text(app: &VectorcraftApp) -> bool {
+    text_style(app).is_some()
+}
+
 /// Whether [`show`] draws only the empty state: no type is selected and the Snap to Glyph options are hidden.
 pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
-    text_style(app).is_none() && !app.ui.snap_to_glyph_options
+    !has_text(app) && !app.ui.snap_to_glyph_options
 }
 
 /// The Character panel: the controls over the selected type (an empty state without any), then the
 /// Snap to Glyph options while they are shown, which need no type.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if text_style(app).is_none() {
+    if !has_text(app) {
         app.character_focus = None;
         super::empty_state(ui, "type", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
     } else {
@@ -1657,9 +1956,10 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
     // The change goes to the whole story ([`format_target`]).
     let whole_story = text_story(app).is_some();
     let editing = text_editing(app).and_then(|(id, a, b)| {
-        let NodeKind::Text(text) = &st.doc.node(id)?.kind else { return None };
+        let doc = edited_doc(st);
+        let NodeKind::Text(text) = &doc.node(id)?.kind else { return None };
         let typing = unapplied_typing(app, st);
-        if typing && st.doc.story_of(id).len() > 1 {
+        if typing && doc.story_of(id).len() > 1 {
             unread = Some((offset("start"), offset("end")));
         }
         let (parts, a, b) = match typing.then(|| preview_parts(st, id)).flatten() {
@@ -1672,9 +1972,9 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
             }
         };
         // The story's text, frame after frame, with the edited frame's text read as above.
-        let story = st.doc.story_of(id);
+        let story = doc.story_of(id);
         let frame_parts = |frame: &NodeId| -> Vec<&[u8]> {
-            match st.doc.node(*frame).map(|node| &node.kind) {
+            match doc.node(*frame).map(|node| &node.kind) {
                 Some(NodeKind::Text(text)) => text.runs.iter().map(|run| run.text.as_bytes()).collect(),
                 _ => Vec::new(),
             }
@@ -1722,7 +2022,7 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
         // another frame of the story keeps the target.
         let first_frame = story.first().copied().unwrap_or(id);
         // Without a typing preview, the story's text changes only with the document.
-        let doc = (!typing).then_some(&st.doc);
+        let doc = (!typing).then_some(doc);
         story_edit_count = story_edits((st.uid, first_frame), doc, &st.history, all, through.unwrap_or(usize::MAX));
         Some((first_frame, first, last))
     });
@@ -1736,7 +2036,8 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
     let target = character_target(app, false);
     let unit = type_unit(app);
-    let lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    let mut lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    lengths.bare = unit.bare;
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
     let presets: Vec<Entry<NumberPick>> = SIZE_PRESETS
@@ -1747,12 +2048,25 @@ fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
         })
         .collect();
     let mut size = shared_effective(app, |s| s.size);
-    let out = NumberField::length(name, Bind::bound(&mut size), lengths).range(0.1..=1296.0).presets(&presets).edit_target(&target).show(ui);
-    apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {
-        if let Some(v) = value {
-            style(app, json!({ "size": v }));
-        }
-    });
+    let out = NumberField::length(name, Bind::bound(&mut size), lengths)
+        .range(0.1..=1296.0)
+        .presets(&presets)
+        .preview_presets(app.session.prefs.font_preview)
+        .edit_target(&target)
+        .show(ui);
+    let preview = match out.preset_preview {
+        Preview::Shows(NumberPick::Number(size)) => Preview::Shows(json!({"size": size})),
+        Preview::Ended | Preview::Shows(_) => Preview::Ended,
+        _ => Preview::Unchanged,
+    };
+    font_menu::apply_style_preview(app, out.edit.response.id, preview);
+    for event in out.edit.events.iter() {
+        apply_text_event(app, event, |app, value| {
+            if let Some(v) = value {
+                style(app, json!({ "size": v }));
+            }
+        });
+    }
 }
 
 /// The Control bar's type controls while type is selected or edited: the Character link (the
@@ -1764,7 +2078,9 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     }
     Divider::vertical().show(ui);
     let link = crate::panels::option_link(tl!("Character:")).show(ui).response;
-    Popover::new(tl!("Character options"), Bind::kept()).overlay(|overlay| overlay.opened_by(&link, Trigger::Click)).show(ui, |ui, _| show(app, ui));
+    Popover::new(tl!("Character options"), Bind::kept())
+        .overlay(|overlay| overlay.opened_by(&link, Trigger::Click))
+        .show(ui, |ui, _| super::popup_view::show(app, ui, show));
     Row::new().show(ui, |ui, _| {
         font_menu::font_fields(app, ui);
         size_field(app, ui, tl!("Font Size"));
@@ -2014,6 +2330,7 @@ fn run_action(app: &mut VectorcraftApp, action: &str, params: &Value) -> Result<
             if !TOGGLES.iter().any(|(k, _)| *k == key) {
                 return Err(format!("unknown character attribute {key}"));
             }
+            text_editing_kept(app)?;
             let on = !toggled(app, key);
             format(app, json!({ key: on }));
             Ok(json!(on))
@@ -2045,7 +2362,7 @@ fn run_action(app: &mut VectorcraftApp, action: &str, params: &Value) -> Result<
             Ok(json!(on))
         }
         "reset" => {
-            reset_panel(app);
+            reset_panel(app)?;
             Ok(Value::Null)
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -2079,11 +2396,10 @@ fn fractional_widths_on(app: &VectorcraftApp) -> bool {
 /// Kashidas on, the Default digits, Adjust Horizontal and Vertical Diacritic Position 0 and the Em Box
 /// font height reference, whether or not Show East Asian
 /// Options, Show Indic Options and Show Font Height Options are on. Area type with Dynamic Text
-/// (Block) on keeps its frame's Line Gap. Inside an undo group that is already open, the reset is
-/// part of that group's step.
-fn reset_panel(app: &mut VectorcraftApp) {
-    // Typing in progress stays an undo step of its own.
-    end_typing(app);
+/// (Block) on keeps its frame's Line Gap. Keep typing and the active text-field edit before grouping the
+/// reset. Inside an undo group that is already open, the reset is part of that group's step.
+fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
+    text_editing_kept(app)?;
     let open = app.session.active().is_some_and(|st| st.undo_group.is_some());
     if !open {
         app.session.begin_named_undo_group(Some("Reset Panel".into()));
@@ -2111,6 +2427,7 @@ fn reset_panel(app: &mut VectorcraftApp) {
     if !open && let Some(st) = app.session.active_mut() {
         st.undo_group = None;
     }
+    Ok(())
 }
 
 #[cfg(test)]

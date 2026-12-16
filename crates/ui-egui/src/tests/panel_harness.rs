@@ -54,6 +54,8 @@ const VALUED: [Role; 7] =
 pub(crate) struct Panel {
     fixture: Fixture,
     app: Rc<RefCell<VectorcraftApp>>,
+    /// The announcements the frames made since the last [`Panel::take_said`], in order.
+    said: Vec<String>,
 }
 
 impl Panel {
@@ -74,7 +76,7 @@ impl Panel {
         }
         // The fixture's context is the app's window, as a host's is.
         app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
-        let mut panel = Panel { fixture, app };
+        let mut panel = Panel { fixture, app, said: Vec::new() };
         panel.frame();
         panel.frame();
         panel
@@ -98,6 +100,7 @@ impl Panel {
     /// One frame with `events`, its input taken from the app first.
     pub(crate) fn frame_with(&mut self, events: Vec<Event>) {
         self.take_input();
+        crate::panels::properties::note_routed_text_input(self.fixture.ctx(), egui::ViewportId::ROOT, &events);
         self.fixture.frame(events);
         self.take_input();
     }
@@ -105,7 +108,9 @@ impl Panel {
     /// The app's frame input for the next frame, given as the hosts give it: the commands the frames since the last
     /// call fired run first.
     fn take_input(&mut self) {
-        let input = self.app.borrow_mut().frame_input(take_output(self.fixture.ctx()));
+        let mut out = take_output(self.fixture.ctx());
+        self.said.append(&mut out.announcements);
+        let input = self.app.borrow_mut().frame_input(out);
         self.fixture.root(input.root).commands(input.commands);
         if let Some(host) = input.host {
             self.fixture.host(host);
@@ -459,6 +464,13 @@ impl Panel {
         self.secondary_click_at(at);
     }
 
+    /// Right-clicks the control of `role` named `name`, where nodes of other roles share the name.
+    pub(crate) fn secondary_click_role(&mut self, name: &str, role: craft::ui::contract::Role) {
+        self.frame();
+        let at = self.aim(name, self.look_role(name, role)).center();
+        self.secondary_click_at(at);
+    }
+
     fn look_nth(&self, role: craft::ui::contract::Role, index: usize) -> Target {
         self.fixture.by_role(role).into_iter().nth(index).unwrap_or_else(|| panic!("no {role:?} at {index} in {:?}", self.names()))
     }
@@ -486,16 +498,36 @@ impl Panel {
         self.fixture.by_label(name).is_some()
     }
 
+    /// The latest frame's status text. It joins the frame's announcements to those of the last quarter second.
+    pub(crate) fn statuses(&self) -> Vec<String> {
+        let tree = self.fixture.tree();
+        let status = |key| (tree.role_of(key) == Some(Role::STATUS)).then(|| tree.name_of(key).unwrap_or_default().to_string());
+        tree.keys().into_iter().filter_map(status).collect()
+    }
+
     /// Whether the latest frame has a status announcement with this text.
     pub(crate) fn announces(&self, text: &str) -> bool {
         let tree = self.fixture.tree();
         tree.keys().into_iter().any(|key| tree.role_of(key) == Some(Role::STATUS) && tree.name_of(key) == Some(text))
     }
 
+    /// The announcements the frames made since the last call, in order. An announcement counts once, in the frame
+    /// that made it, however long the status node keeps its text.
+    pub(crate) fn take_said(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.said)
+    }
+
     /// Whether the latest frame shows a node of `role` named `name`, where nodes of other roles share the name.
     pub(crate) fn shows_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
         let tree = self.fixture.tree();
         self.fixture.by_role(role).into_iter().any(|t| tree.name_of(t.node) == Some(name))
+    }
+
+    /// Whether a named alert is an assertive live region in the latest accessibility tree.
+    pub(crate) fn shows_assertive_alert(&self, name: &str) -> bool {
+        self.fixture.tree().update().nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Alert && node.label() == Some(name) && node.live() == Some(egui::accesskit::Live::Assertive)
+        })
     }
 
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the
@@ -620,13 +652,17 @@ impl Panel {
 
     /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
     pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        self.find_role_with_value(role, value).unwrap_or_else(|| panic!("no {role:?} with value {value:?}")).rect
+    }
+
+    /// Whether the control of `role` reporting `value` has focus in the latest frame.
+    pub(crate) fn focused_role_with_value(&self, role: Role, value: &str) -> bool {
+        self.find_role_with_value(role, value).is_some_and(|target| self.fixture.tree().focused_key() == target.node)
+    }
+
+    fn find_role_with_value(&self, role: Role, value: &str) -> Option<Target> {
         let tree = self.fixture.tree();
-        self.fixture
-            .by_role(role)
-            .into_iter()
-            .find(|target| tree.value_of(target.node) == Some(value))
-            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
-            .rect
+        self.fixture.by_role(role).into_iter().find(|target| tree.value_of(target.node) == Some(value))
     }
 
     /// The value text of the control named `name`.

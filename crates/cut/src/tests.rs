@@ -33,6 +33,19 @@ fn first_points(paths: &[craft_plotter::Path]) -> Vec<(f64, f64)> {
 }
 
 #[test]
+fn overlapping_roots_collect_each_path_at_its_first_visit() {
+    let left = Arc::new(square(1, 0.0, 0.0, 10.0));
+    let right = Arc::new(square(2, 20.0, 0.0, 10.0));
+    let group = Node::group(NodeId(3), vec![Arc::clone(&left), Arc::clone(&right)]);
+
+    let group_first = collect(&[&group, &right], 0.1).unwrap();
+    assert_eq!(group_first.paths, collect(&[&left, &right], 0.1).unwrap().paths);
+
+    let path_first = collect(&[&right, &group], 0.1).unwrap();
+    assert_eq!(path_first.paths, collect(&[&right, &left], 0.1).unwrap().paths);
+}
+
+#[test]
 fn paths_inside_groups_and_compound_paths_are_collected_and_other_kinds_are_named() {
     let compound = node(
         3,
@@ -364,6 +377,101 @@ fn an_open_path_is_cut_from_its_nearer_end() {
 }
 
 #[test]
+fn overcut_order_keeps_a_fitting_direction() {
+    let corner = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0), (pt(10.0), pt(10.0))], false);
+    let options = Options { overcut_mm: 1.0, limits: Limits { media_length_mm: Some(100.0), ..Limits::default() }, ..Options::default() };
+    // The nearer lower endpoint would overcut above the top edge.
+    let fitted = plan(&[&corner], &options).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (0.0, 0.0)));
+    assert!(fitted.bounds_mm[1] >= 0.0);
+    // With room on every side, the nearer lower endpoint remains available.
+    let away = Options { layout: Layout { position_mm: (2.0, 2.0), ..Layout::default() }, ..options.clone() };
+    let fitted = plan(&[&corner], &away).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (12.0, 12.0)));
+    // Neither direction fits a sheet exactly as wide as the unextended path.
+    let tight = Options { limits: Limits { media_width_mm: Some(10.0), ..options.limits }, ..options };
+    assert!(matches!(plan(&[&corner], &tight), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_order_keeps_a_direction_that_fits_the_device_width() {
+    // The nearer endpoint sends the blade to 100.018 mm at the corner, or 100.025 mm in HP-GL.
+    let corner = poly(1, &[(0.0, 0.0), (pt(99.018), 0.0), (pt(99.018), pt(10.0))], false);
+    let mut options =
+        Options { language: Language::Hpgl, overcut_mm: 1.0, layout: Layout { position_mm: (0.0, 2.0), ..Layout::default() }, ..Options::default() };
+    let roomy = plan(&[&corner], &options).unwrap();
+    assert!(near(roomy.toolpaths[0][0], (0.0, 2.0)));
+
+    // Both directions fit in continuous coordinates, but the reversed cut fits once rounded.
+    options.limits.media_width_mm = Some(100.02);
+    let fitted = plan(&[&corner], &options).unwrap();
+    let written = String::from_utf8(encode(&fitted).unwrap().0).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (99.018, 12.0)));
+    assert!(written.contains("PU3961,0;"), "{written}");
+
+    options.limits.media_width_mm = Some(99.02);
+    assert!(matches!(plan(&[&corner], &options).and_then(|p| program(&p)), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_order_checks_mark_boundaries_in_page_coordinates() {
+    let options = Options { overcut_mm: 1.0, ..page_at(100.0, 200.0, MarkSystem::Silhouette) };
+    let marks = options.print_and_cut.unwrap().marks;
+    let top = marks.inside()[1] + 2.0;
+    let right = marks.inside()[2];
+    let corner_at = |right: f64| {
+        poly(
+            1,
+            &[(100.0 + pt(right - 10.0), 200.0 + pt(top)), (100.0 + pt(right), 200.0 + pt(top)), (100.0 + pt(right), 200.0 + pt(top + 10.0))],
+            false,
+        )
+    };
+    // Forward overcut crosses the right boundary; reverse overcut fits above the corner.
+    let fitted = plan(&[&corner_at(right)], &options).unwrap();
+    let (ox, oy) = marks.origin_mm();
+    assert!(near(fitted.toolpaths[0][0], (right - ox, top + 10.0 - oy)), "{:?}", fitted.toolpaths);
+    // Away from the boundary, the closer forward direction is available again.
+    let fitted = plan(&[&corner_at(right - 2.0)], &options).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (right - 12.0 - ox, top - oy)));
+    assert!(matches!(plan(&[&corner_at(right + 1.0)], &options), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_order_keeps_fitting_directions_after_the_pick_limit() {
+    let path = vec![(10.0, 10.0), (10.0, 0.0), (0.0, 0.0)];
+    let fits = |p: &craft_plotter::Path| {
+        let cut = craft_plotter::overcut_path(p, 1.0);
+        craft_plotter::find_bbox(&[cut]).is_some_and(|(y0, x0, y1, x1)| check_media(&[x0, y0, x1, y1], &Limits::default()).is_ok())
+    };
+    let (paths, warning) = order::order_fitting(vec![path; 400], (0.0, 0.0), fits);
+    assert_eq!(warning, Some(order::UNSORTED));
+    assert_eq!(paths.len(), 400);
+    assert!(paths.iter().all(fits));
+}
+
+#[test]
+fn hpgl_cuts_the_path_nearest_its_opening_position_first() {
+    let top = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0)], false);
+    let bottom = poly(2, &[(0.0, pt(90.0)), (pt(10.0), pt(90.0))], false);
+    let starts_nearer = |plan: &Plan, language| {
+        let [origin, first] = plan.opening_move(language).unwrap();
+        let [_, other] = plan.toolpaths.as_slice() else { panic!("expected two paths: {:?}", plan.toolpaths) };
+        let other_distance = dist(origin, *other.first().unwrap()).min(dist(origin, *other.last().unwrap()));
+        assert!(dist(origin, first) < other_distance, "{language:?} {origin:?} {first:?} {other:?}");
+    };
+    for media_length_mm in [Some(100.0), None] {
+        let options = Options {
+            language: Language::Hpgl,
+            layout: Layout { position_mm: (0.0, 5.0), ..Layout::default() },
+            limits: Limits { media_length_mm, ..Limits::default() },
+            ..Options::default()
+        };
+        starts_nearer(&plan(&[&top, &bottom], &options).unwrap(), Language::Hpgl);
+        starts_nearer(&plan(&[&top, &bottom], &Options { language: Language::Gpgl, ..options }).unwrap(), Language::Gpgl);
+    }
+}
+
+#[test]
 fn curves_are_flattened_within_the_tolerance_on_the_media() {
     // A circle of 72 pt radius (25.4 mm), cut at twice its size: 50.8 mm on the media.
     let circle = path_node(1, shapes::ellipse(Rect::new(0.0, 0.0, 144.0, 144.0)));
@@ -433,7 +541,7 @@ fn past_the_work_limit_paths_keep_their_order_and_inner_paths_still_come_first()
     paths.push(vec![(10.0, 10.0), (35.0, 10.0), (35.0, 35.0), (10.0, 35.0), (10.0, 10.0)]);
     // A ring around the far square, painted before it: both still wait when the picks run out.
     paths.insert(0, vec![(4007.0, 10.0), (4030.0, 10.0), (4030.0, 35.0), (4007.0, 35.0), (4007.0, 10.0)]);
-    let (ordered, warning) = order(paths.clone());
+    let (ordered, warning) = order(paths.clone(), (0.0, 0.0));
     assert_eq!(warning, Some(order::UNSORTED));
     assert_eq!(ordered.len(), paths.len());
     let at = |start: (f64, f64)| ordered.iter().position(|p| p[0] == start).unwrap();
@@ -583,15 +691,15 @@ fn export_writes_the_program_in_each_language() {
     assert_eq!(encoded(&plan, Language::Hpgl).0, b"IN;\nSP1;\nPU0,1016;\nPD1016,1016,1016,0;\nPU;\nSP0;\n".to_vec());
     // GP-GL: feed first, 0.1 mm steps, ETX after each command, parked below the cut.
     assert_eq!(encoded(&plan, Language::Gpgl).0, b"M0,0\x03D0,254\x03D254,254\x03M254,0\x03".to_vec());
-    // With the media's length, HP-GL's y is measured up from the media's bottom edge, so the
-    // layout's distance from the top is kept.
+    // With a media length, HP-GL starts from the nearer lower endpoint and measures y up from
+    // the media's bottom edge, so the layout's distance from the top is kept.
     let placed = |y: f64| {
         let limits = Limits { media_length_mm: Some(100.0), ..Limits::default() };
         let options = Options { layout: Layout { position_mm: (0.0, y), ..Layout::default() }, limits, ..Options::default() };
         encode(&super::plan(&[&corner], &options).unwrap()).unwrap().0
     };
-    assert_eq!(placed(10.0), b"IN;\nSP1;\nPU0,3600;\nPD1016,3600,1016,2584;\nPU;\nSP0;\n".to_vec());
-    assert_eq!(placed(20.0), b"IN;\nSP1;\nPU0,3200;\nPD1016,3200,1016,2184;\nPU;\nSP0;\n".to_vec());
+    assert_eq!(placed(10.0), b"IN;\nSP1;\nPU1016,2584;\nPD1016,3600,0,3600;\nPU;\nSP0;\n".to_vec());
+    assert_eq!(placed(20.0), b"IN;\nSP1;\nPU1016,2184;\nPD1016,3200,0,3200;\nPU;\nSP0;\n".to_vec());
 }
 
 #[test]
@@ -599,18 +707,18 @@ fn dmpl_export_measures_y_up_from_the_bottom_edge_hpgl_uses() {
     // 25.4 mm right, then 25.4 mm down.
     let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
     let plan = plan(&[&corner], &Options::default()).unwrap();
-    // 0.001 in steps, y up from the cut's bottom edge, then back to the origin.
-    assert_eq!(encoded(&plan, Language::Dmpl).0, b";:\nEC1\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
-    // With the media's length, y is measured up from the media's bottom edge, as in HP-GL, so the
-    // layout's distance from the top is kept: 100 - 10 = 90 mm and 100 - 35.4 = 64.6 mm.
+    // Absolute coordinates in 0.001 in steps, y up from the cut's bottom edge.
+    assert_eq!(encoded(&plan, Language::Dmpl).0, b";:\nEC1\nA\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
+    // With the media's length, the cut starts at the nearer lower endpoint. The y coordinates
+    // measure up from the same bottom edge HP-GL uses, keeping the layout's distance from the top.
     let placed = |y: f64| {
         let limits = Limits { media_length_mm: Some(100.0), ..Limits::default() };
         let layout = Layout { position_mm: (0.0, y), ..Layout::default() };
         let options = Options { layout, limits, language: Language::Dmpl, ..Options::default() };
         String::from_utf8(encode(&super::plan(&[&corner], &options).unwrap()).unwrap().0).unwrap()
     };
-    assert_eq!(placed(10.0), ";:\nEC1\nU0,3543\nD1000,3543,1000,2543\nU0,0\n@\n");
-    assert_eq!(placed(20.0), ";:\nEC1\nU0,3150\nD1000,3150,1000,2150\nU0,0\n@\n");
+    assert_eq!(placed(10.0), ";:\nEC1\nA\nU1000,2543\nD1000,3543,0,3543\nU0,0\n@\n");
+    assert_eq!(placed(20.0), ";:\nEC1\nA\nU1000,2150\nD1000,3150,0,3150\nU0,0\n@\n");
 }
 
 #[test]
@@ -633,6 +741,29 @@ fn dmpl_travel_starts_and_ends_at_the_bottom_left_origin() {
     assert!(closing > 0.0);
     assert!((plan.travel_length_in(Language::Dmpl) - plan.travel_length_in(Language::Hpgl) - closing).abs() < 1e-9);
     assert!((plan.estimated_seconds(10.0, Language::Dmpl) - plan.estimated_seconds(10.0, Language::Hpgl) - closing / 10.0).abs() < 1e-9);
+}
+
+#[test]
+fn dmpl_orders_paths_from_the_origin_shown_in_the_preview() {
+    // Three one-millimeter cuts, with the upper two separated across the roll.
+    let [upper, lower, far] = [(10.0, 10.0), (10.0, 90.0), (90.0, 30.0)].map(|(x, y)| {
+        let (x, y) = (x - 10.0, y - 10.0);
+        [(x / MM_PER_PT, y / MM_PER_PT), ((x + 1.0) / MM_PER_PT, y / MM_PER_PT)]
+    });
+    let paths = [poly(1, &upper, false), poly(2, &lower, false), poly(3, &far, false)];
+    let nodes = paths.each_ref();
+    let machine = machine("generic-dmpl").unwrap();
+    let layout = Layout { position_mm: (10.0, 10.0), ..Layout::default() };
+    for media_length_mm in [Some(100.0), None] {
+        let limits = Limits { media_width_mm: Some(100.0), media_length_mm, ..Limits::default() };
+        let options = Options { machine: Some(machine), language: Language::Dmpl, layout, limits, ..Options::default() };
+        let plan = plan(&nodes, &options).unwrap();
+        let [origin, first] = plan.opening_move(Language::Dmpl).unwrap();
+        let upper_first = [(origin, (10.0, 10.0)), ((11.0, 10.0), (11.0, 90.0)), ((10.0, 90.0), (90.0, 30.0)), ((91.0, 30.0), origin)];
+        let upper_first_travel = upper_first.iter().map(|&(a, b)| dist(a, b)).sum::<f64>();
+        assert!(near(first, (10.0, 90.0)), "the opening move reaches the nearest cut: {origin:?} to {first:?}");
+        assert!(plan.travel_length_in(Language::Dmpl) < upper_first_travel, "starting at the opening point shortens the full trip");
+    }
 }
 
 #[test]
@@ -673,6 +804,23 @@ fn hpgl_leaves_out_the_job_origin_offsets() {
     assert_eq!(plain, b"IN;\nSP1;\nPU0,4000;\nPD1016,4000;\nPU;\nSP0;\n".to_vec());
     (plan.job.origin_right_mm, plan.job.origin_down_mm) = (10.0, 3.0);
     assert_eq!(encoded(&plan, Language::Hpgl).0, plain);
+}
+
+#[test]
+fn hpgl_writes_only_requested_tool_settings_before_cutting() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let transcript = |tooling| {
+        let options = Options { tooling, ..Options::default() };
+        program(&plan(&[&line], &options).unwrap()).unwrap().0.transcript()
+    };
+    let set = transcript(Tooling { speed: Some(20), force: Some(80), blade_offset_mm: Some(0.9), ..Tooling::default() });
+    let select = set.iter().position(|line| line == "SP1;").unwrap();
+    let first_move = set.iter().position(|line| line.starts_with("PU")).unwrap();
+    assert_eq!(set.get(select + 1..first_move).unwrap(), ["VS20;", "FS80;", "FC36,0;"]);
+
+    let plain = transcript(Tooling::default());
+    assert!(plain.iter().any(|line| line.starts_with("PD")), "{plain:?}");
+    assert!(!plain.iter().any(|line| ["VS", "FS", "FC"].into_iter().any(|prefix| line.starts_with(prefix))), "{plain:?}");
 }
 
 /// `plan` encoded in `language`.
@@ -761,9 +909,11 @@ fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
     assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { tool: Tool::AutoBlade, ..blade })));
     // Punch needs the second carriage; a job uses tool holder 1.
     assert!(refused(with("silhouette-cameo-4", cameo, Tooling { tool: Tool::Punch, ..blade })));
-    // HP-GL and DMPL set no speed.
+    // The generic HP-GL profile leaves speed on the panel. A machine with a speed range
+    // accepts values in that range. DMPL jobs cannot set speed.
     assert!(refused(with("generic-hpgl", Language::Hpgl, Tooling { speed: Some(5), ..blade })));
-    assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(5), ..blade })));
+    assert!(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(5), ..blade }).is_ok());
+    assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(256), ..blade })));
     assert!(with("generic-dmpl", Language::Dmpl, blade).is_ok());
     assert!(refused(with("generic-dmpl", Language::Dmpl, Tooling { speed: Some(5), ..blade })));
     assert!(refused(plan(&[&sq], &Options { language: Language::Dmpl, tooling: Tooling { speed: Some(5), ..blade }, ..Options::default() })));
@@ -790,6 +940,33 @@ fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
     assert!(matches!(plan(&[&sq], &wide), Err(Error::PastLimits(_))));
     let narrow = Options { limits: Limits { media_width_mm: Some(200.0), ..Limits::default() }, ..wide };
     assert_eq!(plan(&[&sq], &narrow).unwrap().media_width_mm, Some(200.0));
+}
+
+#[test]
+fn summa_s2_cut_files_distinguish_loaded_media_and_cutting_widths() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    for (id, cut_width, load_width) in
+        [("summa-s2-75", 742.0, 840.0), ("summa-s2-120", 1200.0, 1300.0), ("summa-s2-140", 1350.0, 1450.0), ("summa-s2-160", 1580.0, 1680.0)]
+    {
+        let profile = machine(id).expect("the Summa model is available for DMPL file export");
+        assert_eq!(profile.default_language(), Language::Dmpl);
+        assert_eq!(profile.file_extension, Some("dmp"));
+        assert_eq!((profile.usb, profile.verified), (None, false));
+        let options = Options {
+            language: profile.default_language(),
+            machine: Some(profile),
+            limits: Limits { media_width_mm: Some(load_width), ..Limits::default() },
+            ..Options::default()
+        };
+        let laid = plan(&[&line], &options).unwrap();
+        assert_eq!((laid.media_width_mm, laid.cut_width_mm, laid.media_length_mm), (Some(load_width), Some(cut_width), None));
+        assert_eq!(encoded(&laid, Language::Dmpl).0, b";:\nEC1\nA\nU0,0\nD1000,0\nU0,0\n@\n".to_vec());
+
+        let too_wide = poly(2, &[(0.0, 0.0), ((cut_width + 1.0) / MM_PER_PT, 0.0)], false);
+        assert!(matches!(plan(&[&too_wide], &options), Err(Error::PastLimits(message)) if message.contains("the machine cuts across")));
+        let oversized_roll = Options { limits: Limits { media_width_mm: Some(load_width + 1.0), ..Limits::default() }, ..options };
+        assert!(matches!(plan(&[&line], &oversized_roll), Err(Error::PastLimits(message)) if message.contains("takes")));
+    }
 }
 
 #[test]
@@ -1194,6 +1371,40 @@ fn a_gpgl_force_past_what_silhouette_takes_is_refused() {
 }
 
 #[test]
+fn converted_forces_are_checked_against_the_target_generation() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    for generation in [Generation::Legacy, Generation::Cameo3, Generation::Cameo4] {
+        for force in [None, Some(20), Some(48)] {
+            let options = Options { tooling: Tooling { force, ..Tooling::default() }, machine: machine("graphtec-fc9000-100"), ..Options::default() };
+            let mut plan = plan(&[&line], &options).unwrap();
+            plan.language = Language::Silhouette(generation);
+            let result = program(&plan);
+            if force == Some(48) {
+                assert!(matches!(result, Err(Error::Invalid(m)) if m.contains("force 48")), "{generation:?}");
+            } else {
+                let lines = result.unwrap().0.transcript();
+                assert_eq!(lines.iter().any(|l| l.starts_with("FX20")), force.is_some(), "{lines:?}");
+            }
+        }
+    }
+    // A machine-specific range is retained only for the generation it was planned for.
+    let options = Options {
+        language: Language::Silhouette(Generation::Cameo4),
+        tooling: Tooling { tool: Tool::AutoBlade, force: Some(40), ..Tooling::default() },
+        machine: machine("silhouette-cameo-5"),
+        ..Options::default()
+    };
+    let mut plan = plan(&[&line], &options).unwrap();
+    assert!(program(&plan).is_ok());
+    // Changing an operation's force also requires validation, even in the same generation.
+    plan.job.operations[0].settings.force = Some(48);
+    assert!(matches!(program(&plan), Err(Error::Invalid(m)) if m.contains("force 48")));
+    plan.job.operations[0].settings.force = Some(40);
+    plan.language = Language::Silhouette(Generation::Legacy);
+    assert!(matches!(program(&plan), Err(Error::Invalid(m)) if m.contains("force 40")));
+}
+
+#[test]
 fn planning_a_silhouette_force_without_a_machine_checks_the_generation_range() {
     let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
     for generation in [Generation::Legacy, Generation::Cameo3, Generation::Cameo4] {
@@ -1248,7 +1459,7 @@ fn a_graphtec_machine_takes_only_its_own_speeds_forces_accelerations_and_conditi
     assert!(gpgl("graphtec-ce8000-130", Tooling { condition: Some(8), ..t }).is_ok());
     assert!(refused(gpgl("graphtec-ce8000-130", Tooling { condition: Some(0), ..t })));
     assert!(refused(gpgl("graphtec-ce8000-130", Tooling { condition: Some(9), ..t })));
-    // HP-GL sets none of them, and the generic GP-GL machine selects no condition.
+    // HP-GL sets neither conditions nor acceleration, and the generic GP-GL machine selects no condition.
     assert!(refused(with("graphtec-ce8000-130", Language::Hpgl, Tooling { condition: Some(1), ..t })));
     assert!(refused(with("graphtec-ce8000-130", Language::Hpgl, pair(10, 1))));
     assert!(refused(gpgl("generic-gpgl", Tooling { condition: Some(1), ..t })));
@@ -1594,9 +1805,50 @@ fn a_camm_cut_at_the_top_edge_whose_height_rounds_up_still_exports() {
 }
 
 #[test]
-fn camm_refuses_registration_marks() {
+fn camm_refuses_silhouette_registration_marks() {
     let sq = square(1, 100.0, 100.0, 10.0);
     let mut plan = plan(&[&sq], &Options { language: Language::Camm(Camm::Gx24), ..Options::default() }).unwrap();
     plan.marks = Some(Marks::on_page(MarkSystem::Silhouette, 210.0, 297.0, 10.0).unwrap());
     assert!(matches!(program(&plan), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn camm_requests_the_roland_mark_search_before_cutting() {
+    let art = poly(1, &[(pt(50.0), pt(60.0)), (pt(60.0), pt(60.0))], false);
+    for (system, camm, count) in [(MarkSystem::RolandThree, Camm::Gx24, 3), (MarkSystem::RolandFour, Camm::GxPro, 4)] {
+        let options = Options { language: Language::Camm(camm), ..page_at(0.0, 0.0, system) };
+        let planned = plan(&[&art], &options).unwrap();
+        let output = String::from_utf8(encode(&planned).unwrap().0).unwrap();
+        let search = format!("@PJL DO CROPMARK 0,0,7200,10680,{count};\r\n");
+        assert!(output.contains(&format!("{search}@PJL ENTER LANGUAGE = CAMMGL3\r\nIN;\r\n")), "{output:?}");
+        assert!(output.contains("PU1600,9080;\r\nPD2000,9080;"), "{output:?}");
+        assert!(output.ends_with("!PG;\r\n\x1b%-12345X@PJL RESET\r\n@PJL ENTER LANGUAGE = RESET\r\n"), "{output:?}");
+        assert!(planned.warnings.iter().any(|warning| warning == ROLAND_MARKS_UNVERIFIED));
+    }
+}
+
+#[test]
+fn circle_marks_round_trip_and_refuse_invalid_layouts() {
+    for system in [MarkSystem::RolandThree, MarkSystem::RolandFour] {
+        let marks = Marks::on_page(system, 210.0, 297.0, 10.0).unwrap();
+        let mut shapes = marks.marks();
+        shapes.rotate_left(1);
+        assert_eq!(Marks::from_marks(&shapes).unwrap(), marks);
+        assert!(Marks::from_marks(&shapes[..2]).is_err());
+        let mut mixed = shapes.clone();
+        mixed[0] = marks::Mark::Square([10.0, 10.0, 15.0, 15.0]);
+        assert!(Marks::from_marks(&mixed).is_err());
+        for displacement in [1.0, f64::NAN, f64::INFINITY] {
+            let mut changed = shapes.clone();
+            let marks::Mark::Circle((x, y)) = &mut changed[0] else { panic!("circle expected") };
+            if displacement.is_finite() {
+                // Moving the bottom-right circle horizontally can define a valid three-circle width.
+                // Move it vertically to break its alignment with the bottom-left circle instead.
+                *y += displacement;
+            } else {
+                *x += displacement;
+            }
+            assert!(Marks::from_marks(&changed).is_err());
+        }
+    }
 }

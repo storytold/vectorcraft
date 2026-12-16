@@ -526,6 +526,11 @@ fn spawn_labeled(
     Ok(json!({ "background": true, "status": status }))
 }
 
+fn edit_in_progress(app: &VectorcraftApp) -> bool {
+    let session = &app.session;
+    session.in_interaction() || (session.tool_busy() && session.pointer_held())
+}
+
 /// Place the files that are ready (each frame), in the order they were started: a file read
 /// sooner than one started before it waits for that one. Not while a dialog is open, an
 /// interaction is open, or a tool is busy with a drag of its own (the place cursor's) while the
@@ -560,7 +565,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 Err(TryRecvError::Disconnected) => Some(Err("the file stopped being read (please report this bug)".to_string())),
             };
         }
-        if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+        if app.asking_dialog_open() || edit_in_progress(app) {
             let paste = app.placing.pending.first().filter(|p| p.paste && p.ready.as_ref().is_some_and(pastes)).map(|p| format!("{}…", p.label));
             if paste.is_some_and(|label| app.ui.status == label) {
                 app.status(WAITING);
@@ -798,9 +803,11 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 /// made since the paste started keeps the internal clipboard it made.
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
+    // What another app copied replaces the internal clipboard; the formats of the app's last copy then
+    // belong to a Copy or Cut made since the paste started, when there is one.
     let adopted = match paste.pasted {
-        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
-        Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
+        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read).inspect(|_| forget_written_unless(app, kept.is_some())),
+        Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center).inspect(|_| forget_written_unless(app, kept.is_some())),
         Ok(None) => {
             app.session.clipboard = paste.clipboard;
             Ok(())
@@ -856,6 +863,14 @@ fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     }
     if let Some(kept) = kept {
         app.session.clipboard = kept;
+    }
+}
+
+/// After a paste from another app replaced the internal clipboard: the formats of the app's last copy
+/// are dropped, unless `newer_copy` (a Copy or Cut made since the paste started, whose formats they are).
+fn forget_written_unless(app: &mut VectorcraftApp, newer_copy: bool) {
+    if !newer_copy {
+        app.clipboard_publishing.forget_written_formats();
     }
 }
 
@@ -1111,6 +1126,10 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 
 /// The progress window's entry for the first file being read for Place; it can only be cancelled.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
+    // A ready placement waits for the edit. Its modal would block the input that ends the edit.
+    if edit_in_progress(app) {
+        return None;
+    }
     let waiting: Vec<&Pending> = app.placing.pending.iter().filter(|p| !p.paste && !p.hidden).collect();
     let first = *waiting.first()?;
     let more = waiting.len() - 1;

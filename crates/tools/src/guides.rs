@@ -28,7 +28,7 @@ pub(crate) use bitangent::TangentLine;
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
-pub(crate) use snap::{SnapSettings, hold_on_path};
+pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path};
 use targets::Kind;
 pub use targets::Targets;
 #[cfg(test)]
@@ -41,6 +41,7 @@ pub(crate) struct RotationEdges {
     original: Vec<(Point, Point)>,
     selected: NodeId,
     visible: Option<Rect>,
+    trim: u64,
     targets: Option<Targets>,
     /// The original remains a target when Alt rotates a copy.
     copy_targets: Option<Targets>,
@@ -69,7 +70,7 @@ impl RotationEdges {
         if original.is_empty() {
             return None;
         }
-        Some(Self { original, selected: id, visible: None, targets: None, copy_targets: None })
+        Some(Self { original, selected: id, visible: None, trim: vectorcraft_effects::stroke::trim_key(), targets: None, copy_targets: None })
     }
 
     pub(crate) fn overlays(&mut self, cx: &ToolContext, transform: Affine, copy: bool) -> Option<[Overlay; 2]> {
@@ -77,8 +78,10 @@ impl RotationEdges {
             return None;
         }
         let visible = snap::visible(cx);
-        if self.visible != visible {
+        let trim = vectorcraft_effects::stroke::trim_key();
+        if self.visible != visible || self.trim != trim {
             self.visible = visible;
+            self.trim = trim;
             self.targets = None;
             self.copy_targets = None;
         }

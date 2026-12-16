@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -19,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::file_url;
-use super::open::note_recent;
+use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent, other_host_names};
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
     background, dialogs, fileio, json, progress, svg_options,
@@ -780,7 +781,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     };
     let own = target == SaveTarget::InPlace && app.session.active().is_some_and(|st| st.path.as_deref() == Some(path));
     if own {
-        return plan(app, mode, &params).and_then(|plan| write_plan(app, plan, (save_command(mode), params), retry));
+        return plan(app, mode, &params).and_then(|plan| write_plan(app, plan, (save_command(mode), params), retry, false));
     }
     let first = plan(app, mode, &acknowledged(&params))?;
     let answered = path.to_string();
@@ -792,7 +793,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         let folder = Path::new(&answered).parent().map(Path::to_path_buf);
         return ask_again(app, mode, &params, ask, target, retrying, (name, folder));
     }
-    replaces_unasked(app, &answered, &path, move |app, path| finish_picked(app, mode, &params, ask, &path, retrying))
+    replaces_unasked(app, &answered, &path, move |app, path| finish_picked(app, mode, &params, ask, &path, retrying, false))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1391,8 +1392,10 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 ///
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
-/// format). With `ask_options` and no options in `p`,
-/// a format picked that way that has options asks for them before anything is written (SVG
+/// format). On the web, Save without a `path` opens that dialog too when the file name it would
+/// write under is another open document's. It suggests the first unused numbered name and asks
+/// again if another document takes that name before the save runs.
+/// With `ask_options` and no options in `p`, the chosen format can ask for options before writing (SVG
 /// Options, the Save PDF dialog, or the save options dialog: native files on Save As only, `.ai`
 /// files on Save As and Save a Copy), and so does Save As or Save a Copy to a given SVG path.
 /// → `{path, format, warnings…}` once written, or `{pending: <dialog kind>,
@@ -1414,6 +1417,18 @@ pub(super) fn save_suggesting(
     // Writing over the file the document was read from is asked about here, not refused.
     let first = plan(app, mode, &acknowledged(p))?;
     let ask = ask_options && !has_options(p);
+    // On the web, Save asks when another open document uses the destination's file name.
+    let web = is_web(app);
+    let automatic = web && mode == SaveMode::Save && p.get("path").and_then(Value::as_str).is_none();
+    if automatic && let Some(name) = host_file_name(first.path.as_deref().unwrap_or(&first.name)) {
+        let uid = app.session.active().map(|st| st.uid);
+        if host_name_taken(app, &name, uid) {
+            return Ok(suggest_host_name(app, &name, first.format, uid));
+        }
+    }
+    if web && ask_options && first.path.is_none() {
+        return Ok(dialogs::save_options::open(app, mode.command(), first.format, &first.name, true));
+    }
     if let Some(path) = first.path.clone() {
         if let Some(r) = ask_before_losing(app, &path, save_command(mode), p) {
             return Ok(r);
@@ -1423,16 +1438,13 @@ pub(super) fn save_suggesting(
         }
         // Only `path` was asked about: the files written beside it are checked against the file
         // the document was read from when the save writes them.
-        return write_plan(app, plan(app, mode, p)?, (save_command(mode), with_path(p, &path)), None);
-    }
-    if is_web(app) && ask_options {
-        return Ok(dialogs::save_options::open(app, mode.command(), first.format, &first.name, true));
+        return write_plan(app, plan(app, mode, p)?, (save_command(mode), with_path(p, &path)), None, automatic);
     }
     let retrying = suggestion.is_some();
     let name = suggestion.as_ref().map_or_else(|| first.name.clone(), |(name, _)| (*name).to_string());
     // The desktop asks with the save panel; the web downloads under the suggested name.
     #[cfg(not(target_arch = "wasm32"))]
-    if !is_web(app) {
+    if !web {
         let directory = match suggestion {
             _ if mode == SaveMode::Template => fileio::templates_dialog_folder(&app.session.prefs).map(PathBuf::from),
             Some((_, directory)) => directory,
@@ -1446,12 +1458,80 @@ pub(super) fn save_suggesting(
         return start_flow(app, &first, Start { mode, params: p, ask_options, target, retry: None, name, directory, retrying });
     }
     let picked = with_picked_type(&name, &name, None, first.format, mode);
-    finish_picked(app, mode, p, ask_options, &picked, retrying)
+    finish_picked(app, mode, p, ask_options, &picked, retrying, automatic)
+}
+
+/// Opens the web's Save As dialog with the first numbered name after `base` that no other open
+/// document has.
+fn suggest_host_name(app: &mut VectorcraftApp, base: &str, f: &'static Format, uid: Option<u64>) -> Value {
+    let name = available_host_name(app, base, f, uid);
+    dialogs::save_options::open_suggested(app, SaveMode::Save.command(), f, base, &name)
+}
+
+/// Checks a numbered name again after a dialog. Ask for another name if it was taken while
+/// the dialog was open or a format change made it longer than the host's filename limit.
+pub(crate) fn recheck_host_name(app: &mut VectorcraftApp, base: &str, f: &'static Format, path: &str) -> Option<Value> {
+    let uid = app.session.active().map(|st| st.uid);
+    let name = cleaned_host_file_name(path)?;
+    if name.chars().count() > HOST_FILE_NAME_LIMIT || host_name_taken(app, &name, uid) {
+        return Some(suggest_host_name(app, base, f, uid));
+    }
+    None
+}
+
+/// Finishes a save under an automatic suggestion. If a loss warning delays the write, its
+/// confirmation checks the name again. The caller owns the suggestion for any retries.
+pub(crate) fn save_under_host_suggestion(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, base: &str) -> Result<Value, String> {
+    let first = plan(app, mode, &acknowledged(p))?;
+    if let Some(path) = first.path.as_deref() {
+        if let Some(asked) = recheck_host_name(app, base, first.format, path) {
+            return Ok(asked);
+        }
+        if let Some(asked) = ask_before_losing_with(app, path, p, |app, message, detail, params| {
+            let base = base.to_owned();
+            dialogs::confirm::ask_in_document_then(app, message, detail, Box::new(move |app| save_under_host_suggestion(app, mode, &params, &base)));
+        }) {
+            return Ok(asked);
+        }
+        if app.services.host_bridge {
+            remember_view(app);
+            return write_plan(app, plan(app, mode, p)?, (save_command(mode), p.clone()), None, true);
+        }
+    }
+    app.run(save_command(mode), p.clone())
+}
+
+/// Finds the first numbered file name available to this document on the hosting page.
+fn available_host_name(app: &VectorcraftApp, name: &str, format: &Format, uid: Option<u64>) -> String {
+    let stem = fileio::file_stem(name);
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|_| fileio::format_for_name(name).is_some_and(|f| f.id == format.id))
+        .unwrap_or(format.extensions[0]);
+    let mut number = 2_usize;
+    loop {
+        let suffix = format!("-{number}.{extension}");
+        let stem: String = stem.chars().take(HOST_FILE_NAME_LIMIT.saturating_sub(suffix.chars().count())).collect();
+        let candidate = format!("{stem}{suffix}");
+        if !host_name_taken(app, &candidate, uid) {
+            return candidate;
+        }
+        number += 1;
+    }
 }
 
 /// The rest of a save to the path the save panel's answer was made into: the options dialog of
 /// the picked format, or the write.
-fn finish_picked(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bool, picked: &str, retrying: bool) -> Result<Value, String> {
+fn finish_picked(
+    app: &mut VectorcraftApp,
+    mode: SaveMode,
+    p: &Value,
+    ask_options: bool,
+    picked: &str,
+    retrying: bool,
+    automatic: bool,
+) -> Result<Value, String> {
     let first = plan(app, mode, &acknowledged(p))?;
     let ask = ask_options && !has_options(p);
     // Only the read-only retry carries options for the original format through Save As.
@@ -1467,15 +1547,29 @@ fn finish_picked(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_option
         o.insert("path".into(), json!(picked));
     }
     let chosen = plan(app, mode, &acknowledged(&q))?;
-    if let Some(r) = chosen.path.as_deref().and_then(|path| ask_before_losing(app, path, save_command(mode), &q)) {
-        return Ok(r);
+    if let Some(path) = chosen.path.as_deref() {
+        let asked = if automatic && app.services.host_bridge {
+            ask_before_losing_with(app, path, &q, |app, message, detail, params| {
+                dialogs::confirm::ask_in_document_then(
+                    app,
+                    message,
+                    detail,
+                    Box::new(move |app| write_plan(app, plan(app, mode, &params)?, (save_command(mode), params), None, true)),
+                );
+            })
+        } else {
+            ask_before_losing(app, path, save_command(mode), &q)
+        };
+        if let Some(r) = asked {
+            return Ok(r);
+        }
     }
     if (ask || changed_retry_format) && asks_options(mode, chosen.format) {
         let path = chosen.path.clone().unwrap_or_default();
         return ask_format_options(app, mode, chosen.format, &path);
     }
     let chosen = plan(app, mode, &q)?;
-    write_plan(app, chosen, (save_command(mode), q), None)
+    write_plan(app, chosen, (save_command(mode), q), None, automatic)
 }
 
 /// `p` (an object, else none) with `path`.
@@ -1564,7 +1658,16 @@ pub(super) fn ask_before_losing_with(
     ask: impl FnOnce(&mut VectorcraftApp, &str, &str, Value),
 ) -> Option<Value> {
     let st = app.session.active()?;
-    let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
+    let what = if is_web(app) {
+        let (source, losses) = fileio::lossy_source(st, params)?;
+        let target = host_file_name(path)?;
+        if host_file_name(&source).as_deref() != Some(target.as_str()) {
+            return None;
+        }
+        fileio::losses_summary(&losses)
+    } else {
+        fileio::losses_summary(fileio::overwrite_losses(st, path, params)?)
+    };
     // The question's Cancel has no step of the flow to answer: the OK runs the command again.
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(st.uid);
@@ -1574,13 +1677,21 @@ pub(super) fn ask_before_losing_with(
 }
 
 /// [`ask_before_losing`] for bytes already made from the document `uid`, which need not be the
-/// active one: OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing
-/// is lost or the document is closed.
-pub(crate) fn ask_before_losing_then(app: &mut VectorcraftApp, uid: u64, path: &str, params: &Value, then: dialogs::confirm::Then) -> Option<Value> {
-    let st = app.session.documents().iter().find(|st| st.uid == uid)?;
-    let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
+/// active one or still be open: `source` is its [`fileio::lossy_source`], taken when the bytes were
+/// made. OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing is lost.
+pub(crate) fn ask_before_losing_then(
+    app: &mut VectorcraftApp,
+    uid: u64,
+    source: Option<&(String, Vec<String>)>,
+    path: &str,
+    then: dialogs::confirm::Then,
+) -> Option<Value> {
+    let what = fileio::losses_summary(fileio::source_overwrite_losses(source?, path)?);
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(uid);
+    // The web build runs no save flows, so it has no hold on `uid` to free.
+    #[cfg(target_arch = "wasm32")]
+    let _ = uid;
     let (message, detail) = losing_question(path, &what);
     dialogs::confirm::ask_then(app, &message, &detail, then);
     Some(json!({ "pending": dialogs::confirm::KIND }))
@@ -1620,11 +1731,21 @@ fn has_options(p: &Value) -> bool {
 /// Ask for format `f`'s options before a save (`mode`) to `path`: SVG Options for SVG, the Save
 /// PDF dialog for PDF, else the save options dialog. OK finishes the save.
 pub fn ask_format_options(app: &mut VectorcraftApp, mode: SaveMode, f: &'static Format, path: &str) -> Result<Value, String> {
+    ask_format_options_with(app, mode, f, path, None)
+}
+
+pub(crate) fn ask_format_options_with(
+    app: &mut VectorcraftApp,
+    mode: SaveMode,
+    f: &'static Format,
+    path: &str,
+    suggested_from: Option<String>,
+) -> Result<Value, String> {
     match f.id {
-        "pdf" => ask_pdf_options(app, mode, path),
+        "pdf" => ask_pdf_options_with(app, mode, path, suggested_from),
         "svg" | "svgz" => {
             let m = if mode == SaveMode::Copy { svg_options::Mode::SaveCopy } else { svg_options::Mode::Save };
-            svg_options::open(app, m, Some(path));
+            svg_options::open_with_suggestion(app, m, Some(path), false, suggested_from);
             Ok(json!({ "pending": svg_options::KIND, "dialog": svg_options::KIND, "path": path }))
         }
         _ => Ok(dialogs::save_options::open(app, mode.command(), f, path, false)),
@@ -1634,17 +1755,30 @@ pub fn ask_format_options(app: &mut VectorcraftApp, mode: SaveMode, f: &'static 
 /// A save as PDF asks with the Save PDF dialog, filled with the PDF options the document was last
 /// saved with; its OK finishes the save ([`save_pdf`]).
 pub fn ask_pdf_options(app: &mut VectorcraftApp, mode: SaveMode, path: &str) -> Result<Value, String> {
-    let mut p = Value::Object(plan(app, mode, &json!({ "path": path, "format": "pdf" }))?.options);
+    ask_pdf_options_with(app, mode, path, None)
+}
+
+fn ask_pdf_options_with(app: &mut VectorcraftApp, mode: SaveMode, path: &str, suggested_from: Option<String>) -> Result<Value, String> {
+    // Reading the defaults writes nothing. The save checks for import losses when OK runs.
+    let mut p = Value::Object(plan(app, mode, &acknowledged(&json!({ "path": path, "format": "pdf" })))?.options);
     p["path"] = json!(path);
-    dialogs::save_pdf::open_for_save(app, &p, mode)
+    dialogs::save_pdf::open_for_save(app, &p, mode, suggested_from)
 }
 
 /// The Save PDF dialog's OK during a save (`mode`): `params` are its `document.exportPdf` options
 /// and `path`.
-pub fn save_pdf(app: &mut VectorcraftApp, mode: SaveMode, mut params: Value) -> Result<Value, String> {
+pub fn save_pdf(app: &mut VectorcraftApp, mode: SaveMode, params: Value) -> Result<Value, String> {
+    save_pdf_with(app, mode, params, None)
+}
+
+pub(crate) fn save_pdf_with(app: &mut VectorcraftApp, mode: SaveMode, mut params: Value, suggested_from: Option<&str>) -> Result<Value, String> {
     let path = params.as_object_mut().and_then(|o| o.remove("path"));
     let view = params.get("viewAfterSaving").and_then(Value::as_bool).unwrap_or(false);
-    let r = save(app, mode, &json!({ "path": path, "format": "pdf", "options": params }), false)?;
+    let params = json!({ "path": path, "format": "pdf", "options": params });
+    let r = match suggested_from {
+        Some(base) => save_under_host_suggestion(app, mode, &params, base),
+        None => save(app, mode, &params, false),
+    }?;
     if view && let Some(path) = r["path"].as_str() {
         view_file(app, path);
     }
@@ -1678,6 +1812,7 @@ pub(crate) fn notes_of(r: &Value) -> Vec<String> {
 pub(crate) fn show_with_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
     app.status(status);
     app.ui.script_print_failure_notes.clear();
+    app.ui.status_startup_note_text.clear();
     app.ui.status_notes = (!notes.is_empty()).then(|| (app.ui.status.clone(), notes));
 }
 
@@ -1688,6 +1823,7 @@ pub(crate) fn clear_notes_left(app: &mut VectorcraftApp, left: Option<(String, u
     if left.is_some_and(|(status, sets)| status == app.ui.status && sets == app.ui.status_sets) {
         app.status("");
         app.ui.status_notes = None;
+        app.ui.status_startup_note_text.clear();
     }
 }
 
@@ -1717,6 +1853,23 @@ fn writer_error(e: String) -> EngineError {
     if stopped && cancel::is_cancelled() { EngineError::Cancelled } else { EngineError::Other(e) }
 }
 
+/// Check the names the hosting page would receive before sending any files.
+fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &HashSet<String>) -> Option<String> {
+    let mut seen = HashSet::new();
+    for (i, path) in paths.iter().enumerate() {
+        let Some(name) = cleaned_host_file_name(path) else { continue };
+        let message = if name.chars().count() > HOST_FILE_NAME_LIMIT {
+            tl!("“{name}” is too long. Choose another name or change the save options.")
+        } else if !content_named.contains(&i) && (occupied.contains(&name) || !seen.insert(name.clone())) {
+            tl!("“{name}” is already in use. Choose another name or change the save options.")
+        } else {
+            continue;
+        };
+        return Some(crate::i18n::fmt(message, &[("name", &name)]));
+    }
+    None
+}
+
 /// Write a planned save through the services and report it in the status bar.
 /// With Background Save on, the file is encoded and written from a snapshot off the UI thread
 /// ([`background`]): this returns `{path, background: true, status, format, warnings}` at once
@@ -1730,6 +1883,7 @@ fn write_plan(
     plan: SavePlan,
     again: (&'static str, Value),
     retry: Option<super::read_only_save::Retry>,
+    automatic: bool,
 ) -> Result<Value, String> {
     let uid = app.session.active().ok_or("no document")?.uid;
     // Only the web writes a save that names no file, as a download; elsewhere such a save would
@@ -1742,6 +1896,7 @@ fn write_plan(
     if app.background.busy_with(uid) {
         background::wait_all(app);
     }
+    let occupied = (automatic && app.services.host_bridge).then(|| other_host_names(app, Some(uid)).collect::<HashSet<_>>());
     // The flow's write this save runs, if any: its result is reported by the write's id.
     #[cfg(not(target_arch = "wasm32"))]
     let write_id = app.saves.flows.get(&uid).and_then(SaveFlow::running_write);
@@ -1826,7 +1981,12 @@ fn write_plan(
             own_refused = own_path.as_deref() == Some(p) && matches!(&r, Err(EngineError::ReadOnlyLocation(_)));
             r
         };
-        let check = |paths: &[&str]| {
+        let mut name_error = None;
+        let check = |paths: &[&str], content_named| {
+            if let Some(error) = occupied.as_ref().and_then(|occupied| check_host_outputs(paths, content_named, occupied)) {
+                name_error = Some(error);
+                return Some(Value::Null);
+            }
             let path = job.plan().path.as_deref().unwrap_or_default();
             let replaced = replaced_files(exists.as_ref(), path, &known, paths.iter().copied());
             (!replaced.is_empty()).then(|| json!({ "replaces": replaced }))
@@ -1845,7 +2005,7 @@ fn write_plan(
                 note(p, hash.map(|h| h.finalize().into()));
                 observed(p, r)
             }),
-            (_, Some(write), _) => job.write_unless(check, |p, b| {
+            (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 note(p, Some(content_digest(b)));
                 observed(p, write(p, b))
             }),
@@ -1855,11 +2015,14 @@ fn write_plan(
                 note(p, hash.map(|h| h.finalize().into()));
                 r.map_err(writer_error)
             }),
-            _ => job.write_unless(check, |p, b| {
+            _ => job.write_unless_with_content_names(check, |p, b| {
                 note(p, Some(content_digest(b)));
                 write(p, b).map_err(writer_error)
             }),
         };
+        if let Some(error) = name_error {
+            return Err(error);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let (Ok(v), Some(path)) = (&r, job.plan().path.as_deref())
             && v.get("replaces").is_none()
@@ -2017,7 +2180,7 @@ mod tests {
         st.converted = true;
         let pathless = plan(&app, SaveMode::Save, &json!({})).unwrap();
         assert_eq!(pathless.path, None);
-        assert_eq!(write_plan(&mut app, pathless, ("file.save", json!({})), None), Err(NO_FILE_TO_SAVE.to_string()));
+        assert_eq!(write_plan(&mut app, pathless, ("file.save", json!({})), None, false), Err(NO_FILE_TO_SAVE.to_string()));
         assert!(picker.written().is_empty());
         assert!(app.session.active().unwrap().is_dirty());
     }

@@ -25,7 +25,7 @@
 //! legacy file's `outlineText`) are held as the text of their value and read back by [`typed`].
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
@@ -47,6 +47,7 @@ use craft::ui::tile_grid::{Tile, TileGrid, TilePartEvent};
 use super::export_host::{self, After, Export, Open};
 use super::{export_for_screens, form};
 use crate::VectorcraftApp;
+use crate::io::host_file_name;
 
 /// Dialog kind.
 pub const KIND: &str = "saveOptions";
@@ -204,8 +205,10 @@ struct Menus {
     choices: BTreeMap<&'static str, Choices>,
     /// The artboards' names.
     names: Vec<String>,
-    /// The artboards' thumbnails (empty unless a legacy `.ai` save can pick artboards).
-    thumbs: Vec<Option<egui::TextureHandle>>,
+    /// The saved document's uid and revision.
+    drawing: (u64, u64),
+    /// The artboard thumbnails of the opening document, refreshed when stroke trimming changes.
+    thumbs: Mutex<Option<crate::caches::ArtboardThumbsCache>>,
     /// The document, for the file each checked artboard is saved to; it cannot go stale while the
     /// modal dialog is open.
     doc: Option<Arc<Document>>,
@@ -431,13 +434,18 @@ fn boards_picker(ui: &mut egui::Ui, fields: &mut DialogFields, menus: &Menus) ->
             }
             // PLAN: assumed TileGrid::show_items(ui, &source, &mut |key, _| tile) as the framework's stories call it;
             // the checks arrive as `CollectionEvent::Item(key, TilePartEvent::Check { .. })` in `response.events`.
+            let ctx = ui.ctx().clone();
             let grid = TileGrid::new(tl!("Artboards")).checks(true).max_rows(BOARD_ROWS).show_items(ui, &Boards(n), &mut |i, _| {
                 let on = boards.get(*i).copied().unwrap_or(false);
                 let mut tile = Tile::new(menus.names.get(*i).cloned().unwrap_or_default()).check(if on { ToggleState::On } else { ToggleState::Off });
                 if let Some(file) = files.get(*i).cloned().flatten() {
                     tile = tile.detail(file);
                 }
-                match menus.thumbs.get(*i).cloned().flatten() {
+                let thumb = menus.doc.as_deref().and_then(|doc| {
+                    let mut cache = menus.thumbs.lock().ok()?;
+                    export_for_screens::cached_artboard_thumb(doc, menus.drawing, &ctx, *i, &mut cache)
+                });
+                match thumb {
                     Some(tex) => {
                         let size = tex.size_vec2();
                         // The thumbnail's pixel size is at most a few hundred: it fits `u16`.
@@ -524,6 +532,9 @@ fn sync(fields: &mut DialogFields, menus: &Menus) {
         }
         let path = with_extension(fields.text("path").unwrap_or_default(), new);
         fields.set("path", path);
+        if let Some(name) = fields.text("__suggested") {
+            fields.set("__suggested", with_extension(name, new));
+        }
         fields.set("__shownFormat", new.id);
     }
     // The Text menu of a legacy file holds `"true"` or `"false"`; the check box of any other, a bool.
@@ -559,6 +570,17 @@ fn typed(o: &FormatOption, value: Value) -> Value {
 /// Opens the save options dialog of format `f` before writing `path`: `action` is the save command
 /// it finishes, and `pick` (the web's Save As) also names the file and chooses the format.
 pub(crate) fn open(app: &mut VectorcraftApp, action: &str, f: &'static Format, path: &str, pick: bool) -> Value {
+    open_with(app, action, f, path, pick, None)
+}
+
+/// The web's Save As dialog filled with `name`, a numbered name Save suggested from the document's
+/// file name `base` because another open document has that name. OK checks the name again while it
+/// is still the suggestion, in whichever format.
+pub(crate) fn open_suggested(app: &mut VectorcraftApp, action: &str, f: &'static Format, base: &str, name: &str) -> Value {
+    open_with(app, action, f, name, true, Some(base))
+}
+
+fn open_with(app: &mut VectorcraftApp, action: &str, f: &'static Format, path: &str, pick: bool, suggested_from: Option<&str>) -> Value {
     let Some(ctx) = app.ui_ctx.clone() else { return json!({ "pending": Value::Null }) };
     let formats: Vec<&'static str> = match (pick, SaveMode::of(action)) {
         (false, _) => vec![],
@@ -581,15 +603,23 @@ pub(crate) fn open(app: &mut VectorcraftApp, action: &str, f: &'static Format, p
     if let Some(st) = app.session.active() {
         menus.names = st.doc.artboards.iter().map(|a| a.name.clone()).collect();
         menus.doc = Some(st.doc.clone());
+        menus.drawing = (st.uid, st.revision);
     }
     if menus.names.len() > 1 && listed.iter().any(|g| g.id == "ai") {
-        menus.thumbs = (0..menus.names.len()).map(|i| export_for_screens::artboard_thumb(app, &ctx, i)).collect();
+        for i in 0..menus.names.len() {
+            let _ = export_for_screens::artboard_thumb(app, &ctx, i);
+        }
+        menus.thumbs = Mutex::new(app.canvas.artboard_thumbs.clone());
     }
     let mut values = menus.values.get(f.id).cloned().unwrap_or_default();
     values.insert("__pick".into(), json!(pick));
     values.insert("__shownFormat".into(), json!(f.id));
     values.insert("path".into(), json!(path));
     values.insert("format".into(), json!(f.id));
+    if let Some(base) = suggested_from {
+        values.insert("__suggestedFrom".into(), json!(base));
+        values.insert("__suggested".into(), json!(path));
+    }
     let menus = Arc::new(menus);
     let legacy = is_legacy(f.id, values.get("aiVersion").and_then(Value::as_str));
     let mut fields = form::fields_of(&params(f, &menus, legacy), &values);
@@ -623,6 +653,12 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     }
     let pick = fields.bool("__pick").unwrap_or(false);
     let path = if pick { with_extension(path.trim(), f) } else { path };
+    // Keep checking the suggestion if the host receives the same filename in the chosen format.
+    let suggested_from = fields
+        .text("__suggestedFrom")
+        .zip(fields.text("__suggested"))
+        .filter(|(_, name)| pick && host_file_name(&with_extension(name, f)) == host_file_name(&path))
+        .map(|(base, _)| base.to_string());
     let legacy = legacy_ai(fields);
     let d = form::json_of(&params(f, &Arc::new(Menus::default()), legacy), fields);
     // Only the options the file reads: a `.ai` file's version takes its own (when the document's
@@ -668,10 +704,21 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         }
     }
     let action = action.clone();
-    Ok(Some(Box::new(move |app: &mut VectorcraftApp| match SaveMode::of(&action) {
-        Some(mode) if own_dialog(f) => crate::io::ask_format_options(app, mode, f, &path),
-        Some(mode) => crate::io::save(app, mode, &json!({ "path": path, "format": f.id, "options": options }), false),
-        None => Err(format!("`{action}` is no save command")),
+    Ok(Some(Box::new(move |app: &mut VectorcraftApp| {
+        let mode = SaveMode::of(&action).ok_or_else(|| format!("`{action}` is no save command"))?;
+        if own_dialog(f) {
+            if let Some(base) = &suggested_from
+                && let Some(asked) = crate::io::recheck_host_name(app, base, f, &path)
+            {
+                return Ok(asked);
+            }
+            return crate::io::ask_format_options_with(app, mode, f, &path, suggested_from);
+        }
+        let params = json!({ "path": path, "format": f.id, "options": options });
+        match &suggested_from {
+            Some(base) => crate::io::save_under_host_suggestion(app, mode, &params, base),
+            None => crate::io::save(app, mode, &params, false),
+        }
     })))
 }
 

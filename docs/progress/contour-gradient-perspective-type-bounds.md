@@ -1,0 +1,1 @@
+The visual bounds of type in perspective include the whole distance of an outward contour gradient on its character fills and strokes, as the canvas draws it. Saving artboards alone keeps scaled-down type in perspective whose contour band reaches an artboard.
