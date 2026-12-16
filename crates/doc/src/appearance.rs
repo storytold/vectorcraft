@@ -293,7 +293,17 @@ impl Appearance {
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
     pub fn outset(&self) -> f64 {
-        self.painted_strokes().map(StrokeLayer::reach).fold(0.0, f64::max)
+        self.painted_strokes().map(StrokeLayer::reach).fold(self.fill_outset(), f64::max)
+    }
+    /// How far a visible contour fill grows past the path's own bounds.
+    pub(crate) fn fill_outset(&self) -> f64 {
+        self.items
+            .iter()
+            .filter_map(|it| match it {
+                AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => Some(f.paint.contour_outset()),
+                _ => None,
+            })
+            .fold(0.0, f64::max)
     }
     /// Scale stroke weights, dash lengths and dash offsets (Scale Strokes & Effects).
     pub fn scale_strokes(&mut self, s: f64) {

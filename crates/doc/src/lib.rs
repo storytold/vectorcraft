@@ -81,6 +81,7 @@ pub mod separated;
 pub mod setup;
 pub mod shaper;
 pub mod slices;
+pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;

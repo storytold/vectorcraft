@@ -39,6 +39,7 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod clip;
+pub mod contour;
 mod distort;
 mod group;
 mod lighting;

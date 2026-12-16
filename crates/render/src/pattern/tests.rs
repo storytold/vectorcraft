@@ -885,3 +885,33 @@ fn pattern_swatch_uses_the_brush_plate_in_each_color_mode() {
         doc.brush_plate = None;
     }
 }
+
+#[test]
+fn pattern_tiles_replay_contour_fallbacks_when_cached() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    for over_budget in [true, false] {
+        let mut doc = doc_with_pattern(TileType::Grid);
+        let def = &mut doc.patterns[0];
+        let mut path = shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0));
+        if over_budget {
+            for _ in 0..1000 {
+                path.subpaths.extend(shapes::rectangle(Rect::new(2.0, 2.0, 3.0, 3.0)).subpaths);
+            }
+        }
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        def.art = vec![Arc::new(Node::path(NodeId(901), path, Appearance::basic(paint, Paint::None, 0.0)))];
+        let mut renderer = Renderer::new();
+        let draws = DRAWN.with(std::cell::Cell::get);
+        let first = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        let fallbacks = renderer.stats.contour_fallbacks;
+        let after = DRAWN.with(std::cell::Cell::get);
+        assert!(after > draws, "the tile was rasterized");
+        assert_eq!(fallbacks > 0, over_budget);
+        let second = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        assert_eq!(DRAWN.with(std::cell::Cell::get), after, "second draw used the cached tile");
+        assert_eq!(renderer.stats.contour_fallbacks, fallbacks);
+        assert!(first.pixels == second.pixels);
+    }
+}

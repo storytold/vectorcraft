@@ -976,8 +976,8 @@ impl StrokeLayer {
 
 impl Appearance {
     /// The visual bounds of a path with geometric bounds `bounds` painted with this appearance:
-    /// the bounds with what each visible stroke paints round it ([`StrokeLayer::bounds_on`]).
-    /// `bp` (the path) is only built when a stroke needs its shape.
+    /// the bounds with outward contour fills and what each visible stroke paints around it
+    /// ([`StrokeLayer::bounds_on`]). `bp` is only built when a stroke needs its shape.
     pub fn stroked_bounds(&self, bounds: Rect, bp: impl FnOnce() -> BezPath) -> Rect {
         let mut path = Some(bp);
         let mut shape = None;
@@ -990,12 +990,16 @@ impl Appearance {
     /// [`Self::stroked_bounds`] with the box of each visible stroke that needs the path's shape
     /// (miter spikes, bevels, projecting or butt caps, arrowheads or an alignment) given by `shaped`.
     pub fn stroked_bounds_by(&self, bounds: Rect, mut shaped: impl FnMut(&StrokeLayer) -> Rect) -> Rect {
-        self.painted_strokes().fold(bounds, |acc, s| {
-            if !s.needs_shape() {
+        let outset = self.fill_outset();
+        self.painted_strokes().fold(bounds.inflate(outset, outset), |acc, s| {
+            let painted = if !s.needs_shape() {
                 let o = s.side_reach(false);
-                return acc.union(bounds.inflate(o, o));
-            }
-            acc.union(shaped(s))
+                bounds.inflate(o, o)
+            } else {
+                shaped(s)
+            };
+            let outset = s.paint.contour_outset();
+            acc.union(painted.inflate(outset, outset))
         })
     }
 

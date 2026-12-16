@@ -119,7 +119,7 @@ impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
         first_paint(cx, |n, item| {
             let (g, geom) = n.proxy_gradient(!cx.fill_active, item)?;
-            (g.gradient.kind != GradientKind::Freeform).then(|| Self { geom, gradient: g.gradient.clone() })
+            (!matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour)).then(|| Self { geom, gradient: g.gradient.clone() })
         })
         .map(|(_, _, annotator)| annotator)
     }

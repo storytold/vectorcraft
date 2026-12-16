@@ -608,7 +608,11 @@ impl<'a> Writer<'a> {
         }
         let Paint::Pattern { pattern, xf } = &f.paint else {
             // A freeform gradient: its average colour.
-            self.warn(FREEFORM);
+            if matches!(&f.paint, Paint::Gradient(g) if g.contour().is_some()) {
+                self.warn("editable contour gradients are replaced with a flat color");
+            } else {
+                self.warn(FREEFORM);
+            }
             let color = match &f.paint {
                 Paint::Gradient(g) => average(&g.gradient),
                 _ => Color::gray(0.5),
