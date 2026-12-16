@@ -7,7 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
-pub use assets::collects_art;
+pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
 pub mod brushlib;
@@ -60,6 +60,7 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
 pub(crate) mod newart;
@@ -1010,10 +1011,15 @@ pub(crate) use object::bounds_rewrite;
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
-pub(crate) use paint::{asks_defaults_only, painting_tool_of};
+pub(crate) use paint::painting_tool_of;
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;
+
+/// Whether the command explicitly requests the default-paint route, before it runs.
+pub(crate) fn asks_defaults_only(id: &str, p: &Value) -> bool {
+    paint::asks_defaults_only(p) || (id == "paint.sampleColor" && xform::sample_has_empty_ids(p))
+}
 
 /// What the fill and stroke proxies read from the selected objects, kept with the selection
 /// ([`crate::doc_state::SelectionRecord`]).

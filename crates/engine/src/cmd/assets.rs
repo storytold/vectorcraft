@@ -12,7 +12,8 @@ use vectorcraft_doc::{ExportAsset, NodeId};
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, check_screen_settings, create_dir, export_crop, export_screens,
-    image_maps, mesh_file_names, mesh_files, safe_file_name, store_screen_settings, textures, with_screen_export_preset, write_file,
+    image_maps, mesh_file_names, mesh_files, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
+    write_file,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -467,7 +468,22 @@ fn overlay(base: &mut Map<String, Value>, p: &Map<String, Value>) {
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "assets.export";
+    let q = export_params(s, p)?;
+    export_screens(s, &q, p).map_err(|e| of_cmd(EXPORT, e))
+}
+
+/// The path, relative to the export folder, of every file `assets.export` with params `p` writes,
+/// in the order it writes them: rows that make the same file write it once. It encodes and writes
+/// nothing. The Asset Export panel's web build downloads one file as itself and several as one ZIP.
+pub fn export_file_names(s: &Session, p: &Value) -> Result<Vec<String>> {
+    screen_file_names_of(s, &export_params(s, p)?).map_err(|e| of_cmd(EXPORT, e))
+}
+
+const EXPORT: &str = "assets.export";
+
+/// The params `assets.export` with params `p` writes with: the document's shared export settings
+/// with `p` over them, and every asset that is not 3D when `p` names none.
+fn export_params(s: &Session, p: &Value) -> Result<Value> {
     let mut q = shared_settings(s)?;
     if let Some(o) = p.as_object() {
         overlay(&mut q, o);
@@ -481,11 +497,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if !q.contains_key("assets") {
         let all: Vec<u64> = d.assets.iter().filter(|a| a.format_3d.is_none()).map(|a| a.id).collect();
         if all.is_empty() {
-            return Err(bad(C, "no assets yet: collect art for export first (assets.add)"));
+            return Err(bad(EXPORT, "no assets yet: collect art for export first (assets.add)"));
         }
         q.insert("assets".into(), json!(all));
     }
-    export_screens(s, &Value::Object(q), p).map_err(|e| of_cmd(C, e))
+    Ok(Value::Object(q))
 }
 
 fn settings_set(s: &mut Session, p: &Value) -> Result<Value> {

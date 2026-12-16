@@ -1470,7 +1470,17 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
         if edits.iter().any(|e| e.fit.is_some_and(|xf| Scaling::factor(xf).is_some())) { super::object::scaling(s, p) } else { Scaling::default() };
     let art: Vec<NodeId> = edits.iter().flat_map(|e| e.art.iter().copied()).collect();
     let patterns = super::object::transform_patterns(s, p, &art)?;
-    s.edit("Artboard Options", |d, _| {
+    let art_scaling = |fit: Option<Affine>| {
+        let mut sc = if fit.is_some_and(|xf| Scaling::factor(xf).is_some()) { scaling } else { Scaling::default() };
+        sc.patterns = patterns;
+        sc
+    };
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        let e = edits.iter().find(|e| e.art.iter().any(|id| ancestors.contains(id)))?;
+        Some((e.transform?, art_scaling(e.fit)))
+    };
+    s.edit_with_mesh_effect("Artboard Options", super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         for e in &edits {
             let a = d.artboards.get_mut(e.index).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = e.now;
@@ -1501,8 +1511,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let id = a.id;
             if let Some(xf) = e.transform {
-                let mut sc = if e.fit.is_some_and(|xf| Scaling::factor(xf).is_some()) { scaling } else { Scaling::default() };
-                sc.patterns = patterns;
+                let sc = art_scaling(e.fit);
                 d.map_artboard_guides(id, xf);
                 for id in &e.art {
                     if let Some(n) = d.node_mut(*id) {

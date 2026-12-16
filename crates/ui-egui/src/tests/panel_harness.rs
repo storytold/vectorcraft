@@ -522,6 +522,13 @@ impl Panel {
         self.fixture.by_role(role).into_iter().any(|t| tree.name_of(t.node) == Some(name))
     }
 
+    /// Whether a named alert is an assertive live region in the latest accessibility tree.
+    pub(crate) fn shows_assertive_alert(&self, name: &str) -> bool {
+        self.fixture.tree().update().nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Alert && node.label() == Some(name) && node.live() == Some(egui::accesskit::Live::Assertive)
+        })
+    }
+
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the
     /// window.
     pub(crate) fn in_view(&self, name: &str) -> bool {

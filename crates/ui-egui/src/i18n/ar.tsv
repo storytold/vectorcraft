@@ -1579,6 +1579,7 @@ file-filter	Action sets	مجموعات الإجراءات
 	Adjust Adjoining Width Points	ضبط نقاط العرض المجاورة
 	Adjust Color Balance…	ضبط توازن الألوان…
 	Adjust Colors	ضبط الألوان
+	Adjust Options:	خيارات الضبط:
 	Adjust Horizontal Diacritic Position	ضبط الموضع الأفقي لعلامات التشكيل
 	Adjust Vertical Diacritic Position	ضبط الموضع العمودي لعلامات التشكيل
 	Adjustment	تعديل
@@ -2553,6 +2554,7 @@ swatch	Brown	بني
 	Changing the width or height in the Transform panel, the Properties panel or the Control bar changes the other in proportion.	يؤدي تغيير العرض أو الارتفاع في لوحة التحويل أو لوحة الخصائص أو شريط التحكم إلى تغيير الآخر بالنسبة نفسها.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	يؤدي تغيير هذه الإعدادات إلى تغيير مظهر التأثيرات النقطية عند تصديرها أو تسطيحها أو توسيعها.
 	Channel	قناة
+	Channels	القنوات
 	Channel 1	القناة 1
 	Channel 2	القناة 2
 	Channel 3	القناة 3

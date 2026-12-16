@@ -6749,6 +6749,7 @@ font-technology	Variable	ცვლადი
 	Couldn't copy to the system clipboard: {e}	სისტემის გაცვლის ბუფერში კოპირება ვერ მოხერხდა: {e}
 	Couldn't paste from the clipboard: {e}	გაცვლის ბუფერიდან ჩასმა ვერ მოხერხდა: {e}
 	Channel	არხი
+	Channels	არხები
 	Circle	წრე
 	Circle Tool	წრის ხელსაწყო
 	Curvature Circle Tool	სიმრუდის წრის ხელსაწყო

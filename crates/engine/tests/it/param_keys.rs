@@ -125,6 +125,18 @@ fn an_export_step_or_preset_with_a_key_no_longer_read_still_runs() {
     s.execute("document.export", &json!({"format": "pdf", "preset": "Old"})).unwrap();
 }
 
+#[test]
+fn a_pdf_settings_document_check_with_a_key_no_longer_read_still_replays() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let id = "document.pdfSettings";
+    let old = json!({"includeDocument": true, "noSuchOption": true});
+    let e = s.execute(id, &old).unwrap_err().to_string();
+    assert!(e.contains("`noSuchOption`"), "{e}");
+    let result = s.replay(id, &old).unwrap();
+    assert!(result["warnings"].is_array(), "{result}");
+}
+
 /// So does a save, or an Export for Screens, with a key that is no longer read, and an Export for
 /// Screens preset file that holds one in a row still loads and exports. `Session::execute`
 /// refuses the same options.

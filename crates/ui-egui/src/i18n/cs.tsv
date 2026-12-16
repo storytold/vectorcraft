@@ -5015,6 +5015,7 @@ font-technology	Variable	Variabilní
 	Couldn't copy to the system clipboard: {e}	Nelze kopírovat do systémové schránky: {e}
 	Couldn't paste from the clipboard: {e}	Nelze vložit ze schránky: {e}
 	Channel	Kanál
+	Channels	Kanály
 	Circle	Kruh
 	Circle Tool	Nástroj Kruh
 	Curvature Circle Tool	Nástroj Kružnice křivosti
