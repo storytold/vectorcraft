@@ -1708,10 +1708,11 @@ fn checked_synchronous_exports_preserve_files_created_after_preflight() {
         } else {
             std::fs::write(&target, b"late artwork").unwrap();
         }
-        let r = s.execute("document.exportForScreens", &json!({"folder": dir.to_str().unwrap(), "formats": [{"format": "svg"}]}));
+        let folder = dir.to_str().unwrap();
+        let r = s.execute("document.exportForScreens", &json!({"folder": folder, "formats": [{"format": "svg"}]}));
         match mode {
             "late" => {
-                assert_eq!(r.unwrap()["replaces"], json!([target]));
+                assert_eq!(r.unwrap()["replaces"], json!([format!("{folder}/Artboard-1.svg")]));
                 assert_eq!(std::fs::read(&target).unwrap(), b"late artwork");
                 assert!(s.doc().unwrap().doc.export_settings.is_empty());
             }
