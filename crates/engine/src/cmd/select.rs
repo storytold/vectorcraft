@@ -1610,10 +1610,15 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     // Inside an isolated compound path, a given row is the member's own.
     let own_stack = members && (explicit.is_some() || item.is_none());
     let listed = if own_stack { refn } else { s.appearance_subject(refn.id).unwrap_or(refn) };
-    let row = item.and_then(|i| match &listed.kind {
-        NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
-        _ => listed.appearance.items.get(i),
-    });
+    // For a targeted layer or object, the active row indexes the target's own stack, which the panel
+    // lists, rather than its first selected object's.
+    let row = match (explicit, item) {
+        (None, Some(i)) if st.selection.target.is_some() => indexed_rows(s).and_then(|(_, rows)| rows.get(i)),
+        _ => item.and_then(|i| match &listed.kind {
+            NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
+            _ => listed.appearance.items.get(i),
+        }),
+    };
     let ap = if members { &refn.appearance } else { &listed.appearance };
     let attr = match (row, ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),

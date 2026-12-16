@@ -422,6 +422,30 @@ fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
     assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, None);
 }
 
+#[test]
+fn reselect_reads_a_targeted_layer_row_from_the_layer_stack() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    // Green comes first, so Select Same without the restored row falls back to its green fill.
+    let green = rect(&mut s, 30.0, 10.0, "#00ff00");
+    let red = rect(&mut s, 10.0, 10.0, "#ff0000");
+    run(&mut s, "appearance.addFill", json!({"ids": [layer.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [layer.0], "index": 0, "color": "#ff0000"}));
+    run(&mut s, "appearance.addStroke", json!({"ids": [layer.0]}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    assert_eq!(s.doc().unwrap().selection.objects, [green, red], "targeting the layer selects its art");
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [red], "the layer's red fill");
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.moveItem", json!({"ids": [layer.0], "from": 0, "to": 1}));
+    run(&mut s, "select.reselect", json!({}));
+    // The green rectangle's row 1 is its stroke, which both rectangles have.
+    assert_eq!(s.doc().unwrap().selection.objects, [red], "Reselect matches the layer's red fill at its new place");
+}
+
 /// The walk visits the objects it visited before, in the same order and with the same objects left
 /// out, and hands each the node that `Document::parent_of` names for it.
 #[test]
