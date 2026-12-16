@@ -174,13 +174,20 @@ and unsupported characters separately. Pass a single missing `character` to
 `document.addGlyphArtboard` when mapping by artboard name. To switch from a
 saved sequence, use `artboard.rename` to name each glyph artboard for its
 corresponding character, then save an empty sequence with
-`document.setFontSettings`. The command returns the new artboard's zero-based
-`index` and reports an error if no placement fits or the document already
-maps 65,000 glyphs. The limit counts mapped glyphs only. Both Create Font and the
-command look around the existing layout before sweeping the full canvas.
+`document.setFontSettings`. The reply from `document.addGlyphArtboard` contains
+the new artboard's zero-based `index`. The command reports an error if no
+placement fits or the document already maps 65,000 glyphs. The limit counts
+mapped glyphs only. The optional boolean `autoSpace` uses the saved font setting
+when omitted and defaults to `false` without one. When `autoSpace` is false,
+the copied size must give an advance from 1 to 16,000 units. Resize the source
+glyph artboard or turn on **Fit margins to visible outlines** to copy a size
+outside that range. Both Create Font and the command look around the existing
+layout before sweeping the full canvas.
 Placement avoids other artboards and the geometry, assignment centers, and
 visual bounds, including strokes, of artwork eligible for glyph assignment
 during font export, including sources that would cause an export error.
+Placement also avoids the painted bounds of visible groups and layers with
+effects that extend their bounds.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment

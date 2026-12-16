@@ -155,11 +155,16 @@ pub(crate) fn add_glyph_artboard(session: &mut crate::Session, p: &Value) -> cra
     let mut chars = p.get("character").and_then(Value::as_str).unwrap_or_default().chars();
     let ch =
         chars.next().filter(|&ch| supported_glyph(ch) && chars.next().is_none()).ok_or_else(|| bad(CMD, "Enter one supported glyph character."))?;
-    let params = plan_glyph_artboard(&session.doc()?.doc, ch)?;
+    let doc = &session.doc()?.doc;
+    let auto_space = match p.get("autoSpace") {
+        Some(value) => value.as_bool().ok_or_else(|| bad(CMD, "Auto Space must be a boolean."))?,
+        None => doc.unknown.get(KEY).and_then(|settings| settings.get("autoSpace")).and_then(Value::as_bool).unwrap_or_default(),
+    };
+    let params = plan_glyph_artboard(doc, ch, auto_space)?;
     crate::cmd::layer::artboard_new(session, &params)
 }
 
-fn plan_glyph_artboard(doc: &Document, ch: char) -> crate::Result<Value> {
+fn plan_glyph_artboard(doc: &Document, ch: char, auto_space: bool) -> crate::Result<Value> {
     const CMD: &str = "document.addGlyphArtboard";
     let doc = &*doc.without_edit_modes();
     require_saved_artboard_name_mapping(doc).map_err(|error| bad(CMD, error))?;
@@ -175,6 +180,9 @@ fn plan_glyph_artboard(doc: &Document, ch: char) -> crate::Result<Value> {
     let artwork_bounds = glyph_artwork_bounds(doc);
     let rect = glyph_artboard_room(doc, source, &artwork_bounds)?;
     let width = glyph_copy_width(doc, source, rect, &artwork_bounds);
+    if !auto_space && !GLYPH_ADVANCE_RANGE.contains(&rounded_advance(width, source.height())) {
+        return Err(bad(CMD, "Resize the source glyph artboard or turn on Fit margins to visible outlines."));
+    }
     let name = format!("U+{:04X}", u32::from(ch));
     Ok(json!({"name": name, "x": rect.x0, "y": rect.y0, "width": width, "height": source.height()}))
 }
@@ -205,15 +213,25 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[
 
 fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     let mut obstacles = Vec::new();
+    let mut container_bounds = Vec::new();
     let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
     let symbols = doc.symbol_boxes();
-    let sources = outline_sources(doc, &symbols, |source, strokes| {
-        let mut paint = source.node.visual_bounds_with(&symbols);
-        for appearance in strokes {
-            paint = craft_geom::union_opt(paint, source.node.painted_by_container(appearance, Some(&symbols)));
-        }
-        (source.bounds, paint)
-    });
+    let sources = outline_sources(
+        doc,
+        &symbols,
+        |node| {
+            if has_visible_outline_effects(node) {
+                container_bounds.extend(vectorcraft_render::painted_bounds_with(&symbols, node).filter(Rect::is_finite));
+            }
+        },
+        |source, strokes| {
+            let mut paint = source.node.visual_bounds_with(&symbols);
+            for appearance in strokes {
+                paint = craft_geom::union_opt(paint, source.node.painted_by_container(appearance, Some(&symbols)));
+            }
+            (source.bounds, paint)
+        },
+    );
     for (bounds, paint) in sources {
         if !bounds.is_finite() {
             continue;
@@ -227,6 +245,7 @@ fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
             obstacles.push(Rect::new(center.x, center.y, center.x.next_up(), center.y.next_up()));
         }
     }
+    obstacles.extend(container_bounds);
     obstacles
 }
 
@@ -1185,7 +1204,11 @@ fn has_unsupported_outline_appearance(node: &Node) -> bool {
         || node.is_compound_shape()
         || node.extras().trace.is_some()
         || node.extras().mask.as_ref().is_some_and(|mask| !mask.disabled)
-        || node.appearance.effects.iter().any(|effect| effect.visible)
+        || has_visible_outline_effects(node)
+}
+
+fn has_visible_outline_effects(node: &Node) -> bool {
+    node.appearance.effects.iter().any(|effect| effect.visible)
         || node.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|effect| effect.visible))
 }
 
@@ -1193,6 +1216,7 @@ fn has_unsupported_outline_appearance(node: &Node) -> bool {
 fn outline_sources<'a, T>(
     doc: &'a Document,
     symbols: &'a SymbolBoxes<'_>,
+    mut visit_container: impl FnMut(&'a Node) + 'a,
     mut map: impl FnMut(OutlineSource<'a>, &[&Appearance]) -> T + 'a,
 ) -> impl Iterator<Item = T> + 'a {
     let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, 0)).collect();
@@ -1207,6 +1231,7 @@ fn outline_sources<'a, T>(
             let clipped = clipped || has_unsupported_outline_appearance(node);
             let filled = has_outline_fill(node);
             if matches!(&node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+                visit_container(node);
                 let stroked = node.appearance.has_drawn_stroke();
                 if stroked {
                     strokes.push(&node.appearance);
@@ -1444,7 +1469,7 @@ fn collect_outlines(
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
     let mut shapes = BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
     let mut unfinished = BTreeSet::new();
-    for OutlineSource { bounds, rule, node, clipped, filled } in outline_sources(doc, &doc.symbol_boxes(), |source, _| source) {
+    for OutlineSource { bounds, rule, node, clipped, filled } in outline_sources(doc, &doc.symbol_boxes(), |_| {}, |source, _| source) {
         let center = bounds.center();
         let Some(&(ch, _, matrix)) = boards.iter().find(|(_, r, _)| r.contains(center)) else { continue };
         if doc.artboards.iter().filter(|board| board.rect.contains(center)).nth(1).is_some() {
@@ -2699,9 +2724,9 @@ mod tests {
         assert!(glyph_artboard_room(&doc, too_wide, &[]).is_err());
         doc.artboards[4].name = "A".into();
         let expected = serde_json::json!({"name": "U+0042", "x": placed.x0, "y": placed.y0, "width": 275., "height": 275.});
-        assert_eq!(plan_glyph_artboard(&doc, 'B').unwrap(), expected);
+        assert_eq!(plan_glyph_artboard(&doc, 'B', false).unwrap(), expected);
         doc.artboards[4].rect = Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 300., -MAX_COORD + 300.);
-        assert_eq!(plan_glyph_artboard(&doc, 'B').unwrap_err().to_string(), "There is no room on the canvas for the glyph artboard.");
+        assert_eq!(plan_glyph_artboard(&doc, 'B', false).unwrap_err().to_string(), "There is no room on the canvas for the glyph artboard.");
     }
 
     #[test]
@@ -3014,6 +3039,35 @@ mod tests {
     }
 
     #[test]
+    fn add_glyph_artboard_avoids_a_shadow_on_a_group() {
+        use std::sync::Arc;
+        use vectorcraft_doc::Effect;
+
+        let mut doc = Document::new(100., 100.);
+        doc.artboards[0].name = "A".into();
+        let preferred_x = doc.artboards[0].rect.x1 + ARTBOARD_GAP;
+        let preferred = Rect::new(preferred_x, 0., preferred_x + 100., 100.);
+        let geometry = Rect::new(preferred.x1 + 10., 20., preferred.x1 + 20., 80.);
+        let shadow = geometry + craft_geom::Vec2::new(-30., 0.);
+        assert!(preferred.intersect(geometry).area() <= 0.);
+        assert!(preferred.intersect(shadow).area() > 0.);
+
+        let path = Node::path(doc.alloc_id(), shapes::rectangle(geometry), Appearance::default_art());
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+        let mut appearance = Appearance::default();
+        appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": -30, "y": 0, "blur": 0}), visible: true });
+        group.appearance = appearance.into();
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+
+        let result = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
+        let index = result["index"].as_u64().unwrap() as usize;
+        let placed = session.doc().unwrap().doc.artboards[index].rect;
+        assert!(placed.intersect(shadow).area() <= 0., "{placed:?} overlaps {shadow:?}");
+    }
+
+    #[test]
     fn add_glyph_artboard_avoids_strokes_on_paths_groups_and_layers() {
         use std::sync::Arc;
         use vectorcraft_color::{Color, Paint};
@@ -3165,6 +3219,59 @@ mod tests {
             let error = session.execute("document.setFontSettings", &json!({"family": "Draft", "autoSpace": false})).unwrap_err();
             assert!(error.to_string().contains("The glyph artboard has an invalid size.\nA"), "{error}");
         }
+    }
+
+    #[test]
+    fn add_glyph_artboard_rejects_out_of_range_manual_advance() {
+        let mut session = wide_glyph_with_saved_advance(false);
+        let before = session.doc().unwrap().doc.artboards.clone();
+
+        let error = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "invalid parameters for `document.addGlyphArtboard`: Resize the source glyph artboard or turn on Fit margins to visible outlines."
+        );
+        assert_eq!(session.doc().unwrap().doc.artboards, before);
+    }
+
+    #[test]
+    fn add_glyph_artboard_accepts_out_of_range_advance_with_auto_space() {
+        for (saved_auto_space, params) in [(false, json!({"character": "B", "autoSpace": true})), (true, json!({"character": "B"}))] {
+            let mut session = wide_glyph_with_saved_advance(saved_auto_space);
+            let result = session.execute("document.addGlyphArtboard", &params).unwrap();
+
+            let boards = &session.doc().unwrap().doc.artboards;
+            assert_eq!(boards.len(), 2);
+            let added = &boards[result["index"].as_u64().unwrap() as usize];
+            assert_eq!(added.rect.size(), boards[0].rect.size());
+        }
+    }
+
+    #[test]
+    fn add_glyph_artboard_rejects_non_boolean_auto_space() {
+        let mut session = crate::Session::new();
+        session.add_document(Document::new(100., 100.), None);
+
+        for auto_space in [json!("true"), Value::Null] {
+            let error = session.execute("document.addGlyphArtboard", &json!({"character": "B", "autoSpace": auto_space})).unwrap_err();
+            assert_eq!(error.to_string(), "invalid parameters for `document.addGlyphArtboard`: Auto Space must be a boolean.");
+        }
+        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
+    }
+
+    fn wide_glyph_with_saved_advance(auto_space: bool) -> crate::Session {
+        let mut doc = Document::new(1700., 100.);
+        doc.artboards[0].name = "A".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let settings = json!({
+            "family": "Draft",
+            "autoSpace": auto_space,
+            "features": {"glyphMetrics": {"A": {"advance": 600, "leftBearing": 30}}}
+        });
+        session.execute("document.setFontSettings", &settings).unwrap();
+        session
     }
 
     #[test]

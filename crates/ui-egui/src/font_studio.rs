@@ -295,7 +295,14 @@ impl Studio {
         }
         if ext == "csv" && app.files_host().files().browser_saves() {
             let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
-            file_asks::save(app, spacing_csv_request(), spacing_csv(rows), Owner::Document, |_, _| Ok(serde_json::Value::Null));
+            // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
+            file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Document, |app, picked| {
+                let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
+                if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
+                    app.ui.font_import_error = Some(error.clone());
+                }
+                Err(error)
+            });
             return Ok(());
         }
         if ext == "png" {
@@ -417,6 +424,9 @@ impl Studio {
             let revision = app.session.active().map(|st| st.revision);
             file_asks::ask(app, request, Owner::Document, move |app, picked| {
                 let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
+                if app.session.tool_editing() {
+                    return Err("Finish the current tool edit before working with the font.".into());
+                }
                 if app.session.active().map(|st| st.revision) != revision {
                     return Err("The document changed. Export the font again.".into());
                 }
@@ -1012,7 +1022,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         s.error.clear();
     }
     if let Some(ch) = add {
-        match add_glyph_artboard(app, ch) {
+        match add_glyph_artboard(app, ch, s.auto_space) {
             Ok(index) => jump = Some(index),
             Err(error) => s.error = error,
         }
@@ -1036,7 +1046,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     app.ui.font_studio = Some(s);
 }
 
-fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char) -> Result<usize, String> {
+fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char, auto_space: bool) -> Result<usize, String> {
     let uid = app.session.active().ok_or("Open a document first.")?.uid;
     let document_changed = "The active document changed. Add the glyph artboard again.";
     // Finish tool work and keep typing before reading the artwork bounds.
@@ -1046,7 +1056,7 @@ fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char) -> Result<usize, Strin
     }
     app.keep_typing()?;
     app.session.active().filter(|state| state.uid == uid).ok_or(document_changed)?;
-    let value = app.run("document.addGlyphArtboard", serde_json::json!({"character": ch}))?;
+    let value = app.run("document.addGlyphArtboard", serde_json::json!({"character": ch, "autoSpace": auto_space}))?;
     value["index"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| "Missing glyph artboard index.".into())
 }
 
@@ -1139,7 +1149,7 @@ mod tests {
         let pasteboard_art = Rect::new(-limit + 80., -20., -limit + 120., 20.);
         let node = Node::path(doc.alloc_id(), shapes::rectangle(pasteboard_art), Appearance::default_art());
         doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
-        let index = add_glyph_artboard(&mut app, 'B')?;
+        let index = add_glyph_artboard(&mut app, 'B', false)?;
         let doc = &app.session.active().ok_or("Missing document")?.doc;
         let boards = &doc.artboards;
         let board = &boards[index];
@@ -1154,13 +1164,13 @@ mod tests {
     #[test]
     fn missing_glyph_artboard_prefers_the_existing_layout_gap() -> Result<(), String> {
         let mut app = app_with_artboards(&[]);
-        add_glyph_artboard(&mut app, 'B')?;
+        add_glyph_artboard(&mut app, 'B', false)?;
         let boards = &app.session.active().ok_or("Missing document")?.doc.artboards;
         assert_eq!(boards[1].rect.x0 - boards[0].rect.x1, vectorcraft_doc::ARTBOARD_GAP);
 
         let limit = vectorcraft_doc::MAX_COORD;
         let mut app = app_with_artboards(&[Rect::new(limit - 300., 0., limit, 300.)]);
-        let index = add_glyph_artboard(&mut app, 'B')?;
+        let index = add_glyph_artboard(&mut app, 'B', false)?;
         let boards = &app.session.active().ok_or("Missing document")?.doc.artboards;
         let rect = boards[index].rect;
         let source = boards[0].rect;
@@ -1185,7 +1195,10 @@ mod tests {
             doc.artboards[0].rect = Rect::new(-900., -900., -600., -600.);
             doc.artboards.clone()
         };
-        assert_eq!(add_glyph_artboard(&mut app, 'B').as_ref().map_err(String::as_str), Err("There is no room on the canvas for the glyph artboard."));
+        assert_eq!(
+            add_glyph_artboard(&mut app, 'B', false).as_ref().map_err(String::as_str),
+            Err("There is no room on the canvas for the glyph artboard.")
+        );
         assert_eq!(app.session.active().ok_or("Missing document")?.doc.artboards, before);
         Ok(())
     }
@@ -1280,15 +1293,54 @@ mod tests {
         file_asks::poll(&mut app);
         assert_eq!(picker.file("spacing.csv"), Some(expected));
 
+        // With the status bar hidden, the open panel still shows the failure.
+        app.ui.status_bar = false;
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
         studio.build(&mut app, "csv")?;
         picker.fail("Could not save spacing.csv");
         file_asks::poll(&mut app);
         assert_eq!(app.ui.status, "Could not save spacing.csv");
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save spacing.csv"));
         assert!(studio.spacing.is_some());
 
         studio.spacing = None;
         assert!(studio.build(&mut app, "csv").is_err());
         assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_font_export_rejects_a_tool_edit_started_during_the_picker() -> Result<(), String> {
+        use serde_json::json;
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+
+        let mut app = app_with_artboards(&[]);
+        for k in 0..40 {
+            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20}))?;
+        }
+        app.run("select.all", json!({}))?;
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mut studio = Studio { family: "Proof".into(), sample: "A".into(), ..Default::default() };
+        studio.build(&mut app, "csv")?;
+        let revision = app.session.active().map(|state| state.revision);
+
+        let view = app.view_info();
+        app.session.select_tool("shapeBuilder", view).map_err(|e| e.to_string())?;
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 15., 10.), view).map_err(|e| e.to_string())?;
+        app.session.tool_poll(view, true).map_err(|e| e.to_string())?;
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 15., 10.), view).map_err(|e| e.to_string())?;
+        }
+        assert!(app.session.tool_editing());
+        assert_eq!(app.session.active().map(|state| state.revision), revision);
+
+        let folder = crate::tests_folder::Folder::new("desktop-font-tool-edit");
+        let path = folder.join("spacing.csv");
+        picker.answer_saved(path.to_str().ok_or("Missing Unicode path")?, None);
+        file_asks::poll(&mut app);
+
+        assert_eq!(app.ui.status, "Finish the current tool edit before working with the font.");
+        assert!(!path.exists());
         Ok(())
     }
 
@@ -1357,7 +1409,7 @@ mod tests {
         use egui_kittest::{Harness, kittest::Queryable};
 
         let mut app = app_with_artboards(&[]);
-        let d = add_glyph_artboard(&mut app, 'D')?;
+        let d = add_glyph_artboard(&mut app, 'D', false)?;
         let mut studio = Studio { coverage: "ABCD".into(), ..Default::default() };
         let action = std::cell::Cell::new((None, None));
         let mut harness = Harness::builder().build_ui_state(
@@ -1377,7 +1429,7 @@ mod tests {
         harness.get_by_label(add_b).focus();
         harness.run();
         assert!(harness.get_by_label(add_b).is_focused());
-        add_glyph_artboard(harness.state_mut(), 'B')?;
+        add_glyph_artboard(harness.state_mut(), 'B', false)?;
         harness.run();
         let c_inherited_focus = harness.get_by_label("C  U+0043 Add glyph artboard").is_focused();
         harness.key_press(egui::Key::Enter);
@@ -1388,7 +1440,7 @@ mod tests {
         harness.get_by_label(go_to_d).focus();
         harness.run();
         assert!(harness.get_by_label(go_to_d).is_focused());
-        add_glyph_artboard(harness.state_mut(), 'C')?;
+        add_glyph_artboard(harness.state_mut(), 'C', false)?;
         harness.run();
         let d_kept_focus = harness.get_by_label(go_to_d).is_focused();
         harness.key_press(egui::Key::Enter);
@@ -1532,7 +1584,7 @@ mod tests {
         let initial = app.session.active().unwrap();
         let old_placement = place_glyph_in_copy(&initial.doc).unwrap().rect;
 
-        add_glyph_artboard(&mut app, 'B').unwrap();
+        add_glyph_artboard(&mut app, 'B', false).unwrap();
         let state = app.session.active().unwrap();
         let moved = state.doc.node(id).unwrap().geometric_bounds().unwrap();
         let board = state.doc.artboards.iter().find(|board| board.name == "U+0042").unwrap();
@@ -1576,7 +1628,7 @@ mod tests {
             assert_eq!(app.session.tool_options()["typing"], json!(true));
             assert_eq!(artwork(&app), short, "the text preview is still unapplied");
 
-            add_glyph_artboard(&mut app, 'B').unwrap();
+            add_glyph_artboard(&mut app, 'B', false).unwrap();
             let grown = artwork(&app);
             let board = &app.session.active().unwrap().doc.artboards[board_count];
             assert_eq!(board.name, "U+0042");
