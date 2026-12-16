@@ -412,7 +412,9 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// The page can draw the type of several text objects as one piece (one line, the text objects
 /// apart along it): none of them holds half of the piece. With `lines` (not from [`plan`], which
 /// puts the page's pieces into slots too), after the passes above, shown made type
-/// that holds no piece takes the words of an object that are still left where the page draws them
+/// that holds no piece and lays out on one line ([`single_line_box`]: the box of stacked or
+/// overflowing type spans its lines, so it doesn't show that its words lie along the page's line)
+/// takes the words of an object that are still left where the page draws them
 /// ([`take_words_drawn_at`]): the words that follow one another along the piece, written as the
 /// made type shows them (All Caps in capitals), in about the place where it draws. Where such text objects take every
 /// word the object has left, they are marked and the words are no longer left; where some word
@@ -420,11 +422,11 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// two text objects stacked on one word don't take two), words drawn elsewhere along the piece,
 /// and words written another way (other case, other marks) aren't taken: type the page doesn't
 /// draw there stays unmarked, to be weighed against the page (see `prune_unseen`). An object that
-/// no such made type reaches ([`reaches`]), or that is set in a font neither installed nor carried
-/// by the file ([`in_its_own_font`]), isn't looked at this way. The others count against
-/// `MAX_PAIRS` what looking at them costs (laying them out, a step a character, and the comparisons
-/// of words), before it runs: an object the comparisons left can't cover is weighed as it is, and
-/// the next one is still looked at.
+/// no such made type reaches ([`reaches`]), or any run of which with text is set in a font neither
+/// installed nor carried by the file ([`in_its_own_font`]), isn't looked at this way. The others
+/// count against `MAX_PAIRS` what looking at them costs (laying them out, a step a character, and
+/// the comparisons of words), before it runs: an object the comparisons left can't cover is weighed
+/// as it is, and the next one is still looked at.
 fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet.
@@ -474,8 +476,10 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
     if !lines {
         return Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count());
     }
-    // The shown made type that holds no piece (set along a line: not on a path, not vertical), with
-    // where it draws in its own space and its words as it shows them (see [`shown_text`]).
+    // The shown made type that holds no piece (set along a line: not on a path, not vertical, laid
+    // out on one line), with where it draws in its own space and its words as it shows them (see
+    // [`shown_text`]), split at spaces as the page's words are ([`words_drawn`]): a private-use
+    // character stays in its word on both sides ([`written_as`]).
     let mut loose: Vec<(usize, Placed, Vec<String>)> = content
         .iter()
         .enumerate()
@@ -484,7 +488,7 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
                 NodeKind::Text(t) if !t.vertical && !matches!(t.kind, TextKind::OnPath { .. }) => {
                     let chars = t.runs.iter().fold(0usize, |n, r| n.saturating_add(r.text.len()));
                     budget = budget.checked_sub(chars.max(1))?;
-                    Some((at, (t.xf, single_line_box(t)?), word_pieces(&shown_text(t)).map(str::to_string).collect()))
+                    Some((at, (t.xf, single_line_box(t)?), shown_text(t).split_whitespace().map(str::to_string).collect()))
                 }
                 _ => None,
             },
@@ -1205,6 +1209,34 @@ mod tests {
         // Set in a font that isn't installed, the line isn't looked at: where the page draws its
         // words would be where the fallback font draws them.
         assert_eq!(case("No Such Font Family", 20, false, 0), Some(2), "a line in a missing font was looked at");
+    }
+
+    /// Made type with a private-use character, which a page names a ligature glyph by, set along a
+    /// page line drawn with the same character takes its words there: the word is whole on both
+    /// sides, not split at the character on the made side only.
+    #[test]
+    fn made_type_with_a_private_use_character_takes_its_words_along_a_page_line() {
+        let db = vectorcraft_text::FontDb::global();
+        let laid = |at: Point, s: &str| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 14.0, ..CharStyle::default() };
+            let mut t = TextObject::point(at, s, style);
+            t.cached_bounds = Some(vectorcraft_text::layout(db, &t).bounds);
+            t
+        };
+        let at = Point::new(100.0, 100.0);
+        let line = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(laid(at, &format!("Top{}Qual\u{E028}y", " ".repeat(20)))))));
+        let shown = [vec![line]];
+        let words = words_drawn(&shown[0]);
+        let [(top, (_, top_box)), (word, (_, word_box))] = words.as_slice() else { panic!("two positioned words: {words:?}") };
+        assert_eq!((top.as_str(), word.as_str()), ("Top", "Qual\u{E028}y"));
+        let made = |id, x: f64, s: &str| {
+            let n = Node::new(NodeId(id), NodeKind::Text(Box::new(laid(Point::new(at.x + x, at.y), s))));
+            let region = n.visual_bounds();
+            Content::Made(Box::new(n), region, false)
+        };
+        let mut content = [made(2, top_box.x0, "Top"), made(3, word_box.x0, "Qual\u{E028}y")];
+        assert_eq!(see_page_type(&mut content, &shown, true), Some(0), "the page's line keeps a loss note");
+        assert_eq!(content.each_ref().map(|c| matches!(c, Content::Made(_, _, true))), [true; 2]);
     }
 
     #[test]
