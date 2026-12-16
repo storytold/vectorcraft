@@ -349,8 +349,9 @@ fn shape_of_gaps(gaps: &[[Point; 2]]) -> Option<Shape> {
 }
 
 /// The gaps [`find_gaps`] finds among `shapes`, the Cut lines `cuts`, up to `max_gap` long, that
-/// start at an end of an open Cut line. Closed Cut lines that come within `max_gap` of each other
-/// are not bridged, so each stays a blank of its own.
+/// start at an end of an open Cut line that does not lie on a closed Cut line. The bridges it adds
+/// between closed Cut lines that come within `max_gap` of each other are left out, also where an
+/// open Cut line ends at one, so each closed Cut line stays a blank of its own.
 fn end_gaps(cuts: &[&Piece], shapes: &[Shape], max_gap: f64) -> Vec<[Point; 2]> {
     let open_ends: Vec<(Rect, (u64, u64))> =
         cuts.iter().flat_map(|p| ends(&p.sp)).map(|e| (Rect::from_points(e, e), (e.x.to_bits(), e.y.to_bits()))).collect();
@@ -359,7 +360,16 @@ fn end_gaps(cuts: &[&Piece], shapes: &[Shape], max_gap: f64) -> Vec<[Point; 2]> 
     }
     let at_ends = Cells::new(open_ends, 0.0, 4096.0);
     let at_end = |at: Point| at_ends.near(at, 1e-6).into_iter().any(|(x, y)| Point::new(f64::from_bits(x), f64::from_bits(y)).distance(at) <= 1e-6);
-    find_gaps(shapes, max_gap).into_iter().filter(|g| at_end(g[0])).collect()
+    let gaps: Vec<[Point; 2]> = find_gaps(shapes, max_gap).into_iter().filter(|g| at_end(g[0])).collect();
+    let closed: Vec<PathSeg> =
+        cuts.iter().filter(|p| is_loop(&p.sp)).flat_map(|p| PathData::single(p.sp.clone()).to_bezpath().segments().collect::<Vec<_>>()).collect();
+    if gaps.is_empty() || closed.is_empty() {
+        return gaps;
+    }
+    let closed_at = Cells::new(closed.iter().enumerate().map(|(i, s)| (s.bounding_box(), i)).collect(), 0.0, 4096.0);
+    let on_closed =
+        |at: Point| closed_at.near(at, 1e-6).into_iter().filter_map(|i| closed.get(i)).any(|s| s.nearest(at, 1e-9).distance_sq.sqrt() <= 1e-6);
+    gaps.into_iter().filter(|g| !on_closed(g[0])).collect()
 }
 
 /// The two ends of an open subpath; none for a closed one or one that ends where it starts.

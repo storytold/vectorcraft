@@ -1012,8 +1012,9 @@ fn fill_area_tool_bridges_hairlines_between_circles() {
         s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
         assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.copyRegion");
         assert_eq!(undo_len(s), undo + 1);
-        let added = *stack(s).last().unwrap();
-        let a = area(s, added);
+        let added: Vec<_> = stack(s).into_iter().filter(|id| !kids.contains(id)).collect();
+        assert_eq!(added.len(), 1, "one path is added");
+        let a = area(s, added[0]);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(stack(s), kids, "one undo step removes the path");
         a

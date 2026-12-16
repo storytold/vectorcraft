@@ -603,6 +603,20 @@ fn closed_cuts_closer_than_the_tolerance_stay_separate_blanks() {
 }
 
 #[test]
+fn an_open_cut_ending_where_closed_cuts_nearly_touch_does_not_join_them() {
+    // Two diamonds whose tips are 0.05 pt apart, and an open Cut line that ends on the left tip,
+    // where the two come closest. Its other end is loose.
+    let lines = vec![
+        cut(&[(0.0, 210.0), (10.0, 200.0), (20.0, 210.0), (10.0, 220.0)], 1),
+        cut(&[(20.05, 210.0), (30.05, 200.0), (40.05, 210.0), (30.05, 220.0)], 2),
+        line(LineKind::Cut, &[(20.0, 210.0), (20.0, 260.0)], false, 3),
+    ];
+    let (b, issues) = check(&lines);
+    assert_eq!(b.len(), 2, "{issues:?}");
+    assert_eq!(codes(&issues), ["looseEnd"]);
+}
+
+#[test]
 fn a_blank_in_the_hole_of_a_narrow_ring_is_a_blank_of_its_own() {
     // The ring's own area (1,900) is less than the hole's (8,100), but the square lies in the hole.
     let lines = vec![
