@@ -3679,6 +3679,41 @@ fn the_control_bar_opacity_drops_an_unfinished_value_when_the_selection_changes(
     assert_eq!((opacity(&bar, &a), opacity(&bar, &b)), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
 }
 
+/// With a part of a dynamic symbol instance selected, the Control bar's Opacity shows and edits the part's opacity, as
+/// the Transparency panel does, and the instance's own opacity shows again once the whole instance is selected.
+#[test]
+fn the_control_bar_opacity_shows_and_edits_a_selected_symbol_part() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
+        app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone()
+    };
+    let (left, right) = (rect(&mut app, 20.0), rect(&mut app, 200.0));
+    let instance = app.run("symbol.new", json!({"name": "Pair", "ids": [left, right], "type": "dynamic"})).unwrap()["id"].clone();
+    app.run("transparency.set", json!({"id": instance, "opacity": 75})).unwrap();
+    app.run("symbol.instance.setAppearance", json!({"id": instance, "path": [0], "opacity": 50})).unwrap();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the part's opacity");
+
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("30");
+    bar.key(Key::Enter, Modifiers::NONE);
+    bar.frame();
+    assert_eq!(bar.app().session.transparency_info().opacity.map(f64::round), Some(30.0), "the part takes the typed value");
+    let node = vectorcraft_doc::NodeId(instance.as_u64().unwrap());
+    assert_eq!(bar.app().session.active().unwrap().doc.node(node).unwrap().opacity, 0.75, "the instance keeps its opacity");
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("30%"));
+
+    bar.app().run("select.set", json!({"ids": [instance]})).unwrap();
+    bar.frame();
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("75%"), "the whole instance shows its own opacity");
+}
+
 /// The arrow keys step the Control bar's Opacity by one percent at every press: 51% reads back from its f32 as
 /// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
 #[test]

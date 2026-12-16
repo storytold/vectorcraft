@@ -101,9 +101,19 @@ pub(super) fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
         None => at.map_or(name, |i| s.prefs.flattener_presets[i].name.clone()),
     };
     let preset = FlattenerPreset { name: name.clone(), options: options.clone() };
-    match at {
-        Some(i) => s.prefs.flattener_presets[i] = preset,
-        None => s.prefs.flattener_presets.push(preset),
+    let changed = match at {
+        Some(i) if s.prefs.flattener_presets[i] == preset => false,
+        Some(i) => {
+            s.prefs.flattener_presets[i] = preset;
+            true
+        }
+        None => {
+            s.prefs.flattener_presets.push(preset);
+            true
+        }
+    };
+    if changed {
+        s.export_presets_changed();
     }
     Ok(json!({"name": name, "options": options, "created": at.is_none()}))
 }
@@ -115,7 +125,9 @@ pub(super) fn presets_delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{name}` is a built-in preset and stays")));
     }
     let i = s.saved_index(name).ok_or_else(|| bad(C, format!("no saved preset named `{name}`")))?;
-    Ok(json!({ "deleted": s.prefs.flattener_presets.remove(i).name }))
+    let deleted = s.prefs.flattener_presets.remove(i).name;
+    s.export_presets_changed();
+    Ok(json!({ "deleted": deleted }))
 }
 
 pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -162,20 +174,27 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let replace = bool_or(p, "replace", false);
     let mut imported = vec![];
+    // Compared one preset at a time: a file can name a preset twice and leave it as it was.
+    let mut changed = false;
     for mut preset in file.presets {
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Flattener Preset").to_string();
         match s.saved_index(&base) {
             Some(i) if replace => {
                 preset.name = s.prefs.flattener_presets[i].name.clone();
                 imported.push(preset.name.clone());
+                changed |= s.prefs.flattener_presets[i] != preset;
                 s.prefs.flattener_presets[i] = preset;
             }
             _ => {
                 preset.name = unique_name(&base, |n| s.preset_taken(n, None));
                 imported.push(preset.name.clone());
                 s.prefs.flattener_presets.push(preset);
+                changed = true;
             }
         }
+    }
+    if changed {
+        s.export_presets_changed();
     }
     Ok(json!({ "imported": imported }))
 }

@@ -3634,11 +3634,19 @@ fn exact_winding_sub(sub: PathSeg, p: Point) -> i32 {
     }
 }
 
+/// Winding contribution of a segment along the ray to the left of `p`.
+/// Uses monotonic intervals to avoid cancellation in nearly quadratic cubics.
+pub fn exact_segment_winding(seg: PathSeg, p: Point) -> i32 {
+    // A line is already monotonic. Evaluating it at t = 1 can round away
+    // a small endpoint offset that decides whether the ray crosses it.
+    if matches!(seg, PathSeg::Line(_)) {
+        return exact_winding_sub(seg, p);
+    }
+    craft_geom::kurbo::ParamCurveExtrema::extrema_ranges(&seg).into_iter().map(|range| exact_winding_sub(seg.subsegment(range), p)).sum()
+}
+
 fn exact_fill_contains(segs: &[PathSeg], rule: FillRule, p: Point) -> bool {
-    let w: i32 = segs
-        .iter()
-        .flat_map(|&s| craft_geom::kurbo::ParamCurveExtrema::extrema_ranges(&s).into_iter().map(move |r| exact_winding_sub(s.subsegment(r), p)))
-        .sum();
+    let w: i32 = segs.iter().map(|&seg| exact_segment_winding(seg, p)).sum();
     match rule {
         FillRule::NonZero => w != 0,
         FillRule::EvenOdd => w % 2 != 0,
