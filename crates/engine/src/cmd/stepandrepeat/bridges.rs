@@ -1603,6 +1603,20 @@ pub(super) fn check_hpgl_bridges(open: &PathData) -> Result<(), &'static str> {
         }
         // The same rule keeps each retained cut from rounding to a single plotter point.
         let bounds = after.anchors.iter().skip(1).fold(Rect::from_points(start.p, start.p), |bounds, anchor| bounds.union_pt(anchor.p));
+        if exceeds_step(Vec2::new(bounds.width(), bounds.height())) {
+            continue;
+        }
+
+        // Measure the cut after flattening at the cutter's maximum curve tolerance.
+        let mut cut = BezPath::new();
+        after.to_bezpath_into(&mut cut);
+        let tolerance_pt = *vectorcraft_cut::TOLERANCE_MM.end() / MM_PER_PT;
+        let mut bounds = Rect::from_points(start.p, start.p);
+        kurbo::flatten(cut.elements().iter().copied(), tolerance_pt, |element| {
+            if let kurbo::PathEl::LineTo(point) = element {
+                bounds = bounds.union_pt(point);
+            }
+        });
         if !exceeds_step(Vec2::new(bounds.width(), bounds.height())) {
             return Err(CUT_BELOW_HPGL_STEP);
         }
@@ -1747,6 +1761,16 @@ mod tests {
         assert_eq!(check_hpgl_bridges(&open), Ok(()));
 
         let open = PathData::from_bezpath(&BezPath::from_svg("M10 0L9.98 0L10.02 0M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+
+        let open = PathData::from_bezpath(&BezPath::from_svg("M0 20C.025 30 .025 30 .05 20M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Ok(()));
+
+        let open = PathData::from_bezpath(&BezPath::from_svg("M0 20L.05 20M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+
+        // The curve's bounds span more than a step, but its flattened chord does not.
+        let open = PathData::from_bezpath(&BezPath::from_svg("M0 0Q.1 -.1 .055 .055M30 0L30 0.5").unwrap());
         assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
     }
 
