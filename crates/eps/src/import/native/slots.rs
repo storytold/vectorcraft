@@ -987,7 +987,7 @@ mod tests {
         let mut first = parts(&mut doc);
         assert!(mask_plain_parts(&mut doc, &mut first, Some(&mask), &mut budget).is_ok());
         let slots = |p: &Arc<Node>| p.extras().mask.as_ref().map(|m| m.art.id);
-        assert!(matches!(first.as_slice(), [_, a, b] if slots(a).is_some_and(|a| a != own.art.id) && slots(b).is_some_and(|b| b != own.art.id)));
+        assert!(matches!(first.as_slice(), [_, a, b] if slots(a).zip(slots(b)).is_some_and(|(a, b)| a != b && ![a, b].contains(&own.art.id))));
         // The next slot's copy is past it, and isn't made.
         let mut second = parts(&mut doc);
         assert!(mask_plain_parts(&mut doc, &mut second, Some(&mask), &mut budget).is_err());
