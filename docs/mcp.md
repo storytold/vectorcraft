@@ -2160,6 +2160,7 @@ Images follow the `compression` settings of their kind (`color`, `gray`, or `mon
 `abovePpi` as placed they are resampled (`downsample`: `average`, `subsample` or `bicubic`) to `ppi`, and compressed
 with `zip`, `jpeg` (at `quality`; images with transparency stay lossless) or `auto` (JPEGs stay JPEG, the others
 lossless). `none`, `jpeg2000`, CCITT and `runLength` are written as ZIP, with a warning when an image needs them.
+If a JPEG's profile metadata cannot be stripped for passthrough, export warns when it uses lossless ZIP compression.
 The pieces of an image bent by a Warp effect are resampled once, for the widest and the highest size any piece places
 the image at, and all paint that one image.
 A 16-bit PNG that is not resampled, recompressed or converted keeps its 16 bits a sample in PDF 1.5 and later files,
@@ -2169,8 +2170,10 @@ PDF/X-4, where an image in the output intent's profile is DeviceCMYK): a CMYK JP
 resampled and compressed again (CMYK JPEG or ZIP). `output.conversion` converts them like CMYK colours: `destination`
 to another CMYK profile or to RGB, `preserveNumbers` (and PDF/X-1a) keeps their numbers in a CMYK destination, except
 that a CMYK image that carries a CMYK profile other than the destination's is converted from that profile to the
-destination and written without it (a profile the color engine can't use leaves its numbers as they are, with a
-warning).
+destination and written without the source profile. A malformed profile or one that cannot be used with the
+selected rendering intent leaves the values unchanged and produces a warning. If the PDF version cannot embed the
+source profile after a failed conversion, the warning reports that the profile was omitted. If the JPEG metadata
+cannot be stripped and the CMYK samples cannot be decoded, export leaves the image out and reports it.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
 The Summary section's Save Summary… button writes what the section shows to a text file (UTF-8 without a byte order
 mark, LF line endings), and its save panel suggests `<document> PDF Summary.txt` in the document's folder; the web
@@ -11573,16 +11576,15 @@ and then to the destination, instead of having its numbers read as sRGB (a profi
 them read as sRGB, with a warning); a gray image keeps its profile, as gray is not converted. An RGB destination other
 than sRGB that is the document's own RGB profile leaves RGB colors and RGB images as they are, so a tagged RGB image keeps its profile
 there.
-`preserveNumbers` (and PDF/X-1a, which converts the same way) keeps the numbers of untagged content only: an RGB image
-that carries an ICC profile is converted from that profile to sRGB with the same intent, and then to a CMYK or other
+With `preserveNumbers` (and PDF/X-1a), an RGB image that carries an ICC profile is converted from that profile to sRGB with the same intent, and then to a CMYK or other
 RGB destination, the document's own RGB profile included (written as sRGB when colours are ICC-tagged), while an untagged RGB image keeps its numbers in an RGB
 destination and converts from sRGB to a CMYK one. A gray image that carries one is converted to sRGB grays in an
 sRGB destination and keeps its profile in the others, and a profile the color engine can't
 read leaves the image as it is in an RGB destination, with a warning, and its numbers read as sRGB in a CMYK one.
 In a CMYK destination, a CMYK image that carries a CMYK profile other than the destination's is converted from that
 profile to the destination with the same intent and written without it, while an untagged CMYK image and one in the
-destination's profile keep their numbers (a CMYK profile the color engine can't use leaves the numbers as they are, with the warning "a CMYK image carries a
-color profile that couldn't be read, so its numbers were kept instead of being converted to the Output destination").
+destination's profile keep their numbers. A malformed profile or one that cannot be used with the selected rendering
+intent leaves the values unchanged and produces a warning.
 In both modes, any other image whose colors are converted (a CMYK image, an RGB image going to a CMYK destination, or
 with `destination` an RGB image going to an RGB one other than sRGB) but whose pixels are more than VectorCraft decodes
 or can't be written that way is left out with the warning "an image couldn't be converted to the Output destination and

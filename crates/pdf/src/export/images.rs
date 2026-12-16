@@ -3,7 +3,7 @@ use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect,
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 
-use crate::images::{SourceProfiles, WrittenAlpha};
+use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
@@ -244,14 +244,8 @@ impl Exporter<'_> {
             let rgb_in_cmyk =
                 !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
-            let mut profile_warning = None;
             let r = if cmyk_image {
-                let icc = out.cmyk_image_icc(blob);
-                let convert = out.image_cmyk_pixels(blob).unwrap_or_else(|w| {
-                    profile_warning = Some(w);
-                    None
-                });
-                crate::images::recode_cmyk(blob, size, c, interpolate, convert.as_deref(), None, out.cmyk_tag(icc.as_deref()))
+                out.recode_cmyk_image(blob, size, c, interpolate, None)
             } else {
                 crate::images::recode(
                     &blob.bytes,
@@ -268,7 +262,8 @@ impl Exporter<'_> {
             let left_unconverted = r.unconverted && budget_refused.is_none();
             // The image as it is, when the budget allows the decoding that takes; a refusal is
             // reported as one, like the recoder's.
-            let mut original = || match embed_or_refusal(blob, interpolate, self.sixteen_bit, profiles) {
+            let mut embed_warning = None;
+            let mut original = |profiles| match embed_or_refusal(blob, interpolate, self.sixteen_bit, profiles, |w| embed_warning = Some(w)) {
                 Ok(img) => Some(img),
                 Err(refused) => {
                     budget_refused = refused;
@@ -278,19 +273,19 @@ impl Exporter<'_> {
             if left_unconverted {
                 // The source image would be written in its own colors: it is left out, with a
                 // warning that names the conversion when it could have been written.
-                unconverted = keep_original && original().is_some();
+                unconverted = keep_original && original(profiles).is_some();
                 return None;
             }
             // An RGB image of a CMYK document is counted once it is written: converted when the
             // recoded image goes to CMYK, kept when it is written in RGB, as it is or recoded.
             let converted = to_cmyk && r.image.is_some();
-            let img = r.image.or_else(|| keep_original.then(original).flatten());
+            let img = r.image.or_else(|| keep_original.then(|| original(r.fallback_profiles.unwrap_or(profiles))).flatten());
             if rgb_in_cmyk && img.is_some() {
                 let set = if converted { &mut self.rgb_in_cmyk.converted } else { &mut self.rgb_in_cmyk.kept };
                 set.insert(key.to_string());
             }
             // An image left out gets the warning below instead.
-            for w in [profile_warning, r.warning, r.note].into_iter().flatten().filter(|_| img.is_some()) {
+            for w in [r.warning, r.note, embed_warning].into_iter().flatten().filter(|_| img.is_some()) {
                 self.warn(w);
             }
             img
@@ -370,15 +365,8 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
-            let icc = self.out.cmyk_image_icc(blob);
-            let tag = self.out.cmyk_tag(icc.as_deref());
-            let mut profile_warning = None;
-            let convert = self.out.image_cmyk_pixels(blob).unwrap_or_else(|w| {
-                profile_warning = Some(w);
-                None
-            });
-            let r = crate::images::recode_cmyk(blob, size, self.compression, interpolate, convert.as_deref(), Some(alpha), tag);
-            for w in [profile_warning, r.warning].into_iter().flatten().filter(|_| r.image.is_some()) {
+            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha));
+            for w in [r.warning, r.note].into_iter().flatten().filter(|_| r.image.is_some()) {
                 self.warn(w);
             }
             let written = r.written_alpha.filter(|(_, _, a)| retain_alpha && a.iter().any(|v| *v < 255));
@@ -532,7 +520,7 @@ pub(super) fn png_16_bit(bytes: &[u8]) -> bool {
 
 /// [`embed_or_refusal`] without the reason it gives no image.
 pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
-    embed_or_refusal(blob, interpolate, sixteen_bit, profiles).ok()
+    embed_or_refusal(blob, interpolate, sixteen_bit, profiles, |_| {}).ok()
 }
 
 /// Image `blob` as it is: a JPEG through the PDF writer with its data unchanged; PNG, GIF, WebP and
@@ -543,7 +531,9 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
 /// carries a gray or RGB profile is written without it, and so is one whose gray or RGB profile is
 /// malformed ([`crate::images::valid_icc`]). With [`SourceProfiles::Remove`], an image that
 /// carries any profile is written without it, a JPEG without its `ICC_PROFILE` segments (decoded
-/// when those can't be taken out). `Err` with the size its header declares when the budget refuses
+/// and compressed with ZIP when those can't be taken out, with a call to `warn` on success).
+/// A CMYK JPEG that needs this decoding must use the CMYK recoder to preserve its ink values.
+/// `Err` with the size its header declares when the budget refuses
 /// the decoding, and `Err` with `None` when the image can't be written.
 /// Retained DeviceGray and DeviceRGB JPEGs use this profile policy with or without an opacity mask;
 /// import preserves their embedded profiles so export can honor Keep, Remove, and Untag alike.
@@ -552,6 +542,7 @@ pub(super) fn embed_or_refusal(
     interpolate: bool,
     sixteen_bit: bool,
     profiles: SourceProfiles,
+    warn: impl FnOnce(&'static str),
 ) -> Result<Image, Option<(u32, u32)>> {
     // The header's size first: the writer's decoders allocate what it declares, and the encoded
     // bytes of an image that is far larger than any the app reads may be a few kilobytes. A PNG's,
@@ -565,26 +556,34 @@ pub(super) fn embed_or_refusal(
     if !matches!(blob.mime.as_str(), "image/jpeg" | "image/jpg") {
         return crate::images::decoded_image_or_refusal(&blob.bytes, interpolate, sixteen_bit, profiles);
     }
-    let bytes = blob.bytes.as_ref().clone();
+    let bytes = blob.bytes.as_slice();
     // The PDF writer keeps a gray or RGB image's ICC profile: unless `profiles` keeps it, or when
     // the profile is malformed, such a JPEG is written without its profile. The color space is read
     // from the header's bytes 16..20 even in a profile cut short, as the PDF writer reads it. With
     // `Remove`, a JPEG's `ICC_PROFILE` segments are taken out also when they don't make up a
     // profile the decoder reads.
     let remove = profiles == SourceProfiles::Remove;
-    let unkept = crate::images::source_icc(&bytes).is_some_and(|icc| match icc.get(16..20) {
-        _ if remove => true,
-        Some(space @ (b"GRAY" | b"RGB ")) => {
-            profiles != SourceProfiles::Keep || <[u8; 4]>::try_from(space).is_ok_and(|s| !crate::images::valid_icc(&icc, s))
+    let invalid = profiles == SourceProfiles::Keep
+        && crate::images::source_icc(bytes).is_some_and(|icc| match icc.get(16..20) {
+            Some(space @ (b"GRAY" | b"RGB ")) => <[u8; 4]>::try_from(space).is_ok_and(|s| !crate::images::valid_icc(&icc, s)),
+            _ => false,
+        });
+    let decode = || {
+        if remove && blob.is_cmyk() {
+            // CMYK lossless decoding already ran in the recoder. The generic decoder loses the inks.
+            return Err(None);
         }
-        _ => false,
-    });
-    let direct = if remove || unkept {
-        crate::images::jpeg_data(&bytes, remove).and_then(|data| Image::from_jpeg_with_icc(data.into(), None, interpolate).ok())
-    } else {
-        Image::from_jpeg(bytes.clone().into(), interpolate).ok()
+        crate::images::decoded_image_or_refusal(bytes, interpolate, sixteen_bit, profiles)
     };
-    direct.map_or_else(|| crate::images::decoded_image_or_refusal(&bytes, interpolate, sixteen_bit, profiles), Ok)
+    let direct = if profiles != SourceProfiles::Keep || invalid {
+        let Some(data) = crate::images::jpeg_data(bytes, remove) else {
+            return decode().inspect(|_| warn(JPEG_TO_ZIP));
+        };
+        Image::from_jpeg_with_icc(data.into(), None, interpolate).ok()
+    } else {
+        Image::from_jpeg(bytes.to_vec().into(), interpolate).ok()
+    };
+    direct.map_or_else(decode, Ok)
 }
 
 #[cfg(test)]
