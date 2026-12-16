@@ -806,6 +806,26 @@ fn type_visual_bounds_grow_with_the_character_stroke() {
     assert_eq!(node(&t).visual_bounds(), Some(g), "no stroke, no growth");
 }
 
+#[test]
+fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both_axes() {
+    use crate::text::{CharStyle, TextObject};
+    let style = CharStyle { stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+    t.xf = Affine::scale_non_uniform(3.0, 0.5) * t.xf;
+    let margins = t.char_stroke_outsets();
+    assert!(margins.x > margins.y);
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    let flat = n.geometric_bounds().unwrap();
+    assert_eq!(n.visual_bounds(), Some(flat.inflate(margins.x, margins.y)));
+
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(perspective));
+    let projected = n.geometric_bounds().unwrap();
+    assert_ne!(projected, flat);
+    assert_eq!(n.visual_bounds(), Some(projected.inflate(margins.x, margins.x)));
+}
+
 /// A group holding a path, a compound, an image and a nested group, as a file writes it.
 fn nested_group() -> Node {
     let path = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());

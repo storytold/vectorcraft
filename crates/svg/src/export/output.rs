@@ -116,7 +116,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn num(&self, v: f64) -> String {
-        fmt_num(v, self.opts.decimals)
+        fmt_num(v, self.decimals)
     }
 
     pub(super) fn indent(&self, depth: usize) -> String {
@@ -514,7 +514,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn path_d(&self, p: &PathData, m: Affine) -> String {
-        Self::write_path_data(p, m, self.opts.decimals)
+        Self::write_path_data(p, m, self.decimals)
     }
 
     pub(super) fn write_path_data(p: &PathData, m: Affine, dec: u8) -> String {
@@ -592,9 +592,9 @@ impl Writer<'_> {
                 if i > 0 {
                     s.push(' ');
                 }
-                crate::push_num(&mut s, q.x, self.opts.decimals);
+                crate::push_num(&mut s, q.x, self.decimals);
                 s.push(',');
-                crate::push_num(&mut s, q.y, self.opts.decimals);
+                crate::push_num(&mut s, q.y, self.decimals);
             }
             s.push('"');
             Some((tag, s))
@@ -615,7 +615,7 @@ impl Writer<'_> {
     /// quarter a cubic with handles [`KAPPA`] of the radii long), within the written precision:
     /// `<circle>` when its radii are written the same, else `<ellipse>`.
     fn ellipse_shape(&self, sp: &SubPath, m: Affine) -> Option<(&'static str, String)> {
-        let tol = 10f64.powi(-i32::from(self.opts.decimals));
+        let tol = 10f64.powi(-i32::from(self.decimals));
         let (anchors, closed) = (sp.anchors.contiguous(), sp.closed);
         let [a0, a1, a2, a3] = &*anchors else { return None };
         let [p0, p1, p2, p3] = [a0.p, a1.p, a2.p, a3.p].map(|p| m * p);

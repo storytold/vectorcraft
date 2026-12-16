@@ -147,6 +147,7 @@ fn write(
     let mut w = Writer {
         doc,
         opts,
+        decimals: opts.decimals,
         xf: if opts.editor_markers { Affine::IDENTITY } else { Affine::translate((-rect.x0, -rect.y0)) },
         body: String::new(),
         defs: String::new(),
@@ -337,6 +338,8 @@ type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
+    /// Coordinate precision, increased when an enclosing transform magnifies the user space.
+    decimals: u8,
     /// Document → SVG user space (artboard origin translation, symbol instance transforms).
     xf: Affine,
     body: String,
