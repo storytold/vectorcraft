@@ -5819,7 +5819,48 @@ fn threaded_area_type_takes_the_pages_type_in_its_later_frames() {
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
     assert_eq!(text_of(&r.document.layers[0]).len(), 2, "{:?}", r.warnings);
     assert_eq!(r.document.text_threads.len(), 1, "{:?}", r.warnings);
+    // Each frame shows the paragraph the page draws in it once the story flows through the thread.
+    let shown = threaded_frames_text(&r.document, 0);
+    assert!(shown[0].contains("ONE") && !shown[0].contains("TWO"), "{shown:?}");
+    assert!(shown[1].contains("TWO") && !shown[1].contains("ONE"), "{shown:?}");
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// A word of the page's type in a later frame of a thread is that frame's type only when the frame
+/// shows it: a word the story has in another frame doesn't make the page's type there its type, and
+/// the page's type is noted as left out.
+#[test]
+fn a_word_a_later_frame_doesnt_show_isnt_its_type() {
+    // The frames and story of `threaded_area_type_takes_the_pages_type_in_its_later_frames`: the
+    // second frame shows "TWO".
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    // The page draws "ONE" in both frames: the second frame's is a word of the story, but of the
+    // first frame's share of it.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (ONE) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
+}
+
+/// The text each frame of `doc`'s thread `k` shows, in thread order, once the story flows through
+/// them as the opened document flows it.
+fn threaded_frames_text(doc: &Document, k: usize) -> Vec<String> {
+    let frames: Vec<&vectorcraft_doc::TextObject> = doc.text_threads[k]
+        .iter()
+        .filter_map(|id| match &doc.node(*id)?.kind {
+            NodeKind::Text(t) => Some(&**t),
+            _ => None,
+        })
+        .collect();
+    let runs = vectorcraft_text::thread::story(&frames);
+    let paras = vectorcraft_text::thread::story_paras(&frames, &[]);
+    let slices = vectorcraft_text::thread::distribute(vectorcraft_text::FontDb::global(), &frames, &runs, &paras);
+    slices.iter().map(|s| s.runs.iter().map(|r| r.text.as_str()).collect()).collect()
 }
 
 /// A blank story in an area frame, hidden or shown, comes in as a text object that keeps its frame

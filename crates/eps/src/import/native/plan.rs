@@ -4,7 +4,6 @@ use super::slots::{
     same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
-use std::borrow::Cow;
 
 /// A slot's type made from the file's text document, and roughly where it lies on the document.
 pub(super) type Made = (Box<Node>, Option<Rect>);
@@ -402,10 +401,8 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// Mark the made type that has at least half of a piece of the page's type where it draws (or round
 /// it, as far as strokes round type reach) as type the page draws. How many of the page's text
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
-/// ([`spelling`]). Made type has its story's words (`infos` says each slot's story): a story threaded
-/// through several frames is made whole in its first frame's text object, and the later frames,
-/// empty here, are threaded to it after this and show the rest of it. Past `MAX_PAIRS` comparisons
-/// nothing is marked or counted (`None`).
+/// ([`spelling`]). Made type in a frame of a story threaded through several has the words that frame
+/// shows ([`threaded_shares`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`).
 ///
 /// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
 /// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
@@ -420,25 +417,7 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
-    let story_of = |k: usize| infos.get(k).and_then(|i| i.story);
-    // Each story's words and its text, from the made type of its frames (a space between them, so
-    // no word runs from one into the next).
-    let mut stories: std::collections::HashMap<u32, (String, String)> = Default::default();
-    for (k, c) in content.iter().enumerate() {
-        if let (Some(story), Content::Made(node, ..)) = (story_of(k), c) {
-            let (words, text) = stories.entry(story).or_default();
-            let frame = plain_text(node);
-            words.push(' ');
-            words.push_str(&spelling(&frame));
-            text.push(' ');
-            text.push_str(&frame);
-        }
-    }
-    // Each story's words as one string and one by one, worked out once and shared by its frames.
-    let stories: std::collections::HashMap<u32, (String, Arc<[String]>)> = stories
-        .into_iter()
-        .map(|(story, (words, text))| (story, (words, word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect())))
-        .collect();
+    let shares = threaded_shares(infos, content);
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<Arc<Holder>>> = vec![vec![]; objects.len()];
     let mut seen_slots = Vec::new();
@@ -448,17 +427,11 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
         let (spelled, holder) = match &node.kind {
             NodeKind::Text(t) => {
-                let (spelled, pieces) = match story_of(slot).and_then(|s| stories.get(&s)) {
-                    Some((words, pieces)) => (Cow::Borrowed(words.as_str()), pieces.clone()),
-                    None => {
-                        let text = t.plain_text();
-                        (Cow::Owned(spelling(&text)), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect())
-                    }
-                };
+                let text = shares.get(&slot).map_or_else(|| t.plain_text(), Clone::clone);
                 let [a, b, ..] = t.xf.as_coeffs();
-                (spelled, Some(Arc::new((drawn.center(), (a, b), pieces))))
+                (spelling(&text), Some(Arc::new((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect()))))
             }
-            _ => (Cow::Borrowed(""), None),
+            _ => (String::new(), None),
         };
         for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
             if rects.iter().any(|r| holds(drawn, r)) {
@@ -486,9 +459,50 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
     Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count())
 }
 
+/// The text each frame of a story threaded through several frames shows, by slot: the story is made
+/// whole in its first frame's text object, and the later frames, empty here, are threaded to it after
+/// this and show the rest of it, as the opened document flows it through them
+/// ([`vectorcraft_text::thread::distribute`], in the fonts the import has). A story with a frame
+/// whose type isn't made, or that a look draws, or two slots of one frame, isn't flowed: each of its
+/// frames has its own text.
+fn threaded_shares(infos: &[SlotInfo], content: &[Content]) -> std::collections::HashMap<usize, String> {
+    // Each story's frames and slots, in frame order.
+    let mut stories: std::collections::BTreeMap<u32, Vec<(usize, usize)>> = Default::default();
+    for (slot, info) in infos.iter().enumerate() {
+        if let Some(story) = info.story {
+            stories.entry(story).or_default().push((info.frame, slot));
+        }
+    }
+    let mut shares = std::collections::HashMap::new();
+    for mut frames in stories.into_values().filter(|f| f.len() > 1) {
+        frames.sort_unstable();
+        if frames.windows(2).any(|w| w[0].0 == w[1].0) {
+            continue;
+        }
+        let texts: Option<Vec<&vectorcraft_doc::TextObject>> = frames
+            .iter()
+            .map(|&(_, slot)| match (infos.get(slot), content.get(slot)) {
+                (Some(info), Some(Content::Made(node, ..))) if info.look.is_none() => match &node.kind {
+                    NodeKind::Text(t) => Some(&**t),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let Some(texts) = texts else { continue };
+        let runs = vectorcraft_text::thread::story(&texts);
+        let paras = vectorcraft_text::thread::story_paras(&texts, &[]);
+        let slices = vectorcraft_text::thread::distribute(vectorcraft_text::FontDb::global(), &texts, &runs, &paras);
+        for (&(_, slot), slice) in frames.iter().zip(slices) {
+            shares.insert(slot, slice.runs.iter().map(|r| r.text.as_str()).collect());
+        }
+    }
+    shares
+}
+
 /// A made text object that holds a piece of the page's type: the centre of where it draws, the
 /// way its lines run (the first column of its transform) and its words ([`spelling`]).
-type Holder = (Point, (f64, f64), Arc<[String]>);
+type Holder = (Point, (f64, f64), Vec<String>);
 
 /// Is `word` (a [`spelling`]) the last word of one of `by` joined to the first word of another of
 /// them that draws after it, along the first one's lines? Each part is a whole word of its text
