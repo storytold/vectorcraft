@@ -34,6 +34,7 @@
 //! Backspace and Escape do what they do with no width points selected.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
@@ -41,7 +42,7 @@ use craft_geom::kurbo::{Line, ParamCurve, ParamCurveArclen, ParamCurveNearest, P
 use craft_geom::{BezPath, FillRule, Point, Rect, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
-use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer};
+use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer, normalize_profile_start};
 
 use super::pathutil::{eval_fraction, eval_fraction_side, fraction_at, left_normal, nearest_fraction, seg_lengths, tangent};
 use super::{BLUE, diamond};
@@ -247,11 +248,6 @@ impl StartHandle {
 fn unit_vec(v: Vec2) -> Vec2 {
     let len = v.hypot();
     if len > 1e-12 && len.is_finite() { v / len } else { Vec2::new(1.0, 0.0) }
-}
-
-fn norm_start(t: f64) -> f64 {
-    let s = t.rem_euclid(1.0);
-    if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
 }
 
 fn nearest_fraction_continued(
@@ -683,8 +679,12 @@ pub struct WidthTool {
     /// The document's brush library as it was at a revision, so pointer moves and overlays do not
     /// parse it again ([`Self::keeps_size`]).
     brushes: Cell<Option<BrushesAt>>,
-    /// Cached per-owner start handles while the document revision/geometry stays unchanged.
-    start_cache: RefCell<Vec<CachedStartHandles>>,
+    /// Document revision for [`Self::start_cache`], cleared when the revision changes.
+    start_cache_rev: Cell<(u64, u64)>,
+    /// Cached per-owner start handles for the current document revision, keyed by owner without cap.
+    start_cache: RefCell<HashMap<NodeId, CachedStartHandles>>,
+    #[cfg(test)]
+    start_builds: Cell<usize>,
 }
 
 /// A document revision and its brush library ([`WidthTool::keeps_size`]).
@@ -726,6 +726,15 @@ pub fn closed_stroke(doc: &Document, owner: NodeId) -> bool {
         _ => true,
     });
     all && any
+}
+
+/// Whether `owner` (a path or compound path) has at least one closed subpath: `profile_start`
+/// applies to its closed subpaths and open subpaths ignore it.
+pub fn has_closed_subpath(doc: &Document, owner: NodeId) -> bool {
+    paths_of(doc, owner).into_iter().any(|id| match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Path { path, .. }) => path.subpaths.iter().any(|sp| sp.closed),
+        _ => false,
+    })
 }
 
 /// The status message for a press on a stroke the tool leaves alone ([`WidthTool::keeps_size`]).
@@ -915,10 +924,14 @@ impl WidthTool {
     /// Starting-point handles for every closed subpath of `owner`'s profiled stroke.
     fn start_handles_for(&self, cx: &ToolContext, owner: NodeId) -> Vec<StartHandle> {
         let editable = cx.editable_in_isolation();
-        if !editable(owner) || self.keeps_size(cx, owner) || !closed_stroke(cx.doc, owner) {
+        if !editable(owner) || self.keeps_size(cx, owner) || !has_closed_subpath(cx.doc, owner) {
             return vec![];
         }
         let Some(st) = stroke_of(cx.doc, owner).filter(|s| s.profile.is_some()) else { return vec![] };
+        if self.start_cache_rev.get() != cx.revision {
+            self.start_cache.borrow_mut().clear();
+            self.start_cache_rev.set(cx.revision);
+        }
         let start = st.profile_start_norm();
         let seam_left = st.profile.as_ref().map_or(1.0, |pr| {
             let (b, a) = pr.seam_limits();
@@ -948,22 +961,13 @@ impl WidthTool {
             seam_left: seam_left.to_bits(),
             geom_sig,
         };
-        {
-            let cache = self.start_cache.borrow();
-            if let Some(hit) = cache.iter().find(|c| c.key == key) {
-                return hit.handles.clone();
-            }
+        if let Some(hit) = self.start_cache.borrow().get(&owner).filter(|c| c.key == key) {
+            return hit.handles.clone();
         }
+        #[cfg(test)]
+        self.start_builds.set(self.start_builds.get() + 1);
         let handles = Self::build_start_handles(cx, owner, st);
-        let mut cache = self.start_cache.borrow_mut();
-        if let Some(slot) = cache.iter_mut().find(|c| c.key.owner == owner) {
-            *slot = CachedStartHandles { key, handles: handles.clone() };
-        } else {
-            if cache.len() >= 64 {
-                cache.remove(0);
-            }
-            cache.push(CachedStartHandles { key, handles: handles.clone() });
-        }
+        self.start_cache.borrow_mut().insert(owner, CachedStartHandles { key, handles: handles.clone() });
         handles
     }
 
@@ -1427,7 +1431,7 @@ impl Tool for WidthTool {
                             (t, q, tan) = (snapped, sq, stan);
                         }
                     }
-                    let start = norm_start(t);
+                    let start = normalize_profile_start(t);
                     let u = unit_vec(tan);
                     let n = left_normal(u);
                     let left = stroke_of(cx.doc, h.owner)
@@ -1626,7 +1630,7 @@ impl Tool for WidthTool {
         out
     }
     fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
-        if self.drag.is_some() || self.start_drag.is_some() || self.live_hover_start(cx).is_some() || self.start_handle_at(cx, p).is_some() {
+        if self.drag.is_some() || self.start_drag.is_some() || self.live_hover_start(cx).is_some() {
             return Cursor::WidthPoint;
         }
         // The stroke under the pointer, as the last move found it (no search every frame).
@@ -3142,7 +3146,12 @@ mod tests {
                 && pts_tri.iter().any(|pt| (pt[0] - 0.565).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6),
             "opposite-edge jump after clamp keeps raw chord check: {pts_tri:?}"
         );
+    }
 
+    #[test]
+    fn shifted_corner_seam_normals_and_escape_clearing() {
+        let p = paint();
+        let s = Selection::default();
         // Shifted corner seam (0.25 at (300, 100)) preserves outgoing tangent for t=0 and incoming tangent for t=1.
         let mut d_corner = Document::new(500.0, 500.0);
         let l_corner = d_corner.layers[0].id;
@@ -3361,11 +3370,63 @@ mod tests {
         let mut ap_zero = Appearance::default_art();
         ap_zero.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
         let deg_sp = SubPath::polyline(&[Point::new(50.0, 50.0), Point::new(50.0, 50.0), Point::new(50.0, 50.0)], true);
-        d_zero.insert(Some(l_zero), 0, Node::path(id_zero, PathData::new(vec![deg_sp, sq200]), ap_zero)).unwrap();
+        d_zero.insert(Some(l_zero), 0, Node::path(id_zero, PathData::new(vec![deg_sp, sq200.clone()]), ap_zero)).unwrap();
         let c_zero = cx(&d_zero, &s, &p);
         let t_zero_h = WidthTool { hover_start_owner: Some(id_zero), ..Default::default() };
         let zhs = t_zero_h.visible_start_handles(&c_zero);
         assert_eq!(zhs.len(), 1);
         assert_eq!(zhs[0].sub, 1, "only nonzero sibling contour gets a start triangle");
+
+        // Mixed open + closed compound path shows a start triangle on its closed subpath only.
+        let mut d_mix = Document::new(500.0, 500.0);
+        let l_mix = d_mix.layers[0].id;
+        let closed_id = d_mix.alloc_id();
+        let open_id = d_mix.alloc_id();
+        let comp_id = d_mix.alloc_id();
+        let mut ap_mix = Appearance::default_art();
+        ap_mix.stroke_mut().unwrap().width = 8.0;
+        ap_mix.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        ap_mix.stroke_mut().unwrap().profile_start = 0.25;
+        let closed_child = Arc::new(Node::path(closed_id, PathData::single(sq200.clone()), Appearance::default()));
+        let open_child = Arc::new(Node::path(
+            open_id,
+            PathData::single(SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(80.0, 10.0)], false)),
+            Appearance::default(),
+        ));
+        let mut comp = Node::new(comp_id, NodeKind::Compound { children: vec![closed_child, open_child], rule: FillRule::NonZero });
+        comp.appearance = ap_mix.into();
+        d_mix.insert(Some(l_mix), 0, comp).unwrap();
+        let s_mix = Selection { objects: vec![comp_id], ..Default::default() };
+        let c_mix = cx(&d_mix, &s_mix, &p);
+        let t_mix = WidthTool::default();
+        let mhs = t_mix.visible_start_handles(&c_mix);
+        assert_eq!(mhs.len(), 1);
+        assert_eq!(mhs[0].id, closed_id, "mixed compound shows start triangle on closed subpath only");
+
+        // Cache keyed by owner without a 64-entry cap does not thrash with 120 selected profiled paths
+        // across repeated overlays, pointer moves, and cursor queries.
+        let mut d_many = Document::new(2000.0, 2000.0);
+        let l_many = d_many.layers[0].id;
+        let mut s_many = Selection::default();
+        for k in 0..120 {
+            let id = d_many.alloc_id();
+            let x = (k % 12) as f64 * 120.0 + 20.0;
+            let y = (k / 12) as f64 * 120.0 + 20.0;
+            let sp = SubPath::polyline(&[Point::new(x, y), Point::new(x + 80.0, y), Point::new(x + 80.0, y + 80.0), Point::new(x, y + 80.0)], true);
+            let mut ap = Appearance::default_art();
+            ap.stroke_mut().unwrap().width = 6.0;
+            ap.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+            d_many.insert(Some(l_many), k, Node::path(id, PathData::single(sp), ap)).unwrap();
+            s_many.objects.push(id);
+        }
+        let c_many = cx(&d_many, &s_many, &p);
+        let mut t_many = WidthTool::default();
+        for frame in 0..3 {
+            let pt = Point::new(50.0 + frame as f64 * 10.0, 50.0);
+            t_many.pointer(&c_many, &ev(PointerKind::Move, pt.x, pt.y, Mods::default()));
+            let _ = t_many.overlays(&c_many);
+            let _ = t_many.cursor(&c_many, pt, Mods::default());
+        }
+        assert_eq!(t_many.start_builds.get(), 120, "120 selected paths build start handles once per revision without thrashing");
     }
 }

@@ -261,8 +261,12 @@ impl StrokeLayer {
     pub fn profile_max(&self) -> f64 {
         self.profile.as_ref().and_then(|p| p.points.iter().map(|&(_, l, r)| l.max(r)).reduce(f64::max)).unwrap_or(1.0).max(0.0)
     }
-    /// [`Self::profile_start`] wrapped into `[0, 1)`, with non-finite values treated as `0.0`.
+    /// [`Self::profile_start`] wrapped into `[0, 1)`, returning `0.0` when there is no profile or
+    /// the offset is non-finite.
     pub fn profile_start_norm(&self) -> f64 {
+        if self.profile.is_none() {
+            return 0.0;
+        }
         normalize_profile_start(self.profile_start)
     }
     /// Map a subpath arc-length fraction `path_t` (`0..=1`) to its width-profile coordinate.
@@ -357,7 +361,7 @@ impl StrokeLayer {
 }
 
 /// Wrap `profile_start` into `[0, 1)`, treating non-finite or seam-adjacent values as `0.0`.
-fn normalize_profile_start(raw: f64) -> f64 {
+pub fn normalize_profile_start(raw: f64) -> f64 {
     if !raw.is_finite() {
         return 0.0;
     }

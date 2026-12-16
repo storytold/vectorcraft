@@ -8,10 +8,12 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile, normalize_profile_start};
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
-use vectorcraft_tools::distort::{PinSet, arap, closed_stroke, collect_points, mesh_for, project_node, stroke_owner, warp_from_rest, warp_node_with};
+use vectorcraft_tools::distort::{
+    PinSet, arap, closed_stroke, collect_points, has_closed_subpath, mesh_for, project_node, stroke_owner, warp_from_rest, warp_node_with,
+};
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
 use super::{
@@ -73,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Profile Start",
             [],
             None,
-            "{id, start: 0..1 (fraction along a closed subpath where the width profile starts; wraps modulo 1)} → {start}. Moves where the stroke's width profile starts along a closed path; open paths keep 0.",
+            "{id, start: 0..1 (fraction along closed subpaths where the width profile starts; wraps modulo 1)} → {start}. Moves where the stroke's width profile starts along every closed subpath of a path or compound path (at least one closed subpath required; open subpaths ignore it and keep 0).",
             has_doc,
             width_profile_set_start
         ),
@@ -428,6 +430,9 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
         if !half.is_finite() || half <= 0.0 || !pt.1.is_finite() || !pt.2.is_finite() {
             return Err(bad(C, "width factors must be finite"));
         }
+        if st.profile.is_none() {
+            st.profile_start = 0.0;
+        }
         let mut prof = st.profile.take().unwrap_or_else(uniform);
         let seam = matched_seam(&prof, closed);
         let partner = |prof: &WidthProfile, i| {
@@ -511,6 +516,9 @@ fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
     super::overprint::edit_counted(s, "Copy Width Point", |d| {
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
+        if st.profile.is_none() {
+            st.profile_start = 0.0;
+        }
         let mut prof = st.profile.take().unwrap_or_else(uniform);
         let i = point_index(p, &prof, C)?.ok_or_else(|| bad(C, "missing index"))?;
         let (from, l, r) = prof.points[i];
@@ -626,8 +634,9 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(st) = n.appearance.stroke_mut() {
+                let had_profile = st.profile.is_some();
                 st.profile = profile.clone();
-                if st.profile.is_none() {
+                if !had_profile || st.profile.is_none() {
                     st.profile_start = 0.0;
                 }
             }
@@ -644,12 +653,11 @@ fn width_profile_set_start(s: &mut Session, p: &Value) -> Result<Value> {
     if !raw.is_finite() {
         return Err(bad(C, "`start` must be a finite number"));
     }
-    let wrapped = raw.rem_euclid(1.0);
-    let start = if wrapped >= 1.0 - 1e-12 || wrapped <= 1e-12 { 0.0 } else { wrapped };
+    let start = normalize_profile_start(raw);
     super::overprint::edit_counted(s, "Width Profile Start", |d| {
         let owner = stroke_owner(d, id);
-        if !closed_stroke(d, owner) {
-            return Err(bad(C, "path must be closed"));
+        if !has_closed_subpath(d, owner) {
+            return Err(bad(C, "path must have a closed subpath"));
         }
         let st = weighted_stroke(d, id)?;
         if st.profile.is_none() {

@@ -345,4 +345,61 @@ fn sliding_width_profile_start_point_on_closed_path_undoes_in_one_step() {
     let line = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 400, "x2": 300, "y2": 400})).unwrap()["id"].as_u64().unwrap());
     s.execute("stroke.set", &json!({"ids": [line.0], "weight": 10, "profile": "lens"})).unwrap();
     assert!(s.execute("stroke.widthProfile.setStart", &json!({"id": line.0, "start": 0.25})).is_err());
+
+    // `document.inspect` reports `strokeOptions.profileStart`, and `stroke.set` accepts `strokeOptions` back unchanged.
+    s.execute("stroke.widthProfile.setStart", &json!({"id": id.0, "start": 0.375})).unwrap();
+    let inspected = s.execute("document.inspect", &json!({})).unwrap();
+    let opts =
+        inspected["layers"][0]["children"].as_array().unwrap().iter().find(|n| n["id"].as_u64() == Some(id.0)).unwrap()["strokeOptions"].clone();
+    assert!((opts["profileStart"].as_f64().unwrap() - 0.375).abs() < 1e-9, "{opts}");
+    let mut round_trip = opts.as_object().unwrap().clone();
+    round_trip.insert("ids".into(), json!([id.0]));
+    s.execute("stroke.set", &Value::Object(round_trip)).unwrap();
+    assert!((s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile_start_norm() - 0.375).abs() < 1e-9);
+
+    // A mixed open + closed compound path honors and edits `profileStart` on its closed subpath.
+    let (mut sm, closed_id, _) = circle();
+    sm.execute("stroke.set", &json!({"ids": [closed_id.0], "profile": "lens"})).unwrap();
+    sm.execute("stroke.widthProfile.setStart", &json!({"id": closed_id.0, "start": 0.25})).unwrap();
+    let open_id = NodeId(sm.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 100, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+    sm.execute("select.set", &json!({"ids": [closed_id.0, open_id.0]})).unwrap();
+    let cid = NodeId(sm.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert!((sm.doc().unwrap().doc.node(cid).unwrap().appearance.stroke().unwrap().profile_start_norm() - 0.25).abs() < 1e-9);
+    let moved = sm.execute("stroke.widthProfile.setStart", &json!({"id": cid.0, "start": 0.6})).unwrap();
+    assert!((moved["start"].as_f64().unwrap() - 0.6).abs() < 1e-9);
+    assert!((sm.doc().unwrap().doc.node(cid).unwrap().appearance.stroke().unwrap().profile_start_norm() - 0.6).abs() < 1e-9);
+    sm.execute("stroke.widthProfile.setStart", &json!({"id": cid.0, "start": 0.0})).unwrap();
+    assert_eq!(sm.doc().unwrap().doc.node(cid).unwrap().appearance.stroke().unwrap().profile_start_norm(), 0.0);
+
+    // Clearing a stroke's profile (including via Shape Builder partial edges) never leaks an old `profile_start` into the next profile.
+    let (mut sb, rect_a, _) = circle();
+    sb.execute("stroke.set", &json!({"ids": [rect_a.0], "profile": "taperStart"})).unwrap();
+    sb.execute("stroke.widthProfile.setStart", &json!({"id": rect_a.0, "start": 0.4})).unwrap();
+    // Simulate a partial-edge clear (as Shape Builder's `fit_to_edge` does) or stale field on a uniform stroke.
+    sb.edit("clear", |d, _| {
+        d.node_mut(rect_a).unwrap().appearance.stroke_mut().unwrap().profile = None;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sb.doc().unwrap().doc.node(rect_a).unwrap().appearance.stroke().unwrap().profile_start_norm(), 0.0);
+    sb.execute("stroke.set", &json!({"ids": [rect_a.0], "profile": "lens"})).unwrap();
+    assert_eq!(sb.doc().unwrap().doc.node(rect_a).unwrap().appearance.stroke().unwrap().profile_start_norm(), 0.0);
+    sb.edit("stale", |d, _| {
+        let st = d.node_mut(rect_a).unwrap().appearance.stroke_mut().unwrap();
+        st.profile = None;
+        st.profile_start = 0.4;
+        Ok(())
+    })
+    .unwrap();
+    sb.execute("stroke.widthPoint.set", &json!({"id": rect_a.0, "t": 0.5, "left": 10.0, "right": 10.0})).unwrap();
+    assert_eq!(sb.doc().unwrap().doc.node(rect_a).unwrap().appearance.stroke().unwrap().profile_start_norm(), 0.0);
+
+    // Scripts can execute `stroke.widthProfile.setStart` as an undoable document edit.
+    let (mut sc, sc_id, _) = circle();
+    sc.execute("stroke.set", &json!({"ids": [sc_id.0], "profile": "lens"})).unwrap();
+    let src = format!("vc.run('stroke.widthProfile.setStart', {{id: {}, start: 0.75}});", sc_id.0);
+    sc.execute("script.run", &json!({"source": src, "name": "start.js", "answers": []})).unwrap();
+    assert!((sc.doc().unwrap().doc.node(sc_id).unwrap().appearance.stroke().unwrap().profile_start_norm() - 0.75).abs() < 1e-9);
+    sc.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(sc.doc().unwrap().doc.node(sc_id).unwrap().appearance.stroke().unwrap().profile_start_norm(), 0.0);
 }

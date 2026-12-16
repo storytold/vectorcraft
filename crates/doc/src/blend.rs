@@ -639,11 +639,8 @@ fn prepare_stroke_profile(x: &StrokeLayer, y: &StrokeLayer, closure: (StrokeClos
     if (xs - ys).abs() <= 1e-12 {
         return None;
     }
-    let shift = |p: &WidthProfile, ps: f64| {
-        if ps > 0.0 { reorient_profile_points(p, Orient { start: -ps, closed: true, ..Orient::default() }) } else { p.clone() }
-    };
-    let xp = x.profile.as_ref().map(|p| shift(p, xs));
-    let yp = y.profile.as_ref().map(|p| shift(p, ys));
+    let xp = x.profile.as_ref().map(|p| p.shifted_by(xs));
+    let yp = y.profile.as_ref().map(|p| p.shifted_by(ys));
     Some(PreparedProfile::new(xp.as_ref(), yp.as_ref(), Some(MAX_BLEND_PROFILE_POINTS)))
 }
 
@@ -707,9 +704,9 @@ fn lerp_stroke(
         o.profile_start = xs;
     } else if closure.0 == StrokeClosure::Mixed || closure.1 == StrokeClosure::Mixed {
         // Mixed paths share one profile across open and closed subpaths: keep the profile unshifted
-        // for open subpaths and interpolate the offset for the closed ones.
+        // for open subpaths and interpolate the cyclic offset along the shorter arc.
         o.profile = lerp_profile(x.profile.as_ref(), y.profile.as_ref(), t);
-        o.profile_start = lerp_f64(xs, ys, t);
+        o.profile_start = lerp_profile_start(xs, ys, t);
     } else {
         o.profile = prepare_stroke_profile(x, y, closure).map(|p| p.at(t));
         o.profile_start = 0.0;
@@ -733,6 +730,15 @@ fn clear_profile_start(ap: &mut Appearance) {
             s.profile_start = 0.0;
         }
     }
+}
+
+/// Interpolate a cyclic `[0, 1)` profile start along the shorter arc (`d in (-0.5, 0.5]`).
+fn lerp_profile_start(a: f64, b: f64, t: f64) -> f64 {
+    let mut d = (b - a).rem_euclid(1.0);
+    if d > 0.5 {
+        d -= 1.0;
+    }
+    crate::normalize_profile_start(a + d * t)
 }
 
 fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closure: (StrokeClosure, StrokeClosure)) -> Appearance {
@@ -1457,8 +1463,7 @@ pub fn reverse_stroke_records(n: &mut Node, reversed: &[bool]) {
         if let AppearanceItem::Stroke(s) = it {
             if all_closed && orient.reversed && orient.fold.is_none() && s.profile.is_some() && s.profile_start_norm() > 0.0 {
                 let ps = s.profile_start_norm();
-                let new_start = (orient.seam() - ps).rem_euclid(1.0);
-                let new_start = if new_start >= 1.0 - 1e-12 || new_start <= 1e-12 { 0.0 } else { new_start };
+                let new_start = crate::normalize_profile_start(orient.seam() - ps);
                 // Reorient dashes/recordings normally via `orient`, while preserving `profile` shape in-place with shifted `profile_start`.
                 let prof = s.profile.take();
                 reorient_stroke(s, orient, &lens);
@@ -7373,5 +7378,26 @@ mod tests {
         };
         let cm_steps = blend_steps(&[make_close_many(28, 0.0), make_close_many(29, 1.0 / 8192.0)], &spec_many);
         assert!(cm_steps[0] < 300 && cm_steps[0] >= 10, "4096 close-pair shifted blend throttles tightly: {cm_steps:?}");
+
+        // Mixed-closure blend interpolates `profile_start` along the shorter cyclic arc (0.9 to 0.1 -> 0.0 at midpoint)
+        // and treats a key without a profile as start 0.0 (0.9 to uniform -> 0.95 at midpoint).
+        let mixed = PathData::new(vec![
+            SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 40.0), Point::new(0.0, 40.0)], true),
+            SubPath::polyline(&[Point::new(50.0, 0.0), Point::new(90.0, 0.0)], false),
+        ]);
+        let make_mixed = |id: u64, profile: Option<WidthProfile>, start: f64| {
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+            let st = ap.stroke_mut().unwrap();
+            st.profile = profile;
+            st.profile_start = start;
+            Arc::new(Node::path(NodeId(id), mixed.clone(), ap))
+        };
+        let wrap_mid =
+            Lerp::new(&make_mixed(30, Some(WidthProfile::lens()), 0.9), &make_mixed(31, Some(WidthProfile::lens()), 0.1), (None, None)).at(0.5);
+        assert_eq!(wrap_mid.appearance.stroke().unwrap().profile_start_norm(), 0.0, "0.9 -> 0.1 midpoint wraps through 0.0");
+
+        let no_prof_mid = Lerp::new(&make_mixed(32, Some(WidthProfile::lens()), 0.9), &make_mixed(33, None, 0.5), (None, None)).at(0.5);
+        let mid_start = no_prof_mid.appearance.stroke().unwrap().profile_start_norm();
+        assert!((mid_start - 0.95).abs() < 1e-9, "0.9 -> no-profile (0.0) midpoint is 0.95, got {mid_start}");
     }
 }

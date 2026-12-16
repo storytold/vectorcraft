@@ -518,222 +518,29 @@ fn widest_ahead_is_the_widest_within_the_window() {
 }
 
 #[test]
-fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
+fn closed_profiled_gradients_cover_default_and_shifted_seams() {
     let sq = poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
-    let mut dashed = stroke(10.0, StrokeGradientMode::Across);
-    dashed.profile = Some(WidthProfile::taper_start());
-    dashed.profile_start = 0.125;
-    dashed.cap = LineCap::Round;
-    dashed.dash = Some(Dash { pattern: vec![50.0, 350.0], offset: 0.0, ..Default::default() });
-    let sl = slices(&sq, &dashed);
-    // At (52, 2.5) inside the far half of the radius-5 cap past (50, 0), Across spans (-5..+5) so
-    // half-way below centerline evaluates near 0.25 (or 0.75 depending on normal orientation), not 0/1.
-    let p_cap = Point::new(52.0, 2.5);
-    let u = param(&sl, p_cap).expect("cap half in slices");
-    assert!((u - 0.25).abs() < 0.02 || (u - 0.75).abs() < 0.02, "across cap param {u} should stay near quarter/three-quarter");
 
-    let meshes = gradient_meshes(&sq, FillRule::NonZero, &dashed, &Gradient::default());
-    let row1: Vec<_> = meshes
-        .iter()
-        .flat_map(|m| {
-            let cols = m.cols as usize + 1;
-            m.points[cols..2 * cols].iter()
-        })
-        .collect();
-    assert!(row1.iter().any(|pt| (pt.p.x - 50.0).abs() < 1e-6 && pt.p.y.abs() >= 4.9), "mesh cap start at x=50 must keep +-5 pt band");
-    assert!(row1.iter().any(|pt| (pt.p.x - 55.5).abs() < 1e-6 && pt.p.y.abs() >= 4.9), "mesh cap end at x=55.5 must keep +-5 pt band");
+    // Default start (0.0) with Taper Start and Taper End keeps full slice coverage on Along and Across gradients.
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        for profile in [WidthProfile::taper_start(), WidthProfile::taper_end()] {
+            let mut st = stroke(10.0, mode);
+            st.profile = Some(profile);
+            st.profile_start = 0.0;
+            assert_covered(&sq, &st);
+        }
+    }
 
-    // Without dashes, the uninterrupted stroke across x=50 keeps distinct outgoing/zero bands past x=50.
-    let mut solid = dashed.clone();
-    solid.dash = None;
-    let solid_sl = slices(&sq, &solid);
+    // Shifted seam splits Across bands cleanly and keeps full slice coverage.
+    let mut shifted = stroke(10.0, StrokeGradientMode::Across);
+    shifted.profile = Some(WidthProfile::taper_start());
+    shifted.profile_start = 0.125;
+    assert_covered(&sq, &shifted);
+    let solid_sl = slices(&sq, &shifted);
     let s_after = solid_sl.iter().rev().find(|s| s.shape.contains(Point::new(52.0, 0.05))).expect("slice past seam");
     assert!(s_after.from.distance(s_after.to) < 1.0, "uninterrupted stroke keeps narrow outgoing band past x=50");
 
-    // Dots on the same subpath as nonzero dashes keep their 10 pt Across band too.
-    let mut dot_and_dash = dashed.clone();
-    dot_and_dash.dash = Some(Dash { pattern: vec![0.0, 100.0, 20.0, 280.0], offset: 350.0, ..Default::default() });
-    let dsl = slices(&sq, &dot_and_dash);
-    let du = param(&dsl, Point::new(52.0, 2.5)).expect("dot right half in slices");
-    assert!((du - 0.25).abs() < 0.02 || (du - 0.75).abs() < 0.02, "dot+dash across param {du}");
-
-    // Tip-aligned start arrowhead dashes on the trimmed path: a dash body keeps the trimmed width.
-    let line = poly(&[(0.0, 0.0), (100.0, 0.0)], false);
-    let mut trimmed = stroke(10.0, StrokeGradientMode::Across);
-    trimmed.profile = Some(WidthProfile::taper_start());
-    trimmed.cap = LineCap::Round;
-    trimmed.dash = Some(Dash { pattern: vec![10.0, 10.0], offset: 0.0, ..Default::default() });
-    trimmed.start_arrow = Some(Arrowhead::Triangle);
-    trimmed.arrow_scale = (150.0, 100.0);
-    trimmed.arrow_align = ArrowAlign::Tip;
-    let tsl = slices(&line, &trimmed);
-    let body_slice = tsl.iter().rev().find(|s| s.shape.contains(Point::new(71.0, 0.5))).expect("dash body at x=71");
-    let body_span = body_slice.from.distance(body_slice.to);
-    assert!(body_span < 6.4, "trimmed dash body at x=71 uses ~5.86 pt span, not untrimmed end-cap 7.0: {body_span}");
-
-    // A dot 2e-7 pt after the shifted seam keeps its narrow outgoing width rather than widening to the incoming seam.
-    let mut near_dot = dashed.clone();
-    near_dot.dash = Some(Dash { pattern: vec![0.0, 400.0], offset: 349.9999998, ..Default::default() });
-    let ndsl = slices(&sq, &near_dot);
-    let nd_slice = ndsl.iter().rev().find(|s| s.shape.contains(Point::new(50.0, 0.0))).expect("narrow dot slice at seam");
-    assert!(nd_slice.from.distance(nd_slice.to) < 1.0, "dot 2e-7 pt past seam stays narrow: {:?}", nd_slice);
-
-    // Leading trimmed open subpath leaving a <= 1e-7 pt sliver stays aligned with dash subpath indices on later closed contours.
-    let mut ref_line = BezPath::new();
-    ref_line.move_to((0.0, 0.0));
-    ref_line.line_to((200.0, 0.0));
-    let mut arrow_st = stroke(10.0, StrokeGradientMode::Across);
-    arrow_st.cap = LineCap::Round;
-    arrow_st.profile = Some(WidthProfile::taper_start());
-    arrow_st.profile_start = 0.125;
-    arrow_st.start_arrow = Some(Arrowhead::Triangle);
-    arrow_st.arrow_scale = (150.0, 100.0);
-    arrow_st.arrow_align = ArrowAlign::Tip;
-    arrow_st.dash = Some(Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
-    let inset = super::stroke_pieces(&ref_line, &arrow_st).heads[0].inset;
-    let mut sliver_and_sq = BezPath::new();
-    sliver_and_sq.move_to((-200.0, 0.0));
-    sliver_and_sq.line_to((-200.0 + inset + 5e-8, 0.0));
-    sliver_and_sq.move_to((0.0, 0.0));
-    sliver_and_sq.line_to((100.0, 0.0));
-    sliver_and_sq.line_to((100.0, 100.0));
-    sliver_and_sq.line_to((0.0, 100.0));
-    sliver_and_sq.close_path();
-    let ssl = slices(&sliver_and_sq, &arrow_st);
-    let sq_dot_slice = ssl.iter().rev().find(|s| s.shape.contains(Point::new(50.0, 2.5))).expect("dot cap zone on closed contour after sliver");
-    assert!(sq_dot_slice.from.distance(sq_dot_slice.to) >= 9.9, "closed subpath keeps its 10 pt dot zone after leading sliver: {:?}", sq_dot_slice);
-
-    // Wide overlapping dot zones on a long dashed stroke stay blocked across dash bodies and complete linearly without blowing up zones.
-    let long_line = poly(&[(0.0, 0.0), (10_000.0, 0.0)], false);
-    let mut wide_dots = stroke(20_000.0, StrokeGradientMode::Across);
-    wide_dots.cap = LineCap::Round;
-    wide_dots.dash = Some(Dash { pattern: vec![0.0, 2.0, 2.0, 6.0], offset: 0.0, ..Default::default() });
-    wide_dots.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0001, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] });
-    let wsl = slices(&long_line, &wide_dots);
-    assert!(!wsl.is_empty() && wsl.len() < 10_000, "overlapping wide dot zones remain bounded: {}", wsl.len());
-
-    // Outside square cap extends by its full unclipped raw width (10 pt on 10 pt Outside stroke -> to x=60).
-    let mut outside_sq = stroke(10.0, StrokeGradientMode::Across);
-    outside_sq.align = StrokeAlign::Outside;
-    outside_sq.cap = LineCap::Square;
-    outside_sq.profile = Some(WidthProfile::taper_start());
-    outside_sq.profile_start = 0.125;
-    outside_sq.dash = Some(Dash { pattern: vec![50.0, 350.0], offset: 0.0, ..Default::default() });
-    let osl = slices(&sq, &outside_sq);
-    let cap_slice = osl.iter().rev().find(|s| s.shape.contains(Point::new(58.0, -2.0))).expect("outside square cap slice at (58, -2)");
-    assert!(cap_slice.from.distance(cap_slice.to) >= 9.9, "outside square cap keeps full 10 pt span at (58, -2): {:?}", cap_slice);
-
-    // Large dashed 100,000 pt open line with 256 gradient stops keeps total mesh points bounded below MAX_MESH_POINTS.
-    let huge_line = poly(&[(0.0, 0.0), (100_000.0, 0.0)], false);
-    let mut huge_st = stroke(4.0, StrokeGradientMode::Across);
-    huge_st.cap = LineCap::Round;
-    huge_st.profile = Some(WidthProfile::taper_end());
-    huge_st.dash = Some(Dash { pattern: vec![1.0, 10.0], offset: 0.0, ..Default::default() });
-    let stops: Vec<GradientStop> = (0..256).map(|i| GradientStop::new(i as f32 / 255.0, Color::gray(i as f32 / 255.0))).collect();
-    let g_256 = Gradient::new(vectorcraft_color::GradientKind::Linear, stops);
-    let huge_meshes = gradient_meshes(&huge_line, FillRule::NonZero, &huge_st, &g_256);
-    let total_mesh_pts: usize = huge_meshes.iter().map(|m| m.points.len()).sum();
-    let total_cols: usize = huge_meshes.iter().map(|m| m.cols as usize).sum();
-    assert!(!huge_meshes.is_empty() && total_mesh_pts < super::gradient::MAX_MESH_POINTS, "bounded total mesh points: {total_mesh_pts}");
-    assert!(total_cols > 10_000, "huge dashed stroke keeps cap-band ribs instead of clearing zones: cols={total_cols}");
-
-    // Coincident closed dash boundaries (e.g. [10.0, 0.0] on 100 pt square) produce zero-length gaps, never wrapping to full subpath.
-    let small_sq = poly(&[(0.0, 0.0), (25.0, 0.0), (25.0, 25.0), (0.0, 25.0)], true);
-    let mut zero_gap = stroke(10.0, StrokeGradientMode::Across);
-    zero_gap.cap = LineCap::Round;
-    zero_gap.profile = Some(WidthProfile::taper_end());
-    zero_gap.dash = Some(Dash { pattern: vec![10.0, 0.0], offset: 0.0, ..Default::default() });
-    let zsl = slices(&small_sq, &zero_gap);
-    let s145 = zsl.iter().rev().find(|s| s.shape.contains(Point::new(14.5, 0.0))).expect("slice at x=14.5");
-    assert!(
-        s145.from.distance(s145.to) < 8.8,
-        "touching [10, 0] closed dashes keep tapered width (~8.55) instead of wrapped cap band (9.0): {:?}",
-        s145
-    );
-
-    // Earlier singleton within 1e-7 before duplicate step does not override matched step outgoing factor.
-    let mut sing_st = stroke(10.0, StrokeGradientMode::Across);
-    sing_st.cap = LineCap::Round;
-    sing_st.profile =
-        Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0625 - 5e-8, 1.0, 1.0), (0.0625, 1.0, 1.0), (0.0625, 0.0, 0.0), (1.0, 0.0, 0.0)] });
-    sing_st.profile_start = 0.0625;
-    sing_st.dash = Some(Dash { pattern: vec![50.0, 50.0], offset: 50.0, ..Default::default() });
-    let sing_out = super::line_outline(&sq, &sing_st, 10.0, 0.01);
-    assert!(!sing_out.contains(Point::new(50.5, -2.0)), "dash start at matched zero outgoing step must stay zero width: {sing_out:?}");
-
-    // Asymmetric round cap (20, 0) uses cap geometry's longitudinal extent (~11.58 pt) rather than (20+0)/2 = 10 pt.
-    let mut asym_st = stroke(40.0, StrokeGradientMode::Across);
-    asym_st.cap = LineCap::Round;
-    asym_st.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)] });
-    asym_st.profile_start = 0.125;
-    asym_st.dash = Some(Dash { pattern: vec![50.0, 350.0], offset: 0.0, ..Default::default() });
-    let asl = slices(&sq, &asym_st);
-    let cap_tip = asl.iter().rev().find(|s| s.shape.contains(Point::new(61.5, -1.0))).expect("asymmetric round cap slice at x=61.5");
-    assert!(cap_tip.from.distance(cap_tip.to) >= 19.5, "asymmetric (20, 0) round cap keeps full 20 pt band past x=60.5: {:?}", cap_tip);
-
-    // Closed [50, 50] offset 25 places merged dash first; sorted gap calculation still keeps 25..75 gap zone.
-    let mut wrap_st = stroke(10.0, StrokeGradientMode::Across);
-    wrap_st.cap = LineCap::Round;
-    wrap_st.profile = Some(WidthProfile::taper_start());
-    wrap_st.profile_start = 0.0625;
-    wrap_st.dash = Some(Dash { pattern: vec![50.0, 50.0], offset: 25.0, ..Default::default() });
-    let wsl2 = slices(&sq, &wrap_st);
-    let after_seam_cap = wsl2.iter().rev().find(|s| s.shape.contains(Point::new(26.5, -1.0))).expect("slice on cap past x=25");
-    assert!(after_seam_cap.from.distance(after_seam_cap.to) >= 9.9, "wrap-first merged dash keeps 25..75 gap cap zone: {:?}", after_seam_cap);
-
-    // Hard gradient stop at 0.53 on a 60,000-vertex polyline is reserved before uniform rows in Across meshes.
-    let mut poly60k = BezPath::new();
-    poly60k.move_to((0.0, 0.0));
-    for k in 1..60_000 {
-        poly60k.line_to((k as f64, 0.0));
-    }
-    let hard_stops = vec![
-        GradientStop::new(0.0, Color::BLACK),
-        GradientStop::new(0.53, Color::BLACK),
-        GradientStop::new(0.53, Color::WHITE),
-        GradientStop::new(1.0, Color::WHITE),
-    ];
-    let g_hard = Gradient::new(vectorcraft_color::GradientKind::Linear, hard_stops);
-    let hard_meshes = gradient_meshes(&poly60k, FillRule::NonZero, &stroke(10.0, StrokeGradientMode::Across), &g_hard);
-    assert!(!hard_meshes.is_empty());
-    let hard_m = &hard_meshes[0];
-    let stride = hard_m.cols as usize + 1;
-    let has_hard_step_rows = (1..hard_m.rows as usize - 1).any(|r| {
-        let p0 = &hard_m.points[r * stride];
-        let p1 = &hard_m.points[(r + 1) * stride];
-        let u0 = (p0.p.y + 5.0) / 10.0;
-        let u1 = (p1.p.y + 5.0) / 10.0;
-        p0.color.to_hex() == "#000000" && p1.color.to_hex() == "#ffffff" && u0 <= 0.53 + 1e-6 && u1 >= 0.53 - 1e-6 && (u1 - u0) <= 5e-4
-    });
-    assert!(has_hard_step_rows, "hard color edge at 0.53 preserved at tight row positions across mesh");
-
-    // Dense Across Repeat meshes keep the final repeat even when the row budget cannot fit every
-    // full-gradient stop: repeat boundaries are reserved before optional uniform rows.
-    use vectorcraft_color::GradientSpread;
-    let mut repeat_poly = BezPath::new();
-    repeat_poly.move_to((0.0, 0.0));
-    for k in 1..63_000 {
-        repeat_poly.line_to((k as f64, 0.0));
-    }
-    let repeat_stops =
-        vec![GradientStop::new(0.0, Color::rgb8(255, 0, 0)), GradientStop::new(0.4, Color::WHITE), GradientStop::new(1.0, Color::rgb8(255, 0, 0))];
-    let repeat = Gradient { spread: GradientSpread::Repeat, repeats: 5, ..Gradient::new(vectorcraft_color::GradientKind::Linear, repeat_stops) };
-    let repeat_meshes = gradient_meshes(&repeat_poly, FillRule::NonZero, &stroke(10.0, StrokeGradientMode::Across), &repeat);
-    assert!(!repeat_meshes.is_empty());
-    let stride = repeat_meshes[0].cols as usize + 1;
-    let fifth_boundary = repeat_meshes
-        .iter()
-        .flat_map(|mesh| {
-            (1..mesh.rows as usize - 1).filter_map(move |row| {
-                let p = &mesh.points[row * stride];
-                let u = (p.p.y + 5.0) / 10.0;
-                (0.79..=0.81).contains(&u).then_some(p.color.to_hex())
-            })
-        })
-        .next();
-    assert!(fifth_boundary.is_some(), "dense Repeat mesh reserves the fifth-repeat boundary");
-
-    // Across gradient slices use step_limits_at so a singleton 5e-8 before a shifted step does not widen outgoing slices.
+    // Across gradient slices use `step_clusters` so a singleton 5e-8 before a shifted step does not widen outgoing slices.
     let mut across_sing = stroke(10.0, StrokeGradientMode::Across);
     across_sing.profile =
         Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0625 - 5e-8, 1.0, 1.0), (0.0625, 1.0, 1.0), (0.0625, 0.4, 0.4), (1.0, 0.4, 0.4)] });

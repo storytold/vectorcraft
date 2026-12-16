@@ -48,13 +48,6 @@ pub const STROKE_OUTLINE_LOBES: &str = "a stroke's trimmed outline was too compl
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
 
-/// If `profile` has an explicit step cluster (consecutive knots within `1e-9`) covering `u`
-/// (within `1e-12`), returns its `(before, after)` factors directly in `O(log N)`.
-#[cfg(test)]
-pub(super) fn exact_step_at(profile: &WidthProfile, u: f64) -> Option<((f64, f64), (f64, f64))> {
-    profile.step_limits_at(u)
-}
-
 /// The stroke trimming setting, locked while a change is published to readers.
 static TRIM_INNER_LOBES: Mutex<bool> = Mutex::new(false);
 

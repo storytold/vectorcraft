@@ -369,7 +369,8 @@ fn densify(
     };
     // A flat profile draws the same straight pieces as before: sample only its points.
     let constant = profile.points.first().is_some_and(|f| profile.points.iter().all(|p| (p.1 - f.1).abs() <= 1e-12 && (p.2 - f.2).abs() <= 1e-12));
-    let cap = (4096 / ts.len().max(1)).max(1);
+    let windows = ts.windows(2).filter(|w| w[1] >= span.0 - 1e-9 && w[0] <= span.1 + 1e-9).count();
+    let cap = (4096 / windows.max(1)).max(1);
     // A curved path's flattened points already sample the width along the subpath. On a dense
     // piece the profile's own points are enough; a straight run has only its ends, so it needs
     // the extra samples. This keeps curved, profiled art close to a uniform stroke's size.
@@ -1815,11 +1816,10 @@ mod tests {
         assert!(out_near_corner.contains(Point::new(98.0, -3.5)), "wide incoming face reaches up to seam: {out_near_corner:?}");
         assert!(!out_near_corner.contains(Point::new(103.5, 2.0)), "corner past seam stays on zero outgoing side: {out_near_corner:?}");
         assert!(
-            crate::stroke::exact_step_at(
-                &WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] },
-                0.5
-            )
-            .is_some()
+            WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] }
+                .step_clusters()
+                .at(0.5)
+                .is_some()
         );
 
         // Shifted seam 6e-10 pt past first vertex (profile_start = 1.5e-12) still steps at (0, 0).

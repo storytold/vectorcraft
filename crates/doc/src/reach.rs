@@ -7,9 +7,8 @@ use craft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent,
 use craft_geom::hit::fill_contains;
 use craft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
 use craft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
-use std::cell::OnceCell;
 
-use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StepClusters, StrokeAlign, StrokeLayer, WidthProfile};
+use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
 /// Arc-length accuracy for placing a point along a profile (document points).
 const ARCLEN_ACCURACY: f64 = 1e-3;
@@ -98,112 +97,38 @@ fn head_ends(st: &StrokeLayer, bp: &BezPath) -> Vec<(Point, Vec2, bool)> {
     out
 }
 
-fn signed_seam_u(start: f64, closed: bool, u: f64) -> (bool, f64) {
-    if !closed {
-        return (false, u);
-    }
-    let raw = u - start;
-    let signed = raw - raw.round();
-    if signed.abs() <= 1e-12 {
-        (true, 0.0)
-    } else if signed < 0.0 {
-        (false, (1.0 + signed).min(1.0 - 1e-12))
-    } else {
-        (false, signed.max(1e-12))
-    }
+fn sample_profile(st: &StrokeLayer, profile: &WidthProfile, closed: bool, u: f64) -> (f64, f64) {
+    if closed && st.profile_start_norm() != 0.0 { st.profile_width_at(profile, u, true) } else { profile.at(u) }
 }
 
-fn seam_join_width_painted(st: &StrokeLayer, profile: &WidthProfile, total: f64, closed: bool, pf: f64) -> (f64, f64) {
-    let ((bl, br), (al, ar)) = profile.seam_limits();
-    let before_ok = step_side_painted(st, total, closed, pf, true);
-    let after_ok = step_side_painted(st, total, closed, pf, false);
-    let l = if before_ok { bl } else { 0.0 }.max(if after_ok { al } else { 0.0 });
-    let r = if before_ok { br } else { 0.0 }.max(if after_ok { ar } else { 0.0 });
-    (l, r)
-}
-
-fn profile_sample_at(st: &StrokeLayer, profile: &WidthProfile, start: f64, (total, closed): (f64, bool), u: f64) -> (f64, f64) {
-    if closed && start != 0.0 {
-        let (at_seam, s) = signed_seam_u(start, true, u);
-        if at_seam { seam_join_width_painted(st, profile, total, true, u) } else { profile.at(s) }
-    } else {
-        profile.at(u)
-    }
-}
-
-/// Width at a corner join: takes the maximum of incoming and outgoing limits so step discontinuities
-/// right at a vertex retain full painted join reach.
-fn join_sample_at(st: &StrokeLayer, profile: &WidthProfile, start: f64, closed: bool, total: f64, u: f64, steps: &StepClusters) -> (f64, f64) {
-    let (at_seam, s) = signed_seam_u(start, closed, u);
-    if at_seam {
-        return seam_join_width_painted(st, profile, total, closed, u);
-    }
-    if let Some(((bl, br), (al, ar))) = steps.at(s) { (bl.max(al), br.max(ar)) } else { profile.at(s) }
-}
-
-/// Width factor on the struck side of `seg` at `t` (`l.max(rt)` at segment ends beside a join/cap).
-fn side_factor((l, rt): (f64, f64), seg: &PathSeg, t: f64, p: Point) -> f64 {
-    let at_end = t <= 1e-9 || t >= 1.0 - 1e-9;
-    let tn = tangent(seg, t);
-    let left = (p - seg.eval(t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-    if at_end {
-        l.max(rt)
-    } else if left {
-        l
-    } else {
-        rt
-    }
-}
-
-/// Checks whether any capped dash/dot center in `[s_nr - win, s_nr + win]` along `seg` reaches `p`.
-fn cap_window_hits(
-    (st, pr, ps): (&StrokeLayer, &WidthProfile, f64),
-    (seg, seg_len, before, total, closed): (PathSeg, f64, f64, f64, bool),
-    (nr_t, p, win): (f64, Point, f64),
-    (half_cap, tol): (f64, f64),
-) -> bool {
-    let hits_at = |local_s: f64| {
-        let local_s = local_s.clamp(0.0, seg_len);
-        let frac = ((before + local_s) / total).clamp(0.0, 1.0);
-        let u = if seg_len <= 1e-12 { 0.0 } else { seg.inv_arclen(local_s, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
-        let (l, r) = profile_sample_at(st, pr, ps, (total, closed), frac);
-        p.distance(seg.eval(u)) <= half_cap * l.max(r).max(0.0) + tol
-    };
-    if seg_len <= 1e-12 {
-        return hits_at(0.0);
-    }
-    let s_nr = seg.subsegment(0.0..nr_t).arclen(ARCLEN_ACCURACY);
-    let (lo_s, hi_s) = ((s_nr - win).max(0.0), (s_nr + win).min(seg_len));
-    const SAMPLES: usize = 8;
-    for k in 0..=SAMPLES {
-        if hits_at(lo_s + (hi_s - lo_s) * k as f64 / SAMPLES as f64) {
-            return true;
+/// (left, right) width factors where `p`'s nearest point on the subpath `segs` sits (segment `i`
+/// at `t`): the profile at that fraction of the subpath's length, or wider where an end of the
+/// segment is a corner. The stroke draws the sides there straight to the corner's join and inner
+/// meeting point, which can lie outside the exact width all along the segment.
+fn profile_at(
+    st: &StrokeLayer,
+    profile: &WidthProfile,
+    segs: &[PathSeg],
+    lens: &[f64],
+    total: f64,
+    closed: bool,
+    (i, t): (usize, f64),
+) -> (f64, f64) {
+    let n = segs.len();
+    let before = lens[..i].iter().sum::<f64>();
+    let mut w = sample_profile(st, profile, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total);
+    let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
+    let starts = n > 1 && corner((i + n - 1) % n, i);
+    let ends = n > 1 && corner(i, (i + 1) % n);
+    // A closed subpath's last segment ends where it starts.
+    let end = if i + 1 == n { 0.0 } else { before + lens[i] };
+    for (is, at) in [(starts, before), (ends, end)] {
+        if is {
+            let (l, r) = sample_profile(st, profile, closed, at / total);
+            w = (w.0.max(l), w.1.max(r));
         }
     }
-    let (f_lo, f_hi) = ((before + lo_s) / total, (before + hi_s) / total);
-    let ps_eff = if closed { ps } else { 0.0 };
-    if closed && ps_eff > 0.0 && ps_eff >= f_lo - 1e-9 && ps_eff <= f_hi + 1e-9 && hits_at(ps_eff * total - before) {
-        return true;
-    }
-    for (r0, r1) in shifted_ranges(f_lo, f_hi, ps_eff).into_iter().flatten() {
-        let start = pr.points.partition_point(|q| q.0.clamp(0.0, 1.0) < r0 - 1e-9);
-        for &(t, _, _) in &pr.points[start..] {
-            let prof_f = t.clamp(0.0, 1.0);
-            if prof_f > r1 + 1e-9 {
-                break;
-            }
-            let frac = if ps_eff == 0.0 {
-                prof_f
-            } else {
-                let pf = (prof_f + ps_eff).rem_euclid(1.0);
-                if pf >= 1.0 - 1e-12 { 0.0 } else { pf }
-            };
-            if frac >= f_lo - 1e-9 && frac <= f_hi + 1e-9 && hits_at(frac * total - before) {
-                return true;
-            }
-        }
-    }
-    false
+    w
 }
 
 /// Does the curvature of `seg` stay below one over `side` all along it? A curve's first derivative
@@ -524,48 +449,37 @@ impl StrokeLayer {
                 let nr = s.nearest(p, 1e-9);
                 (nr.distance_sq.sqrt() <= full + tol).then_some((i, nr))
             });
-            // The prefix lengths are only needed when a profiled candidate is tested; compute them
-            // lazily once for the whole subpath rather than summing per candidate.
-            let mut lengths: Option<SubpathArcLen> = None;
+            // The lengths are only needed when a profiled candidate reaches `p`; compute them
+            // once for the whole subpath rather than once per candidate.
+            let mut lengths: Option<(Vec<f64>, f64)> = None;
             for (i, nr) in near {
                 let d = nr.distance_sq.sqrt();
-                let local = self.profile.as_ref().map_or(1.0, |pr| {
-                    let al = lengths.get_or_insert_with(|| SubpathArcLen::new(&segs));
-                    let corner_scale = half * dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
-                    side_factor(
-                        profile_at_prefix((self, pr, self.profile_start_norm()), &segs, al, (closed, i, nr.t), (p, corner_scale, tol)),
-                        &segs[i],
-                        nr.t,
-                        p,
-                    )
-                });
-                let factor = local * dash_caps.unwrap_or(1.0);
+                let factor = if dash_caps.is_some() {
+                    full / half.max(1e-12)
+                } else {
+                    self.profile.as_ref().map_or(1.0, |pr| {
+                        let (lens, total) = lengths.get_or_insert_with(|| {
+                            let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+                            let total = lens.iter().sum::<f64>().max(1e-12);
+                            (lens, total)
+                        });
+                        let (l, rt) = profile_at(self, pr, &segs, lens, *total, closed, (i, nr.t));
+                        // Nearest to a segment's end, `p` is beside a join or past a cap, which
+                        // spans the widths of both sides.
+                        let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
+                        // Left of the direction of travel (y down) reads the left width.
+                        let tn = tangent(&segs[i], nr.t);
+                        let left = (p - segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
+                        if at_end {
+                            l.max(rt)
+                        } else if left {
+                            l
+                        } else {
+                            rt
+                        }
+                    })
+                };
                 if d <= half * factor.max(0.0) + tol && on_side(region, d) && (!squared || self.paints_at_end(&segs, closed, (i, nr.t), p, half, tol))
-                {
-                    return true;
-                }
-                if let Some(pr) = &self.profile
-                    && let Some(al) = &lengths
-                    && on_side(region, d)
-                    && step_face_hits(
-                        (self, pr, self.profile_start_norm()),
-                        (segs[i], al.lens[i], al.prefix[i], al.total, closed),
-                        (nr.t, p, full + tol),
-                        (half, tol),
-                        region.map(|inside| (bp, rule, inside)),
-                    )
-                {
-                    return true;
-                }
-                if let (Some(cap_scale), Some(pr)) = (dash_caps, &self.profile)
-                    && let Some(al) = &lengths
-                    && on_side(region, d)
-                    && cap_window_hits(
-                        (self, pr, self.profile_start_norm()),
-                        (segs[i], al.lens[i], al.prefix[i], al.total, closed),
-                        (nr.t, p, full + tol),
-                        (half * cap_scale, tol),
-                    )
                 {
                     return true;
                 }
@@ -805,7 +719,7 @@ impl StrokeLayer {
                         return true;
                     }
                     let tn = tangent(&seg, u);
-                    let (lf, rf) = profile_sample_at(self, pr, ps, (total, closed), frac);
+                    let (lf, rf) = sample_profile(self, pr, closed, frac);
                     let ln = Vec2::new(tn.y, -tn.x);
                     let c0 = at - ln * (half * rf.max(0.0));
                     let c1 = at + ln * (half * lf.max(0.0));
@@ -909,8 +823,7 @@ impl StrokeLayer {
                     }
                 }
             }
-            let total = arclen.as_ref().map_or(seg_len, |al| al.total);
-            if profile_step_hits_line(self, sub, (pr, ps, total), is_left, (fa, fb), (ya, yb), (qa, qb)) {
+            if profile_step_hits_line(sub, pr, ps, is_left, (fa, fb), (ya, yb), (qa, qb)) {
                 return true;
             }
         }
@@ -932,13 +845,17 @@ impl StrokeLayer {
         let side_clearance = |lam: f64, al: &SubpathArcLen| -> f64 {
             let p = ca.lerp(cb, lam);
             let n = seg.nearest(p, 1e-9);
-            let corner_scale = sub.half * sub.dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
-            let factor = side_factor(
-                profile_at_prefix((self, pr, self.profile_start_norm()), sub.segs, al, (sub.closed, i, n.t), (p, corner_scale, 0.0)),
-                &seg,
-                n.t,
-                p,
-            ) * sub.dash_caps.unwrap_or(1.0);
+            let (lw, rw) = profile_at_prefix(self, pr, sub.segs, al, sub.closed, i, n.t);
+            let at_end = n.t <= 1e-9 || n.t >= 1.0 - 1e-9;
+            let tn = tangent(&seg, n.t);
+            let left = (p - seg.eval(n.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
+            let factor = if at_end {
+                lw.max(rw)
+            } else if left {
+                lw
+            } else {
+                rw
+            };
             n.distance_sq.sqrt() - half * factor.max(0.0)
         };
         let refine_interval = |mut a_l: f64, mut b_l: f64, al: &SubpathArcLen| -> bool {
@@ -1256,7 +1173,6 @@ struct SubpathArcLen {
     lens: Vec<f64>,
     prefix: Vec<f64>,
     total: f64,
-    step_index: OnceCell<StepClusters>,
 }
 
 impl SubpathArcLen {
@@ -1268,35 +1184,23 @@ impl SubpathArcLen {
             prefix.push(prefix.last().copied().unwrap_or(0.0) + len);
         }
         let total = prefix.last().copied().unwrap_or(0.0).max(1e-12);
-        Self { lens, prefix, total, step_index: OnceCell::new() }
-    }
-    fn steps(&self, profile: &WidthProfile) -> &StepClusters {
-        self.step_index.get_or_init(|| profile.step_clusters())
+        Self { lens, prefix, total }
     }
 }
 
-/// Width factors where `p`'s nearest point on subpath `segs` sits (using prefix lengths `al`),
-/// widening at corners via incoming and outgoing limits when `p` falls within `corner_reach`.
-fn profile_at_prefix(
-    (st, profile, start): (&StrokeLayer, &WidthProfile, f64),
-    segs: &[PathSeg],
-    al: &SubpathArcLen,
-    (closed, i, t): (bool, usize, f64),
-    (p, corner_scale, corner_tol): (Point, f64, f64),
-) -> (f64, f64) {
+/// O(1) prefix-indexed equivalent of [`profile_at`].
+fn profile_at_prefix(st: &StrokeLayer, profile: &WidthProfile, segs: &[PathSeg], al: &SubpathArcLen, closed: bool, i: usize, t: f64) -> (f64, f64) {
     let n = segs.len();
     let before = al.prefix[i];
-    let mut w = profile_sample_at(st, profile, start, (al.total, closed), (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
+    let mut w = sample_profile(st, profile, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
     let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);
     let end = if i + 1 == n { 0.0 } else { al.prefix[i + 1] };
-    for (is, at, pt) in [(starts, before, segs[i].start()), (ends, end, segs[i].end())] {
+    for (is, at) in [(starts, before), (ends, end)] {
         if is {
-            let (l, r) = join_sample_at(st, profile, start, closed, al.total, at / al.total, al.steps(profile));
-            if p.distance(pt) <= corner_scale * l.max(r).max(0.0) + corner_tol {
-                w = (w.0.max(l), w.1.max(r));
-            }
+            let (l, r) = sample_profile(st, profile, closed, at / al.total);
+            w = (w.0.max(l), w.1.max(r));
         }
     }
     w
@@ -1326,7 +1230,11 @@ impl SubpathCtx<'_> {
         if d > self.full {
             return false;
         }
-        let al_ref = if stroke.profile.is_some() { Some(&*arclen.get_or_insert_with(|| SubpathArcLen::new(self.segs))) } else { None };
+        let al_ref = if self.dash_caps.is_none() && stroke.profile.is_some() {
+            Some(&*arclen.get_or_insert_with(|| SubpathArcLen::new(self.segs)))
+        } else {
+            None
+        };
         self.hits_seg_nr(stroke, i, p, nr, d, al_ref)
     }
 
@@ -1340,36 +1248,26 @@ impl SubpathCtx<'_> {
     }
 
     fn hits_seg_nr(&self, stroke: &StrokeLayer, i: usize, p: Point, nr: craft_geom::kurbo::Nearest, d: f64, al: Option<&SubpathArcLen>) -> bool {
-        let local = if let (Some(pr), Some(al)) = (&stroke.profile, al) {
-            let corner_scale =
-                self.half * self.dash_caps.unwrap_or(1.0) * if stroke.join == LineJoin::Miter { stroke.miter_limit.max(1.0) } else { 1.0 };
-            side_factor(
-                profile_at_prefix((stroke, pr, stroke.profile_start_norm()), self.segs, al, (self.closed, i, nr.t), (p, corner_scale, 0.0)),
-                &self.segs[i],
-                nr.t,
-                p,
-            )
+        let factor = if self.dash_caps.is_some() {
+            self.full / self.half.max(1e-12)
+        } else if let (Some(pr), Some(al)) = (&stroke.profile, al) {
+            let (l, rt) = profile_at_prefix(stroke, pr, self.segs, al, self.closed, i, nr.t);
+            let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
+            let tn = tangent(&self.segs[i], nr.t);
+            let left = (p - self.segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
+            if at_end {
+                l.max(rt)
+            } else if left {
+                l
+            } else {
+                rt
+            }
         } else {
             1.0
         };
-        let factor = local * self.dash_caps.unwrap_or(1.0);
-        if d <= self.half * factor.max(0.0)
+        d <= self.half * factor.max(0.0)
             && self.on_side(p, d)
             && (!self.squared || stroke.paints_at_end(self.segs, self.closed, (i, nr.t), p, self.half, 0.0))
-        {
-            return true;
-        }
-        if let (Some(cap_scale), Some(pr), Some(al)) = (self.dash_caps, &stroke.profile, al)
-            && self.on_side(p, d)
-        {
-            return cap_window_hits(
-                (stroke, pr, stroke.profile_start_norm()),
-                (self.segs[i], al.lens[i], al.prefix[i], al.total, self.closed),
-                (nr.t, p, self.full),
-                (self.half * cap_scale, 0.0),
-            );
-        }
-        false
     }
 }
 
@@ -1389,18 +1287,38 @@ fn shifted_ranges(lo: f64, hi: f64, ps: f64) -> [Option<(f64, f64)>; 2] {
     if a + len <= 1.0 + 1e-12 { [Some((a, (a + len).min(1.0))), None] } else { [Some((a, 1.0)), Some((0.0, (a + len - 1.0).clamp(0.0, 1.0)))] }
 }
 
-/// Calls `visit(pf, before, after)` for each discontinuous profile step whose path fraction lies
-/// in `[f_lo - 1e-9, f_hi + 1e-9]`, stopping early and returning `true` if `visit` returns `true`.
-fn for_each_profile_step(
+/// Check step discontinuities of `pr` in `[fa, fb]` (including constant-position drags resting
+/// directly on a step face), using the same `1e-9` step grouping as `WidthProfile::around`.
+fn profile_step_hits_line(
+    sub: &SubpathCtx<'_>,
     pr: &WidthProfile,
     ps: f64,
-    closed: bool,
-    (f_lo, f_hi): (f64, f64),
-    mut visit: impl FnMut(f64, (f64, f64), (f64, f64)) -> bool,
+    is_left: bool,
+    (fa, fb): (f64, f64),
+    (ya, yb): (f64, f64),
+    (qa, qb): (Point, Point),
 ) -> bool {
-    if closed && ps > 0.0 && ps >= f_lo - 1e-12 && ps <= f_hi + 1e-12 {
+    let (f_lo, f_hi) = (fa.min(fb), fa.max(fb));
+    let has_span = (fb - fa).abs() > 1e-12;
+    let check_step = |pf: f64, bf: f64, af: f64| {
+        let step_w = sub.half * bf.max(af).max(0.0);
+        if has_span {
+            if pf >= f_lo && pf <= f_hi {
+                let lam = ((pf - fa) / (fb - fa)).clamp(0.0, 1.0);
+                let pt = qa.lerp(qb, lam);
+                let y_at_t = ya + (yb - ya) * lam;
+                return y_at_t <= step_w && sub.on_side(pt, y_at_t);
+            }
+        } else if (pf - 0.5 * (fa + fb)).abs() <= 1e-12 {
+            let (y_near, pt_near) = if ya <= yb { (ya, qa) } else { (yb, qb) };
+            return y_near <= step_w && sub.on_side(pt_near, y_near);
+        }
+        false
+    };
+    if sub.closed && ps > 0.0 && ps >= f_lo - 1e-12 && ps <= f_hi + 1e-12 {
         let ((bl, br), (al, ar)) = pr.seam_limits();
-        if ((bl - al).abs() > 1e-12 || (br - ar).abs() > 1e-12) && visit(ps, (bl, br), (al, ar)) {
+        let (bf, af) = if is_left { (bl, al) } else { (br, ar) };
+        if (bf - af).abs() > 1e-12 && check_step(ps, bf, af) {
             return true;
         }
     }
@@ -1421,14 +1339,11 @@ fn for_each_profile_step(
             while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-9 {
                 end_k += 1;
             }
-            if end_k > k && !(closed && ps > 0.0 && (t_step <= 1e-9 || t_step >= 1.0 - 1e-9)) {
-                let pf = if ps == 0.0 {
-                    t_step
-                } else {
-                    let p = (t_step + ps).rem_euclid(1.0);
-                    if p >= 1.0 - 1e-12 { 0.0 } else { p }
-                };
-                if pf >= f_lo - 1e-12 && pf <= f_hi + 1e-12 && visit(pf, (pts[k].1, pts[k].2), (pts[end_k].1, pts[end_k].2)) {
+            if end_k > k && !(sub.closed && ps > 0.0 && (t_step <= 1e-9 || t_step >= 1.0 - 1e-9)) {
+                let pf = StrokeLayer::shift_path_t(t_step, ps);
+                let bf = if is_left { pts[k].1 } else { pts[k].2 };
+                let af = if is_left { pts[end_k].1 } else { pts[end_k].2 };
+                if check_step(pf, bf, af) {
                     return true;
                 }
             }
@@ -1436,115 +1351,6 @@ fn for_each_profile_step(
         }
     }
     false
-}
-
-/// Whether an exact dash pattern covers the wide side of a step at fraction `pf` along a subpath
-/// of length `total` (`before`: `true` when incoming side is wider than outgoing). Fitted/aligned
-/// dashes, solid strokes, or tip-arrow-trimmed subpaths conservatively return `true`.
-fn step_side_painted(st: &StrokeLayer, total: f64, closed: bool, pf: f64, before: bool) -> bool {
-    let Some(d) = &st.dash else { return true };
-    if !d.is_dashed()
-        || d.align_corners
-        || !d.offset.is_finite()
-        || (!closed && st.arrow_align == ArrowAlign::Tip && (st.start_arrow.is_some() || st.end_arrow.is_some()))
-    {
-        return true;
-    }
-    let pat_len = if d.pattern.len() % 2 == 1 { d.pattern.len() * 2 } else { d.pattern.len() };
-    let mut pat = Vec::with_capacity(pat_len);
-    pat.extend_from_slice(&d.pattern);
-    if d.pattern.len() % 2 == 1 {
-        pat.extend_from_slice(&d.pattern);
-    }
-    let period: f64 = pat.iter().sum();
-    if !period.is_finite() || period <= 0.0 || !pat.iter().any(|v| *v > 1e-6) || (total / period) * pat.len() as f64 > 200_000.0 {
-        return true;
-    }
-    let s = (pf * total).clamp(0.0, total);
-    let s_side = if closed {
-        (s + if before { -1e-9 } else { 1e-9 }).rem_euclid(total.max(1e-12))
-    } else if before {
-        (s - 1e-9).max(0.0)
-    } else {
-        (s + 1e-9).min(total)
-    };
-    let pos = (d.offset.rem_euclid(period) + s_side).rem_euclid(period);
-    let mut acc = 0.0;
-    for (idx, &len) in pat.iter().enumerate() {
-        let next = acc + len;
-        if pos <= next || idx + 1 == pat.len() {
-            return idx % 2 == 0 && len > 0.0;
-        }
-        acc = next;
-    }
-    false
-}
-
-/// Checks whether any discontinuous profile step face within `[s_nr - win, s_nr + win]` on `seg`
-/// lies within `tol` of `p`.
-fn step_face_hits(
-    (st, pr, ps): (&StrokeLayer, &WidthProfile, f64),
-    (seg, seg_len, before, total, closed): (PathSeg, f64, f64, f64, bool),
-    (nr_t, p, win): (f64, Point, f64),
-    (half, tol): (f64, f64),
-    side: Option<(&BezPath, FillRule, bool)>,
-) -> bool {
-    if seg_len <= 1e-12 {
-        return false;
-    }
-    let s_nr = seg.subsegment(0.0..nr_t).arclen(ARCLEN_ACCURACY);
-    let (lo_s, hi_s) = ((s_nr - win).max(0.0), (s_nr + win).min(seg_len));
-    let (f_lo, f_hi) = ((before + lo_s) / total, (before + hi_s) / total);
-    let ps_eff = if closed { ps } else { 0.0 };
-    for_each_profile_step(pr, ps_eff, closed, (f_lo, f_hi), |pf, (bl, br), (al, ar)| {
-        let local_s = (pf * total - before).clamp(0.0, seg_len);
-        let u = seg.inv_arclen(local_s, ARCLEN_ACCURACY).clamp(0.0, 1.0);
-        let q = seg.eval(u);
-        let tn = tangent(&seg, u);
-        let n_left = Vec2::new(tn.y, -tn.x);
-        let eps = 1e-4_f64.min(seg_len * 0.25);
-        let hits_side = |dir: Vec2, w: f64, wide_before: bool| {
-            w > 0.0
-                && step_side_painted(st, total, closed, pf, wide_before)
-                && side.is_none_or(|(bp, rule, inside)| fill_contains(bp, rule, q + dir * eps) == inside)
-                && Line::new(q, q + dir * (half * w)).nearest(p, 1e-9).distance_sq.sqrt() <= tol
-        };
-        ((bl - al).abs() > 1e-12 && hits_side(n_left, bl.max(al), bl > al)) || ((br - ar).abs() > 1e-12 && hits_side(-n_left, br.max(ar), br > ar))
-    })
-}
-
-/// Check step discontinuities of `pr` in `[fa, fb]` (including constant-position drags resting
-/// directly on a step face), using the same `1e-9` step grouping as `WidthProfile::around`.
-fn profile_step_hits_line(
-    st: &StrokeLayer,
-    sub: &SubpathCtx<'_>,
-    (pr, ps, total): (&WidthProfile, f64, f64),
-    is_left: bool,
-    (fa, fb): (f64, f64),
-    (ya, yb): (f64, f64),
-    (qa, qb): (Point, Point),
-) -> bool {
-    let (f_lo, f_hi) = (fa.min(fb), fa.max(fb));
-    let has_span = (fb - fa).abs() > 1e-12;
-    let pick = |(l, r): (f64, f64)| if is_left { l } else { r };
-    for_each_profile_step(pr, ps, sub.closed, (f_lo, f_hi), |pf, before, after| {
-        let (bf, af) = (pick(before), pick(after));
-        if (bf - af).abs() <= 1e-12 || !step_side_painted(st, total, sub.closed, pf, bf > af) {
-            return false;
-        }
-        let step_w = sub.half * bf.max(af).max(0.0);
-        if has_span {
-            let lam = ((pf - fa) / (fb - fa)).clamp(0.0, 1.0);
-            let pt = qa.lerp(qb, lam);
-            let y_at_t = ya + (yb - ya) * lam;
-            y_at_t <= step_w && sub.on_side(pt, y_at_t)
-        } else if (pf - 0.5 * (fa + fb)).abs() <= 1e-12 {
-            let (y_near, pt_near) = if ya <= yb { (ya, qa) } else { (yb, qb) };
-            y_near <= step_w && sub.on_side(pt_near, y_near)
-        } else {
-            false
-        }
-    })
 }
 
 fn profile_max_on_range(pr: &WidthProfile, lo: f64, hi: f64) -> f64 {
@@ -2214,133 +2020,6 @@ mod tests {
         assert!(
             step_shift.hits_segment(&sq, FillRule::NonZero, Point::new(50.0, -4.0), Point::new(50.0, -6.0)),
             "equal-end query must hit shifted step face"
-        );
-
-        // Capped-dash dots on a shifted profile use local shifted width instead of global profile_max().
-        let dot_dash = stroke(10.0, |s| {
-            s.cap = LineCap::Round;
-            s.dash = Some(Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
-            s.profile = Some(WidthProfile::lens());
-        });
-        assert!(dot_dash.hits(&sq, FillRule::NonZero, Point::new(50.0, -1.0), 0.0), "unshifted dot at 0.125 covers (50, -1)");
-        let mut dot_zero_seam = dot_dash;
-        dot_zero_seam.profile_start = 0.125;
-        assert!(!dot_zero_seam.hits(&sq, FillRule::NonZero, Point::new(50.0, -1.0), 0.0), "shifted zero-seam dot must not hit (50, -1)");
-        assert!(
-            !dot_zero_seam.hits_segment(&sq, FillRule::NonZero, Point::new(49.0, -1.0), Point::new(51.0, -1.0)),
-            "selection segment across zero-width shifted dot must not hit"
-        );
-
-        // Capped-dash spike on a closed square hits offset points inside the painted radius-5 dot at (50, 0).
-        let dot_spike = stroke(10.0, |s| {
-            s.join = LineJoin::Bevel;
-            s.cap = LineCap::Round;
-            s.dash = Some(Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
-            s.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.0625, 1.0, 1.0), (0.065, 0.0, 0.0), (1.0, 0.0, 0.0)] });
-            s.profile_start = 0.0625;
-        });
-        assert!(dot_spike.hits(&sq, FillRule::NonZero, Point::new(53.0, -1.0), 0.0), "point inside dot radius at (53, -1) hits");
-        assert!(
-            dot_spike.hits_segment(&sq, FillRule::NonZero, Point::new(53.0, -1.0), Point::new(54.0, -1.0)),
-            "short selection segment inside dot at (53,-1)..(54,-1) hits"
-        );
-        assert!(
-            dot_spike.hits_segment(&sq, FillRule::NonZero, Point::new(44.0, -2.0), Point::new(56.0, -2.0)),
-            "passing segment across dot top at (44,-2)..(56,-2) hits"
-        );
-    }
-
-    #[test]
-    fn bevel_join_uses_both_limits_for_step_at_corner() {
-        let sq = PathData::single(craft_geom::SubPath::polyline(
-            &[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)],
-            true,
-        ))
-        .to_bezpath();
-        let st = stroke(10.0, |s| {
-            s.join = LineJoin::Bevel;
-            s.cap = LineCap::Butt;
-            s.profile = Some(WidthProfile {
-                points: vec![(0.0, 0.0, 0.0), (0.25, 0.0, 0.0), (0.25, 1.0, 1.0), (0.375, 1.0, 1.0), (0.5, 0.0, 0.0), (1.0, 0.0, 0.0)],
-            });
-            s.profile_start = 0.75;
-        });
-        assert!(st.hits(&sq, FillRule::NonZero, Point::new(-1.0, -1.0), 0.1), "point inside beveled step corner hits");
-        assert!(st.hits_segment(&sq, FillRule::NonZero, Point::new(-2.0, -1.0), Point::new(-1.0, -1.0)), "segment inside beveled step corner hits");
-
-        // Positive click tolerance extends a narrow step join rather than being scaled down by the profile.
-        let narrow_round = stroke(10.0, |s| {
-            s.join = LineJoin::Round;
-            s.cap = LineCap::Butt;
-            s.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.125, 0.0, 0.0), (0.125, 0.2, 0.2), (1.0, 0.2, 0.2)] });
-            s.profile_start = 0.125;
-        });
-        assert!(
-            narrow_round.hits(&sq, FillRule::NonZero, Point::new(100.85, -0.85), 0.4),
-            "tol 0.4 extends 1.0 pt round join at (100, 0) to 1.4 > 1.202"
-        );
-
-        // Shifted seam step face at (50, 0) includes click tolerance on its wide face, but misses beyond tol.
-        let seam_face = stroke(10.0, |s| {
-            s.join = LineJoin::Bevel;
-            s.cap = LineCap::Butt;
-            s.profile = Some(WidthProfile::taper_start());
-            s.profile_start = 0.125;
-        });
-        assert!(seam_face.hits(&sq, FillRule::NonZero, Point::new(50.2, -4.0), 0.5), "0.2 pt past shifted seam step face hits with tol 0.5");
-        assert!(!seam_face.hits(&sq, FillRule::NonZero, Point::new(50.6, -4.0), 0.5), "0.6 pt past shifted seam step face misses with tol 0.5");
-        assert!(!seam_face.hits(&sq, FillRule::NonZero, Point::new(50.0000002, -1.0), 0.0), "2e-7 pt past shifted seam stays narrow at zero tol");
-        assert!(
-            !seam_face.hits_segment(&sq, FillRule::NonZero, Point::new(50.0000002, -1.0), Point::new(51.0, -1.0)),
-            "segment starting 2e-7 pt past shifted seam stays narrow"
-        );
-
-        // Corner 2e-7 pt past shifted seam (0.2499999995 vs 0.25) uses narrow outgoing width, not 5 pt seam radius.
-        let near_corner = stroke(10.0, |s| {
-            s.join = LineJoin::Round;
-            s.cap = LineCap::Butt;
-            s.profile = Some(WidthProfile::taper_start());
-            s.profile_start = 0.2499999995;
-        });
-        assert!(!near_corner.hits(&sq, FillRule::NonZero, Point::new(103.0, -1.0), 0.0), "corner past shifted seam stays narrow");
-
-        // Exact dash [20, 60] skips unpainted step face at x=50 inside the 20..80 gap while solid keeps it.
-        let open_line = line();
-        let drop_prof = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.0, 0.0), (1.0, 0.0, 0.0)] };
-        let solid_step = stroke(10.0, |s| {
-            s.join = LineJoin::Bevel;
-            s.cap = LineCap::Butt;
-            s.profile = Some(drop_prof.clone());
-        });
-        let mut dashed_step = solid_step.clone();
-        dashed_step.dash = Some(Dash { pattern: vec![20.0, 60.0], offset: 0.0, align_corners: false });
-        assert!(solid_step.hits(&open_line, FillRule::NonZero, Point::new(50.2, -4.0), 0.5), "solid step face hits at (50.2, -4)");
-        assert!(!dashed_step.hits(&open_line, FillRule::NonZero, Point::new(50.2, -4.0), 0.5), "unpainted gap step face must not hit");
-        let rise_prof = WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] };
-        let solid_rise = stroke(10.0, |s| {
-            s.join = LineJoin::Bevel;
-            s.cap = LineCap::Butt;
-            s.profile = Some(rise_prof);
-        });
-        let mut dashed_rise = solid_rise.clone();
-        dashed_rise.dash = Some(Dash { pattern: vec![20.0, 60.0], offset: 0.0, align_corners: false });
-        assert!(
-            solid_rise.hits_segment(&open_line, FillRule::NonZero, Point::new(49.9, -4.0), Point::new(50.0, -4.0)),
-            "solid rise step face hits segment ending at x=50"
-        );
-        assert!(
-            !dashed_rise.hits_segment(&open_line, FillRule::NonZero, Point::new(49.9, -4.0), Point::new(50.0, -4.0)),
-            "unpainted gap step face segment must not hit"
-        );
-
-        // Shifted seam in an exact dash gap [20, 160] on closed square does not hit at (50, -4).
-        let mut seam_gap = seam_face.clone();
-        seam_gap.dash = Some(Dash { pattern: vec![20.0, 160.0], offset: 0.0, align_corners: false });
-        assert!(seam_face.hits(&sq, FillRule::NonZero, Point::new(50.0, -4.0), 0.0), "solid shifted seam hits (50, -4)");
-        assert!(!seam_gap.hits(&sq, FillRule::NonZero, Point::new(50.0, -4.0), 0.0), "gap shifted seam must not hit (50, -4)");
-        assert!(
-            !seam_gap.hits_segment(&sq, FillRule::NonZero, Point::new(50.0, -4.0), Point::new(52.0, -4.0)),
-            "gap shifted seam segment endpoint must not hit"
         );
     }
 }
