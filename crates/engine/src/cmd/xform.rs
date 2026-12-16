@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Free Distort",
             [],
             None,
-            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), ids?} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays; each warped object's bounding box (the objects inside groups and the art of linked masks too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); corners where the box already stands change nothing and add no undo step",
+            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), ids?} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays; each warped object's bounding box (the objects inside groups and the art of linked masks too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); corners where the box already stands change nothing and add no undo step",
             has_doc,
             distort
         ),
@@ -395,6 +395,25 @@ fn unwarpable_error(id: vectorcraft_doc::NodeId, kind: Cornered, why: Unwarpable
     }
 }
 
+fn infer_distort_bounds<T>(mut roots: impl Iterator<Item = T>, mut measure: impl FnMut(T) -> Result<Option<Rect>>) -> Result<Option<Rect>> {
+    roots.try_fold(None, |acc, root| Ok(craft_geom::union_opt(acc, measure(root)?)))
+}
+
+#[cfg(test)]
+#[test]
+fn transform_review_distort_stops_measuring_at_the_first_failed_root() {
+    let b = Rect::new(5.0, 6.0, 8.0, 9.0);
+    assert_eq!(infer_distort_bounds([None].into_iter(), Ok).unwrap(), None);
+    assert_eq!(infer_distort_bounds([None, Some(b)].into_iter(), Ok).unwrap(), Some(b));
+    let mut visited = Vec::new();
+    let result = infer_distort_bounds(0..4, |id| {
+        visited.push(id);
+        if id == 1 { Err(bad("object.distort", "work limit")) } else { Ok(Some(b)) }
+    });
+    assert!(result.is_err());
+    assert_eq!(visited, [0, 1]);
+}
+
 fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.distort";
     // All four corners or nothing, each exactly [x, y]: nothing malformed is left out.
@@ -410,14 +429,20 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "nothing to distort"));
     }
     let angle = p.get("angle").filter(|v| !v.is_null()).map(|_| f64_req(p, "angle", C)).transpose()?.map_or(0.0, craft_geom::normalize_deg);
-    let src = match p.get("from").filter(|v| !v.is_null()) {
-        None if angle == 0.0 => OrientedBox::aligned(s.doc()?.doc.bounds_of(&ids, false).ok_or_else(|| bad(C, "nothing to distort"))?),
+    let from = p.get("from").filter(|v| !v.is_null()).or_else(|| p.get("resolvedFrom").filter(|v| s.replaying() && !v.is_null()));
+    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    let src = match from {
         None => {
-            // The selection's bounds square to the turned frame.
             let doc = &s.doc()?.doc;
-            let (symbols, to_local) = (doc.symbol_boxes(), OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse());
-            let rect =
-                ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| craft_geom::union_opt(acc, n.bounds_in(&symbols, to_local, false)));
+            let symbols = doc.symbol_boxes().with_exact_geometry();
+            let rect = infer_distort_bounds(ids.iter().filter_map(|id| doc.node(*id)), |n| {
+                let b = n.bounds_in_frame(&symbols, to_local, false);
+                if symbols.geometric_work_limit_hit() {
+                    Err(bad(C, "cannot infer the source box within the bounds work limit. Provide from"))
+                } else {
+                    Ok(b)
+                }
+            })?;
             OrientedBox { angle, rect: rect.ok_or_else(|| bad(C, "nothing to distort"))? }
         }
         Some(v) => {
@@ -428,6 +453,9 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     let r = src.rect;
     if !r.width().is_finite() || !r.height().is_finite() || r.width().abs() < 1e-9 || r.height().abs() < 1e-9 {
         return Err(bad(C, "cannot distort a zero-size or non-finite bounding box"));
+    }
+    if from.is_none() {
+        s.note_journal("resolvedFrom", json!([r.x0, r.y0, r.x1, r.y1]));
     }
     let ids_json = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     // Corners that stay where they are change nothing: no edit and no undo step.

@@ -2210,6 +2210,7 @@ impl Session {
                             let isolation = it.isolation;
                             let isolation_changes = it.isolation_changes;
                             it.preview = Some((cmd, p));
+                            it.preview_warn_on_snap = false;
                             it.preview_queued = true;
                             it.preview_commands.clear();
                             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
@@ -2362,6 +2363,7 @@ impl Session {
                 it.plane_placed,
                 it.preview_commands.clone(),
                 it.preview_queued,
+                it.preview_warn_on_snap,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -2390,6 +2392,7 @@ impl Session {
                 it.plane_placed = interaction_fields.3;
                 it.preview_commands = interaction_fields.4;
                 it.preview_queued = interaction_fields.5;
+                it.preview_warn_on_snap = interaction_fields.6;
             }
         }
         self.pending_paint = paint;
