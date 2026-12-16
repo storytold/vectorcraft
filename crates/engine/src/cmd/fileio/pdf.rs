@@ -642,7 +642,7 @@ fn encode_carrying_at(
             notes.push(Note::loss(GRADIENTS_RASTERIZED));
         }
     }
-    let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), if opts.artboards.is_some() { &regions } else { &[] });
+    let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), &regions);
     let r = super::super::rasterfx::export_pdf_with_report(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
     // The flattener, the editing data and the PDF pages can report the same fallback.
     for warning in r.warnings.into_iter().chain(fallback.then(|| STROKE_OUTLINE_LOBES.to_string())) {

@@ -82,6 +82,20 @@ struct Sub {
     closed: bool,
 }
 
+impl Sub {
+    fn open_path(&self) -> BezPath {
+        let mut path = BezPath::new();
+        path.move_to(self.start);
+        for &seg in &self.segs {
+            match seg {
+                Seg::Line(p) => path.line_to(p),
+                Seg::Cubic(a, b, p) => path.curve_to(a, b, p),
+            }
+        }
+        path
+    }
+}
+
 /// A subpath close enough to a circle to preserve as a native DXF CIRCLE/ARC. VectorCraft's
 /// ellipse helper uses the standard four-cubic circle approximation, so recognition needs a small
 /// relative tolerance rather than exact control-point tests.
@@ -925,15 +939,9 @@ impl<'a> Scene<'a> {
         !v.handles() || (v.r2000() && self.hundredths(width).round() <= f64::from(LINEWEIGHTS[LINEWEIGHTS.len() - 1]))
     }
 
-    /// The width in points of the line written for a stroke `width` points wide: the R12
-    /// polyline width, or the lineweight from 2000. R13 and R14 lines have no width.
-    fn written_line_width(&self, width: f64) -> Option<f64> {
-        let v = self.o.version;
-        if v.r2000() {
-            Some(f64::from(Self::nearest_lineweight(self.hundredths(width))) / self.hundredths(1.0))
-        } else {
-            (!v.handles()).then_some(width)
-        }
+    /// The written lineweight or polyline width in document points.
+    fn written_line_width(&self, style: &EntityStyle, polyline_width: Option<f64>) -> Option<f64> {
+        style.lineweight.map(|weight| f64::from(weight) * 72.0 / (2540.0 * self.o.scale)).or(polyline_width)
     }
 
     /// A linetype for dash pattern `d` (one per distinct pattern).
@@ -1005,7 +1013,7 @@ impl<'a> Scene<'a> {
         let lined = plain_along && dash_starts_with_pattern;
         // Alter Paths for Appearance outlines a stroke only when a line can't draw it.
         let width_needs_outline = self.o.alter_paths && !self.line_keeps_width(st.width);
-        if width_needs_outline || ((self.o.alter_paths || appearance) && !lined) {
+        let lobe_stroke = if width_needs_outline || ((self.o.alter_paths || appearance) && !lined) {
             let region = outline(&PathData::from_bezpath(bp), rule, st);
             if !region.is_empty() || !plain || !dash_starts_with_pattern || width_needs_outline {
                 let style = self.style(rgb, st.opacity, None, None);
@@ -1013,22 +1021,33 @@ impl<'a> Scene<'a> {
                 return;
             }
             self.warn(STROKE_TRIMMED_LOBES_FALLBACK);
+            None
         } else {
-            self.warn_stroke_losses(bp, st, plain);
-        }
+            if !plain {
+                self.warn(STROKE_EXTRAS);
+            }
+            (st.brush.is_none() && stroke::trims_inner_lobes()).then_some(st)
+        };
         let linetype = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| self.linetype(d));
         let style = self.style(rgb, st.opacity, Some(st.width), linetype);
-        self.lines(bp, &style, st.width);
+        self.lines(bp, &style, st.width, lobe_stroke);
     }
 
-    fn warn_stroke_losses(&mut self, bp: &BezPath, st: &StrokeLayer, plain: bool) {
-        if !plain {
-            self.warn(STROKE_EXTRAS);
+    /// Warn when the line written for subpath `sub` at `width` points, with the dash pattern a
+    /// DXF linetype keeps, paints an inner lobe that stroke trimming leaves out.
+    fn warn_line_lobes(&mut self, sub: &Sub, st: &StrokeLayer, width: f64) {
+        let mut line = sub.open_path();
+        if sub.closed {
+            line.close_path();
         }
-        if st.brush.is_none()
-            && stroke::trims_inner_lobes()
-            && self.written_line_width(st.width).is_some_and(|width| stroke::centered_stroke_loses_inner_lobe(bp, st, width))
+        let mut st = std::borrow::Cow::Borrowed(st);
+        if st.dash.as_ref().is_some_and(|d| d.offset != 0.0 || d.align_corners)
+            && let Some(dash) = &mut st.to_mut().dash
         {
+            dash.offset = 0.0;
+            dash.align_corners = false;
+        }
+        if stroke::centered_stroke_loses_inner_lobe(&line, &st, width) {
             self.warn(STROKE_TRIMMED_LOBES);
         }
     }
@@ -1046,7 +1065,7 @@ impl<'a> Scene<'a> {
     fn area(&mut self, bp: &BezPath, rule: FillRule, style: &EntityStyle, clean: bool) {
         if !self.o.version.handles() {
             self.warn(NO_FILLS);
-            self.lines(&closed_fill(bp), style, 0.0);
+            self.lines(&closed_fill(bp), style, 0.0, None);
             return;
         }
         let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
@@ -1061,7 +1080,7 @@ impl<'a> Scene<'a> {
             return;
         }
         // The outlines close as the fill does, so an open path's fill keeps its closing edge.
-        self.lines(&closed_fill(outline), style, 0.0);
+        self.lines(&closed_fill(outline), style, 0.0, None);
         if !self.o.include_hatches {
             self.note_setting(HATCHES_OFF);
             return;
@@ -1097,7 +1116,7 @@ impl<'a> Scene<'a> {
     /// with bulges for subpaths of straight segments and circular arcs, and cubic splines for
     /// other curved ones (flattened polylines in R12).
     /// `width`: the stroke weight, which DXF before 2000 gives polylines as a width.
-    fn lines(&mut self, bp: &BezPath, style: &EntityStyle, width: f64) {
+    fn lines(&mut self, bp: &BezPath, style: &EntityStyle, width: f64, lobe_stroke: Option<&StrokeLayer>) {
         let v = self.o.version;
         let width = (!v.r2000() && width > 0.0).then_some(width * self.k);
         for sub in subpaths(bp) {
@@ -1114,32 +1133,31 @@ impl<'a> Scene<'a> {
                     (false, None, &[a, b]) => self.line(a, b, style),
                     _ => self.polyline(&pts, &[], sub.closed, style, width),
                 }
-            } else if (v.handles() || width.is_none()) && self.circular(&sub, style) {
-                // Native circles/arcs are preferred by CAD/CAM software. In R12, however, a
-                // stroked curve must stay on the flattened POLYLINE path so groups 40/41 retain
-                // its width. Non-circular curves continue through the existing fallback.
-            } else if v.handles() && self.elliptical(&sub, style) {
-                // R13 and later write an ellipse as a native ELLIPSE.
+                continue;
+            }
+            // R12 keeps stroked curves as polylines so groups 40 and 41 retain their width.
+            let polyline = if ((v.handles() || width.is_none()) && self.circular(&sub, style)) || (v.handles() && self.elliptical(&sub, style)) {
+                false
             } else if let Some(b) = bulged_subpath(&sub) {
                 // Straight segments and circular arcs: one polyline whose bulges draw the arcs.
                 b.extrema.iter().for_each(|p| _ = self.pt(*p));
                 let flip = if self.to_dxf.determinant() < 0.0 { -1.0 } else { 1.0 };
                 let bulges: Vec<f64> = b.turns.iter().map(|t| flip * (t / 4.0).tan()).collect();
                 self.polyline(&b.pts, &bulges, sub.closed, style, width);
+                true
             } else if v.handles() {
                 self.spline(&sub, style);
+                false
             } else {
-                let mut path = BezPath::new();
-                path.move_to(sub.start);
-                for s in &sub.segs {
-                    match *s {
-                        Seg::Line(p) => path.line_to(p),
-                        Seg::Cubic(a, b, p) => path.curve_to(a, b, p),
-                    }
-                }
-                for pts in polygons(&path) {
+                for pts in polygons(&sub.open_path()) {
                     self.polyline(&pts, &[], sub.closed, style, width);
                 }
+                true
+            };
+            if let Some(st) = lobe_stroke
+                && let Some(written) = self.written_line_width(style, width.filter(|_| polyline).map(|_| st.width))
+            {
+                self.warn_line_lobes(&sub, st, written);
             }
         }
     }
