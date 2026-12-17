@@ -98,8 +98,20 @@ pub(super) fn pattern_names(f: &DialogFields) -> Vec<String> {
 
 fn pattern_choice(f: &DialogFields, choice: &str) -> Option<String> {
     let name = choice.strip_prefix("pattern:").unwrap_or(choice);
-    let reserved = choice == "none" || choice == "original" || CornerSource::parse(choice).is_some();
+    let reserved = matches!(choice, "none" | "original") || CornerSource::parse(choice).is_some() || selection_choice(f).as_deref() == Some(choice);
     (!reserved && pattern_names(f).iter().any(|candidate| candidate == name)).then(|| name.to_string())
+}
+
+/// An ID for the local artwork choice that cannot shadow a document pattern's
+/// existing bare name. The dialog's pattern list is a snapshot.
+pub(super) fn selection_choice(f: &DialogFields) -> Option<String> {
+    json_field(f, "__selectionArt")?;
+    let names = pattern_names(f);
+    let mut id = "__selectedArtwork".to_string();
+    while names.contains(&id) {
+        id.push('_');
+    }
+    Some(id)
 }
 
 /// Whether tile `field`'s menu offers Original: the tile the dialog opened with, kept available after
@@ -386,6 +398,7 @@ pub(super) fn params(f: &DialogFields) -> Value {
             })
         }
         _ => {
+            let selected = selection_choice(f);
             let mode = pattern_scale_mode(f);
             let pen = mode.follows_pen();
             let mut p = json!({
@@ -432,7 +445,25 @@ pub(super) fn params(f: &DialogFields) -> Value {
                 let key = tile_key(art);
                 if tile_is_set(f, &key) {
                     let choice = text(f, &key);
+                    if art != "side" && selected.as_deref() == Some(choice.as_str()) {
+                        continue;
+                    }
                     p[format!("{art}_tile")] = pattern_choice(f, &choice).map_or_else(|| json!(choice), |name| json!({"pattern": name}));
+                }
+            }
+            // Raw tile art follows the same patch path as an existing borrowed corner.
+            // Clear the old swatch/frame and corner source so the new art owns this slot.
+            if let Some(artwork) = json_field(f, "__selectionArt") {
+                for art in ["outer_corner", "inner_corner", "start", "end"] {
+                    if selected.as_deref() != Some(text(f, &tile_key(art)).as_str()) {
+                        continue;
+                    }
+                    p[art] = artwork.clone();
+                    p[format!("{art}_frame")] = Value::Null;
+                    p[format!("{art}_swatch")] = Value::Null;
+                    if art == "outer_corner" || art == "inner_corner" {
+                        p[if art == "outer_corner" { "outer_source" } else { "inner_source" }] = Value::Null;
+                    }
                 }
             }
             p
@@ -683,13 +714,20 @@ fn tiles_row() -> Param {
                     let drawn = if corner { corner_art_field(Some(&preview_def), field) } else { Some(field) };
                     let choice = tile_choice(f, key);
                     let original_enabled = original_available(f, field);
-                    let choices = tile_choices(f, corner);
+                    let mut choices = tile_choices(f, corner);
+                    let selected = selection_choice(f);
+                    if field != "side"
+                        && let Some(id) = &selected
+                    {
+                        choices.push((id.clone(), tl!("Use Selected Artwork").into()));
+                    }
                     let entries: Vec<Entry<String>> = choices
                         .iter()
                         .map(|(id, label)| Entry::new(id.clone(), label.clone()).enabled(id != "original" || original_enabled))
                         .collect();
                     // A tile that shows no art says what it is instead.
-                    let shown = (choice != "original" && pattern_choice(f, &choice).is_none()).then_some(choice.as_str());
+                    let shown = (choice != "original" && selected.as_deref() != Some(choice.as_str()) && pattern_choice(f, &choice).is_none())
+                        .then_some(choice.as_str());
                     let art = drawn
                         .and_then(|d| preview_def.get(d))
                         .filter(|_| shown.is_none())

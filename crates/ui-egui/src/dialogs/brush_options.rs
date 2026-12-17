@@ -164,6 +164,17 @@ pub fn open(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, Strin
 /// `object_keys` are the option keys of Options of Selected Object, which the dialog then records
 /// with the values it opened with. OK reaches [`ok`] once the dialog's own rows accept it.
 fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Option<&[&str]>) -> Result<Value, String> {
+    // Capture the same read-only art as New Brush, before the modal opens. A later
+    // selection change must not silently replace the art in this dialog.
+    let selection_art = if f.get("__type").and_then(Value::as_str) == Some("pattern") && object_keys.is_none() {
+        let art = app.run("brush.selectionArt", json!({}))?["art"].clone();
+        let usable = serde_json::from_value::<vectorcraft_doc::Node>(art.clone()).ok().is_some_and(|node| {
+            app.session.active().is_some_and(|source| node.geometric_bounds_with(&source.doc.symbol_boxes()).is_some_and(|b| b.width() > 1e-6))
+        });
+        usable.then_some(art)
+    } else {
+        None
+    };
     let source = app.session.active().ok_or("no document open")?;
     let (document, reverts) = (source.uid, source.reverts);
     let ty = f.get("__type").and_then(Value::as_str).unwrap_or_default();
@@ -178,6 +189,9 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
         if let Some(value) = f.get(key) {
             initial.set(key, FieldValue::Json(value.clone()));
         }
+    }
+    if let Some(art) = selection_art {
+        initial.set("__selectionArt", FieldValue::Json(art));
     }
     if let Some(keys) = object_keys {
         let opened = object_params(&initial, keys);
