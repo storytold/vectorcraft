@@ -822,7 +822,7 @@ pub(crate) mod testutil {
     /// one pixel right on screen is one point up the page.
     pub fn turned_view(deg: f64) -> Option<ScreenFrame> {
         let (sn, cs) = deg.to_radians().sin_cos();
-        Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(cs, -sn), down: Vec2::new(sn, cs), size: (800.0, 600.0) })
+        Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(cs, -sn), down: Vec2::new(sn, cs), size: (800.0, 600.0), bars: (0.0, 0.0) })
     }
 
     pub fn cx<'a>(d: &'a Document, s: &'a Selection, p: &'a PaintDefaults) -> ToolContext<'a> {

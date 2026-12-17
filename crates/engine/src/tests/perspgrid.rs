@@ -818,6 +818,7 @@ fn screen() -> ScreenFrame {
         right: craft_geom::Vec2::new(0.5, 0.0),
         down: craft_geom::Vec2::new(0.0, 0.5),
         size: (1000.0, 700.0),
+        bars: (0.0, 0.0),
     }
 }
 
@@ -899,7 +900,7 @@ fn the_hide_grid_button_beside_the_plane_widget_hides_the_grid() {
                 run(&mut s, "perspective.plane.set", json!({"plane": "right"}));
                 let d = &s.doc().unwrap().doc;
                 let place = WidgetPlace { screen: view.screen.as_ref(), corner };
-                let q = grid(&s).hide_button_at(d, 1.0 / view.zoom, place);
+                let q = grid(&s).hide_button_at(d, 1.0 / view.zoom, place).unwrap();
                 let x = Point::new((q[0].x + q[2].x) / 2.0, (q[0].y + q[2].y) / 2.0);
                 let dot = face(&s, view, corner, Plane::None);
                 let what = format!("{zoom} {corner:?} {tool}");
@@ -921,8 +922,9 @@ fn the_hide_grid_button_beside_the_plane_widget_hides_the_grid() {
     // A hidden widget has no Hide Grid button.
     run(&mut s, "perspective.widget.options", json!({"show": false, "position": "topLeft"}));
     let view = windowed();
-    let q =
-        grid(&s).hide_button_at(&s.doc().unwrap().doc, 1.0 / view.zoom, WidgetPlace { screen: view.screen.as_ref(), corner: WidgetCorner::TopLeft });
+    let q = grid(&s)
+        .hide_button_at(&s.doc().unwrap().doc, 1.0 / view.zoom, WidgetPlace { screen: view.screen.as_ref(), corner: WidgetCorner::TopLeft })
+        .unwrap();
     s.select_tool("selection", view).unwrap();
     click(&mut s, Point::new((q[0].x + q[2].x) / 2.0, (q[0].y + q[2].y) / 2.0), view);
     assert!(grid(&s).visible);

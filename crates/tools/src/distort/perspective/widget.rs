@@ -108,12 +108,14 @@ pub enum WidgetHit {
 }
 
 /// Where the widget's center is in the window, and the window: the screen frame, the center in
-/// screen pixels, and whether the widget is on the right and on the bottom.
+/// screen pixels, whether the widget is on the right and on the bottom, and whether the frame is a
+/// real window (false headless).
 struct Layout {
     frame: ScreenFrame,
     centre: Vec2,
     right: bool,
     bottom: bool,
+    windowed: bool,
 }
 
 impl Layout {
@@ -123,10 +125,13 @@ impl Layout {
 }
 
 /// The Hide Grid button's center, in widget sizes from the cube's center (for the top-left
-/// corner): beside the cube toward the window's inside, level with its outer edge.
-const HIDE_AT: (f64, f64) = (0.72, -0.4);
-/// Half the side of the Hide Grid button's square, in widget sizes.
-const HIDE_HALF: f64 = 0.12;
+/// corner): beside the cube toward the window's inside, past the dot.
+const HIDE_AT: (f64, f64) = (1.15, 0.25);
+/// Half the side of the Hide Grid button's drawn square, in widget sizes.
+const HIDE_HALF: f64 = 0.15;
+/// Half the side of the square that takes the Hide Grid button's clicks, in widget sizes: 24
+/// screen pixels across, clear of the cube's faces and the dot.
+const HIDE_HIT_HALF: f64 = 0.3;
 
 impl PerspectiveGrid {
     /// The widget's geometry (`tol` = document units per screen pixel) at `place`.
@@ -144,17 +149,21 @@ impl PerspectiveGrid {
     }
 
     /// The Hide Grid button beside the widget at `place`: its square's corners, in order. It sits
-    /// beside the cube toward the window's inside, on the side away from the dot.
-    pub fn hide_button_at(&self, doc: &Document, tol: f64, place: WidgetPlace) -> [Point; 4] {
-        let l = layout(doc, tol, place);
-        let (cx, cy) = (if l.right { -HIDE_AT.0 } else { HIDE_AT.0 }, if l.bottom { -HIDE_AT.1 } else { HIDE_AT.1 });
-        let h = HIDE_HALF;
-        [l.at(cx - h, cy - h), l.at(cx + h, cy - h), l.at(cx + h, cy + h), l.at(cx - h, cy + h)]
+    /// beside the cube toward the window's inside, past the dot. None in a window too small to
+    /// hold its click area.
+    pub fn hide_button_at(&self, doc: &Document, tol: f64, place: WidgetPlace) -> Option<[Point; 4]> {
+        hide_square(&layout(doc, tol, place), HIDE_HALF)
     }
 
-    /// Which widget control is at `p` (see [`Self::widget_at`] and [`Self::hide_button_at`]).
+    /// The square that takes the Hide Grid button's clicks: the drawn square's center, 24 screen
+    /// pixels across. None when [`Self::hide_button_at`] is.
+    pub fn hide_button_hit_at(&self, doc: &Document, tol: f64, place: WidgetPlace) -> Option<[Point; 4]> {
+        hide_square(&layout(doc, tol, place), HIDE_HIT_HALF)
+    }
+
+    /// Which widget control is at `p` (see [`Self::widget_at`] and [`Self::hide_button_hit_at`]).
     pub fn widget_hit_at(&self, doc: &Document, tol: f64, place: WidgetPlace, p: Point) -> Option<WidgetHit> {
-        if in_quad(&self.hide_button_at(doc, tol, place), p) {
+        if self.hide_button_hit_at(doc, tol, place).is_some_and(|q| in_quad(&q, p)) {
             return Some(WidgetHit::HideGrid);
         }
         let (faces, (c, r)) = self.widget_at(doc, tol, place);
@@ -186,11 +195,25 @@ fn layout(doc: &Document, tol: f64, place: WidgetPlace) -> Layout {
             right: Vec2::new(tol, 0.0),
             down: Vec2::new(0.0, tol),
             size: (ab.width() / tol, ab.height() / tol),
+            bars: (0.0, 0.0),
         }
     });
-    let (w, h) = frame.size;
+    let (w, h) = frame.clear_size();
     let centre = Vec2::new(if right { w - inset } else { inset }, if bottom { h - inset } else { inset });
-    Layout { frame, centre, right, bottom }
+    Layout { frame, centre, right, bottom, windowed: place.screen.is_some() }
+}
+
+/// A square of half side `half` (widget sizes) around the Hide Grid button's center: its corners,
+/// in order. None when the button's click area doesn't fit in the window clear of its scroll bars.
+fn hide_square(l: &Layout, half: f64) -> Option<[Point; 4]> {
+    let (cx, cy) = (if l.right { -HIDE_AT.0 } else { HIDE_AT.0 }, if l.bottom { -HIDE_AT.1 } else { HIDE_AT.1 });
+    let (bx, by, r) = (l.centre.x + cx * SIZE, l.centre.y + cy * SIZE, HIDE_HIT_HALF * SIZE);
+    let (w, h) = l.frame.clear_size();
+    // Headless, nothing clips a press to the artboard that stands in for the window.
+    if l.windowed && (bx - r < 0.0 || by - r < 0.0 || bx + r > w || by + r > h) {
+        return None;
+    }
+    Some([l.at(cx - half, cy - half), l.at(cx + half, cy - half), l.at(cx + half, cy + half), l.at(cx - half, cy + half)])
 }
 
 #[cfg(test)]
@@ -199,7 +222,7 @@ mod tests {
     use craft_geom::Rect;
 
     fn frame(origin: Point, zoom: f64) -> ScreenFrame {
-        ScreenFrame { origin, right: Vec2::new(1.0 / zoom, 0.0), down: Vec2::new(0.0, 1.0 / zoom), size: (600.0, 400.0) }
+        ScreenFrame { origin, right: Vec2::new(1.0 / zoom, 0.0), down: Vec2::new(0.0, 1.0 / zoom), size: (600.0, 400.0), bars: (0.0, 0.0) }
     }
 
     #[test]
