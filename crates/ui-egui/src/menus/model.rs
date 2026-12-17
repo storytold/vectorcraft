@@ -299,6 +299,9 @@ pub(crate) fn last_press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Optio
 fn pressed_pass(app: &VectorcraftApp, ctx: &egui::Context, pass: InputPass, mut presses_away_from_canvas: u8) -> (bool, u8) {
     let editing = app.session.tool_wants_text();
     let typing = editing || WindowHost::of(ctx).typing() || app.any_dialog_open();
+    // A pass's input holds at most one pointer press, as its last pointer event; releases may come before it. `pressed_at`
+    // is set only when every button event of the pass lands on the canvas, so a release in a mixed pass counts even when
+    // it lands on the canvas: an extra rebuild, never a missed one.
     let on_canvas = app.canvas.pressed_at == Some(pass);
     let canvas_presses = app.canvas.pointer_presses_at.filter(|&(marked, _)| marked == pass).map_or(0, |(_, mask)| mask);
     let canvas_keys = !typing && app.canvas.keys_at == Some(pass);
