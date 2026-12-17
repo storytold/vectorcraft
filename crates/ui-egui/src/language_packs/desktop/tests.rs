@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use egui::accesskit::TreeUpdate;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
@@ -93,7 +93,7 @@ impl Backend for Fake {
         assert_eq!(locale, "kok");
         let gate = self.install_gate.lock().unwrap().take();
         if let Some(gate) = gate {
-            gate.recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+            gate.recv_timeout(WAIT).map_err(|e| e.to_string())?;
         }
         progress(1, 1);
         write_konkani_pack(&self.dir);
@@ -138,20 +138,22 @@ fn frame(a: &mut VectorcraftApp, events: Vec<Event>) -> TreeUpdate {
     crate::testing::app_frame(a, &ctx, raw).platform_output.accesskit_update.expect("an accessibility tree")
 }
 
+/// How long a test waits for an install or a fetch of the list to end.
+const WAIT: Duration = Duration::from_secs(10);
+
 /// Frames until no install or fetch of the list runs and none waits to start (the bar's wanted pack), then one more,
-/// whose tick announces what ended.
+/// whose tick announces what ended. After each frame it waits for the pack work running to end; the frame after that
+/// starts the wanted pack's install, so a few frames are enough.
 fn idle(a: &mut VectorcraftApp) {
-    let start = std::time::Instant::now();
-    loop {
+    for _ in 0..4 {
         frame(a, vec![]);
-        let status = packs::status();
-        if status.installing.is_empty() && !status.refreshing && a.language_packs.wanted.is_none() {
-            break;
+        assert!(packs::wait_until_idle(WAIT), "the pack work never ended");
+        if a.language_packs.wanted.is_none() {
+            frame(a, vec![]);
+            return;
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the pack work never ended");
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    frame(a, vec![]);
+    panic!("the bar's wanted pack never started: {:?}", a.language_packs.wanted);
 }
 
 /// [`idle`], then frames until the layout holds still → the last one's tree.
@@ -336,24 +338,16 @@ fn a_deferred_install_schedules_its_completion_frame() {
     // The bar's request is pending when the fetch finishes and the host next ticks.
     assert!(refresh(&mut a, "kok"));
     a.language_packs.wanted = Some("kok".into());
-    wait_for_pack_worker(|| !packs::status().refreshing);
+    assert!(packs::wait_until_idle(WAIT), "the fetch of the list ended");
     let repaint_delay = tick(&mut a);
     assert!(!packs::status().installing.is_empty(), "the deferred install started during the tick");
     assert!(repaint_delay < Duration::MAX, "the host must wake with no further input");
 
     finish.send(()).unwrap();
-    wait_for_pack_worker(|| packs::status().installing.is_empty());
+    assert!(packs::wait_until_idle(WAIT), "the install ended");
     frame(&mut a, vec![]);
     assert_eq!(installed(), ["kok"]);
     assert!(a.ui.status.contains("is installed"), "the scheduled frame announces completion: {}", a.ui.status);
-}
-
-fn wait_for_pack_worker(done: impl Fn() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < Duration::from_secs(10), "the pack worker did not finish");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]

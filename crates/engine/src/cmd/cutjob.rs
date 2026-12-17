@@ -17,13 +17,14 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_cut::marks::{self, Mark};
 use vectorcraft_cut::{
-    Generation, Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Program, Tool, Tooling,
+    Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Program, Tool, Tooling,
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineCap, Node, NodeId, NodeKind, StrokeAlign};
 
+use super::edit::selected_roots;
 use super::panelcmds::artboard_at;
 use super::{
-    CommandSpec, Result, Session, always, bad, checked_ids_or_selection, cmd, finite_numbers, has_doc, index_opt, number_or, switch_or, text_param,
+    CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, finite_numbers, given, has_doc, index_opt, number_or, switch_or, text_param,
 };
 
 /// The name of the top-level layer `cut.marks` makes for the registration marks.
@@ -43,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cutting Machines",
             [],
             None,
-            "{} the machines a cut job can be set up for (`machine` in cut.preview, cut.dryRun and cut.export); none of them has been checked on the machine itself → {machines: [{id, name, languages: [language ids, the default first; empty: no program is written for the machine yet, and a cut job for it is refused], mediaWidth?: mm (the widest cut across the media), mediaLoad?: mm (the widest media it loads, where that is wider than mediaWidth), mediaLength?: mm, steps: {language id: mm per program step}, speed?: [min, max] the machine's own steps (absent: set on its panel), force?: [min, max] (as speed), holders: the number of tool holders, tools: [tool ids, the default first], usb?: [vendor, product], verified: false, notes}], tools: [{id, name, pen, depth?: [min, max] the blade depths a program may set, in the machine's own steps (absent: the machine does not set the tool's depth)}], languages: [{id, name, extension, setsSpeed, setsForce, setsBladeOffset, setsDepth}]}",
+            "{} the machines a cut job can be set up for (`machine` in cut.preview, cut.dryRun and cut.export); none of them has been checked on the machine itself → {machines: [{id, name, languages: [language ids, the default first; empty: no program is written for the machine yet, and a cut job for it is refused], mediaWidth?: mm (the widest cut across the media), mediaLoad?: mm (the widest media it loads, where that is wider than mediaWidth), mediaLength?: mm, fileExtension?: preferred extension for this machine, steps: {language id: mm per program step}, speed?: [min, max] the machine's own steps (absent: set on its panel), speeds?: [cm/s] the only speeds a machine with tool conditions takes, force?: [min, max] (as speed), acceleration?: [min, max] (as speed; GP-GL only), conditions?: the tool conditions a GP-GL program selects (numbered from 1), holders: the number of tool holders, tools: [tool ids, the default first], usb?: [vendor, product], verified: false, notes}], tools: [{id, name, pen, depth?: [min, max] the blade depths a program may set, in the machine's own steps (absent: the machine does not set the tool's depth)}], languages: [{id, name, extension, setsSpeed, setsForce, setsAcceleration, setsCondition, setsBladeOffset, setsDepth}]}",
             always,
             machines
         ),
@@ -52,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preview Cut",
             [],
             None,
-            "{ids?: [object ids] (default: the selection), machine?: a cut.machines id (its languages, tools, speed and force ranges are checked, and its media size is used where mediaWidth or mediaLength is left out), language?: \"hpgl\"|\"dmpl\"|\"gpgl\"|\"silhouetteLegacy\"|\"silhouetteCameo3\"|\"silhouetteCameo4\"|\"cammGx24\"|\"cammGxPro\" (the machine's first, else hpgl; with registration marks: the machine's first Silhouette language, else silhouetteCameo4, and a language that is not a Silhouette one is refused; travel starts at the language's origin, the bottom-left corner for hpgl and dmpl, the media's left edge level with the cut's lowest point for the camm languages, the top-left for the others, and the first registration mark for a Silhouette language with marks; dmpl ends with a head-up move back to its origin, and gpgl and the Silhouette languages with a head-up move below the cut, each counted in travel), tool?: \"blade\"|\"ratchet\"|\"autoblade\"|\"deepCut\"|\"kraft\"|\"rotary\"|\"punch\"|\"pen\" (the machine's first, else blade; with a machine, only its listed tools for holder 1), toolSpeed?: the machine's own speed steps (GP-GL languages only; within the machine's range, else from 1 to 255; left out: set on the panel), toolForce?: force steps (Silhouette languages only; as toolSpeed), bladeOffset?: mm (Silhouette languages only, not with a pen; from 0 to 2; default 0.9), toolDepth?: blade depth in the machine's own steps (silhouetteCameo3 and silhouetteCameo4 only, for a tool with a depth range in cut.machines: autoblade 1 to 10; the ratchet, deepCut and kraft blades are adjusted by hand; left out: the machine keeps its own), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000, at most the machine's mediaLoad, else its mediaWidth, and the cut is still held to its mediaWidth; unchecked when left out without a machine), mediaLength?: mm (from 1 to 100000, at most the machine's mediaLength; unchecked when left out without a machine), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), mediaPaths and mediaTravel: the same in media mm (with registration marks, from the first mark's top-left corner), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] mm from the media's top-left corner, or with registration marks from the first mark's top-left corner, mediaWidth?: mm, mediaLength?: mm (given, or the machine's), language, registration: {system, origin: [x, y] mm of the first mark from the artboard's top-left corner, width: mm, length: mm}, or null without registration marks, warnings}",
+            "{ids?: [object ids] (default: the selection), machine?: a cut.machines id (its languages, tools, speeds, force, acceleration and tool conditions are checked, and its media size is used where mediaWidth or mediaLength is left out), language?: \"hpgl\"|\"dmpl\"|\"gpgl\"|\"silhouetteLegacy\"|\"silhouetteCameo3\"|\"silhouetteCameo4\"|\"cammGx24\"|\"cammGxPro\" (the machine's first, else hpgl; with registration marks: the machine's first language that searches for them, else silhouetteCameo4 for the silhouette marks, cammGx24 for roland-3 and cammGxPro for roland-4, and a language that does not search for them is refused; travel starts at the language's origin, the bottom-left corner for hpgl and dmpl, the media's left edge level with the cut's lowest point for the camm languages, the top-left for the others, the first registration mark for a Silhouette language with marks, and the lower-left corner of the square around the bottom-left Roland circle for a CAMM-GL III job with marks; dmpl ends with a head-up move back to its origin, and gpgl and the Silhouette languages with a head-up move below the cut, each counted in travel), tool?: \"blade\"|\"ratchet\"|\"autoblade\"|\"deepCut\"|\"kraft\"|\"rotary\"|\"punch\"|\"pen\" (the machine's first, else blade; with a machine, only its listed tools for holder 1), toolSpeed?: the machine's own speed steps (cm/s for a machine with tool conditions; HP-GL and GP-GL languages; within the machine's range and, with tool conditions, one of its speeds, else from 1 to 255; left out: set on the panel), toolForce?: force steps (HP-GL and GP-GL languages; as toolSpeed, except without a machine Silhouette languages take 1 to 33; in gpgl only with toolAcceleration), toolAcceleration?: acceleration steps (gpgl only, with toolForce; as toolSpeed), toolCondition?: the machine's tool condition to cut with (gpgl only; from 1 to the machine's conditions, else from 1 to 8; the speed, force and acceleration given are set on it; left out: the one selected on the machine), bladeOffset?: mm (HP-GL and Silhouette languages, not with a pen; from 0 to 2; omitted: HP-GL keeps the panel setting and Silhouette uses 0.9), toolDepth?: blade depth in the machine's own steps (silhouetteCameo3 and silhouetteCameo4 only, for a tool with a depth range in cut.machines: autoblade 1 to 10; the ratchet, deepCut and kraft blades are adjusted by hand; left out: the machine keeps its own), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000, at most the machine's mediaLoad, else its mediaWidth, and the cut is still held to its mediaWidth; unchecked when left out without a machine), mediaLength?: mm (from 1 to 100000, at most the machine's mediaLength; unchecked when left out without a machine), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), mediaPaths and mediaTravel: the same in media mm (with registration marks, from registration.origin), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] mm from the media's top-left corner, or with registration marks from registration.origin, mediaWidth?: mm, mediaLength?: mm (given, or the machine's), language, registration: {system, origin: [x, y] mm from the artboard's top-left corner (the first mark's top-left corner for square and corner layouts; the lower-left corner of the box around the bottom-left circle for circle layouts), width: mm, length: mm}, or null without registration marks, warnings}",
             has_doc,
             preview
         ),
@@ -70,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Cut File",
             [],
             None,
-            "{path?: the file to write (without it the bytes come back as dataBase64), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), …the keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program in its language, refusing a job whose coordinates, rounded to the language's units, fall outside the media's width or length; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, waitAtByte?: with registration marks, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
+            "{path?: the file to write (without it the bytes come back as dataBase64), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), …the keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program in its language, refusing a job whose coordinates, rounded to the language's units, fall outside the media's width or length; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, waitAtByte?: with registration marks in a Silhouette language, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
             has_doc,
             export
         ),
@@ -79,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Registration Marks",
             ["Object", "Cutting"],
             None,
-            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); everything on the marks layer, not only the marks, is replaced, and the layer is locked, shown, printed and not a template, as one undo step; no step is made only when the layer is already locked, shown, printed, not a template, not clipping, at full opacity in the Normal blending mode without an enabled opacity mask, effects, or a drawn fill or stroke of its own, kept for the same artboard, and holds the same marks. While that layer is visible and holds marks, cut.preview, cut.dryRun and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the first mark, never cut the marks, and refuse layout keys set to anything but their defaults and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
+            "{system?: \"silhouette\"|\"silhouette-4\"|\"roland-3\"|\"roland-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search; roland-3: 10 mm filled circles at the bottom-left, bottom-right and top-left, for the Roland GX-24; roland-4: 10 mm filled circles at all four corners, for the Roland GX-300 to GX-640; the roland circles have not been tried on a machine), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); everything on the marks layer, not only the marks, is replaced, and the layer is locked, shown, printed and not a template, as one undo step; no step is made only when the layer is already locked, shown, printed, not a template, not clipping, at full opacity in the Normal blending mode without an enabled opacity mask, effects, or a drawn fill or stroke of its own, kept for the same artboard, and holds the same marks. While that layer is visible and holds marks, cut.preview, cut.dryRun and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the marks' origin, never cut the marks, and refuse layout keys set to anything but their defaults and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner (the first mark's top-left corner, or for roland the bottom-left corner of the square around the bottom-left circle), width: mm between the marks across, length: mm between the marks down (for roland, between the circles' centers), changed}",
             has_doc,
             add_marks
         ),
@@ -103,8 +104,12 @@ fn machine_json(m: &Machine) -> Value {
         ("mediaWidth", m.media_width_mm.map(|v| json!(v))),
         ("mediaLoad", m.media_load_mm.map(|v| json!(v))),
         ("mediaLength", m.media_length_mm.map(|v| json!(v))),
+        ("fileExtension", m.file_extension.map(|extension| json!(extension))),
         ("speed", m.speed.as_ref().map(range)),
+        ("speeds", m.conditions.map(|c| json!(c.speeds))),
         ("force", m.force.as_ref().map(range)),
+        ("acceleration", m.conditions.map(|c| range(&c.acceleration))),
+        ("conditions", m.conditions.map(|c| json!(c.count))),
         ("usb", m.usb.map(|(v, p)| json!([v, p]))),
     ] {
         if let Some(value) = value {
@@ -134,6 +139,8 @@ fn machines(_: &mut Session, _: &Value) -> Result<Value> {
                 "extension": l.extension(),
                 "setsSpeed": l.sets_speed(),
                 "setsForce": l.sets_force(),
+                "setsAcceleration": l.sets_acceleration(),
+                "setsCondition": l.sets_condition(),
                 "setsBladeOffset": l.sets_blade_offset(),
                 "setsDepth": l.sets_depth(),
             })
@@ -196,8 +203,8 @@ fn page_point(origin: Point, (x, y): (f64, f64)) -> Point {
     Point::new(origin.x + x / MM_PER_PT, origin.y + y / MM_PER_PT)
 }
 
-/// `mark` as a path on the page at `origin`: a square filled in Registration, a corner stroked in
-/// it, so that the marks print on every plate.
+/// `mark` as a path on the page at `origin`: a square or circle filled in Registration, a corner
+/// stroked in it, so that the marks print on every plate.
 fn mark_node(id: NodeId, origin: Point, mark: &Mark) -> Node {
     let mut n = match mark {
         Mark::Square([x0, y0, x1, y1]) => Node::path(
@@ -205,6 +212,14 @@ fn mark_node(id: NodeId, origin: Point, mark: &Mark) -> Node {
             shapes::rectangle(Rect::from_points(page_point(origin, (*x0, *y0)), page_point(origin, (*x1, *y1)))),
             Appearance::basic(Paint::registration(), Paint::None, 0.0),
         ),
+        Mark::Circle(_) => {
+            let [x0, y0, x1, y1] = mark.bounds();
+            Node::path(
+                id,
+                shapes::ellipse(Rect::from_points(page_point(origin, (x0, y0)), page_point(origin, (x1, y1)))),
+                Appearance::basic(Paint::registration(), Paint::None, 0.0),
+            )
+        }
         Mark::Corner(pts) => {
             let anchors = pts.iter().map(|&p| Anchor::corner(page_point(origin, p))).collect();
             Node::path(
@@ -222,7 +237,10 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.marks";
     let system = match text_param(p, "system", C)? {
         None => MarkSystem::default(),
-        Some(id) => MarkSystem::from_id(id).ok_or_else(|| bad(C, format!("`system` must be \"silhouette\" or \"silhouette-4\", not {id:?}")))?,
+        Some(id) => MarkSystem::from_id(id).ok_or_else(|| {
+            let ids: Vec<String> = MarkSystem::ALL.iter().map(|m| format!("{:?}", m.id())).collect();
+            bad(C, format!("`system` must be one of {}, not {id:?}", ids.join(", ")))
+        })?,
     };
     let margin = number_or(p, "margin", marks::DEFAULT_MARGIN_MM, C)?;
     let st = s.doc()?;
@@ -377,49 +395,80 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
                 let [sp] = path.subpaths.as_slice() else {
                     return Err(bad(cmd, "a registration mark must have a single subpath"));
                 };
-                if sp
-                    .anchors
-                    .iter()
-                    .any(|a| a.kind != AnchorKind::Corner || a.h_in != a.p || a.h_out != a.p || !a.p.x.is_finite() || !a.p.y.is_finite())
+                // A closed path with handles can only be a circle; every other mark has none.
+                let curved = sp.closed && sp.anchors.iter().any(|a| a.h_in != a.p || a.h_out != a.p);
+                let finite = |p: Point| p.x.is_finite() && p.y.is_finite();
+                if sp.anchors.iter().any(|a| !finite(a.p) || !finite(a.h_in) || !finite(a.h_out))
+                    || (!curved && sp.anchors.iter().any(|a| a.kind != AnchorKind::Corner || a.h_in != a.p || a.h_out != a.p))
                 {
-                    return Err(bad(cmd, "a registration mark must have finite corner anchors without handles"));
+                    return Err(bad(cmd, "a registration mark must have finite corner anchors without handles, or be a circle"));
                 }
                 if has_effects(&child.appearance) {
                     return Err(bad(cmd, "a registration mark has an effect, which changes the printed mark"));
                 }
-                let contiguous = sp.anchors.contiguous();
-                let mut anchors = contiguous.as_ref();
-                if sp.closed && anchors.len() == 5 && anchors[4].p == anchors[0].p {
-                    anchors = &anchors[..4];
-                }
-                let mark = if sp.closed && anchors.len() == 4 {
+                // The checks of a filled mark, a square or a circle: `shape` names it.
+                let filled = |shape: &str| -> Result<()> {
                     if !child.appearance.has_drawn_fill() {
-                        return Err(bad(cmd, "a registration square has no visible fill"));
+                        return Err(bad(cmd, format!("a registration {shape} has no visible fill")));
                     }
-                    if child.appearance.items.iter().any(|i| {
-                        matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && (!matches!(f.paint, Paint::Solid { .. }) || f.opacity != 1.0))
-                    }) {
+                    let fills = || {
+                        child.appearance.items.iter().filter_map(|i| match i {
+                            AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => Some(f),
+                            _ => None,
+                        })
+                    };
+                    if fills().any(|f| !matches!(f.paint, Paint::Solid { .. }) || f.opacity != 1.0) {
                         return Err(bad(cmd, "a registration mark must be painted with a solid color at full opacity"));
                     }
-                    if child
-                        .appearance
-                        .items
-                        .iter()
-                        .any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && !deposits_ink(&f.paint)))
-                    {
+                    if fills().any(|f| !deposits_ink(&f.paint)) {
                         return Err(bad(cmd, "a registration mark must be painted with a color that prints ink, at a tint above 0%"));
                     }
-                    if child
-                        .appearance
-                        .items
-                        .iter()
-                        .any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && f.blend != BlendMode::Normal))
-                    {
+                    if fills().any(|f| f.blend != BlendMode::Normal) {
                         return Err(bad(cmd, "a registration mark's fill must use the Normal blending mode"));
                     }
                     if child.appearance.has_drawn_stroke() {
-                        return Err(bad(cmd, "a registration square has a visible stroke, which changes its printed size"));
+                        return Err(bad(cmd, format!("a registration {shape} has a visible stroke, which changes its printed size")));
                     }
+                    Ok(())
+                };
+                let contiguous = sp.anchors.contiguous();
+                let mut anchors = contiguous.as_ref();
+                // Only straight squares may repeat the closing anchor; circles must validate every handle.
+                if !curved && sp.closed && anchors.len() == 5 && anchors[4].p == anchors[0].p {
+                    anchors = &anchors[..4];
+                }
+                let mark = if curved {
+                    filled("circle")?;
+                    let Some(b) = path.bounds() else { return Err(bad(cmd, "a registration mark has no outline")) };
+                    let center = Point::new((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+                    let r = marks::CIRCLE_RADIUS_MM / MM_PER_PT;
+                    let drawn = shapes::ellipse(Rect::new(center.x - r, center.y - r, center.x + r, center.y + r));
+                    let want: Vec<Anchor> = drawn.subpaths.iter().flat_map(|s| s.anchors.contiguous().as_ref().to_vec()).collect();
+                    let near = |a: Point, b: Point| (a.x - b.x).abs() * MM_PER_PT <= 0.01 && (a.y - b.y).abs() * MM_PER_PT <= 0.01;
+                    // Accept a rotated starting anchor or reversed traversal of the same circle.
+                    let count = want.len();
+                    let same_circle = anchors.len() == count
+                        && (0..count).any(|start| {
+                            [false, true].into_iter().any(|reverse| {
+                                anchors.iter().enumerate().all(|(i, anchor)| {
+                                    let index = if reverse { (start + count - i) % count } else { (start + i) % count };
+                                    let expected = &want[index];
+                                    let (incoming, outgoing) =
+                                        if reverse { (expected.h_out, expected.h_in) } else { (expected.h_in, expected.h_out) };
+                                    near(anchor.p, expected.p) && near(anchor.h_in, incoming) && near(anchor.h_out, outgoing)
+                                })
+                            })
+                        });
+                    if !same_circle {
+                        return Err(bad(
+                            cmd,
+                            "a registration circle must be a 10 mm circle with four anchors, as Add Registration Marks draws it, within 0.01 mm",
+                        ));
+                    }
+                    strokes_mm.push(0.0);
+                    Mark::Circle((center.x, center.y))
+                } else if sp.closed && anchors.len() == 4 {
+                    filled("square")?;
                     let Some(b) = path.bounds() else { return Err(bad(cmd, "a registration mark has no outline")) };
                     let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
                     let near = |a: Point, b: Point| (a.x - b.x).abs() * MM_PER_PT <= 0.01 && (a.y - b.y).abs() * MM_PER_PT <= 0.01;
@@ -476,7 +525,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
                     strokes_mm.push(child.appearance.painted_strokes().map(|s| s.width.max(0.0) * MM_PER_PT).fold(0.0, f64::max));
                     Mark::Corner([(anchors[0].p.x, anchors[0].p.y), (anchors[1].p.x, anchors[1].p.y), (anchors[2].p.x, anchors[2].p.y)])
                 } else {
-                    return Err(bad(cmd, "a registration mark must be a closed four-anchor square or an open three-anchor corner"));
+                    return Err(bad(cmd, "a registration mark must be a closed four-anchor square or circle, or an open three-anchor corner"));
                 };
                 found.push(mark);
             }
@@ -492,6 +541,11 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
             let r = Rect::new(b[0], b[1], b[2], b[3]);
             match mark {
                 Mark::Square(_) => r,
+                Mark::Circle((x, y)) => {
+                    // These centers are still in document points; Mark::bounds uses millimeters.
+                    let radius = marks::CIRCLE_RADIUS_MM / MM_PER_PT;
+                    Rect::new(x - radius, y - radius, x + radius, y + radius)
+                }
                 Mark::Corner(_) => {
                     let half_stroke = stroke_mm / MM_PER_PT / 2.0;
                     r.inflate(half_stroke, half_stroke)
@@ -521,6 +575,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
                 Mark::Square([x0, y0, x1, y1])
             }
             Mark::Corner(pts) => Mark::Corner(pts.map(mm)),
+            Mark::Circle(center) => Mark::Circle(mm(*center)),
         })
         .collect();
     let marks = Marks::from_stroked_marks(&found, &strokes_mm).map_err(|e| bad(cmd, e.to_string()))?;
@@ -530,6 +585,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.preview";
     let (plan, speed) = planned(s, p, C)?;
+    vectorcraft_cut::check_rounded_fit(&plan).map_err(|e| bad(C, e.to_string()))?;
     let to_doc = |&(x, y): &(f64, f64)| {
         let q = plan.to_document * craft_geom::Point::new(x, y);
         json!([round(q.x), round(q.y)])
@@ -667,7 +723,9 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
     if !SPEED.contains(&speed) {
         return Err(bad(cmd, "`speed` must be from 1 to 10000 mm per second"));
     }
-    let mut ids = checked_ids_or_selection(s, p, cmd)?;
+    // Explicit ids can name a drawable child of a live object the collector cannot descend into.
+    // The collector deduplicates paths reached through a container as well as directly.
+    let mut ids = if given(p, "ids").is_some() { checked_ids_param(s, p, "ids", cmd)? } else { selected_roots(s)? };
     let doc = &s.doc()?.doc;
     // The registration marks are printed, never cut: nothing on the marks layer is. Another layer
     // with the same name is ordinary art.
@@ -679,8 +737,8 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
         return Err(bad(cmd, "nothing to cut: select paths or give `ids`"));
     }
     options.print_and_cut = print_and_cut(doc, marks, cmd)?;
-    if options.print_and_cut.is_some() {
-        options.language = marked_language(p, &options, cmd)?;
+    if let Some(page) = options.print_and_cut {
+        options.language = marked_language(p, &options, page.marks.system(), cmd)?;
     }
     // An object inside a hidden group or layer is hidden too.
     let nodes: Vec<&Node> = ids.iter().filter(|&&id| doc.is_visible(id)).filter_map(|&id| doc.node(id)).collect();
@@ -700,22 +758,24 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
     Ok((plan, speed))
 }
 
-/// The language a job with registration marks is cut in: the one `p` names, else the machine's
-/// first Silhouette language, else the Silhouette dialect of the CAMEO 4. An error when `p` names a
-/// language that has no command that searches for the marks.
-fn marked_language(p: &Value, options: &Options, cmd: &str) -> Result<Language> {
-    let silhouette = |l: &Language| matches!(l, Language::Silhouette(_));
+/// The language a job with registration marks of `system` is cut in: the one `p` names, else the
+/// machine's first language that searches for the marks, else the system's own
+/// ([`MarkSystem::default_language`]: the Silhouette dialect of the CAMEO 4 for the Silhouette
+/// marks, the CAMM-GL III of the GX-24 or of the GX-300 to GX-640 for the Roland circles). An error
+/// when `p` names a language that does not search for these marks.
+fn marked_language(p: &Value, options: &Options, system: MarkSystem, cmd: &str) -> Result<Language> {
+    let searches = |l: &Language| system.searched_in(*l);
     if text_param(p, "language", cmd)?.is_some() {
-        if !silhouette(&options.language) {
+        if !searches(&options.language) {
             return Err(bad(
                 cmd,
-                format!("registration marks need a Silhouette language: {} has no command that searches for the marks", options.language.id()),
+                format!("{} registration marks need {}: {} does not search for them", system.id(), system.needs(), options.language.id()),
             ));
         }
         return Ok(options.language);
     }
-    let machine_first = options.machine.and_then(|m| m.languages.iter().copied().find(silhouette));
-    Ok(machine_first.unwrap_or(Language::Silhouette(Generation::Cameo4)))
+    let machine_first = options.machine.and_then(|m| m.languages.iter().copied().find(searches));
+    Ok(machine_first.unwrap_or(system.default_language()))
 }
 
 /// The cut options `p` gives, its omitted values at their defaults.
@@ -788,6 +848,8 @@ fn options(p: &Value, cmd: &str) -> Result<Options> {
             tool,
             speed: steps("toolSpeed")?,
             force: steps("toolForce")?,
+            acceleration: steps("toolAcceleration")?,
+            condition: small("toolCondition")?,
             blade_offset_mm: optional("bladeOffset")?,
             depth: small("toolDepth")?,
         },

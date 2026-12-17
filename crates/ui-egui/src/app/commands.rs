@@ -15,6 +15,158 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
+/// The `warnings` list of the reply `v` of a command whose list the status bar shows. `cut.export`
+/// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
+/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
+/// template and Revert replies list import and color-policy warnings. Link updates and paste commands list
+/// image and swatch warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width
+/// Tab Titles setting. Direct saves include warnings from the save and any omitted draft.
+fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
+    let mut warnings = panels::primary_warnings(v);
+    if matches!(
+        id,
+        "cut.export"
+            | "document.open"
+            | "document.save"
+            | "file.newFromTemplate"
+            | "file.newProfiles.applyDefaults"
+            | "file.revert"
+            | "links.update"
+            | "prefs.import"
+    ) || id.starts_with("edit.paste")
+    {
+        warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
+    }
+    (!warnings.is_empty()).then_some(warnings)
+}
+
+/// The status bar shows warnings from the reply itself or from the first step that has warnings.
+/// Batch results follow the order of the commands in `params`. Return the warnings with their command ID.
+fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) -> Option<(Vec<&'b str>, &'a str)> {
+    match id {
+        "command.batch" => reply_warnings(id, v).map(|warnings| (warnings, id)).or_else(|| {
+            let results = v.get("results")?.as_array()?;
+            let steps = params.get("commands")?.as_array()?;
+            results.iter().zip(steps).find_map(|(result, step)| {
+                let source_id = step["command"].as_str().unwrap_or_default();
+                reply_warnings(source_id, result).map(|warnings| (warnings, source_id))
+            })
+        }),
+        "plugin.panelEvent" => panels::command_warnings(v).map(|warnings| (warnings, id)),
+        _ => reply_warnings(id, v).map(|warnings| (warnings, id)),
+    }
+}
+
+/// A direct command reply can show both its preview warning and its list of warnings.
+#[cfg(test)]
+#[test]
+fn command_status_warning_keeps_preview_and_listed_warnings() {
+    let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
+    for id in ["cut.export", "file.newProfiles.applyDefaults", "links.update", "edit.paste", "edit.pasteInPlace", "edit.pasteOnAllArtboards"] {
+        assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["Preview warning", "Profile warning", "Font warning"], id)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn command_status_warning_reads_preferences_import_warnings() {
+    let id = "prefs.import";
+    let reply = serde_json::json!({"imported": 1, "warnings": ["W"]});
+    assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["W"], id)));
+
+    let reply = serde_json::json!({"imported": 1});
+    assert_eq!(command_status_warning(id, &Value::Null, &reply), None);
+}
+
+/// A batch keeps the warnings from Use Profile Defaults or `cut.export` and skips the list from `cut.preview`.
+#[cfg(test)]
+#[test]
+fn command_status_warning_reads_listed_warnings_in_a_batch() {
+    use serde_json::json;
+
+    let preview = json!({"command": "cut.preview", "params": {}});
+    let preview_result = json!({"language": "hpgl", "pathCount": 1, "warnings": ["Preview list warning"]});
+    let cases = [
+        (
+            "file.newProfiles.applyDefaults",
+            json!({"name": "Print"}),
+            json!({"name": "Print", "changed": true, "warnings": ["Profile warning", "Font warning"]}),
+            ["Profile warning", "Font warning"],
+        ),
+        (
+            "cut.export",
+            json!({}),
+            json!({"language": "hpgl", "pathCount": 1, "warnings": ["Cut warning", "Encoding warning"]}),
+            ["Cut warning", "Encoding warning"],
+        ),
+    ];
+    for (id, step_params, result, expected) in cases {
+        let params = json!({"commands": [preview, {"command": id, "params": step_params}]});
+        let reply = json!({"results": [preview_result, result]});
+        assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.to_vec(), id)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn command_status_warning_stays_english_until_drawn() {
+    use crate::i18n::{self, Lang, LangExt};
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let warning = "no document";
+    let german = Lang::from_code("de").unwrap();
+    i18n::set_current(german);
+    let translated = i18n::tr(german, warning);
+    assert_ne!(translated, warning);
+    app.set_command_warning("object.expand", "object.expand", &[warning]);
+    assert_eq!(app.ui.status, warning);
+    assert_eq!(i18n::msg(&app.ui.status), translated);
+    i18n::set_current(Lang::EN);
+    assert_eq!(i18n::msg(&app.ui.status), warning);
+}
+
+#[cfg(test)]
+#[test]
+fn svg_source_direct_save_status_preserves_a_newer_message() {
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let before = app.ui.status_sets;
+    app.status("Recording limit reached");
+    let reply = serde_json::json!({"path":"drawing.vectorcraft","format":"vectorcraft","bytes":1});
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, "Recording limit reached");
+}
+
+#[cfg(test)]
+#[test]
+fn svg_source_direct_save_status_shows_the_reply_warning() {
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let mut reply = serde_json::json!({"path":"drawing.vectorcraft","format":"vectorcraft","bytes":1,"warning":"Preview warning"});
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, "Preview warning");
+
+    reply["warnings"] = serde_json::json!(["Save warning"]);
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, "Preview warning; Save warning");
+}
+
+#[cfg(test)]
+#[test]
+fn command_status_warning_uses_mesh_details_in_direct_and_panel_replies() {
+    use serde_json::json;
+
+    let details = vec!["Profile warning; with a reason", "Skipped path"];
+    let mesh = json!({"warning": details.join("; "), "warningDetails": details});
+    assert_eq!(command_status_warning("object.mesh.create", &Value::Null, &mesh), Some((details.clone(), "object.mesh.create")));
+
+    let panel = json!({"results": [{"ids": [1]}, mesh]});
+    assert_eq!(command_status_warning("plugin.panelEvent", &Value::Null, &panel), Some((details, "plugin.panelEvent")));
+
+    let legacy = json!({"warning": "Legacy warning", "warningDetails": [null, ""]});
+    assert_eq!(command_status_warning("object.mesh.create", &Value::Null, &legacy), Some((vec!["Legacy warning"], "object.mesh.create")));
+}
+
 fn substitute_style_description(font: &Value) -> Option<String> {
     if font["status"] != "substitute" {
         return None;
@@ -26,8 +178,8 @@ fn substitute_style_description(font: &Value) -> Option<String> {
     Some(format!("{family} {style} is drawn in {resolved_family} {resolved_style}"))
 }
 
-fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> (Vec<String>, Vec<String>) {
-    let mut missing = Vec::new();
+fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> Vec<String> {
+    let mut missing = std::collections::BTreeMap::<Option<(&str, &str)>, Vec<&str>>::new();
     let mut live_styles = Vec::new();
     for font in fonts.iter().filter(|font| {
         styles.iter().any(|(family, style)| {
@@ -38,7 +190,8 @@ fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> (Vec<Str
         match font["status"].as_str() {
             Some("missing") => {
                 if let Some(family) = font["family"].as_str() {
-                    missing.push(family.to_string());
+                    let resolved = font["resolved"]["family"].as_str().zip(font["resolved"]["style"].as_str());
+                    missing.entry(resolved).or_default().push(family);
                 }
             }
             Some("substitute") => {
@@ -49,11 +202,22 @@ fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> (Vec<Str
             _ => {}
         }
     }
-    missing.sort();
-    missing.dedup();
+    let mut parts = Vec::new();
+    for (resolved, mut families) in missing {
+        families.sort();
+        families.dedup();
+        let replacement = resolved.map(|(family, style)| format!(" are drawn in the fallback font, {family} {style}")).unwrap_or_default();
+        parts.push(format!("fonts that aren't available{replacement}: {} (install them, or replace them with Find Font)", families.join(", ")));
+    }
     live_styles.sort();
     live_styles.dedup();
-    (missing, live_styles)
+    if !live_styles.is_empty() {
+        parts.push(format!(
+            "font styles that aren't available are drawn in the closest style: {} (pick a style the family has)",
+            live_styles.join(", ")
+        ));
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -66,19 +230,94 @@ fn substitute_warnings_follow_current_font_inventory() {
     }]);
     assert_eq!(
         substitute_warnings(replaced_face.as_array().unwrap(), &styles),
-        (Vec::<String>::new(), vec!["Source Sans 3 Black Wide is drawn in Inter Bold".to_string()])
+        vec![
+            "font styles that aren't available are drawn in the closest style: Source Sans 3 Black Wide is drawn in Inter Bold (pick a style the family has)"
+        ]
     );
-    let removed_family = serde_json::json!([{"family": "Source Sans 3", "style": "Black Wide", "status": "missing"}]);
-    assert_eq!(substitute_warnings(removed_family.as_array().unwrap(), &styles), (vec!["Source Sans 3".to_string()], Vec::<String>::new()));
+    let removed_family = serde_json::json!([{
+        "family": "Source Sans 3", "style": "Black Wide", "status": "missing",
+        "resolved": {"family": "Liberation Sans", "style": "Bold Italic"}
+    }]);
+    assert_eq!(
+        substitute_warnings(removed_family.as_array().unwrap(), &styles),
+        vec![
+            "fonts that aren't available are drawn in the fallback font, Liberation Sans Bold Italic: Source Sans 3 (install them, or replace them with Find Font)"
+        ]
+    );
+    let styles = [
+        ("Arial", "Bold"),
+        ("Arial", "Italic"),
+        ("Times New Roman", "Regular"),
+        ("Helvetica", "Bold"),
+        ("Unknown Family", "Regular"),
+        ("Inter", "Black Wide"),
+    ]
+    .map(|(family, style)| (family.to_string(), style.to_string()));
+    let mixed = serde_json::json!([
+        {"family": "arial", "style": "bold", "status": "missing", "resolved": {"family": "Liberation Sans", "style": "Bold"}},
+        {"family": "Arial", "style": "Italic", "status": "missing", "resolved": {"family": "Liberation Sans", "style": "Italic"}},
+        {"family": "Times New Roman", "style": "Regular", "status": "missing", "resolved": {"family": "Liberation Serif", "style": "Regular"}},
+        {"family": "Helvetica", "style": "Bold", "status": "missing", "resolved": {"family": "Liberation Sans", "style": "Bold"}},
+        {"family": "Unknown Family", "style": "Regular", "status": "missing", "resolved": {"family": "Source Sans 3", "style": "Regular"}},
+        {"family": "Inter", "style": "Black Wide", "status": "substitute", "resolved": {"family": "Inter", "style": "Bold"}},
+        {"family": "Arial", "style": "Regular", "status": "missing", "resolved": {"family": "Liberation Sans", "style": "Regular"}},
+        {"family": "Untracked", "style": "Regular", "status": "missing", "resolved": {"family": "Source Sans 3", "style": "Regular"}}
+    ]);
+    assert_eq!(
+        substitute_warnings(mixed.as_array().unwrap(), &styles),
+        vec![
+            "fonts that aren't available are drawn in the fallback font, Liberation Sans Bold: Helvetica, arial (install them, or replace them with Find Font)",
+            "fonts that aren't available are drawn in the fallback font, Liberation Sans Italic: Arial (install them, or replace them with Find Font)",
+            "fonts that aren't available are drawn in the fallback font, Liberation Serif Regular: Times New Roman (install them, or replace them with Find Font)",
+            "fonts that aren't available are drawn in the fallback font, Source Sans 3 Regular: Unknown Family (install them, or replace them with Find Font)",
+            "font styles that aren't available are drawn in the closest style: Inter Black Wide is drawn in Inter Bold (pick a style the family has)"
+        ]
+    );
+    for resolved in [Value::Null, serde_json::json!({"family": "Source Sans 3"}), serde_json::json!({"style": "Regular"})] {
+        let fonts = [serde_json::json!({"family": "Arial", "style": "Bold", "status": "missing", "resolved": resolved})];
+        assert_eq!(substitute_warnings(&fonts, &styles), vec!["fonts that aren't available: Arial (install them, or replace them with Find Font)"]);
+    }
+    let restored = [serde_json::json!({"family": "Arial", "style": "Bold", "status": "exact", "resolved": {"family": "Arial", "style": "Bold"}})];
+    assert!(substitute_warnings(&restored, &styles).is_empty());
+    assert!(substitute_warnings(&[], &styles).is_empty());
 }
 
 impl VectorcraftApp {
-    /// Run a UI or engine command by id. The single entry point for every frontend path.
+    /// Run a UI or engine command by id.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_command(id, params, false)
+    }
+
+    /// Run an export command for a browser download and discard its journal entry.
+    pub(crate) fn run_for_download(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_command(id, params, true)
+    }
+
+    fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
+        if self.font_preview_owner.is_some() {
+            let dismiss = match id {
+                "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
+                // The font menu can resize its own sample rows while a preview is active.
+                "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
+                _ => {
+                    vectorcraft_engine::waits_for_tool_edit(id)
+                        || matches!(id, "edit.undo" | "edit.redo" | "tool.select")
+                        || id.starts_with("select.")
+                        || id.starts_with("file.")
+                }
+            };
+            if dismiss {
+                crate::font_menu::dismiss_preview(self);
+            }
+        }
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
-            return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+            let e = vectorcraft_engine::EngineError::PluginBusy.to_string();
+            if id == "file.newProfiles.applyDefaults" {
+                self.set_profile_defaults_status(&e);
+            }
+            return Err(e);
         }
         // On the web a plug-in command runs in a worker ([`crate::plugin_runs`]).
         if crate::plugin_runs::routes(self, id) {
@@ -90,7 +329,20 @@ impl VectorcraftApp {
         crate::prefs_dialog::apply_prefs_resets(self);
         let guard = crate::addons::dialogs::artboard_deletion_guard(self);
         let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
-        let result = self.run_now(id, params);
+        let saving_draft = (id == "file.save" || fileio::SaveMode::of(id).is_some())
+            && self.session.active().is_some_and(|doc| self.ui.svg_source_editor.dirty_for(doc.uid));
+        let status_sets = self.ui.status_sets;
+        // A tool interaction can change the stops between commands, and this command may change them again.
+        panels::tabs::retire_replaced_pick(self);
+        let result = self.run_now(id, params, for_download, saving_draft);
+        panels::tabs::retire_replaced_pick(self);
+        if saving_draft
+            && (id == "document.save" || self.ui.status_sets == status_sets)
+            && let Err(e) = &result
+        {
+            self.set_command_error(id, e);
+        }
+        panels::gradient::retire_selected_location_scrub(self);
         self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
@@ -99,10 +351,12 @@ impl VectorcraftApp {
         if let Ok(r) = &result {
             crate::plugin_runs::show_notice(self, id, r);
         }
-        placing::settle_swatch_paste(self);
-        for (uid, from, to) in self.session.take_swatch_renames() {
-            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
+        // A reveal requested inside a dock pass takes effect after that pass finishes.
+        if id != "window.focusSelectionProperties" {
+            crate::panels::properties::cancel_inactive_focus(self);
         }
+        placing::settle_swatch_paste(self);
+        dialogs::color_picker::follow_swatch_renames(self);
         result
     }
 
@@ -119,7 +373,7 @@ impl VectorcraftApp {
     /// A command that waits for the edit the tool computes on another thread and the input held
     /// for it waits before the app adds the view's active artboard to its params: a held press
     /// may change it. The app's own commands (its dialogs, panels and view) wait too.
-    fn wait_for_tool_edit(&mut self, id: &str) {
+    pub(crate) fn wait_for_tool_edit(&mut self, id: &str) {
         let ui_command = vectorcraft_engine::find_command(id).is_none();
         if (ui_command || vectorcraft_engine::waits_for_tool_edit(id)) && self.session.tool_waiting() {
             let r = self.session.finish_tool_edit();
@@ -154,14 +408,29 @@ impl VectorcraftApp {
         }
     }
 
-    /// [`Self::run`]'s work.
-    fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
+    fn execute_engine_command(&mut self, id: &str, params: &Value, for_download: bool) -> Result<Value, String> {
+        let at = self.session.journal.len();
+        let result = crate::print::execute_listing_printers(self, id, params);
+        // Remove the provisional entry before counting recorded steps.
+        if for_download && result.is_ok() {
+            let _ = self.session.take_back_journaled(at, id);
+        }
+        panels::actions::after_recorded_command(self, result)
+    }
+
+    /// [`Self::run_command`]'s work.
+    fn run_now(&mut self, id: &str, params: Value, for_download: bool, saving_draft: bool) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
-        // In debug builds the app's own calls are held to the params descriptions too (#1442): a
-        // panel passing a key its command doesn't read shows up in the tests. Saved steps aren't
-        // checked ([`Self::replay`]).
-        if cfg!(debug_assertions) && !self.session.replaying() {
-            menus::check_params(&self.session, id, &params)?;
+        // Save validates its parameters before it can apply a draft. In debug builds, validate
+        // the app's other calls here too (#1442). Saved steps keep their historical keys.
+        if (cfg!(debug_assertions) || saving_draft)
+            && !self.session.replaying()
+            && let Err(e) = menus::check_params(&self.session, id, &params)
+        {
+            if id == "file.newProfiles.applyDefaults" {
+                self.set_profile_defaults_status(&e);
+            }
+            return Err(e);
         }
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
@@ -257,14 +526,30 @@ impl VectorcraftApp {
         }
         // While an action records, a command that the recording would keep as a step runs only
         // when the step fits in the action.
-        if let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
-            self.ui.status = e.clone();
+        if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
+            self.set_command_error(id, &e);
             return Err(e);
         }
+        let draft_note = if id == "document.save" {
+            let note =
+                panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
+                    .map_err(|error| error.to_string())?;
+            if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
+                self.set_command_error(id, &e);
+                return Err(e);
+            }
+            note
+        } else {
+            None
+        };
         let spot_base = panels::color_guide::before_command(self);
         let plugins_before = dialogs::plugin::before_command();
-        let r = crate::print::execute_listing_printers(self, id, &params);
-        let r = panels::actions::after_recorded_command(self, r);
+        let status_sets = self.ui.status_sets;
+        let mut r = self.execute_engine_command(id, &params, for_download);
+        let omitted_draft = draft_note.is_some();
+        if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
+            io::prepend_save_note(reply, note);
+        }
         if r.is_ok()
             && let Some(op) = completed_pathfinder_operation(id, &params)
         {
@@ -278,7 +563,7 @@ impl VectorcraftApp {
         // File › Revert replaces the document in its tab, keeps the tab's view and starts the tool afresh.
         self.follow_artboard_tool(artboards);
         match &r {
-            Err(e) => self.ui.status = e.clone(),
+            Err(e) => self.set_command_error(id, e),
             Ok(v) => {
                 if matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand") {
                     self.show_trace_notes(v);
@@ -296,11 +581,7 @@ impl VectorcraftApp {
                         self.ui.view.pixel_preview = true;
                     }
                 }
-                // Choosing a data set, or stepping to one, clears the status bar. The reply's `warning`
-                // below then shows when no object is bound to a variable the data set has a value for.
-                if matches!(id, "dataset.select" | "dataset.next" | "dataset.prev") {
-                    self.status("");
-                }
+                self.clear_command_status(id);
                 // A font applied with Character's font menu or Find Font's Change becomes the newest recent font.
                 // Find Font's Change records the family the text now carries (any name of it is stored as its
                 // own name), and only when it changed some text.
@@ -327,19 +608,7 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
-                // `cut.export` lists its encoding's warnings, which a cut file written once the
-                // replace question is answered reports here.
-                let listed = (id == "cut.export")
-                    .then(|| v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
-                    .filter(|w| !w.is_empty());
-                let warning = if matches!(id, "command.batch" | "plugin.panelEvent") {
-                    panels::command_warning(v)
-                } else {
-                    v.get("warning").and_then(Value::as_str).or(listed.as_deref())
-                };
-                if let Some(w) = warning {
-                    self.set_command_warning(id, w);
-                }
+                self.report_command_reply_status(id, &params, v, status_sets, omitted_draft);
             }
         }
         // The message the Copy or Cut leaves is the one its clipboard formats' notes may replace.
@@ -347,6 +616,34 @@ impl VectorcraftApp {
             self.clipboard_publishing.ran_with_status(&self.ui);
         }
         r
+    }
+
+    fn report_command_reply_status(&mut self, id: &str, params: &Value, reply: &Value, status_sets: u64, omitted_draft: bool) {
+        let saved = id == "document.save" && reply["bytes"].is_u64();
+        if saved
+            && reply["format"] != "template"
+            && let Some(path) = reply["path"].as_str().filter(|path| !path.is_empty())
+        {
+            // A recording can report its own status while the save is completing.
+            if self.ui.status_sets != status_sets {
+                return;
+            }
+            // The command warning also reports a singular warning alongside the save's notes.
+            if !reply["warning"].is_string() {
+                io::report_saved(self, path, reply);
+                self.ui.svg_source_save_warning = omitted_draft.then(|| (self.ui.status.clone(), self.ui.status_sets));
+                return;
+            }
+        }
+        if let Some((warnings, source_id)) = command_status_warning(id, params, reply) {
+            self.set_command_warning(id, source_id, &warnings);
+            if saved {
+                self.ui.svg_source_save_warning = omitted_draft.then(|| (self.ui.status.clone(), self.ui.status_sets));
+            }
+        } else if saved {
+            let left = self.ui.svg_source_save_warning.take();
+            io::clear_notes_left(self, left);
+        }
     }
 
     /// After a Copy or Cut `id` that ran, or a script run to its end (`reply` without `running`)
@@ -379,8 +676,40 @@ impl VectorcraftApp {
         self.trace_runs.notes_status = Some((self.ui.status.clone(), self.ui.status_sets));
     }
 
-    fn set_command_warning(&mut self, id: &str, warning: &str) {
-        self.ui.status = warning.to_string();
+    /// Choosing or stepping to a data set clears the status bar before the reply's `warning` appears if no object is
+    /// bound to a variable the data set has a value for. A successful Use Profile Defaults run clears the previous
+    /// run's warning or error if the status bar still shows it.
+    fn clear_command_status(&mut self, id: &str) {
+        match id {
+            "dataset.select" | "dataset.next" | "dataset.prev" => self.status(""),
+            "file.newProfiles.applyDefaults" => {
+                let left = self.ui.profile_defaults_warning.take();
+                io::clear_notes_left(self, left);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_profile_defaults_status(&mut self, message: &str) {
+        self.status(message);
+        self.ui.profile_defaults_warning = Some((self.ui.status.clone(), self.ui.status_sets));
+    }
+
+    fn set_command_error(&mut self, id: &str, error: &str) {
+        if id == "file.newProfiles.applyDefaults" {
+            self.set_profile_defaults_status(error);
+        } else {
+            self.ui.status = error.to_string();
+            self.ui.profile_defaults_warning = None;
+            if id == "script.run" {
+                crate::script_runs::keep_failure_name(self);
+            }
+        }
+    }
+
+    fn set_command_warning(&mut self, id: &str, source_id: &str, warnings: &[&str]) {
+        self.status_with_command_warnings(warnings);
+        self.ui.profile_defaults_warning = (source_id == "file.newProfiles.applyDefaults").then(|| (self.ui.status.clone(), self.ui.status_sets));
         if id != "text.replaceFont" {
             self.ui.replace_font_warning = None;
         }
@@ -420,8 +749,6 @@ impl VectorcraftApp {
 
     pub(super) fn refresh_replace_font_warning(&mut self, force: bool) {
         const SKIPPED: &str = "some text is hidden or locked, so its font wasn't replaced";
-        const STYLE_PREFIX: &str = "font styles that aren't available are drawn in the closest style: ";
-        const STYLE_SUFFIX: &str = " (pick a style the family has)";
         let Some(previous) = self.ui.replace_font_warning.as_ref() else {
             return;
         };
@@ -442,28 +769,19 @@ impl VectorcraftApp {
         } else {
             false
         };
-        let (missing, live_styles) = if had_style {
+        let font_warnings = if had_style {
             let Some(fonts) = self.session.font_inventory(scoped_selection.as_deref()).ok().and_then(|value| value.as_array().cloned()) else {
                 return;
             };
             substitute_warnings(&fonts, &previous.styles)
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
         let mut parts = Vec::new();
         if skipped_remains {
             parts.push(SKIPPED.to_string());
         }
-        if !missing.is_empty() {
-            parts.push(format!(
-                "fonts that aren't available are drawn in the fallback font, {}: {} (install them, or replace them with Find Font)",
-                vectorcraft_text::FALLBACK_FAMILY,
-                missing.join(", ")
-            ));
-        }
-        if !live_styles.is_empty() {
-            parts.push(format!("{STYLE_PREFIX}{}{STYLE_SUFFIX}", live_styles.join(", ")));
-        }
+        parts.extend(font_warnings);
         self.ui.status = parts.join("; ");
         if self.ui.status.is_empty() {
             self.ui.replace_font_warning = None;
@@ -556,7 +874,18 @@ impl VectorcraftApp {
     /// Show a transient status message.
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
+        self.ui.status_command_warnings = None;
+        self.ui.status_print_parts = None;
+        self.ui.status_reveal_error = None;
         self.ui.status_sets = self.ui.status_sets.wrapping_add(1);
+    }
+
+    /// Keep the warning boundaries for localization when the status bar draws.
+    pub(crate) fn status_with_command_warnings(&mut self, warnings: &[&str]) {
+        self.status(warnings.join("; "));
+        if warnings.len() > 1 {
+            self.ui.status_command_warnings = Some((self.ui.status.clone(), warnings.iter().map(|note| (*note).to_owned()).collect()));
+        }
     }
 
     /// Begin the interaction a dialog or a panel previews on. Typing in progress is kept as its own

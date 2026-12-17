@@ -237,7 +237,7 @@ fn a_plot_file_by_its_name_may_start_with_any_instruction() {
 fn the_dialogs_and_the_format_list_name_hpgl() {
     let exts = ["plt", "hpgl", "hgl", "hpg"];
     for e in exts {
-        assert!(OPEN_EXTS.contains(&e) && PLACE_EXTS.contains(&e) && UNASSOCIATED_EXTS.contains(&e), "{e}");
+        assert!(OPEN_EXTS.contains(&e) && PLACE_EXTS.contains(&e) && !UNASSOCIATED_EXTS.contains(&e), "{e}");
         assert_eq!(format_for_name(&format!("a.{e}")).map(|f| f.id), Some("hpgl"), "{e}");
     }
     let filter = ("HP-GL", &exts[..]);

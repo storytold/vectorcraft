@@ -73,6 +73,33 @@ fn a_command_during_a_drag_is_a_step_of_its_own_before_the_drag() {
     }
 }
 
+/// A drag that settles typing whose preview left the document as it was still owns the interaction
+/// it begins: a command run during the drag is a step of its own, and the drag's next preview keeps
+/// its edit.
+#[test]
+fn a_command_during_a_drag_that_settled_unchanged_typing_is_a_step_of_its_own() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let (mut s, other) = session(real_time);
+        s.begin_interaction("Typing").unwrap();
+        // A preview that fails when settling applies it, so settling leaves the document as it was.
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("test.noSuchCommand".into(), json!({})));
+        assert!(crate::cmd::typing_in_progress(&s), "{at}: typing is in progress");
+        let (steps, start) = (s.doc().unwrap().history.undo.len(), s.journal.len());
+        pointer(&mut s, PointerKind::Down, 100.0, 100.0);
+        pointer(&mut s, PointerKind::Drag, 150.0, 150.0);
+        assert!(!crate::cmd::typing_in_progress(&s), "{at}: the drag settles the typing");
+        s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+        pointer(&mut s, PointerKind::Drag, 200.0, 180.0);
+        assert!(!visible(&s, other), "{at}: the drag's next preview keeps the command's edit");
+        pointer(&mut s, PointerKind::Up, 200.0, 180.0);
+        assert!(!visible(&s, other), "{at}: the release keeps the command's edit");
+        assert_eq!(objects(&s), 2, "{at}: the release draws the rectangle");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2, "{at}: the command and the drag are a step each");
+        assert_eq!(journaled(&s, start), ["object.hide", "shape.rectangle"], "{at}");
+    }
+}
+
 #[test]
 fn escape_after_a_command_during_a_drag_keeps_the_command() {
     for real_time in [true, false] {
@@ -89,6 +116,738 @@ fn escape_after_a_command_during_a_drag_keeps_the_command() {
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(visible(&s, other), "real time {real_time}");
     }
+}
+
+/// A command run while a panel field previews as a dialog does is a step of its own: the field's preview shows again on
+/// top of it at once, without counting as another caller's preview, and a dialog's preview waits for its next pass. A
+/// dialog's preview that a panel's live drag joined (which keeps it on a document switch) is still a dialog's preview.
+#[test]
+fn a_panel_fields_preview_shows_again_after_a_command_from_outside_it() {
+    for field in [true, false] {
+        let (mut s, target, other) = two_squares(true);
+        let steps = s.doc().unwrap().history.undo.len();
+        let x = |s: &Session| s.doc().unwrap().doc.bounds_of(&[target], false).unwrap().x0;
+        s.begin_interaction("Move").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = field;
+        s.preview("object.move", &json!({"ids": [target.0], "dx": 5, "dy": 0})).unwrap();
+        assert_eq!(s.field_preview_open(), field, "field {field}: only a field's gesture is a field preview");
+        let count = s.preview_count();
+        s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+        assert!(!visible(&s, other), "field {field}: the command hides the object");
+        assert!((x(&s) - if field { 105.0 } else { 100.0 }).abs() < 1e-9, "field {field}: the square is at {}", x(&s));
+        assert_eq!(s.preview_count(), count, "field {field}");
+        s.cancel_interaction().unwrap();
+        assert!((x(&s) - 100.0).abs() < 1e-9, "field {field}: the cancel takes the move back");
+        assert!(!visible(&s, other), "field {field}: and leaves the command's edit");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "field {field}");
+    }
+}
+
+/// A field's preview that left the text unchanged is applied again after a command from outside it changes what the
+/// preview sets, so the field's value is kept and the journal replays to the same document.
+#[test]
+fn a_panel_fields_no_op_preview_reapplies_after_an_outside_style_change() {
+    for real_time in [true, false] {
+        let mut s = Session::new();
+        s.prefs.real_time_drawing = real_time;
+        s.execute("file.new", &json!({})).unwrap();
+        let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        let before = it.doc.clone();
+        s.preview("text.setStyle", &json!({"ids": [id], "size": 12})).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc), "real time {real_time}: the preview is a no-op");
+
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 5, "size": 24})).unwrap();
+        s.commit_interaction().unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Text(text) = &doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
+        assert_eq!(text.runs[0].style.size, 12.0, "real time {real_time}: the field's value is kept");
+
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        assert_eq!(&replayed.doc().unwrap().doc, doc, "real time {real_time}: replay matches the document");
+    }
+}
+
+/// A command that switches documents keeps a panel field's preview as one undo step, as the document tabs do.
+#[test]
+fn activating_another_document_keeps_a_panel_fields_text_preview() {
+    let mut s = Session::new();
+    s.prefs.real_time_drawing = true;
+    let page = json!({"width": 400, "height": 400});
+    s.execute("file.new", &page).unwrap();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("file.new", &page).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let size = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.runs[0].style.size,
+        _ => panic!("not text"),
+    };
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 5, "size": 24})).unwrap();
+    assert_eq!(size(&s), 24.0);
+
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(s.active_index(), Some(1));
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert!(!s.in_interaction());
+    assert_eq!(size(&s), 24.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(size(&s), 12.0);
+}
+
+/// A field interaction ends when an outside command changes the text in its target frame.
+#[test]
+fn a_panel_fields_text_interaction_ends_when_its_frame_reflows() {
+    let frame = |s: &Session, id| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("not text"),
+    };
+    for paragraph in [false, true] {
+        let mut s = Session::new();
+        s.prefs.real_time_drawing = true;
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let story = "The quick brown fox jumps over the lazy dog. ".repeat(4);
+        let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 30}});
+        let a = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+        let b = s.execute("text.thread.add", &json!({"from": a, "rect": [200, 10, 200, 200]})).unwrap()["id"].as_u64().unwrap();
+        let (cmd, params) = if paragraph {
+            ("text.setFormat", json!({"ids": [b], "start": 0, "end": 1, "spaceBefore": 4}))
+        } else {
+            ("text.setRangeStyle", json!({"id": b, "start": 0, "end": 1, "tracking": 100}))
+        };
+        let has_preview_style = |s: &Session, id| {
+            let t = frame(s, id);
+            if paragraph { t.para_at(0).space_before != 0.0 } else { t.runs.iter().any(|r| r.style.tracking != 0.0) }
+        };
+        let before = frame(&s, b).plain_text();
+        assert!(!before.is_empty());
+        let steps = s.doc().unwrap().history.undo.len();
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        s.preview(cmd, &params).unwrap();
+        assert!(has_preview_style(&s, b), "{cmd}: the second frame shows the preview");
+        s.execute("text.reshapeArea", &json!({"id": a, "anchors": [[0, 1], [0, 2]], "dx": -110, "dy": 0})).unwrap();
+        assert_ne!(frame(&s, b).plain_text(), before, "{cmd}: the narrower first frame changes the second frame's text");
+        assert!(!s.in_interaction(), "{cmd}: the field interaction ends");
+        for id in [a, b] {
+            assert!(!has_preview_style(&s, id), "{cmd}: frame {id} has no preview styling");
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{cmd}: only the reshape adds an undo step");
+    }
+}
+
+/// Inserting text at the Type tool's caret ends a field interaction that has yet to preview a value.
+#[test]
+fn a_panel_fields_text_interaction_ends_before_its_first_preview() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello\n\nWorld", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 6}));
+    assert_eq!(s.tool_options()["editing"], json!(id));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+
+    s.execute("text.editRange", &json!({"id": id, "start": 6, "end": 6, "insert": "A"})).unwrap();
+    assert!(!s.in_interaction(), "the field interaction ends");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "only the text edit adds an undo step");
+}
+
+/// Before its first preview, a field interaction on the Type tool's text stays open when another selected text object
+/// changes.
+#[test]
+fn a_panel_fields_text_interaction_stays_open_when_other_selected_text_changes_before_preview() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    let other = s.execute("text.create", &json!({"x": 100, "y": 300, "text": "World", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.execute("select.set", &json!({"ids": [id, other]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 5}));
+    assert_eq!(s.tool_options()["editing"], json!(id));
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [NodeId(id), NodeId(other)]);
+
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+
+    s.execute("text.editRange", &json!({"id": other, "start": 5, "end": 5, "insert": "!"})).unwrap();
+    assert!(s.in_interaction(), "the field interaction stays open");
+}
+
+/// A range that ends at a frame's last newline formats the next frame's first paragraph too, so a change to that
+/// frame's text ends the interaction.
+#[test]
+fn a_panel_fields_paragraph_interaction_ends_when_the_next_frame_changes() {
+    let mut s = Session::new();
+    s.prefs.real_time_drawing = true;
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "a\nExisting", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("text.thread.add", &json!({"from": a, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
+    let frame = |s: &Session, id| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (t.plain_text(), t.para_at(0).left_indent),
+        _ => panic!("not text"),
+    };
+    assert_eq!(frame(&s, a).0, "a\n");
+    assert_eq!(frame(&s, b).0, "Existing");
+    s.begin_interaction("Paragraph").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+    s.preview("text.setFormat", &json!({"ids": [a], "start": 1, "end": 2, "leftIndent": 30})).unwrap();
+    assert_eq!(frame(&s, b).1, 30.0);
+
+    s.execute("text.editRange", &json!({"id": b, "start": 0, "end": 0, "insert": "New\n"})).unwrap();
+    assert_eq!(frame(&s, a).0, "a\n");
+    assert_eq!(frame(&s, b), ("New\nExisting".to_string(), 0.0));
+    assert!(!s.in_interaction());
+}
+
+/// Deleting or locking a field's text frame ends the interaction without replaying the preview.
+#[test]
+fn a_panel_fields_text_interaction_ends_when_its_frame_is_deleted_or_locked() {
+    for command in ["edit.clear", "object.lock"] {
+        let (mut s, _) = session(true);
+        let area = json!({"x": 100, "y": 200, "text": "Hello", "size": 12, "area": {"width": 150, "height": 30}});
+        let id = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+        let size = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => t.runs[0].style.size,
+            _ => panic!("not text"),
+        };
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 5, "size": 24})).unwrap();
+        assert_eq!(size(&s), 24.0);
+        let result = s.execute(command, &json!({"ids": [id]})).unwrap();
+        assert!(!s.in_interaction(), "{command}: the field interaction ends");
+        assert!(result.get("warning").is_none(), "{command}: {result}");
+        let node = s.doc().unwrap().doc.node(NodeId(id));
+        if command == "object.lock" {
+            assert!(node.unwrap().locked);
+            assert_eq!(size(&s), 12.0);
+        } else {
+            assert!(node.is_none());
+        }
+    }
+}
+
+/// Typing that starts while a panel field's preview is open edits the text the preview shows: the preview is kept first,
+/// as its own undo step.
+#[test]
+fn typing_during_a_panel_fields_preview_keeps_the_preview_first() {
+    for real_time in [true, false] {
+        let (mut s, _) = session(real_time);
+        let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        s.select_tool("type", view()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 5}));
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        s.preview("text.setRangeStyle", &json!({"id": id, "size": 20})).unwrap();
+        s.tool_text("!", view()).unwrap();
+        s.keep_typing().unwrap();
+        let text = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => (t.plain_text(), t.runs[0].style.size),
+            _ => panic!("not text"),
+        };
+        assert_eq!(text(&s), ("Hello!".to_string(), 20.0), "real time {real_time}: the typing and the preview stay");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s), ("Hello".to_string(), 20.0), "real time {real_time}: one undo takes the typing back");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s), ("Hello".to_string(), 12.0), "real time {real_time}: the next one takes the preview back");
+    }
+}
+
+/// A key for the active tool while a panel field previews (the Type tool's Alt+Right tracking step) keeps the preview
+/// first, as its own undo step.
+#[test]
+fn a_tool_key_during_a_panel_fields_preview_keeps_the_preview_first() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+    s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 2, "size": 20})).unwrap();
+
+    s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()).unwrap();
+    let style = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (t.runs[0].style.size, t.runs[0].style.tracking),
+        _ => panic!("not text"),
+    };
+    assert!(!s.in_interaction());
+    assert_eq!(style(&s), (20.0, s.prefs.tracking_increment));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style(&s), (20.0, 0.0), "one undo takes the tracking step back");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style(&s), (12.0, 0.0), "the next one takes the preview back");
+}
+
+/// Selecting symbol instances during a Character field preview ends the Type edit when its frame is deselected.
+#[test]
+fn selecting_symbol_instances_during_a_panel_fields_preview_ends_the_type_edit() {
+    let (mut s, rect) = session(true);
+    let instance = s.execute("symbol.new", &json!({"name": "Dot", "ids": [rect.0]})).unwrap()["id"].as_u64().unwrap();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+    s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 2, "size": 20})).unwrap();
+    assert_eq!(s.tool_options()["editing"], json!(id));
+
+    s.execute("symbol.selectInstances", &json!({"name": "Dot"})).unwrap();
+    assert!(s.field_preview_open());
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [NodeId(instance)]);
+    assert_eq!(s.tool_options()["editing"], serde_json::Value::Null);
+}
+
+/// A copy made inside a dialog's preview, before an edit from outside the dialog changes its document, is journaled
+/// before that edit: a replay copies the art the preview showed, and the document and the selection replay as they
+/// were left, whether the dialog is then committed or canceled.
+#[test]
+fn a_dialog_rebase_journals_the_commands_run_inside_its_preview() {
+    for commit in [false, true] {
+        for delete in [false, true] {
+            let at = format!("commit {commit}, delete {delete}");
+            let (mut s, target, other) = two_squares(true);
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            let previous = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            let start = s.journal.len();
+            s.begin_interaction("Transform").unwrap();
+            s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+            let batch = json!({"commands": [
+                {"command": "object.transform", "params": {"ids": [target.0], "matrix": [1, 0, 0, 1, 30, 15]}},
+                {"command": "select.set", "params": {"ids": [target.0]}}
+            ]});
+            s.preview("command.batch", &batch).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+            assert_ne!(copied, previous, "{at}: the copy holds the previewed square");
+            let base = s.doc().unwrap().doc.clone();
+            if delete {
+                s.execute("edit.clear", &json!({"ids": [target.0]})).unwrap();
+            } else {
+                s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+            }
+            assert_ne!(s.doc().unwrap().doc, base, "{at}: the outside edit changes the document");
+            let rebased = s.doc().unwrap().doc.clone();
+            if commit {
+                s.commit_interaction().unwrap();
+            } else {
+                s.cancel_interaction().unwrap();
+                assert_eq!(s.doc().unwrap().doc, rebased, "{at}: a cancel leaves the outside edit without the preview");
+            }
+            assert_eq!(s.execute("clipboard.exportSvg", &json!({})).unwrap(), copied, "{at}: the copy stays");
+            replay_from(&s, start, &mut replayed);
+            assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "{at}");
+            assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection, "{at}");
+            assert_eq!(replayed.doc().unwrap().history.undo.len(), s.doc().unwrap().history.undo.len(), "{at}");
+            assert_eq!(replayed.paint, s.paint, "{at}");
+            assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), copied, "{at}: the replay copies the preview");
+            // An action plays a batch's steps one by one, so it leaves out the preview a replay takes back.
+            let action = s.journal_for_action(start);
+            assert!(action.iter().all(|(_, p)| p.get("discardedPreview").is_none()), "{at}");
+            assert_eq!(action.len() + 1, s.journal.len() - start, "{at}: only the preview's entry is left out");
+            let mut action_played = Session::new();
+            for (id, p) in s.journal.iter().take(start) {
+                action_played.replay(id, p).unwrap();
+            }
+            for (id, p) in &action {
+                action_played.replay(id, p).unwrap();
+            }
+            assert_eq!(action_played.doc().unwrap().doc, s.doc().unwrap().doc, "{at}: the action leaves the preview off");
+        }
+    }
+}
+
+/// A dialog's preview that sets only the new-art fill, with a copy made inside it, replays with the fill the dialog's
+/// cancel puts back after an edit from outside the dialog changed its document.
+#[test]
+fn a_rebased_defaults_only_preview_replays_with_the_fill_its_cancel_leaves() {
+    let (mut s, _, other) = two_squares(true);
+    s.prefs.new_art_basic = true;
+    let mut replayed = Session::new();
+    replayed.prefs.new_art_basic = true;
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Fill").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("paint.setFill", &json!({"color": "#00ffff", "defaultsOnly": true})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.paint, s.paint, "the replay leaves the fill the cancel put back");
+}
+
+/// An undo group canceled from outside a dialog's preview takes the entries the preview acted on out of the journal (here
+/// the square it previews), so the copy made inside the preview is not journaled either, and the journal still replays.
+#[test]
+fn a_canceled_undo_group_leaves_a_dialog_previews_copy_out_of_the_journal() {
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+    let drawn = s.doc().unwrap().selection.objects[0];
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [drawn.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(drawn).is_none(), "the cancel takes the drawn square back");
+    s.commit_interaction().unwrap();
+    let entries = s.journal.since(start);
+    assert!(!entries.iter().any(|(_, p)| p.get("discardedPreview").is_some()), "{entries:?}");
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// A copy made inside a dialog's preview of art an open undo group drew is journaled in that group when an edit from
+/// outside the dialog changes its document, so canceling the group afterwards drops it with the art, and the journal
+/// still replays.
+#[test]
+fn a_rebased_dialog_previews_copy_leaves_the_journal_with_its_canceled_undo_group() {
+    let (mut s, _, other) = two_squares(true);
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+    let drawn = s.doc().unwrap().selection.objects[0];
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [drawn.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(drawn).is_none(), "the cancel takes the drawn square back");
+    s.commit_interaction().unwrap();
+    assert!(!s.journal.iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy leaves with the group");
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// A dialog's preview that paints the selection and makes another layer current, with a copy made inside it, replays
+/// with the Recent Colors and the current layer the dialog's cancel leaves after an edit from outside the dialog
+/// changed its document.
+#[test]
+fn a_rebased_dialog_preview_replays_with_the_recent_colors_and_layer_its_cancel_leaves() {
+    let (mut s, target, _) = two_squares(true);
+    let first = s.doc().unwrap().active_layer.unwrap();
+    let added = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Fill").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let batch = json!({"commands": [
+        {"command": "paint.setFill", "params": {"ids": [target.0], "color": "#ff0000"}},
+        {"command": "layer.setCurrent", "params": {"id": added}}
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // An edit that selects nothing, so no selection step makes a layer current.
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#101010"})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    assert_eq!(s.doc().unwrap().active_layer, Some(first), "the cancel makes the first layer current again");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.recent_colors, s.recent_colors, "the canceled fill is not a recent color");
+    assert_eq!(replayed.last_solid, s.last_solid);
+    assert_eq!(replayed.doc().unwrap().active_layer, s.doc().unwrap().active_layer, "the first layer is current");
+}
+
+/// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops
+/// the square the batch drew leaves the copy made inside the preview of that square out of the journal too, and the
+/// journal still replays.
+#[test]
+fn a_canceled_undo_group_that_rewrites_a_batch_leaves_a_dialog_previews_copy_out_of_the_journal() {
+    let (mut s, _, _) = two_squares(true);
+    let first = s.doc().unwrap().active_layer.unwrap();
+    let added = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+    // A group the app begins (a scrubbed field) has no journal entry of its own that the cancel removes.
+    s.begin_undo_group();
+    let batch = json!({"commands": [
+        {"command": "shape.rectangle", "params": {"x": 200, "y": 200, "width": 30, "height": 30}},
+        {"command": "layer.setCurrent", "params": {"id": added}}
+    ]});
+    s.execute("command.batch", &batch).unwrap();
+    let drawn = s.doc().unwrap().selection.objects[0];
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [drawn.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(drawn).is_none(), "the cancel takes the drawn square back");
+    let layer_step = |(id, p): &(String, serde_json::Value)| {
+        id == "command.batch" && p["commands"].as_array().is_some_and(|c| c.len() == 1 && c[0]["command"] == "layer.setCurrent")
+    };
+    assert!(s.journal.iter().any(layer_step), "the batch keeps its layer step");
+    s.commit_interaction().unwrap();
+    assert!(!s.journal.iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy leaves with the square");
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// A dialog's preview, with a copy made inside it, that Deselect from outside the dialog takes off the document while
+/// an undo group with nothing in it yet is open and a step can be redone replays with the group as the live session
+/// has it, so a Redo and a canceled group then leave the same document.
+#[test]
+fn a_rebased_dialog_preview_replays_with_the_undo_group_as_it_was() {
+    let (mut s, target, other) = two_squares(true);
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [target.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.doc().unwrap().history.undo.len(), s.doc().unwrap().history.undo.len());
+    assert_eq!(replayed.doc().unwrap().history.redo.len(), s.doc().unwrap().history.redo.len());
+}
+
+/// A dialog's preview that changes the color mode, with a copy made inside it, that Deselect from outside the dialog
+/// takes off the document leaves the paints the earlier color mode change recorded, so its Undo and Redo replay with
+/// the paints they have in the live session.
+#[test]
+fn a_rebased_color_mode_preview_replays_without_changing_the_earlier_steps_paints() {
+    let (mut s, _, _) = two_squares(true);
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ffff", "defaultsOnly": true})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Document Color Mode").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("command.batch", &json!({"commands": [{"command": "file.documentColorMode", "params": {"mode": "rgb"}}]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.paint, s.paint, "Redo puts back the paints the color mode change recorded");
+}
+
+/// A swatch renamed by a dialog's preview, with a copy made inside it, reaches no swatch change record when the
+/// preview is taken back after an edit from outside the dialog, in the live session and in a replay.
+#[test]
+fn a_rebased_dialog_preview_replays_without_its_swatch_rename() {
+    let (mut s, _, other) = two_squares(true);
+    s.execute("swatch.new", &json!({"name": "Teal", "color": "#008080"})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(s.take_swatch_renames(), replayed.take_swatch_renames());
+    let start = s.journal.len();
+    s.begin_interaction("Swatch Options").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("swatch.edit", &json!({"name": "Teal", "newName": "Preview teal"})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    assert_eq!(s.take_swatch_renames(), vec![], "the live preview's rename is not recorded");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.take_swatch_renames(), vec![], "the replayed preview's rename is not recorded");
+}
+
+/// A save made inside a dialog's preview that changes no art dates the document, and a replay of the rebased preview
+/// keeps those dates. A Caps Lock step in the preview leaves the host's override flag alone in the replay too.
+#[test]
+fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-save");
+    let (mut s, target, other) = two_squares(true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let batch = json!({"commands": [
+        {"command": "select.set", "params": {"ids": [target.0, other.0]}},
+        {"command": "view.capsLock", "params": {"on": true}}
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    let path = dir.join("preview.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": path, "modified": 2_000_000_100})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(2_000_000_100), "the save dates the document");
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(2_000_000_100), "the dates stay after the cancel");
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the save is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "the replay keeps the save's dates");
+    assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+    assert_eq!(replayed.caps_lock_set, s.caps_lock_set, "the preview's Caps Lock step sets no override");
+}
+
+/// A dialog's preview whose edits cancel out, with a copy made inside it, replays on a saved document so that undoing the
+/// outside edit that rebased the preview leaves the replayed document saved, as it leaves the live one.
+#[test]
+fn a_rebased_dialog_preview_that_cancels_out_replays_with_the_saved_document() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-saved");
+    let (mut s, target, other) = two_squares(true);
+    let path = dir.join("saved.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert!(!replayed.doc().unwrap().is_dirty(), "the replay saves the document");
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let batch = json!({"commands": [
+        {"command": "object.move", "params": {"ids": [target.0], "dx": 10, "dy": 0}},
+        {"command": "object.move", "params": {"ids": [target.0], "dx": -10, "dy": 0}}
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    s.execute("edit.undo", &json!({})).unwrap();
+    replayed.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().is_dirty(), "the undo returns the live document to the saved one");
+    assert!(!replayed.doc().unwrap().is_dirty(), "the undo returns the replayed document to the saved one");
+}
+
+/// A Save As inside a dialog's preview that changes only the selection, stamping the dates the document already has,
+/// leaves the document saved after Deselect from outside the dialog and a cancel, in the live session and in a replay.
+#[test]
+fn a_rebased_dialog_previews_save_with_the_same_dates_replays_as_saved() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-same-dates");
+    let (mut s, _, other) = two_squares(true);
+    let first = dir.join("first.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": first, "modified": 2_000_000_100})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    let second = dir.join("second.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": second, "modified": 2_000_000_100})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the save is journaled");
+    assert!(!s.doc().unwrap().is_dirty(), "the live document stays saved");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert!(!replayed.doc().unwrap().is_dirty(), "the replayed document stays saved");
+}
+
+/// `prefs.import` is refused as a dialog's preview, which takes back the preview before it as any failed preview does,
+/// so a copy made inside the dialog and an edit from outside it leave a journal that replays.
+#[test]
+fn a_dialog_refuses_prefs_import_as_its_preview() {
+    let (mut s, target, other) = two_squares(true);
+    let base = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Preferences").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [target.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"uiAccent": "green"}}).to_string();
+    let e = s.preview("prefs.import", &json!({"data": file})).unwrap_err().to_string();
+    assert!(e.contains("`prefs.import` runs on its own, not as a preview"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, base, "the refusal takes back the earlier preview");
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// Canceling an undo group of another document from outside a dialog's preview leaves the copy made inside the preview
+/// in the journal, so a replay copies what the live copy copied.
+#[test]
+fn canceling_another_documents_undo_group_keeps_a_dialog_previews_copy() {
+    let (mut s, _, other) = two_squares(true);
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 30, "height": 30})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).ok(), Some(copied), "the replay copies the preview");
 }
 
 /// Every object of the first layer but `other`, as the document has it.
@@ -594,6 +1353,38 @@ fn a_move_drag_of_every_anchor_of_a_path_after_a_selection_command_replays_its_a
     }
 }
 
+/// The journal of a move drag of a group selected with some anchors of one of its squares, with a
+/// command during it that selects the other square, replays with the group and those anchors
+/// selected.
+#[test]
+fn a_move_drag_of_a_group_and_a_members_anchors_after_a_selection_command_replays_both() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let setup = || {
+            let (mut s, target, other) = two_squares(real_time);
+            s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+            s.execute("select.anchors", &json!({"id": target.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+            s.select_tool("selection", view()).unwrap();
+            (s, target, other, group)
+        };
+        let (mut s, target, other, group) = setup();
+        let start = s.journal.len();
+        drag_with(&mut s, &[(120.0, 120.0), (140.0, 130.0), (170.0, 150.0)], |s| {
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        });
+        let state = |s: &Session| {
+            let d = s.doc().unwrap();
+            (d.selection.objects.clone(), d.selection.anchors.clone(), d.doc.bounds_of(&[group], false))
+        };
+        assert_eq!(state(&s).0, [group, target], "{at}");
+        let (mut replayed, ..) = setup();
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(state(&replayed), state(&s), "{at}: {:?}", journaled(&s, start));
+    }
+}
+
 /// The journal of a move drag of a targeted layer's art, with a duplicate made on that layer
 /// during it, replays with the drag moving its own objects, not the duplicates.
 #[test]
@@ -844,6 +1635,29 @@ fn a_command_during_a_quick_pen_press_runs_inside_it() {
         s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
         assert!(s.in_interaction(), "{at}");
         assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{at}: no step of its own during the press");
+    }
+}
+
+#[test]
+fn reapplied_page_bounds_preview_reports_only_actual_pixel_snapping() {
+    for offset in [1.0, 1.3] {
+        let (mut s, target, other) = two_squares(true);
+        s.execute("object.setPixelAligned", &json!({"ids": [target.0]})).unwrap();
+        s.select_tool("selection", view()).unwrap();
+        pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+        pointer(&mut s, PointerKind::Drag, 140.0, 130.0);
+        let x = s.doc().unwrap().interaction.as_ref().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().x0;
+        let preview = s.preview("object.setBounds", &json!({"basis": "page", "x": x + offset, "reference": 0})).unwrap();
+        let snaps = offset.fract() != 0.0;
+        assert_eq!(preview.get("warning").is_some(), snaps, "{preview}");
+        let edit = s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 3})).unwrap();
+        assert_eq!(edit.get("previewWarning"), preview.get("warning"), "{edit}");
+
+        let matrix = json!({"matrix": [1, 0, 0, 1, 1.3, 0]});
+        s.preview("object.transform", &matrix).unwrap();
+        let edit = s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 5})).unwrap();
+        assert!(edit.get("previewWarning").is_none(), "{edit}");
+        s.cancel_interaction().unwrap();
     }
 }
 

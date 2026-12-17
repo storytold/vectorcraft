@@ -1,0 +1,1 @@
+A replayed journal or a recorded action no longer selects every object where Select All selected the text being edited. The replay leaves the selection as it was, or selects the frame of threaded text that Select All selected.

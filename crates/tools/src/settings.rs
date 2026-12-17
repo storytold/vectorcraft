@@ -51,6 +51,7 @@ const ROWS: &[Row] = &[
     (&["mirrorCut"], None, &["axis", "keep"]),
     (&["puppetWarp"], None, &["showMesh", "expand"]),
     (&["arc"], None, &["closed", "lengthX", "lengthY", "reference", "baseAlong", "slope", "fillArc"]),
+    (&[crate::select_by_path::ID], None, &[crate::select_by_path::IGNORE_FILL_AREAS]),
     (&[crate::three_point_arc::ID], None, &["direction", "join", "tangentSnap"]),
     (&["spiral"], None, &["decay", "segments", "clockwise"]),
     // The grids' Tool Options: the dividers and switches the drag uses, the Default Size and
@@ -78,8 +79,9 @@ const ROWS: &[Row] = &[
     (&["star"], None, &["points"]),
     // The Ellipse dialog's Anchors.
     (&["ellipse"], None, &["anchors"]),
-    // Circle Tool Options (`circle::CircleTool`) and the Control bar's From Center.
-    (&[crate::circle::ID], None, &["center", "radii", "diameter", "color", "standardAnchors", "dragThird", "fromCenter"]),
+    // Circle Tool Options (`circle::CircleTool`) and the Control bar's From Center, the size typed
+    // from a center and Round Sizes.
+    (&[crate::circle::ID], None, &["center", "radii", "diameter", "color", "standardAnchors", "dragThird", "fromCenter", "centerSize", "roundSizes"]),
     // Curvature Circle Tool Options (`curvature_circle::CurvatureCircleTool`).
     (&[crate::curvature_circle::ID], None, &["snapTolerance", "snapWithoutGuides", "annotateRadius", "standardAnchors", "constantRadius"]),
     (&["freeTransform"], None, &["constrain"]),

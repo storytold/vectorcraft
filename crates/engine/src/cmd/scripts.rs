@@ -1,5 +1,5 @@
-//! `script.check`: a script written for the reference app (`.jsx`, `.jsxinc`, `.js`, or a compiled
-//! `.jsxbin`) checked without running any of it, by `vectorcraft-scriptcheck`: what kind of file it
+//! `script.check`: a script written for the reference app (`.js`, `.mjs`, `.jsx`, `.jsxinc`, or a
+//! compiled `.jsxbin`) checked without running any of it, by `vectorcraft-scriptcheck`: what kind of file it
 //! is, what it needs, its directives and includes, the platform features and document-model member
 //! chains it uses, the menu commands it runs, what it does outside the document, and its problems.
 //! With a path and `includes`, the files its `#include` lines name are read from inside its folder,
@@ -11,11 +11,19 @@ use vectorcraft_scriptcheck::{Limits, Loaded, Loader, Report};
 /// The ids a reply can hold, for the windows that show it.
 pub use vectorcraft_scriptcheck::{IncludeStatus, Need, OUTSIDE, PROBLEMS};
 
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, str_param, switch_or};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, switch_or, text_param};
 use crate::script;
 
-/// The extensions of the scripts File › Open shows a check for.
-pub const EXTS: &[&str] = &["jsx", "jsxinc", "jsxbin"];
+/// File extensions that Check Script and File › Open accept: runnable scripts, includes and compiled scripts.
+pub const EXTS: &[&str] = &["js", "mjs", "jsx", "jsxinc", "jsxbin"];
+
+/// Parameters for checking a script provided as file bytes. Keep one byte past the limit so
+/// `script.check` can still report that the file is too large.
+pub fn check_bytes_params(name: &str, bytes: &[u8]) -> Value {
+    let max = Limits::default().file_bytes.saturating_add(1);
+    let bytes = &bytes[..bytes.len().min(max)];
+    json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})
+}
 
 /// The extensions of the scripts `script.run` takes as a file, in any case.
 pub const RUN_EXTS: &[&str] = &["js", "mjs", "jsx"];
@@ -140,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Check Script",
             [],
             None,
-            "{path? | data?: the script's text | dataBase64?, name?: the file's name (default: the path's; with a path, only the reply's name), includes?: false (with a path: also check the files its #include lines name, inside the script's folder; not on the web)} check a script written for the reference app (.jsx, .jsxinc, .js, or a compiled .jsxbin) without running any of it → {name, kind: script|compiled|module|notText|tooLarge, needs: [language|dom|files|menuCommands|dialogs|hostOnly], lines, targets: [{value, app, instance?, version?, locale?, line, file?}], directives: [{name, value, line, form: \"#\"|\"//@\", file?}], includes: [{value, line, status: checked|missing|notFollowed|cycle|notRead|limit|unreadable, path?, file?}], features: [{id, count, lines}], dom: {members: [{path, count}], types: [{name, count}]}, menuCommands: {strings: [{value, count, lines}], dynamic}, outside: [{id: filesWritten|filesOpened|network|nativeCode|otherApps|environment|unseenCode|preferences, count, lines, modes?}], problems: [{code, line?, file?, detail?}], truncated} (file: the included file it is in; lines: at most 20 of the script's own, while counts include the included files; at most 8 MiB a file and 32 MiB in all, 64 included files 16 deep, 1,024 paths looked up for them, 1,000 entries a list, text echoed cut to 120 characters)",
+            "{path? | data?: the script's text | dataBase64?, name?: the file's name (default: the path's; with a path, only the reply's name), includes?: false (with a path: also check the files its #include lines name, inside the script's folder; not on the web)} check a script written for the reference app (.js, .mjs, .jsx, .jsxinc, or a compiled .jsxbin) without running any of it → {name, kind: script|compiled|module|notText|tooLarge, needs: [language|dom|files|menuCommands|dialogs|hostOnly], lines, targets: [{value, app, instance?, version?, locale?, line, file?}], directives: [{name, value, line, form: \"#\"|\"//@\", file?}], includes: [{value, line, status: checked|missing|notFollowed|cycle|notRead|limit|unreadable, path?, file?}], features: [{id, count, lines}], dom: {members: [{path, count}], types: [{name, count}]}, menuCommands: {strings: [{value, count, lines}], dynamic}, outside: [{id: filesWritten|filesOpened|network|nativeCode|otherApps|environment|unseenCode|preferences, count, lines, modes?}], problems: [{code, line?, file?, detail?}], truncated} (file: the included file it is in; lines: at most 20 of the script's own, while counts include the included files; at most 8 MiB a file and 32 MiB in all, 64 included files 16 deep, 1,024 paths looked up for them, 1,000 entries a list, text echoed cut to 120 characters); omit unused parameters; path, data, dataBase64 and name must be strings, and includes must be true or false; explicit null values are rejected; a param of the wrong type is an error before any file is read",
             always,
             check
         ),
@@ -827,18 +835,19 @@ fn check(_: &mut Session, p: &Value) -> Result<Value> {
     let limits = Limits::default();
     // One byte more than a file may have shows that the file is too large.
     let max = limits.file_bytes.saturating_add(1);
-    let path = str_param(p, "path");
-    let bytes: std::borrow::Cow<[u8]> = match (path, str_param(p, "data"), str_param(p, "dataBase64")) {
+    let (path, given_name) = (text_param(p, "path", C)?, text_param(p, "name", C)?);
+    let includes = switch_or(p, "includes", false, C)?;
+    let bytes: std::borrow::Cow<[u8]> = match (path, text_param(p, "data", C)?, text_param(p, "dataBase64", C)?) {
         (Some(path), ..) => super::fileio::read_file_head(path, max)?.into(),
         (None, Some(text), _) => text.as_bytes().get(..max).unwrap_or(text.as_bytes()).into(),
         (None, None, Some(b64)) => decode_head(b64, max).ok_or_else(|| bad(C, "bad dataBase64"))?.into(),
         _ => return Err(bad(C, "give `path`, `data` or `dataBase64`")),
     };
-    let name = super::fileio::file_name(str_param(p, "name").or(path).unwrap_or_default());
+    let name = super::fileio::file_name(given_name.or(path).unwrap_or_default());
     // With a path, the file is checked under its own name, which its includes are followed from;
     // `name` names the reply.
     let file = path.map(super::fileio::file_name).unwrap_or_else(|| name.clone());
-    let mut folder = path.filter(|_| bool_or(p, "includes", false)).map(Folder::of);
+    let mut folder = path.filter(|_| includes).map(Folder::of);
     let report = vectorcraft_scriptcheck::check(&file, &bytes, folder.as_mut().map(|f| f as &mut dyn Loader), &limits);
     Ok(report_json(&name, &report))
 }

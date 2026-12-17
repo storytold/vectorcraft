@@ -41,7 +41,7 @@ pub(super) fn head(name: &str, art: &Node) -> Option<CustomArrowhead> {
         return None;
     }
     let refs: Vec<(&PathData, FillRule)> = parts.shapes.iter().map(|(p, r)| (p, *r)).collect();
-    let area = vectorcraft_pathops::try_unite_all(&refs).ok()?;
+    let area = craft_pathops::try_unite_all(&refs).ok()?;
     let b = area.bounds().filter(|b| b.is_finite() && b.height() > 1e-9)?;
     let tip = b.x1;
     // Head units: x back from the tip, y across to the right of the way the head points (down).
@@ -134,7 +134,8 @@ impl Parts {
             self.shapes.push((path.clone(), rule));
         }
         for s in strokes {
-            let outline = vectorcraft_effects::stroke::outline_region(path, rule, s);
+            // The file's own art: Trim Inner Stroke Lobes on Tight Curves does not apply.
+            let outline = vectorcraft_effects::stroke::outline_region_untrimmed(path, rule, s);
             self.room(outline.anchor_count())?;
             if !outline.subpaths.is_empty() {
                 self.shapes.push((outline, FillRule::NonZero));

@@ -5,8 +5,25 @@ use super::limits::{DocError, FORMAT_VERSION, MAX_COORD, MAX_NEXT_ID};
 use super::units::{ColorMode, Unit};
 use super::{
     Arc, BTreeMap, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places, Point,
-    RasterEffectsSettings, Rect, Vec2,
+    RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
 };
+
+pub(super) fn read_svg_source_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<SvgSourceId>>, D::Error> {
+    // The writer keeps at most one assignment per live node. Bound the metadata separately so
+    // assignments for a full drawing, including hidden art, fit alongside the drawing itself.
+    crate::node::with_separate_node_budget(|| crate::node::counted_list(d).map(sorted_svg_source_ids))
+}
+
+fn sorted_svg_source_ids(mut ids: Vec<SvgSourceId>) -> Shared<Vec<SvgSourceId>> {
+    ids.sort_by_key(|entry| entry.node);
+    ids.dedup_by_key(|entry| entry.node);
+    ids.into()
+}
+
+/// Whether `n` holds the appearance that draws its members. Compound paths and compound shapes do.
+pub fn owns_members_appearance(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()
+}
 
 impl Document {
     /// Is everything but the layers the same in `other`, as the next version of the document after
@@ -70,19 +87,30 @@ impl Document {
             print_setup,
             assets,
             svg_scripts,
+            svg_source_ids,
             svg_filters,
             puppet,
             new_art,
             dimensions,
+            svg_size_in_points,
+            connectors,
             retired_artboard_id: _,
+            type_measured: _,
             opened_artboard: _,
             units_from_file: _,
             index: _,
             guide_cache: _,
             inline_cycles: _,
             mounted_art: _,
+            prepared_placed: _,
+            placed_preview_keys: _,
+            placed_preview_read_limit: _,
+            image_preview_read_limit: _,
+            placed_reads: _,
+            brush_plate,
         } = self;
-        *version == other.version
+        *brush_plate == other.brush_plate
+            && *version == other.version
             && *title == other.title
             && *template == other.template
             && *units == other.units
@@ -144,6 +172,7 @@ impl Document {
             && *print_setup == other.print_setup
             && *assets == other.assets
             && *svg_scripts == other.svg_scripts
+            && *svg_source_ids == other.svg_source_ids
             && *svg_filters == other.svg_filters
             && match (puppet, &other.puppet) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -151,6 +180,30 @@ impl Document {
             }
             && *new_art == other.new_art
             && *dimensions == other.dimensions
+            && *svg_size_in_points == other.svg_size_in_points
+            && *connectors == other.connectors
+    }
+
+    /// The retained ID for this node while its name or custom ID still yields `base`.
+    pub fn svg_source_id(&self, node: NodeId, base: &str) -> Option<&str> {
+        let index = self.svg_source_ids.binary_search_by_key(&node, |entry| entry.node).ok()?;
+        self.svg_source_ids.get(index).filter(|entry| entry.base == base).map(|entry| entry.id.as_str())
+    }
+
+    /// Keeps SVG Source's current ID assignments with the document and its Undo snapshot.
+    pub fn retain_svg_source_ids(&mut self, ids: Vec<SvgSourceId>) {
+        self.svg_source_ids = sorted_svg_source_ids(ids);
+    }
+
+    /// Omits removed objects' assignments when writing the native document.
+    pub fn prune_svg_source_ids(&mut self) {
+        if self.svg_source_ids.is_empty() {
+            return;
+        }
+        let live = self.index_paths(self.svg_source_ids.iter().map(|entry| entry.node));
+        if live.len() != self.svg_source_ids.len() {
+            self.svg_source_ids.retain(|entry| live.contains_key(&entry.node));
+        }
     }
 
     /// Document Raster Effects Settings › Resolution in ppi, 1 to 2400 (72 when the stored value
@@ -258,17 +311,27 @@ impl Document {
             print_setup: None,
             assets: vec![],
             svg_scripts: vec![],
+            svg_source_ids: Default::default(),
             svg_filters: vec![],
             puppet: None,
             new_art: Default::default(),
             dimensions: false,
+            svg_size_in_points: false,
+            connectors: false,
             retired_artboard_id: Default::default(),
+            type_measured: Default::default(),
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),
             guide_cache: Default::default(),
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            prepared_placed: Default::default(),
+            placed_preview_keys: Default::default(),
+            placed_preview_read_limit: Default::default(),
+            image_preview_read_limit: Default::default(),
+            placed_reads: Default::default(),
+            brush_plate: None,
         };
         let id = d.alloc_id();
         d.layers.push(Arc::new(Node::layer(id, "Layer 1", LayerColor::Preset(0))));
@@ -512,8 +575,17 @@ impl Document {
 
     /// The node at index path `path` (as [`Document::index_path`] gives it).
     pub fn node_at(&self, path: &[usize]) -> Option<&Node> {
+        self.node_arc_at(path).map(Arc::as_ref)
+    }
+
+    /// The node `id` as the document holds it. Pointer identity tracks copy-on-write edits.
+    pub fn node_arc(&self, id: NodeId) -> Option<&Arc<Node>> {
+        self.node_arc_at(&self.index_path(id)?)
+    }
+
+    fn node_arc_at(&self, path: &[usize]) -> Option<&Arc<Node>> {
         let (first, rest) = path.split_first()?;
-        let mut cur: &Node = self.layers.get(*first)?;
+        let mut cur = self.layers.get(*first)?;
         for &i in rest {
             cur = cur.children()?.get(i)?;
         }
@@ -560,6 +632,13 @@ impl Document {
         Some(out)
     }
 
+    /// The outermost compound path or compound shape containing `n`, whose appearance draws it.
+    /// Returns `n` itself when it is outside any compound.
+    pub fn appearance_owner<'a>(&'a self, n: &'a Node) -> &'a Node {
+        let Some(up) = self.ancestry(n.id) else { return n };
+        up.iter().filter_map(|id| self.node(*id)).find(|p| p.id != n.id && owns_members_appearance(p)).unwrap_or(n)
+    }
+
     pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
         let a = self.ancestry(id)?;
         (a.len() >= 2).then(|| a[a.len() - 2])
@@ -602,25 +681,38 @@ impl Document {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
+        fn holds_connector(n: &Node) -> bool {
+            n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
+        }
         let id = node.id;
         self.check_ruler_guide_place(&node, parent)?;
         let dimension = !self.dimensions && holds_dimension(&node);
+        let connector = !self.connectors && holds_connector(&node);
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &node);
         ch.insert(i, Arc::new(node));
         self.dimensions |= dimension;
+        self.connectors |= connector;
         Ok(id)
     }
 
     /// Remove a node and return it.
     pub fn remove(&mut self, id: NodeId) -> Result<Arc<Node>, DocError> {
         let path = self.index_path(id).ok_or(DocError::NoNode(id))?;
-        self.remove_at(id, &path)
+        self.remove_at(id, &path, false)
     }
 
     /// Remove the node at `path`, the index path [`Document::index_path`] gave for `id`, and return it.
-    fn remove_at(&mut self, id: NodeId, path: &[usize]) -> Result<Arc<Node>, DocError> {
+    fn remove_at(&mut self, id: NodeId, path: &[usize], keeps_compound_member: bool) -> Result<Arc<Node>, DocError> {
         let (&idx, up) = path.split_last().ok_or(DocError::NoNode(id))?;
+        if self.removes_repeater_boundary(up, &[(idx, 0)], |_| keeps_compound_member) {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+        }
         let ch = self.children_at(up).ok_or(DocError::NoNode(id))?;
         if idx >= ch.len() {
             return Err(DocError::NoNode(id));
@@ -640,7 +732,13 @@ impl Document {
         if let Some(n) = self.node_at(&path) {
             self.check_ruler_guide_place(n, parent)?;
         }
-        let n = self.remove_at(id, &path)?;
+        let same_parent = parent.is_some() && parent == path.split_last().and_then(|(_, up)| self.node_at(up)).map(|n| n.id);
+        let n = self.remove_at(id, &path, same_parent)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &n);
         ch.insert(i, n);
@@ -679,7 +777,7 @@ impl Document {
     /// each listed node where it is, until the nodes removed since it was built are half its
     /// entries; otherwise it is cleared.
     pub fn remove_many(&mut self, ids: &[NodeId]) -> Result<Vec<Arc<Node>>, DocError> {
-        let places = self.places(ids)?;
+        let places = self.places(ids, true, |_| false)?;
         // Each listed node's place in the cache's table, while the cache has it where it is.
         let gone = self.index.get().and_then(|cache| {
             let listed = places.iter().flat_map(|(up, kids)| kids.iter().map(move |&(i, k)| (up, i, k)));
@@ -713,15 +811,39 @@ impl Document {
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
     /// index less the number of listed nodes below it there. Returns the new node's id.
     pub fn wrap(&mut self, ids: &[NodeId], make: impl FnOnce(Vec<Arc<Node>>) -> Node) -> Result<NodeId, DocError> {
-        let places = self.places(ids)?;
+        let places = self.places(ids, false, |_| false)?;
         let last = ids.len().checked_sub(1);
         let found = places.iter().find_map(|(up, kids)| kids.iter().find(|(_, k)| Some(*k) == last).map(|(i, _)| (up.clone(), *i)));
         let Some((up, i)) = found else { return Err(DocError::Invalid("nothing to wrap".into())) };
+        // The replacement can keep a compound boundary valid only in its destination.
+        if places.iter().any(|(parent, kids)| self.removes_repeater_boundary(parent, kids, |k| Some(k) == last)) {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+        }
+        let needs_path = places.get(&up).is_some_and(|kids| self.removes_repeater_boundary(&up, kids, |_| false));
         // The parent and each node it is in move down by the listed nodes before them.
         let below = |parent: &[usize], index: usize| places.get(parent).map_or(0, |kids| kids.partition_point(|(j, _)| *j < index));
         let to: Vec<usize> = up.iter().enumerate().map(|(l, &j)| j.saturating_sub(below(&up[..l], j))).collect();
         let at = i.saturating_sub(below(&up, i));
-        let node = make(self.take(places, ids.len())?);
+        let node = if needs_path {
+            // Build from the original nodes before mutating the tree so a refused replacement is atomic.
+            let mut inputs = vec![None; ids.len()];
+            for (parent, kids) in &places {
+                let children = if parent.is_empty() { Some(&self.layers) } else { self.node_at(parent).and_then(Node::children) };
+                let children = children.ok_or(DocError::NoNode(ids[0]))?;
+                for &(i, k) in kids {
+                    inputs[k] = children.get(i).cloned();
+                }
+            }
+            let inputs = inputs.into_iter().collect::<Option<Vec<_>>>().ok_or(DocError::NoNode(ids[0]))?;
+            let node = make(inputs);
+            if node.path_data().is_none() {
+                return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+            }
+            self.take(places, ids.len())?;
+            node
+        } else {
+            make(self.take(places, ids.len())?)
+        };
         let id = node.id;
         let children = self.children_at(&to).ok_or_else(|| DocError::Invalid("the container of the listed objects is gone".into()))?;
         let at = at.min(children.len());
@@ -736,7 +858,7 @@ impl Document {
     /// another listed anchor, it fails with `NoNode` and leaves the document as it was.
     pub fn insert_beside(&mut self, items: Vec<(NodeId, Vec<Node>)>, replace: bool) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors)?;
+        let places = self.places(&anchors, true, |k| !replace || items[k].1.iter().any(|n| n.path_data().is_some()))?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             if !replace {
@@ -750,10 +872,11 @@ impl Document {
     }
 
     /// Put each list of nodes in `items` directly below its anchor, in list order, in one pass over
-    /// the children of each parent. It fails as [`Document::insert_beside`] does.
+    /// the children of each parent. It fails as [`Document::insert_beside`] does, except that
+    /// a Repeater boundary is allowed: insertion below keeps that boundary last.
     pub fn insert_below(&mut self, items: Vec<(NodeId, Vec<Node>)>) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors)?;
+        let places = self.places(&anchors, false, |_| true)?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             let nodes = lists.get_mut(k).map(std::mem::take).unwrap_or_default();
@@ -765,8 +888,10 @@ impl Document {
     }
 
     /// Where each of `ids` is ([`Places`]). Fails with `NoNode` for an id that is not in the tree,
-    /// is listed twice or lies inside another listed node.
-    fn places(&self, ids: &[NodeId]) -> Result<Places, DocError> {
+    /// is listed twice or lies inside another listed node. With `protect_boundary`, also
+    /// refuse removing the boundary or its last path unless `keeps_compound_member` says the
+    /// operation retains or replaces a compound member there.
+    fn places(&self, ids: &[NodeId], protect_boundary: bool, keeps_compound_member: impl Fn(usize) -> bool) -> Result<Places, DocError> {
         let paths = self.index_paths(ids.iter().copied());
         let mut places = Places::new();
         for (k, id) in ids.iter().enumerate() {
@@ -793,7 +918,26 @@ impl Document {
         if let Some(id) = twice.or(inner).and_then(|k| ids.get(k)) {
             return Err(DocError::NoNode(*id));
         }
+        if protect_boundary && places.iter().any(|(up, kids)| self.removes_repeater_boundary(up, kids, &keeps_compound_member)) {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+        }
         Ok(places)
+    }
+
+    /// Protect a boundary itself and the last usable member of a compound boundary.
+    fn removes_repeater_boundary(&self, up: &[usize], kids: &[(usize, usize)], keeps_compound_member: impl Fn(usize) -> bool) -> bool {
+        let Some(parent) = self.node_at(up) else { return false };
+        let removing = |i: &usize| kids.binary_search_by_key(i, |(j, _)| *j).is_ok();
+        if let NodeKind::Repeat(r) = &parent.kind {
+            return r.boundary().is_some() && removing(&r.source.len().saturating_sub(1));
+        }
+        let NodeKind::Compound { children, .. } = &parent.kind else { return false };
+        let boundary = up.split_last().is_some_and(
+            |(_, above)| matches!(self.node_at(above).map(|n| &n.kind), Some(NodeKind::Repeat(r)) if r.boundary().is_some_and(|b| b.id == parent.id)),
+        );
+        boundary
+            && !kids.iter().any(|&(_, k)| keeps_compound_member(k))
+            && !children.iter().enumerate().any(|(i, c)| c.path_data().is_some() && !removing(&i))
     }
 
     /// Take the nodes `places` lists out of their parents and return them in the order of the list,
@@ -993,5 +1137,44 @@ impl Document {
             Some(NodeKind::Layer { color, .. }) => color.rgb(),
             _ => LAYER_COLORS[0].1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_source_id_budget_rejects_excess_entries_before_deduplication() {
+        let data = r#"[{"node":1,"base":"shape","id":"shape-2"},{"node":1,"base":"shape","id":"shape-3"}]"#;
+        let read = |limit| crate::node::with_node_budget(limit, || read_svg_source_ids(&mut serde_json::Deserializer::from_str(data)));
+        assert_eq!(read(2).unwrap().len(), 1);
+        assert!(read(1).is_err(), "duplicate metadata entries still count against the assignment limit");
+    }
+
+    #[test]
+    fn pruning_svg_source_ids_checks_deleted_assignments_together() {
+        let mut doc = Document::new(120., 100.);
+        let layer = doc.layers[0].id;
+        let path = craft_geom::shapes::rectangle(Rect::new(5., 5., 15., 15.));
+        let ids: Vec<_> = (0..8)
+            .map(|index| {
+                let id = doc.alloc_id();
+                doc.insert(Some(layer), index, Node::path(id, path.clone(), crate::Appearance::default_art())).unwrap();
+                id
+            })
+            .collect();
+        doc.retain_svg_source_ids(ids.iter().copied().map(|node| SvgSourceId { node, base: "path".into(), id: format!("path{}", node.0) }).collect());
+        doc.remove_many(&ids[1..]).unwrap();
+        assert!(doc.node(ids[0]).is_some());
+
+        let lookups = crate::id_index::path_lookups();
+        let walks = crate::id_index::tree_walks();
+        doc.prune_svg_source_ids();
+        assert_eq!(crate::id_index::path_lookups(), lookups, "pruning should not look up each retained ID separately");
+        assert_eq!(crate::id_index::tree_walks() - walks, 1);
+        let retained = format!("path{}", ids[0].0);
+        assert_eq!(doc.svg_source_id(ids[0], "path"), Some(retained.as_str()));
+        assert!(ids[1..].iter().all(|&id| doc.svg_source_id(id, "path").is_none()));
     }
 }
