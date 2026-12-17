@@ -1726,3 +1726,30 @@ fn nested_reshape_counts_successful_descendants_once() {
     assert!(spent > max, "the art baked and dropped counts: {spent}");
     assert!(spent <= max - total + 1 + 2 * total, "at most the outer and the inner art are dropped: {spent}");
 }
+
+/// Copies that get new IDs for the sampled symbols in their masks keep the IDs of the other mask
+/// art, which seed its random Transform effects.
+#[test]
+fn fresh_ids_renumber_only_listed_mask_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut random = Node::path(NodeId(9020), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    random.appearance.effects.push(fx("distort.transform", json!({ "random": true, "moveH": 4.0 })));
+    let sampled = std::collections::HashSet::from([NodeId(9040)]);
+    let mut seen = std::collections::HashSet::new();
+    let mut renamed = vec![];
+    let mut copies = vec![];
+    for _ in 0..2 {
+        for (id, art) in [(9010, random.clone()), (9030, instance(9040, "S", Affine::IDENTITY))] {
+            let mut copy = masked_square(id, art, false);
+            fresh_ids_with(&mut d, &mut copy, &mut seen, Some(&sampled), &mut |old, new| renamed.push((old, new)));
+            copies.push(copy);
+        }
+    }
+    let mask_id = |n: &Node| n.extras().mask.as_ref().map(|m| m.art.id);
+    assert_eq!(mask_id(&copies[2]), Some(NodeId(9020)), "the random mask art keeps the ID that seeds it");
+    assert_ne!(copies[2].id, NodeId(9010), "the repeated masked object gets a new ID");
+    let instance_id = mask_id(&copies[3]).unwrap_or_else(|| panic!("the copy keeps its mask"));
+    assert_ne!(instance_id, NodeId(9040), "the repeated sampled symbol in a mask gets a new ID");
+    assert!(renamed.contains(&(NodeId(9040), instance_id)), "{renamed:?}");
+    assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
+}

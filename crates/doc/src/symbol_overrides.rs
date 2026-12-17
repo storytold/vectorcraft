@@ -290,7 +290,9 @@ pub fn instance_art(art: &Node, inst: &Node) -> Node {
         tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain));
     }
     if let Some(color) = inst.extras().repeater_color.as_deref() {
-        crate::pattern::color_repeat_copy(&mut a, color);
+        // On a print plate, brushed strokes keep the sampled paint from before the plate separated it.
+        let plate = inst.extras().plate_repeater_color.as_deref().unwrap_or(color);
+        crate::pattern::color_repeat_copy_for_plate(&mut a, color, plate);
     }
     a
 }
