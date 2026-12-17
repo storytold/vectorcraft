@@ -591,6 +591,31 @@ fn typed_library_group_and_item_names_reach_the_library_commands() {
     assert!(open_dialogs(&panel.app()).is_empty());
 }
 
+/// A color's menu does not paint the selected object, and a primary click still does.
+#[test]
+fn a_library_color_context_click_leaves_the_selected_art_unchanged() {
+    for list in [false, true] {
+        let mut app = app();
+        app.run("library.create", json!({"name": "Brand"})).unwrap();
+        app.run("library.add", json!({"kind": "fillColor", "name": "Ocean Blue", "color": "#0044aa"})).unwrap();
+        let id = art(&mut app, 10.0, None)[0];
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        app.run("paint.setFill", json!({"color": "#dd0000"})).unwrap();
+        app.ui.libraries_list_view = list;
+        let mut panel = Harness::new(app, show);
+        panel.frame();
+        let fill = |p: &Harness| p.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint().color().unwrap().to_hex();
+        let before = fill(&panel);
+        panel.secondary_click("Ocean Blue");
+        assert!(panel.shows("Edit…"), "the color menu opens in list view {list}");
+        assert_eq!(fill(&panel), before, "the color menu leaves art unchanged in list view {list}");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        panel.click("Ocean Blue");
+        assert_eq!(fill(&panel), "#0044aa", "primary click still applies the color in list view {list}");
+    }
+}
+
 /// Editing a library color keeps its group, name, ink model and unrelated entries. The
 /// picker only saves on OK; renaming the label keeps the group reference in step.
 #[test]

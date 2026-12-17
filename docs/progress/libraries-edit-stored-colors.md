@@ -1,0 +1,1 @@
+The Libraries panel can edit or rename a stored color in either view. Edit changes the color in place and keeps its group, spot ink and tint. A context click opens the menu without applying the color to selected art, while a primary click still applies it. Double-click the color to edit it or its name to rename it; dragging still reorders items within a group.
