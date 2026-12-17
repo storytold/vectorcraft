@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
-use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, StrokeLayer};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
-use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
+use crate::{ArtBrush, ArtScale, BrushSymbolBudget, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
 
 /// Longest mapped segment (points in document space).
 const MAX_SEG: f64 = 1.5;
@@ -349,6 +349,86 @@ fn oriented_tile(art: &Node, frame: Option<Rect>, flip_along: bool, flip_across:
 fn oriented_pattern_corner(pb: &PatternBrush, outer: bool) -> Option<(Node, Rect)> {
     let (art, frame) = if outer { (&pb.outer_corner, pb.outer_corner_frame) } else { (&pb.inner_corner, pb.inner_corner_frame) };
     oriented_tile(art.as_ref()?, frame, pb.flip_along, pb.flip_across)
+}
+
+/// Resolve a pattern's linked artwork in its owning document before measuring
+/// or bending it. The stored brush keeps its symbol references. A missing,
+/// cyclic or over-budget instance makes this tile unavailable as a whole.
+pub(crate) fn resolve_pattern<'a>(pb: &'a PatternBrush, doc: &Document, budget: &mut BrushSymbolBudget<'_>) -> std::borrow::Cow<'a, PatternBrush> {
+    let has_symbol = |art: &Node| {
+        let mut linked = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| linked |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        linked
+    };
+    if ![&pb.outer_corner, &pb.inner_corner, &pb.start, &pb.end].into_iter().flatten().any(has_symbol) {
+        return std::borrow::Cow::Borrowed(pb);
+    }
+    let mut tile = |art: &Node, bend: bool| {
+        if !has_symbol(art) {
+            return Some(art.clone());
+        }
+        let art = resolve_tile(art, doc, budget, &mut Vec::new())?;
+        // Start and end tiles bend. A tile with no bendable paths must not
+        // reserve space. Corners are stamped and may contain other art.
+        if bend && prepared(&art, 1.0).is_none() { None } else { Some(art) }
+    };
+    let mut resolved = pb.clone();
+    resolved.outer_corner = pb.outer_corner.as_ref().and_then(|n| tile(n, false));
+    resolved.inner_corner = pb.inner_corner.as_ref().and_then(|n| tile(n, false));
+    resolved.start = pb.start.as_ref().and_then(|n| tile(n, true));
+    resolved.end = pb.end.as_ref().and_then(|n| tile(n, true));
+    std::borrow::Cow::Owned(resolved)
+}
+
+/// Expand instances with the same overrides, slice placement and accounting
+/// used for brush art elsewhere. Keep each instance's group appearance and
+/// linked mask around the placed definition.
+fn resolve_tile(n: &Node, doc: &Document, budget: &mut BrushSymbolBudget<'_>, stack: &mut Vec<String>) -> Option<Node> {
+    let mut out = n.clone();
+    if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+        if stack.len() >= budget.depth_limit || stack.contains(symbol) {
+            budget.left_out = true;
+            return None;
+        }
+        let source = &doc.symbols.iter().find(|s| s.name == *symbol)?.art;
+        let map = doc.symbol_slice_map(symbol, *xf);
+        let most = map.as_ref().map_or_else(|| source.count() as u64, |m| m.most_placed(source, doc));
+        let generated = map.as_ref().map_or_else(|| source.count_with_masks() as u64, |m| m.most_placed(source, doc));
+        if budget.used.saturating_add(most) > budget.limit
+            || generated > vectorcraft_doc::MAX_SYMBOL_NODES
+            || !vectorcraft_doc::live::charge_generated(generated as usize)
+        {
+            budget.left_out = true;
+            return None;
+        }
+        let mut art = vectorcraft_doc::charge_symbol_art(budget.used, most, || {
+            let art = vectorcraft_doc::symbol_overrides::instance_art(source, n);
+            let art = match map {
+                Some(map) => map.place(&art, doc),
+                None => {
+                    let mut art = art;
+                    art.transform(*xf, false);
+                    art
+                }
+            };
+            let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
+            (art, count)
+        })?;
+        art.visible = true;
+        stack.push(symbol.clone());
+        let art = resolve_tile(&art, doc, budget, stack);
+        stack.pop();
+        out.kind = NodeKind::Group { children: vec![Arc::new(art?)], clip: false };
+    } else if let Some(children) = out.children_mut() {
+        for child in children {
+            *child = Arc::new(resolve_tile(child, doc, budget, stack)?);
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_ref()).filter(|m| m.linked) {
+        let art = resolve_tile(&mask.art, doc, budget, stack)?;
+        map_mask(&mut out, |_| Some(art));
+    }
+    Some(out)
 }
 
 /// Returns whether the renderer can orient the artwork in the brush's direction.

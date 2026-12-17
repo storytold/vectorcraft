@@ -1492,7 +1492,10 @@ fn stroke_pieces_at(
         BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(name)),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed()),
-        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin),
+        BrushKind::Pattern(p) => {
+            let resolved = warp::resolve_pattern(p, owner, budget);
+            warp::pattern(&resolved, bp, w, stroke, origin)
+        }
     };
     let colorization = brush.kind.colorization();
     // Attribution follows only solid paints that colorization changes. Gradient and pattern
