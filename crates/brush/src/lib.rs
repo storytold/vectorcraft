@@ -1492,7 +1492,9 @@ fn stroke_pieces_at(
         BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(name)),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed()),
-        BrushKind::Pattern(p) => warp::pattern(p, doc, budget, bp, w, stroke, origin),
+        BrushKind::Pattern(p) => vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
+            warp::pattern(p, doc, budget, bp, w, stroke, origin)
+        }),
     };
     let colorization = brush.kind.colorization();
     // Attribution follows only solid paints that colorization changes. Gradient and pattern

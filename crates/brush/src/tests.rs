@@ -1004,6 +1004,70 @@ fn pattern_symbol_tiles_are_resolved_before_straight_and_bent_strokes() {
 }
 
 #[test]
+fn raster_pattern_ends_follow_straight_and_curved_tracks() {
+    let image = Node::new(
+        NodeId(0),
+        NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "tile-image".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::translate(Vec2::new(0.0, -4.0)) * Affine::scale_non_uniform(5.0, 2.0),
+            link: Some(vectorcraft_doc::LinkInfo::new("/art/tile.png")),
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    let doc = Document::new(100.0, 100.0);
+    let mut raster = pattern_brush(PatternFit::Stretch, false);
+    let BrushKind::Pattern(p) = &mut raster.kind else { unreachable!() };
+    p.start = Some(image.clone());
+    p.end = Some(image);
+    let mut plain = raster.clone();
+    let BrushKind::Pattern(p) = &mut plain.kind else { unreachable!() };
+    p.start = Some(rect_art(20.0, 8.0));
+    p.end = Some(rect_art(20.0, 8.0));
+    let mut curved = BezPath::new();
+    curved.move_to((0.0, 0.0));
+    curved.curve_to((40.0, 60.0), (80.0, 60.0), (120.0, 0.0));
+    let images = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |child| {
+            if let NodeKind::Image(im) = &child.kind {
+                assert_eq!(im.key, "tile-image");
+                assert!(im.link.is_some());
+                count += 1;
+            }
+        });
+        count
+    };
+    for path in [line(0.0, 0.0, 120.0, 0.0), curved] {
+        let actual = stroke_pieces(&doc, &raster, &path, &stroke(1.0));
+        let expected = stroke_pieces(&doc, &plain, &path, &stroke(1.0));
+        assert!(actual.len() > 2 && expected.len() > 2);
+        for i in 0..2 {
+            assert!(images(&actual[i]) > 0, "both end tiles contain image art");
+            let (a, b) = (actual[i].geometric_bounds().unwrap(), expected[i].geometric_bounds().unwrap());
+            assert!(near(a.x0, b.x0, 0.1) && near(a.x1, b.x1, 0.1) && near(a.y0, b.y0, 0.1) && near(a.y1, b.y1, 0.1), "{a:?} vs {b:?}");
+            let reopened: Node = serde_json::from_value(serde_json::to_value(&actual[i]).unwrap()).unwrap();
+            assert_eq!(images(&reopened), images(&actual[i]));
+        }
+        assert!(actual[2..].iter().all(|n| images(n) == 0), "side tiles remain unchanged");
+    }
+    let mut pressure = scaled_pattern(PatternFit::Stretch, false, 50.0, Some(Variation::Pressure), Some(300.0));
+    let BrushKind::Pattern(r) = &raster.kind else { unreachable!() };
+    let BrushKind::Pattern(p) = &mut pressure.kind else { unreachable!() };
+    (p.start, p.end) = (r.start.clone(), r.end.clone());
+    let ramp = pressed(vec![(0.0, 0.0), (1.0, 1.0)]);
+    let pieces = stroke_pieces(&doc, &pressure, &line(0.0, 0.0, 200.0, 0.0), &ramp);
+    assert!(images(&pieces[0]) > 0 && images(&pieces[1]) > 0, "variable-width ends retain image art");
+    assert!(pieces[0].geometric_bounds().unwrap().height() < pieces[1].geometric_bounds().unwrap().height());
+    vectorcraft_doc::live::with_generation_budget(0, || {
+        let pieces = stroke_pieces(&doc, &raster, &line(0.0, 0.0, 120.0, 0.0), &stroke(1.0));
+        assert!(pieces.iter().all(|n| images(n) == 0), "affine images respect the shared generation limit");
+    });
+}
+
+#[test]
 fn unused_pattern_tiles_do_not_spend_the_next_strokes_symbol_budget() {
     use vectorcraft_doc::Symbol;
 

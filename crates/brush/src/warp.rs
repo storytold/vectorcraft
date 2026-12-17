@@ -44,6 +44,7 @@ struct Warp<'a> {
     width_scale: f64,
     breaks: &'a [f64],
     source_origin: Vec2,
+    raster: bool,
 }
 
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
@@ -52,8 +53,8 @@ struct Warp<'a> {
 /// chords would take, the path is flattened with `flat_tol` (art space) and subdivided so no chord
 /// is longer than `max_du` along x, as it always was. Both routes also split the art where it
 /// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
-/// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
-/// dropped. The art of a linked opacity mask bends with the object it masks.
+/// Stroke widths scale by `width_scale`. Text and symbol instances are dropped. Images
+/// are included only for the pattern's start/end tiles. Linked opacity masks bend with their art.
 fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
     let mut out = n.clone();
     out.appearance.scale_strokes(warp.width_scale);
@@ -76,6 +77,30 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
                 return None;
             }
             *children = kids;
+        }
+        NodeKind::Image(im) if warp.raster => {
+            let im = (**im).clone();
+            let corners = n.image_corners()?;
+            let mut edge = Node::path(n.id, PathData::single(SubPath::polyline(&corners, true)), Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut edge.kind {
+                *clipping = true;
+            }
+            // Mesh pieces overlap at their edges. Clip the result to the bent
+            // image frame, as the distorted-image renderer does.
+            let edge = warp_node(&edge, f, Warp { raster: false, ..warp })?;
+            // The mesh helper retains image resources, color masks and profile
+            // information. It does not itself charge the shared generation budget.
+            const CELLS: usize = 10;
+            if !vectorcraft_doc::live::charge_generated(vectorcraft_doc::live::mesh_warp_cost(CELLS).saturating_add(1)) {
+                return None;
+            }
+            let pixelated = n.extras().pixelated;
+            out = vectorcraft_doc::live::mesh_warp_image(&out, &im, f, CELLS, pixelated, false);
+            if out.children().is_none_or(Vec::is_empty) {
+                return None;
+            }
+            map_mask(&mut out, |art| warp_node(art, f, warp));
+            return Some(Node::new(n.id, NodeKind::Group { children: vec![Arc::new(edge), Arc::new(out)], clip: true }));
         }
         _ => return None,
     }
@@ -470,7 +495,7 @@ impl<'a, 'b, 'c> PatternTiles<'a, 'b, 'c> {
             let art = resolve_tile(art, self.doc, &mut scratch, &mut Vec::new());
             self.budget.left_out |= scratch.left_out;
             let Some(art) = art else { return false };
-            if index >= Self::START && prepared(&art, 1.0).is_none() {
+            if index >= Self::START && prepared_with_images(&art, 1.0, true).is_none() {
                 return false;
             }
             art
@@ -633,14 +658,34 @@ fn affine_fit(f: &dyn Fn(Point) -> Point, b: Rect, tol: f64) -> Option<Affine> {
 /// path, an empty path or a group left with no children is dropped, and strokes are scaled by
 /// `width_scale` at every level rather than by the transform's own factor, the art of linked
 /// opacity masks included.
-fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
-    let mut out = prepared(n, width_scale)?;
+fn affine_node_with_images(n: &Node, a: Affine, width_scale: f64, images: bool) -> Option<Node> {
+    let mut out = prepared_with_images(n, width_scale, images)?;
+    if images {
+        // Affine images do not go through the mesh helper. Charge each
+        // emitted image against the same shared generation allowance.
+        let mut stack = vec![&out];
+        let (mut seen, mut count) = (0usize, 0usize);
+        while let Some(node) = stack.pop() {
+            seen += 1;
+            if seen > MAX_WALK {
+                return None;
+            }
+            count += usize::from(matches!(node.kind, NodeKind::Image(_)));
+            stack.extend(node.children().into_iter().flatten().map(Arc::as_ref));
+            if let Some(mask) = &node.extras().mask {
+                stack.push(&mask.art);
+            }
+        }
+        if !vectorcraft_doc::live::charge_generated(count) {
+            return None;
+        }
+    }
     out.transform(a, false);
     Some(out)
 }
 
-/// The part of [`affine_node`] that mirrors [`warp_node`]'s walk, before the single transform.
-fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
+/// The part of affine placement that mirrors [`warp_node`]'s walk, before the single transform.
+fn prepared_with_images(n: &Node, width_scale: f64, images: bool) -> Option<Node> {
     let mut out = n.clone();
     out.appearance.scale_strokes(width_scale);
     match &mut out.kind {
@@ -651,20 +696,25 @@ fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
-            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale)).map(Arc::new).collect();
+            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared_with_images(c, width_scale, images)).map(Arc::new).collect();
             if kids.is_empty() {
                 return None;
             }
             *children = kids;
         }
+        NodeKind::Image(_) if images => {}
         _ => return None,
     }
-    map_mask(&mut out, |art| prepared(art, width_scale));
+    map_mask(&mut out, |art| prepared_with_images(art, width_scale, images));
     Some(out)
 }
 
 /// Bend `art` (already oriented, bounds `b`) along `t` using `along` and cross scale `cross`.
 fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<Node> {
+    bend_with_images(t, art, b, along, cross, false)
+}
+
+fn bend_with_images(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, images: bool) -> Option<Node> {
     let cy = b.center().y;
     let x0 = b.x0;
     let f = move |p: Point| t.map(along.at(p.x - x0), (p.y - cy) * cross);
@@ -682,7 +732,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
         && t.is_straight(s_lo, s_hi)
         && let Some(a) = affine_fit(&f, b, flat_tol.max(1e-9))
     {
-        return affine_node(art, a, cross.abs());
+        return affine_node_with_images(art, a, cross.abs(), images);
     }
     warp_node(
         art,
@@ -694,6 +744,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             width_scale: cross.abs(),
             breaks: &[],
             source_origin: t.source_origin,
+            raster: images,
         },
     )
 }
@@ -703,6 +754,19 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
 /// lengths (in order) of the recorded pen samples `widen` runs in a straight line between; the art
 /// is split where `widen` turns at one by more than the bent outline's tolerance ([`pen_breaks`]).
 fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, widen: &dyn Fn(f64) -> f64, marks: &[f64]) -> Option<Node> {
+    bend_widened_with_images(t, art, b, along, cross, widen, marks, false)
+}
+
+fn bend_widened_with_images(
+    t: &Track,
+    art: &Node,
+    b: Rect,
+    along: AlongMap,
+    cross: f64,
+    widen: &dyn Fn(f64) -> f64,
+    marks: &[f64],
+    images: bool,
+) -> Option<Node> {
     let cy = b.center().y;
     let x0 = b.x0;
     let f = move |p: Point| {
@@ -729,6 +793,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             width_scale: cross.abs(),
             breaks: &breaks,
             source_origin: t.source_origin,
+            raster: images,
         },
     )
 }
@@ -1029,7 +1094,7 @@ fn tile_on(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, cross: f64) -> Opti
 /// in a straight line), else `k` at the middle of the span across all of it ([`tile_on`]), as it
 /// is too when the scale is the same at both ends of the span, at every sample within it and, at
 /// a closed track's start within it, on both sides of the start.
-fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64) -> f64, marks: Option<&[f64]>) -> Option<Node> {
+fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64) -> f64, marks: Option<&[f64]>, images: bool) -> Option<Node> {
     let mid = k((s0 + s1) / 2.0);
     // Only the samples within the span are looked at.
     let within = |marks: &[f64]| {
@@ -1044,9 +1109,9 @@ fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64)
     let ends = || !seam || (k(0.0) == mid && k(l) == mid);
     let even = |marks: &[f64]| k(s0) == mid && k(s1) == mid && within(marks) && ends();
     if mid <= 0.0 || marks.is_none_or(even) {
-        return tile_on(t, tile, s0, s1, mid);
+        return bend_with_images(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, images);
     }
-    bend_widened(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, &|s| k(s) / mid, marks.unwrap_or_default())
+    bend_widened_with_images(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, &|s| k(s) / mid, marks.unwrap_or_default(), images)
 }
 
 /// The most side tiles a run of a pattern brush places.
@@ -1263,7 +1328,7 @@ fn varied_side_tiles(
     let mut s0 = a + lead;
     for &(w, g) in &tiles {
         let w = w * stretch;
-        out.take(tile_scaled(t, side, s0, s0 + w, k, Some(marks)));
+        out.take(tile_scaled(t, side, s0, s0 + w, k, Some(marks), false));
         if out.full() {
             break;
         }
@@ -1342,7 +1407,11 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
     let warp = |f: &dyn Fn(Point) -> Point| {
-        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin: t.source_origin })
+        warp_node(
+            art,
+            f,
+            Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin: t.source_origin, raster: false },
+        )
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
@@ -1575,7 +1644,7 @@ pub(crate) fn pattern(
                 let breaks: Option<Vec<f64>> = marks.as_ref().map(|m| m.iter().map(|&m| 2.0 * (m - a)).collect());
                 let w = end_tile_length(st.1.width(), b - a, &|w| ks(a + w / 2.0), breaks.as_deref());
                 if b - a > w
-                    && let Some(piece) = tile_scaled(&t, st, a, a + w, &ks, marks.as_deref())
+                    && let Some(piece) = tile_scaled(&t, st, a, a + w, &ks, marks.as_deref(), true)
                     && tiles.place(PatternTiles::START)
                 {
                     out.take(Some(piece));
@@ -1587,7 +1656,7 @@ pub(crate) fn pattern(
                 let breaks: Option<Vec<f64>> = marks.as_ref().map(|m| m.iter().map(|&m| 2.0 * (b - m)).collect());
                 let w = end_tile_length(en.1.width(), b - a, &|w| ks(b - w / 2.0), breaks.as_deref());
                 if b - a > w
-                    && let Some(piece) = tile_scaled(&t, en, b - w, b, &ks, marks.as_deref())
+                    && let Some(piece) = tile_scaled(&t, en, b - w, b, &ks, marks.as_deref(), true)
                     && tiles.place(PatternTiles::END)
                 {
                     out.take(Some(piece));
@@ -1839,7 +1908,7 @@ mod tests {
             let out = warp_node(
                 &tile,
                 &counted,
-                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO },
+                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO, raster: false },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
             match (i, &out) {
