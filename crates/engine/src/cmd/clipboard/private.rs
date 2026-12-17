@@ -7,7 +7,7 @@
 //! return past the data.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
@@ -35,15 +35,6 @@ const MAX_SIDE: u64 = 64 << 20;
 const MAX_DOCUMENT: u64 = 128 << 20;
 const CMD: &str = "clipboard.private";
 
-/// Tells this process's copies from another's: document ids ([`Clipboard::source_doc`]) are only
-/// unique within a process.
-static PROCESS: LazyLock<u64> = LazyLock::new(|| {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u32(std::process::id());
-    h.finish()
-});
-
 /// What a copy holds besides the document [`Clipboard::own_document`] makes.
 #[derive(Serialize, Deserialize)]
 struct Side {
@@ -51,7 +42,7 @@ struct Side {
     symbol_options: Vec<String>,
     source_artboard: Option<Rect>,
     source_layers: Vec<Option<(Vec<NodeId>, Vec<String>)>>,
-    /// The process [`Self::source_doc`] belongs to ([`PROCESS`]).
+    /// The process [`Self::source_doc`] belongs to ([`process_tag`](super::process_tag)).
     process: u64,
     source_doc: Option<u64>,
     artboards: Vec<Artboard>,
@@ -66,10 +57,10 @@ struct Side {
 impl Clipboard {
     /// The clipboard as the private flavour's bytes ([`PRIVATE`]).
     pub fn to_private(&self) -> Vec<u8> {
-        self.private_from(*PROCESS)
+        self.private_from(super::process_tag())
     }
 
-    /// [`Self::to_private`] as the process tagged `process` ([`PROCESS`]) writes it.
+    /// [`Self::to_private`] as the process tagged `process` ([`process_tag`](super::process_tag)) writes it.
     fn private_from(&self, process: u64) -> Vec<u8> {
         let mut d = self.own_document();
         d.images = self.images.clone();
@@ -132,7 +123,7 @@ impl Clipboard {
             symbol_options,
             source_artboard: side.source_artboard,
             source_layers: side.source_layers.into_iter().map(|l| l.map(|(ids, names)| SourceLayer { ids, names })).collect(),
-            source_doc: side.source_doc.filter(|_| side.process == *PROCESS),
+            source_doc: side.source_doc.filter(|_| side.process == super::process_tag()),
             artboards: side.artboards,
             guides: side.guides,
             set_densities: side.set_densities,
@@ -218,7 +209,7 @@ mod tests {
     #[test]
     fn a_copy_from_another_process_has_no_source_document() {
         let clip = copy();
-        let back = Clipboard::from_private(&clip.private_from(!*PROCESS)).unwrap();
+        let back = Clipboard::from_private(&clip.private_from(!super::process_tag())).unwrap();
         assert_eq!(back, Clipboard { source_doc: None, ..clip });
     }
 
