@@ -840,18 +840,26 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
         .collect()
 }
 
-/// Shows the hint bar: the help icon and one line of the active tool's hint, bold segments in the strong face.
-pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let segments: Vec<(Cow<'static, str>, bool)> = match crate::dialogs::three_d::hint(app) {
+fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
+    match crate::dialogs::three_d::hint(app) {
         Some(hint) => vec![(Cow::Borrowed(hint), false)],
         None => {
             // While Cmd is held, the hints of the selection tool it lends.
-            let held = crate::canvas::held_mods(ui.ctx());
+            let held = crate::canvas::held_mods(ctx);
             let tool = app.session.shown_tool_id(&held);
             let hint = if tool == "zoom" && crate::canvas::animated_zoom(&app.session.prefs) { ANIMATED_ZOOM_HINT } else { tool };
             hint_segments(app, hint)
         }
-    };
+    }
+}
+
+pub(crate) fn hint_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    Some(crate::dock::inputs::generation(ctx, "help-slot", bar_segments(app, ctx)))
+}
+
+/// Shows the hint bar: the help icon and one line of the active tool's hint, bold segments in the strong face.
+pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let segments = bar_segments(app, ui.ctx());
     Bar::new(tl!("Help Bar"), BarKind::Status).show(ui, |ui, _| {
         Icon::new(IconSpec::svg(IconId::new("dc-help"))).size(ControlSize::Md).show(ui);
         let spans = segments

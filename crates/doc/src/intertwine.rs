@@ -73,6 +73,20 @@ pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(us
     out
 }
 
+/// Reserve the members, raised copies and their clips before expanding.
+pub(crate) fn expand_bounded(
+    children: &[Arc<Node>],
+    reserve: impl FnOnce(usize) -> bool,
+    budget: Option<&dyn Fn(usize) -> bool>,
+) -> Option<Vec<Node>> {
+    let cost = children.iter().fold(0usize, |total, child| {
+        let member = child.count_with_masks();
+        let raised = if child.visible { tier_areas(child).count() } else { 0 };
+        total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2)))
+    });
+    reserve(cost).then(|| expand_budgeted(children, budget))
+}
+
 /// `n` without its Intertwine areas (the expansion is plain art).
 fn plain(n: &Node) -> Node {
     let mut n = n.clone();
@@ -107,6 +121,20 @@ mod tests {
         let out = expand(&kids);
         assert_eq!(out.len(), 2);
         assert_eq!(out.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(1), NodeId(2)]);
+    }
+
+    #[test]
+    fn review_intertwine_placement_reserves_raised_copies_and_clips() {
+        let mut raised = (*square(1, 0.0)).clone();
+        raised.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
+        let mut hidden = raised.clone();
+        hidden.visible = false;
+        let children = vec![Arc::new(raised), Arc::new(hidden), square(3, 5.0)];
+        let expected = expand(&children);
+        let cost = expected.iter().map(Node::count_with_masks).sum::<usize>();
+        let placed = expand_bounded(&children, |required| required <= cost, None).unwrap();
+        assert_eq!(placed, expected);
+        assert!(expand_bounded(&children, |required| required < cost, None).is_none());
     }
 
     #[test]

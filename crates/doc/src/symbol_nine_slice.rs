@@ -826,11 +826,18 @@ impl Document {
     /// it has them ([`NineSliceMap::place`]), otherwise by `xf`. `None` when placing it through
     /// the guides could make more than [`MAX_SYMBOL_NODES`] objects ([`NineSliceMap::most_placed`]).
     pub fn place_symbol_art(&self, name: &str, art: &Node, xf: Affine) -> Option<Node> {
+        self.place_symbol_art_reserving(name, art, xf, |_| true)
+    }
+
+    /// Like [`Self::place_symbol_art`], checking the caller's capacity for sliced pieces before
+    /// placing them.
+    pub fn place_symbol_art_reserving(&self, name: &str, art: &Node, xf: Affine, reserve_slices: impl FnOnce(u64) -> bool) -> Option<Node> {
         let boxes = self.symbol_boxes().quick();
-        match boxes.slice_map(name, xf) {
-            Some(m) if m.most_placed_with(art, &boxes) > MAX_SYMBOL_NODES => None,
-            Some(m) => Some(m.place_with(art, &boxes)),
-            None => Some(transformed(art, xf)),
+        if let Some(map) = boxes.slice_map(name, xf) {
+            let most = map.most_placed_with(art, &boxes);
+            (most <= MAX_SYMBOL_NODES && reserve_slices(most)).then(|| map.place_with(art, &boxes))
+        } else {
+            Some(transformed(art, xf))
         }
     }
 

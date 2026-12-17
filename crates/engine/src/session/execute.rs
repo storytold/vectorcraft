@@ -592,11 +592,14 @@ impl Session {
     }
 
     /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
+    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now, and without the
+    /// preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
             .iter()
+            // An action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+            .filter(|(id, p)| !(id == "command.batch" && p.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
@@ -646,6 +649,7 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // So does a noted `editing`: the frame Select All selected in the text being edited.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -658,7 +662,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }

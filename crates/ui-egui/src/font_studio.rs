@@ -16,6 +16,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
+use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults, collect_with_metrics,
@@ -346,7 +347,8 @@ impl Studio {
                 return Err("No file picker is available.".into());
             }
             let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
-            let pending = file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
+            let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
+            let pending = file_asks::ask_reading_at_most(app, request, limit, Owner::Free, move |app, picked| {
                 let result = import_picked_font(app, &characters, picked);
                 if let Err(error) = &result
                     && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open)
@@ -395,6 +397,9 @@ impl Studio {
                 self.checked_format = None;
             }
             return Ok(());
+        }
+        if matches!(ext, "ttc" | "otc") {
+            return self.save_collection(app, ext);
         }
         let doc = &app.session.active().ok_or("Open a document first.")?.doc;
         let mut letters = collect_with_metrics(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features, ext)?;
@@ -465,6 +470,94 @@ impl Studio {
         }
         Ok(())
     }
+
+    /// Whether the editor's settings that the exported faces use match the settings saved in the
+    /// drawing. The proof sample text is not compared.
+    fn draft_saved(&self) -> bool {
+        let normalized = |studio: &Studio| {
+            serde_json::to_value(studio).ok().map(|mut value| {
+                value["baseline"] = studio.baseline.unwrap_or(800).into();
+                value["sample"] = serde_json::Value::Null;
+                value
+            })
+        };
+        let saved = self.saved.clone().and_then(|value| serde_json::from_value::<Studio>(value).ok());
+        saved.is_some_and(|saved| normalized(&saved) == normalized(self))
+    }
+
+    /// Exports the open drawings of this family, with their saved settings, as one TTC or OTC file.
+    fn save_collection(&self, app: &mut VectorcraftApp, ext: &str) -> Result<(), String> {
+        if !self.draft_saved() {
+            return Err("Save Settings before exporting a family collection.".into());
+        }
+        let (documents, styles) = collection_documents(&app.session, ext, None)?;
+        // The other members keep their editor settings in drafts while another drawing is active.
+        for (&index, &style) in documents.iter().zip(&styles) {
+            let Some(st) = app.session.documents().get(index) else { continue };
+            let unsaved =
+                app.ui.font_drafts.get(&st.uid).is_some_and(|draft| draft.saved.as_ref() == st.doc.unknown.get(KEY) && !draft.draft_saved());
+            if unsaved {
+                return Err(format!("Save Settings before exporting a family collection.\n{}", face_detail(style)));
+            }
+        }
+        let request = PickRequest::save("font collection")
+            .file_name(format!("{}.{ext}", vectorcraft_engine::cmd::library::file_stem_for(&self.family)))
+            .suggested_extension(ext)
+            .filter("Font Collection", &[ext]);
+        app.ui.font_import_error = None;
+        if app.files_host().files().browser_saves() {
+            let collection = export_collection(&app.session, ext, None)?;
+            // A failed save also shows in the panel, which stays readable when the status bar is hidden.
+            file_asks::save_with_failures(app, request, collection.bytes, Owner::Free, |app, picked| {
+                let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
+                show_in_panel(app, &error);
+                Err(error)
+            });
+            return Ok(());
+        }
+        // The command compiles the faces once the destination is chosen.
+        // Each member by UID, with its Revert counter and revision, so closing another tab does not
+        // cancel the export and closing, reverting or editing a member does.
+        let opened: Vec<_> =
+            documents.iter().filter_map(|&index| app.session.documents().get(index).map(|st| (st.uid, st.reverts, st.revision))).collect();
+        let members = move |app: &VectorcraftApp| -> Option<Vec<usize>> {
+            opened.iter().map(|&stamp| app.session.documents().iter().position(|st| (st.uid, st.reverts, st.revision) == stamp)).collect()
+        };
+        let format = ext.to_owned();
+        // The collection names its drawings, so the request outlives a change of the active drawing.
+        file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
+            if let Picked::Failed(error) = picked {
+                show_in_panel(app, &error);
+                return Err(error);
+            }
+            let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
+            let result = if app.session.tool_editing() {
+                Err("Finish the current tool edit before working with the font.".into())
+            } else {
+                match (members(app), path.to_str()) {
+                    (None, _) => Err("The drawings changed. Export the family collection again.".into()),
+                    (Some(_), None) => Err("Choose a Unicode file name.".into()),
+                    (Some(documents), Some(path)) => {
+                        app.run("document.exportFontCollection", serde_json::json!({"format":format,"documents":documents,"path":path}))
+                    }
+                }
+            };
+            if let Err(error) = &result {
+                show_in_panel(app, error);
+            }
+            result
+        });
+        Ok(())
+    }
+}
+
+/// Shows a failed collection save in the open Create Font panel as well as in the status bar. The
+/// panel drops the parameter-error prefix and translates the command's message.
+fn show_in_panel(app: &mut VectorcraftApp, error: &str) {
+    if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
+        let prefix = vectorcraft_engine::EngineError::BadParams { cmd: "document.exportFontCollection".into(), msg: String::new() }.to_string();
+        app.ui.font_import_error = Some(error.strip_prefix(prefix.as_str()).unwrap_or(error).to_owned());
+    }
 }
 
 fn spacing_csv_request() -> PickRequest {
@@ -472,11 +565,16 @@ fn spacing_csv_request() -> PickRequest {
 }
 
 fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked) -> Result<serde_json::Value, String> {
+    let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
     if let Picked::Failed(error) = picked {
+        // The browser picker refuses a file over the read limit before reading it, with its own English sentence.
+        if error.starts_with(&format!("Choose a file no larger than {limit} bytes.")) {
+            return Err("Choose a font file of at most 32 MiB.".into());
+        }
         return Err(error);
     }
     if let Picked::Contents(files) = &picked
-        && files.first().is_some_and(|(_, bytes)| bytes.len() > vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES)
+        && files.first().is_some_and(|(_, bytes)| bytes.len() > limit)
     {
         return Err("Choose a font file of at most 32 MiB.".into());
     }
@@ -491,11 +589,19 @@ fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked
 }
 
 fn show_error(ui: &mut egui::Ui, lang: crate::i18n::Lang, error: &str) {
-    let message = match error.split_once('\n') {
-        Some((key, detail)) => format!("{} {detail}", crate::i18n::tr(lang, key)),
-        None => crate::i18n::tr(lang, error).to_owned(),
-    };
-    Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+    Notice::new(Tone::Bad, error_text(lang, error)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+}
+
+/// The text of a panel error in `lang`. The family collection's drawing label at the end of a
+/// detail line, such as "(Bold drawing)", is translated when the catalog has it. The rest of a
+/// detail line quotes the user's input and is shown as is.
+fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
+    let tr = |text: &str| crate::i18n::tr(lang, text).to_owned();
+    let Some((key, detail)) = error.split_once('\n') else { return tr(error) };
+    match STYLES.iter().map(|&style| face_detail(style)).find(|label| detail.ends_with(label.as_str())) {
+        Some(label) => format!("{} {}{}", tr(key), &detail[..detail.len() - label.len()], tr(&label)),
+        None => format!("{} {detail}", tr(key)),
+    }
 }
 
 fn coverage_ui(
@@ -1186,6 +1292,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let f = &mut s.features;
                 for (title, field) in [
                     ("Ligatures (fi=ﬁ)", &mut f.ligatures),
+                    ("Ligature carets in font units (ﬃ=200+400)", &mut f.ligature_carets),
                     ("Alternates (A=BC)", &mut f.alternates),
                     ("Color layers (A=B#FF0000+C#0066FF)", &mut f.layers),
                     ("Weight masters (A=B)", &mut f.weight_masters),
@@ -1271,6 +1378,14 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 }
                 if ui.button(tr("PNG Proof")).clicked() {
                     action = Some("png");
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Family collection"));
+                for ext in ["ttc", "otc"] {
+                    if ui.button(ext.to_ascii_uppercase()).clicked() {
+                        action = Some(ext);
+                    }
                 }
             });
             if let Some(format) = s.checked_format {
@@ -1694,6 +1809,214 @@ mod tests {
 
         assert_eq!(app.ui.status, "Finish the current tool edit before working with the font.");
         assert!(!path.exists());
+        Ok(())
+    }
+
+    fn family_drawing(app: &mut VectorcraftApp, style: &str) -> Result<Studio, String> {
+        family_drawing_named(app, "Poster", style)
+    }
+
+    fn family_drawing_named(app: &mut VectorcraftApp, family: &str, style: &str) -> Result<Studio, String> {
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "A".into();
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20., 50., 230., 200.)), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        app.session.add_document(doc, None);
+        app.run("document.setFontSettings", serde_json::json!({"family":family,"features":{"style":style}}))?;
+        let saved = app.session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing font settings")?;
+        let mut studio: Studio = serde_json::from_value(saved.clone()).map_err(|e| e.to_string())?;
+        studio.saved = Some(saved);
+        Ok(studio)
+    }
+
+    /// The face count of a TTC or OTC file, or `None` when a face's table directory or one of its
+    /// tables lies outside the file.
+    fn face_count(data: &[u8]) -> Option<u32> {
+        let u32_at = |at: usize| Some(u32::from_be_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?));
+        let u16_at = |at: usize| Some(u16::from_be_bytes(data.get(at..at.checked_add(2)?)?.try_into().ok()?));
+        if !data.starts_with(b"ttcf") {
+            return None;
+        }
+        let count = u32_at(8)?;
+        for face in 0..count as usize {
+            let directory = u32_at(12 + face * 4)? as usize;
+            for table in 0..usize::from(u16_at(directory + 4)?) {
+                let record = directory + 12 + table * 16;
+                let (offset, length) = (u32_at(record + 8)? as usize, u32_at(record + 12)? as usize);
+                data.get(offset..offset.checked_add(length)?)?;
+            }
+        }
+        Some(count)
+    }
+
+    #[test]
+    fn family_collection_suggests_a_usable_file_name() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        family_drawing_named(&mut app, "CON", "bold")?;
+        let mut studio = family_drawing_named(&mut app, "CON", "regular")?;
+        let picker = crate::tests::picks::scripted(&mut app);
+        studio.perform_action(&mut app, "ttc");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some("CON-.ttc"));
+        assert_eq!(picker.requests().last().and_then(|r| r.suggested_extension.clone()).as_deref(), Some("ttc"));
+        Ok(())
+    }
+
+    #[test]
+    fn family_collection_saves_the_open_family_styles() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        family_drawing(&mut app, "bold")?;
+        let mut studio = family_drawing(&mut app, "regular")?;
+        let picker = crate::tests::picks::scripted(&mut app);
+
+        studio.pairs = "AA -20".into();
+        studio.perform_action(&mut app, "ttc");
+        assert_eq!(studio.error, "Save Settings before exporting a family collection.");
+        assert!(picker.requests().is_empty());
+        studio.pairs.clear();
+
+        let folder = crate::tests_folder::Folder::new("font-family-collection");
+        let path = folder.join("Poster.ttc");
+        studio.perform_action(&mut app, "ttc");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        picker.answer_saved(path.to_str().ok_or("Missing Unicode path")?, None);
+        file_asks::poll(&mut app);
+        let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+        assert_eq!(face_count(&data), Some(2));
+
+        // With the status bar hidden, the open panel also shows a failed export.
+        app.ui.status_bar = false;
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let changed = folder.join("Changed.ttc");
+        studio.perform_action(&mut app, "ttc");
+        app.run("shape.rectangle", serde_json::json!({"x": 0, "y": 0, "width": 20, "height": 20}))?;
+        picker.answer_saved(changed.to_str().ok_or("Missing Unicode path")?, None);
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, "The drawings changed. Export the family collection again.");
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("The drawings changed. Export the family collection again."));
+        assert!(!changed.exists());
+        studio.perform_action(&mut app, "ttc");
+        assert!(app.ui.font_import_error.is_none());
+        picker.fail("Could not show the save dialog");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not show the save dialog"));
+
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        studio.saved = app.session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+        studio.perform_action(&mut app, "otc");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert!(app.ui.font_import_error.is_none());
+        picker.answer_saved("Poster.otc", None);
+        file_asks::poll(&mut app);
+        let data = picker.file("Poster.otc").ok_or("Missing collection")?;
+        assert_eq!(face_count(&data), Some(2));
+
+        studio.perform_action(&mut app, "ttc");
+        picker.fail("Could not save Poster.ttc");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save Poster.ttc"));
+        Ok(())
+    }
+
+    #[test]
+    fn family_collection_asks_to_save_another_members_draft() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut bold = family_drawing(&mut app, "bold")?;
+        let bold_uid = app.session.active().map(|st| st.uid).ok_or("Missing Bold drawing")?;
+        let mut studio = family_drawing(&mut app, "regular")?;
+        let picker = crate::tests::picks::scripted(&mut app);
+
+        // Bold's kerning was edited and not saved before Regular became the active drawing.
+        bold.pairs = "AA -20".into();
+        app.ui.font_drafts.insert(bold_uid, bold.clone());
+        studio.perform_action(&mut app, "ttc");
+        assert_eq!(studio.error, "Save Settings before exporting a family collection.\n(Bold drawing)");
+        assert!(picker.requests().is_empty());
+
+        // A draft that differs from its saved settings only in the proof sample does not stop the export.
+        bold.pairs.clear();
+        bold.sample = "Proof".into();
+        app.ui.font_drafts.insert(bold_uid, bold);
+        studio.sample = "Proof".into();
+        studio.perform_action(&mut app, "ttc");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn family_collection_shows_a_face_error_in_the_panel_without_the_command_prefix() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        family_drawing(&mut app, "bold")?;
+        // The saved settings stay, but no artboard of the Bold drawing maps to a character any more.
+        app.run("artboard.rename", serde_json::json!({"indices": [0], "name": "Notes"}))?;
+        let mut studio = family_drawing(&mut app, "regular")?;
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let folder = crate::tests_folder::Folder::new("font-family-collection-face-error");
+        let path = folder.join("Poster.ttc");
+        studio.perform_action(&mut app, "ttc");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        picker.answer_saved(path.to_str().ok_or("Missing Unicode path")?, None);
+        file_asks::poll(&mut app);
+        let error = app.ui.font_import_error.clone().unwrap_or_default();
+        assert!(error.ends_with("(Bold drawing)"), "{error}");
+        let (message, _) = error.split_once('\n').ok_or_else(|| format!("missing detail line: {error}"))?;
+        assert!(!message.contains("invalid parameters") && !message.contains("Bold"), "{error}");
+        assert!(app.ui.status.contains("(Bold drawing)"), "{}", app.ui.status);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn panel_errors_keep_a_quoted_detail_line_as_entered() {
+        use crate::i18n::LangExt;
+        let de = crate::i18n::Lang::from_code("de").unwrap_or(crate::i18n::Lang::EN);
+        assert_eq!(error_text(de, "Cancel\nCancel"), "Abbrechen Cancel");
+        assert_eq!(error_text(de, "Cancel\n(Bold drawing)"), "Abbrechen (Bold drawing)");
+        assert_eq!(error_text(de, "Cancel\nCancel (Bold drawing)"), "Abbrechen Cancel (Bold drawing)");
+        assert_eq!(error_text(de, "Cancel"), "Abbrechen");
+    }
+
+    #[test]
+    fn family_collection_follows_its_drawings_when_other_tabs_close() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.add_document(Document::new(100., 100.), None);
+        family_drawing(&mut app, "bold")?;
+        let mut studio = family_drawing(&mut app, "regular")?;
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let folder = crate::tests_folder::Folder::new("font-family-collection-tabs");
+
+        // Closing an unrelated tab before the answer moves the members' indices only.
+        let path = folder.join("Poster.ttc");
+        studio.perform_action(&mut app, "ttc");
+        assert!(app.session.close_document(0));
+        picker.answer_saved(path.to_str().ok_or("Missing Unicode path")?, None);
+        file_asks::poll(&mut app);
+        assert!(app.ui.font_import_error.is_none(), "{:?}", app.ui.font_import_error);
+        assert_eq!(face_count(&std::fs::read(&path).map_err(|e| e.to_string())?), Some(2));
+
+        // Closing the drawing the export started from shows the failure in the panel.
+        let closed = folder.join("Closed.ttc");
+        studio.perform_action(&mut app, "ttc");
+        let active = app.session.active_index().ok_or("Missing active drawing")?;
+        assert!(app.session.close_document(active));
+        picker.answer_saved(closed.to_str().ok_or("Missing Unicode path")?, None);
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("The drawings changed. Export the family collection again."));
+        assert!(!closed.exists());
+
+        // A browser save that fails after its drawing closed still shows in the panel.
+        let mut studio = family_drawing(&mut app, "italic")?;
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        studio.perform_action(&mut app, "otc");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        let active = app.session.active_index().ok_or("Missing active drawing")?;
+        assert!(app.session.close_document(active));
+        picker.fail("Could not save Poster.otc");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save Poster.otc"));
         Ok(())
     }
 
@@ -2293,6 +2616,32 @@ mod tests {
         assert!(collect(&doc, "", 800).is_err());
         Ok(())
     }
+    /// The OpenType features section edits the ligature caret list.
+    #[test]
+    fn the_ligature_caret_field_edits_the_caret_list() {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 300, "height": 500, "name": "Carets"})).unwrap();
+        let uid = app.session.active().map(|st| st.uid);
+        let features = Features { ligatures: "fi=ﬁ".into(), ligature_carets: "ﬁ=100".into(), ..Default::default() };
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), features, ..Default::default() });
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        let edge = panel.rect("Resize window bottom edge");
+        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        panel.click("OpenType features");
+        panel.advance(1.);
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text == "Ligature carets in font units (ﬃ=200+400)"), "the section labels the field");
+        let field = panel.rect_role_with_value(craft::ui::contract::Role::TEXT_INPUT, "ﬁ=100");
+        panel.click_at(field.center());
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("ﬁ=150");
+        panel.frame();
+        let carets = panel.app().ui.font_studio.as_ref().map(|s| s.features.ligature_carets.clone());
+        assert_eq!(carets.as_deref(), Some("ﬁ=150"), "the field sets the caret list");
+    }
 
     #[test]
     fn setting_custom_metrics_reports_duplicates_and_preserves_edits() -> Result<(), String> {
@@ -2357,6 +2706,97 @@ mod tests {
         panel.frame();
         assert_eq!(panel.app().ui.status, previous);
         assert!(!panel.shows_role(&previous, Role::ALERT));
+    }
+
+    /// A file service that records the read limit of each pick and leaves the answers to a [`ScriptedFiles`].
+    struct ReadLimits {
+        files: std::sync::Arc<craft::host::ScriptedFiles>,
+        limits: std::sync::Mutex<Vec<Option<usize>>>,
+    }
+
+    impl ReadLimits {
+        fn limits(&self) -> Vec<Option<usize>> {
+            self.limits.lock().map(|limits| limits.clone()).unwrap_or_default()
+        }
+
+        fn record(&self, limit: Option<usize>) {
+            if let Ok(mut limits) = self.limits.lock() {
+                limits.push(limit);
+            }
+        }
+    }
+
+    impl craft::host::Files for ReadLimits {
+        fn pick(&self, request: PickRequest) -> craft::host::PickId {
+            self.record(None);
+            self.files.pick(request)
+        }
+        fn pick_with_read_limit(&self, request: PickRequest, limit: usize) -> craft::host::PickId {
+            self.record(Some(limit));
+            self.files.pick(request)
+        }
+        fn take_answer(&self, id: craft::host::PickId) -> Option<Picked> {
+            self.files.take_answer(id)
+        }
+        fn forget(&self, id: craft::host::PickId) {
+            self.files.forget(id);
+        }
+        fn pending_pick(&self) -> Option<craft::host::PendingPick> {
+            self.files.pending_pick()
+        }
+        fn read(&self, path: &std::path::Path) -> Result<Vec<u8>, craft::host::FileError> {
+            self.files.read(path)
+        }
+        fn write(&self, path: &std::path::Path, bytes: &[u8], intent: craft::host::WriteIntent) -> Result<bool, craft::host::FileError> {
+            self.files.write(path, bytes, intent)
+        }
+        fn last_folder(&self, purpose: &str) -> Option<std::path::PathBuf> {
+            self.files.last_folder(purpose)
+        }
+        fn save(&self, request: PickRequest, bytes: Vec<u8>) -> craft::host::PickId {
+            self.files.save(request, bytes)
+        }
+        fn can_pick(&self) -> bool {
+            self.files.can_pick()
+        }
+        fn browser_saves(&self) -> bool {
+            self.files.browser_saves()
+        }
+    }
+
+    #[test]
+    fn outline_import_asks_the_picker_to_refuse_a_font_over_32_mib_before_reading_it() {
+        use crate::tests::panel_harness::Panel;
+        use craft::host::ScriptedFiles;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let picker = Arc::new(ScriptedFiles::held().in_browser());
+        let files = Arc::new(ReadLimits { files: Arc::clone(&picker), limits: Default::default() });
+        let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
+        app.host.with_files(files.clone()).install(&ctx);
+        app.run("type.createFont", json!({})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 800.));
+        panel.type_into("Characters to import", "A");
+        let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
+
+        panel.click("Choose TTF, OTF, or WOFF");
+        assert_eq!(files.limits(), [Some(limit)]);
+        picker.answer(Picked::Failed(format!("Choose a file no larger than {limit} bytes. large.ttf exceeds this limit.")));
+        file_asks::poll(&mut panel.app());
+        panel.frame();
+        assert_eq!(panel.app().ui.font_import_error.as_deref(), Some("Choose a font file of at most 32 MiB."));
+        assert!(panel.app().session.documents().is_empty());
+
+        panel.click("Choose TTF, OTF, or WOFF");
+        assert_eq!(files.limits(), [Some(limit), Some(limit)]);
+        picker.answer(Picked::Cancelled);
+        file_asks::poll(&mut panel.app());
+        panel.frame();
+        assert!(panel.app().session.documents().is_empty());
     }
 
     #[test]
