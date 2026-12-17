@@ -11479,8 +11479,12 @@ there too and a `brush.freehand` call does not change the path's brush or the se
 corner anchors at the point), with the current stroke. So that the dot shows, a butt cap becomes round, and the dot
 takes none of the dashes, width profile, arrowheads or named brush of the new-art appearance; it is one undo step. With
 New Art Has Basic Appearance off, new art does not take its appearance from a selected dot (a path of one open
-zero-length segment without handles), however the dot came to be selected, so the next stroke keeps what the dot
-dropped. A Paintbrush click that does not drag sends it while the `paintbrushClickDrawsDot` preference is on. A
+zero-length segment without handles whose strokes have a round or square cap and no dashes, width profile, arrowheads
+or brush), however the dot came to be selected, so the next stroke keeps what the dot dropped. A path of the
+same shape with a butt cap, dashes, a profile, arrowheads or a brush still gives new art its appearance, and so does a
+dot after its stroke gets dashes. A stroke canceled while a dot is selected leaves the new-art appearance as it was
+before the stroke. A Paintbrush click that does not drag sends it while the `paintbrushClickDrawsDot` preference is
+on. A
 `dot` with more than one point, without `style: "brush"`, with `closed`, `preview`, `extend` or `redraw`, or from
 `brush.freehand` with a `brush` is refused with `dot needs one point and style "brush", without a named brush, closed,
 preview, extend or redraw`, and the document does not change.
@@ -13885,8 +13889,8 @@ the link to the style; `add: true` stacks it) set that template instead of editi
 Appearance on (the default), a `select.*` command or `layer.target` that changes the selection loads the proxies and
 the weight from it: only a paint or weight the selected objects share, and art without paint (a placed image that isn't
 colorized) changes nothing. With the option off (`appearance.setNewArtBasic {on: false}`, the preference `newArtBasic`) new art takes the
-whole appearance of the last selected object, except a dot (a path of one open zero-length segment without handles,
-as `path.freehand` with `dot: true` draws), which leaves it as it was. `appearance.newArt` reports what the next object gets; `paint.default`
+whole appearance of the last selected object, except a dot (a path of one open zero-length segment without handles and with a round or square cap and a
+plain stroke, as `path.freehand` with `dot: true` draws), which leaves it as it was. `appearance.newArt` reports what the next object gets; `paint.default`
 resets it.
 New type (`text.create`) takes the template's fills, strokes and effects when the template is more than one plain fill
 and stroke or comes from a graphic style; otherwise it has no fills or strokes of its own and its characters keep their

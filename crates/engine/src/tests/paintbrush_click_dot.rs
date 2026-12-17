@@ -217,6 +217,44 @@ fn a_dot_selected_again_by_redo_or_after_a_preview_does_not_give_new_art_its_loo
 }
 
 #[test]
+fn a_zero_length_path_with_a_butt_cap_still_gives_new_art_its_look() {
+    let mut s = session();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    let path = s.execute("path.freehand", &json!({"points": [[50, 50], [50, 50]], "fit": false})).unwrap();
+    let path = NodeId(path["id"].as_u64().unwrap());
+    {
+        let d = s.doc().unwrap();
+        let node = d.doc.node(path).unwrap();
+        let at: Vec<Point> = node.path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect();
+        assert_eq!(at, vec![Point::new(50.0, 50.0); 2], "the same shape as a dot");
+        assert_eq!(node.appearance.stroke().unwrap().cap, LineCap::Butt, "but drawn without the dot's round cap");
+        assert_eq!(d.selection.objects, vec![path]);
+    }
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    let new_art = s.execute("appearance.newArt", &json!({})).unwrap();
+    assert_eq!(new_art["opacity"].as_f64(), Some(50.0), "new art takes the selected path's opacity: {new_art}");
+}
+
+#[test]
+fn a_stroke_canceled_from_a_selected_dot_leaves_the_new_art_fill() {
+    let mut s = session();
+    set_dot(&mut s, true);
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.set_tool_option_cmd(&json!({"tool": "paintbrush", "values": {"fill": true}})).unwrap();
+    click(&mut s, "paintbrush", Point::new(120.0, 80.0));
+    let dot = newest(&s);
+    assert!(!s.doc().unwrap().doc.node(dot).unwrap().appearance.fill_paint().is_none(), "the dot is filled");
+    let fill = s.paint.fill.clone();
+    assert!(!fill.is_none());
+    s.set_tool_option_cmd(&json!({"tool": "paintbrush", "values": {"fill": false}})).unwrap();
+    gesture(&mut s, &[(Down, 50.0, 250.0), (Drag, 100.0, 290.0), (Drag, 150.0, 250.0)]);
+    s.tool_key(ToolKey::Escape, Mods { shift: false, alt: false, cmd: false, ctrl: false, space: false }, view()).unwrap();
+    assert_eq!((objects(&s), s.doc().unwrap().selection.objects.clone()), (1, vec![dot]), "the canceled stroke is gone");
+    assert_eq!(s.paint.fill, fill, "the canceled stroke leaves the new-art fill");
+}
+
+#[test]
 fn with_fill_new_brush_strokes_the_dot_and_the_next_stroke_keep_the_fill() {
     let mut s = session();
     set_dot(&mut s, true);
