@@ -13,7 +13,8 @@ fields and Preview, Cancel and OK through the existing dialog host. Each accepte
 
 Each object is limited to 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches
 and 200,000 fitted anchors. Cell-anchor tests across the command are limited to 200,000,000. Clipping boundaries
-and components too small to produce a center path are refused. A contour without any interior sample is refused
+and components too small to produce a center path are refused, as is an edit where pruning removes every branch of
+one component. A contour without any interior sample is refused
 rather than silently dropped; lower tolerance for a finer sample. This does not guarantee preservation of every
 sub-tolerance feature in a self-intersecting contour. Cancellation is cooperative through sampling,
 distance calculation, thinning, graph extraction and fitting. Errors preserve the whole selection. The result is

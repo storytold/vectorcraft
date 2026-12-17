@@ -191,6 +191,24 @@ fn stadium_round_caps_recover_the_painted_end_extents() {
 }
 
 #[test]
+fn compound_component_with_only_pruned_branches_is_refused_without_editing() {
+    let mut s = session();
+    let rect = rectangle(&mut s, 20.0);
+    let short = s.execute("shape.rectangle", &json!({"x":140,"y":45,"width":3,"height":2})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids":[rect,short]})).unwrap();
+    let source = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"minimumBranchLength":5})).unwrap_err().to_string();
+    assert!(error.contains("minimum branch length"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+    let out = s.execute(COMMAND, &json!({"minimumBranchLength":0})).unwrap();
+    assert!(out["count"].as_u64().unwrap() >= 2, "{out}");
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_none());
+}
+
+#[test]
 fn subpixel_disconnected_contour_is_not_deleted_by_replacement() {
     let mut s = session();
     let rect = rectangle(&mut s, 20.0);

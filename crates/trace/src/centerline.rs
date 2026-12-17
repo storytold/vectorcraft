@@ -113,15 +113,20 @@ pub fn mask_centerlines_watched(
     simplified.ok_or_else(complex)?;
     let degrees = graph.degrees().ok_or_else(complex)?;
     let style = Style { tol: tolerance, max_dev: tolerance.max(0.5), snap: false, restore: None, ..Style::default() };
+    let components = branch_components(&graph).ok_or_else(complex)?;
+    let mut kept = vec![false; components.len()];
     let mut result = vec![];
     let mut anchors = 0usize;
-    for branch in graph.branches {
+    for (index, branch) in graph.branches.into_iter().enumerate() {
         if cancelled() {
             return Err(crate::TraceError::Cancelled);
         }
         let terminal = branch.ends.iter().flatten().any(|&i| degrees.get(i).copied() == Some(1));
         if terminal && branch.length() < minimum_branch_length {
             continue;
+        }
+        if let Some(seen) = components.get(index).and_then(|&c| kept.get_mut(c)) {
+            *seen = true;
         }
         let mut points = branch.pts.clone();
         if branch.closed
@@ -170,7 +175,52 @@ pub fn mask_centerlines_watched(
     if cancelled() {
         return Err(crate::TraceError::Cancelled);
     }
+    if components.iter().any(|&c| kept.get(c) != Some(&true)) {
+        return Err(crate::TraceError::Decode("every branch of a component is shorter than the minimum branch length; lower it".into()));
+    }
     Ok(result)
+}
+
+/// The skeleton component of each branch, as an index per branch: branches that share a node
+/// are in one component, and a branch with no nodes is a component of its own.
+fn branch_components(graph: &graph::Graph) -> Option<Vec<usize>> {
+    fn root(parent: &mut [usize], mut i: usize) -> Option<usize> {
+        while *parent.get(i)? != i {
+            let up = *parent.get(*parent.get(i)?)?;
+            *parent.get_mut(i)? = up;
+            i = up;
+        }
+        Some(i)
+    }
+    let mut parent: Vec<usize> = (0..graph.nodes.len()).collect();
+    for branch in &graph.branches {
+        if let [Some(a), Some(b)] = branch.ends {
+            let (a, b) = (root(&mut parent, a)?, root(&mut parent, b)?);
+            *parent.get_mut(a)? = b;
+        }
+    }
+    let mut ids = vec![usize::MAX; graph.nodes.len()];
+    let mut next = 0usize;
+    let mut components = Vec::with_capacity(graph.branches.len());
+    for branch in &graph.branches {
+        let component = match branch.ends.iter().flatten().next() {
+            Some(&node) => {
+                let r = root(&mut parent, node)?;
+                let id = ids.get_mut(r)?;
+                if *id == usize::MAX {
+                    *id = next;
+                    next += 1;
+                }
+                *id
+            }
+            None => {
+                next += 1;
+                next - 1
+            }
+        };
+        components.push(component);
+    }
+    Some(components)
 }
 
 /// One line of a colour layer: its centre lines and the width to stroke them with.

@@ -86,6 +86,15 @@ fn tiny_disconnected_component_is_not_silently_lost() {
 }
 
 #[test]
+fn component_whose_branches_are_all_pruned_is_refused() {
+    let shape = mask(140, 50, |x, y| ((10..100).contains(&x) && (10..26).contains(&y)) || ((116..124).contains(&x) && (30..34).contains(&y)));
+    assert!(mask_centerlines(&shape, 140, 50, 0.5, 0.0).unwrap().len() >= 2);
+    assert!(mask_centerlines(&shape, 140, 50, 0.5, 20.0).is_err());
+    let single = mask(140, 50, |x, y| (10..100).contains(&x) && (10..26).contains(&y));
+    assert!(!mask_centerlines(&single, 140, 50, 0.5, 20.0).unwrap().is_empty());
+}
+
+#[test]
 fn cancellation_during_extraction_is_reported_without_partial_output() {
     let shape = mask(160, 160, |x, y| (10..150).contains(&x) && (10..150).contains(&y));
     let mut polls = 0;

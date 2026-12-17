@@ -21317,10 +21317,11 @@ Source strokes and effects are ignored. Originals are replaced unless
 Limits per object are 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches and
 200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. Clipping boundaries and
 components too small to produce a center path are refused. A contour with no interior sample, including a tiny hole,
-is refused; lower tolerance to sample it more finely. This sampling check does not guarantee preservation of every
-sub-tolerance feature in a self-intersecting contour. Unsupported input, cancellation and budget failures
-leave the artwork unchanged. Raise tolerance for a coarser approximation when a work limit is exceeded. This is an
-approximation; the stroked skeleton does not exactly reconstruct arbitrary filled outlines.
+is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
+edit is refused, even if other components have center paths; lower the minimum branch length. This sampling check
+does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour. Unsupported input,
+cancellation and budget failures leave the artwork unchanged. Raise tolerance for a coarser approximation when a work
+limit is exceeded. This is an approximation; the stroked skeleton does not exactly reconstruct arbitrary filled outlines.
 
 The command is always available through automation. Its desktop menu entry, Object › Plug-ins › Path Precision Tools ›
 Centerline…, is hidden by default. Preferences › Plug-ins & Scratch Disks › Plug-ins › Show Centerline Command
