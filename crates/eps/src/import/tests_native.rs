@@ -6492,7 +6492,7 @@ fn glyphs_only_story(text: &str, frame: usize) -> String {
 }
 
 /// A file whose layout keeps no glyph positions spaces type on a path by the number its frame's
-/// options keep at key 4. Where the glyphs stand round the outside of the curve the type comes in
+/// options keep at key 4 (at key 18 where key 4 is left out; held to 1000). Where the glyphs stand round the outside of the curve the type comes in
 /// spaced at a fifth of it; where they hang inside it (the path turning towards their tops), at half
 /// of it. The side is the one the glyphs stand on once laid out, on the path the object ends up
 /// with: a path that runs the other way, the same path flipped, or a copy whose own art path runs
@@ -6545,6 +6545,8 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
         frame(&clockwise, options),
         frame(&clockwise, options),
         frame_in(&clockwise, &format!("/2 [ 2 0 0 2 0 0 ] {options}"), 2.0),
+        frame(&clockwise, "/11 << /18 20.0 /6 false >>"),
+        frame(&clockwise, "/11 << /4 5000 /6 false >>"),
     ];
     let mut stories: Vec<String> = (0..6usize).map(|i| story("ABC\\r", &[i], "/0 0", "/1 8.0")).collect();
     stories.push(glyphs_only_story("ABC", 6));
@@ -6552,6 +6554,8 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     stories.push(round_story("abcdefgh", 5.0, 40.0, 40.0 / 48.0).replacen("<< /0 0 >> ]", "<< /0 7 >> ]", 1));
     stories.push(story("ABC\\r", &[8], "/0 0", "/1 8.0"));
     stories.push(story("ABC\\r", &[9], "/0 0", "/1 8.0"));
+    stories.push(story("ABC\\r", &[10], "/0 0", "/1 8.0"));
+    stories.push(story("ABC\\r", &[11], "/0 0", "/1 8.0"));
     let doc = document_of(&frames, &stories);
     // The last object is a copy whose own art path is the circle drawn the other way round from
     // its frame's.
@@ -6566,11 +6570,11 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     let copy = format!(
         "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n8 /StoryIndex ,\n/Art :\nX=\n{art_circle}N\n;\n/ConfiningPath ,\n2 /TextAntialiasing ,\n;\n"
     );
-    let objects: String = (0..8).map(text_object).collect::<String>() + &copy + &text_object(9);
+    let objects: String = (0..8).map(text_object).collect::<String>() + &copy + &text_object(9) + &text_object(10) + &text_object(11);
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = text_of(&r.document.layers[1]);
-    assert_eq!(texts.len(), 10, "{:?}", r.warnings);
+    assert_eq!(texts.len(), 12, "{:?}", r.warnings);
     // How far the middle of the laid-out glyphs' outlines stands from the circle's centre.
     let reach = |t: &vectorcraft_doc::TextObject| {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -6600,6 +6604,10 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     // A layout without positions is read as none; one with positions keeps its fit.
     assert!((spacings[6] - spacings[0]).abs() < 1e-9, "{spacings:?}");
     assert!((spacings[7] - 8.0).abs() < 0.05, "{spacings:?}");
+    // On the same path as the first: key 18 where key 4 is left out gives the same spacing, and a
+    // number past 1000 is held to 1000.
+    assert!((spacings[10] - spacings[0]).abs() < 1e-9, "{spacings:?}");
+    assert!((spacings[11] - spacings[0] / 20.0 * 1000.0).abs() < 1e-9, "{spacings:?}");
 }
 
 /// Type aligned to its path by its ascender: the file's baselines run on a smaller circle than the

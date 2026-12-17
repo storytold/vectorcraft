@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
-use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, PathEl, PathSeg, QuadBez};
+use kurbo::{BezPath, CubicBez, Line, ParamCurve, PathEl, PathSeg, QuadBez};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
@@ -1372,10 +1372,16 @@ fn closed(segments: &[[f64; 8]]) -> bool {
 }
 
 /// Where on `segments` the place `t` (segment index and the place in it) is, as a fraction of their
-/// length.
-fn length_fraction(segments: &[[f64; 8]], t: f64) -> f64 {
-    let cubic = |s: &[f64; 8]| CubicBez::new((s[0], s[1]), (s[2], s[3]), (s[4], s[5]), (s[6], s[7]));
-    let lengths: Vec<f64> = segments.iter().map(|s| cubic(s).arclen(0.01)).collect();
+/// length. Each segment is measured where it lies in the document, as [`path_of`] carries it there
+/// with `template` and `to_doc`, by [`arc_length`]: as the text engine measures the path to place
+/// the type, and as [`turn_under`] measures it.
+fn length_fraction(segments: &[[f64; 8]], t: f64, template: (f64, f64), to_doc: Affine) -> f64 {
+    let at = |x: f64, y: f64| {
+        let (x, y) = to_art((x, y), template);
+        to_doc * Point::new(x, y)
+    };
+    let cubic = |s: &[f64; 8]| CubicBez::new(at(s[0], s[1]), at(s[2], s[3]), at(s[4], s[5]), at(s[6], s[7]));
+    let lengths: Vec<f64> = segments.iter().map(|s| arc_length(PathSeg::Cubic(cubic(s)))).collect();
     let total: f64 = lengths.iter().sum();
     if !total.is_finite() || total <= 1e-9 {
         return 0.0;
@@ -1383,7 +1389,7 @@ fn length_fraction(segments: &[[f64; 8]], t: f64) -> f64 {
     let whole = t.floor().max(0.0) as usize;
     let before: f64 = lengths.iter().take(whole).sum();
     let within = match segments.get(whole) {
-        Some(s) => cubic(s).subsegment(0.0..t.fract().clamp(0.0, 1.0)).arclen(0.01),
+        Some(s) => arc_length(PathSeg::Cubic(cubic(s).subsegment(0.0..t.fract().clamp(0.0, 1.0)))),
         None => 0.0,
     };
     ((before + within) / total).clamp(0.0, 1.0)
@@ -1486,8 +1492,8 @@ const MAX_TURN_POINTS: usize = 16_384;
 /// How far [`turn_under`]'s flattened outline of a path may stray from it, in points.
 const TURN_TOLERANCE: f64 = 0.1;
 
-/// How closely [`segment_length`] measures a segment, in points: as the text engine measures the
-/// path it places type on (`craft_geom::ArcPath`).
+/// How closely [`arc_length`] measures a segment, in document points: as the text engine measures
+/// the path it places type on (`craft_geom::ArcPath`).
 const ARC_ACCURACY: f64 = 1e-4;
 
 /// The points [`turn_under`] measures a path's first subpath on, each with its distance along the
@@ -1524,17 +1530,23 @@ impl Outline {
     }
 }
 
-/// How long the segment `el` from `from` is, as the text engine measures it
-/// (`craft_geom::path::measured_arclen`, 0 for one too far out to measure), to [`ARC_ACCURACY`] or
-/// a billionth of its control polygon's length, whichever is looser: a huge segment then takes no
-/// more work to measure than a small one. 0 for a move or a close.
+/// How long the segment `el` from `from` is ([`arc_length`]); 0 for a move or a close.
 fn segment_length(from: Point, el: &PathEl) -> f64 {
-    let seg = match *el {
-        PathEl::LineTo(p) => PathSeg::Line(Line::new(from, p)),
-        PathEl::QuadTo(c, p) => PathSeg::Quad(QuadBez::new(from, c, p)),
-        PathEl::CurveTo(a, b, p) => PathSeg::Cubic(CubicBez::new(from, a, b, p)),
-        PathEl::MoveTo(_) | PathEl::ClosePath => return 0.0,
-    };
+    match *el {
+        PathEl::LineTo(p) => arc_length(PathSeg::Line(Line::new(from, p))),
+        PathEl::QuadTo(c, p) => arc_length(PathSeg::Quad(QuadBez::new(from, c, p))),
+        PathEl::CurveTo(a, b, p) => arc_length(PathSeg::Cubic(CubicBez::new(from, a, b, p))),
+        PathEl::MoveTo(_) | PathEl::ClosePath => 0.0,
+    }
+}
+
+/// How long `seg` is, as the text engine measures it (`craft_geom::path::measured_arclen`, which
+/// gives 0 for a segment too far out to measure, before integrating), to [`ARC_ACCURACY`] or a
+/// billionth of its control polygon's length, whichever is looser: a huge segment then takes no
+/// more work to measure than a small one. The brackets of type on a path ([`length_fraction`]) and
+/// [`turn_under`]'s outline are both measured by it, so a bracket on an anchor and the outline's
+/// corner there agree to that accuracy.
+fn arc_length(seg: PathSeg) -> f64 {
     let polygon: f64 = match seg {
         PathSeg::Line(l) => (l.p1 - l.p0).hypot(),
         PathSeg::Quad(q) => (q.p1 - q.p0).hypot() + (q.p2 - q.p1).hypot(),
@@ -1696,9 +1708,10 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
     let (from, to) = (from * length, to * length);
     // A corner where the stretch starts or ends is one the type doesn't run round, except where a
     // closed path's whole length is the stretch: it starts and ends at that corner, and counts it once.
-    // The brackets are placed by segments' lengths measured to 0.01 pt (`length_fraction`), so a
-    // corner that close to one is at it.
-    let near = (length * 1e-9).max(0.01);
+    // The brackets are placed by the segments' lengths ([`length_fraction`]) and the outline is
+    // measured by the same lengths of the same segments ([`arc_length`], to [`ARC_ACCURACY`]), so a
+    // corner within twice that of a bracket is at it.
+    let near = 2.0 * ARC_ACCURACY + length * 1e-9;
     let whole = closed && to - from >= length - near;
     let laps = if closed { 2 } else { 1 };
     let mut total = 0.0;
@@ -1888,11 +1901,11 @@ impl Story {
                 // A closed path keeps its end bracket wherever it is (the same place as the start: a
                 // full turn, see `TextKind::path_span`); an open one's end at its end is none, unless
                 // a flip makes it the place the type starts.
-                let end = (closed(segments) || options.flip || *end < n - 0.02).then(|| length_fraction(segments, *end));
+                let end = (closed(segments) || options.flip || *end < n - 0.02).then(|| length_fraction(segments, *end, template, to_doc));
                 (
                     scale,
                     Affine::IDENTITY,
-                    TextKind::OnPath { path: path_of(segments, template, to_doc), start: length_fraction(segments, *start), end },
+                    TextKind::OnPath { path: path_of(segments, template, to_doc), start: length_fraction(segments, *start, template, to_doc), end },
                 )
             }
         };
@@ -3276,7 +3289,7 @@ mod tests {
     /// How a path turns under a stretch of it: round a circle clockwise on the page (y down) by a
     /// full turn one way, drawn the other way round the other way; a straight line not at all; an S
     /// one way under its first half and the other under its second; a closed path's stretch past its
-    /// start counted once.
+    /// start counted once; the corners at a stretch's brackets left out.
     #[test]
     fn a_path_turns_as_it_runs_under_a_stretch_of_it() {
         use std::f64::consts::{PI, TAU};
@@ -3324,6 +3337,51 @@ mod tests {
         let after = -(0.6_f64.atan2(0.8));
         assert!((turn_under(&bent, 1.0 / 3.0, 1.0) - after).abs() < 1e-9, "{}", turn_under(&bent, 1.0 / 3.0, 1.0));
         assert!((turn_under(&bent, 0.0, 1.0) - (PI / 2.0 + after)).abs() < 1e-9);
+        // A straight segment, a curve that turns the other way, and a short hook, with the brackets
+        // on the anchors either side of the curve (the frame's range 1 to 2): only the curve's own
+        // turn counts, not the corner at the start bracket, though the flattened curve runs a little
+        // shorter than the lengths the brackets are placed by. The straight segment alone (0 to 1)
+        // doesn't count the corner at its end bracket.
+        let segments = [
+            [0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 100.0, 0.0],
+            [100.0, 0.0, 100.0, 33.508036, 108.418879, 66.479039, 124.483488, 95.885108],
+            [124.483488, 95.885108, 124.748267, 96.369783, 124.570006, 96.977336, 124.085331, 97.242116],
+        ];
+        let mut hooked = BezPath::new();
+        hooked.move_to((0.0, 0.0));
+        for g in &segments {
+            hooked.curve_to((g[2], g[3]), (g[4], g[5]), (g[6], g[7]));
+        }
+        let [_, g, _] = segments;
+        let mut curve = BezPath::new();
+        curve.move_to((g[0], g[1]));
+        curve.curve_to((g[2], g[3]), (g[4], g[5]), (g[6], g[7]));
+        let alone = turn_under(&curve, 0.0, 1.0);
+        let measure = |t: f64| length_fraction(&segments, t, (0.0, 0.0), Affine::IDENTITY);
+        let (one, two) = (measure(1.0), measure(2.0));
+        let on_curve = turn_under(&hooked, one, two);
+        assert!(alone < -0.1 && (on_curve - alone).abs() < 0.01, "{on_curve} against {alone}");
+        // A control: the shorter outline moves an end bracket back, away from its corner, so this
+        // held before the outline was measured by the brackets' lengths too.
+        assert!(turn_under(&hooked, 0.0, one).abs() < 1e-9, "{}", turn_under(&hooked, 0.0, one));
+        // A bracket a ten-thousandth of a point short of a corner is on it; a hundredth short, it
+        // runs round it.
+        let at = |d: f64| (100.0 - d) / 300.0;
+        assert!((turn_under(&bent, at(1e-4), 1.0) - after).abs() < 1e-9, "{}", turn_under(&bent, at(1e-4), 1.0));
+        assert!((turn_under(&bent, at(1e-2), 1.0) - (PI / 2.0 + after)).abs() < 1e-9, "{}", turn_under(&bent, at(1e-2), 1.0));
+    }
+
+    /// A segment too far out for the text engine to measure measures nothing where the brackets
+    /// are placed either: the bracket at the end of the 100 pt line before it is the path's end, as
+    /// the text engine lays the type out. Measuring it instead would overflow and subdivide to the
+    /// limit for each such segment. (The work itself can't be counted from outside the integrator;
+    /// this pins that the measure that refuses it first is the one used.)
+    #[test]
+    fn a_segment_too_far_out_to_measure_has_no_length_for_the_brackets() {
+        let segments = [[0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 100.0, 0.0], [100.0, 0.0, 1e200, 1e200, -1e200, 1e200, 100.0, 100.0]];
+        let measure = |t: f64| length_fraction(&segments, t, (0.0, 0.0), Affine::IDENTITY);
+        assert_eq!(measure(1.0), 1.0);
+        assert!((measure(0.5) - 0.5).abs() < 1e-9, "{}", measure(0.5));
     }
 
     /// A path whose outline would take more than [`MAX_TURN_POINTS`] points is measured on at most
@@ -3365,34 +3423,6 @@ mod tests {
             assert!(expected.abs() > PI / 8.0, "{expected}");
             assert!(turn.signum() == expected.signum() && (turn - expected).abs() < PI / 8.0, "{from}..{to}: {turn} against {expected}");
         }
-    }
-
-    /// Type on the second of three curves (the frame's range 1 to 2): a straight first segment, a
-    /// curve that turns one way under the type, and a short hook. The brackets sit on the corners
-    /// between them, and only the curve's own turn counts, though the outline's flattened curve runs
-    /// a little shorter than the lengths the brackets are placed by: not the corner at the start
-    /// bracket, which the type doesn't run round. The first segment alone doesn't turn either.
-    #[test]
-    fn the_corners_at_a_stretch_s_brackets_stay_out_of_its_turn() {
-        let segments = [
-            [0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 100.0, 0.0],
-            [100.0, 0.0, 100.0, 33.508036, 108.418879, 66.479039, 124.483488, 95.885108],
-            [124.483488, 95.885108, 124.748267, 96.369783, 124.570006, 96.977336, 124.085331, 97.242116],
-        ];
-        let mut path = BezPath::new();
-        path.move_to((0.0, 0.0));
-        for s in &segments {
-            path.curve_to((s[2], s[3]), (s[4], s[5]), (s[6], s[7]));
-        }
-        let [_, s1, _] = segments;
-        let mut curve = BezPath::new();
-        curve.move_to((s1[0], s1[1]));
-        curve.curve_to((s1[2], s1[3]), (s1[4], s1[5]), (s1[6], s1[7]));
-        let alone = turn_under(&curve, 0.0, 1.0);
-        let (one, two) = (length_fraction(&segments, 1.0), length_fraction(&segments, 2.0));
-        let turn = turn_under(&path, one, two);
-        assert!(alone < -0.1 && (turn - alone).abs() < 0.01, "{turn} against {alone}");
-        assert!(turn_under(&path, 0.0, one).abs() < 1e-9, "{}", turn_under(&path, 0.0, one));
     }
 
     /// Key 11's codes for the effect and the alignment, each read on its own. The defaults are the
