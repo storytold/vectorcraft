@@ -34,8 +34,8 @@ struct RecordedEdit {
     global_edit: bool,
 }
 
-/// Paths that Global Edit changed, with their SVG Source path data, or `None` for a removed path.
-type PeerPaths = BTreeMap<NodeId, Option<String>>;
+/// Paths that Global Edit changed, with their SVG Source path data.
+type PeerPaths = BTreeMap<NodeId, String>;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -161,7 +161,7 @@ struct RecordedPeers<'a> {
 
 fn check_recorded_paths(doc: &Document, patches: &[SourcePatch], peer_paths: &PeerPaths) -> Result<()> {
     if patches.iter().any(|patch| !patch.matches_committed_path(doc))
-        || peer_paths.iter().any(|(&id, expected)| doc.node(id).and_then(Node::path_data).map(source_path_data) != *expected)
+        || peer_paths.iter().any(|(&id, expected)| doc.node(id).and_then(Node::path_data).is_none_or(|path| source_path_data(path) != *expected))
     {
         return Err(recorded_path_mismatch());
     }
@@ -328,18 +328,19 @@ fn apply_changes(
     Ok((changed.get(), peer_paths.into_inner().unwrap_or_default()))
 }
 
-/// The paths that existed before the edit and that Global Edit changed or removed: those that differ
-/// from `expected`, the document with only the explicit edits. This includes paths that follow a
-/// matching object, such as connector routes. Paths the edit creates have new IDs on each replay and
-/// are not listed.
+/// The paths that existed before the edit and that Global Edit changed: those that differ from
+/// `expected`, the document with only the explicit edits. This includes paths that follow a matching
+/// object, such as connector routes. Paths the edit creates have new IDs on each replay and are not
+/// listed.
 fn global_edit_paths(before: &Document, expected: &Document, doc: &Document, explicit_paths: &HashSet<NodeId>) -> PeerPaths {
     let mut paths = BTreeMap::new();
     before.walk(|node| {
-        if node.path_data().is_some() && !explicit_paths.contains(&node.id) {
-            let actual = doc.node(node.id).and_then(Node::path_data);
-            if expected.node(node.id).and_then(Node::path_data) != actual {
-                paths.insert(node.id, actual.map(source_path_data));
-            }
+        if node.path_data().is_some()
+            && !explicit_paths.contains(&node.id)
+            && let Some(actual) = doc.node(node.id).and_then(Node::path_data)
+            && expected.node(node.id).and_then(Node::path_data) != Some(actual)
+        {
+            paths.insert(node.id, source_path_data(actual));
         }
     });
     paths
@@ -1220,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_svg_edit_rejects_a_global_edit_that_removes_a_peer_path() {
+    fn recorded_svg_edit_rejects_a_replay_after_a_matching_group_loses_a_path() {
         let mut session = editing_session();
         // Each group holds a frame and a line inside it, so removing the line keeps the group's bounds.
         let mut add_group = |y: i32| {
@@ -1244,7 +1245,8 @@ mod tests {
         let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
         session.execute("edit.undo", &json!({})).unwrap();
 
-        // The model group loses its line while Global Edit stays on, so the groups no longer match.
+        // The model group loses its line while Global Edit stays on. Replay must neither delete the
+        // matching group's line nor leave its frame different from the recording.
         session.execute("select.none", &json!({})).unwrap();
         session.execute("edit.clear", &json!({"ids":[line["id"]]})).unwrap();
         assert!(session.doc().unwrap().global_edit.is_some());
