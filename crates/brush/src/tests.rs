@@ -1004,6 +1004,94 @@ fn pattern_symbol_tiles_are_resolved_before_straight_and_bent_strokes() {
 }
 
 #[test]
+fn pattern_symbols_use_mounted_brush_resources() {
+    use vectorcraft_doc::placed_document::{PageBox, prime};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, Symbol};
+
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut host = Document::new(100.0, 100.0);
+    let mut source = host.clone();
+    let art = rect_art(20.0, 8.0);
+    source.symbols.push(Symbol { name: "Tile".into(), art: std::sync::Arc::new(art.clone()), dynamic: false });
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Tile".into(), xf: Affine::IDENTITY });
+    let brush = Brush {
+        name: "Pattern".into(),
+        kind: BrushKind::Pattern(PatternBrush {
+            side: rect_art(20.0, 4.0),
+            start: Some(instance.clone()),
+            end: Some(instance),
+            ..Default::default()
+        }),
+    };
+    store(&mut source, &[brush]);
+    let placement = PlacedDocument {
+        link: LinkInfo::new("mounted-pattern.vectorcraft"),
+        key: "pattern-source".into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![4, 2]);
+    prime(&placement, blob.bytes.clone(), (source, Node::group(NodeId(0), vec![]), frame));
+    host.images.insert(placement.key.clone(), blob);
+    scope_placed_brushes(&mut host);
+    host.mount_placed_resources([placement.clone()]);
+    let mut s = stroke(1.0);
+    s.brush = Some("Pattern".into());
+    s.brush_placement = Some(std::sync::Arc::from(placement.key.as_str()));
+    let mounted = BrushLookup::default().stroke(&host, &s).unwrap();
+    let plain = Brush {
+        name: "Pattern".into(),
+        kind: BrushKind::Pattern(PatternBrush { side: rect_art(20.0, 4.0), start: Some(art.clone()), end: Some(art), ..Default::default() }),
+    };
+    let path = line(0.0, 0.0, 120.0, 0.0);
+    let expected = stroke_pieces(&host, &plain, &path, &stroke(1.0));
+    let bounds_of = |pieces: &[Node]| pieces.iter().map(Node::geometric_bounds).collect::<Vec<_>>();
+    assert!(!expected.is_empty());
+    assert_eq!(bounds_of(&stroke_pieces(&host, &mounted, &path, &s)), bounds_of(&expected), "the brush references the mounted host namespace");
+    host.symbols.clear();
+    let missing = stroke_pieces(&host, &mounted, &path, &s);
+    let mut side_only = plain;
+    let BrushKind::Pattern(p) = &mut side_only.kind else { unreachable!() };
+    p.start = None;
+    p.end = None;
+    assert_eq!(missing, stroke_pieces(&host, &side_only, &path, &stroke(1.0)), "missing mounted symbols leave the side tiles");
+}
+
+#[test]
+fn pattern_symbol_groups_keep_visible_art_when_a_child_is_missing() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let art = rect_art(20.0, 8.0);
+    let instance = |name: &str| Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let mut hidden = instance("Missing");
+    hidden.visible = false;
+    let group = Node::group(NodeId(0), vec![art.clone(), hidden, instance("Missing")]);
+    doc.symbols.push(Symbol { name: "Group".into(), art: std::sync::Arc::new(group), dynamic: false });
+    let mut plain = pattern_brush(PatternFit::Stretch, false);
+    let mut linked = plain.clone();
+    let BrushKind::Pattern(p) = &mut plain.kind else { unreachable!() };
+    p.start = Some(art.clone());
+    p.outer_corner = Some(art);
+    let BrushKind::Pattern(p) = &mut linked.kind else { unreachable!() };
+    p.start = Some(instance("Group"));
+    p.outer_corner = Some(instance("Group"));
+    let mut path = line(0.0, 0.0, 60.0, 0.0);
+    path.line_to((60.0, -60.0));
+    let expected = stroke_pieces(&doc, &plain, &path, &stroke(1.0));
+    let actual = stroke_pieces(&doc, &linked, &path, &stroke(1.0));
+    assert!(!expected.is_empty());
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(&expected) {
+        assert_eq!(a.geometric_bounds(), b.geometric_bounds());
+    }
+}
+
+#[test]
 fn pattern_symbol_corners_keep_their_stamped_art_bounds() {
     use vectorcraft_doc::Symbol;
 

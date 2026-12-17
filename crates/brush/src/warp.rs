@@ -367,6 +367,9 @@ pub(crate) fn resolve_pattern<'a>(pb: &'a PatternBrush, doc: &Document, budget: 
         if !has_symbol(art) {
             return Some(art.clone());
         }
+        if !art.visible || art.opacity <= 0.0 {
+            return None;
+        }
         let art = resolve_tile(art, doc, budget, &mut Vec::new())?;
         // Start and end tiles bend. A tile with no bendable paths must not
         // reserve space. Corners are stamped and may contain other art.
@@ -384,6 +387,11 @@ pub(crate) fn resolve_pattern<'a>(pb: &'a PatternBrush, doc: &Document, budget: 
 /// used for brush art elsewhere. Keep each instance's group appearance and
 /// linked mask around the placed definition.
 fn resolve_tile(n: &Node, doc: &Document, budget: &mut BrushSymbolBudget<'_>, stack: &mut Vec<String>) -> Option<Node> {
+    // Hidden artwork cannot contribute to the tile. In particular, a hidden
+    // missing instance must not make its visible siblings unavailable.
+    if !n.visible || n.opacity <= 0.0 {
+        return Some(n.clone());
+    }
     let mut out = n.clone();
     if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
         if stack.len() >= budget.depth_limit || stack.contains(symbol) {
@@ -419,9 +427,26 @@ fn resolve_tile(n: &Node, doc: &Document, budget: &mut BrushSymbolBudget<'_>, st
         let art = resolve_tile(&art, doc, budget, stack);
         stack.pop();
         out.kind = NodeKind::Group { children: vec![Arc::new(art?)], clip: false };
-    } else if let Some(children) = out.children_mut() {
-        for child in children {
-            *child = Arc::new(resolve_tile(child, doc, budget, stack)?);
+    } else {
+        // Ordinary groups and layers can retain their drawable siblings when
+        // a linked child is unavailable. Preserve clipping and other compound
+        // structure atomically so a missing mask cannot expose artwork.
+        let independent = matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. });
+        if let Some(children) = out.children_mut() {
+            if independent {
+                *children = children
+                    .iter()
+                    .filter(|child| child.visible && child.opacity > 0.0)
+                    .filter_map(|child| resolve_tile(child, doc, budget, stack).map(Arc::new))
+                    .collect();
+                if children.is_empty() {
+                    return None;
+                }
+            } else {
+                for child in children {
+                    *child = Arc::new(resolve_tile(child, doc, budget, stack)?);
+                }
+            }
         }
     }
     if let Some(mask) = n.extras().mask.as_ref().filter(|m| m.linked) {

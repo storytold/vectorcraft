@@ -1493,7 +1493,7 @@ fn stroke_pieces_at(
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed()),
         BrushKind::Pattern(p) => {
-            let resolved = warp::resolve_pattern(p, owner, budget);
+            let resolved = warp::resolve_pattern(p, doc, budget);
             warp::pattern(&resolved, bp, w, stroke, origin)
         }
     };
