@@ -41,7 +41,8 @@ pub enum PathMode {
     NodesAndSegments,
 }
 
-/// The smallest gap, in points, with Fixed Segment Gap on.
+/// The smallest gap, in points, when the gap is the distance between ZigZag or Waves guide centers
+/// ([`RepeaterPath::uses_fixed_segment_gap`]).
 pub const MIN_FIXED_SEGMENT_GAP: f64 = 0.001;
 
 /// Options shared by the path geometries. Distances are points in the Repeater's frame.
@@ -92,12 +93,19 @@ impl RepeaterPath {
         *self == Self::default()
     }
 
-    pub fn valid(&self) -> bool {
+    /// Whether `gap` is the distance between guide centers in `geometry`: Fixed Segment Gap on in
+    /// ZigZag or Waves with no fixed segment count. The gap is then at least [`MIN_FIXED_SEGMENT_GAP`].
+    pub fn uses_fixed_segment_gap(&self, geometry: RepeaterGeometry) -> bool {
+        self.fixed_segment_gap && self.fixed_segments == 0 && matches!(geometry, RepeaterGeometry::ZigZag | RepeaterGeometry::Waves)
+    }
+
+    /// Whether every option is a value `geometry` takes.
+    pub fn valid(&self, geometry: RepeaterGeometry) -> bool {
         (-1e6..=1e6).contains(&self.shift)
             && (0.0..=1000.0).contains(&self.scaling)
             && (0.001..=1e6).contains(&self.spacing)
             && (0.0..=1e6).contains(&self.gap)
-            && (!self.fixed_segment_gap || self.gap >= MIN_FIXED_SEGMENT_GAP)
+            && (!self.uses_fixed_segment_gap(geometry) || self.gap >= MIN_FIXED_SEGMENT_GAP)
             && (0.0..=1e6).contains(&self.amplitude)
             && (0.1..=256.0).contains(&self.frequency)
             && self.fixed_count <= 10_000
@@ -249,5 +257,17 @@ mod tests {
         .unwrap();
         assert_eq!(accepted, 100);
         assert_eq!(crate::repeater_path::SAMPLED_PLACEMENTS.with(|n| n.get()), 100, "no placement is sampled past the last accepted one");
+    }
+
+    #[test]
+    fn a_zero_gap_is_refused_only_where_it_spaces_guide_centers() {
+        let flagged = RepeaterPath { fixed_segment_gap: true, gap: 0.0, ..RepeaterPath::default() };
+        for geometry in [RepeaterGeometry::ZigZag, RepeaterGeometry::Waves] {
+            assert!(!flagged.valid(geometry), "{geometry:?}");
+            assert!(RepeaterPath { fixed_segments: 3, ..flagged.clone() }.valid(geometry), "{geometry:?} with a fixed count");
+        }
+        for geometry in [RepeaterGeometry::Grid, RepeaterGeometry::AlongPath, RepeaterGeometry::OffsetPath] {
+            assert!(flagged.valid(geometry), "{geometry:?}");
+        }
     }
 }

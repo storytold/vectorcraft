@@ -116,22 +116,18 @@ fn show_path_options(ui: &mut Ui, layout: &str, options: &Value, lengths: Length
         });
     }
     let along = layout == "alongPath";
+    let fixed_gap = wave && options["fixedSegmentGap"] == true && value("fixedSegments") == 0.0;
     let distance_fields = [
         ("shift", tl!("Shift:"), mode == "distance", -1e6..=1e6),
         ("spacing", tl!("Spacing:"), mode == "distance" && value("fixedCount") == 0.0, 0.001..=1e6),
-        ("gap", tl!("Gap:"), !along, if options["fixedSegmentGap"] == true { MIN_FIXED_SEGMENT_GAP..=1e6 } else { 0.0..=1e6 }),
+        ("gap", tl!("Gap:"), !along, if fixed_gap { MIN_FIXED_SEGMENT_GAP..=1e6 } else { 0.0..=1e6 }),
         ("amplitude", tl!("Amplitude:"), wave, 0.0..=1e6),
     ];
-    // A Gap typed in the same pass as a Fixed Segment Gap click is committed first.
-    let mut typed_gap = None;
     for (key, heading, show, range) in distance_fields {
         if show {
             row(ui, heading, |ui, name| {
                 let out = NumberField::length(name.to_owned(), Bind::given(Some(value(key))), lengths).range(range.clone()).show(ui);
                 if let Some(v) = out.events.committed().copied().flatten() {
-                    if key == "gap" {
-                        typed_gap = Some(v);
-                    }
                     edit(json!({ key: v }));
                 }
             });
@@ -170,14 +166,9 @@ fn show_path_options(ui: &mut Ui, layout: &str, options: &Value, lengths: Length
     ] {
         if show {
             let check = Checkbox::new(Bind::given(options[key] == true)).label(heading).id_salt(key).show(ui);
+            // `object.repeater.options` raises a zero gap when Fixed Segment Gap makes it the distance between guide centers.
             if let Some(&on) = check.events.committed() {
-                // A fixed segment gap needs a positive gap, so turning it on raises a zero gap with it.
-                let current = typed_gap.unwrap_or_else(|| value("gap"));
-                let gap = (key == "fixedSegmentGap" && on && current < MIN_FIXED_SEGMENT_GAP).then_some(MIN_FIXED_SEGMENT_GAP);
-                edit(match gap {
-                    Some(gap) => json!({ key: on, "gap": gap }),
-                    None => json!({ key: on }),
-                });
+                edit(json!({ key: on }));
             }
         }
     }
@@ -484,6 +475,26 @@ mod tests {
         panel.click("Fixed Segment Gap");
         let path = option(&panel, "pathOptions");
         assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(7.0)));
+    }
+
+    #[test]
+    fn fixed_segment_gap_keeps_a_zero_gap_while_a_fixed_count_sets_the_spacing() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "waves", "pathOptions": {"fixedSegments": 3, "gap": 0}})).unwrap();
+        panel.frame();
+        panel.click("Fixed Segment Gap");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(0.0)));
+    }
+
+    #[test]
+    fn offset_path_takes_a_zero_gap_with_fixed_segment_gap_left_on() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "offsetPath", "pathOptions": {"fixedSegmentGap": true, "gap": 5}})).unwrap();
+        panel.frame();
+        panel.type_into("Gap", "0");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(0.0)));
     }
 
     #[test]

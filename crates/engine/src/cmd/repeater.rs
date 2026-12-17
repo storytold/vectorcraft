@@ -15,7 +15,7 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::repeater::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGrid, RepeaterPath};
+use vectorcraft_doc::repeater::{BACKDROP_SIDE, BackdropMode, BackdropSample, MIN_FIXED_SEGMENT_GAP, RepeaterGrid, RepeaterPath};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
 
 use super::textwrap::WrapRefreshBudget;
@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Options",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?: deg clockwise, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; pathOptions accepts partial updates; no undo step when nothing changes → {changed: count}",
+            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?: deg clockwise, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; pathOptions accepts partial updates; a change of geometry, fixedSegments or fixedSegmentGap that makes gap the distance between ZigZag or Waves guide centers raises a stored gap below 0.001 to 0.001 unless pathOptions gives gap; no undo step when nothing changes → {changed: count}",
             has_doc,
             options
         ),
@@ -96,8 +96,10 @@ fn apply_path_options(p: &Value, grid: &mut RepeaterGrid, cmd: &str) -> Result<(
     if let Some(v) = super::given(p, "geometry") {
         grid.geometry = serde_json::from_value(v.clone()).map_err(|err| bad(cmd, format!("geometry: {err}")))?;
     }
+    let mut gap_given = false;
     if let Some(v) = super::given(p, "pathOptions") {
         let changes = v.as_object().ok_or_else(|| bad(cmd, "pathOptions must be an object"))?;
+        gap_given = changes.contains_key("gap");
         let Value::Object(mut current) = json!(grid.path_options) else {
             return Err(bad(cmd, "invalid stored path options"));
         };
@@ -106,10 +108,16 @@ fn apply_path_options(p: &Value, grid: &mut RepeaterGrid, cmd: &str) -> Result<(
             *saved = value.clone();
         }
         let path: RepeaterPath = serde_json::from_value(Value::Object(current)).map_err(|err| bad(cmd, format!("pathOptions: {err}")))?;
-        if !path.valid() {
-            return Err(bad(cmd, "path options are out of range"));
-        }
         *grid.path_options = path;
+    }
+    // A layout, count or flag change that makes the gap the distance between guide centers raises a
+    // smaller stored gap to the minimum. A gap given in the same call must already be in range.
+    let path = &mut grid.path_options;
+    if !gap_given && path.uses_fixed_segment_gap(grid.geometry) && path.gap < MIN_FIXED_SEGMENT_GAP {
+        path.gap = MIN_FIXED_SEGMENT_GAP;
+    }
+    if !path.valid(grid.geometry) {
+        return Err(bad(cmd, "path options are out of range"));
     }
     Ok(())
 }

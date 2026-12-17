@@ -153,7 +153,7 @@ impl RepeaterGrid {
             && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_y)
             && (0.0..=1000.0).contains(&self.content)
             && self.backdrop.valid()
-            && self.path_options.valid()
+            && self.path_options.valid(self.geometry)
             && self.guide_art_angle.is_finite()
     }
 
@@ -205,11 +205,11 @@ impl RepeaterGrid {
         let relative = self.guide_art_angle - self.angle;
         self.guide_art_angle = (angle + if reflected { -relative } else { relative }).rem_euclid(360.0);
         if self.geometry != RepeaterGeometry::Grid {
+            let min_gap = if self.path_options.uses_fixed_segment_gap(self.geometry) { MIN_FIXED_SEGMENT_GAP } else { 0.0 };
             let p = &mut self.path_options;
             p.spacing = (p.spacing * sx).clamp(0.001, 1e6);
             p.shift = (p.shift * sx).clamp(-1e6, 1e6);
             p.amplitude = (p.amplitude * sy).clamp(0.0, 1e6);
-            let min_gap = if p.fixed_segment_gap { MIN_FIXED_SEGMENT_GAP } else { 0.0 };
             p.gap = (p.gap * sy).clamp(min_gap, 1e6);
         }
         // The across axis sets the angle, so a reflection reverses the remaining down axis.

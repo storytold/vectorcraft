@@ -10340,8 +10340,11 @@ The optional `pathOptions` object updates individual fields and leaves the other
   `fixedSegments` for ZigZag and Waves fit that many guides across the region, up to 1024.
   When the count is nonzero it sets the spacing, and `gap` is not used. `fixedSegmentGap` is a flag
   (false by default). With it on and `fixedSegments` at 0, `gap` is the distance between ZigZag and
-  Waves guide centers and must be at least 0.001 points. Otherwise the distance between guide
-  centers is the scaled height of the copies plus `gap`.
+  Waves guide centers and must be at least 0.001 points. With an automatic count in Offset Path,
+  or in ZigZag and Waves with `fixedSegmentGap` off, the distance between guide centers is the
+  scaled height of the copies plus `gap`, and a `gap` of 0 is allowed. A change of `geometry`,
+  `fixedSegments` or `fixedSegmentGap` that makes `gap` the distance between ZigZag or Waves guide
+  centers raises a smaller stored `gap` to 0.001, unless the same call gives `gap`.
 - `amplitude` gives the ZigZag or Wave height from its center in points. `frequency` is
   the number of cycles across the region. The defaults are 10 points and 3 cycles.
 

@@ -427,6 +427,26 @@ fn invalid_path_options_leave_the_layout_and_history_unchanged() {
 }
 
 #[test]
+fn the_fixed_segment_gap_minimum_applies_only_where_the_gap_spaces_guide_centers() {
+    let mut s = session();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let mut options = |p: Value| s.execute("object.repeater.options", &p).map(|_| ());
+    // Waves with Fixed Segment Gap and no fixed count: the gap is the distance between guide centers.
+    options(json!({"geometry": "waves", "pathOptions": {"fixedSegmentGap": true, "gap": 1}})).unwrap();
+    assert!(options(json!({"pathOptions": {"gap": 0}})).is_err());
+    // A fixed count sets the spacing, and Offset Path does not read the flag, so both take a zero gap.
+    options(json!({"pathOptions": {"fixedSegments": 3, "gap": 0}})).unwrap();
+    options(json!({"geometry": "offsetPath", "pathOptions": {"fixedSegments": 0}})).unwrap();
+    options(json!({"pathOptions": {"gap": 0}})).unwrap();
+    let path = info(&mut s)["pathOptions"].clone();
+    assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(0.0)));
+    // Back in Waves the stored gap spaces guide centers again and is raised to the minimum.
+    s.execute("object.repeater.options", &json!({"geometry": "waves"})).unwrap();
+    assert_eq!(info(&mut s)["pathOptions"]["gap"], json!(vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP));
+}
+
+#[test]
 fn release_gives_back_the_shapes_and_the_boundary() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);
