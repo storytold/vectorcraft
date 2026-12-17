@@ -710,7 +710,7 @@ mod win {
             PDF => &["Portable Document Format", "application/pdf"],
             EPS => &["Encapsulated PostScript", "application/postscript"],
             PNG => &["PNG"],
-            mime if mime == VECTORCRAFT_CLIP.mime => &[VECTORCRAFT_CLIP.windows],
+            mime if mime == VECTORCRAFT_CLIP.mime => std::slice::from_ref(&VECTORCRAFT_CLIP.windows),
             mime if mime == CRAFT_OBJECTS.mime => &[CRAFT_OBJECTS.windows],
             _ => &[],
         };
