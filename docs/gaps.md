@@ -351,7 +351,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G8 Hardening at scale
 
-- A small pinned public PDF set exercises clipping, embedded-font outlines, numbered pages, and a
+- **Done (#11934):** A small pinned public PDF set exercises clipping, embedded-font outlines, numbered pages, and a
   vector diagram through the app's headless import path. Fetch and run it using the
   [PDF import corpus instructions](development.md#pdf-import-corpus).
 
