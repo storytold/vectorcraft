@@ -183,7 +183,7 @@ impl Writer<'_> {
         let opaque = n.colorize_opaque();
         let key = self.colorized_key(im, color, opaque);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let href = if let Some(href) = self.colorized_hrefs.get(&key) {
+        let (href, bilevel) = if let Some(href) = self.colorized_hrefs.get(&key) {
             href.clone()
         } else {
             // An opaque image's darkness and its own alpha; another image's coverage, its alpha.
@@ -200,6 +200,9 @@ impl Writer<'_> {
                 self.warn(UNDECODED);
                 return;
             }
+            // An opaque one is an image in one ink, not a mask: smoothed, as PDF export lets
+            // viewers smooth it.
+            let bilevel = !opaque && vectorcraft_doc::bilevel_coverage(coverage.iter().copied());
             let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
             let mut tints = [None; 256];
             for (i, alpha) in coverage.into_iter().enumerate() {
@@ -226,8 +229,8 @@ impl Writer<'_> {
                 return;
             };
             let href = self.blob_href(&ImageBlob::png(png));
-            self.colorized_hrefs.insert(key.clone(), href.clone());
-            href
+            self.colorized_hrefs.insert(key.clone(), (href.clone(), bilevel));
+            (href, bilevel)
         };
         vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         if let Some(observe) = self.observe_image {
@@ -258,20 +261,28 @@ impl Writer<'_> {
         };
         let id = self.id_attr(n);
         let transform = self.matrix(self.xf * im.xf);
-        let outer = self.attrs(&css::transparency(n));
-        let sampling = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
+        // The node's own Pixelated setting is written as it is. A black-and-white one (a 1-bit
+        // image mask) keeps hard pixels too, as the renderer and PDF export draw it
+        // ([`css::hard_pixels`]).
+        let pixelated = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
+        let hard = if bilevel && pixelated.is_empty() { css::hard_pixels(self.tiny()) } else { vec![] };
         self.note_color(&color, swatch);
         if self.tiny() || opaque {
+            let mut props = css::transparency(n);
+            props.extend(hard);
+            let outer = self.attrs(&props);
             if let Some(shared) = shared {
-                self.line(&format!("<use{id} transform=\"{transform}\"{outer}{sampling} xlink:href=\"#{shared}\"/>"));
+                self.line(&format!("<use{id} transform=\"{transform}\"{outer}{pixelated} xlink:href=\"#{shared}\"/>"));
             } else {
                 self.line(&format!(
-                    "<image{id} width=\"{}\" height=\"{}\" transform=\"{transform}\" preserveAspectRatio=\"none\"{outer}{sampling} xlink:href=\"{}\"/>",
+                    "<image{id} width=\"{}\" height=\"{}\" transform=\"{transform}\" preserveAspectRatio=\"none\"{outer}{pixelated} xlink:href=\"{}\"/>",
                     im.width, im.height, xml_escape(&href)
                 ));
             }
             return;
         }
+        let outer = self.attrs(&css::transparency(n));
+        let sampling = format!("{}{pixelated}", self.attrs(&hard));
         let mask = self.fresh_id("colorize-mask");
         let size = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
         let b = (self.xf * im.xf).transform_rect_bbox(size).inflate(1.0, 1.0);
@@ -591,23 +602,30 @@ impl Writer<'_> {
     }
 
     /// How stroke `st` is written (`bp`: the shape in document space, built on first use from
-    /// `paths`): its brush art, or a plain stroke or filled outlines matching the canvas.
-    pub(super) fn stroke_plan(&mut self, st: &StrokeLayer, original: &StrokeLayer, bp: &mut Option<BezPath>, paths: &[&PathData]) -> StrokePlan {
+    /// `paths`, with fill rule `rule`): its brush art, or a plain stroke or filled outlines matching the canvas.
+    pub(super) fn stroke_plan(
+        &mut self,
+        st: &StrokeLayer,
+        original: &StrokeLayer,
+        bp: &mut Option<BezPath>,
+        paths: &[&PathData],
+        rule: FillRule,
+    ) -> StrokePlan {
         // A plain stroke needs its shape only when the outlines leave out the inner lobes of tight
         // turns, which a plain stroke would paint.
         if stroke::is_plain(st) && !stroke::trims_inner_lobes() {
-            return StrokePlan::Written { stroke: stroke::for_writer(&BezPath::new(), st), placed: None };
+            return StrokePlan::Written { stroke: stroke::for_writer(&BezPath::new(), rule, st), placed: None };
         }
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
             Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
-            None => self.outline_plan(st, original, bp),
+            None => self.outline_plan(st, original, bp, rule),
         }
     }
 
-    fn outline_plan(&mut self, st: &StrokeLayer, original: &StrokeLayer, bp: &BezPath) -> StrokePlan {
+    fn outline_plan(&mut self, st: &StrokeLayer, original: &StrokeLayer, bp: &BezPath, rule: FillRule) -> StrokePlan {
         // Place the centerline before testing for lobes. Map outlines back for paint and clips.
         let xf = self.stroke_plan_xf();
         let inline = self.stroke_space == StrokeSpace::Inline;
@@ -616,17 +634,23 @@ impl Writer<'_> {
                 if stroke::loses_inner_lobe(bp, st) || (xf.is_finite() && stroke::loses_inner_lobe(&(xf * bp), &self.placed_stroke(original, xf))) {
                     self.warn("Stroke trimming was skipped under a nearly flat transform.");
                 }
-                let written = stroke::with_trim_inner_lobes(false, || stroke::for_writer(bp, st));
+                let written = stroke::with_trim_inner_lobes(false, || stroke::for_writer(bp, rule, st));
                 return StrokePlan::Written { stroke: written, placed: None };
             }
             let placed = xf * bp;
             // The placed centerline determines which side each original profile width goes on.
             let placed_st = self.placed_stroke(original, xf);
             if stroke::loses_inner_lobe(&placed, &placed_st) || stroke::loses_inner_lobe(bp, st) {
-                let mut stroke = stroke::for_writer(&placed, &placed_st);
+                let mut stroke = stroke::for_writer(&placed, rule, &placed_st);
                 if inline && let WrittenShape::Stroke { width } = stroke.shape {
                     // A lobe can disappear after placement. Keep the placed outline.
-                    let outline = stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL);
+                    let outline = match stroke::written_region(&PathData::from_bezpath(&placed), rule, &placed_st) {
+                        Some(region) => {
+                            stroke.side = None;
+                            region.to_bezpath()
+                        }
+                        None => stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL),
+                    };
                     stroke.shape = WrittenShape::Fill(vec![outline]);
                 }
                 if let WrittenShape::Fill(outlines) = &mut stroke.shape {
@@ -638,7 +662,7 @@ impl Writer<'_> {
                 return StrokePlan::Written { stroke, placed: Some(placed) };
             }
         }
-        StrokePlan::Written { stroke: stroke::for_writer(bp, st), placed: None }
+        StrokePlan::Written { stroke: stroke::for_writer(bp, rule, st), placed: None }
     }
 
     /// The `clip-path` (inside) or `mask` (outside) attribute that keeps an aligned stroke on its

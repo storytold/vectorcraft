@@ -5,8 +5,20 @@ use super::limits::{DocError, FORMAT_VERSION, MAX_COORD, MAX_NEXT_ID};
 use super::units::{ColorMode, Unit};
 use super::{
     Arc, BTreeMap, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places, Point,
-    RasterEffectsSettings, Rect, Vec2,
+    RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
 };
+
+pub(super) fn read_svg_source_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<SvgSourceId>>, D::Error> {
+    // The writer keeps at most one assignment per live node. Bound the metadata separately so
+    // assignments for a full drawing, including hidden art, fit alongside the drawing itself.
+    crate::node::with_separate_node_budget(|| crate::node::counted_list(d).map(sorted_svg_source_ids))
+}
+
+fn sorted_svg_source_ids(mut ids: Vec<SvgSourceId>) -> Shared<Vec<SvgSourceId>> {
+    ids.sort_by_key(|entry| entry.node);
+    ids.dedup_by_key(|entry| entry.node);
+    ids.into()
+}
 
 /// Whether `n` holds the appearance that draws its members. Compound paths and compound shapes do.
 pub fn owns_members_appearance(n: &Node) -> bool {
@@ -75,6 +87,7 @@ impl Document {
             print_setup,
             assets,
             svg_scripts,
+            svg_source_ids,
             svg_filters,
             puppet,
             new_art,
@@ -159,6 +172,7 @@ impl Document {
             && *print_setup == other.print_setup
             && *assets == other.assets
             && *svg_scripts == other.svg_scripts
+            && *svg_source_ids == other.svg_source_ids
             && *svg_filters == other.svg_filters
             && match (puppet, &other.puppet) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -168,6 +182,28 @@ impl Document {
             && *dimensions == other.dimensions
             && *svg_size_in_points == other.svg_size_in_points
             && *connectors == other.connectors
+    }
+
+    /// The retained ID for this node while its name or custom ID still yields `base`.
+    pub fn svg_source_id(&self, node: NodeId, base: &str) -> Option<&str> {
+        let index = self.svg_source_ids.binary_search_by_key(&node, |entry| entry.node).ok()?;
+        self.svg_source_ids.get(index).filter(|entry| entry.base == base).map(|entry| entry.id.as_str())
+    }
+
+    /// Keeps SVG Source's current ID assignments with the document and its Undo snapshot.
+    pub fn retain_svg_source_ids(&mut self, ids: Vec<SvgSourceId>) {
+        self.svg_source_ids = sorted_svg_source_ids(ids);
+    }
+
+    /// Omits removed objects' assignments when writing the native document.
+    pub fn prune_svg_source_ids(&mut self) {
+        if self.svg_source_ids.is_empty() {
+            return;
+        }
+        let live = self.index_paths(self.svg_source_ids.iter().map(|entry| entry.node));
+        if live.len() != self.svg_source_ids.len() {
+            self.svg_source_ids.retain(|entry| live.contains_key(&entry.node));
+        }
     }
 
     /// Document Raster Effects Settings › Resolution in ppi, 1 to 2400 (72 when the stored value
@@ -275,6 +311,7 @@ impl Document {
             print_setup: None,
             assets: vec![],
             svg_scripts: vec![],
+            svg_source_ids: Default::default(),
             svg_filters: vec![],
             puppet: None,
             new_art: Default::default(),
@@ -1056,5 +1093,44 @@ impl Document {
             Some(NodeKind::Layer { color, .. }) => color.rgb(),
             _ => LAYER_COLORS[0].1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_source_id_budget_rejects_excess_entries_before_deduplication() {
+        let data = r#"[{"node":1,"base":"shape","id":"shape-2"},{"node":1,"base":"shape","id":"shape-3"}]"#;
+        let read = |limit| crate::node::with_node_budget(limit, || read_svg_source_ids(&mut serde_json::Deserializer::from_str(data)));
+        assert_eq!(read(2).unwrap().len(), 1);
+        assert!(read(1).is_err(), "duplicate metadata entries still count against the assignment limit");
+    }
+
+    #[test]
+    fn pruning_svg_source_ids_checks_deleted_assignments_together() {
+        let mut doc = Document::new(120., 100.);
+        let layer = doc.layers[0].id;
+        let path = craft_geom::shapes::rectangle(Rect::new(5., 5., 15., 15.));
+        let ids: Vec<_> = (0..8)
+            .map(|index| {
+                let id = doc.alloc_id();
+                doc.insert(Some(layer), index, Node::path(id, path.clone(), crate::Appearance::default_art())).unwrap();
+                id
+            })
+            .collect();
+        doc.retain_svg_source_ids(ids.iter().copied().map(|node| SvgSourceId { node, base: "path".into(), id: format!("path{}", node.0) }).collect());
+        doc.remove_many(&ids[1..]).unwrap();
+        assert!(doc.node(ids[0]).is_some());
+
+        let lookups = crate::id_index::path_lookups();
+        let walks = crate::id_index::tree_walks();
+        doc.prune_svg_source_ids();
+        assert_eq!(crate::id_index::path_lookups(), lookups, "pruning should not look up each retained ID separately");
+        assert_eq!(crate::id_index::tree_walks() - walks, 1);
+        let retained = format!("path{}", ids[0].0);
+        assert_eq!(doc.svg_source_id(ids[0], "path"), Some(retained.as_str()));
+        assert!(ids[1..].iter().all(|&id| doc.svg_source_id(id, "path").is_none()));
     }
 }
