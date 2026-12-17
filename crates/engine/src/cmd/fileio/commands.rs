@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Font Coverage",
             [],
             None,
-            "{characters, sequence?} returns mapped glyphs with zero-based artboard indices, missing characters and unsupported characters. Omit sequence to use the saved mapping or the artboard names.",
+            "{characters|characterSet, sequence?} returns mapped glyphs with zero-based artboard indices, missing characters and unsupported characters. characterSet names a built-in set (Basic Latin, Western European, Central European, Greek, Cyrillic or Digits) or a custom set saved with document.setFontSettings. Omit sequence to use the saved mapping or the artboard names.",
             has_doc,
             crate::font_export::coverage
         ),
@@ -39,6 +39,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{sequence?, baseline?, autoSpace?, margin?, features?: {weightMasters?, intermediateMasters?, glyphMetrics?, components?, baseAnchors?, markAnchors?, trueTypeBearings?}} checks every glyph artboard and returns {issues: [{character, index, message, detail}], weightError, componentError}. Issues cover open paths, artwork that is not a filled path, zero-width or zero-height contours, outlines that cross their artboard's edge, artwork that crosses an artboard it does not belong to, overlapping artboards, invalid artboard sizes, outlines TrueType cannot encode, component recipes that cannot be built, weight masters whose contours do not match, and weight masters left out of the comparison because they or their components have issues of their own. index is the zero-based artboard index. Omitted options use the saved font settings; without them the baseline is 800 units and the margin 50 units. Glyphs with glyphMetrics keep their source contours, as in export; with autoSpace on they keep their glyphMetrics advance and only their origin is fitted to the margin, and their outlines are checked against TrueType limits at their custom bearing. Glyphs that components build may have empty artboards, and their masters are compared as the components build them; a recipe that cannot be built is reported on its glyph and the other recipes are still built, while a component list that cannot be read stops every recipe, as in export. Components use the glyphMetrics advance of their sources, and glyphMetrics on a composed glyph are reported on that glyph. A combining mark anchor without a matching base anchor is reported on the mark. Composed glyphs whose components have glyphMetrics are listed as not compared and are not checked against TrueType limits. When nothing else stops export, the audit runs export's checks of component placement at the custom bearings, anchors, weight master anchors and glyph metrics, and reports their error. With more than 64 recipes, a recipe error that names no glyph stops the comparison of every composed glyph, and so do more than 64 failed builds. weightError holds an invalid weight master rule, and no master contours are compared while it is set. A spacing glyph whose weight master has no advance is reported on that glyph instead, and the other glyphs are still compared. componentError holds a component recipe, anchor or glyph metrics error that names no mapped glyph, and the recipes it affects are not compared.",
             has_doc,
             crate::font_audit::command
+        ),
+        cmd!(
+            query "document.fontCharacterSetCoverage",
+            "Character Set Coverage",
+            [],
+            None,
+            "{sequence?} returns {sets: [{name, custom, total, mapped, missing}]} for each built-in character set and then each saved custom set. total counts the set's distinct characters. Omit sequence to use the saved mapping or the artboard names.",
+            has_doc,
+            crate::font_export::set_coverage
+        ),
+        cmd!(
+            "document.addGlyphArtboards",
+            "Add Glyph Artboards",
+            [],
+            None,
+            "{characters|characterSet, autoSpace?} adds an artboard named by its U+ code for every supported character that no artboard maps, in one undo step, and returns {indices, unsupported}. Glyphs must be mapped by artboard name. Each artboard is sized and placed as document.addGlyphArtboard places one, clear of the others. Add at most 1,000 at a time. When no character is missing, indices is empty and the document does not change.",
+            has_doc,
+            crate::font_export::add_glyph_artboards
         ),
         cmd!(
             "document.addGlyphArtboard",
@@ -54,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Font Settings",
             [],
             None,
-            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts metadata for font names and credits, components, baseAnchors, markAnchors, ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. Omitting features or glyphMetrics clears the saved glyph metrics. Copy both glyphMetrics and trueTypeBearings to keep imported advances and placement. Component recipes and anchors accept Unicode escapes such as \\u{002B} for plus. A spacing glyph's first component must have a nonzero advance, including when it inherits a custom advance through nested recipes. When both a glyph and a weight master have positioning anchors, the roles, classes, and coordinates must match. Automatic spacing, or a custom left bearing on either glyph or on the first component it is composed from, defers the horizontal check until preview or export. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit advances for glyphs without custom metrics to their outlines plus a margin on each side (0 to 500 units, default 50).",
+            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, characterSets?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts metadata for font names and credits, components, baseAnchors, markAnchors, ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. Omitting features or glyphMetrics clears the saved glyph metrics. Copy both glyphMetrics and trueTypeBearings to keep imported advances and placement. Component recipes and anchors accept Unicode escapes such as \\u{002B} for plus. A spacing glyph's first component must have a nonzero advance, including when it inherits a custom advance through nested recipes. When both a glyph and a weight master have positioning anchors, the roles, classes, and coordinates must match. Automatic spacing, or a custom left bearing on either glyph or on the first component it is composed from, defers the horizontal check until preview or export. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit advances for glyphs without custom metrics to their outlines plus a margin on each side (0 to 500 units, default 50). characterSets maps up to 32 custom set names (1 to 64 characters, not a built-in set name) to 1 to 4,096 characters that can each have a glyph artboard (no spaces, line breaks or control characters); omitting it clears the saved sets.",
             has_doc,
             crate::font_export::save_settings
         ),
