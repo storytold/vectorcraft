@@ -836,6 +836,25 @@ fn an_opacity_close_to_the_current_one_is_set() {
 }
 
 #[test]
+fn xml_id_assignment_preserves_an_automatic_layer_name_until_it_changes() {
+    let (mut s, _, _) = doc();
+    let state = s.active_mut().unwrap();
+    assert_eq!(state.doc.layers[0].name.as_deref(), Some("Layer 1"));
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut state.doc).layers[0]).extras_mut().auto_layer_name = Some(1);
+    s.execute("prefs.set", &json!({"key": "identifyObjectsBy", "value": "xmlId"})).unwrap();
+    log(&mut s, "app.activeDocument.layers[0].name = 'Layer 1';");
+    let layer = &s.active().unwrap().doc.layers[0];
+    assert_eq!(layer.name.as_deref(), Some("Layer 1"));
+    assert!(layer.extras().auto_layer_name.is_none());
+    let before = undo_steps(&s);
+    log(&mut s, "app.activeDocument.layers[0].name = 'Layer 1';");
+    assert_eq!(undo_steps(&s), before);
+    assert!(!failure(&mut s, "app.activeDocument.layers[0].name = 'Other Name';").is_empty());
+    log(&mut s, "app.activeDocument.layers[0].name = 'Other_Name';");
+    assert_eq!(s.active().unwrap().doc.layers[0].name.as_deref(), Some("Other Name"));
+}
+
+#[test]
 fn assigning_an_automatic_layer_name_makes_it_authored() {
     let (mut s, _, _) = doc();
     let state = s.active_mut().unwrap();
