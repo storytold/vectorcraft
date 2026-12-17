@@ -1593,22 +1593,43 @@ mod tests {
         assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[one, on_arc(12)]), Some(0));
     }
 
-    /// The page's text objects that the PDF reader makes of `content`, a page's content stream in 12
-    /// point Helvetica (`/F`), 400 by 100 points.
+    /// The page's text objects that the PDF reader makes of `content`, a page's content stream in
+    /// the bundled Source Sans 3 (`/F`), embedded with its own widths, so that the reader lays the
+    /// type out in the same font whatever fonts are installed: 400 by 100 points.
     fn read_from_pdf(content: &str) -> Vec<Vec<Arc<Node>>> {
-        let stream = format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len());
+        let font = crate::import::tests_composite::FONT;
+        let face = vectorcraft_text::FontDb::global().find_postscript("SourceSans3-Regular").expect("the bundled font");
+        let widths: Vec<String> =
+            (32u8..=126).map(|c| (face.advance(face.glyph_for(char::from(c))) * 1000.0 / face.units_per_em()).to_string()).collect();
+        let stream = |dict: &str, data: &[u8]| {
+            let mut out = format!("<< /Length {} {dict} >>\nstream\n", data.len()).into_bytes();
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\nendstream");
+            out
+        };
         let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 100] /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>".to_owned(),
-            stream,
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 100] /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", content.as_bytes()),
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R \
+                 /FirstChar 32 /LastChar 126 /Widths [{}] >>",
+                widths.join(" ")
+            )
+            .into_bytes(),
+            b"<< /Type /FontDescriptor /FontName /SourceSans3-Regular /Flags 32 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 \
+              /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>"
+                .to_vec(),
+            stream("", font),
         ];
         let mut bytes = b"%PDF-1.4\n".to_vec();
         let mut offsets = vec![];
         for (k, o) in objects.iter().enumerate() {
             offsets.push(bytes.len());
-            bytes.extend(format!("{} 0 obj\n{o}\nendobj\n", k + 1).bytes());
+            bytes.extend(format!("{} 0 obj\n", k + 1).bytes());
+            bytes.extend_from_slice(o);
+            bytes.extend_from_slice(b"\nendobj\n");
         }
         let xref = bytes.len();
         bytes.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
