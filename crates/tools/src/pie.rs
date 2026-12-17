@@ -11,7 +11,7 @@ use craft_geom::{Affine, Point};
 use serde_json::json;
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, Selection};
 
-use crate::guides::ticks::{self, turn};
+use crate::angle_ticks::{Oval, turn};
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 
 /// A widget's center sits this far (screen px) outside the outline, on the line from the
@@ -77,19 +77,23 @@ impl Ellipse {
         self.xf * Point::new(self.w / 2.0, self.h / 2.0)
     }
 
-    /// The outline's point at pie angle `deg` (degrees counterclockwise from the right, as
-    /// `shapes::ellipse_pie` measures them), in the document. 360° gives the very point 0° does.
+    /// The ellipse in the document, with its pie angles (degrees counterclockwise from the right,
+    /// as `shapes::ellipse_pie` measures them).
+    fn oval(&self) -> Oval {
+        let (rx, ry) = self.radii();
+        let [a, b, c, d, _, _] = self.xf.as_coeffs();
+        Oval { center: self.center(), axes: Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::scale_non_uniform(rx, -ry) }
+    }
+
+    /// The outline's point at pie angle `deg`, in the document. 360° gives the very point 0° does.
     fn point_at(&self, deg: f64) -> Point {
-        let ((rx, ry), t) = (self.radii(), deg.rem_euclid(360.0).to_radians());
-        self.xf * Point::new(self.w / 2.0 + rx * t.cos(), self.h / 2.0 - ry * t.sin())
+        self.oval().point_at(deg)
     }
 
     /// The pie angle (0 to 360 degrees) whose outline point lies on the ray from the center
     /// toward `p` (0 when `p` is the center).
     fn angle_toward(&self, p: Point) -> f64 {
-        let ((rx, ry), q) = (self.radii(), self.xf.inverse() * p);
-        let a = (-(q.y - self.h / 2.0) / ry).atan2((q.x - self.w / 2.0) / rx).to_degrees();
-        if a.is_finite() { a.rem_euclid(360.0) + 0.0 } else { 0.0 }
+        self.oval().angle_toward(p)
     }
 
     /// The tick of this ellipse nearest the angle toward `p`, when their points on the outline lie
@@ -97,17 +101,12 @@ impl Ellipse {
     /// to the tick reaches the pie's other angle, `other`: a snap onto it makes a slice a whole
     /// ellipse, and one past it makes a thin slice almost a whole ellipse, or the reverse.
     fn snap_tick(&self, p: Point, tol: f64, other: f64) -> Option<f64> {
-        let here = self.angle_toward(p);
-        let tick = ticks::nearest(here);
-        let (to_tick, to_other) = (turn(here, tick), turn(here, other));
-        let reaches = to_other.abs() <= 1e-9 || (to_tick * to_other > 0.0 && to_other.abs() <= to_tick.abs() + 1e-9);
-        (tol > 0.0 && !reaches && self.point_at(tick).distance(self.point_at(here)) <= tol).then(|| tick.rem_euclid(360.0))
+        self.oval().snap(self.angle_toward(p), tol, &[other])
     }
 
-    /// The angle ticks, from 0° on: each lies just outside the outline on the ray from the center
-    /// through the outline's point at its angle.
+    /// The angle ticks, from 0° on, just outside the outline.
     fn ticks(&self, cx: &ToolContext) -> Vec<Overlay> {
-        ticks::ticks(cx, self.center(), |deg| self.point_at(deg))
+        self.oval().ticks(cx)
     }
 }
 

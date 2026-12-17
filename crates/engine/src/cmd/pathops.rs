@@ -12,7 +12,7 @@ use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
+use vectorcraft_doc::{AnchorRef, Appearance, Document, Effect, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selection_roots};
@@ -827,21 +827,24 @@ fn trim_param_reports_a_passed_on_lobe_fallback_once() {
 fn trim_param_joins_lobe_fallback_with_an_existing_warning() {
     use vectorcraft_render::effects::stroke::note_lobe_fallback;
 
-    let mut s = Session::new();
     let params = json!({"trimInnerStrokeLobes": true});
-    let result = with_trim_inner_lobes(false, || {
-        with_trim_param(&mut s, &params, "object.expand", |s| {
-            let outlined = with_trim_param(s, &json!({}), "object.path.outlineStroke", |_| {
-                assert!(trims_inner_lobes());
-                note_lobe_fallback();
-                Ok(json!({"ids": [1]}))
-            })?;
-            assert_eq!(outlined["warning"], json!(LOBE_FALLBACK_WARNING));
-            Ok(json!({"ids": [1], "warning": "Existing warning"}))
+    let expected = json!({"ids": [1], "warning": format!("Existing warning; {LOBE_FALLBACK_WARNING}")});
+    for forward_warning in [false, true] {
+        let mut s = Session::new();
+        let result = with_trim_inner_lobes(false, || {
+            with_trim_param(&mut s, &params, "object.expand", |s| {
+                let outlined = with_trim_param(s, &json!({}), "object.path.outlineStroke", |_| {
+                    assert!(trims_inner_lobes());
+                    note_lobe_fallback();
+                    Ok(json!({"ids": [1], "warning": "Existing warning"}))
+                })?;
+                assert_eq!(outlined, expected);
+                if forward_warning { Ok(outlined) } else { Ok(json!({"ids": [1], "warning": "Existing warning"})) }
+            })
         })
-    })
-    .unwrap();
-    assert_eq!(result, json!({"ids": [1], "warning": format!("Existing warning; {LOBE_FALLBACK_WARNING}")}));
+        .unwrap();
+        assert_eq!(result, expected);
+    }
 }
 
 /// Most neighboring shapes [`unite_in_runs`] unites in one sweep once the whole stack is too
@@ -1831,21 +1834,32 @@ pub(super) fn is_outline_too_complex(e: &EngineError) -> bool {
 }
 
 /// Leave out stroke rows at 0% opacity with no visible effects when retrying a failed outline.
-/// Keep the node unchanged if any effect of its own is visible, since that effect can take its
-/// extent or settings from the stroke rows.
+/// Keep the node unchanged when a visible effect can read the stroke rows or use their extent: an
+/// effect of the node's own, a plug-in effect on a visible row, or an Outline Stroke effect on a
+/// visible fill when leaving the rows out changes the stroke that effect outlines with.
 pub(super) fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node> {
-    if n.appearance.effects.iter().any(|e| e.visible) {
+    if n.appearance.effects.iter().any(|e| e.visible)
+        || n.appearance
+            .items
+            .iter()
+            .filter(|item| item.visible())
+            .any(|item| item.effects().iter().any(|e| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some()))
+    {
         return std::borrow::Cow::Borrowed(n);
     }
     let transparent =
         |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(st) if st.opacity <= 0.0 && !st.effects.iter().any(|e| e.visible));
-    if n.appearance.items.iter().any(transparent) {
-        let mut filtered = n.clone();
-        filtered.appearance.items.retain(|item| !transparent(item));
-        std::borrow::Cow::Owned(filtered)
-    } else {
-        std::borrow::Cow::Borrowed(n)
+    if !n.appearance.items.iter().any(transparent) {
+        return std::borrow::Cow::Borrowed(n);
     }
+    let mut filtered = n.clone();
+    filtered.appearance.items.retain(|item| !transparent(item));
+    let fill_outline = n.appearance.items.iter().any(|item| item.visible() && item.is_fill() && item.effects().iter().any(is_live_outline));
+    let outlined_with = |n: &Node| vectorcraft_render::effects::GeomContext::of(n).stroke.cloned();
+    if fill_outline && outlined_with(n) != outlined_with(&filtered) {
+        return std::borrow::Cow::Borrowed(n);
+    }
+    std::borrow::Cow::Owned(filtered)
 }
 
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
@@ -1906,6 +1920,11 @@ pub(crate) fn outlined_stroke(
     };
     n.appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }.into();
     Ok(Some(n))
+}
+
+/// Is `e` a visible live Outline Stroke effect?
+fn is_live_outline(e: &Effect) -> bool {
+    e.visible && e.id == "path.outlineStroke"
 }
 
 /// Path `source` with its visible strokes that have paint and positive width outlined in

@@ -257,6 +257,10 @@ pub struct Prefs {
     pub transform_tools_guides: bool,
     pub construction_guides: bool,
     pub construction_angles: String,
+    /// Angle Ticks for Type on a Path: with Smart Guides on, dragging a bracket of type on a
+    /// circle or an ellipse shows angle ticks around it and snaps the bracket to them. Off by
+    /// default.
+    pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
     pub spacing_guides: bool,
@@ -788,6 +792,7 @@ impl Default for Prefs {
             transform_tools_guides: true,
             construction_guides: true,
             construction_angles: s(vectorcraft_tools::guides::DEFAULT_CONSTRUCTION_ANGLES),
+            type_path_angle_ticks: false,
             anchor_path_labels: true,
             measurement_labels: true,
             spacing_guides: true,

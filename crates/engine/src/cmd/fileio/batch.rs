@@ -377,6 +377,10 @@ fn run_steps(
             let step = json!({ "command": command, "params": params, (RESTORED_SELECTION): true });
             resolved.push((step, groups));
         }
+        if crate::command_sets::svg_source_unchanged(&id, &v) {
+            results.push(v);
+            continue;
+        }
         let groups = if restores
             || matches!(id.as_str(), "select.add" | "select.toggle" | "select.remove" | "select.storedPath" | "select.recall" | "select.none")
         {

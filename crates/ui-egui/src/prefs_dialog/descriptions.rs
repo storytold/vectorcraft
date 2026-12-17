@@ -271,6 +271,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("constructionGuides", "While you draw, points snap to lines at the chosen Angles through the point the segment or shape starts from."),
     ("constructionAngles", "The set of angles the construction guides follow while Construction Guides is on."),
     (
+        "typePathAngleTicks",
+        "While you drag a bracket of type on a circle or an ellipse, shows a tick every 5 degrees around it and snaps the bracket to a nearby tick.",
+    ),
+    (
         "rotationAngleTicks",
         "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
     ),

@@ -296,6 +296,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
         ])
     ),
+    p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
