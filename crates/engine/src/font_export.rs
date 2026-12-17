@@ -2323,7 +2323,8 @@ mod tests {
         session.execute("document.setFontSettings", &json!({"family":"Saved","features":{"fontMetrics":metrics}}))?;
         let result = session.execute(command, &json!({"format":"ttf"}))?;
         assert!(result.get("warnings").is_none());
-        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+        let bytes =
+            result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
         let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
         assert_eq!((face.ascender(), face.descender(), face.line_gap()), (950, -250, 90));
         assert_eq!(face.glyph_index(' ').and_then(|id| face.glyph_hor_advance(id)), Some(420));
