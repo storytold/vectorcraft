@@ -692,10 +692,10 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         "rotate" | "scale" | "reflect" | "shear" | "selection" | "directSelection" | "groupSelection" => {
             let dialog = if vectorcraft_tools::catalog::is_selection_tool(tool) { "move" } else { tool };
             let id = format!("object.{dialog}");
+            not_under_home(app, &id)?;
             if let Some(c) = vectorcraft_engine::find_command(&id) {
                 (c.enabled)(&app.session)?;
             }
-            not_under_home(app, &id)?;
             crate::menus::invoke(app, &id, json!({}));
             Ok(json!({ "dialog": dialog }))
         }
@@ -770,10 +770,10 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         // Type › Type on a Path › Type on a Path Options… opens it.
         "typeOnPath" | "verticalTypeOnPath" => {
             let id = "type.pathOptions";
+            not_under_home(app, id)?;
             if let Some(c) = vectorcraft_engine::find_command(id) {
                 (c.enabled)(&app.session)?;
             }
-            not_under_home(app, id)?;
             app.session.execute(id, &json!({})).map_err(|e| e.to_string())?;
             crate::menus::invoke(app, id, json!({}));
             Ok(json!({ "dialog": "command" }))

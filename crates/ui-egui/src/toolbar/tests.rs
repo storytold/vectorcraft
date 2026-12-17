@@ -245,6 +245,12 @@ fn tool_options_refuse_while_home_covers_the_document() {
     }
     assert!(!app.any_dialog_open(), "no dialog opened under the Home screen");
     assert!(app.ui.home.is_some(), "the Home screen stays");
+    // With nothing selected, the Home screen is still the reason given, not the empty selection.
+    app.session.execute("select.none", &json!({})).unwrap();
+    for tool in ["rotate", "selection", "typeOnPath"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool} with nothing selected");
+    }
+    app.run("select.all", json!({})).unwrap();
     app.ui.home = None;
     assert_eq!(open_options(&mut app, "selection").unwrap()["dialog"], "move");
     assert!(app.any_dialog_open(), "on the document, Move opens");

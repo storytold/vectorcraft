@@ -75,6 +75,9 @@ fn home_over_a_document_holds_back_the_commands_that_act_on_it() {
         crate::dialogs::check_spelling::COMMAND,
         "plugin.dialog",
         "transparency.makeOpacityMask",
+        "ui.collectForExport",
+        "ui.symbolOptions",
+        "ui.newLayer",
     ];
     let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &json!({})).map(|(enabled, _)| enabled);
     for id in art {

@@ -20,7 +20,7 @@ struct LeftToLabels {
 }
 
 /// The optional artwork fallback for a Copy or Cut left to the labels of viewport `viewport` in this pass.
-/// A stored `None` still lets the plugin detect a label copy when Home blocks the fallback.
+/// A stored `None` (Home blocks the fallback) still lets the plugin detect a label copy, as `Some` does.
 fn waiting_id(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("copy-waits-for-labels", viewport))
 }
@@ -76,10 +76,7 @@ pub(crate) fn leave_to_labels(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(command) = command.filter(|_| selected && !WindowHost::of(ctx).typing() && ctx.plugin_opt::<CopyAfterLabels>().is_some()) else {
         return;
     };
-    let fallback = (!crate::menus::hidden_by_home(app, command)).then(|| {
-        app.drop_unwritten_formats();
-        LeftToLabels { id: command, given: active_selection(app) }
-    });
+    let fallback = (!crate::menus::hidden_by_home(app, command)).then(|| LeftToLabels { id: command, given: active_selection(app) });
     ctx.data_mut(|d| d.insert_temp(waiting_id(viewport), fallback));
 }
 
@@ -91,9 +88,12 @@ fn active_selection(app: &VectorcraftApp) -> Option<(u64, Selection)> {
 /// Run Copy or Cut `c`, which labels left to this pass, on the selection it was given. A selection
 /// made in the same frame after it (a Select All) comes back after it, without the objects a Cut
 /// removed and with the pieces it left of a path it split. With another document active by now,
-/// or none, it does not run. The text it copies goes out now, so it is not taken for a label's copy.
+/// or none, it does not run. The text it copies goes out now, so it is not taken for a label's copy. Only when it
+/// runs does it replace what an earlier Copy or Cut has not written yet; a Copy or Cut that does not run, or that the
+/// Home screen holds back, leaves that earlier copy to be written.
 fn run_after_labels(app: &mut VectorcraftApp, c: LeftToLabels) {
     let Some((doc, given)) = c.given else {
+        app.drop_unwritten_formats();
         crate::menus::invoke(app, c.id, json!({}));
         app.flush_clipboard_out();
         return;
@@ -107,6 +107,7 @@ fn run_after_labels(app: &mut VectorcraftApp, c: LeftToLabels) {
                 return;
             }
             let before = app.session.active().map(|st| st.doc.clone());
+            app.drop_unwritten_formats();
             crate::menus::invoke(app, c.id, json!({}));
             // The pieces a Cut left of a path it split are new objects: they join the later
             // selection when it held an object the Cut acted on.
@@ -122,7 +123,10 @@ fn run_after_labels(app: &mut VectorcraftApp, c: LeftToLabels) {
                 app.status(e.to_string());
             }
         }
-        _ => crate::menus::invoke(app, c.id, json!({})),
+        _ => {
+            app.drop_unwritten_formats();
+            crate::menus::invoke(app, c.id, json!({}));
+        }
     }
     app.flush_clipboard_out();
 }
@@ -151,7 +155,8 @@ impl egui::Plugin for CopyAfterLabels {
                 ctx.data_mut(|d| d.insert_temp(after_labels_id(), command));
                 ctx.request_repaint();
             }
-            None if after > before => crate::sysclip::editor_copy_published(ctx),
+            // The labels' text replaces what an earlier Copy or Cut has not written yet.
+            _ if after > before => crate::sysclip::editor_copy_published(ctx),
             _ => {}
         }
     }
