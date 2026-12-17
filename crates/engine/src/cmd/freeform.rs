@@ -6,7 +6,7 @@ use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
@@ -98,20 +98,35 @@ fn no_proxy_freeform(s: &Session, stroke: bool) -> &'static str {
     tool_no_points(s, stroke).unwrap_or(NOT_FREEFORM)
 }
 
+fn frame_freeform_source(doc: &Document, stroke: bool, mut rows: impl Iterator<Item = (NodeId, Option<usize>)>) -> Option<(Node, Option<usize>)> {
+    rows.find_map(|(id, item)| {
+        let frame = super::typepath::shape_of(doc.node(id)?)?;
+        matches!(frame.proxy_paint_only(stroke, item), Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Freeform).then_some((frame, item))
+    })
+}
+
 impl Session {
+    fn frame_freeform_proxy(&self, stroke: bool) -> Option<(Node, Option<usize>)> {
+        if self.tool_id() == "gradient" {
+            let (frame, item) = self.proxy_source(stroke)?;
+            return matches!(frame.proxy_paint_only(stroke, item), Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Freeform)
+                .then(|| (frame.into_owned(), item));
+        }
+        let st = self.active()?;
+        let params = json!({});
+        let ids = super::typepath::gradient_targets(self, &params).ok()?;
+        let item = super::typepath::item(self, &params, &ids, !stroke, "paint.freeform.get").ok()?;
+        frame_freeform_source(&st.doc, stroke, ids.into_iter().map(|id| (id, item)))
+    }
+
     /// The selected freeform point (`paint.freeform.selectPoint`), while the gradient it was
     /// selected on is still the one behind the active proxy or the displayed frame annotator.
     /// Callers check it against the point count (an undo can remove points).
     pub fn selected_freeform_point(&self) -> Option<usize> {
         let (i, owner) = self.freeform_point?;
-        let current = if let Some(st) = self.active().filter(|st| st.selection.is_type_paths() && self.painting_tool(!self.fill_active).is_none()) {
-            let item = super::typepath::item(self, &json!({}), &st.selection.objects, self.fill_active, "paint.freeform.selectPoint").ok()?;
-            let id = st.selection.objects.iter().find_map(|id| {
-                let frame = super::typepath::shape_of(st.doc.node(*id)?)?;
-                frame.proxy_freeform(!self.fill_active, item)?;
-                Some(*id)
-            })?;
-            StopOwner::type_path(self, id, item, self.fill_active)
+        let current = if self.active()?.selection.is_type_paths() && !self.tool_paints(!self.fill_active) {
+            let (frame, item) = self.frame_freeform_proxy(!self.fill_active)?;
+            StopOwner::type_path(self, frame.id, item, self.fill_active)
         } else {
             StopOwner::of(self)
         };
@@ -123,8 +138,16 @@ impl Session {
     /// [`Node::proxy_freeform`]). `None` while an object of a symbol instance is selected
     /// ([`vectorcraft_doc::Selection::symbol_part`]): its points are in the symbol's coordinates.
     pub fn proxy_freeform(&self, stroke: bool) -> Option<(Freeform, f64)> {
-        if self.active()?.selection.symbol_part.is_some() {
+        let sel = &self.active()?.selection;
+        if sel.symbol_part.is_some() {
             return None;
+        }
+        if sel.is_type_paths() {
+            if self.tool_paints(stroke) {
+                return None;
+            }
+            let (frame, item) = self.frame_freeform_proxy(stroke)?;
+            return frame.proxy_freeform(stroke, item);
         }
         let (n, item) = self.proxy_source(stroke)?;
         n.proxy_freeform(stroke, item)
@@ -142,7 +165,7 @@ impl Session {
 
 /// The owner of the requested paint kind and row, including the displayed or named frame.
 fn point_owner(s: &Session, p: &Value, cmd: &str, fill: bool) -> Result<StopOwner> {
-    let ids = super::typepath::targets(s, p)?;
+    let ids = super::typepath::gradient_targets(s, p)?;
     if let Some(v) = p.get("typePath") {
         let id = v.as_u64().map(NodeId).filter(|id| ids.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
         let item = super::typepath::item(s, p, &[id], fill, cmd)?;
@@ -150,15 +173,16 @@ fn point_owner(s: &Session, p: &Value, cmd: &str, fill: bool) -> Result<StopOwne
     }
     if !ids.is_empty() {
         let rows = super::typepath::row_items(s, p, &ids, fill, cmd)?;
-        let found = ids.iter().find_map(|id| {
-            let item = *rows.get(id)?;
-            let shape = super::typepath::shape_of(s.active()?.doc.node(*id)?)?;
-            shape.proxy_freeform(!fill, item)?;
-            Some((*id, item))
-        });
+        let found = if s.tool_id() == "gradient" && p.get("item").is_none() {
+            s.frame_freeform_proxy(!fill)
+        } else {
+            frame_freeform_source(&s.doc()?.doc, !fill, ids.iter().filter_map(|id| rows.get(id).map(|item| (*id, *item))))
+        };
         // A cleared paint still has an owner, so deselecting its point remains possible.
-        let (id, item) =
-            found.or_else(|| ids.first().and_then(|id| rows.get(id).copied().map(|item| (*id, item)))).ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
+        let (id, item) = found
+            .map(|(frame, item)| (frame.id, item))
+            .or_else(|| ids.first().and_then(|id| rows.get(id).copied().map(|item| (*id, item))))
+            .ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         return Ok(StopOwner::type_path(s, id, item, fill));
     }
     Ok(StopOwner::for_paint(s, fill, p.get("item").map(|v| v.as_u64().map(index))))
@@ -247,7 +271,7 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         let none = tool_no_points(s, kind).unwrap_or(NOT_FREEFORM);
         return Err(bad(cmd, format!("{none} (give ids, id or item to edit an object's)")));
     }
-    let mut type_paths = super::typepath::targets(s, p)?;
+    let mut type_paths = super::typepath::gradient_targets(s, p)?;
     if let Some(v) = p.get("typePath") {
         let id = v.as_u64().map(NodeId).filter(|id| type_paths.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
         type_paths = vec![id];

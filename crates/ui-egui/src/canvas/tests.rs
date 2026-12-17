@@ -3373,8 +3373,8 @@ fn an_interaction_stays_on_the_worker_that_drew_the_frame_shown() {
 /// that frame, here, in the frame of the press or the move: each shows the document's revision and
 /// queues nothing on the worker. When the frame shown drew effect rasters
 /// from before their objects moved, when a part drawn here would have differed from it, or when
-/// the part's share of the whole frame's time is over 8 ms, the next move renders on the worker,
-/// and the moves after the worker's frame are drawn here again. A frame of an older revision on
+/// the previous UI patch took over 8 ms, the next move renders on the worker, and the moves after
+/// the worker's frame are drawn here again. A frame of an older revision on
 /// its way does not hold a move back.
 #[test]
 fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
@@ -3423,7 +3423,13 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
         match case {
             "moved" => app.canvas.moved = true,
             "differs" => app.canvas.whole_frames = true,
-            _ => app.canvas.last_ms = 10_000.0,
+            _ => {
+                let previous = super::raster::TEST_RENDER_MS.replace(20.0);
+                drag(&mut app);
+                super::raster::TEST_RENDER_MS.set(previous);
+                assert_eq!(shown(&app), revision(&app), "the costly patch still draws its own move");
+                assert!(side.jobs.try_recv().is_err(), "the costly patch queues nothing on the worker");
+            }
         }
         drag(&mut app);
         assert!(shown(&app) < revision(&app), "{case}: the move is not drawn here");

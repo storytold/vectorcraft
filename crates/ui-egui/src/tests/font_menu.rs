@@ -51,24 +51,24 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
 /// Text the face cannot draw is shown as the generic sample, not as glyphs from another font.
 #[test]
 fn samples_show_the_text_in_the_family_or_a_generic_sample() {
-    // PLAN: assumed `craft::ui::testing::Fixture` (`new(|ui| ..)`, `settle()`, `texts() -> Vec<String>`) and
-    // `craft::ui::runtime::Env::of(ui)`; `ContentPainterCx::new(painter, env, ink)` is public (content.rs:43).
-    use craft::ui::primitives::ContentPainterCx;
-    use craft::ui::runtime::env::Env;
-    use craft::ui::style::SurfaceKind;
+    use craft::behavior::keyed;
+    use craft::ui::contract::ShowCollection as _;
+    use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
     use craft::ui::testing::Fixture;
+
     let mut fixture = Fixture::new(|ui| {
-        let env = Env::of(ui);
-        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
-        let at = ui.max_rect();
-        let (top, bottom) = (
-            egui::Rect::from_min_size(at.min, egui::vec2(160.0, 24.0)),
-            egui::Rect::from_min_size(at.min + egui::vec2(0.0, 40.0), egui::vec2(160.0, 24.0)),
-        );
-        // Japanese text in a Latin font, and the generic sample itself.
-        crate::font_menu::paint_family_sample(&cx, top, "Source Serif 4", "Regular", Some("雅楽"), false);
-        crate::font_menu::paint_family_sample(&cx, bottom, "Source Serif 4", "Regular", None, false);
+        let requests = [(0, Some("雅楽")), (1, None)];
+        let source = keyed(&requests, |(index, _)| *index);
+        List::<usize>::new("Example Font List").show_items(ui, &source, &mut |index, row| {
+            let text = requests.get(*index).and_then(|(_, text)| *text);
+            let text = crate::font_menu::covered_sample(row, "Source Serif 4", "Regular", text);
+            ListRow::new(format!("Row {index}")).thumb_aspect(ThumbSize::Medium, ThumbAspect::new(8, 1), move |cx, rect| {
+                crate::font_menu::paint_family_sample(cx, rect, "Source Serif 4", "Regular", text, false);
+            })
+        });
     });
+    let info = craft::host::AppInfo { id: "font-sample-test", name: "Font Sample Test", version: "1" };
+    fixture.host(std::sync::Arc::new(craft::host::Host::builder(info).jobs(std::sync::Arc::new(craft::host::InlineJobs)).build()));
     fixture.settle();
     let texts = fixture.texts();
     assert!(!texts.iter().any(|t| t.text == "雅楽"), "no glyphs from another font: {texts:?}");

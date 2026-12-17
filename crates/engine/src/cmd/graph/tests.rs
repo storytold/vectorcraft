@@ -471,6 +471,36 @@ fn design_art() -> (Session, NodeId, NodeId, NodeId, NodeId) {
     (s, id, copy.id, art[0], mark.id)
 }
 
+#[test]
+fn aligned_overprint_keeps_a_graph_designs_row_as_the_explicit_anchor() {
+    let (mut s, _, _, art, _) = design_art();
+    let original = s.doc().unwrap().doc.node(art).unwrap().appearance.clone();
+    let mut different = original.clone();
+    let blue = Paint::solid(vectorcraft_color::Color::rgb8(1, 2, 200));
+    assert_ne!(different.fill_at(Some(0)).unwrap().paint, blue, "the fixture's two rows must differ");
+    different.fill_at_mut(Some(0)).unwrap().paint = blue;
+    let make = |s: &mut Session, x| {
+        NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap())
+    };
+    let (a, b) = (make(&mut s, 600), make(&mut s, 620));
+    s.edit("Arrange appearance rows", |doc, _| {
+        doc.node_mut(a).unwrap().appearance = different.clone();
+        let mut both = original.clone();
+        both.items.insert(1, different.items[0].clone());
+        doc.node_mut(b).unwrap().appearance = both;
+        Ok(())
+    })
+    .unwrap();
+    let params = json!({"ids": [art.0, a.0, b.0], "item": 0, "aligned": true, "fill": true});
+    s.execute("object.setOverprint", &params).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(art).unwrap().appearance, original, "the graph design remains protected");
+    assert_eq!(doc.node(a).unwrap().appearance, different, "an unmatched row must remain unchanged");
+    let result = &doc.node(b).unwrap().appearance;
+    assert!(result.fill_at(Some(0)).unwrap().overprint, "the row matching the original anchor changes");
+    assert!(!result.fill_at(Some(1)).unwrap().overprint, "filtering graph art must not replace the row anchor");
+}
+
 /// `cmd` with `p` is refused as an edit of graph design art, and the document keeps its undo history.
 fn refused_on_design_art(s: &mut Session, cmd: &str, p: serde_json::Value) {
     let steps = s.doc().unwrap().history.undo.len();
