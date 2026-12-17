@@ -1486,6 +1486,41 @@ fn change_case_from_the_menu_keeps_the_changed_characters_selected() {
     assert_eq!(a, b, "nothing selected after Undo");
 }
 
+/// #8521: in threaded text, Type > Change Case keeps exactly the changed characters selected, when
+/// the case makes them wider and the characters after them flow into the next frame, and when it
+/// makes them narrower and characters flow back.
+#[test]
+fn change_case_from_the_menu_keeps_the_selection_while_threaded_text_flows() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("text.thread.create", json!({})).unwrap();
+    let plain = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    // "the quick brown fox jumps over the lazy dog and keeps ", in the first frame.
+    let word = 54;
+    assert!(plain(&app, a).len() > word);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": word}));
+    let held = plain(&app, a).len();
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert!(plain(&app, a).len() < held, "the capitals are wider: text flows into the second frame");
+    assert_eq!(plain(&app, a)[..word], story[..word].to_uppercase());
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(a), 0, word)));
+    let held = plain(&app, a).len();
+    invoke(&mut app, "type.changeCase", json!({"case": "lower"}));
+    assert!(plain(&app, a).len() > held, "the small letters are narrower: text flows back");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(a), 0, word)));
+    assert_eq!(plain(&app, a) + &plain(&app, b), story, "only the selected characters changed");
+}
+
 /// #8521: after Select All in a frame of threaded text, Type > Change Case changes every frame of
 /// the story, not only the frame the Type tool edits.
 #[test]

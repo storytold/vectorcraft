@@ -146,7 +146,7 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
                 p["id"] = json!(text.0);
                 p["start"] = json!(a.min(b));
                 p["end"] = json!(a.max(b));
-                case_selection = Some((text, a.min(b), a.max(b), text_len(app, text)));
+                case_selection = Some((text, a.min(b)));
             }
             Ok(_) => {}
             Err(e) => return app.status(e),
@@ -189,8 +189,8 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     app.placing.for_user = id.starts_with("edit.paste");
     let r = app.run(id, p);
     app.placing.for_user = false;
-    if let (Ok(_), Some(selected)) = (&r, case_selection) {
-        keep_case_selection(app, selected);
+    if let (Ok(done), Some(selected)) = (&r, case_selection) {
+        keep_case_selection(app, selected, done);
     }
     if let Err(e) = r {
         // The command runner records the status update for Use Profile Defaults.
@@ -202,23 +202,16 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     }
 }
 
-/// The length in bytes of the text object `id`'s text.
-fn text_len(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> Option<usize> {
-    match &app.session.active()?.doc.node(id)?.kind {
-        vectorcraft_doc::NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
-        _ => None,
-    }
-}
-
-/// After Change Case on the characters the Type tool selects (`text`, `start..end`, in a text
-/// `before` bytes long), the Type tool keeps those characters selected: a case can be longer or
-/// shorter in bytes (`ſ` upper case is `S`), so the end moves by the change in the text's length,
-/// and the anchor stays at the end of the selection it was at (#8521). It moves only the selection
-/// (`select`, from the anchor to the caret), so the tool still knows the text it edits and Undo
-/// leaves a caret, as after any change.
-fn keep_case_selection(app: &mut VectorcraftApp, (text, start, end, before): (vectorcraft_doc::NodeId, usize, usize, Option<usize>)) {
-    let (Some(before), Some(after)) = (before, text_len(app, text)) else { return };
-    let end = (end + after).saturating_sub(before).max(start);
+/// After Change Case on the characters the Type tool selects in `text`, from `start`, the Type tool
+/// keeps those characters selected, up to the `end` the command `done` gives: a case can be longer or
+/// shorter in bytes (`ſ` upper case is `S`), and in threaded text characters after the selection
+/// flow into or out of the frame, so the old end would cover other characters. The anchor stays at
+/// the end of the selection it was at (#8521). It moves only the selection (`select`, from the anchor
+/// to the caret), so the tool still knows the text it edits and Undo leaves a caret, as after any
+/// change.
+fn keep_case_selection(app: &mut VectorcraftApp, (text, start): (vectorcraft_doc::NodeId, usize), done: &Value) {
+    let Some(end) = done.get("end").and_then(Value::as_u64).and_then(|e| usize::try_from(e).ok()) else { return };
+    let end = end.max(start);
     let o = app.session.tool_options();
     if o.get("editing").and_then(Value::as_u64) != Some(text.0) {
         return;

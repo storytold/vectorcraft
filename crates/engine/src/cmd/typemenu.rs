@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end?} → {ids}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end?} → {ids, end?}",
             has_selection,
             change_case
         ),
@@ -268,7 +268,9 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = texts(s, p, C)?;
     // With `start`/`end` (the characters the Type tool selects) only those characters change; title
     // and sentence case still read the words and sentences around them, in the frames of its
-    // threaded story before this one too (#8521).
+    // threaded story before this one too (#8521). With a range the result's `end` is where the
+    // changed characters end now: a case can be longer or shorter in bytes (`ſ` upper case is `S`),
+    // and only those characters count, not the text a threaded story flows into or out of the frame.
     let mut before = String::new();
     let range = match super::typecmd::TextRange::parse(p, C)? {
         None => None,
@@ -284,17 +286,23 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
             Some(range.bytes(t))
         }
     };
+    // The first call reads `before`, which only sets the state.
+    let seeding = std::cell::Cell::new(true);
+    let grown = std::cell::Cell::new(0isize);
     edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st| {
+        let seed = seeding.replace(false);
         if !st.started {
             st.started = true;
             st.sentence = true;
         }
         let mut out = String::with_capacity(text.len());
         for (i, c) in text.char_indices() {
-            let changes = range.is_none_or(|(a, b)| (a..b).contains(&(start + i)));
+            let changes = !seed && range.is_none_or(|(a, b)| (a..b).contains(&(start + i)));
             let mut put = |cased: &mut dyn Iterator<Item = char>| {
                 if changes {
+                    let was = out.len();
                     out.extend(cased);
+                    grown.set(grown.get() + (out.len() - was) as isize - c.len_utf8() as isize);
                 } else {
                     out.push(c);
                 }
@@ -329,7 +337,11 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
         }
         out
     })?;
-    Ok(ids_json(&ids))
+    let mut out = ids_json(&ids);
+    if let Some((_, end)) = range {
+        out["end"] = json!(end.saturating_add_signed(grown.get()));
+    }
+    Ok(out)
 }
 
 // ---------- Smart Punctuation ----------

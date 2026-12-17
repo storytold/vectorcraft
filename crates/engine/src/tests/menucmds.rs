@@ -4076,8 +4076,9 @@ fn change_case_changes_only_the_selected_characters() {
     let mut s = session();
     let t = text(&mut s, "hello wORLD. again here");
     // "wORL": bytes 6 to 10.
-    s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 3})).unwrap();
+    let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 3})).unwrap();
     assert_eq!(plain(&s, t), "HELlo wORLD. again here");
+    assert_eq!(done["end"], json!(3), "where the changed characters end");
     s.execute("type.changeCase", &json!({"case": "lower", "id": t.0, "start": 6, "end": 10})).unwrap();
     assert_eq!(plain(&s, t), "HELlo worlD. again here");
     s.execute("type.changeCase", &json!({"case": "title", "id": t.0, "start": 7, "end": 18})).unwrap();
