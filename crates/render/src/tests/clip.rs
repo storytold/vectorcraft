@@ -49,6 +49,25 @@ fn drawn_bounds_keeps_a_clips_painted_text_background() {
     assert_eq!(crate::encode::drawn_bounds(&d.symbol_boxes(), &group), Some(bounds));
 }
 
+#[test]
+fn drawn_bounds_keeps_crop_marks_inside_an_outer_clip() {
+    let mut d = Document::new(200.0, 200.0);
+    let inner_bounds = Rect::new(60.0, 60.0, 140.0, 140.0);
+    let inner_clip = path(&mut d, rect(inner_bounds), FillRule::NonZero);
+    let mut inner = clip_with_hidden_art(&mut d, inner_clip, inner_bounds);
+    inner.appearance.effects.push(vectorcraft_doc::Effect { id: "cropMarks".into(), params: serde_json::json!({}), visible: true });
+    let outer_clip = path(&mut d, rect(Rect::new(0.0, 0.0, 200.0, 200.0)), FillRule::NonZero);
+    let outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![outer_clip, Arc::new(inner)], clip: true });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, outer).unwrap();
+    let outer = &d.layers[0].children().unwrap()[0];
+    let image = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &RenderOptions::default());
+    let mark = (0..60).find_map(|x| (0..200).find(|&y| image.pixel(x, y)[3] > 0).map(|y| (f64::from(x), f64::from(y))));
+    let mark = mark.expect("the nested Crop Marks effect paints outside the inner clip");
+    let bounds = crate::encode::drawn_bounds(&d.symbol_boxes(), outer);
+    assert!(bounds.is_some_and(|b| b.contains(mark)), "export bounds contain the mark at {mark:?}: {bounds:?}");
+}
+
 /// `clip` clipping a black square over the whole 100×100 canvas, rendered transparent.
 fn clipped(mut d: Document, clip: Arc<Node>) -> Rendered {
     let art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));

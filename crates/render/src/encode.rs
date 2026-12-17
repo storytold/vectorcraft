@@ -704,7 +704,7 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                 drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
             })
         }
-        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } if !fx::has_object_fx(n) && !n.shows_art() => None,
+        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } if !n.shows_art() && !has_drawn_object_fx(n) => None,
         _ => match (without_undrawn(n), held, renderer) {
             // A new object, measured once a pass by the one it was made from.
             (Some(kept), Some(a), Some(r)) => {
@@ -722,6 +722,20 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
             (None, held, renderer) => crate::bounds::effect_bounds_with(symbols, n, held, renderer),
         },
     }
+}
+
+fn has_drawn_object_fx(n: &Node) -> bool {
+    if !n.visible || n.is_guide() || n.is_template() {
+        return false;
+    }
+    fx::has_object_fx(n)
+        || crate::effects::has_pathfinder(n)
+        || match &n.kind {
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                children.iter().skip(1).any(|c| has_drawn_object_fx(c))
+            }
+            _ => n.drawn_children().any(|c| has_drawn_object_fx(c)),
+        }
 }
 
 /// `n`, a group or layer that doesn't clip, without the hidden objects, guides and template layers
