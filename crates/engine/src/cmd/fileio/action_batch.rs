@@ -14,6 +14,8 @@ use super::super::{Result, Session, bad};
 use super::super::{check_switches, find_command, switch_or, text_param};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::EngineError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::journal::{Journal, json_heap_bytes, json_member_overhead};
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn action_batch(_: &mut Session, _: &Value) -> Result<Value> {
@@ -25,6 +27,46 @@ pub(super) fn action_batch(_: &mut Session, _: &Value) -> Result<Value> {
 const MAX_BATCH_FILES: usize = 500;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BATCH_DEPTH: usize = 8;
+
+#[cfg(not(target_arch = "wasm32"))]
+const RESOLVED_STEPS: &str = "resolvedBatchSteps";
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static CAPTURE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(Journal::MAX_BYTES) };
+}
+
+/// Resolved values retained for replay across all sources. A missing remainder marks a fatal overflow.
+#[cfg(not(target_arch = "wasm32"))]
+struct Capture {
+    rows: serde_json::Map<String, Value>,
+    remaining: Option<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for Capture {
+    fn default() -> Self {
+        #[cfg(test)]
+        let limit = CAPTURE_LIMIT.get();
+        #[cfg(not(test))]
+        let limit = Journal::MAX_BYTES;
+        Self { rows: serde_json::Map::new(), remaining: Some(limit) }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Capture {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.remaining = self.remaining.and_then(|remaining| remaining.checked_sub(bytes));
+        if self.remaining.is_none() {
+            return Err(EngineError::Other(format!(
+                "action.batch replay capture exceeds the {} MiB limit. Source edits or files may already have changed",
+                Journal::MAX_BYTES >> 20
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Shared Batch options for one run.
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,7 +80,7 @@ struct Run<'a> {
     dest_folder: Option<&'a str>,
     dataset_file_naming: &'a str,
     resolved: Option<&'a Value>,
-    captured: &'a std::cell::RefCell<serde_json::Map<String, Value>>,
+    captured: &'a std::cell::RefCell<Capture>,
 }
 
 /// Play `commands` on each source file or data set.
@@ -96,7 +138,9 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         may_write(folder)?;
         std::fs::create_dir_all(folder).map_err(|e| bad(C, format!("{folder}: {e}")))?;
     }
-    let captured = std::cell::RefCell::new(serde_json::Map::new());
+    let mut captured = Capture::default();
+    captured.charge(json_member_overhead(RESOLVED_STEPS.len()))?;
+    let captured = std::cell::RefCell::new(captured);
     let run = Run {
         label: &label,
         steps: cmds,
@@ -106,7 +150,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         destination,
         dest_folder: dest_folder.as_deref(),
         dataset_file_naming,
-        resolved: s.replaying().then(|| p.get("resolvedBatchSteps")).flatten(),
+        resolved: s.replaying().then(|| p.get(RESOLVED_STEPS)).flatten(),
         captured: &captured,
     };
     let result = match source {
@@ -120,9 +164,9 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(r)
         }
         _ => Err(bad(C, "`source` must be `folder` or `datasets`")),
-    };
-    s.note_journal("resolvedBatchSteps", Value::Object(captured.into_inner()));
-    result
+    }?;
+    s.note_journal(RESOLVED_STEPS, Value::Object(captured.into_inner().rows));
+    Ok(result)
 }
 
 /// The `warning` of a Data Sets batch for which [`batch_overwrites_one_file`] holds.
@@ -243,6 +287,7 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
         };
         match process_one_file(s, &run, &places, path, &ext, pick) {
             Ok(row) => processed.push(row),
+            Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
                 failed += 1;
                 processed.push(json!({"path": path, "error": e.to_string()}));
@@ -286,6 +331,7 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>) -> Result<Value> {
     for (name, stem) in names.iter().zip(&stems) {
         match process_one_dataset(s, &run, &places, name, stem) {
             Ok(row) => processed.push(row),
+            Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
                 failed += 1;
                 processed.push(json!({"dataset": name, "error": e.to_string()}));
@@ -404,23 +450,34 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], mut commands: Ve
             _ => e,
         }
     })?;
+    let mut captured = run.captured.borrow_mut();
+    captured.charge(json_member_overhead(source.len()))?;
     let mut recorded = serde_json::Map::new();
     for ((command, note), place) in commands.iter().zip(notes).zip(places) {
+        let Value::Object(note) = note else { continue };
         let before = command.get("params");
-        let additions: serde_json::Map<String, Value> = note
-            .as_object()
+        let mut additions = note
             .into_iter()
-            .flatten()
-            .filter(|(key, value)| !matches!(key.as_str(), "path" | "folder") && before.and_then(|p| p.get(key.as_str())) != Some(*value))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        if !additions.is_empty() {
-            recorded.insert(place.to_string(), Value::Object(additions));
+            .filter(|(key, value)| !matches!(key.as_str(), "path" | "folder") && before.and_then(|p| p.get(key.as_str())) != Some(value))
+            .peekable();
+        if additions.peek().is_none() {
+            continue;
         }
+        let place = place.to_string();
+        captured.charge(json_member_overhead(place.capacity()))?;
+        let mut step = serde_json::Map::new();
+        for (key, value) in additions {
+            captured.charge(json_member_overhead(key.capacity()) + json_heap_bytes(&value))?;
+            step.insert(key, value);
+        }
+        recorded.insert(place, Value::Object(step));
     }
     // A failed child batch publishes no partial notes. A later destination failure does not
     // undo successful child execution, whose per-source values still belong to its journal.
-    run.captured.borrow_mut().insert(source.to_string(), Value::Object(recorded));
+    if let Some(old) = captured.rows.insert(source.to_string(), Value::Object(recorded)) {
+        let freed = json_member_overhead(source.len()) + json_heap_bytes(&old);
+        captured.remaining = captured.remaining.map(|remaining| remaining + freed);
+    }
     Ok(result)
 }
 
@@ -1642,6 +1699,52 @@ mod tests {
     }
 
     #[test]
+    fn folder_batch_stops_when_graphic_captures_exceed_the_shared_limit() {
+        let root = tmp("capture-limit");
+        let src = root.join("sources");
+        std::fs::create_dir(&src).unwrap();
+        write_svg(&src, "a.svg", "red");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let shape = s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+        s.execute("select.set", &json!({"ids": [shape["id"]]})).unwrap();
+        let graphic = s.execute("library.add", &json!({"kind": "graphic"})).unwrap();
+        let mut params = json!({
+            "folder": src.to_string_lossy(), "destination": "folder", "destinationFolder": root.join("single").to_string_lossy(),
+            "stopOnError": false,
+            "commands": [{"command": "library.use", "params": {"kind": "graphic", "library": graphic["library"], "item": graphic["id"]}}]
+        });
+        let single = s.execute("action.batch", &params).unwrap();
+        assert_eq!(single["failed"], 0);
+        let (_, entry) = s.journal.last().unwrap();
+        let captured = &entry[RESOLVED_STEPS];
+        let rows = captured.as_object().unwrap();
+        assert_eq!(rows.len(), 1);
+        let (source, row) = rows.iter().next().unwrap();
+        assert!(row["0"]["recorded"]["data"].as_str().is_some_and(|data| !data.is_empty()));
+        let one_source = json_member_overhead(RESOLVED_STEPS.len()) + json_heap_bytes(captured);
+
+        // All three sources use the same graphic and have equal-length path keys. Each capture
+        // fits on its own. The second source's keys fit, but its graphic exceeds the budget.
+        let limit = one_source + json_member_overhead(source.capacity()) + json_member_overhead("0".len()) + json_member_overhead("recorded".len());
+        write_svg(&src, "b.svg", "green");
+        write_svg(&src, "c.svg", "blue");
+        let dest = root.join("limited");
+        params["destinationFolder"] = json!(dest.to_string_lossy());
+        let before = s.journal.len();
+        let saved_limit = CAPTURE_LIMIT.replace(limit);
+        let result = s.execute("action.batch", &params);
+        CAPTURE_LIMIT.set(saved_limit);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("replay capture exceeds") && err.contains("Source edits or files may already have changed"), "{err}");
+        assert_eq!(file_names(&dest), ["a.svg"], "the first source fits and writes its destination");
+        let path = s.doc().unwrap().links_from.as_deref().unwrap();
+        assert!(std::path::Path::new(path).ends_with("b.svg"), "the third source must never run: {path}");
+        assert!(s.journal.since(before).iter().all(|(id, _)| id != "action.batch"), "no incomplete outer replay is journaled");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn action_batch_replay_does_not_freeze_rewritten_save_paths() {
         for (tag, path) in [("omitted", None), ("null", Some(Value::Null)), ("given", Some(json!("original.vectorcraft")))] {
             let first = tmp(&format!("journal-first-{tag}"));
@@ -1722,7 +1825,7 @@ mod tests {
             dest_folder: None,
             dataset_file_naming: "fileDataSetName",
             resolved: None,
-            captured: &std::cell::RefCell::new(serde_json::Map::new()),
+            captured: &std::cell::RefCell::new(Capture::default()),
         };
         let stems = dataset_stems(&names, "source", "fileNumber", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap();
         for n in [1, 2, 10, 100, 500] {
@@ -1749,7 +1852,7 @@ mod tests {
             dest_folder: None,
             dataset_file_naming: "fileDataSetName",
             resolved: None,
-            captured: &std::cell::RefCell::new(serde_json::Map::new()),
+            captured: &std::cell::RefCell::new(Capture::default()),
         };
         assert_eq!(dataset_stems(&[String::new()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
         assert_eq!(dataset_stems(&["   ".to_string()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
@@ -1972,7 +2075,7 @@ mod tests {
             dest_folder: Some(&folder),
             dataset_file_naming: "fileDataSetName",
             resolved: None,
-            captured: &std::cell::RefCell::new(serde_json::Map::new()),
+            captured: &std::cell::RefCell::new(Capture::default()),
         };
         crate::file_access::confine(Some(&roots), || {
             assert_eq!(
@@ -2013,7 +2116,7 @@ mod tests {
                 dest_folder: Some(&folder),
                 dataset_file_naming: "fileDataSetName",
                 resolved: None,
-                captured: &std::cell::RefCell::new(serde_json::Map::new()),
+                captured: &std::cell::RefCell::new(Capture::default()),
             };
             assert_eq!(
                 dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0))
@@ -2042,7 +2145,7 @@ mod tests {
             dest_folder: Some(&folder),
             dataset_file_naming: "fileDataSetName",
             resolved: None,
-            captured: &std::cell::RefCell::new(serde_json::Map::new()),
+            captured: &std::cell::RefCell::new(Capture::default()),
         };
         assert_eq!(
             dataset_stems(&[".".into(), "..".into()], ".", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap(),
