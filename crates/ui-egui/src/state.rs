@@ -918,11 +918,11 @@ pub struct UiState {
     /// change the sets.
     #[serde(skip)]
     pub recording_base: Option<usize>,
-    /// The bytes that the steps recorded so far add to that file, at most, as last counted: (the
-    /// journal's rewrites, the recording's first entry, the journal's length, the bytes)
+    /// The steps recorded so far and the bytes they add to that file, at most, as last counted: (the
+    /// journal's rewrites, the recording's first entry, the journal's length, the steps, the bytes)
     /// ([`vectorcraft_engine::Journal::rewrites`]).
     #[serde(skip)]
-    pub recording_tail: Option<(u64, usize, usize, usize)>,
+    pub recording_tail: Option<(u64, usize, usize, usize, usize)>,
     /// The journal as the recording in progress last checked it against the limits of an action
     /// set file: (its rewrites, its length) ([`crate::panels::actions::after_journaled_edit`]).
     #[serde(skip)]

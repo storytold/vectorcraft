@@ -78,6 +78,14 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<Value> {
+    match p.get("discard") {
+        None | Some(Value::Null | Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => return discard_batch(s, p),
+        Some(_) => return Err(bad("command.batch", "`discard` must be true or false")),
+    }
+    if p.get("preview").is_some_and(|v| !v.is_null()) {
+        return Err(bad("command.batch", "`preview` requires `discard: true`"));
+    }
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
     let label = str_param(p, "label").unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
@@ -201,6 +209,196 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
         s.journal.push(("command.batch".into(), entry));
     }
     Ok(json!({ "results": results }))
+}
+
+/// `discard: true`: the commands run directly in a panel's preview that a cancel or the next preview
+/// dropped, as the journal records them ([`Session::journal_dropped_preview_commands`]). The steps
+/// run in an interaction of the active document, after `preview` when given, and the interaction is
+/// then canceled: their edits to that document are undone, and what they changed outside it (the
+/// clipboard) stays, as in the session that recorded them.
+fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.previewing {
+        return Err(bad("command.batch", "`discard` is not accepted in a preview"));
+    }
+    let steps = p.get("commands").and_then(Value::as_array).filter(|steps| !steps.is_empty());
+    let steps = steps.ok_or_else(|| bad("command.batch", "`discard: true` requires a nonempty `commands`"))?;
+    // `prefs.import` and the undo group commands neither preview nor run inside a preview, and a step
+    // is no batch. A shape trail and a panel event end a preview they run in, which keeps it, so the
+    // journal never records one as dropped; they are refused before they run.
+    let unpreviewed = |id: &str| id == "prefs.import" || id.starts_with("edit.undoGroup.");
+    let refused = |id: &str| matches!(id, "command.batch" | "shape.drawTrail" | "plugin.panelEvent") || unpreviewed(id);
+    let preview = match p.get("preview") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let command = v.get("command").and_then(Value::as_str).ok_or_else(|| bad("command.batch", "`preview` must be {command, params}"))?;
+            let batched = v["params"]["commands"].as_array().filter(|_| command == "command.batch").into_iter().flatten();
+            let mut previewed = batched.filter_map(|step| step.get("command").and_then(Value::as_str)).chain([command]);
+            if let Some(id) = previewed.find(|id| unpreviewed(id)) {
+                return Err(bad("command.batch", format!("`{id}` is not the preview of a batch with `discard: true`")));
+            }
+            Some((command, v.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}))))
+        }
+    };
+    let mut parsed = Vec::with_capacity(steps.len());
+    for step in steps {
+        let id = step.get("command").and_then(Value::as_str).ok_or_else(|| bad("command.batch", "each step needs a `command`"))?;
+        if refused(id) {
+            return Err(bad("command.batch", format!("`{id}` is not a step of a batch with `discard: true`")));
+        }
+        parsed.push((id, step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}))));
+    }
+    if p.get("artboard").is_some_and(|v| !v.is_null()) {
+        return Err(bad("command.batch", "`artboard` is not accepted with `discard: true`"));
+    }
+    let label = str_param(p, "label").unwrap_or("Batch");
+    // The batch's `fileAccess` and `requireSavePath` apply to every step, a step's own to that step.
+    let (no_files, require_save_path) = execution_options(p)?;
+    for step in steps {
+        execution_options(step)?;
+    }
+    if s.active().is_some_and(|st| st.interaction.is_some()) || s.holds_interaction() {
+        super::super::edit::settle_interaction(s)?;
+    }
+    let uid = s.doc()?.uid;
+    // What a failed step brings back, as a failed batch does: the documents and the session-level
+    // state the steps may change.
+    let (start, active, journaled) = (s.docs.clone(), s.active, s.journal.len());
+    let saved = (
+        s.paint.clone(),
+        s.fill_active,
+        s.draw_mode,
+        s.draw_inside,
+        s.draw_mode_picks,
+        s.clipboard.clone(),
+        s.untitled_counter,
+        s.explicit_undo_group.clone(),
+    );
+    let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
+    let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
+    let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
+    let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
+    // The steps run as they ran in the live preview, not as the steps of a batch (`batch_stash` stays
+    // unset): Document Color Mode, for one, leaves the new-art paints to the preview's end.
+    s.notify_text_tool("batch.begin");
+    s.begin_interaction(label)?;
+    let interaction = s.active().and_then(|d| d.interaction.as_ref()).map_or(0, |it| it.id);
+    let r = crate::file_access::confine(no_files.as_ref(), || run_discarded(s, (uid, interaction), preview, &parsed, steps, require_save_path));
+    let r = r.and_then(|results| {
+        s.cancel_interaction()?;
+        Ok(results)
+    });
+    let (results, entry) = match r {
+        Ok((results, preview, commands)) => {
+            s.notify_text_tool("batch.end");
+            s.prune_concept_jobs();
+            // The entry records what the preview and the steps took from the preferences or the
+            // clock, as a batch's own steps do.
+            let mut entry = p.clone();
+            entry["commands"] = Value::Array(commands);
+            if let Some((command, params)) = preview {
+                entry["preview"] = json!({ "command": command, "params": params });
+            }
+            (results, entry)
+        }
+        Err(e) => {
+            s.swatch_renames = swatch_renames;
+            roll_back(s, start, &[]);
+            if let Some(mut trail) = style_trail {
+                trail.resources_scanned = s.script_style_trail.resources_scanned;
+                s.script_style_trail = trail;
+            }
+            s.forget_plugin_opens_since(opens);
+            s.notify_text_tool("batch.rollBack");
+            s.active = active;
+            s.sync_front_profiles();
+            (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
+            (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
+            s.put_gradient_marks(gradient_marks);
+            s.press_point = press_point;
+            (s.caps_lock, s.caps_lock_set) = caps_lock;
+            s.restore_concept_jobs(concept_jobs);
+            s.pending_paint = None;
+            // A step that ended the preview journaled it as kept.
+            if s.journal.len() > journaled {
+                s.journal.truncate(journaled);
+            }
+            return Err(e);
+        }
+    };
+    s.journal.push(("command.batch".into(), entry));
+    Ok(json!({ "results": results }))
+}
+
+/// The results of [`run_discarded`]'s steps, its preview and its steps, each with the params it ran with.
+type Discarded = (Vec<Value>, Option<(String, Value)>, Vec<Value>);
+
+/// Run a discarded preview's `preview` and `steps` in the open interaction with
+/// [`crate::interaction::Interaction::id`] `interaction` of the document with [`DocState::uid`] `uid`,
+/// holding the steps on the interaction as the live preview held them. A preview or a step that ends
+/// that interaction is an error. Each
+/// step updates the new-art paints as a command run on its own does, and runs with its own
+/// `fileAccess` (`given` holds the steps as given); with `require_save_path`, or the step's own, a
+/// save step must write a file. Returns the steps' results, the preview and the steps as given with
+/// the params each ran with, including what it took from the preferences or the clock.
+fn run_discarded(
+    s: &mut Session,
+    (uid, interaction): (u64, u64),
+    preview: Option<(&str, Value)>,
+    steps: &[(&str, Value)],
+    given: &[Value],
+    require_save_path: bool,
+) -> Result<Discarded> {
+    // The interaction the steps run in is still open in the document.
+    let open = |s: &Session| s.active().is_some_and(|st| st.uid == uid && st.interaction.as_ref().is_some_and(|it| it.id == interaction));
+    // The preview updates the new-art paints as it did live, where it ran as a command on its own (as
+    // the combined batch a kept preview journals marks its preview step `standalonePaints`).
+    if let Some((command, params)) = preview {
+        let selection = super::super::select::loads_paints(command, &params).then(|| s.active().map(|d| d.selection.clone())).flatten();
+        s.preview_step(command, &params)?;
+        if !open(s) {
+            return Err(bad("command.batch", format!("the preview `{command}` ended the preview it ran in")));
+        }
+        s.inherit_new_art();
+        if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
+            s.load_selection_paints();
+        }
+    }
+    // The preview as it noted its params.
+    let preview = s.active().and_then(|d| d.interaction.as_ref()).and_then(|it| it.preview.clone());
+    let mut results = Vec::with_capacity(steps.len());
+    let mut commands = Vec::with_capacity(steps.len());
+    for (index, ((id, params), step)) in steps.iter().zip(given).enumerate() {
+        let step_error = |reason: &str| EngineError::Other(format!("batch step {index} (`{id}`) failed: {reason}"));
+        let (no_files, step_require_save_path) = execution_options(step)?;
+        s.defaults_only_ran = None;
+        let selection = super::super::select::loads_paints(id, params).then(|| s.active().map(|d| d.selection.clone())).flatten();
+        let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(id, params)).map_err(|e| step_error(&e.to_string()))?;
+        let ran_defaults_only = s.defaults_only_ran.is_some();
+        s.inherit_new_art();
+        if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
+            s.load_selection_paints();
+        }
+        if (require_save_path || step_require_save_path)
+            && let Some(reason) = save_without_file(id, &v)
+        {
+            return Err(step_error(reason));
+        }
+        let st = s.doc_mut()?;
+        if st.uid != uid {
+            return Err(bad("command.batch", "a step of a batch with `discard: true` cannot switch documents"));
+        }
+        // A step that ends the preview (a command that settles it first) would leave its edits.
+        let Some(it) = st.interaction.as_mut().filter(|it| it.id == interaction) else { return Err(step_error("it ended the preview it ran in")) };
+        it.used_defaults_only |= ran_defaults_only || super::super::asks_defaults_only(id, &noted);
+        it.preview_commands.push(((*id).to_string(), noted.clone()));
+        let mut step = step.clone();
+        if *params != noted {
+            step["params"] = noted;
+        }
+        commands.push(step);
+        results.push(v);
+    }
+    Ok((results, preview, commands))
 }
 
 /// Restrictions may be attached to individual steps when a preview is combined with standalone

@@ -73,6 +73,25 @@ fn steps_inserted_into_a_recording_keep_an_action_set_that_load_actions_reads() 
     assert!(set_file(&app, 0).len() <= files::MAX_SET_FILE);
 }
 
+/// The commands a canceled panel preview dropped (a `command.batch` with `discard: true`) are left
+/// out of the action, so they do not count toward its 10,000 steps, journaled or about to run.
+#[test]
+fn dropped_preview_commands_do_not_count_toward_the_step_limit() {
+    let (mut app, _) = app_with_three_moves();
+    app.run(START_RECORDING, json!({})).unwrap();
+    for _ in 1..files::MAX_ACTION_STEPS {
+        app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+    let dropped = json!({"discard": true, "commands": [{"command": "edit.copy"}]});
+    app.session.journal.push(("command.batch".to_string(), dropped.clone()));
+    let group = json!({});
+    assert_eq!(super::model::recording_room_for(&mut app, &[("object.group", &group)]), Ok(()), "the 10,000th step goes in");
+    app.session.journal.push(("object.group".to_string(), json!({})));
+    assert_eq!(super::model::recording_room_for(&mut app, &[("command.batch", &dropped)]), Ok(()), "a dropped preview's commands still run");
+    let steps = "the action already has 10,000 steps";
+    assert_eq!(super::model::recording_room_for(&mut app, &[("object.group", &group)]).unwrap_err(), steps);
+}
+
 /// A step put by its set and action into the action that the recording in progress records into
 /// counts the steps recorded so far, which Stop Playing/Recording adds to that action.
 #[test]

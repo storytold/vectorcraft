@@ -5801,6 +5801,259 @@ fn panel_preview_journals_direct_commands_only_when_kept() {
     }
 }
 
+/// Direct commands that a canceled or replaced panel preview drops are journaled, so a replay keeps
+/// what they did outside the previewed document (here the clipboard) and still drops their edits.
+#[test]
+fn panel_preview_journals_dropped_direct_commands() {
+    for preview in ["none", "single", "batch"] {
+        for ending in ["cancel", "replace", "failed preview"] {
+            let mut s = session();
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            let before = s.doc().unwrap().doc.clone();
+            s.begin_interaction("Move").unwrap();
+            match preview {
+                "single" => {
+                    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+                }
+                "batch" => {
+                    let batch = json!({"commands": [{"command": "object.move", "params": {"dx": 10, "dy": 0}}]});
+                    s.preview("command.batch", &batch).unwrap();
+                }
+                _ => {}
+            }
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            match ending {
+                "cancel" => s.cancel_interaction().unwrap(),
+                "replace" => {
+                    s.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+                    s.commit_interaction().unwrap();
+                }
+                _ => {
+                    assert!(s.preview("object.move", &json!({"dx": "invalid"})).is_err());
+                    s.commit_interaction().unwrap();
+                }
+            }
+            if ending != "replace" {
+                assert_eq!(s.doc().unwrap().doc, before, "{preview} {ending}: the direct move is dropped with the preview");
+            }
+            s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+            let mut replay = Session::new();
+            for (command, params) in s.journal.since(0) {
+                replay.replay(command, params).unwrap_or_else(|e| panic!("{preview} {ending}: {command} fails on replay: {e}"));
+            }
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{preview} {ending}: replay pastes what the live session copied");
+            assert_eq!(replay.paint, s.paint, "{preview} {ending}: replay keeps the same new-art paints");
+            let entry = s.journal.since(0).iter().find(|(id, p)| id == "command.batch" && p["discard"] == true);
+            let (_, entry) = entry.unwrap_or_else(|| panic!("{preview} {ending}: the dropped commands are journaled"));
+            assert_eq!(entry["preview"].is_object(), preview != "none", "{preview} {ending}: the entry names the preview they ran on");
+            assert!(
+                s.journal_for_action(0).iter().all(|(id, p)| !(id == "command.batch" && p["discard"] == true)),
+                "{preview} {ending}: an action leaves the dropped commands out"
+            );
+        }
+    }
+}
+
+/// An undo group begun inside a panel's preview is journaled where it began, and the Copy that the
+/// canceled preview drops stays in the journal when the group is canceled, as it stays on the clipboard.
+#[test]
+fn a_dropped_preview_copy_replays_around_undo_groups() {
+    for begin_inside in [false, true] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        if !begin_inside {
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        }
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        if begin_inside {
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        }
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        for (command, params) in s.journal.since(0) {
+            replay.replay(command, params).unwrap_or_else(|e| panic!("begin inside {begin_inside}: {command} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "begin inside {begin_inside}: replay pastes what the live session copied");
+    }
+}
+
+/// Canceling an undo group with an edit drops the dropped preview's Copy from the journal with the
+/// group's other commands, as it drops a Copy run in the group outside a preview.
+#[test]
+fn a_canceled_undo_group_drops_the_dropped_preview_copy_like_a_copy() {
+    for in_preview in [false, true] {
+        let mut s = session();
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        if in_preview {
+            s.begin_interaction("Move").unwrap();
+            s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        }
+        s.execute("edit.copy", &json!({})).unwrap();
+        if in_preview {
+            s.cancel_interaction().unwrap();
+        }
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        let copies = s.journal.since(0).iter().filter(|(id, p)| id == "edit.copy" || (id == "command.batch" && p["discard"] == true)).count();
+        assert_eq!(copies, 0, "in preview {in_preview}: the group's Copy is dropped with it");
+    }
+}
+
+/// The steps of a batch with `discard: true` run as they ran in the live preview: a Document Color
+/// Mode step leaves the new-art paints to the preview's end, so a shape drawn after it and copied keeps
+/// the paints it was drawn with, and the paints stay as they were.
+#[test]
+fn a_discarding_batch_runs_its_steps_as_the_preview_ran_them() {
+    let mut s = session();
+    let paint = s.paint.clone();
+    let steps = json!([
+        {"command": "file.documentColorMode", "params": {"mode": "cmyk"}},
+        {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}},
+        {"command": "edit.copy"}
+    ]);
+    s.execute("command.batch", &json!({"discard": true, "commands": steps})).unwrap();
+    assert_eq!(s.paint, paint, "the new-art paints stay as they were");
+    let pasted = s.execute("edit.paste", &json!({"dx": 0, "dy": 0})).unwrap();
+    let id = NodeId(pasted["ids"][0].as_u64().unwrap());
+    let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.items.iter().find_map(|item| match item {
+        vectorcraft_doc::AppearanceItem::Fill(fill) => Some(fill.paint.clone()),
+        _ => None,
+    });
+    assert_eq!(fill.as_ref(), Some(&paint.fill), "the copy has the paints the shape was drawn with");
+}
+
+/// The undo group of another document does not take the dropped preview's Copy: canceling that group
+/// keeps it in the journal, as on the clipboard.
+#[test]
+fn another_documents_undo_group_keeps_the_dropped_preview_copy() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.execute("file.new", &json!({})).unwrap();
+    rect(&mut s, 50.0, 50.0, 20.0, 20.0);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    rect(&mut s, 100.0, 100.0, 10.0, 10.0);
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.journal.since(0).iter().any(|(id, p)| id == "command.batch" && p["discard"] == true), "the dropped Copy stays journaled");
+}
+
+/// `command.batch` with `discard: true` runs its steps on the preview and cancels them: the document
+/// and its undo history stay as they were, and the clipboard keeps what a step copied.
+#[test]
+fn a_discarding_batch_keeps_the_clipboard_and_puts_the_document_back() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let (doc, history) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let discard = |steps: Value| {
+        json!({
+            "discard": true, "preview": {"command": "object.move", "params": {"dx": 10, "dy": 0}},
+            "commands": steps
+        })
+    };
+    let copy = json!([{"command": "object.move", "params": {"dx": 0, "dy": 15}}, {"command": "edit.copy"}]);
+    s.execute("command.batch", &discard(copy)).unwrap();
+    assert_eq!(s.doc().unwrap().doc, doc, "the steps' edits are undone");
+    assert_eq!(s.doc().unwrap().history.undo.len(), history, "no undo step is added");
+    assert_eq!(
+        s.journal.since(0).last().unwrap().1,
+        discard(json!([{"command": "object.move", "params": {"dx": 0, "dy": 15}}, {"command": "edit.copy"}]))
+    );
+    let pasted = s.execute("edit.paste", &json!({"dx": 0, "dy": 0})).unwrap();
+    let id = NodeId(pasted["ids"][0].as_u64().unwrap());
+    let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert_eq!((bounds.x0, bounds.y0), (20.0, 25.0), "the copy holds the object as the preview and the steps left it");
+    for (params, error) in [
+        (json!({"discard": true, "commands": []}), "requires a nonempty `commands`"),
+        (json!({"discard": 1, "commands": [{"command": "edit.copy"}]}), "`discard` must be true or false"),
+        (json!({"preview": {"command": "edit.copy"}, "commands": [{"command": "edit.copy"}]}), "`preview` requires `discard: true`"),
+        (discard(json!([{"command": "edit.undoGroup.begin"}])), "is not a step of a batch with `discard: true`"),
+        (
+            discard(json!([{"command": "shape.drawTrail", "params": {"commands": [
+                {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 40, "height": 40}}
+            ]}}])),
+            "`shape.drawTrail` is not a step of a batch with `discard: true`",
+        ),
+        (
+            discard(json!([{"command": "plugin.panelEvent", "params": {"id": "panel", "event": {"type": "click", "target": "go"}}}])),
+            "`plugin.panelEvent` is not a step of a batch with `discard: true`",
+        ),
+        (
+            json!({"discard": true, "preview": {"command": "edit.undoGroup.end", "params": {"cancel": true}}, "commands": [{"command": "edit.copy"}]}),
+            "is not the preview of a batch with `discard: true`",
+        ),
+        (
+            json!({
+                "discard": true, "preview": {"command": "command.batch", "params": {"commands": [{"command": "edit.undoGroup.end"}]}},
+                "commands": [{"command": "edit.copy"}]
+            }),
+            "`edit.undoGroup.end` is not the preview of a batch with `discard: true`",
+        ),
+        (discard(json!([{"command": "view.drawMode", "params": {"mode": "behind"}}, {"command": "file.new"}])), "cannot switch documents"),
+        (
+            discard(json!([{"command": "paint.setFill", "params": {"color": "#ff0000", "defaultsOnly": true}}, {"command": "file.new"}])),
+            "cannot switch documents",
+        ),
+        (discard(json!([{"command": "edit.clearHistory"}])), "it ended the preview it ran in"),
+        (
+            json!({
+                "discard": true,
+                "preview": {"command": "command.batch", "params": {"commands": [
+                    {"command": "edit.clearHistory"}, {"command": "object.move", "params": {"dx": 5, "dy": 0}}
+                ]}},
+                "commands": [{"command": "edit.copy"}]
+            }),
+            "the preview `command.batch` ended the preview it ran in",
+        ),
+        (
+            json!({"discard": true, "requireSavePath": true, "commands": [{"command": "document.save"}]}),
+            "the document has no file of its own to save to",
+        ),
+        (discard(json!([{"command": "view.capsLock", "params": {"on": true}}, {"command": "file.new"}])), "cannot switch documents"),
+        (json!({"discard": true, "artboard": 0, "commands": [{"command": "edit.copy"}]}), "`artboard` is not accepted with `discard: true`"),
+    ] {
+        let state = |s: &Session| {
+            let (draw_mode, picks) = (s.draw_mode, s.draw_mode_picks);
+            (
+                s.docs.len(),
+                s.doc().unwrap().doc.clone(),
+                s.doc().unwrap().history.undo.len(),
+                s.journal.len(),
+                s.paint.clone(),
+                s.caps_lock,
+                draw_mode,
+                picks,
+            )
+        };
+        let before = state(&s);
+        let e = s.execute("command.batch", &params).unwrap_err().to_string();
+        assert!(e.contains(error), "{params}: {e}");
+        assert_eq!(state(&s), before, "{params}: nothing changes");
+    }
+    // The entry records what a step took from the preferences, as a batch's own steps do.
+    let arc = json!([{"command": "shape.arc", "params": {"x1": 0, "y1": 0, "x2": 50, "y2": 50}}, {"command": "edit.copy"}]);
+    s.execute("command.batch", &discard(arc)).unwrap();
+    let (_, entry) = s.journal.since(0).last().unwrap();
+    assert!(entry["commands"][0]["params"].get("easeEnds").is_some(), "{entry}");
+    // So does the preview.
+    let previewed = json!({
+        "discard": true, "preview": {"command": "shape.arc", "params": {"x1": 0, "y1": 0, "x2": 50, "y2": 50}},
+        "commands": [{"command": "edit.copy"}]
+    });
+    s.execute("command.batch", &previewed).unwrap();
+    let (_, entry) = s.journal.since(0).last().unwrap();
+    assert!(entry["preview"]["params"].get("easeEnds").is_some(), "{entry}");
+}
+
 /// Preview restrictions apply to its steps while later standalone saves keep their original options.
 #[test]
 fn panel_preview_direct_saves_keep_standalone_options() {

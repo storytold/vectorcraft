@@ -374,7 +374,9 @@ impl VectorcraftApp {
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
         let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
+        // A batch with `discard: true` runs its steps with the params they were journaled with.
         if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || matches!(id, "command.batch" | "plugin.panelEvent"))
+            && !(id == "command.batch" && params["discard"] == true)
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()

@@ -466,7 +466,9 @@ impl Session {
             let (selection_changed, defaults_changed) = drawing_state.map_or((false, false), |(selection, paint)| {
                 (self.active().is_some_and(|st| st.selection != selection), ran_defaults_only && self.paint != paint)
             });
-            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts" && !typing) {
+            // An undo group begins or ends as the command runs, so its entry keeps its place in the journal.
+            let in_place = id == "text.rescanFonts" || id.starts_with("edit.undoGroup.");
+            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| !in_place && !typing) {
                 // Commands run directly in a panel's preview change its shown document. Keep them
                 // with the preview for replay; replacing or canceling the preview discards them too.
                 // An unapplied tool preview is replaced by the direct edit, not journaled as art.
@@ -533,6 +535,16 @@ impl Session {
         Ok((r?, noted))
     }
 
+    /// [`Session::preview`] run by a command: the preview notes what it took from the preferences or
+    /// the clock in its own params, as [`Session::execute_step`] runs a step.
+    pub(crate) fn preview_step(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let outer = (std::mem::take(&mut self.journal_note), self.note_depth);
+        self.note_depth = self.depth + 1;
+        let r = self.preview(id, params);
+        (self.journal_note, self.note_depth) = outer;
+        r
+    }
+
     /// [`Session::execute`] for saved steps: a journal entry or an action's steps, recorded by this
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
@@ -591,12 +603,19 @@ impl Session {
         self.journal
             .since(start)
             .iter()
+            .filter(|(id, p)| Self::action_records(id, p))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
                 (id, p)
             })
             .collect()
+    }
+
+    /// Whether an action records the journal entry `(id, params)`. The commands a canceled or replaced
+    /// preview dropped (a `command.batch` with `discard: true`) are left out, as the preview is.
+    pub fn action_records(id: &str, params: &Value) -> bool {
+        !(id == "command.batch" && params["discard"] == true)
     }
 
     /// Journals command `id` with `params` for a file the frontend wrote itself rather than through

@@ -1385,6 +1385,7 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
         let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
@@ -1799,9 +1800,34 @@ impl Session {
         }
     }
 
+    /// Journal the commands run directly in the active document's preview that a cancel or the next
+    /// preview drops, after the preview they ran on, as one `command.batch` with `discard: true`: a
+    /// replay runs them on that preview and cancels them, so it keeps what they changed outside the
+    /// document (the clipboard), as the live session does. Only a top-level cancel or preview journals.
+    fn journal_dropped_preview_commands(&mut self) {
+        if self.depth != 0 {
+            return;
+        }
+        let Some(it) = self.active().and_then(|st| st.interaction.as_ref()).filter(|it| !it.preview_commands.is_empty()) else { return };
+        let commands: Vec<_> =
+            it.preview_commands.iter().map(|(command, params)| serde_json::json!({ "command": command, "params": params })).collect();
+        let mut entry = serde_json::json!({ "label": it.label, "discard": true, "commands": commands });
+        if let Some((command, params)) = it.preview.as_ref().filter(|_| !it.preview_queued) {
+            entry["preview"] = serde_json::json!({ "command": command, "params": params });
+        }
+        let (from, uid) = (self.journal.len(), self.active().map(|st| st.uid));
+        self.journal.push(("command.batch".into(), entry));
+        // An open undo group of the document takes the entry as it takes a command run on its own,
+        // so canceling a group with an edit drops it, as it drops a Copy run in the group. The entry
+        // edits no document, so the groups of other documents do not take it.
+        let grouped = self.undo_group_docs();
+        self.journal_in_undo_groups(uid, &grouped, from);
+    }
+
     pub fn cancel_interaction(&mut self) -> Result<()> {
         let open = self.in_interaction() || self.holds_interaction();
         self.put_back_interaction();
+        self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
