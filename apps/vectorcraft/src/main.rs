@@ -550,17 +550,17 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         write_nightly_version();
         return None;
     }
+    // A launcher version query also exits before the profile root is prepared, and before process
+    // identity, IPC or any window. A stable build leaves the answer to `read_command_line`, exactly
+    // as before.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && launch_profile::asks_only_for_version(build_flavor::COMPILED, &argv) {
+        write_nightly_version();
+        return None;
+    }
     let early = launch_profile::prepare_launch(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
         report_launch_profile_error(&error.to_string());
         std::process::exit(2)
     });
-    // A launcher version query also exits before process identity, IPC or any window.
-    // `craft_nightly::prepare_launch` skips root preparation for version queries.
-    // A stable build leaves the answer to `read_command_line`, exactly as before.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
-        write_nightly_version();
-        return None;
-    }
     let nightly = early.profile.is_nightly();
     let identity =
         if nightly { vectorcraft_ui_egui::os_window::LaunchIdentity::NightlyV1 } else { vectorcraft_ui_egui::os_window::LaunchIdentity::Stable };
