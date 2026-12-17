@@ -192,7 +192,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "showCenterlineCommand"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },

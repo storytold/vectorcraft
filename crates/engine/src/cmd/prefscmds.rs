@@ -362,6 +362,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
     // Plug-ins & Scratch Disks
     p!("pluginsFolder", "Plug-ins & Scratch Disks", "Plug-ins", "Additional Plug-ins Folder", text),
+    p!("showCenterlineCommand", "Plug-ins & Scratch Disks", "Plug-ins", "Show Centerline Command", bool),
     // The instructions each object filter run gets: Large gives at least 250 M besides those for each byte of input.
     p!(
         "pluginInstructionBudget",
@@ -710,7 +711,9 @@ impl Prefs {
     /// in force refuse: automation may only point them inside its roots ([`crate::file_access`]).
     /// → why each was refused. Nothing is refused without roots, nor a folder cleared or kept.
     fn keep_folders(&self, next: &mut Prefs) -> Vec<String> {
-        let Some(roots) = crate::file_access::current() else { return vec![] };
+        let Some(roots) = crate::file_access::current() else {
+            return vec![];
+        };
         let mut before = self.clone();
         let mut refused = vec![];
         for ((old, _), (new, access)) in before.folders_mut().into_iter().zip(next.folders_mut()) {
@@ -735,7 +738,9 @@ impl Prefs {
         }
         let saved = self.to_json();
         for (key, v) in values {
-            let (Some(check), Some(path)) = (folder_check(key), v.as_str()) else { continue };
+            let (Some(check), Some(path)) = (folder_check(key), v.as_str()) else {
+                continue;
+            };
             let path = path.trim();
             if path.is_empty() || saved[key.as_str()].as_str().is_some_and(|s| s.trim() == path) {
                 continue;
@@ -988,18 +993,24 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// one this version reads.
 fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not a preferences file: {e}"))?;
-    let Some(file) = v.as_object() else { return Err("not a preferences file: no JSON object".into()) };
+    let Some(file) = v.as_object() else {
+        return Err("not a preferences file: no JSON object".into());
+    };
     match file.get("format").and_then(Value::as_str) {
         Some(PREFS_FORMAT) => {}
         Some(format) => return Err(format!("not a preferences file (format `{format}`)")),
         None => return Err("not a preferences file: no `format`".into()),
     }
     match file.get("version").and_then(Value::as_u64) {
-        Some(v) if v > PREFS_VERSION => return Err(format!("the file was saved by a newer version of VectorCraft (version {v})")),
+        Some(v) if v > PREFS_VERSION => {
+            return Err(format!("the file was saved by a newer version of VectorCraft (version {v})"));
+        }
         Some(1..) => {}
         _ => return Err("not a preferences file: no `version`".into()),
     }
-    let Some(prefs) = file.get("prefs").and_then(Value::as_object) else { return Err("not a preferences file: no `prefs`".into()) };
+    let Some(prefs) = file.get("prefs").and_then(Value::as_object) else {
+        return Err("not a preferences file: no `prefs`".into());
+    };
     if prefs.is_empty() {
         return Err("the file holds no preferences".into());
     }
@@ -1055,7 +1066,9 @@ fn shown_prefs(prefs: &Prefs) -> Value {
     // The app trims a folder before it uses it.
     let hidden = |path: &str| !path.trim().is_empty() && crate::file_access::check_read(path.trim()).is_err();
     for key in FOLDER_PREFS {
-        let Some(path) = all[key].as_str() else { continue };
+        let Some(path) = all[key].as_str() else {
+            continue;
+        };
         if hidden(path) && !(key.starts_with("scratch") && SCRATCH_CHOICES.contains(&path.trim())) {
             all[key] = Value::Null;
         }

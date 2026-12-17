@@ -25,6 +25,8 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 /// The names the menus list as rows of their own after their fixed rows.
 #[derive(Default, Hash)]
 pub struct Listed {
+    /// Whether Path Precision Tools lists its Centerline command.
+    pub show_centerline_command: bool,
     /// Window › Workspace: the saved workspaces.
     pub workspaces: Vec<String>,
     /// Window › Toolbars: the toolbars made with New Toolbar.
@@ -39,6 +41,7 @@ impl Listed {
     /// The names `app` holds now.
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
+            show_centerline_command: app.session.prefs.show_centerline_command,
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
@@ -463,7 +466,12 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 sub(
                     "Plug-ins",
-                    [crate::dialogs::plugin::last_filter_menu(), crate::addons::plugin_menu(), crate::dialogs::plugin::object_menu()].concat(),
+                    [
+                        crate::dialogs::plugin::last_filter_menu(),
+                        crate::addons::plugin_menu(listed.show_centerline_command),
+                        crate::dialogs::plugin::object_menu(),
+                    ]
+                    .concat(),
                 ),
             ],
         ),
