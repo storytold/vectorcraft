@@ -6,6 +6,7 @@ use craft::behavior::{ColumnKey, ColumnWidth, keyed};
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
     Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, announce,
 };
@@ -65,6 +66,12 @@ pub(crate) struct Studio {
     coverage: String,
     #[serde(skip)]
     coverage_filter: String,
+    #[serde(skip)]
+    assign_characters: String,
+    #[serde(skip)]
+    assign_use_names: bool,
+    #[serde(skip)]
+    assigned_artboards: Option<(u64, usize, String)>,
     #[serde(skip)]
     coverage_page: usize,
     #[serde(skip)]
@@ -273,6 +280,7 @@ impl Studio {
             other => other.to_string(),
         })?;
         self.saved = session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+        self.assign_use_names = false;
         Ok(())
     }
 
@@ -838,7 +846,27 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let saved = st.and_then(|st| st.doc.unknown.get(KEY));
     if s.uid != uid || saved != s.saved.as_ref() {
-        s = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
+        let before = s.saved.as_ref().and_then(serde_json::Value::as_object);
+        let after = saved.and_then(serde_json::Value::as_object);
+        let unaffected = |(key, _): &(&String, &serde_json::Value)| !matches!(key.as_str(), "sequence" | "autoSpace");
+        let only_assignment_settings =
+            s.uid == uid && before.zip(after).is_some_and(|(before, after)| before.iter().filter(unaffected).eq(after.iter().filter(unaffected)));
+        if only_assignment_settings {
+            let previous = before.and_then(|settings| settings.get("sequence")).and_then(serde_json::Value::as_str).unwrap_or("");
+            if s.sequence == previous {
+                s.sequence = after.and_then(|settings| settings.get("sequence")).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+            }
+            let fitted_spacing = |settings: Option<&serde_json::Map<String, serde_json::Value>>| {
+                settings.and_then(|settings| settings.get("autoSpace")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+            };
+            if s.auto_space == fitted_spacing(before) {
+                s.auto_space = fitted_spacing(after);
+            }
+            s.suggestion = None;
+            s.assign_use_names = false;
+        } else {
+            s = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
+        }
         s.uid = uid;
         s.saved = saved.cloned();
     }
@@ -857,6 +885,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let mut action = None;
     let mut jump = None;
     let mut add = None;
+    let mut assign = false;
+    let picked = st.map(|st| crate::panels::artboards::tool_selection(app, st.doc.artboards.len())).unwrap_or_default();
     let active_board = st.and_then(|st| app.view().and_then(|view| st.doc.artboards.get(view.artboard)));
     if active_board.map(|board| board.id) != s.opened_glyph {
         s.opened_glyph = None;
@@ -931,6 +961,55 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
                 });
             }
+            ui.collapsing(tr("Assign glyph artboards"), |ui| {
+                ui.label(tr("Select artboards with the Artboard tool. Enter one character per artboard in document order."));
+                let label = tr("Characters to assign");
+                ui.label(label);
+                TextField::new(label, Bind::bound(&mut s.assign_characters)).show(ui);
+                let saved_sequence = saved.and_then(|settings| settings.get("sequence")).and_then(serde_json::Value::as_str).unwrap_or("");
+                if !saved_sequence.is_empty() {
+                    Checkbox::new(Bind::bound(&mut s.assign_use_names)).label(tr("Convert the saved character sequence to artboard names")).show(ui);
+                }
+                let draft_sequence = !s.sequence.is_empty() && s.sequence != saved_sequence;
+                if draft_sequence {
+                    ui.label(tr("Clear or save the character sequence before assigning glyphs."));
+                }
+                let saved_fitted = saved.map(|settings| settings.get("autoSpace").and_then(serde_json::Value::as_bool).unwrap_or(false));
+                if saved_fitted.is_some_and(|fitted| fitted != s.auto_space) {
+                    let note = if s.auto_space {
+                        tr("Changing the glyph mapping saves fitted spacing with the saved margin.")
+                    } else {
+                        tr("Changing the glyph mapping saves fixed spacing.")
+                    };
+                    Notice::new(Tone::Neutral, note).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                }
+                let saved_number =
+                    |key: &str, default: u64| saved.and_then(|settings| settings.get(key)).and_then(serde_json::Value::as_u64).unwrap_or(default);
+                let draft_metrics =
+                    saved_number("margin", 50) != u64::from(s.margin) || saved_number("baseline", 800) != u64::from(s.baseline.unwrap_or(800));
+                if s.auto_space && draft_metrics {
+                    let note = if saved.is_some() {
+                        tr("Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.")
+                    } else {
+                        tr("Assigning checks fitted advances with the default margin of 50 and baseline of 800 until settings are saved.")
+                    };
+                    Notice::new(Tone::Neutral, note).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                }
+                let matches = !picked.is_empty() && picked.len() == s.assign_characters.chars().count();
+                let names_active = !draft_sequence && (saved_sequence.is_empty() || s.assign_use_names);
+                assign = Button::new(tr("Assign characters")).enabled(names_active && matches).show(ui).clicked();
+                if let Some((revision, count, unchecked)) = &s.assigned_artboards
+                    && *revision == st.revision
+                {
+                    let mut message = format!("{} {count}", tr("Glyph artboards renamed"));
+                    let mut tone = Tone::Good;
+                    if !unchecked.is_empty() {
+                        message = format!("{message}\n{} {unchecked}", tr("Check the fitted advances for unfinished glyphs after drawing."));
+                        tone = Tone::Neutral;
+                    }
+                    Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                }
+            });
             let sample_label = ui.label(tr("Sample"));
             changed |= ui.add(egui::TextEdit::multiline(&mut s.sample).desired_rows(2)).labelled_by(sample_label.id).changed();
             changed |= ui.add(egui::Slider::new(s.baseline.get_or_insert(800), 0..=1000).text(tr("Baseline from top (1,000 units)"))).changed();
@@ -1244,6 +1323,30 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     if add.is_some() || jump.is_some() {
         s.error.clear();
+    }
+    if assign {
+        s.error.clear();
+        s.assigned_artboards = None;
+        let params = serde_json::json!({"indices": picked, "characters": s.assign_characters, "useArtboardNames": s.assign_use_names, "autoSpace": s.auto_space});
+        match app.run("document.assignFontGlyphs", params) {
+            Ok(result) => {
+                let unchecked = result["uncheckedGlyphs"].as_str().unwrap_or_default().to_owned();
+                s.assigned_artboards =
+                    result["renamed"].as_array().zip(app.session.active()).map(|(items, state)| (state.revision, items.len(), unchecked));
+                if result["changed"] == true {
+                    s.suggestion = None;
+                }
+                if s.assign_use_names {
+                    s.sequence.clear();
+                    s.assign_use_names = false;
+                    s.saved = app.session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+                }
+            }
+            Err(error) => {
+                s.error = error.strip_prefix("invalid parameters for `document.assignFontGlyphs`: ").unwrap_or(&error).to_owned();
+            }
+        }
+        ctx.request_repaint();
     }
     if let Some(ch) = add {
         match add_glyph_artboard(app, ch, s.auto_space) {
@@ -1766,6 +1869,64 @@ mod tests {
         panel.click("Remove character set");
         panel.frame();
         assert_eq!(panel.take_said(), ["Character set removed."]);
+    }
+
+    /// Assign glyph artboards renames the artboards the Artboard tool selected, in document order, in one undo step,
+    /// and says when fitted advances are checked with saved values that differ from the panel's.
+    #[test]
+    fn assign_glyph_artboards_renames_the_artboard_tool_selection() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        app.run("document.setFontSettings", serde_json::json!({"family": "Assign", "autoSpace": true}))?;
+        app.run("type.createFont", serde_json::json!({}))?;
+        app.select_tool("artboard");
+        app.session.set_tool_option("selected", &serde_json::json!([1, 0]));
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Assign glyph artboards");
+        assert!(!panel.enabled("Assign characters"), "no characters entered");
+        let notice = "Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.";
+        assert!(!panel.shows(notice));
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.assign_characters = "XY".into();
+            studio.margin = 100;
+        }
+        panel.frame();
+        assert!(panel.shows(notice), "the panel's margin differs from the saved one");
+        panel.click("Assign characters");
+        panel.frame();
+        let names = |panel: &Panel| -> Vec<String> {
+            panel.app().session.active().map(|state| state.doc.artboards.iter().map(|board| board.name.clone()).collect()).unwrap_or_default()
+        };
+        assert_eq!(names(&panel), ["U+0058", "U+0059"]);
+        panel.app().run("edit.undo", serde_json::json!({}))?;
+        assert_eq!(names(&panel), ["A", "Reference 1"]);
+        Ok(())
+    }
+
+    /// Without saved settings, the assignment says it checks fitted advances with the default margin and baseline.
+    #[test]
+    fn assign_glyph_artboards_names_the_default_margin_without_saved_settings() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[]);
+        app.run("type.createFont", serde_json::json!({}))?;
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Assign glyph artboards");
+        let notice = "Assigning checks fitted advances with the default margin of 50 and baseline of 800 until settings are saved.";
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.auto_space = true;
+        }
+        panel.frame();
+        assert!(!panel.shows(notice), "the panel shows the default margin");
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.margin = 100;
+        }
+        panel.frame();
+        assert!(panel.shows(notice));
+        Ok(())
     }
 
     #[test]

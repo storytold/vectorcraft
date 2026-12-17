@@ -5,6 +5,15 @@ use super::{CommandSpec, action_batch, always, batch, cmd, export, has_doc, has_
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
+            "document.assignFontGlyphs",
+            "Assign Glyph Artboards",
+            [],
+            None,
+            "{indices: [n…], characters, useArtboardNames?: bool, autoSpace?: bool} maps distinct zero-based artboard indices in document order to one supported Unicode character each. Set useArtboardNames to true to convert a saved character sequence to artboard names in the same undo step. autoSpace selects how the assignment checks advance widths. When omitted, it uses saved settings or fixed advances. Fixed advances must be from 1 to 16,000 font units on renamed artboards and artboards whose mapped character changes, except for glyphs with custom metrics. Set autoSpace to true for fitted spacing or false for fixed spacing. When the assignment changes a drawing with saved settings and autoSpace differs from the saved mode, it saves the new mode in the same undo step and checks the advance of every mapped glyph under it. With fitted spacing, a changed assignment checks the fitted advances of glyphs whose mapping changes. The command checks duplicate characters, the 65,000-glyph limit, and saved glyph references and component rules. It returns {renamed: [n…], changed: bool, uncheckedGlyphs: text}. uncheckedGlyphs lists unfinished glyphs whose fitted advances were skipped.",
+            has_doc,
+            crate::font_export::assign_glyphs
+        ),
+        cmd!(
             "document.importFontOutlines",
             "Import Font Outlines",
             [],
