@@ -15,6 +15,7 @@ use vectorcraft_engine::font_export::{
     Features, GlyphMetrics, KEY, MAX_KERNING_PAIRS, Style, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards,
     glyph_coverage, kerning_pairs,
 };
+use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, specimen};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -65,6 +66,8 @@ pub(crate) struct Studio {
     pair: Option<(char, char)>,
     #[serde(skip)]
     checked_format: Option<&'static str>,
+    #[serde(skip)]
+    specimen_sizes: Option<Vec<f64>>,
     #[serde(skip)]
     kern_left: String,
     #[serde(skip)]
@@ -352,42 +355,102 @@ impl Studio {
             return Ok(());
         }
         letters.check_format(ext)?;
+        let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
         let request = if ext == "png" {
             PickRequest::save("font proof").file_name("font-proof.png").filter("PNG Image", &["png"])
+        } else if ext == "pdf" {
+            PickRequest::save("font specimen").file_name(format!("{}-specimen.pdf", self.family.trim())).filter("PDF", &["pdf"])
         } else {
             let style = self.features.style.label().replace(' ', "");
             PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
         };
         if app.files_host().files().browser_saves() {
+            let mut specimen_sizes = None;
             let bytes = if ext == "png" {
                 let bytes = export(&letters, &self.family, &self.pairs, "ttf")?;
-                let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, &letters, &self.features)?;
                 image.encode_png().map_err(|e| e.to_string())?
+            } else if ext == "pdf" {
+                let pdf = specimen(&letters, &self.family, &self.pairs, &self.sample, &self.features, None)?;
+                specimen_sizes = Some(pdf.sizes);
+                pdf.bytes
             } else {
                 export(&letters, &self.family, &self.pairs, ext)?
             };
-            file_asks::save(app, request, bytes, Owner::Document, |_, _| Ok(serde_json::Value::Null));
+            let uid = self.uid;
+            file_asks::save(app, request, bytes, Owner::Document, move |app, picked| {
+                if matches!(picked, Picked::Saved { .. } | Picked::Downloaded(_))
+                    && let Some(sizes) = specimen_sizes
+                {
+                    record_specimen_sizes(app, uid, sizes);
+                }
+                Ok(serde_json::Value::Null)
+            });
         } else {
             let mut params = serde_json::json!({"format":ext,"family":self.family,"sequence":self.sequence,"baseline":self.baseline.unwrap_or(800),"pairs":self.pairs});
             params["autoSpace"] = self.auto_space.into();
             params["margin"] = self.margin.into();
             params["features"] = serde_json::to_value(&self.features).map_err(|e| e.to_string())?;
-            if ext == "png" {
+            if matches!(ext, "png" | "pdf") {
                 params["sample"] = self.sample.clone().into();
             }
-            let revision = app.session.active().map(|st| st.revision);
-            file_asks::ask(app, request, Owner::Document, move |app, picked| {
-                let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
-                if app.session.active().map(|st| st.revision) != revision {
-                    return Err("The document changed. Export the font again.".into());
-                }
-                params["path"] = path.to_str().ok_or("Choose a Unicode file name.")?.into();
-                app.run("document.exportFont", params)
-            });
+            let command = if ext == "pdf" {
+                params.as_object_mut().map(|params| params.remove("format"));
+                SPECIMEN_COMMAND
+            } else {
+                "document.exportFont"
+            };
+            let uid = self.uid;
+            let document = app.session.active().map(|st| (st.uid, st.revision));
+            crate::io::save::ask_save_path(
+                app,
+                request,
+                Owner::Document,
+                ext.to_string(),
+                |_| false,
+                |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
+                move |app, path| {
+                    if app.session.active().map(|st| (st.uid, st.revision)) != document {
+                        return Err("The document changed. Export the font again.".into());
+                    }
+                    params["path"] = path.into();
+                    let result = app.run(command, params)?;
+                    if command == SPECIMEN_COMMAND
+                        && let Some(sizes) = result["sizes"].as_array().and_then(|sizes| sizes.iter().map(serde_json::Value::as_f64).collect())
+                    {
+                        record_specimen_sizes(app, uid, sizes);
+                    }
+                    Ok(result)
+                },
+            );
         }
         Ok(())
     }
+}
+
+fn record_specimen_sizes(app: &mut VectorcraftApp, uid: Option<u64>, sizes: Vec<f64>) {
+    let studio = app.ui.font_studio.as_mut().filter(|s| s.uid == uid).or_else(|| uid.and_then(|uid| app.ui.font_drafts.get_mut(&uid)));
+    if let Some(studio) = studio {
+        studio.specimen_sizes = (sizes.len() < DEFAULT_SIZES.len()).then_some(sizes);
+    }
+}
+
+/// The notice naming the sizes a specimen uses and the default sizes it left out.
+fn specimen_size_notice(lang: crate::i18n::Lang, used: &[f64]) -> Option<String> {
+    let tr = |v: &'static str| crate::i18n::tr(lang, v);
+    let list = |sizes: &[f64]| {
+        let (last, rest) = sizes.split_last()?;
+        let last = last.to_string();
+        if rest.is_empty() {
+            return Some(last);
+        }
+        let first = rest.iter().map(f64::to_string).collect::<Vec<_>>().join(", ");
+        Some(tr("{first} and {last}").replace("{first}", &first).replace("{last}", &last))
+    };
+    let skipped: Vec<_> = DEFAULT_SIZES.into_iter().filter(|size| !used.contains(size)).collect();
+    let sizes = list(used)?;
+    let skipped = list(&skipped)?;
+    Some(tr("The specimen uses {sizes} pt. {skipped} pt did not fit the sample.").replace("{sizes}", &sizes).replace("{skipped}", &skipped))
 }
 
 fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked) -> Result<serde_json::Value, String> {
@@ -723,6 +786,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         s.preview = None;
         s.mapped.clear();
         s.checked_format = None;
+        s.specimen_sizes = None;
     }
     let lang = app.ui_language();
     let tr = |v: &'static str| crate::i18n::tr(lang, v);
@@ -974,6 +1038,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 s.error.clear();
                 s.mapped.clear();
                 s.checked_format = None;
+                s.specimen_sizes = None;
             }
             ui.horizontal(|ui| {
                 if ui.button(tr("Save Settings")).clicked() {
@@ -996,9 +1061,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if ui.button(tr("PNG Proof")).clicked() {
                     action = Some("png");
                 }
+                if ui.button(tr("PDF Specimen")).clicked() {
+                    action = Some("pdf");
+                }
             });
             if let Some(format) = s.checked_format {
                 let message = format!("{format} {}", tr("export is ready."));
+                Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            }
+            if let Some(message) = s.specimen_sizes.as_deref().and_then(|sizes| specimen_size_notice(lang, sizes)) {
                 Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
             if !s.mapped.is_empty() {
@@ -1061,6 +1132,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if let Some(ext) = action {
         s.error.clear();
         s.suggestion = None;
+        if ext == "pdf" {
+            s.specimen_sizes = None;
+        }
         if ext == "import" {
             app.ui.font_import_error = s.build(app, ext).err();
         } else if let Err(e) = if ext == "settings" { s.store(&mut app.session) } else { s.build(app, ext) } {
@@ -1457,5 +1531,111 @@ mod tests {
             panel.app().session.set_active(0);
             panel.frame();
         }
+    }
+
+    /// PDF Specimen writes to the chosen path and records a step after a successful desktop save.
+    #[test]
+    fn pdf_specimen_saves_the_specimen_where_picked() -> Result<(), String> {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+        use crate::tests::panel_harness::Panel;
+        use serde_json::json;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let notice = "The specimen uses 48, 36, 24, 18 and 12 pt. 72 pt did not fit the sample.";
+        for browser in [false, true] {
+            for (width, right, skipped) in [(300., 260., false), (10000., 9020., true)] {
+                let mut doc = Document::new(width, 1000.);
+                doc.artboards[0].name = "A".into();
+                let layer = doc.layers[0].id;
+                let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20., 200., right, 800.)), Appearance::default_art());
+                doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+                let mut session = vectorcraft_engine::Session::new();
+                session.add_document(doc, None);
+                let mut app = VectorcraftApp::new(session, Default::default());
+                app.session.prefs.interface_language = "en".into();
+                let picker = if browser { crate::tests::picks::scripted_browser(&mut app) } else { crate::tests::picks::scripted(&mut app) };
+                let uid = app.session.active().map(|st| st.uid);
+                app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
+                let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+                panel.room(egui::vec2(800., 1600.));
+                let edge = panel.rect("Resize window bottom edge");
+                panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+                let recording = panel.app().run(START_RECORDING, json!({}))?;
+                let name = recording["name"].as_str().ok_or("no recording name")?;
+                let ctx = panel.ctx().clone();
+                if !browser {
+                    let start = panel.app().session.journal.len();
+                    panel.click("PDF Specimen");
+                    assert_eq!(picker.requests().len(), 1, "PDF Specimen opens a save panel to cancel");
+                    picker.cancel();
+                    crate::tests::picks::poll(&mut panel.app(), &ctx);
+                    assert!(panel.app().session.journal_for_action(start).is_empty(), "canceling the save records no step");
+                }
+                panel.click("PDF Specimen");
+                panel.frame();
+                assert!(!panel.announces(notice), "the size notice waits for the save");
+                let request = picker.requests().pop().ok_or("PDF Specimen asks for no file")?;
+                assert_eq!(request.file_name.as_deref(), Some("Proof-specimen.pdf"), "the pick suggests a name for the specimen");
+                let dir = vectorcraft_testkit::TempDir::new("font-specimen-ui");
+                let file = dir.join(if browser { "Proof-specimen.pdf" } else { "Proof.pdf" });
+                let picked = if browser { file.clone() } else { dir.join("Proof") };
+                let collision = !browser && skipped;
+                if collision {
+                    std::fs::write(&file, b"existing proof").map_err(|e| e.to_string())?;
+                    panel.app().services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).is_file()));
+                }
+                picker.answer_saved(&picked.to_string_lossy(), None);
+                crate::tests::picks::poll(&mut panel.app(), &ctx);
+                if collision {
+                    assert_eq!(crate::tests::picks::replace_asked(&panel.app()).as_deref(), Some("Proof.pdf"));
+                    assert_eq!(std::fs::read(&file).map_err(|e| e.to_string())?, b"existing proof");
+                    crate::tests::picks::answer_replace(&mut panel.app(), true);
+                }
+                let written = if browser {
+                    picker.file(&file.to_string_lossy()).ok_or("the browser saved no specimen")?
+                } else {
+                    assert!(file.is_file(), "a bare save name writes Proof.pdf");
+                    assert!(!picked.exists(), "only Proof.pdf is written");
+                    std::fs::read(&file).map_err(|e| e.to_string())?
+                };
+                let error = panel.app().ui.font_studio.as_ref().map(|s| s.error.clone()).unwrap_or_default();
+                assert!(written.starts_with(b"%PDF-"), "the picked file holds the specimen PDF; error: {error}");
+                panel.frame();
+                let reported = panel.statuses().into_iter().find(|message| message.starts_with("The specimen uses "));
+                assert_eq!(reported.as_deref(), skipped.then_some(notice), "the panel announces the used sizes after saving, browser: {browser}");
+                let mut app = panel.app();
+                app.run(STOP_RECORDING, json!({}))?;
+                let action = app.ui.actions.actions().iter().find(|action| action.name == name).ok_or("no recorded action")?;
+                if browser {
+                    assert!(action.steps.is_empty(), "a browser download records no step");
+                } else {
+                    assert_eq!(action.steps.len(), 1, "only the successful specimen save records a step");
+                    assert_eq!(action.steps[0].command, SPECIMEN_COMMAND);
+                    assert_eq!(action.steps[0].params["path"], json!(file.to_string_lossy()));
+                    assert_eq!(action.steps[0].params["family"], json!("Proof"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_specimen_notice_names_skipped_sizes_below_the_largest() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(Document::new(300., 1000.), None);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.session.prefs.interface_language = "en".into();
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        let edge = panel.rect("Resize window bottom edge");
+        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        record_specimen_sizes(&mut panel.app(), uid, vec![72., 36., 24., 18.]);
+        panel.frame();
+        assert!(panel.announces("The specimen uses 72, 36, 24 and 18 pt. 48 and 12 pt did not fit the sample."));
     }
 }

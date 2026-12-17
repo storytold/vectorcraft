@@ -131,17 +131,21 @@ pub(super) fn recording_target(app: &VectorcraftApp) -> Option<(String, Option<u
 
 /// Before the engine command `id` runs with `params`: Err when the recording in progress would keep
 /// it as a step that does not fit in its action ([`recording_room`]). A command is kept as a step
-/// when it is journaled, a batch (`command.batch`, which journals itself) too, and Find Objects
-/// when it selects what it finds. Undo and Redo are steps too, and are refused when they do not
-/// fit.
+/// when it is journaled, when it is `command.batch`, when Find Objects selects what it finds,
+/// or when a font export writes a file. Font file exports keep their own step during previews.
+/// Undo and Redo are steps too, and are refused when they do not fit.
 pub(crate) fn before_recorded_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<(), String> {
+    if app.ui.recording.is_none() {
+        return Ok(());
+    }
     let journaled = vectorcraft_engine::find_command(id).is_some_and(|c| c.journal)
         || id == "command.batch"
         || (id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true));
-    if app.ui.recording.is_none() || !journaled || app.session.active().is_some_and(|d| d.interaction.is_some()) {
-        return Ok(());
+    if vectorcraft_engine::journaled_file_query(id, params) || (journaled && app.session.active().is_none_or(|d| d.interaction.is_none())) {
+        recording_room(app, id, params)
+    } else {
+        Ok(())
     }
-    recording_room(app, id, params)
 }
 
 /// After an engine command has run with result `r`: when the steps it journaled, the values a

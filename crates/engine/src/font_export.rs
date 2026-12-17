@@ -176,7 +176,7 @@ impl ttf_parser::OutlineBuilder for Pen {
     }
 }
 
-fn proof_instance(
+pub(crate) fn proof_instance(
     face: &mut ttf_parser::Face<'_>,
     hb: &harfrust::FontRef<'_>,
     letters: &Letters,
@@ -200,30 +200,62 @@ fn proof_instance(
     Ok(harfrust::ShaperInstance::from_coords(hb, coords))
 }
 
-pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
-    let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
-    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
-    let instance = proof_instance(&mut face, &hb, letters, features)?;
-    let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
-    image.fill(tiny_skia::Color::WHITE);
+/// A glyph [`shape_line`] places: its id, its pen position and vertical offset in font units, and
+/// its color.
+pub(crate) type Placed = (ttf_parser::GlyphId, f32, f32, [u8; 3]);
+
+/// The font-wide data shared by the shapers for a face's instances.
+pub(crate) struct ShapeData<'a> {
+    data: harfrust::ShaperData,
+    layers: BTreeMap<u16, &'a [(char, [u8; 3])]>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHAPE_DATA_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> ShapeData<'a> {
+    pub(crate) fn new(face: &ttf_parser::Face<'_>, hb: &harfrust::FontRef<'_>, letters: &'a Letters) -> Self {
+        #[cfg(test)]
+        SHAPE_DATA_BUILDS.set(SHAPE_DATA_BUILDS.get() + 1);
+        Self {
+            data: harfrust::ShaperData::new(hb),
+            layers: letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors.as_slice()))).collect(),
+        }
+    }
+
+    pub(crate) fn shaper<'b>(&'b self, hb: &harfrust::FontRef<'b>, instance: &'b harfrust::ShaperInstance) -> harfrust::Shaper<'b> {
+        self.data.shaper(hb).instance(Some(instance)).build()
+    }
+}
+
+/// The glyphs in `line` shaped by `shaper`, in visual order, with each
+/// color glyph replaced by its layers in the preview palette, and the line's advance in font units.
+/// `bidi` holds the paragraph analysis of the text that contains the line.
+/// An error names the part of the text the font has no glyph for.
+pub(crate) fn shape_line(
+    face: &ttf_parser::Face<'_>,
+    shaper: &harfrust::Shaper<'_>,
+    data: &ShapeData<'_>,
+    bidi: &unicode_bidi::BidiInfo<'_>,
+    line: std::ops::Range<usize>,
+    letters: &Letters,
+    features: &Features,
+) -> Result<(Vec<Placed>, f32), String> {
     let mut x = 0.;
-    let mut left = 0.0_f32;
     let mut positions = Vec::new();
-    let bounds = face.global_bounding_box();
-    let mut top = f32::from(bounds.y_max.max(face.ascender()));
-    let mut bottom = f32::from(bounds.y_min.min(face.descender()));
-    let data = harfrust::ShaperData::new(&hb);
-    let shaper = data.shaper(&hb).instance(Some(&instance)).build();
-    let text: String = sample.chars().take(80).collect();
-    let layers: std::collections::BTreeMap<_, _> =
-        letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors))).collect();
-    let bidi = unicode_bidi::BidiInfo::new(&text, None);
+    let text = bidi.text;
     for paragraph in &bidi.paragraphs {
+        let range = line.start.max(paragraph.range.start)..line.end.min(paragraph.range.end);
+        if range.is_empty() {
+            continue;
+        }
         let mut previous = None;
-        let (levels, ranges) = bidi.visual_runs(paragraph, paragraph.range.clone());
+        let (levels, ranges) = bidi.visual_runs(paragraph, range);
         let runs = ranges.into_iter().flat_map(|r| {
             let rtl = levels[r.start].is_rtl();
-            crate::font_opentype::script_runs(&text, r, rtl).into_iter().enumerate()
+            crate::font_opentype::script_runs(text, r, rtl).into_iter().enumerate()
         });
         for (index, range) in runs {
             if index == 0 {
@@ -256,24 +288,41 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
                 }
                 let origin = x + pos.x_offset as f32;
                 let offset = pos.y_offset as f32;
-                let mut place = |glyph, color| {
-                    if let Some(b) = face.glyph_bounding_box(glyph) {
-                        left = left.min(origin + f32::from(b.x_min));
-                        top = top.max(offset + f32::from(b.y_max));
-                        bottom = bottom.min(offset + f32::from(b.y_min));
-                    }
-                    positions.push((glyph, origin, offset, color));
-                };
-                if let Some(colors) = layers.get(&id.0) {
+                if let Some(colors) = data.layers.get(&id.0) {
                     for (layer, color) in colors.iter() {
                         let color = letters.plan.palette_color(features.preview_palette, *color);
-                        place(face.glyph_index(*layer).ok_or("A color layer is missing.")?, color);
+                        positions.push((face.glyph_index(*layer).ok_or("A color layer is missing.")?, origin, offset, color));
                     }
                 } else {
-                    place(id, [0, 0, 0]);
+                    positions.push((id, origin, offset, [0, 0, 0]));
                 }
                 x += pos.x_advance as f32;
             }
+        }
+    }
+    Ok((positions, x))
+}
+
+pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
+    let instance = proof_instance(&mut face, &hb, letters, features)?;
+    let data = ShapeData::new(&face, &hb, letters);
+    let shaper = data.shaper(&hb, &instance);
+    let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
+    image.fill(tiny_skia::Color::WHITE);
+    let text: String = sample.chars().take(80).collect();
+    let bidi = unicode_bidi::BidiInfo::new(&text, None);
+    let (positions, _) = shape_line(&face, &shaper, &data, &bidi, 0..text.len(), letters, features)?;
+    let mut left = 0.0_f32;
+    let bounds = face.global_bounding_box();
+    let mut top = f32::from(bounds.y_max.max(face.ascender()));
+    let mut bottom = f32::from(bounds.y_min.min(face.descender()));
+    for &(glyph, origin, offset, _) in &positions {
+        if let Some(b) = face.glyph_bounding_box(glyph) {
+            left = left.min(origin + f32::from(b.x_min));
+            top = top.max(offset + f32::from(b.y_max));
+            bottom = bottom.min(offset + f32::from(b.y_min));
         }
     }
     let scale = 140. / (top - bottom);
@@ -376,7 +425,11 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
 }
 
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
-    output(session, p, "document.exportFont", false)
+    let result = output(session, p, "document.exportFont", false)?;
+    if result.get("path").is_some() {
+        session.journal_query();
+    }
+    Ok(result)
 }
 
 pub(crate) fn suggest(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
@@ -386,7 +439,20 @@ pub(crate) fn suggest(session: &mut crate::Session, p: &Value) -> crate::Result<
     output(session, p, "document.suggestKerning", true)
 }
 
-fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool) -> crate::Result<Value> {
+/// Whether `document.exportFont` writes `format`.
+pub(crate) fn is_export_format(format: &str) -> bool {
+    matches!(format, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png")
+}
+
+/// Refuse an `acknowledgeLoss` that is not a boolean.
+pub(crate) fn check_acknowledge_loss(p: &Value, cmd: &str) -> crate::Result<()> {
+    if p.get("acknowledgeLoss").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad(cmd, "acknowledgeLoss must be a boolean."));
+    }
+    Ok(())
+}
+
+fn parse_export_format<'a>(p: &'a Value, cmd: &str, suggest: bool) -> crate::Result<&'a str> {
     let params = p.as_object().ok_or_else(|| bad(cmd, "Specify font export options."))?;
     for key in params.keys() {
         let allowed = match key.as_str() {
@@ -399,19 +465,91 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             return Err(bad(cmd, format!("Unknown font export option {key}.")));
         }
     }
+    check_acknowledge_loss(p, cmd)?;
+    if suggest {
+        return Ok("");
+    }
+    let format = p.get("format").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(cmd, "Specify a font format."))?;
+    if !is_export_format(format) {
+        return Err(bad(cmd, "Unknown font format."));
+    }
+    if format != "png" && p.get("sample").is_some() {
+        return Err(bad(cmd, "Only PNG proofs accept sample text."));
+    }
+    Ok(format)
+}
+
+/// Check the `document.exportFont` params that do not depend on the document: option names,
+/// format, and the font settings given in `p`.
+pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
+    const C: &str = "document.exportFont";
+    let format = parse_export_format(p, C, false)?;
+    let options = parse_font_options(p, None, C, false, format == "png")?;
+    check_font_option_syntax(&options, C)
+}
+
+/// Check the family name and kerning pair syntax without a glyph mapping.
+pub(crate) fn check_font_option_syntax(options: &FontOptions<'_>, cmd: &str) -> crate::Result<()> {
+    if let Some(family) = options.family {
+        crate::font_design::validate_family(family).map_err(|e| bad(cmd, e))?;
+    }
+    crate::font_design::parse_pairs(options.pairs).map_err(|e| bad(cmd, e))?;
+    Ok(())
+}
+
+/// Font settings read from a command's params, falling back to the document's saved settings.
+pub(crate) struct FontOptions<'a> {
+    pub(crate) family: Option<&'a str>,
+    pub(crate) sequence: &'a str,
+    pub(crate) pairs: &'a str,
+    pub(crate) sample: &'a str,
+    pub(crate) baseline: u16,
+    pub(crate) auto_space: bool,
+    pub(crate) margin: u16,
+    pub(crate) features: Features,
+}
+
+/// Read font settings, using saved values only when a document supplies them.
+pub(crate) fn parse_font_options<'a>(
+    p: &'a Value,
+    saved: Option<&'a Value>,
+    cmd: &str,
+    ignore_saved_null: bool,
+    use_sample: bool,
+) -> crate::Result<FontOptions<'a>> {
+    let option = |key: &str| p.get(key).or_else(|| saved.and_then(|s| s.get(key)).filter(|v| !ignore_saved_null || !v.is_null()));
+    let text = |key: &str| -> crate::Result<Option<&str>> {
+        option(key).map(|v| v.as_str().ok_or_else(|| bad(cmd, format!("{key} must be text.")))).transpose()
+    };
+    let baseline = p
+        .get("baseline")
+        .or_else(|| saved.and_then(|s| s.get("baseline")).filter(|v| !v.is_null()))
+        .map(|v| v.as_u64().filter(|n| *n <= 1000).ok_or_else(|| bad(cmd, "Use an integer baseline from 0 to 1,000.")))
+        .transpose()?;
+    let auto_space = option("autoSpace").map(|v| v.as_bool().ok_or_else(|| bad(cmd, "autoSpace must be a boolean."))).transpose()?.unwrap_or(false);
+    let margin =
+        option("margin").map(|v| v.as_u64().filter(|n| *n <= 500).ok_or_else(|| bad(cmd, "Use an integer margin from 0 to 500."))).transpose()?;
+    if option("features").is_some_and(|v| !v.is_object()) {
+        return Err(bad(cmd, "Use an object for font features."));
+    }
+    let features =
+        option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
+    Ok(FontOptions {
+        family: if cmd == "document.suggestKerning" { None } else { text("family")? },
+        sequence: text("sequence")?.unwrap_or_default(),
+        pairs: text("pairs")?.unwrap_or_default(),
+        sample: if use_sample { text("sample")?.unwrap_or_default() } else { "" },
+        baseline: baseline.map_or_else(default_baseline, |n| n as u16),
+        auto_space,
+        margin: margin.map_or_else(default_margin, |n| n as u16),
+        features,
+    })
+}
+
+fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool) -> crate::Result<Value> {
+    let format = parse_export_format(p, cmd, suggest)?;
     let st = session.doc()?;
     let saved = st.doc.unknown.get(KEY);
-    if p.get("acknowledgeLoss").is_some_and(|v| !v.is_boolean()) {
-        return Err(bad(cmd, "acknowledgeLoss must be a boolean."));
-    }
-    let text = |key: &str| -> crate::Result<Option<&str>> {
-        p.get(key).or_else(|| saved.and_then(|s| s.get(key))).map(|v| v.as_str().ok_or_else(|| bad(cmd, format!("{key} must be text.")))).transpose()
-    };
-    let format = if suggest {
-        ""
-    } else {
-        p.get("format").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(cmd, "Specify a font format."))?
-    };
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(cmd, "Specify a nonempty path."))).transpose()?;
     if let Some(dest) = path {
         crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
@@ -422,28 +560,11 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             fileio::check_not_lossy_overwrite(doc, dest, p, cmd)?;
         }
     }
-    let baseline = p
-        .get("baseline")
-        .or_else(|| saved.and_then(|s| s.get("baseline")).filter(|v| !v.is_null()))
-        .map(|v| v.as_u64().filter(|n| *n <= 1000).ok_or_else(|| bad(cmd, "Use an integer baseline from 0 to 1,000.")))
-        .transpose()?
-        .unwrap_or(800);
-    let option = |key: &str| p.get(key).or_else(|| saved.and_then(|s| s.get(key)));
-    let auto_space = option("autoSpace").map(|v| v.as_bool().ok_or_else(|| bad(cmd, "autoSpace must be a boolean."))).transpose()?.unwrap_or(false);
-    let margin = option("margin")
-        .map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| bad(cmd, "Use an integer margin from 0 to 500.")))
-        .transpose()?
-        .unwrap_or_else(default_margin);
-    let pairs = text("pairs")?.unwrap_or("");
-    if option("features").is_some_and(|v| !v.is_object()) {
-        return Err(bad(cmd, "Use an object for font features."));
-    }
-    let features: Features =
-        option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
-    let requested = if suggest { Some(text("sample")?.unwrap_or("")) } else { None };
+    let FontOptions { family, sequence, pairs, sample, baseline, auto_space, margin, features } =
+        parse_font_options(p, saved, cmd, false, suggest || format == "png")?;
+    let requested = suggest.then_some(sample);
     let use_for = requested.map_or(OutlineUse::Output(format), OutlineUse::Kerning);
-    let mut letters = collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, use_for, &features)
-        .map_err(|e| bad(cmd, e))?;
+    let mut letters = collect_outlines(&st.doc, sequence, baseline, auto_space, margin, use_for, &features).map_err(|e| bad(cmd, e))?;
     if suggest {
         let gap = p
             .get("gap")
@@ -451,7 +572,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             .transpose()?
             .unwrap_or(50);
         let default: String = letters.keys().take(80).collect();
-        let sample: String = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default).chars().take(80).collect();
+        let sample = if sample.is_empty() { &default } else { sample };
+        let sample: String = sample.chars().take(80).collect();
         features.apply_kerning_metrics(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
         if sample.char_indices().any(|(i, _)| vectorcraft_text::char_is_rtl(&sample, None, i)) {
             return Err(bad(cmd, "Kerning suggestions require a left-to-right sample."));
@@ -463,17 +585,14 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         let count = crate::font_design::parse_pairs(&pairs).map_err(|e| bad(cmd, e))?.len();
         return Ok(json!({"pairs":pairs, "unmapped":unmapped, "atCapacity":count == crate::font_design::MAX_PAIRS}));
     }
-    let family = text("family")?.ok_or_else(|| bad(cmd, "Specify a font family."))?;
+    let family = family.ok_or_else(|| bad(cmd, "Specify a font family."))?;
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
     let bytes = if format == "png" {
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         let default: String = letters.keys().take(80).collect();
-        let sample = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default);
+        let sample = if sample.is_empty() { &default } else { sample };
         proof_sample(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?
     } else {
-        if p.get("sample").is_some() {
-            return Err(bad(cmd, "Only PNG proofs accept sample text."));
-        }
         export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
     fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))

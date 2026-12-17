@@ -250,6 +250,48 @@ fn recording_with(app: &mut VectorcraftApp, filler: usize) {
     }
 }
 
+#[test]
+fn a_full_recording_refuses_font_file_exports() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut doc = Document::new(600., 1000.);
+    doc.artboards[0].name = "A".into();
+    let layer = doc.layers[0].id;
+    let glyph = shapes::rectangle(Rect::new(50., 200., 500., 800.));
+    let node = Node::path(doc.alloc_id(), glyph, Appearance::default_art());
+    doc.insert(Some(layer), 0, node).unwrap();
+    let mut session = vectorcraft_engine::Session::new();
+    session.add_document(doc, None);
+    let mut app = VectorcraftApp::new(session, Default::default());
+    recording_with(&mut app, files::MAX_ACTION_STEPS);
+    let dir = vectorcraft_testkit::TempDir::new("full-font-export-recording");
+    let start = app.session.journal.len();
+
+    for preview in [false, true] {
+        if preview {
+            app.session.begin_interaction("Rename Artboard").unwrap();
+            app.session.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+            app.session.preview("artboard.rename", &json!({"index": 0, "name": "B"})).unwrap();
+        }
+        for (id, name, params) in [
+            ("document.exportFont", "proof.ttf", json!({"family": "Proof", "format": "ttf"})),
+            (vectorcraft_engine::font_specimen::COMMAND, "proof.pdf", json!({"family": "Proof", "sizes": [12]})),
+        ] {
+            let path = dir.join(name);
+            let mut file_params = params.clone();
+            file_params["path"] = json!(path);
+            let result = app.run(id, file_params);
+            assert_eq!(result, Err("the action already has 10,000 steps".into()), "{id} with a path, preview: {preview}");
+            assert!(!path.exists(), "{id} writes no file, preview: {preview}");
+
+            let inline = app.run(id, params).unwrap();
+            assert!(inline["dataBase64"].as_str().is_some_and(|data| !data.is_empty()), "{id} returns bytes without a path");
+            assert_eq!(app.session.journal.len(), start, "{id} adds no step");
+        }
+    }
+}
+
 /// A script whose commands take a recording past 10,000 steps keeps its edit and the whole
 /// journal, the status bar names the limit as the run ends, the next recorded command does not
 /// run, and Stop Playing/Recording keeps the 10,000 steps that fit. One that fills the action

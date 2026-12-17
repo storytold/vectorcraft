@@ -305,11 +305,17 @@ fn add_kerning(font: &mut FontBuilder<'_>, ids: &BTreeMap<char, u16>, input: &st
     Ok(())
 }
 
-pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
+/// Check that the family name has 1 to 48 ASCII letters, digits, spaces or hyphens.
+pub(crate) fn validate_family(family: &str) -> Result<(), String> {
     let family = family.trim();
     if family.is_empty() || family.len() > 48 || !family.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-') {
         return Err("Use 1 to 48 letters A to Z, digits, spaces or hyphens for the family.".into());
     }
+    Ok(())
+}
+
+pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
+    validate_family(family)?;
     if letters.is_empty() || letters.len() > 65000 {
         return Err("Map between 1 and 65,000 glyphs.".into());
     }

@@ -98,6 +98,29 @@ wide and 180 pixels tall per line. A multiline proof accepts up to 20
 lines of up to 80 characters. Single-line samples use the first 80
 characters. The proof clips text at the right edge.
 
+Use `document.exportFontSpecimen` for a printable PDF specimen of the same
+font. It takes the settings `document.exportFont` takes, without `format`,
+and optional `sizes`: 1 to 12 distinct point sizes from 4 to 288, by default
+`[72, 48, 36, 24, 18, 12]`. The US Letter pages draw the family name,
+headings, captions, code-point labels, and sample glyphs as vector outlines.
+The sample at each size wraps to the page width. The specimen shows the first
+sample line at the minimum, default, and maximum of each variation axis and
+at each named weight instance, and includes a grid of every mapped glyph.
+The result gives `pages` and `glyphs` along with the file or `dataBase64`, and
+reports the sample point sizes as `sizes`. The axis comparisons use the largest of those sizes up to
+24 pt that fits or the smallest larger size that fits, reported as `comparisonSize`
+(`null` when there are no variation axes). The width check uses drawn outlines
+and glyph positions, including spacing between glyphs. The line width ends at
+the rightmost outline or drawn glyph position. Export skips defaults that do not fit
+the sample and fails if no default fits the sample, if any explicit size fails to
+fit the sample, or if the axis comparisons need a size and none of the sample sizes fit them. In
+**Create Font**, click **PDF Specimen** under **Export**. While an action records,
+a `document.exportFont` or `document.exportFontSpecimen` call that writes a file
+at `path` is a step of the action; a call that returns `dataBase64`, or that
+fails, is not. While a dialog shows a preview, a call with `path` writes the
+drawing without the preview, as the other file exports do, and a call without
+`path` returns the font of the drawing as previewed.
+
 Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
 `sample`, `baseline`, `autoSpace`, `margin` and `features` to replace the document settings.
 Omitted text fields default to empty strings. The baseline defaults to 800.
@@ -7744,6 +7767,10 @@ already walks Image Trace. Short agent entry points:
   Asset Export.
   In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
+  `overrideExport` also points recorded `document.exportFont` steps there, ending the name in the step's `format`
+  (`ttf`, `otf`, `woff`, `woff2`, `svg`, `ufoz` or `png`), and `document.exportFontSpecimen` steps, ending it in
+  `.pdf`. With `overrideExport` off, a recorded font or specimen export with a `path` writes the same file for every
+  source file or data set, and Batch warns about it as for the other exports.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
   `color` its Button Mode color and `automaticAlignTo` how its Align steps play, as `ui.action.new` takes them; a param
@@ -12496,7 +12523,13 @@ warning. For a Data Sets source,
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
 for existing callers; the dialog starts with File + Number, and shows and sends the choice only when Destination is
 Folder. A folder source ignores this parameter. The folder
-destination and overridden Save/Export paths use the chosen stem with the output format's extension. An empty data
+destination and overridden Save/Export paths use the chosen stem with the output format's extension. Save and Save As
+steps and the Folder destination's final output reserve the unnumbered name for their extensions, regardless of step
+order. Before each redirected export runs, Batch tries the unnumbered name, then `-2`, `-3`, and so on before the
+extension. It uses the current artboard names and compares file names without case. It skips names reserved for saves
+or the Folder destination and names already written by an earlier step for the same source file or data set, including
+per-artboard files. For numbered names, Batch also skips candidates whose files already exist in the destination folder.
+Batch estimates output names up front when choosing stems for later sources and data sets. An empty data
 set name under Data Set Name falls back to the document stem plus its three-digit ordinal. Batch writes `/`, `\`,
 `:`, `<`, `>`, `"`, `|`, `?`, `*` and control characters in the data set's name as `-`, and adds the next free `-2`,
 `-3` suffix to a stem already used in the batch (compared without case). An output already in a destination folder
@@ -12524,6 +12557,9 @@ without a command, with a command the engine does not have, with params its comm
 `command.batch`, `action.batch` (batches cannot nest) or `prefs.import`, and names it the same way, from 1: with
 `commands` of an Unlock All and a `prefs.import`, the error is
 ``invalid parameters for `action.batch`: action step 2 (`prefs.import`) failed: `prefs.import` runs on its own, not as a batch step``.
+Batch checks explicit options for `document.exportFont` and `document.exportFontSpecimen`, including the font format,
+specimen sizes, family names, and kerning pair syntax, before opening a source file or selecting a data set. It reports
+the command's error with the step number. Each step checks saved font settings, glyphs, and the output path when it runs.
 Override Open skips `document.open` steps, and Override Save points `document.save` and `file.saveAs` steps at the
 destination folder. `file.open` and `file.save` are the app's commands, not the engine's, so a step with one is
 refused as an unknown command. An action recorded in the Actions panel leaves the artboard out,

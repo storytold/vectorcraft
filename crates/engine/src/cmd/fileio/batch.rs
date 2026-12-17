@@ -9,6 +9,19 @@ use super::super::{Result, Session, bad, str_param};
 use crate::{DocState, EngineError};
 
 pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
+    batch_with(s, p, |_| {})
+}
+
+/// A point in a batch step that [`batch_with`] reports to its caller.
+pub(super) enum Step<'a> {
+    /// The step is about to run; its command may still be changed.
+    Prepare(&'a Session, &'a mut Value),
+    /// The step ran and returned this result.
+    Completed(&'a Value),
+}
+
+/// Prepare each step with the current session and report its result as soon as it runs.
+pub(super) fn batch_with(s: &mut Session, p: &Value, step: impl FnMut(Step<'_>)) -> Result<Value> {
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
     let label = str_param(p, "label").unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
@@ -50,7 +63,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped));
+    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped, step));
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -153,6 +166,7 @@ fn run_steps(
     require_save_path: bool,
     cmds: &mut [Value],
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
+    mut step: impl FnMut(Step<'_>),
 ) -> Result<Vec<Value>> {
     let mut results = Vec::with_capacity(cmds.len());
     for c in cmds {
@@ -166,6 +180,7 @@ fn run_steps(
         if s.active().is_some() {
             s.begin_interaction(label)?;
         }
+        step(Step::Prepare(s, c));
         // `"params": null` reads as no params, so the artboards below can still be added.
         let mut params = c.get("params").filter(|v| !v.is_null()).cloned().unwrap_or(json!({}));
         let key = if crate::ON_ACTIVE_ARTBOARD.contains(&id.as_str()) {
@@ -219,6 +234,7 @@ fn run_steps(
         let selection =
             (standalone_paints && (id.starts_with("select.") || id == "layer.target")).then(|| s.active().map(|d| d.selection.clone())).flatten();
         let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(&id, &params)).map_err(|e| step_error(&e.to_string()))?;
+        step(Step::Completed(&v));
         if standalone_paints {
             s.inherit_new_art();
             if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {

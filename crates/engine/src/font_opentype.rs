@@ -96,7 +96,7 @@ impl Style {
         matches!(self, Self::Italic | Self::BoldItalic)
     }
 
-    fn instance_name(self, label: &str) -> String {
+    pub(crate) fn instance_name(self, label: &str) -> String {
         if self.italic() && !label.split([' ', '-']).any(|word| word.eq_ignore_ascii_case("Italic")) {
             format!("{label} Italic")
         } else {

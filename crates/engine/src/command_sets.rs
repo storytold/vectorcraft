@@ -113,6 +113,7 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 /// fonts can give the documents new revisions (they draw again, and type lays out again).
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
+    "document.exportFontSpecimen",
     "script.run",
     "command.batch",
     "document.find",
@@ -151,6 +152,14 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// dynamic symbol instance's art selected, they read the instance as queries do
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
+
+const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen"];
+
+/// Whether this query writes a file and journals the successful write. With no path, a font
+/// export reads the preview on show and returns the bytes.
+pub fn journaled_file_query(id: &str, params: &Value) -> bool {
+    JOURNALED_FILE_QUERIES.contains(&id) && params.get("path").and_then(Value::as_str).is_some_and(|path| !path.trim().is_empty())
+}
 
 /// Commands that act on the selection and take `ids` by selecting them first (`select.set`, with
 /// its checks), then running as on the selection: the result and the selection afterwards are the

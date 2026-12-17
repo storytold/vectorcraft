@@ -1114,20 +1114,38 @@ fn ask_path(
         return then(app, with_written_extension(&name, &ext, &keeps));
     }
     let mut request = PickRequest::save("export").file_name(name);
-    request.filters = filters.clone();
+    request.filters = filters;
     if let Some(folder) = folder {
         request = request.directory(folder);
     }
-    Ok(file_asks::ask(app, request, owner, move |app, picked| {
-        let Picked::Saved { path: picked, .. } = picked else { return Err("cancelled".into()) };
-        let picked = picked.to_string_lossy().into_owned();
+    Ok(ask_save_path(app, request, owner, ext, keeps, |path| Ok(path.to_string_lossy().into_owned()), then))
+}
+
+/// Ask for a save path, settle its extension and confirm replacement if the settled path exists.
+pub(crate) fn ask_save_path(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    owner: Owner,
+    ext: String,
+    keeps: impl Fn(&Format) -> bool + 'static,
+    path_name: impl Fn(&Path) -> Result<String, String> + 'static,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+) -> Value {
+    file_asks::ask(app, request.clone(), owner, move |app, picked| {
+        let picked = match picked {
+            Picked::Saved { path, .. } => path,
+            Picked::Failed(error) => return Err(error),
+            _ => return Err("cancelled".into()),
+        };
+        let picked = path_name(&picked)?;
         let path = with_written_extension(&picked, &ext, &keeps);
         if let Some((name, folder)) = portal_ask_again(app, &picked, &path) {
-            let folder = folder.map(|p| p.to_string_lossy().into_owned());
-            return ask_path(app, owner, None, name, folder, filters, ext, keeps, then);
+            let mut request = request.file_name(name);
+            request.directory = folder;
+            return Ok(ask_save_path(app, request, owner, ext, keeps, path_name, then));
         }
         replaces_unasked(app, &picked, &path, then)
-    }))
+    })
 }
 
 /// Whether the save panel's answer `picked` was made into another name, `path`, in a folder of the
@@ -2140,6 +2158,38 @@ mod tests {
 
     use super::{NO_FILE_TO_SAVE, SaveMode, plan, write_plan};
     use crate::{Services, VectorcraftApp};
+
+    #[test]
+    fn save_path_picker_reports_failure_and_keeps_cancellation_silent() {
+        use super::{Owner, PickRequest, ask_save_path, file_asks};
+
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        let ask = |app: &mut VectorcraftApp| {
+            ask_save_path(
+                app,
+                PickRequest::save("font specimen").file_name("Proof.pdf"),
+                Owner::Document,
+                "pdf".into(),
+                |_| false,
+                |path| Ok(path.to_string_lossy().into_owned()),
+                |_, _| panic!("the picker returned no path"),
+            )
+        };
+
+        assert_eq!(ask(&mut app), json!({"pending": "fileDialog"}));
+        let error = "The specimen save picker failed.";
+        picker.fail(error);
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, error);
+
+        assert_eq!(ask(&mut app), json!({"pending": "fileDialog"}));
+        let status_sets = app.ui.status_sets;
+        picker.cancel();
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.status_sets, status_sets);
+    }
 
     /// The wake check fails until a comparison thread wakes the window.
     #[cfg(not(target_arch = "wasm32"))]

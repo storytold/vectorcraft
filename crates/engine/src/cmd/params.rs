@@ -1142,11 +1142,18 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     check_member_keys(id, params)?;
     if in_batch {
         crate::schemas::check(spec, params, false)?;
+        match id {
+            crate::font_specimen::COMMAND => crate::font_specimen::check_explicit_options(params)?,
+            "document.exportFont" => crate::font_export::check_explicit_options(params)?,
+            _ => {}
+        }
     }
     if matches!(id, "command.batch" | "action.batch") && !in_batch {
+        let empty = Value::Object(Default::default());
         for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
             if let Some(step_id) = step.get("command").and_then(Value::as_str) {
-                let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
+                let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
+                let checked = check_params_in(step_id, step_params, true);
                 // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
                 match checked {
                     Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
