@@ -423,7 +423,8 @@ impl BrushPaintTool {
     /// Does the brush vary with the pen's `mode`: a Calligraphic brush with a value on
     /// it and a variation other than 0, a Scatter brush with a value on it whose two values differ,
     /// an Art brush whose width is on it with two different widths, or a Pattern brush whose scale
-    /// is on it with two different scales?
+    /// is on it with two different scales? A Bristle brush always varies with pressure, which
+    /// spreads and widens its strands, and never with the wheel.
     fn brush_varies_with(brush: &Brush, mode: Variation) -> bool {
         use vectorcraft_brush::BrushKind;
         let on = |m: Variation| m == mode;
@@ -432,7 +433,7 @@ impl BrushPaintTool {
             BrushKind::Scatter(s) => s.modes().into_iter().zip(s.values()).any(|(m, (a, b))| on(m) && a != b),
             BrushKind::Art(a) => a.width_mode.is_some_and(on) && a.width_range().0 != a.width_range().1,
             BrushKind::Pattern(p) => p.scale_mode.is_some_and(on) && p.scale_range().0 != p.scale_range().1,
-            BrushKind::Bristle(_) => false,
+            BrushKind::Bristle(_) => mode == Variation::Pressure,
         }
     }
     fn map(&self, cx: &ToolContext, acts: Vec<Action>) -> Vec<Action> {
@@ -906,7 +907,11 @@ mod tests {
                 ..Calligraphic::default()
             })
         };
-        let library = [Brush { name: "Swell".into(), kind: calligraphic(2.0) }, Brush { name: "Still".into(), kind: calligraphic(0.0) }];
+        let library = [
+            Brush { name: "Swell".into(), kind: calligraphic(2.0) },
+            Brush { name: "Still".into(), kind: calligraphic(0.0) },
+            Brush { name: "Hair".into(), kind: BrushKind::Bristle(vectorcraft_brush::Bristle::default()) },
+        ];
         let (mut d, _) = doc_with_rect();
         d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::to_value(library).unwrap());
         let (s, p) = (Selection::default(), paint());
@@ -942,6 +947,8 @@ mod tests {
         );
         d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Still"));
         assert_eq!(message(&d, &p, 1.0), None, "a brush on Pressure with no variation");
+        d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Hair"));
+        assert_eq!(message(&d, &p, 1.0), Some(Action::Status(NO_PEN_PRESSURE.into())), "a Bristle brush follows pressure");
 
         d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Swell"));
         let still = cx(&d, &s, &p);
