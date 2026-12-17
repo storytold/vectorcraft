@@ -85,7 +85,6 @@ impl RepeaterPath {
             && (0.0..=1000.0).contains(&self.scaling)
             && (0.001..=1e6).contains(&self.spacing)
             && (0.0..=1e6).contains(&self.gap)
-            && (!self.fixed_segment_gap || self.gap >= MIN_FIXED_SEGMENT_GAP)
             && (0.0..=1e6).contains(&self.amplitude)
             && (0.1..=256.0).contains(&self.frequency)
             && self.fixed_count <= 10_000

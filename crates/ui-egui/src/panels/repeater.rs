@@ -122,7 +122,7 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     let distance_fields = [
         ("shift", tl!("Shift:"), mode == "distance" && !sunflower, -1e6..=1e6),
         ("spacing", tl!("Spacing:"), (mode == "distance" || sunflower) && value("fixedCount") == 0.0, 0.001..=1e6),
-        ("gap", tl!("Gap:"), !along && !radial, if options["fixedSegmentGap"] == true { MIN_FIXED_SEGMENT_GAP..=1e6 } else { 0.0..=1e6 }),
+        ("gap", tl!("Gap:"), !along && !radial, if wave && options["fixedSegmentGap"] == true { MIN_FIXED_SEGMENT_GAP..=1e6 } else { 0.0..=1e6 }),
         ("amplitude", tl!("Amplitude:"), wave, 0.0..=1e6),
     ];
     // A Gap typed in the same pass as a Fixed Segment Gap click is committed first.
@@ -174,9 +174,10 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
         if show {
             let check = Checkbox::new(Bind::given(options[key] == true)).label(heading).id_salt(key).show(ui);
             if let Some(&on) = check.events.committed() {
-                // A fixed segment gap needs a positive gap, so turning it on raises a zero gap with it.
+                // In ZigZag and Waves a fixed segment gap needs a positive path gap, so turning it on
+                // raises a zero gap with it. Radial layouts read the radial gap and keep the path gap.
                 let current = typed_gap.unwrap_or_else(|| value("gap"));
-                let gap = (key == "fixedSegmentGap" && on && current < MIN_FIXED_SEGMENT_GAP).then_some(MIN_FIXED_SEGMENT_GAP);
+                let gap = (key == "fixedSegmentGap" && wave && on && current < MIN_FIXED_SEGMENT_GAP).then_some(MIN_FIXED_SEGMENT_GAP);
                 edit(match gap {
                     Some(gap) => json!({ key: on, "gap": gap }),
                     None => json!({ key: on }),
@@ -312,7 +313,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         ];
         row(ui, tl!("Geometry:"), |ui, name| {
             let pick = Select::new(name.to_owned(), Bind::given(layout.to_owned()), &layouts).show(ui);
-            edits.extend(pick.events.committed().map(|v| json!({ "geometry": v })));
+            edits.extend(pick.events.committed().map(|v| {
+                // ZigZag and Waves read the path gap as the fixed segment gap, so switching to them
+                // raises a gap below the minimum in the same edit.
+                let path = &r["pathOptions"];
+                let low = path["fixedSegmentGap"] == true && path["gap"].as_f64().is_none_or(|gap| gap < MIN_FIXED_SEGMENT_GAP);
+                if low && matches!(v.as_str(), "zigZag" | "waves") {
+                    json!({ "geometry": v, "pathOptions": { "gap": MIN_FIXED_SEGMENT_GAP } })
+                } else {
+                    json!({ "geometry": v })
+                }
+            }));
         });
         if layout == "grid" {
             let (w, h) = (num("extentW"), num("extentH"));
@@ -594,6 +605,30 @@ mod tests {
         panel.click("Fixed Segment Gap");
         let path = option(&panel, "pathOptions");
         assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(7.0)));
+    }
+
+    #[test]
+    fn a_radial_fixed_segment_gap_keeps_a_zero_path_gap() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "concentric", "pathOptions": {"gap": 0}})).unwrap();
+        panel.frame();
+        panel.click("Fixed Segment Gap");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(0.0)));
+    }
+
+    #[test]
+    fn switching_to_waves_raises_a_zero_gap_left_by_a_radial_fixed_gap() {
+        let mut panel = panel();
+        let radial = json!({"geometry": "concentric", "pathOptions": {"gap": 0, "fixedSegmentGap": true}});
+        panel.app().run("object.repeater.options", radial).unwrap();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.frame();
+        panel.click("Geometry");
+        panel.click("Waves");
+        assert_eq!(option(&panel, "geometry"), json!("waves"));
+        assert_eq!(option(&panel, "pathOptions")["gap"], json!(MIN_FIXED_SEGMENT_GAP));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
     }
 
     #[test]

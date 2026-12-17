@@ -482,6 +482,31 @@ fn an_inner_radius_past_the_boundary_leaves_each_radial_layout_empty() {
 }
 
 #[test]
+fn a_radial_fixed_segment_gap_reads_the_radial_gap_not_a_zero_path_gap() {
+    let mut s = session();
+    shapes(&mut s);
+    id_of(&s.execute("object.repeater.make", &json!({"geometry": "offsetPath", "pathOptions": {"gap": 0}})).unwrap());
+    for geometry in ["concentric", "spiral", "offsetSpiral", "polygonalSpiral"] {
+        s.execute("object.repeater.options", &json!({"geometry": geometry, "pathOptions": {"fixedSegmentGap": false}})).unwrap();
+        s.execute("object.repeater.options", &json!({"pathOptions": {"fixedSegmentGap": true}})).unwrap();
+        assert_eq!(info(&mut s)["pathOptions"]["gap"], json!(0.0), "{geometry} keeps the path gap");
+    }
+    // Moving the Repeater leaves the unused path gap alone.
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    assert_eq!(info(&mut s)["pathOptions"]["gap"], json!(0.0), "a move keeps the path gap");
+    // Layouts that do not read the flag take it as it is.
+    for geometry in ["grid", "alongPath", "offsetPath", "swirlingLines", "sunflower"] {
+        s.execute("object.repeater.options", &json!({"geometry": geometry})).unwrap();
+    }
+    // ZigZag and Waves read the zero path gap as the fixed gap, so they are refused until it is set.
+    for geometry in ["zigZag", "waves"] {
+        let err = s.execute("object.repeater.options", &json!({"geometry": geometry})).unwrap_err().to_string();
+        assert!(err.contains("at least 0.001 pt"), "{geometry}: {err}");
+    }
+    s.execute("object.repeater.options", &json!({"geometry": "waves", "pathOptions": {"gap": 0.001}})).unwrap();
+}
+
+#[test]
 fn release_gives_back_the_shapes_and_the_boundary() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);

@@ -10232,7 +10232,9 @@ The optional `pathOptions` object updates individual fields and leaves the other
   `rotateByPath` turns copies to match the tangent at each position.
 - `gap` adds space between parallel guides. Nonzero `fixedStripes` for Offset Path or
   `fixedSegments` for ZigZag and Waves fit that many guides across the region, up to 1024.
-  `fixedSegmentGap` measures the ZigZag and Waves gap between guide centers.
+  `fixedSegmentGap` measures the ZigZag and Waves gap between guide centers. With it on, ZigZag
+  and Waves need a `gap` of at least 0.001 points. Concentric, Spiral, Offset Spiral, and
+  Polygonal Spiral read `radialOptions.gap` for it instead.
 - `amplitude` gives the ZigZag or Wave height from its center in points. `frequency` is
   the number of cycles across the region. The defaults are 10 points and 3 cycles.
 

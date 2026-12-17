@@ -183,8 +183,16 @@ impl RepeaterGrid {
             && (0.0..=1000.0).contains(&self.content)
             && self.backdrop.valid()
             && self.path_options.valid()
+            && (!self.fixes_path_gap() || self.path_options.gap >= MIN_FIXED_SEGMENT_GAP)
             && self.radial_options.valid()
             && self.guide_art_angle.is_finite()
+    }
+
+    /// Whether the layout reads `path_options.gap` as a fixed segment gap, which then needs at
+    /// least [`MIN_FIXED_SEGMENT_GAP`]. Only ZigZag and Waves do; radial geometries read the
+    /// radial gap instead.
+    pub fn fixes_path_gap(&self) -> bool {
+        self.path_options.fixed_segment_gap && matches!(self.geometry, RepeaterGeometry::ZigZag | RepeaterGeometry::Waves)
     }
 
     /// The steps from one cell to the next across (x) and down (y), before Fixed Tile Count.
@@ -239,11 +247,11 @@ impl RepeaterGrid {
         let relative = self.guide_art_angle - self.angle;
         self.guide_art_angle = (angle + if reflected { -relative } else { relative }).rem_euclid(360.0);
         if self.geometry != RepeaterGeometry::Grid {
+            let min_gap = if self.fixes_path_gap() { MIN_FIXED_SEGMENT_GAP } else { 0.0 };
             let p = &mut self.path_options;
             p.spacing = (p.spacing * sx).clamp(0.001, 1e6);
             p.shift = (p.shift * sx).clamp(-1e6, 1e6);
             p.amplitude = (p.amplitude * sy).clamp(0.0, 1e6);
-            let min_gap = if p.fixed_segment_gap { MIN_FIXED_SEGMENT_GAP } else { 0.0 };
             p.gap = (p.gap * sy).clamp(min_gap, 1e6);
             if self.geometry.is_radial() {
                 let radius_scale = (sx * sy).sqrt();
