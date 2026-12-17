@@ -10215,7 +10215,8 @@ The optional `pathOptions` object updates individual fields and leaves the other
 
 - `mode` is `distance` (default), `nodes`, or `nodesAndSegments`. In distance mode, `spacing` gives
   the center-to-center distance in points (12.5 by default) and `shift` sets the point offset
-  along the guide. On a closed guide, shifted copies wrap around the start of the guide.
+  along the guide. On a closed guide, shifted copies wrap around the start of the guide, with or
+  without `fixedCount`, and are drawn in order from the shifted first copy.
   A nonzero `fixedCount` gives up to 10,000 evenly spaced copies per guide.
 - `shape` is `default`, `line`, `ellipse`, or `rectangle`. `scaledPath` fits a preset shape in the
   boundary. `proportionalScaling` keeps its proportions. Both are on by default.

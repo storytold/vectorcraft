@@ -1170,7 +1170,9 @@ impl RepeatSpec {
                     return Some(RepeatPlacements::default());
                 }
                 let source = self.source_in_frame(grid, bounds, count).ok()?;
-                let Some(b) = source.filter(|b| crate::repeater::fit_scale(grid, *b).is_some()) else {
+                // Only the Grid layout scales the source to fit a cell.
+                let grid_fits = |b: &Rect| grid.geometry != crate::repeater::RepeaterGeometry::Grid || crate::repeater::fit_scale(grid, *b).is_some();
+                let Some(b) = source.filter(grid_fits) else {
                     return Some(RepeatPlacements::default());
                 };
                 count.charge(crate::symbols::geometric_measurement_cost(boundary, true))?;
@@ -2431,6 +2433,19 @@ mod tests {
             g.clipped = clipped;
         }
         r
+    }
+
+    #[test]
+    fn a_path_layout_ignores_the_grid_cell_fit() {
+        // Grid extents and content that no finite cell fit can scale to, on a layout that never
+        // reads them.
+        let mut r = repeater(false);
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            g.geometry = crate::repeater::RepeaterGeometry::AlongPath;
+            (g.extent_w, g.extent_h, g.content) = (1e308, 1e308, 1000.0);
+        }
+        assert!(r.repeater_fit_valid());
+        assert!(!r.transforms(None).is_empty(), "the copies the check accepts are drawn");
     }
 
     #[test]

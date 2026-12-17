@@ -119,10 +119,20 @@ pub(crate) fn visit_path_placements(
                     }
                 }
             }
+            PathSpacing::Count(count) if count > 0 && closed => {
+                // As for distances: shift every position around the seam, keeping the copy order.
+                let step = length / count as f64;
+                let phase = shift.rem_euclid(length);
+                for i in 0..count {
+                    let distance = i as f64 * step + phase;
+                    if !add(if distance >= length { distance - length } else { distance })? {
+                        return Some(());
+                    }
+                }
+            }
             PathSpacing::Count(count) if count > 0 => {
                 let step = length / count as f64;
-                let center = if closed { 0.0 } else { step / 2.0 };
-                let start = shifted_start(center, shift, step);
+                let start = shifted_start(step / 2.0, shift, step);
                 for i in 0..count {
                     if !add((start + i as f64 * step).min(length))? {
                         return Some(());
@@ -388,6 +398,17 @@ mod tests {
         assert_eq!(whole.len(), 3);
         for (got, want) in whole.iter().zip(at(0.0)) {
             assert!(got.distance(want) < 1e-6, "{whole:?}");
+        }
+    }
+
+    #[test]
+    fn a_shift_on_a_closed_fixed_count_guide_keeps_the_copy_order() {
+        // A 100 pt perimeter with four copies: a 30 pt shift starts at 30 pt and wraps the last to 5 pt.
+        let guide = Rect::new(0.0, 0.0, 25.0, 25.0).to_path(0.01);
+        let at = path_placements(&guide, PathSpacing::Count(4), 30.0, 10).iter().map(|p| p.at).collect::<Vec<_>>();
+        assert_eq!(at.len(), 4);
+        for (got, want) in at.iter().zip([Point::new(25.0, 5.0), Point::new(20.0, 25.0), Point::new(0.0, 20.0), Point::new(5.0, 0.0)]) {
+            assert!(got.distance(want) < 1e-6, "{at:?}");
         }
     }
 }
