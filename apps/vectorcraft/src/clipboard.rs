@@ -23,7 +23,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, LaterRead, SystemClipboard, TryLaterRead};
-use vectorcraft_engine::cmd::clipboard::{BITMAP, FILE_HEAD, Flavour, PNG, TEXT, file_flavour};
+use vectorcraft_engine::cmd::clipboard::{BITMAP, COPIES, FILE_HEAD, Flavour, PNG, TEXT, file_flavour};
 #[cfg(windows)]
 use vectorcraft_ui_egui::sysclip::{ClipboardReadError, DeferredClipboardRead};
 
@@ -38,11 +38,11 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
 }
 
 #[cfg(windows)]
+pub use win::prepare_paste;
+#[cfg(windows)]
 pub(crate) use win::{
     capture_native_offer, capture_offer, prepare_shortcut_paste, publish_editor_clipboard, publish_editor_clipboard_owner, shortcut_text,
 };
-#[cfg(windows)]
-pub use win::{prepare_paste, written_sequence};
 
 /// The pixels of a PNG Copy offers, from which the system clipboard makes the platform's bitmap
 /// formats.
@@ -179,6 +179,10 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
         self.system(|s| Ok(s.owns())).ok().flatten()
     }
 
+    fn process_wide(&self) -> bool {
+        self.system.process_wide()
+    }
+
     fn written_image_signature(&self) -> Option<u64> {
         self.system.written_image_signature()
     }
@@ -218,9 +222,10 @@ const MAX_BYTES: usize = 64 << 20;
 /// data) names none.
 const MAX_URIS: usize = 1024;
 
-/// Whether a paste of one of `mimes` can take a copied file: one of them is not text.
+/// Whether a paste of one of `mimes` can take a copied file: one of them is neither text nor a
+/// copy ([`COPIES`]), which no file is.
 fn takes_files(mimes: &[&str]) -> bool {
-    mimes.iter().any(|&m| m != TEXT)
+    mimes.iter().any(|&m| m != TEXT && !COPIES.contains(&m))
 }
 
 /// The copied files `list` reads when a paste of `mimes` can take one ([`takes_files`]), with the
@@ -329,15 +334,6 @@ pub(crate) struct ClipboardStamp {
     pub(crate) formats: Option<Vec<u32>>,
 }
 
-/// Prepares a system clipboard operation only when the sequence does not identify our internal copy.
-#[cfg(any(windows, test))]
-fn prepare_external_offer<T>(sequence: u32, ours: Option<u32>, prepare: impl FnOnce() -> Option<T>) -> Option<T> {
-    if sequence != 0 && Some(sequence) == ours {
-        return None;
-    }
-    prepare()
-}
-
 /// Matches the captured owner, format list when available, and sequence. We also accept sequence
 /// advances observed while we held the clipboard lock for a read. An advance outside those reads
 /// can mean either that another reader requested a delayed format or that the owner copied again.
@@ -442,7 +438,6 @@ fn editor_image_formats(image: &egui::ColorImage) -> std::io::Result<(Vec<u8>, V
 mod win {
     use std::io;
     use std::num::NonZeroU32;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
     use clipboard_win::{formats, options::NoClear, raw};
@@ -452,8 +447,7 @@ mod win {
 
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardReadError, ClipboardStamp, DeferredClipboardRead, Flavor, MAX_BYTES, MAX_URIS, PNG, TEXT,
-        TryLaterRead, after_files, asked, bounded, copied_file, copied_paths, first_read, open_ui_clipboard, prepare_external_offer, same_offer,
-        takes_files,
+        TryLaterRead, after_files, asked, bounded, copied_file, copied_paths, first_read, open_ui_clipboard, same_offer, takes_files,
     };
 
     /// The most bytes of pixels a paste takes from a bitmap the clipboard holds, VectorCraft's own
@@ -471,11 +465,6 @@ mod win {
     /// Serializes the app's clipboard opens because a second thread's open and close end the
     /// first thread's open.
     static CLIPBOARD_LOCK: Mutex<Rendered> = Mutex::new(None);
-    static WRITTEN_SEQUENCE: AtomicU32 = AtomicU32::new(0);
-
-    pub fn written_sequence() -> Option<u32> {
-        NonZeroU32::new(WRITTEN_SEQUENCE.load(Ordering::Relaxed)).map(NonZeroU32::get)
-    }
 
     fn sequence() -> u32 {
         raw::seq_num().map_or(0, NonZeroU32::get)
@@ -540,32 +529,26 @@ mod win {
     }
 
     /// Captures the offer using metadata and leaves all reads to the paste worker.
-    pub fn prepare_paste(mimes: &[&str], ours: Option<u32>) -> Option<DeferredClipboardRead> {
-        prepare_external_offer(sequence(), ours, || {
-            let (copied, available) = match OpenClipboard::new(OpenMode::Snapshot) {
-                Ok(_open) => (open_stamp(), has(mimes)),
-                Err(_) => (stamp(None), true),
-            };
-            prepare_shortcut_paste(Arc::new(copied), ours, available)
-        })
+    pub fn prepare_paste(mimes: &[&str]) -> Option<DeferredClipboardRead> {
+        let (copied, available) = match OpenClipboard::new(OpenMode::Snapshot) {
+            Ok(_open) => (open_stamp(), has(mimes)),
+            Err(_) => (stamp(None), true),
+        };
+        prepare_shortcut_paste(Arc::new(copied), available)
     }
 
     /// Captures an offer without waiting for the clipboard or requesting data.
     pub(crate) fn capture_offer() -> ClipboardStamp {
-        let copied = stamp(None);
-        prepare_external_offer(copied.sequence, written_sequence(), || {
-            let _open = OpenClipboard::new(OpenMode::Snapshot).ok()?;
-            Some(open_stamp())
-        })
-        .unwrap_or(copied)
+        match OpenClipboard::new(OpenMode::Snapshot) {
+            Ok(_open) => open_stamp(),
+            Err(_) => stamp(None),
+        }
     }
 
     /// Checks a shortcut's captured offer and reads its formats on the paste worker.
-    pub(crate) fn prepare_shortcut_paste(copied: Arc<ClipboardStamp>, ours: Option<u32>, available: bool) -> Option<DeferredClipboardRead> {
-        prepare_external_offer(copied.sequence, ours, || {
-            let mut system = SystemClipboard::new();
-            available.then(|| Box::new(move |mimes: &[&str]| read_offer(&mut system, mimes, Some(&*copied), OpenMode::Wait)) as DeferredClipboardRead)
-        })
+    pub(crate) fn prepare_shortcut_paste(copied: Arc<ClipboardStamp>, available: bool) -> Option<DeferredClipboardRead> {
+        let mut system = SystemClipboard::new();
+        available.then(|| Box::new(move |mimes: &[&str]| read_offer(&mut system, mimes, Some(&*copied), OpenMode::Wait)) as DeferredClipboardRead)
     }
 
     /// Reads only Unicode text for a keyboard paste into a text editor.
@@ -607,19 +590,10 @@ mod win {
         Ok(after_files(formats, file_error)?)
     }
 
-    /// `flavors` written through `system`, and the clipboard's sequence kept as the app's own write
-    /// while the clipboard holds it.
+    /// `flavors` written through `system`, with the clipboard lock held.
     pub(super) fn write(system: &mut impl ClipboardBackend, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
         let _lock = lock(OpenMode::Try)?;
-        let written = system.write(flavors)?;
-        let after_write = sequence();
-        // The sequence is the write's only when the clipboard still holds the write after it was
-        // read (the owner marker, or no format after a clear) and no copy came since: another app
-        // can copy as soon as the write closes the clipboard.
-        let holds_write = if flavors.is_empty() { raw::count_formats() == Some(0) } else { system.owns() == Some(true) };
-        let ours = holds_write && sequence() == after_write;
-        WRITTEN_SEQUENCE.store(if ours { after_write } else { 0 }, Ordering::Relaxed);
-        Ok(written)
+        system.write(flavors)
     }
 
     /// `call` with the clipboard lock held, waited for as a UI-thread open waits for it.
@@ -1004,15 +978,6 @@ mod tests {
         let copied = stamp(10);
         let rendered = Some((stamp(10), 12));
         assert!(!same_offer(&copied, &stamp(13), rendered.as_ref()));
-    }
-
-    #[test]
-    fn an_internal_paste_skips_the_system_clipboard() {
-        let ours = Some(10);
-        let internal: Option<()> = prepare_external_offer(10, ours, || panic!("an internal paste must skip the system clipboard"));
-        assert!(internal.is_none());
-        assert_eq!(prepare_external_offer(11, ours, || Some(())), Some(()));
-        assert_eq!(prepare_external_offer(0, Some(0), || Some(())), Some(()));
     }
 
     /// A clipboard that holds `flavors` and lists `files`, or fails to list them with `files_fail`.

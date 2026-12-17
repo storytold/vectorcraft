@@ -318,7 +318,7 @@ fn an_any_thread_clipboard_paste_reads_text_vector_and_picture_on_the_worker() {
         let main = std::thread::current().id();
         let trace = Arc::new(Mutex::new(Vec::new()));
         let reads = trace.clone();
-        app.services.clipboard_read_later = Some(Box::new(move |mimes, _| {
+        app.services.clipboard_read_later = Some(Box::new(move |mimes| {
             assert_eq!(mimes, PASTE_ORDER);
             let reads = reads.clone();
             Some(Box::new(move |mimes| {
@@ -336,7 +336,7 @@ fn an_any_thread_clipboard_paste_reads_text_vector_and_picture_on_the_worker() {
         let work = app.adopt_system_clipboard_or_defer(true).unwrap().unwrap();
         assert!(trace.lock().unwrap().is_empty());
         let (result, _) = std::thread::spawn(work).join().unwrap();
-        assert_eq!(result.unwrap().unwrap().mime, expected);
+        assert_eq!(result.unwrap().unwrap().into_flavour().mime, expected);
         let reads = trace.lock().unwrap();
         assert_eq!(reads.as_slice(), if vector || text == "keep this text" { &[false][..] } else { &[false, true, true][..] });
     }
@@ -379,7 +379,7 @@ fn board_app() -> (VectorcraftApp, Arc<Mutex<Vec<Flavor>>>) {
     let board = Arc::new(Mutex::new(Vec::new()));
     app.clipboard = Clipboard::new(Board(board.clone()));
     let read_from = board.clone();
-    app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+    app.services.clipboard_read_later = Some(Box::new(move |_| {
         let read_from = read_from.clone();
         Some(Box::new(move |mimes: &[&str]| Ok(Board::first_of(&read_from, mimes))))
     }));
@@ -476,11 +476,10 @@ fn a_paste_of_the_apps_own_copy_keeps_a_gradient_mesh() {
 }
 
 /// Once another app's copy has replaced the internal clipboard, by a paste or by a
-/// `clipboard.importSvg` command, the formats an earlier Copy wrote are no longer the app's own:
-/// when the system clipboard holds them again, Paste loads them rather than pasting what the other
-/// app copied.
+/// `clipboard.importSvg` command, an earlier Copy the system clipboard holds again pastes as it was
+/// copied, not what the other app copied.
 #[test]
-fn formats_of_an_earlier_copy_are_loaded_after_another_apps_copy_replaces_the_internal_clipboard() {
+fn an_earlier_copy_the_clipboard_holds_again_pastes_exactly_after_another_apps_copy() {
     use vectorcraft_engine::cmd::clipboard::SVG;
 
     let red = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
@@ -495,15 +494,15 @@ fn formats_of_an_earlier_copy_are_loaded_after_another_apps_copy_replaces_the_in
         } else {
             app.run("clipboard.importSvg", json!({"svg": red})).unwrap();
         }
-        assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Group { .. }), "by paste: {by_paste}: the earlier copy's SVG, loaded");
+        assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Path { .. }), "by paste: {by_paste}: the earlier copy");
     }
 }
 
 /// A Copy or Cut run through the engine alone, of the same path after an edit, replaces the internal
-/// clipboard without writing formats: the formats the earlier Copy wrote are then loaded as they are,
-/// not taken as the new internal clipboard.
+/// clipboard without writing formats: Paste then takes the copy the system clipboard holds, the
+/// earlier one, as it was copied.
 #[test]
-fn an_engine_copy_or_cut_of_the_same_edited_path_invalidates_earlier_formats() {
+fn an_engine_copy_or_cut_without_formats_leaves_paste_to_the_copy_the_clipboard_holds() {
     for command in ["edit.copy", "edit.cut"] {
         let (mut app, _) = board_app();
         let (source, stroke) = copy_stroked_path(&mut app, false);
@@ -513,7 +512,7 @@ fn an_engine_copy_or_cut_of_the_same_edited_path_invalidates_earlier_formats() {
         let copied = &app.session.clipboard.nodes[0];
         assert_eq!(copied.id, source);
         assert_ne!(copied.appearance.stroke_at(None), Some(&stroke));
-        assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Group { .. }), "{command}: the earlier copy's SVG, loaded");
+        assert_eq!(paste_one(&mut app).appearance.stroke_at(None), Some(&stroke), "{command}: the earlier copy");
     }
 }
 
@@ -527,7 +526,7 @@ fn a_replaced_system_clipboard_cancels_a_queued_paste() {
     assert!(app.session.clipboard.has_art());
     let before = state(&app);
     let clipboard = app.session.clipboard.clone();
-    app.services.clipboard_read_later = Some(Box::new(|_, _| Some(Box::new(|_| Err("the system clipboard changed".into())))));
+    app.services.clipboard_read_later = Some(Box::new(|_| Some(Box::new(|_| Err("the system clipboard changed".into())))));
 
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
     assert_eq!(app.placing.pending.len(), 1);
@@ -551,7 +550,7 @@ fn saved_text_probe_failure_allows_a_png_paste_and_keeps_the_failed_copy() {
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let reads = calls.clone();
-    app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+    app.services.clipboard_read_later = Some(Box::new(move |_| {
         let reads = reads.clone();
         Some(Box::new(move |mimes| {
             let mut reads = reads.lock().unwrap();
@@ -572,7 +571,7 @@ fn saved_text_probe_failure_allows_a_png_paste_and_keeps_the_failed_copy() {
     assert_eq!(calls.len(), 3, "clipboard reads: {calls:?}, status: {}", app.ui.status);
     assert_eq!(calls[0], [TEXT]);
     assert_eq!(calls[1].as_slice(), &PASTE_ORDER[..PASTE_ORDER.len() - 1]);
-    assert_eq!(calls[2], PASTE_ORDER);
+    assert_eq!(calls[2], vectorcraft_engine::cmd::clipboard::PUBLIC_ORDER);
     let st = app.session.doc().unwrap();
     assert!(matches!(st.doc.node(st.selection.objects[0]).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Image(_))));
     assert_eq!(app.written_clipboard_text().as_deref(), Some(saved_copy_text.as_str()));
@@ -588,7 +587,7 @@ fn a_canceled_paste_clears_a_failed_copy_after_reading_changed_text() {
     assert!(app.ui.status.starts_with("Couldn't copy to the system clipboard: "));
     assert_ne!(held_text.as_deref(), Some("old text"));
 
-    app.services.clipboard_read_later = Some(Box::new(|_, _| {
+    app.services.clipboard_read_later = Some(Box::new(|_| {
         let mut reads = 0;
         Some(Box::new(move |mimes| {
             reads += 1;
@@ -623,7 +622,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 app.run("edit.copy", json!({})).unwrap();
                 let saved = app.field_paste_text();
                 assert_ne!(saved.as_deref(), Some("old text"));
-                app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+                app.services.clipboard_read_later = Some(Box::new(move |_| {
                     let mut reads = 0;
                     Some(Box::new(move |_| {
                         reads += 1;
@@ -677,7 +676,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 let (entered, started) = channel();
                 let (resume, release) = channel();
                 let release = Arc::new(Mutex::new(release));
-                app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+                app.services.clipboard_read_later = Some(Box::new(move |_| {
                     let mut reads = 0;
                     let entered = entered.clone();
                     let release = release.clone();
@@ -1035,7 +1034,10 @@ impl ClipboardBackend for OpenedAfterThePictureName {
     fn has(&mut self, mimes: &[&str]) -> bool {
         mimes.contains(&TEXT) || mimes.contains(&BITMAP)
     }
-    fn read_later(&mut self, _: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+    fn read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        if !self.has(mimes) {
+            return Ok(None);
+        }
         if self.opened {
             return Err(ClipboardError::Busy);
         }

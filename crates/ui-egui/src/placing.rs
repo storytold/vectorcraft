@@ -152,6 +152,9 @@ enum Pasted {
     Image(&'static str, Result<ImageRead, String>),
     /// Another flavour: the text that names the picture, when the picture couldn't be made.
     Flavour(Flavour),
+    /// A copy decoded from VectorCraft's private flavour or the Craft apps' objects, with what the
+    /// paste drops.
+    Copy(Box<vectorcraft_engine::cmd::clipboard::Clipboard>, vectorcraft_engine::cmd::clipboard::Report),
 }
 
 /// Files being read for Place.
@@ -435,13 +438,13 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
         let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
         let pasted = flavour.map(|flavour| {
-            flavour.map(|f| {
-                if crate::sysclip::imports_as_image(f.mime) {
+            flavour.map(|f| match f {
+                crate::sysclip::SystemPaste::Copy(clip, report) => Pasted::Copy(clip, report),
+                crate::sysclip::SystemPaste::Flavour(f) if crate::sysclip::imports_as_image(f.mime) => {
                     let (mime, read) = crate::sysclip::read_bitmap(f);
                     Pasted::Image(mime, read)
-                } else {
-                    Pasted::Flavour(f)
                 }
+                crate::sysclip::SystemPaste::Flavour(f) => Pasted::Flavour(f),
             })
         });
         Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, forget_unwritten, clipboard })))
@@ -591,7 +594,7 @@ pub(crate) const WAITING: &str = "Pasting when the dialog closes or the drag end
 
 /// Whether the paste read completed without a clipboard or bitmap error.
 fn pastes(r: &Result<Read, String>) -> bool {
-    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_)))))
+    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_) | Pasted::Copy(..)))))
 }
 
 /// Clears the status bar when it still shows that `p` is being read, or that its paste waits.
@@ -806,8 +809,12 @@ fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     // What another app copied replaces the internal clipboard; the formats of the app's last copy then
     // belong to a Copy or Cut made since the paste started, when there is one.
     let adopted = match paste.pasted {
-        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read).inspect(|_| forget_written_unless(app, kept.is_some())),
-        Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center).inspect(|_| forget_written_unless(app, kept.is_some())),
+        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
+        Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
+        Ok(Some(Pasted::Copy(clip, report))) => {
+            app.adopt_copy(*clip, &report);
+            Ok(())
+        }
         Ok(None) => {
             app.session.clipboard = paste.clipboard;
             Ok(())
@@ -863,14 +870,6 @@ fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     }
     if let Some(kept) = kept {
         app.session.clipboard = kept;
-    }
-}
-
-/// After a paste from another app replaced the internal clipboard: the formats of the app's last copy
-/// are dropped, unless `newer_copy` (a Copy or Cut made since the paste started, whose formats they are).
-fn forget_written_unless(app: &mut VectorcraftApp, newer_copy: bool) {
-    if !newer_copy {
-        app.clipboard_publishing.forget_written_formats();
     }
 }
 

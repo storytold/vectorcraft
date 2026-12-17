@@ -263,9 +263,7 @@ impl egui::plugin::Plugin for WindowsClipboardRouting {
         });
         if let Some(offer) = offer {
             let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
-            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_, ours| {
-                clipboard::prepare_shortcut_paste(Arc::clone(&offer), ours, true)
-            });
+            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_| clipboard::prepare_shortcut_paste(Arc::clone(&offer), true));
         }
     }
 }
@@ -856,8 +854,6 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
-        #[cfg(windows)]
-        clipboard_written_sequence: Some(clipboard::written_sequence),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
         // owner that never answers holds a text read for up to 4 s for each format it tries, and
         // quitting waits up to `craft::platform::clipboard::PROBE_STOP_WAIT` for that thread. Windows

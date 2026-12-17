@@ -26,12 +26,13 @@ use vectorcraft_doc::{
     Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
 };
 
-pub use flavours::{
-    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address, names_a_picture,
-};
-pub use flavours::{ImageRead, read_image, read_pixels};
 pub use craft_objects::Report;
 pub use craft_objects::model::Feature;
+pub use flavours::{
+    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour,
+    is_address, names_a_picture,
+};
+pub use flavours::{ImageRead, read_image, read_pixels};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};

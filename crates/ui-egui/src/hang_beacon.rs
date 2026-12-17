@@ -419,6 +419,14 @@ impl ClipboardBackend for Marked {
     fn offer(&mut self, flavors: Vec<Flavor>) {
         self.0.offer(flavors);
     }
+
+    fn owns(&mut self) -> Option<bool> {
+        self.0.owns()
+    }
+
+    fn process_wide(&self) -> bool {
+        self.0.process_wide()
+    }
 }
 
 #[cfg(test)]

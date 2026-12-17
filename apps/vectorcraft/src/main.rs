@@ -748,6 +748,8 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(target_os = "macos")]
     let _ = new_instance;
+    // Before any clipboard: every system clipboard of the process names VectorCraft's own copy alike.
+    vectorcraft_ui_egui::sysclip::register_formats();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();
