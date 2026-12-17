@@ -1278,6 +1278,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let f = &mut s.features;
                 for (title, field) in [
                     ("Ligatures (fi=ﬁ)", &mut f.ligatures),
+                    ("Ligature carets in font units (ﬃ=200+400)", &mut f.ligature_carets),
                     ("Alternates (A=BC)", &mut f.alternates),
                     ("Color layers (A=B#FF0000+C#0066FF)", &mut f.layers),
                     ("Weight masters (A=B)", &mut f.weight_masters),
@@ -2546,6 +2547,32 @@ mod tests {
         doc.artboards.push(doc.artboards[0].clone());
         assert!(collect(&doc, "", 800).is_err());
         Ok(())
+    }
+    /// The OpenType features section edits the ligature caret list.
+    #[test]
+    fn the_ligature_caret_field_edits_the_caret_list() {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 300, "height": 500, "name": "Carets"})).unwrap();
+        let uid = app.session.active().map(|st| st.uid);
+        let features = Features { ligatures: "fi=ﬁ".into(), ligature_carets: "ﬁ=100".into(), ..Default::default() };
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), features, ..Default::default() });
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        let edge = panel.rect("Resize window bottom edge");
+        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        panel.click("OpenType features");
+        panel.advance(1.);
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text == "Ligature carets in font units (ﬃ=200+400)"), "the section labels the field");
+        let field = panel.rect_role_with_value(craft::ui::contract::Role::TEXT_INPUT, "ﬁ=100");
+        panel.click_at(field.center());
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("ﬁ=150");
+        panel.frame();
+        let carets = panel.app().ui.font_studio.as_ref().map(|s| s.features.ligature_carets.clone());
+        assert_eq!(carets.as_deref(), Some("ﬁ=150"), "the field sets the caret list");
     }
 
     #[test]
