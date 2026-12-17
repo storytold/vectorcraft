@@ -1,0 +1,217 @@
+//! VectorCraft's private clipboard flavour: a copy as bytes another VectorCraft process pastes
+//! exactly.
+//!
+//! Layout: [`MAGIC`], the format version (`u32`), the side record's length and the document's
+//! length (`u64`s), then the side record (JSON) and the document (a native `.vectorcraft` file).
+//! All numbers are little-endian. The lengths let a read ignore the zero bytes a Windows read may
+//! return past the data.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
+
+use craft_geom::Rect;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use vectorcraft_doc::{Artboard, Guide, NodeId, TypeFragment, Unit};
+
+use craft_objects::Report;
+
+use super::{Clipboard, OBJECTS, SourceLayer, SymbolOptions, objects};
+use crate::cmd::{Result, bad};
+
+/// The private flavour's MIME type.
+pub const PRIVATE: &str = "application/x-vectorcraft-clip-v1";
+
+const MAGIC: &[u8; 8] = b"VCCLIP\r\n";
+/// The version this build writes and the newest it reads.
+const VERSION: u32 = 1;
+/// The bytes before the side record.
+const HEADER: usize = MAGIC.len() + 4 + 8 + 8;
+/// The largest side record read (the copied type and the Symbol Set densities are its large parts).
+const MAX_SIDE: u64 = 64 << 20;
+const CMD: &str = "clipboard.private";
+
+/// Tells this process's copies from another's: document ids ([`Clipboard::source_doc`]) are only
+/// unique within a process.
+static PROCESS: LazyLock<u64> = LazyLock::new(|| {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.finish()
+});
+
+/// What a copy holds besides the document [`Clipboard::own_document`] makes.
+#[derive(Serialize, Deserialize)]
+struct Side {
+    /// The symbols whose Symbol Options the document keeps.
+    symbol_options: Vec<String>,
+    source_artboard: Option<Rect>,
+    source_layers: Vec<Option<(Vec<NodeId>, Vec<String>)>>,
+    /// The process [`Self::source_doc`] belongs to ([`PROCESS`]).
+    process: u64,
+    source_doc: Option<u64>,
+    artboards: Vec<Artboard>,
+    guides: Vec<Guide>,
+    set_densities: BTreeMap<NodeId, Value>,
+    source_profiles: Option<[String; 2]>,
+    colors_converted: bool,
+    units: Unit,
+    type_range: Option<TypeFragment>,
+}
+
+impl Clipboard {
+    /// The clipboard as the private flavour's bytes ([`PRIVATE`]).
+    pub fn to_private(&self) -> Vec<u8> {
+        let mut d = self.own_document();
+        d.images = self.images.clone();
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
+        let side = Side {
+            symbol_options: self.symbol_options.keys().cloned().collect(),
+            source_artboard: self.source_artboard,
+            source_layers: self.source_layers.iter().map(|l| l.as_ref().map(|l| (l.ids.clone(), l.names.clone()))).collect(),
+            process: *PROCESS,
+            source_doc: self.source_doc,
+            artboards: self.artboards.clone(),
+            guides: self.guides.clone(),
+            set_densities: self.set_densities.clone(),
+            source_profiles: self.source_profiles.clone(),
+            colors_converted: self.colors_converted,
+            units: self.units,
+            type_range: self.type_range.as_deref().cloned(),
+        };
+        let side = serde_json::to_vec(&side).unwrap_or_default();
+        let options = vectorcraft_format::SaveOptions { compress: true, include_linked: true, ..Default::default() };
+        let doc = vectorcraft_format::save_with(&d, &options).unwrap_or_default();
+        let mut out = Vec::with_capacity(HEADER + side.len() + doc.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(side.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(doc.len() as u64).to_le_bytes());
+        out.extend_from_slice(&side);
+        out.extend_from_slice(&doc);
+        out
+    }
+
+    /// The clipboard the private flavour's `bytes` hold. Refused when they are not one, come from
+    /// a newer version, or go over the native format's read limits. A copy from another process
+    /// has no source document here.
+    pub fn from_private(bytes: &[u8]) -> Result<Self> {
+        let rest = bytes.strip_prefix(MAGIC).ok_or_else(|| bad(CMD, "not a VectorCraft copy"))?;
+        let (version, rest) = rest.split_first_chunk::<4>().ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let version = u32::from_le_bytes(*version);
+        if version > VERSION {
+            return Err(bad(CMD, format!("the copy comes from a newer VectorCraft (version {version})")));
+        }
+        let (side_len, rest) = rest.split_first_chunk::<8>().ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let (doc_len, rest) = rest.split_first_chunk::<8>().ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let (side_len, doc_len) = (u64::from_le_bytes(*side_len), u64::from_le_bytes(*doc_len));
+        if side_len > MAX_SIDE {
+            return Err(bad(CMD, "the copy's details are too large"));
+        }
+        let side_len = usize::try_from(side_len).map_err(|_| bad(CMD, "the copy is cut short"))?;
+        let (side, rest) = rest.split_at_checked(side_len).ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let doc_len = usize::try_from(doc_len).map_err(|_| bad(CMD, "the copy is cut short"))?;
+        let doc = rest.get(..doc_len).ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let side: Side = serde_json::from_slice(side).map_err(|e| bad(CMD, e.to_string()))?;
+        let file = vectorcraft_format::load_file(doc).map_err(|e| bad(CMD, e.to_string()))?;
+        let d = file.doc;
+        let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
+        let here = Clipboard {
+            images: d.images.clone(),
+            symbol_options,
+            source_artboard: side.source_artboard,
+            source_layers: side.source_layers.into_iter().map(|l| l.map(|(ids, names)| SourceLayer { ids, names })).collect(),
+            source_doc: side.source_doc.filter(|_| side.process == *PROCESS),
+            artboards: side.artboards,
+            guides: side.guides,
+            set_densities: side.set_densities,
+            source_profiles: side.source_profiles,
+            colors_converted: side.colors_converted,
+            units: side.units,
+            type_range: side.type_range.map(Arc::new),
+            ..Clipboard::default()
+        };
+        Ok(here.with_document(&d))
+    }
+}
+
+impl Clipboard {
+    /// The clipboard as the Craft apps' objects ([`OBJECTS`]): a craft-objects bundle of
+    /// [`objects::to_objects`]. `None` when it can't be encoded.
+    pub fn to_objects_bundle(&self) -> Option<Vec<u8>> {
+        craft_objects::bundle::encode(&objects::to_objects(self)).inspect_err(|e| log::warn!("clipboard craft-objects: {e}")).ok()
+    }
+
+    /// The clipboard a copy of type `mime` (one of [`COPIES`](super::COPIES)) holds, and what the
+    /// paste drops or replaces (nothing for VectorCraft's own copy). An error when `bytes` don't
+    /// decode within the format's limits: the paste then takes the next type on offer.
+    pub fn from_copy(mime: &str, bytes: &[u8]) -> Result<(Self, Report)> {
+        match mime {
+            PRIVATE => Self::from_private(bytes).map(|clip| (clip, Report::default())),
+            OBJECTS => {
+                let decoded = craft_objects::bundle::decode(bytes, &craft_objects::Limits::default()).map_err(|e| bad(CMD, e.to_string()))?;
+                Ok(objects::from_objects(decoded))
+            }
+            _ => Err(bad(CMD, format!("`{mime}` is not a copy"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Affine, PathData, Point, SubPath};
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+
+    fn copy() -> Clipboard {
+        let png = {
+            let mut out = Vec::new();
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        let corners = [Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 20.0)];
+        let path = Node::path(NodeId(1), PathData::single(SubPath::polyline(&corners, true)), Default::default());
+        let image = ImageObject {
+            key: "img1".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::translate((30.0, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Node::new(NodeId(2), NodeKind::Image(Box::new(image)));
+        Clipboard {
+            nodes: vec![path, image],
+            images: BTreeMap::from([("img1".to_string(), ImageBlob::new("image/png", png))]),
+            source_artboard: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
+            source_layers: vec![Some(SourceLayer { ids: vec![NodeId(7)], names: vec!["Art".into()] }), None],
+            source_doc: Some(3),
+            source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
+            units: Unit::Millimeters,
+            ..Clipboard::default()
+        }
+    }
+
+    #[test]
+    fn a_copy_round_trips_through_the_private_flavour() {
+        let clip = copy();
+        let mut bytes = clip.to_private();
+        // A Windows read may return zero bytes past the data.
+        bytes.extend([0; 16]);
+        assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    #[test]
+    fn a_newer_or_cut_short_copy_is_refused() {
+        let bytes = copy().to_private();
+        let mut newer = bytes.clone();
+        newer[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        assert!(Clipboard::from_private(&newer).is_err());
+        assert!(Clipboard::from_private(&bytes[..bytes.len() - 1]).is_err());
+    }
+}

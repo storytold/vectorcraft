@@ -11,6 +11,7 @@
 
 mod flavours;
 pub mod objects;
+mod private;
 pub(crate) mod resources;
 mod table;
 
@@ -26,9 +27,12 @@ use vectorcraft_doc::{
 };
 
 pub use flavours::{
-    AI, BITMAP, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, is_address, names_a_picture,
+    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address, names_a_picture,
 };
 pub use flavours::{ImageRead, read_image, read_pixels};
+pub use craft_objects::Report;
+pub use craft_objects::model::Feature;
+pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
@@ -474,23 +478,22 @@ impl Clipboard {
         d
     }
 
-    /// The clipboard with every color of its objects and of the resources it carries (swatches,
-    /// symbols, patterns, graphic styles, brushes, character and paragraph styles, the background
-    /// colors of copied artboards) mapped by `conv`, as Document Color Mode maps a document's
-    /// ([`super::colormgmt::convert_art_and_style_colors`]).
-    /// Images keep their pixels.
-    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color) -> Self {
+    /// A standalone document holding the objects and only the resources the clipboard carries:
+    /// not the swatches, graphic styles and brushes every new document starts with.
+    fn own_document(&self) -> Document {
         let mut d = self.to_document();
-        // Only what the clipboard carries: not the swatches, graphic styles and brushes every new
-        // document starts with.
         d.swatches = self.swatches.clone().into();
         d.swatch_groups = Default::default();
         d.graphic_styles = self.graphic_styles.clone().into();
         vectorcraft_brush::store(&mut d, &self.brushes);
-        // Not the stand-in document's own artboard and Document Setup colors: only what the
-        // clipboard carries is mapped.
-        super::colormgmt::convert_art_and_style_colors(&mut d, conv);
-        // `to_document` puts the objects in its one layer.
+        d
+    }
+
+    /// The clipboard with its objects and the resources they use taken from `d`, a document
+    /// [`Self::own_document`] made, and the rest (images, Symbol Options, source and paste
+    /// details) from `self`.
+    fn with_document(&self, d: &Document) -> Self {
+        // `own_document` puts the objects in its one layer.
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
         Self {
             nodes,
@@ -500,33 +503,43 @@ impl Clipboard {
             graphic_styles: d.graphic_styles.to_vec(),
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
-            brushes: vectorcraft_brush::library(&d),
+            brushes: vectorcraft_brush::library(d),
             graph_designs: d.graph_designs.clone(),
             images: self.images.clone(),
             symbol_options: self.symbol_options.clone(),
             source_artboard: self.source_artboard,
             source_layers: self.source_layers.clone(),
             source_doc: self.source_doc,
-            // The background colors of copied artboards map too.
-            artboards: self
-                .artboards
-                .iter()
-                .map(|a| {
-                    let mut a = a.clone();
-                    if let Some(c) = a.color.as_mut() {
-                        *c = conv(c);
-                    }
-                    a
-                })
-                .collect(),
+            artboards: self.artboards.clone(),
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             units: self.units,
-            // Conversion is for a paste of the objects.
-            type_range: None,
+            type_range: self.type_range.clone(),
         }
+    }
+
+    /// The clipboard with every color of its objects and of the resources it carries (swatches,
+    /// symbols, patterns, graphic styles, brushes, character and paragraph styles, the background
+    /// colors of copied artboards) mapped by `conv`, as Document Color Mode maps a document's
+    /// ([`super::colormgmt::convert_art_and_style_colors`]).
+    /// Images keep their pixels.
+    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color) -> Self {
+        let mut d = self.own_document();
+        // Not the stand-in document's own artboard and Document Setup colors: only what the
+        // clipboard carries is mapped.
+        super::colormgmt::convert_art_and_style_colors(&mut d, conv);
+        let mut clip = self.with_document(&d);
+        // The background colors of copied artboards map too.
+        for a in &mut clip.artboards {
+            if let Some(c) = a.color.as_mut() {
+                *c = conv(c);
+            }
+        }
+        // Conversion is for a paste of the objects.
+        clip.type_range = None;
+        clip
     }
 
     /// The objects as standalone SVG (`None` when there are none).

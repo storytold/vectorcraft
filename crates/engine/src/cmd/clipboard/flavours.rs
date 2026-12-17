@@ -15,6 +15,7 @@ use crate::EngineError;
 
 use super::super::place::pt_per_px;
 use super::super::{fileio, links};
+use super::private::PRIVATE;
 use super::{Clipboard, CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
 
 /// Plain text: a type-only copy's text, else the SVG markup (Include SVG Code).
@@ -46,9 +47,19 @@ pub const DXF: &str = "image/vnd.dxf";
 pub const DWG: &str = "image/vnd.dwg";
 /// An HP-GL plot file (`.plt`, `.hpgl`…) copied in a file manager, read as [`DXF`] is.
 pub const HPGL: &str = "application/vnd.hp-hpgl";
-/// What Paste reads from other apps, best first: vector art before text, text before bitmaps
-/// (word processors offer a picture of copied text too).
-pub const PASTE_ORDER: [&str; 6] = [SVG, PDF, EPS, EMF, TEXT, BITMAP];
+/// The Craft apps' shared format for copied objects (craft-objects; craft-platform's
+/// `CRAFT_OBJECTS`).
+pub const OBJECTS: &str = "application/x-craft-objects-v1";
+/// What Paste reads from the system clipboard when it doesn't hold this process's own copy (whose
+/// snapshot Paste takes without a read), best first: a copy another VectorCraft process made
+/// ([`PRIVATE`]), the Craft apps' objects ([`OBJECTS`]), then what other apps copy: vector art
+/// before text, text before bitmaps (word processors offer a picture of copied text too).
+pub const PASTE_ORDER: [&str; 8] = [PRIVATE, OBJECTS, SVG, PDF, EPS, EMF, TEXT, BITMAP];
+/// The types of [`PASTE_ORDER`] that paste as a decoded copy ([`Clipboard::from_private`],
+/// [`super::objects::from_objects`]): one that doesn't decode gives way to the types after it.
+pub const COPIES: &[&str] = PASTE_ORDER.split_at(2).0;
+/// The types of [`PASTE_ORDER`] other apps copy.
+pub const PUBLIC_ORDER: &[&str] = PASTE_ORDER.split_at(2).1;
 /// The types Paste asks for that a copied CAD drawing or plot file ([`DXF`], [`DWG`], [`HPGL`])
 /// pastes as.
 const VECTOR_ART: [&str; 4] = [SVG, PDF, EPS, EMF];
@@ -358,32 +369,41 @@ impl Clipboard {
         let types = self.flavour_types(svg, pdf, emf);
         let svg = types.contains(&SVG).then(|| self.svg()).flatten();
         let mut out = vec![];
-        let mut warnings: Vec<String> = vec![];
-        if !self.is_empty() && self.png_scale().is_none() {
-            warnings.push(TOO_LARGE_FOR_PNG.to_string());
-        }
-        let mut keep = |(bytes, notes): (Vec<u8>, Vec<String>)| {
+        let mut warnings: Vec<String> = self.copy_note().into_iter().collect();
+        for mime in types {
+            let (data, notes) = self.flavour_data(mime, || svg.clone());
             for w in notes {
                 if !warnings.contains(&w) {
                     warnings.push(w);
                 }
             }
-            bytes
-        };
-        for mime in types {
-            let data = match mime {
-                TEXT => self.text().or_else(|| svg.clone()).map(String::into_bytes),
-                SVG => svg.clone().map(String::into_bytes),
-                PDF => self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten().map(&mut keep),
-                EMF => self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten().map(&mut keep),
-                _ => self
-                    .png_scale()
-                    .and_then(|scale| self.png(scale).inspect_err(|e| log::warn!("clipboard PNG: {e}")).ok().flatten())
-                    .map(|(png, _, _, notes)| keep((png, notes))),
-            };
             out.extend(data.map(|data| Flavour { mime, data }));
         }
         (out, warnings)
+    }
+
+    /// What a Copy of these objects notes before any flavour is made: the art is too large for
+    /// its PNG.
+    pub fn copy_note(&self) -> Option<String> {
+        (!self.is_empty() && self.png_scale().is_none()).then(|| TOO_LARGE_FOR_PNG.to_string())
+    }
+
+    /// The bytes of one of [`Self::flavour_types`], with its encoder's warnings; `None` when it
+    /// can't be made (art too large to render). `svg` makes the SVG markup, which the SVG and,
+    /// for art other than type, the text are.
+    pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<String>) -> (Option<Vec<u8>>, Vec<String>) {
+        let split = |made: Option<(Vec<u8>, Vec<String>)>| made.map_or((None, vec![]), |(bytes, notes)| (Some(bytes), notes));
+        match mime {
+            TEXT => (self.text().or_else(svg).map(String::into_bytes), vec![]),
+            SVG => (svg().map(String::into_bytes), vec![]),
+            PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
+            EMF => split(self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten()),
+            _ => split(
+                self.png_scale()
+                    .and_then(|scale| self.png(scale).inspect_err(|e| log::warn!("clipboard PNG: {e}")).ok().flatten())
+                    .map(|(png, _, _, notes)| (png, notes)),
+            ),
+        }
     }
 }
 
@@ -433,6 +453,14 @@ impl Session {
             self.copies = self.copies.wrapping_add(1);
         }
         self.clipboard_copied = filled;
+    }
+
+    /// Replace the clipboard with `clip` as it is: a copy pasted from the system clipboard (this
+    /// process's own, another VectorCraft process's or another Craft app's), which pastes as a
+    /// copy made here does.
+    pub fn adopt_copy(&mut self, clip: Clipboard) {
+        self.clipboard = clip;
+        self.clipboard_copied = false;
     }
 
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
