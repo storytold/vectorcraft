@@ -240,7 +240,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drawing Mode",
             [],
             Some("Shift+D"),
-            "{mode?: normal|behind|inside} (inside needs one selected path, compound path or type; no param cycles normal → behind → inside → normal, going from behind back to normal when Draw Inside can't draw into the selection; when the Draw Inside target is isolated, drawing or pasting into it moves isolation to its clip group)",
+            "{mode?: normal|behind|inside} (inside needs one selected path, compound path or type; no param cycles normal → behind → inside → normal, going from behind back to normal when Draw Inside can't draw into the selection; when the Draw Inside target is isolated, drawing or pasting into it moves isolation to its clip group; when another document becomes current, Draw Inside turns into Draw Normal, and it comes back on the same object when that document is current again, unless a mode was picked meanwhile or the object was deleted; reverting the current document ends Draw Inside; Draw Behind stays on)",
             has_doc,
             draw_mode
         ),
