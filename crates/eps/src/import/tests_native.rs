@@ -6190,7 +6190,7 @@ fn type_drawn_in_another_font_keeps_the_layers() {
     let lines = [("Hello\r", 8221.5), ("World\r", 8201.5), ("Again\r", 8181.5), ("Today\r", 8161.5)];
     let list: Vec<Story<'_>> = lines.iter().map(|(t, y)| (*t, 0, (8146.5, *y), (0.0, 0.0), 0.0)).collect();
     let doc = text_document(&list).replace("/1 14.0", "/1 20.0");
-    let objects: String = (0..4u32).map(text_object).collect();
+    let objects: String = (0..4).map(text_object).collect();
     // The page draws each line in capitals: a font that isn't this one.
     let page = "0 0 0 1 setcmykcolor /Helvetica findfont 20 scalefont setfont \
                 5 85 moveto (HELLO) show 5 65 moveto (WORLD) show 5 45 moveto (AGAIN) show 5 25 moveto (TODAY) show";
@@ -6498,7 +6498,8 @@ fn glyphs_only_story(text: &str, frame: usize) -> String {
 /// with: a path that runs the other way, the same path flipped, or a copy whose own art path runs
 /// the other way puts them on the other side. A layout with its glyphs but not their positions is
 /// read the same way; one with positions keeps the spacing fitted from them. Other alignments and
-/// effects, and vertical type, keep no spacing.
+/// effects, and vertical type, keep no spacing. A frame whose matrix scales its layout up scales
+/// the number with it, as it does the type and a fitted spacing.
 #[test]
 fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     // A circle of radius 40 round the middle of the page, from its right: clockwise on the page, and
@@ -6521,14 +6522,17 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     ];
     let mut other_way = clockwise;
     other_way.reverse();
-    let frame = |points: &[(f64, f64); 13], carries: &str| {
-        let all: Vec<(f64, f64)> = points.iter().map(|(x, y)| canvas(*x, *y)).collect();
+    // A frame's segments are in its own space, which its matrix (key 2 of `carries`, if any) scales
+    // by `scale` onto the canvas.
+    let frame_in = |points: &[(f64, f64); 13], carries: &str, scale: f64| {
+        let all: Vec<(f64, f64)> = points.iter().map(|(x, y)| canvas(*x, *y)).map(|(x, y)| (x / scale, y / scale)).collect();
         let segment = |i: usize| (0..4).map(|j| format!("{} {}", all[i * 3 + j].0, all[i * 3 + j].1)).collect::<Vec<_>>().join(" ");
         format!(
             "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 2 /6 [ 0.5 1.5 ] {carries} >> >> >>",
             (0..4).map(segment).collect::<Vec<_>>().join(" ")
         )
     };
+    let frame = |points: &[(f64, f64); 13], carries: &str| frame_in(points, carries, 1.0);
     let options = "/11 << /4 20 /18 20.0 /6 false >>";
     let frames = [
         frame(&clockwise, options),
@@ -6540,12 +6544,14 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
         frame(&clockwise, options),
         frame(&clockwise, options),
         frame(&clockwise, options),
+        frame_in(&clockwise, &format!("/2 [ 2 0 0 2 0 0 ] {options}"), 2.0),
     ];
     let mut stories: Vec<String> = (0..6usize).map(|i| story("ABC\\r", &[i], "/0 0", "/1 8.0")).collect();
     stories.push(glyphs_only_story("ABC", 6));
     // Glyphs 5 apart, their centres 5 × 40/48 apart round the circle: fitted at 8 above the path.
     stories.push(round_story("abcdefgh", 5.0, 40.0, 40.0 / 48.0).replacen("<< /0 0 >> ]", "<< /0 7 >> ]", 1));
     stories.push(story("ABC\\r", &[8], "/0 0", "/1 8.0"));
+    stories.push(story("ABC\\r", &[9], "/0 0", "/1 8.0"));
     let doc = document_of(&frames, &stories);
     // The last object is a copy whose own art path is the circle drawn the other way round from
     // its frame's.
@@ -6560,11 +6566,11 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     let copy = format!(
         "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n8 /StoryIndex ,\n/Art :\nX=\n{art_circle}N\n;\n/ConfiningPath ,\n2 /TextAntialiasing ,\n;\n"
     );
-    let objects: String = (0..8u32).map(text_object).collect::<String>() + &copy;
+    let objects: String = (0..8).map(text_object).collect::<String>() + &copy + &text_object(9);
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = text_of(&r.document.layers[1]);
-    assert_eq!(texts.len(), 9, "{:?}", r.warnings);
+    assert_eq!(texts.len(), 10, "{:?}", r.warnings);
     // How far the middle of the laid-out glyphs' outlines stands from the circle's centre.
     let reach = |t: &vectorcraft_doc::TextObject| {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -6578,9 +6584,10 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
         sum / n
     };
     let spacings: Vec<f64> = texts.iter().map(|t| t.path_spacing).collect();
-    for i in [0, 1, 2, 6, 8] {
+    for i in [0, 1, 2, 6, 8, 9] {
         let outside = reach(texts[i]) > 40.0;
-        let expected = if outside { 4.0 } else { 10.0 };
+        let scale = if i == 9 { 2.0 } else { 1.0 };
+        let expected = scale * if outside { 4.0 } else { 10.0 };
         assert!((spacings[i] - expected).abs() < 1e-9, "object {i}, outside {outside}: {spacings:?}");
     }
     // The path the other way round, flipped, or the copy's own path the other way round, puts the

@@ -375,7 +375,7 @@ struct PathFrame {
     /// from the start of its range.
     flip: bool,
     /// Key 4, or key 18 where key 4 is left out (files that keep both keep the same number there),
-    /// in the text document's units; 0 where the frame leaves both out. It is what the file spaces type on a path round curves by (see
+    /// in the text document's units, held to ±1000; 0 where the frame leaves both out. It is what the file spaces type on a path round curves by (see
     /// [`Story::space_on_path`]). In the files read so far it is a whole number that is mostly the
     /// line's ascent at baseline alignment (its layout's key 14, rounded), though not always (a line
     /// set larger since keeps its number): whether it is Type on a Path Options › Spacing isn't
@@ -404,7 +404,8 @@ impl PathFrame {
             Some(2.0) => PathAlign::Center,
             _ => PathAlign::Baseline,
         };
-        let spacing = code("4").or_else(|| code("18")).filter(|v| v.is_finite()).unwrap_or(0.0);
+        // Held to ±1000, as a spacing fitted from the layout is (`path_spacing`).
+        let spacing = code("4").or_else(|| code("18")).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(-1000.0, 1000.0));
         PathFrame { effect, align, flip: matches!(options.get("0"), Some(Val::Bool(true))), spacing }
     }
 }
@@ -1483,23 +1484,30 @@ const MAX_TURN_POINTS: usize = 16_384;
 /// How far [`turn_under`]'s flattened outline of a path may stray from it, in points.
 const TURN_TOLERANCE: f64 = 0.1;
 
-/// `path`'s first subpath as points, and whether it is closed, for [`turn_under`]: flattened within
-/// [`TURN_TOLERANCE`], each curve in even steps of its parameter, checking before each curve that
-/// its steps fit in what is left of [`MAX_TURN_POINTS`]. Where they don't, the outline is the
-/// subpath's control polygon instead ([`control_polygon`]), so that a path too detailed to flatten
-/// still turns to the side it bends and its type is still spaced.
+/// `path`'s first subpath as points, and whether it is closed, for [`turn_under`]: each curve in
+/// even steps of its parameter, as many as keep within [`TURN_TOLERANCE`] of it ([`curve_steps`]),
+/// counted against what is left of [`MAX_TURN_POINTS`] before any is made. Each segment still to
+/// come keeps one point of that, so a curve whose steps don't fit takes only what is left: a coarser
+/// outline of that curve, which still bends as the curve does, under any stretch of it. A subpath
+/// with more segments than that is outlined by its control polygon, thinned to fit
+/// ([`control_polygon`]). Empty where a curve's points aren't numbers.
 fn turn_outline(path: &BezPath) -> (Vec<Point>, bool) {
     let (elements, closed) = first_subpath(path);
+    // The segments after the subpath's move: each takes at least one point.
+    let segments = elements.len().saturating_sub(1);
+    if segments >= MAX_TURN_POINTS {
+        return (control_polygon(elements), closed);
+    }
     let mut points: Vec<Point> = vec![];
-    for el in elements {
+    for (i, el) in elements.iter().enumerate() {
         let Some(from) = points.last().copied() else {
             // The subpath's first element is its move.
             points.extend(el.end_point());
             continue;
         };
-        let Some(steps) = curve_steps(from, el, MAX_TURN_POINTS.saturating_sub(points.len())) else {
-            return (control_polygon(elements), closed);
-        };
+        // What is left, less a point for each segment after this one: at least 1.
+        let room = MAX_TURN_POINTS.saturating_sub(points.len() + segments.saturating_sub(i));
+        let Some(steps) = curve_steps(from, el, room) else { return (vec![], closed) };
         let at = |i: usize| i as f64 / steps as f64;
         match *el {
             PathEl::LineTo(p) => points.push(p),
@@ -1527,13 +1535,14 @@ fn first_subpath(path: &BezPath) -> (&[PathEl], bool) {
     (rest.get(..end).unwrap_or_default(), matches!(rest.get(end), Some(PathEl::ClosePath)))
 }
 
-/// How many even steps of its parameter the segment `el` from `from` takes to stay within
-/// [`TURN_TOLERANCE`]: a step strays from a curve by at most an eighth of the step squared times the
-/// largest length of the curve's second derivative. `None` where that is more than `room` (or isn't
-/// a number), found from the curve's points without making any.
+/// How many even steps of its parameter the segment `el` from `from` takes to keep within
+/// [`TURN_TOLERANCE`], found from its points without making any: a step strays from a curve by at
+/// most an eighth of the step squared times the largest length of the curve's second derivative.
+/// At least 1 and at most `room` (fewer steps than it needs where it needs more). `None` where the
+/// curve's points aren't numbers, so it can't be measured.
 fn curve_steps(from: Point, el: &PathEl, room: usize) -> Option<usize> {
     let bend = match *el {
-        PathEl::LineTo(_) => return (room >= 1).then_some(1),
+        PathEl::LineTo(_) => return Some(1),
         PathEl::MoveTo(_) | PathEl::ClosePath => return Some(0),
         // The second derivative is 2 (p0 - 2 p1 + p2) throughout.
         PathEl::QuadTo(c, p) => 2.0 * (from.to_vec2() - 2.0 * c.to_vec2() + p.to_vec2()).hypot(),
@@ -1543,18 +1552,23 @@ fn curve_steps(from: Point, el: &PathEl, room: usize) -> Option<usize> {
             6.0 * (f - 2.0 * a + b).hypot().max((a - 2.0 * b + p).hypot())
         }
     };
-    let steps = (bend / (8.0 * TURN_TOLERANCE)).sqrt().ceil().max(1.0);
-    // Compared as floats, so steps too many for a `usize` (or not a number) don't fit.
-    (steps <= room as f64).then_some(steps as usize)
+    // `f64::max` passes over a NaN, so a point that isn't a number is checked here. A curve so
+    // large that its bend is infinite needs more steps than any room and takes all of it.
+    if bend.is_nan() {
+        return None;
+    }
+    let steps = (bend / (8.0 * TURN_TOLERANCE)).sqrt().ceil();
+    // Compared as floats, so steps too many for a `usize` don't fit.
+    Some(if steps < room as f64 { (steps as usize).max(1) } else { room.max(1) })
 }
 
 /// The control polygon of a subpath's `elements` (each segment's control points and its end, in
-/// order), for a path too detailed to flatten within [`MAX_TURN_POINTS`]: every so many of its
-/// points, few enough to fit, and its last. A curve's control polygon leaves and reaches it along
-/// its tangents, so where the curve bends one way the polygon turns as far, to the same side. It
-/// runs a little longer than the curve, which moves where the stretch between the brackets falls a
-/// little; thinned out, it is a coarser outline of the path, as a polygon through every so many
-/// of a long path's points is.
+/// order), for a subpath with more segments than [`MAX_TURN_POINTS`]: every so many of its points,
+/// few enough to fit, and its last. Thinned out like this it is a coarser outline of the path, as a
+/// polygon through every so many of a long path's points is. A curve's control polygon leaves and
+/// reaches it along its tangents, so where the curve bends one way the polygon turns as far, to the
+/// same side; it runs a little longer than the curve, which moves where the stretch between the
+/// brackets falls a little.
 fn control_polygon(elements: &[PathEl]) -> Vec<Point> {
     let points_of = |el: &PathEl| match *el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => [Some(p), None, None],
@@ -1907,7 +1921,11 @@ impl Story {
         } else {
             return;
         };
-        t.path_spacing = options.spacing * share * art_scale(to_doc);
+        // The number is in the frame's own space, as its layout is (it is mostly the layout's
+        // ascent, key 14): the frame's matrix and the art scale it as they scale the type and a
+        // fitted spacing (`Self::made_node`).
+        let Some(own) = self.own_scale(frame) else { return };
+        t.path_spacing = options.spacing * share * own * art_scale(to_doc);
     }
 
     /// Area type that the file lays lines out in, in a frame too short for its first line as it is
@@ -3223,9 +3241,11 @@ mod tests {
     }
 
     /// A path whose outline would take more than [`MAX_TURN_POINTS`] points is measured on at most
-    /// that many, and still turns as it bends, by about as much as the same shape drawn plainly: a
-    /// circle drawn in 200,000 straight steps, and a half circle drawn as one curve two billion
-    /// points across. A tenth of a point from either would take over 100,000 points.
+    /// that many, and still turns as it bends, by about as much as the same shape drawn plainly,
+    /// under the whole of it and under a stretch of it: a circle drawn in 200,000 straight steps
+    /// (outlined by its corners, thinned), and a half circle drawn as one curve two billion points
+    /// across (flattened more coarsely). Flattened within a tenth of a point, the first takes
+    /// 200,001 points and the second over 100,000.
     #[test]
     fn a_path_too_detailed_to_flatten_turns_within_the_point_budget() {
         use std::f64::consts::{PI, TAU};
@@ -3249,11 +3269,13 @@ mod tests {
             (polygon(200_000), polygon(64), 0.0, 1.0),
             (polygon(200_000), polygon(64), 0.25, 0.5),
             (half_circle(1e9), half_circle(50.0), 0.0, 1.0),
+            (half_circle(1e9), half_circle(50.0), 0.0, 0.25),
+            (half_circle(1e9), half_circle(50.0), 0.25, 0.5),
         ] {
             let made = turn_outline(&hostile).0.len();
             assert!(made <= MAX_TURN_POINTS, "{made} points");
             let (turn, expected) = (turn_under(&hostile, from, to), turn_under(&plain, from, to));
-            assert!(expected.abs() > PI / 4.0, "{expected}");
+            assert!(expected.abs() > PI / 8.0, "{expected}");
             assert!(turn.signum() == expected.signum() && (turn - expected).abs() < PI / 8.0, "{from}..{to}: {turn} against {expected}");
         }
     }
