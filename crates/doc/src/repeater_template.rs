@@ -139,9 +139,10 @@ fn ordered_template_placements(
             for &(area, source, bounds, transform) in &matched {
                 if (bounds + offset).intersect(region).area() > 0.0 {
                     let art_transform = translation * transform;
-                    if art_transform.is_finite() {
-                        placements.push(TemplatePlacement { area, source, art_transform, area_transform: translation });
+                    if !art_transform.is_finite() {
+                        return None;
                     }
+                    placements.push(TemplatePlacement { area, source, art_transform, area_transform: translation });
                 }
             }
         }
@@ -224,5 +225,17 @@ mod tests {
         let area = NamedTile { name: "right", bounds: Rect::new(10.0, 0.0, 20.0, 20.0) };
         let output = template_placements(tile, Rect::new(0.0, 0.0, 8.0, 20.0), &[area], &[area]).expect("valid layout");
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn a_translated_fit_that_overflows_rejects_the_whole_layout() {
+        let u = 2.0_f64.powi(1020);
+        let tile = Rect::new(0.0, 0.0, u, 1.0);
+        let area = NamedTile { name: "tile", bounds: tile };
+        let source = NamedTile { name: "tile", bounds: Rect::new(-7.0 * u, 0.0, -6.0 * u, 1.0) };
+        assert!(template_placements(tile, Rect::new(0.0, 0.0, 12.0 * u, 1.0), &[area], &[source]).is_none());
+        let nine = template_placements(tile, Rect::new(0.0, 0.0, 9.0 * u, 1.0), &[area], &[source]).expect("finite layout");
+        assert_eq!(nine.len(), 9);
+        assert!(nine.iter().all(|copy| copy.art_transform.is_finite()));
     }
 }
