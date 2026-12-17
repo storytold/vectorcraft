@@ -427,6 +427,102 @@ fn invalid_path_options_leave_the_layout_and_history_unchanged() {
 }
 
 #[test]
+fn radial_geometries_generate_live_nondegenerate_layouts() {
+    let mut s = session();
+    shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
+    let transforms = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(r).unwrap().kind else { panic!("a Repeat") };
+        spec.transforms(Some(d))
+    };
+    let mut layouts = vec![transforms(&s)];
+    let before = undo_steps(&s);
+    for geometry in ["concentric", "spiral", "offsetSpiral", "polygonalSpiral", "swirlingLines", "sunflower"] {
+        s.execute(
+            "object.repeater.options",
+            &json!({
+                "geometry": geometry,
+                "pathOptions": {"spacing": 7.5, "rotateByPath": true},
+                "radialOptions": {"innerRadius": 4, "shape": "square", "gap": 9, "fixedRings": 3, "sideShape": "curved"}
+            }),
+        )
+        .unwrap();
+        let copies = transforms(&s);
+        assert!(copies.len() > 3, "{geometry} has visible copies");
+        assert_eq!(info(&mut s)["copies"], json!(copies.len()));
+        assert_ne!(layouts.last(), Some(&copies), "{geometry} uses a different layout");
+        layouts.push(copies);
+    }
+    assert_eq!(undo_steps(&s), before + 6);
+    let sunflower = transforms(&s);
+    s.execute("object.repeater.options", &json!({"radialOptions": {"density": 2.5}})).unwrap();
+    assert_ne!(transforms(&s), sunflower, "density changes the sunflower spacing");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(transforms(&s), sunflower);
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": "radial.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    assert_eq!(transforms(&opened), sunflower);
+}
+
+#[test]
+fn an_inner_radius_past_the_boundary_leaves_each_radial_layout_empty() {
+    let mut s = session();
+    shapes(&mut s);
+    // The 100 point boundary's bounds reach about 70.7 points from their center.
+    let r = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
+    for geometry in ["concentric", "spiral", "offsetSpiral", "polygonalSpiral", "swirlingLines", "sunflower"] {
+        s.execute("object.repeater.options", &json!({"geometry": geometry, "radialOptions": {"innerRadius": 75}})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(r).unwrap().kind else { panic!("a Repeat") };
+        assert_eq!(spec.transforms(Some(d)).len(), 0, "{geometry} places no copy");
+        assert_eq!(info(&mut s)["copies"], json!(0));
+    }
+}
+
+#[test]
+fn a_radial_fixed_segment_gap_reads_the_radial_gap_not_a_zero_path_gap() {
+    let mut s = session();
+    shapes(&mut s);
+    id_of(&s.execute("object.repeater.make", &json!({"geometry": "offsetPath", "pathOptions": {"gap": 0}})).unwrap());
+    for geometry in ["concentric", "spiral", "offsetSpiral", "polygonalSpiral"] {
+        s.execute("object.repeater.options", &json!({"geometry": geometry, "pathOptions": {"fixedSegmentGap": false}})).unwrap();
+        s.execute("object.repeater.options", &json!({"pathOptions": {"fixedSegmentGap": true}})).unwrap();
+        assert_eq!(info(&mut s)["pathOptions"]["gap"], json!(0.0), "{geometry} keeps the path gap");
+    }
+    // Moving the Repeater leaves the unused path gap alone.
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    assert_eq!(info(&mut s)["pathOptions"]["gap"], json!(0.0), "a move keeps the path gap");
+    // Layouts that do not read the flag take it as it is.
+    for geometry in ["grid", "alongPath", "offsetPath", "swirlingLines", "sunflower"] {
+        s.execute("object.repeater.options", &json!({"geometry": geometry})).unwrap();
+    }
+    // ZigZag and Waves read the zero path gap as the fixed gap, so they are refused until it is set.
+    for geometry in ["zigZag", "waves"] {
+        let err = s.execute("object.repeater.options", &json!({"geometry": geometry})).unwrap_err().to_string();
+        assert!(err.contains("at least 0.001 pt"), "{geometry}: {err}");
+    }
+    s.execute("object.repeater.options", &json!({"geometry": "waves", "pathOptions": {"gap": 0.001}})).unwrap();
+}
+
+#[test]
+fn fixed_segments_take_a_zero_fixed_segment_gap() {
+    let mut s = session();
+    shapes(&mut s);
+    id_of(&s.execute("object.repeater.make", &json!({"geometry": "waves"})).unwrap());
+    // A nonzero Fixed Segments count sets the spacing, so the unused gap may be 0.
+    let fixed = json!({"pathOptions": {"fixedSegments": 4, "fixedSegmentGap": true, "gap": 0}});
+    s.execute("object.repeater.options", &fixed).unwrap();
+    s.execute("object.repeater.options", &json!({"geometry": "zigZag"})).unwrap();
+    assert_eq!(info(&mut s)["pathOptions"]["gap"], json!(0.0));
+    // Automatic segments read the gap again, so it needs the minimum.
+    let err = s.execute("object.repeater.options", &json!({"pathOptions": {"fixedSegments": 0}})).unwrap_err().to_string();
+    assert!(err.contains("at least 0.001 pt"), "{err}");
+    s.execute("object.repeater.options", &json!({"pathOptions": {"fixedSegments": 0, "gap": 0.5}})).unwrap();
+}
+
+#[test]
 fn release_gives_back_the_shapes_and_the_boundary() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);

@@ -307,6 +307,7 @@ fn a_damaged_editing_copy_leaves_the_page() {
     {
         let r = import(&bytes).unwrap();
         assert_eq!(names(&r.document), ["Layer 1"], "{:?}", r.warnings);
+        assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
     }
     // A file that has the data but not in a form that can be read says so (and a write over it asks).
     let r = import(&plain("this is not ascii85 {{{~>")).unwrap();
@@ -3128,6 +3129,9 @@ fn an_eps_whose_layers_cant_be_used_keeps_its_layer_tree() {
     let d = &r.document;
     assert_eq!(names(d), ["Layer 1", "Locked", "Hidden", "Layer 6"], "{:?}", r.warnings);
     let [back, locked, hidden, page] = &d.layers[..] else { panic!("{:?}", names(d)) };
+    assert!(back.extras().auto_layer_name.is_none());
+    assert!(locked.extras().auto_layer_name.is_none() && hidden.extras().auto_layer_name.is_none());
+    assert_eq!(page.extras().auto_layer_name, Some(6));
     let options = |l: &Node| (l.visible, l.locked, matches!(l.kind, NodeKind::Layer { printable: true, .. }));
     assert_eq!(
         [options(back), options(locked), options(hidden), options(page)],
