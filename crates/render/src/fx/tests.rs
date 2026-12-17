@@ -3119,6 +3119,246 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
     });
 }
 
+/// Transform copies of a banded Rasterize image share one frame allowance of band pixels: a copy
+/// past it is drawn at the frame's resolution and reported.
+#[test]
+fn transform_placements_share_the_frame_banded_pixel_allowance() {
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME, band_work_fallbacks};
+
+    let mut d = Document::new(250.0, 100.0);
+    let mut path = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    path.appearance.effects.extend([
+        Effect {
+            id: "rasterize".into(),
+            params: json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144}),
+            visible: true,
+        },
+        Effect { id: "distort.transform".into(), params: json!({"moveH": 125, "copies": 1}), visible: true },
+    ]);
+    d.insert(Some(d.layers[0].id), 0, path).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(60_000);
+    let (before, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let (band_fallbacks, work_fallbacks) = (crate::rasterize_band_fallbacks(), band_work_fallbacks());
+    let got = Renderer::new().render(&d, 250, 100, Affine::IDENTITY, &opts);
+    FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+    RASTERIZE_BUDGET.set(budget);
+
+    let fallback_draws = RASTERIZED_FROM_FRAME.get() - from_frame;
+    assert!(RASTERIZED.get() - before - fallback_draws > 1, "the first placement draws several bands");
+    assert_eq!(fallback_draws, 1, "the second placement draws at frame resolution");
+    assert_eq!(crate::rasterize_band_fallbacks() - band_fallbacks, 1, "the second placement reports a band fallback");
+    assert_eq!(band_work_fallbacks() - work_fallbacks, 1, "the fallback marks the raster as frame-dependent");
+    assert_eq!(got.pixel(50, 50), [0, 0, 0, 255], "the original placement draws");
+    assert_eq!(got.pixel(175, 50), [0, 0, 0, 255], "the translated placement draws");
+}
+
+/// A renderer that exported a larger region makes the same band decisions for a smaller one as a
+/// fresh renderer.
+#[test]
+fn smaller_export_plans_rasterize_bands_for_its_own_crop() {
+    compare_rasterize_band_allowance_across_export_crops(false);
+}
+
+/// Rasterize draws a child's whole Gaussian Blur raster once and reuses it across bands.
+#[test]
+fn rasterize_bands_reuse_a_childs_whole_blur_raster() {
+    use super::pixels::GAUSSIAN_BLUR_DRAWS;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut child = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(20.0, 5.0, 80.0, 95.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    child.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 288});
+    group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let (images, from_frame, blurs) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get(), GAUSSIAN_BLUR_DRAWS.get());
+    let mut r = Renderer::new();
+    r.threads = 0;
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert!(RASTERIZED.get() - images > 2, "the image draws in several bands");
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 0, "the banded image draws on its own grid");
+    assert_eq!(GAUSSIAN_BLUR_DRAWS.get() - blurs, 1, "the bands share the child's blur raster");
+}
+
+/// Bands discarded for an incomplete opacity mask keep their planned charge, warm or fresh.
+#[test]
+fn rasterize_bands_rejected_by_an_incomplete_mask_reserve_the_full_plan() {
+    compare_rasterize_band_allowance_across_export_crops(true);
+}
+
+fn compare_rasterize_band_allowance_across_export_crops(incomplete_mask: bool) {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind, OpacityMask};
+
+    let mut d = Document::new(150.0, 100.0);
+    let layer = Some(d.layers[0].id);
+    let mut first = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    if incomplete_mask {
+        d.images.insert("cut-mask".into(), ImageBlob::new("image/png", b"truncated mask PNG".to_vec()));
+        let image = ImageObject {
+            key: "cut-mask".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::translate((5.0, 5.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))));
+        first.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(d.alloc_id(), vec![image]), false)));
+        first = Node::group(d.alloc_id(), vec![Arc::new(first)]);
+    }
+    let first_id = first.id;
+    let mut later = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(105.0, 5.0, 145.0, 45.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    for (node, resolution) in [(&mut first, 144), (&mut later, 288)] {
+        let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": resolution});
+        node.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    }
+    d.insert(layer, 0, first).unwrap();
+    d.insert(layer, 1, later).unwrap();
+
+    // The large crop plans about 31,000 source pixels for the first image and the small crop
+    // about 19,000. The later image plans 25,600 in both crops.
+    let pixel_budget = PIXEL_CONTENT_BUDGET.replace(9_000.0);
+    let raster_budget = RASTERIZE_BUDGET.replace(6_000.0);
+    let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(if incomplete_mask { 34_000 } else { 50_000 });
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let large = Rect::new(0.0, 0.0, 150.0, 75.0);
+    let small = Rect::new(0.0, 0.0, 150.0, 45.0);
+    let draw = |r: &mut Renderer, region| {
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let fallbacks = crate::rasterize_band_fallbacks();
+        let image = r.render_region_with(&d, region, 1.0, &opts);
+        (image, RASTERIZED_FROM_FRAME.get() - from_frame, crate::rasterize_band_fallbacks() - fallbacks)
+    };
+    let mut r = Renderer::new();
+    let (_, large_retries, large_fallbacks) = draw(&mut r, large);
+    let cropped = r.pixel_fx.values().any(|e| e.node.id() == first_id && e.view.is_some());
+    let (warm, warm_retries, warm_fallbacks) = draw(&mut r, small);
+    let (fresh, fresh_retries, fresh_fallbacks) = draw(&mut Renderer::new(), small);
+    let (repeat, repeat_retries, repeat_fallbacks) = draw(&mut r, small);
+    FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+    RASTERIZE_BUDGET.set(raster_budget);
+    PIXEL_CONTENT_BUDGET.set(pixel_budget);
+
+    assert!(cropped, "the first image fills a cropped cache entry");
+    let expected_large = if incomplete_mask { 2 } else { 1 };
+    let expected_small = if incomplete_mask { 2 } else { 0 };
+    assert_eq!((warm_retries, warm_fallbacks), (fresh_retries, fresh_fallbacks));
+    assert_eq!((large_retries, large_fallbacks), (expected_large, expected_large));
+    assert_eq!((fresh_retries, fresh_fallbacks), (expected_small, expected_small));
+    assert_eq!(warm.pixels, fresh.pixels);
+    assert_eq!(repeat.pixels, fresh.pixels);
+    assert_eq!(repeat_fallbacks, fresh_fallbacks);
+    assert_eq!(repeat_retries, u64::from(incomplete_mask), "the repeated crop reuses the first image and draws any later retry");
+}
+
+/// The CMY and K passes of a CMYK frame make the same band decisions when the K pass reuses
+/// cached rasters.
+#[test]
+fn cmyk_ink_passes_replay_cached_rasterize_band_pixel_charges() {
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+
+    let mut d = cmyk_rasterized_symbol_group();
+    let layer = Some(d.layers[0].id);
+    let first = d.children_mut(layer).unwrap().remove(0);
+    // Both export planes use the same ink rasters for the Bitmap's banded child.
+    let mut bitmap = Node::group(d.alloc_id(), vec![first]);
+    let params = json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 72});
+    bitmap.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(layer, 0, bitmap).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(60_000);
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let band_fallbacks = crate::rasterize_band_fallbacks();
+    Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &opts);
+    FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 2, "the second image draws at frame resolution in both ink passes");
+    assert_eq!(crate::rasterize_band_fallbacks() - band_fallbacks, 2, "each ink pass reports the second image's band fallback");
+}
+
+/// A drop shadow reused from its cache charges the band pixels of its silhouette again.
+#[test]
+fn drop_shadow_cache_hits_replay_rasterize_band_pixel_charges() {
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+
+    let mut d = Document::new(250.0, 120.0);
+    let layer = Some(d.layers[0].id);
+    let mut rasterized_path = |rect| {
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+        path.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+        path
+    };
+    let child = rasterized_path(Rect::new(5.0, 5.0, 105.0, 105.0));
+    let later = rasterized_path(Rect::new(135.25, 5.25, 235.25, 105.25));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+    let params = json!({"x": 5, "y": 5, "blur": 2, "opacity": 75});
+    group.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+    d.insert(layer, 0, group).unwrap();
+    d.insert(layer, 1, later).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    // The silhouette and the visible child each draw about 40,000 source pixels, leaving too little for the later path.
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(100_000);
+    let mut r = Renderer::new();
+    let mut draw = || {
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let band_fallbacks = crate::rasterize_band_fallbacks();
+        let silhouettes = super::renderer::silhouettes();
+        let image = r.render(&d, 250, 120, Affine::IDENTITY, &opts);
+        (
+            image,
+            RASTERIZED_FROM_FRAME.get() - from_frame,
+            crate::rasterize_band_fallbacks() - band_fallbacks,
+            super::renderer::silhouettes() - silhouettes,
+        )
+    };
+    let (cold, cold_from_frame, cold_fallbacks, cold_silhouettes) = draw();
+    let (warm, warm_from_frame, warm_fallbacks, warm_silhouettes) = draw();
+    FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(cold_silhouettes, 1, "the first render draws the shadow silhouette");
+    assert_eq!(warm_silhouettes, 0, "the second render reuses the cached shadow");
+    assert_eq!(cold_from_frame, 1, "the later path draws at frame resolution");
+    assert_eq!(cold_fallbacks, 1, "the later path reports a band fallback");
+    assert_eq!(warm_from_frame, cold_from_frame, "the cached shadow leaves the same allowance for the later path");
+    assert_eq!(warm_fallbacks, cold_fallbacks, "both renders report the same band fallbacks");
+    assert_eq!(warm.pixels, cold.pixels);
+}
+
 fn cmyk_rasterized_symbol_group() -> Document {
     let mut d = rasterized_symbol_group();
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;

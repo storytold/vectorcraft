@@ -115,6 +115,25 @@ pub(crate) fn restore_rasterize_band_fallbacks(before: u64) {
 /// [`PIXEL_BUDGET`]: Object › Rasterize's limit. The bands together draw at most twice as many.
 pub(super) const BANDED_PIXELS: f64 = 64.0e6;
 
+/// Maximum source pixels planned for Rasterize bands in a frame or ink pass.
+const FRAME_BANDED_PIXELS: u64 = 256_000_000;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
+}
+
+pub(super) fn frame_banded_pixel_budget() -> u64 {
+    #[cfg(test)]
+    {
+        FRAME_BANDED_PIXEL_BUDGET.get()
+    }
+    #[cfg(not(test))]
+    {
+        FRAME_BANDED_PIXELS
+    }
+}
+
 /// Maximum number of bands drawn for one Rasterize image.
 const MAX_BANDS: usize = 32;
 
@@ -122,6 +141,24 @@ const MAX_BANDS: usize = 32;
 /// grid in bands ([`crate::RenderOptions::rasterize_bands`]), not while interacting or dragging.
 pub(crate) fn draws_in_bands(opts: &crate::RenderOptions) -> bool {
     opts.rasterize_bands && !opts.interacting && !opts.dragging
+}
+
+/// The request for a cached raster in a banded draw. It can contain several Rasterize images,
+/// each with its own grid and crop. An identical request reuses the planned charge. A different
+/// request redraws the raster so each image plans its bands for the current crop.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct BandRasterRequest {
+    view: Affine,
+    output: Affine,
+    px: f64,
+    visible: Rect,
+    screen: Rect,
+}
+
+impl BandRasterRequest {
+    pub(super) fn new(f: &Frame, screen: Rect) -> Option<Self> {
+        draws_in_bands(f.opts).then_some(Self { view: f.view, output: f.output, px: f.px, visible: f.visible, screen })
+    }
 }
 
 /// The bands in which a raster `w` × `h` pixels lying in the document as `to_doc` says reads the
@@ -299,6 +336,10 @@ pub(crate) struct PixelEntry {
     pub(super) lobe_fallback: bool,
     /// How many Rasterize band fallbacks each draw of this raster reports.
     pub(super) rasterize_band_fallbacks: u64,
+    /// The banded request the raster was made for: a hit needs the same one.
+    pub(super) band_request: Option<BandRasterRequest>,
+    /// Source pixels the request plans for Rasterize bands.
+    pub(super) banded_pixels: u64,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,

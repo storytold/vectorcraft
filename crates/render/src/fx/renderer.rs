@@ -5,9 +5,9 @@ use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Kep
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi,
-    effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, shade_filter, shadow_filter,
-    silhouette,
+    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
+    doc_raster_ppi, effect_paint, effect_rgb, frame_banded_pixel_budget, image_size, linear_key, note_band_work_fallback, pan_margin,
+    rasterize_band_fallbacks, shade_filter, shadow_filter, silhouette,
 };
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
@@ -108,10 +108,14 @@ impl Renderer {
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         let inputs = self.raster_inputs(f, n, reads);
+        let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
+        let band_pixels_left = frame_banded_pixel_budget().saturating_sub(self.banded_pixels);
         let exact = |e: &ShadowEntry| {
             e.linear == linear
                 && e.node.is(n)
                 && e.inputs == inputs
+                && e.band_request == band_request
+                && e.banded_pixels <= band_pixels_left
                 && (interacting || !e.moved)
                 && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
         };
@@ -129,6 +133,7 @@ impl Renderer {
                     note_lobe_fallback();
                 }
                 add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
+                self.banded_pixels += e.banded_pixels;
                 if e.image_left_out {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
@@ -163,11 +168,12 @@ impl Renderer {
                 // layer it would otherwise be drawn through, and made coarser in the same way. Made
                 // again at this zoom and rotation (after a pan), it covers a margin around the view
                 // too, so that later pans within the margin draw it.
+                // A draw that can plan bands uses the same crop whether the cache is warm or cold.
                 let ((x0, y0, w, h, scale), cropped) = match full {
                     Some(r) => (r, None),
                     None => {
                         let m = spread + around / f.px;
-                        let again = self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
+                        let again = band_request.is_none() && self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
                         let e = if again { pan_margin((screen.width(), screen.height()), m, budget, 8192.0) } else { 0.0 };
                         let room = over.map_or(screen.inflate(e, e), |o| screen.inflate(e, e).intersect(o));
                         let r = whole.intersect(room.inflate(m, m));
@@ -209,7 +215,9 @@ impl Renderer {
                 let work_fallbacks = band_work_fallbacks();
                 #[cfg(test)]
                 note_silhouette();
+                let banded_pixels_before = self.banded_pixels;
                 let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
+                let banded_pixels = self.banded_pixels - banded_pixels_before;
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
                 // what later drafts draw: its shadow is not kept for later frames.
                 let showed_still = crate::pattern::stills_in_draft() != stills;
@@ -277,6 +285,8 @@ impl Renderer {
                     failed,
                     lobe_fallback,
                     rasterize_band_fallbacks: rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                    band_request,
+                    banded_pixels,
                     image_left_out,
                     contour_fallbacks,
                     stamp,

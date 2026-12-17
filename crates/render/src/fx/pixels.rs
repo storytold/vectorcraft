@@ -1,10 +1,10 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
-    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane,
-    content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands, filter_region, filter_region_within, hard_edged,
-    image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget,
-    restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
+    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks,
+    bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands, filter_region, filter_region_within,
+    frame_banded_pixel_budget, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
+    rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -35,6 +35,7 @@ const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
 #[cfg(test)]
 thread_local! {
     static STROKE_ROW_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static GAUSSIAN_BLUR_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static PIXEL_CONTENT_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
     /// The raster buffer the bands compose into.
     pub(super) static BAND_DESTINATION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -238,9 +239,12 @@ impl Renderer {
         let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.px));
         let linear = linear_key(f.view);
         let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
+        let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());
         // Made again at this zoom and rotation (after a pan), a raster cropped to the view covers a
         // margin around the view too, so that later pans within the margin draw it.
-        let again = key.and_then(|key| self.pixel_fx.get(&key)).is_some_and(|e| e.linear == linear && e.valid.is_none())
+        // A draw that can plan bands uses the same crop whether the cache is warm or cold.
+        let again = band_request.is_none()
+            && key.and_then(|key| self.pixel_fx.get(&key)).is_some_and(|e| e.linear == linear && e.valid.is_none())
             && content.kept.is_none_or(|k| k.shared)
             && !f.opts.dragging;
         // A drag's raster of content cropped to the view covers a margin around the view too, of
@@ -327,9 +331,12 @@ impl Renderer {
         };
         // A raster a drag kept draws during a drag, while what the frame shows of the content lies
         // where its pixels are right ([`PixelEntry::valid`]).
+        let band_pixels_left = frame_banded_pixel_budget().saturating_sub(self.banded_pixels);
         let exact = |e: &PixelEntry| {
             e.linear == linear
                 && in_place(e, exact_pans)
+                && e.band_request == band_request
+                && e.banded_pixels <= band_pixels_left
                 && e.valid.is_none_or(|v| f.opts.dragging && holds(v, shown(full, screen, f.view * e.anchor, e.k)))
                 && e.node.is(content.node)
                 && Some(&e.inputs) == inputs.as_ref()
@@ -356,6 +363,7 @@ impl Renderer {
                 note_lobe_fallback();
             }
             add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
+            self.banded_pixels += e.banded_pixels;
             if e.image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -386,6 +394,7 @@ impl Renderer {
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
         let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contour_fallbacks);
         let band_fallbacks = rasterize_band_fallbacks();
+        let banded_pixels_before = self.banded_pixels;
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
@@ -438,6 +447,8 @@ impl Renderer {
             let outline = image_outline.as_ref().map(|g| (g, FillRule::NonZero)).or(content.outline);
             match fx {
                 RasterFx::GaussianBlur { radius, linear } => {
+                    #[cfg(test)]
+                    GAUSSIAN_BLUR_DRAWS.set(GAUSSIAN_BLUR_DRAWS.get() + 1);
                     let blur = if *linear { effects::pixel::gaussian_rgba_linear } else { effects::pixel::gaussian_rgba };
                     blur(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / px)
                 }
@@ -518,6 +529,8 @@ impl Renderer {
                 failed,
                 lobe_fallback,
                 rasterize_band_fallbacks: band_fallbacks,
+                band_request,
+                banded_pixels: self.banded_pixels - banded_pixels_before,
                 image_left_out,
                 contour_fallbacks,
                 stamp,
@@ -568,7 +581,7 @@ impl Renderer {
 
     /// Paint content into `ctx` in both planes of `ink` and draw the two composed into screen
     /// colors, without a soft proof, so a transparent Bitmap cutoff reads the content blended in
-    /// inks. Both passes start with the same symbol, image-stack, and offscreen allowances.
+    /// inks. Both passes start with the same symbol, image-stack, offscreen, and band pixel allowances.
     /// In a banded frame, both passes charge their stack work to the frame. Within a band, the
     /// CMY pass charges extra band work and the K pass charges the band. Nested transparent
     /// Bitmap effects, including earlier ones in the same appearance stack, paint once in screen colors.
@@ -579,18 +592,19 @@ impl Renderer {
         let inside_band = self.rasterize_band.is_some();
         let banded = !inside_band && draws_in_bands(frame.opts);
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let band_extra_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work);
+        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
         let mut cmy = vello_cpu::Pixmap::new(w, h);
         paint(self, ctx, &Frame { ink: cmy_ink, ..*frame });
         ctx.flush();
         ctx.render(&mut cmy, &mut self.resources);
+        let cmy_banded_pixels = self.banded_pixels;
         ctx.reset();
         (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.1, budgets.2, budgets.3);
         if inside_band {
             self.band_extra_symbol_nodes = self.band_extra_symbol_nodes.saturating_add(self.symbol_nodes.saturating_sub(budgets.0));
             self.band_extra_stack_work = self.band_extra_stack_work.saturating_add(self.stack_work.saturating_sub(budgets.4));
         } else {
-            (self.band_extra_symbol_nodes, self.band_extra_stack_work) = band_extra_work;
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
         }
         self.symbol_nodes = budgets.0;
         if !banded {
@@ -598,6 +612,8 @@ impl Renderer {
         }
         let mut k = vello_cpu::Pixmap::new(w, h);
         self.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
+        // The enclosing draw keeps the larger band pixel charge from the two passes.
+        self.banded_pixels = self.banded_pixels.max(cmy_banded_pixels);
         ctx.flush();
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
@@ -1159,8 +1175,7 @@ impl Renderer {
     /// a larger image drawn in bands and composed into the raster's pixels
     /// ([`Self::rasterize_bands`]). `None` falls back to the frame's resolution. Band planning
     /// limits and skipped or discarded bands count toward the output warning. A band planning
-    /// refusal marks the retry as frame-dependent and keeps it out of caches. A frame skips
-    /// further band draws once repeated and discarded band work reaches one extra symbol or image-stack allowance.
+    /// refusal or work limit marks the retry as frame-dependent and keeps it out of caches.
     fn first_rasterize(
         &mut self,
         f: &Frame,
@@ -1190,14 +1205,18 @@ impl Renderer {
             add_rasterize_band_fallbacks(1);
             return None;
         };
+        let band_pixels: u64 = bands.iter().map(|(_, part)| ((part.width() / cell).round() as u64) * ((part.height() / cell).round() as u64)).sum();
         if !bands.is_empty()
             && (self.band_extra_symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES
-                || (self.band_extra_stack_work > 0 && self.band_extra_stack_work >= self.stack_budget))
+                || (self.band_extra_stack_work > 0 && self.band_extra_stack_work >= self.stack_budget)
+                || band_pixels > frame_banded_pixel_budget().saturating_sub(self.banded_pixels))
         {
             note_band_work_fallback(true);
             add_rasterize_band_fallbacks(1);
             return None;
         }
+        // The frame reserves the full plan even when the draw discards its bands.
+        self.banded_pixels += band_pixels;
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
         let composed = self.rasterize_bands(f, r, rect, &bands, (pm.data_as_u8_slice_mut(), w, space), paint);
         composed.then_some(Rasterized::Composed(pm))

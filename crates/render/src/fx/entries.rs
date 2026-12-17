@@ -1,4 +1,4 @@
-use super::raster::ViewCrop;
+use super::raster::{BandRasterRequest, ViewCrop};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
     Rect, Size, Weak, effects,
@@ -96,6 +96,10 @@ pub(crate) struct ShadowEntry {
     pub(super) lobe_fallback: bool,
     /// How many Rasterize band fallbacks each reuse of this shadow reports.
     pub(super) rasterize_band_fallbacks: u64,
+    /// The banded request, the reach of effects above the shadow, and their crop.
+    pub(super) band_request: Option<(BandRasterRequest, f64, Option<Rect>)>,
+    /// Source pixels the request plans for Rasterize bands in the silhouette.
+    pub(super) banded_pixels: u64,
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,
