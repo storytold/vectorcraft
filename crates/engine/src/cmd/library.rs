@@ -176,6 +176,8 @@ pub struct LibraryPattern {
 /// The libraries of a session ([`Session::libraries`]).
 #[derive(Clone, Debug, Default)]
 pub struct Libraries {
+    /// Ephemeral picker identities, never stored in library files.
+    color_tokens: HashMap<(String, String), std::sync::Weak<()>>,
     /// The library folder: none in the web app and headless sessions.
     dir: Option<String>,
     /// (id: the file's stem, library), in name order.
@@ -185,6 +187,23 @@ pub struct Libraries {
 }
 
 impl Libraries {
+    /// Register a live identity for this color and return its current value.
+    pub fn color_token(&mut self, library: &str, name: &str) -> Option<(Color, std::sync::Arc<()>)> {
+        let color = self.get(library)?.colors.iter().find(|c| c.name == name)?.color;
+        self.color_tokens.retain(|_, token| token.strong_count() > 0);
+        let slot = self.color_tokens.entry((library.to_string(), name.to_string())).or_default();
+        let token = slot.upgrade().unwrap_or_else(|| std::sync::Arc::new(()));
+        *slot = std::sync::Arc::downgrade(&token);
+        Some((color, token))
+    }
+
+    /// Whether this token still names the same live color entry.
+    pub fn color_token_matches(&self, library: &str, name: &str, token: &std::sync::Arc<()>) -> bool {
+        self.color_tokens
+            .get(&(library.to_string(), name.to_string()))
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, token))
+    }
     pub fn dir(&self) -> Option<&str> {
         self.dir.as_deref()
     }
@@ -192,6 +211,7 @@ impl Libraries {
     /// Set the library folder and read its libraries (unreadable files are skipped). The folder
     /// is the app's own: automation roots don't apply to it ([`crate::file_access`]).
     pub fn set_dir(&mut self, dir: Option<String>) {
+        self.color_tokens.clear();
         self.dir = dir;
         self.libs.clear();
         if let Some(dir) = self.dir.clone() {
@@ -297,6 +317,16 @@ impl Libraries {
             }
             return Err(e);
         }
+        if let Some((_, after)) = self.libs.get(i) {
+            self.color_tokens.retain(|(library, name), token| {
+                token.strong_count() > 0
+                    && (library != id || {
+                        let old = before.colors.iter().find(|c| c.name == *name);
+                        let new = after.colors.iter().find(|c| c.name == *name);
+                        old.is_some() && old == new
+                    })
+            });
+        }
         self.sort();
         r
     }
@@ -306,6 +336,7 @@ impl Libraries {
             remove_file(&path)?;
         }
         self.libs.retain(|(i, _)| i != id);
+        self.color_tokens.retain(|(library, _), _| library != id);
         if self.current.as_deref() == Some(id) {
             self.current = None;
         }
@@ -1444,14 +1475,14 @@ fn edit_color(s: &mut Session, p: &Value) -> Result<Value> {
     let item = str_param(p, "item").ok_or_else(|| bad(C, "missing `item`"))?;
     let color = p.get("color").and_then(color_value).ok_or_else(|| bad(C, "bad colour"))?;
     let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
-    let old = lib.colors.iter().find(|c| c.name == item).ok_or_else(|| bad(C, "no such library color"))?;
-    if old.color != color {
-        s.libraries.change(&id, |lib| {
-            let entry = lib.colors.iter_mut().find(|c| c.name == item).ok_or_else(|| bad(C, "no such library color"))?;
-            entry.color = color;
-            Ok(())
-        })?;
-    }
+    lib.colors.iter().find(|c| c.name == item).ok_or_else(|| bad(C, "no such library color"))?;
+    // A previous replace may have succeeded before the directory flush failed.
+    // Persist even an equal in-memory value so a retry reconciles the file.
+    s.libraries.change(&id, |lib| {
+        let entry = lib.colors.iter_mut().find(|c| c.name == item).ok_or_else(|| bad(C, "no such library color"))?;
+        entry.color = color;
+        Ok(())
+    })?;
     Ok(json!({ "library": id, "item": item }))
 }
 

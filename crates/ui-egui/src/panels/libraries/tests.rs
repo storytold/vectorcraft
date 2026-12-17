@@ -671,7 +671,7 @@ fn edited_library_colors_survive_reload_without_changing_other_items() {
     app.session.libraries.set_dir(Some(dir.path().to_string_lossy().into_owned()));
     app.run("library.create", json!({"name": "Brand"})).unwrap();
     app.run("swatch.new", json!({"name": "Spot", "color": "#cc0044", "spot": true})).unwrap();
-    app.run("library.add", json!({"kind": "fillColor", "color": "#cc0044", "swatch": "Spot", "tint": 0.5})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "color": "#cc0044", "swatch": "Spot", "tint": 50})).unwrap();
     let name = app.session.libraries.get("Brand").unwrap().colors[0].name.clone();
     app.run("library.add", json!({"kind": "fillColor", "name": "Other", "color": "#ffffff"})).unwrap();
     app.run("library.createGroup", json!({"name": "Cool", "items": [{"kind": "fillColor", "item": name}]})).unwrap();
@@ -687,6 +687,63 @@ fn edited_library_colors_survive_reload_without_changing_other_items() {
     assert_eq!((lib.colors[0].spot.as_ref(), lib.colors[0].tint), (before.spot.as_ref(), before.tint));
     assert_eq!(lib.colors[1].color.to_hex(), "#ffffff");
     assert_eq!(group_names(&mut app), [("Cool".to_string(), vec!["New Spot".to_string()])]);
+}
+
+#[test]
+fn equal_library_color_edit_reconciles_the_saved_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app();
+    app.session.libraries.set_dir(Some(dir.path().to_string_lossy().into_owned()));
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Blue", "color": "#0044aa"})).unwrap();
+    let file = dir.path().join("Brand.vclibrary");
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{}").unwrap();
+    app.run("library.editColor", json!({"item": "Blue", "color": "#0044aa"})).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+}
+
+#[test]
+fn library_color_identity_rejects_replacement_but_keeps_unrelated_edits() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    for name in ["Blue", "Other"] {
+        app.run("library.add", json!({"kind": "fillColor", "name": name, "color": "#0044aa"})).unwrap();
+    }
+    let (_, token) = app.session.libraries.color_token("Brand", "Blue").unwrap();
+    app.run("library.editColor", json!({"item": "Other", "color": "#ffffff"})).unwrap();
+    assert!(app.session.libraries.color_token_matches("Brand", "Blue", &token));
+    app.run("library.removeItem", json!({"kind": "fillColor", "item": "Blue"})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Blue", "color": "#0044aa"})).unwrap();
+    assert!(!app.session.libraries.color_token_matches("Brand", "Blue", &token));
+}
+
+#[test]
+fn library_picker_refuses_replaced_entry_but_accepts_unrelated_edits() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    for name in ["Blue", "Other"] {
+        app.run("library.add", json!({"kind": "fillColor", "name": name, "color": "#0044aa"})).unwrap();
+    }
+    let panel = Harness::new(app, show);
+    let ctx = panel.ctx().clone();
+    let mut app = panel.app();
+    for replace in [false, true] {
+        crate::dialogs::color_picker::open_library(&mut app, "Brand", "Blue");
+        let id = app.color_dialogs.pickers.last().unwrap().id;
+        if replace {
+            app.run("library.removeItem", json!({"kind": "fillColor", "item": "Blue"})).unwrap();
+            app.run("library.add", json!({"kind": "fillColor", "name": "Blue", "color": "#abcdef"})).unwrap();
+        } else {
+            app.run("library.editColor", json!({"item": "Other", "color": "#ffffff"})).unwrap();
+        }
+        let dialogs = app.dialogs().unwrap();
+        assert!(dialogs.with(|h| h.set_json_field(&ctx, id, "color", json!(if replace { "#112233" } else { "#abcdef" }))).is_ok());
+        assert!(dialogs.with(|h| h.confirm_by_id(&ctx, id)));
+        crate::dialogs::color_picker::pump(&mut app, &ctx);
+        let color = app.session.libraries.get("Brand").unwrap().colors.iter().find(|c| c.name == "Blue").unwrap().color;
+        assert_eq!(color.to_hex(), "#abcdef");
+    }
 }
 
 fn group_dialogs_run_with_their_library_and_group() {

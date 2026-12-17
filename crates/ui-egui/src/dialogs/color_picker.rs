@@ -45,7 +45,7 @@ use crate::{VectorcraftApp, screen_color};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Target {
     /// A library color, independent of the active drawing.
-    Library { library: String, item: String, color: Color },
+    Library { library: String, item: String, color: Color, token: std::sync::Arc<()> },
     /// The fill proxy of the document it opened in (`None` with no document open).
     Fill { document: Option<u64>, reverts: u64 },
     /// The stroke proxy of the document it opened in (`None` with no document open).
@@ -528,7 +528,7 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
 
 /// Open a picker for a library entry. Its color is committed only on OK.
 pub(crate) fn open_library(app: &mut VectorcraftApp, library: &str, item: &str) {
-    let Some(color) = app.session.libraries.get(library).and_then(|l| l.colors.iter().find(|c| c.name == item)).map(|c| c.color) else { return };
+    let Some((color, token)) = app.session.libraries.color_token(library, item) else { return };
     let Some(dialogs) = app.dialogs() else { return };
     // Length-prefix the library ID so colons in either name cannot alias another entry.
     let key = format!("library:{}:{library}{item}", library.len());
@@ -538,7 +538,7 @@ pub(crate) fn open_library(app: &mut VectorcraftApp, library: &str, item: &str) 
     app.color_dialogs.pickers.retain(|o| o.id != id);
     app.color_dialogs.pickers.push(Open {
         id,
-        target: Target::Library { library: library.to_string(), item: item.to_string(), color },
+        target: Target::Library { library: library.to_string(), item: item.to_string(), color, token },
         start,
         unchanged: Unchanged::Keep(color),
         swatch_deleted: None,
@@ -873,12 +873,12 @@ fn finish(
         return;
     }
     match (result, &open.target) {
-        (Some(DialogResult::Ok(r)), Target::Library { library, item, color }) => {
+        (Some(DialogResult::Ok(r)), Target::Library { library, item, color, token }) => {
             if open.keeps(&r.picked) {
                 return;
             }
             let current = app.session.libraries.get(library).and_then(|l| l.colors.iter().find(|c| c.name == *item));
-            if !current.is_some_and(|c| c.color == *color) {
+            if !current.is_some_and(|c| c.color == *color) || !app.session.libraries.color_token_matches(library, item, token) {
                 app.status(tl!("The library color changed while the Color Picker was open"));
                 return;
             }
