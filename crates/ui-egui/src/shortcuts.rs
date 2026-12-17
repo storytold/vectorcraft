@@ -165,7 +165,16 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     };
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
-        None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
+        None => {
+            let mut params = shortcut_params(command);
+            if fired.source == FireSource::Key && command.id == "object.ungroup" {
+                if !params.is_object() {
+                    params = json!({});
+                }
+                params["preserveClippingMasks"] = json!(true);
+            }
+            crate::menus::invoke(app, &command.id, params);
+        }
     }
     #[cfg(windows)]
     if let Some(original_read) = original_read {

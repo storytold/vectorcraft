@@ -1,5 +1,7 @@
 use super::align::choice;
-use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
+use super::{
+    Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, bool_or, check_switches, json, object_param, ok, selected_roots,
+};
 
 pub(super) enum Arrange {
     Front,
@@ -173,11 +175,17 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     Ok(d.wrap(ids, |children| Node::group(gid, children))?)
 }
 
-pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
+pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
+    check_switches(p, &["preserveClippingMasks"], "object.ungroup")?;
+    let preserve_masks = bool_or(p, "preserveClippingMasks", false);
     let ids = selected_roots(s)?;
-    // With no group selected, the document, the selection and the undo history stay as they are.
+    // A selected clipping group, or a group serving as an active clipping path, stays intact.
     let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }))) {
+    let protected = |d: &Document, n: &Node| {
+        preserve_masks && (n.clips() || (n.is_clipping_path() && d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(Node::clips)))
+    };
+    // With no eligible group selected, the document, selection and undo history stay as they are.
+    if !ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }) && !protected(d, n))) {
         return ok();
     }
     s.edit("Ungroup", |d, sel| {
@@ -185,6 +193,10 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
         let mut ungrouped = vec![];
         for id in &ids {
             let Some(n) = d.node(*id) else { continue };
+            if protected(d, n) {
+                new_sel.push(*id);
+                continue;
+            }
             let NodeKind::Group { children, clip } = &n.kind else {
                 new_sel.push(*id);
                 continue;

@@ -193,6 +193,58 @@ fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
 }
 
+#[test]
+fn ungroup_key_preserves_clips_while_ungrouping_ordinary_groups() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+
+    let mut app = new_app();
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let mut rectangle =
+        |x| NodeId(app.session.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+    let (art, mask, a, b) = (rectangle(0), rectangle(2), rectangle(20), rectangle(32));
+    let select = |app: &mut VectorcraftApp, ids: &[NodeId]| {
+        app.session.execute("select.set", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    };
+    let group = |app: &mut VectorcraftApp, command| NodeId(app.session.execute(command, &json!({})).unwrap()["id"].as_u64().unwrap());
+    select(&mut app, &[art, mask]);
+    let clip = group(&mut app, "object.clippingMask.make");
+    select(&mut app, &[a, b]);
+    let plain = group(&mut app, "object.group");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let chord = Modifiers { shift: true, ..cmd() };
+
+    select(&mut app, &[clip]);
+    let before = undo_len(&app);
+    key_frame(&mut app, &ctx, tap(Key::G, chord));
+    assert_eq!(undo_len(&app), before);
+    assert!(app.session.doc().unwrap().doc.node(clip).unwrap().clips());
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![clip]);
+
+    // The dispatcher also accepts a command with non-object parameters.
+    for params in [json!(null), json!([]), json!("legacy"), json!(42), json!(false), json!({"ids": [clip.0], "preserveClippingMasks": false})] {
+        let command = CommandRef::with_params("object.ungroup", params);
+        crate::shortcuts::run_fired(&mut app, &ctx, &Fired::new(command, FireSource::Key, FirePhase::Press, 0.0));
+        assert_eq!(undo_len(&app), before);
+        assert!(app.session.doc().unwrap().doc.node(clip).unwrap().clips());
+    }
+
+    select(&mut app, &[clip, plain]);
+    let before = undo_len(&app);
+    key_frame(&mut app, &ctx, tap(Key::G, chord));
+    assert_eq!(undo_len(&app), before + 1);
+    assert!(app.session.doc().unwrap().doc.node(clip).unwrap().clips());
+    assert!(app.session.doc().unwrap().doc.node(plain).is_none());
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(app.session.doc().unwrap().doc.node(plain).is_some());
+
+    // A menu action still explicitly ungroups the clip.
+    select(&mut app, &[clip]);
+    crate::shortcuts::run_fired(&mut app, &ctx, &Fired::new(CommandRef::new("object.ungroup"), FireSource::Menu, FirePhase::Press, 0.0));
+    assert!(app.session.doc().unwrap().doc.node(clip).is_none());
+}
+
 fn zoom(app: &mut VectorcraftApp) -> f64 {
     app.view_mut().unwrap().zoom
 }

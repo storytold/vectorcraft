@@ -634,6 +634,30 @@ fn review_cleanup_keeps_reshaped_masks() {
     assert!(plain.doc().unwrap().doc.node(g).is_none(), "disjoint plain masks still clean up");
 }
 
+#[test]
+fn preserving_ungroup_keeps_a_group_used_as_a_clipping_path() {
+    let mut s = session();
+    let (art, mask) = art_and_donut(&mut s);
+    select(&mut s, &[art, mask]);
+    let clip = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    select(&mut s, &[mask]);
+    let mask_group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    assert!(s.doc().unwrap().doc.node(mask_group).unwrap().is_clipping_path());
+    assert!(s.doc().unwrap().doc.node(clip).unwrap().clips());
+    select(&mut s, &[mask_group]);
+    let undo = s.active().unwrap().history.undo.len();
+    s.execute("object.ungroup", &json!({"preserveClippingMasks": true})).unwrap();
+    assert_eq!(s.active().unwrap().history.undo.len(), undo);
+    assert!(s.doc().unwrap().doc.node(mask_group).is_some());
+
+    // An explicit Ungroup and Release still take apart the selected objects.
+    s.execute("object.ungroup", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(mask_group).is_none());
+    select(&mut s, &[clip]);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(clip).is_none());
+}
+
 /// Make Clipping Mask marks compound paths and type. Releasing or ungrouping the clip clears the mark.
 #[test]
 fn the_clipping_path_is_marked_whatever_its_kind_until_the_clip_goes() {

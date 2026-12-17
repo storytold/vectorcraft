@@ -158,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ungroup",
             ["Object"],
             Some("Cmd+Shift+G"),
-            "{ids?: [id…] (selected first; default: the selection)}",
+            "{ids?: [id…] (selected first; default: the selection), preserveClippingMasks?: bool (default false)}",
             has_object_selection,
             ungroup
         ),
