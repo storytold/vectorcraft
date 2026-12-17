@@ -665,6 +665,13 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let st = s.doc()?;
     let doc = &st.doc;
+    let all_editable = {
+        let editable = doc.editable();
+        roots.iter().all(|id| editable(*id))
+    };
+    if !all_editable {
+        return Err(bad(C, "each object must be editable"));
+    }
     let boundary = match p.get("boundary") {
         None => {
             // max_by keeps the last tie, so reverse paint order to favor the backmost candidate.
@@ -756,6 +763,13 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select a Repeater"));
     }
     let doc = &s.doc()?.doc;
+    let all_editable = {
+        let editable = doc.editable();
+        reps.iter().all(|id| editable(*id))
+    };
+    if !all_editable {
+        return Err(bad(C, "each Repeater must be editable"));
+    }
     let mut staged = (**doc).clone();
     let mut changes = vec![];
     for r in &reps {

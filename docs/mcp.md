@@ -10096,6 +10096,8 @@ in opacity masks, in `linkedSampledSymbols` and include a `warning` when this ha
 final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
+`object.repeater.make` and `object.repeater.options` refuse objects that are locked, hidden or on a locked artboard,
+including ones named in `ids`, and then change nothing.
 Set the `geometry` option to `alongPath`, `offsetPath`, `zigZag`, or `waves` to place copies along paths.
 Along Path follows the boundary by default. Offset Path makes parallel offsets of a guide line.
 ZigZag and Waves use freestanding cornered and smooth guides respectively. `angle` rotates guide
@@ -10104,7 +10106,8 @@ The optional `pathOptions` object updates individual fields and leaves the other
 
 - `mode` is `distance` (default), `nodes`, or `nodesAndSegments`. In distance mode, `spacing` gives
   the center-to-center distance in points (12.5 by default) and `shift` sets the point offset
-  along the guide. A nonzero `fixedCount` gives up to 10,000 evenly spaced copies per guide.
+  along the guide. On a closed guide, shifted copies wrap around the start of the guide.
+  A nonzero `fixedCount` gives up to 10,000 evenly spaced copies per guide.
 - `shape` is `default`, `line`, `ellipse`, or `rectangle`. `scaledPath` fits a preset shape in the
   boundary. `proportionalScaling` keeps its proportions. Both are on by default.
 - `scaling` scales copies as a percentage of the original artwork (100 by default).

@@ -1088,7 +1088,7 @@ impl RepeatSpec {
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
         let count = NestedCount::new(doc);
         let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
-        self.laid_out_in(bounds, interrupted, count.geometry(), self.kept(count.nodes(self.repeated()))).unwrap_or_default().kept
+        self.laid_out_in(bounds, interrupted, count.geometry(), self.kept(&count, count.nodes(self.repeated()))).unwrap_or_default().kept
     }
 
     /// A Repeater's grid frame: grid coordinates, with the center cell at the origin, to the
@@ -1206,14 +1206,14 @@ impl RepeatSpec {
         let count = NestedCount::new(doc);
         // Each instance draws the Repeats in the source again, so nested ones multiply (a 500 × 500
         // grid of one is 62.5 billion instances): keep the first that fit the budget.
-        self.placed_in(bounds, false, count.geometry(), self.kept(count.nodes(self.repeated()))).unwrap_or_default().kept
+        self.placed_in(bounds, false, count.geometry(), self.kept(&count, count.nodes(self.repeated()))).unwrap_or_default().kept
     }
 
     /// The instances [`Self::transforms`] places for `doc`, each with its sampled color.
     fn placed_instances(&self, doc: Option<&Document>) -> Vec<RepeatInstance> {
         let count = NestedCount::new(doc);
         let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
-        self.placed_in(bounds, interrupted, count.geometry(), self.kept(count.nodes(self.repeated()))).unwrap_or_default().kept
+        self.placed_in(bounds, interrupted, count.geometry(), self.kept(&count, count.nodes(self.repeated()))).unwrap_or_default().kept
     }
     /// How many instances the options budget. Repeater sources must have size; eligibility
     /// reuses nested costs collected in the same geometry budget walk.
@@ -1235,9 +1235,16 @@ impl RepeatSpec {
     /// group per instance: as many as fit
     /// in [`MAX_REPEAT_INSTANCES`] and [`MAX_REPEAT_COPIES`], at least one (a Repeater keeps none
     /// when its options make none).
-    fn kept(&self, nested: Cost) -> usize {
+    fn kept(&self, count: &NestedCount, nested: Cost) -> usize {
         let floor = usize::from(!matches!(self.kind, RepeatKind::Repeater(_)));
-        self.kind.count().min(MAX_REPEAT_INSTANCES / nested.instances.max(1)).min(MAX_REPEAT_COPIES / nested.copies.saturating_add(1)).max(floor)
+        // A clipped Repeater copies its boundary and the Repeat and clip groups once, before any
+        // copy. The boundary is counted with `count`, sharing its cached costs as [`Self::in_all`] does.
+        let fixed = match (&self.kind, self.boundary()) {
+            (RepeatKind::Repeater(g), Some(b)) if g.clipped => count.nodes(std::slice::from_ref(b)).copies.saturating_add(2),
+            _ => 0,
+        };
+        let copies = MAX_REPEAT_COPIES.saturating_sub(fixed);
+        self.kind.count().min(MAX_REPEAT_INSTANCES / nested.instances.max(1)).min(copies / nested.copies.saturating_add(1)).max(floor)
     }
     /// How many instances this Repeat draws ([`Self::transforms`] for `doc`): as many as its
     /// options make, fewer when the Repeats in its source would take it past
@@ -1246,9 +1253,12 @@ impl RepeatSpec {
         match self.kind {
             RepeatKind::Repeater(_) => {
                 let count = NestedCount::new(doc);
-                self.measured_layout(count.geometry()).placement_count.min(self.kept(count.nodes(self.repeated())))
+                self.measured_layout(count.geometry()).placement_count.min(self.kept(&count, count.nodes(self.repeated())))
             }
-            _ => self.kept(NestedCount::new(doc).nodes(self.repeated())).min(self.kind.count()),
+            _ => {
+                let count = NestedCount::new(doc);
+                self.kept(&count, count.nodes(self.repeated())).min(self.kind.count())
+            }
         }
     }
 
@@ -1259,7 +1269,7 @@ impl RepeatSpec {
             return cost;
         }
         let nested = count.nodes(self.repeated());
-        let kept = self.kept(nested).min(self.count_from(count));
+        let kept = self.kept(count, nested).min(self.count_from(count));
         let mut cost = Cost {
             instances: kept.saturating_mul(nested.instances.max(1)),
             copies: kept.saturating_mul(nested.copies.saturating_add(1)).saturating_add(1),
@@ -1377,7 +1387,7 @@ impl RepeatSpec {
             let pad = outset();
             self.placed_boxes(source, transforms).map(|b| to_frame.transform_rect_bbox(b).inflate(pad, pad))
         };
-        let kept = self.kept(count.nodes(self.repeated()));
+        let kept = self.kept(&count, count.nodes(self.repeated()));
         let Some(RepeatPlacements { kept: transforms, .. }) = self.laid_out_in(source, interrupted, count.geometry(), kept) else {
             return self.interrupted_repeater_bounds(to_frame, outset);
         };
@@ -1438,7 +1448,7 @@ impl RepeatSpec {
             return layout.clone();
         }
         let (source, source_interrupted) = self.budget_source_bounds(count);
-        let placements = self.laid_out_in(source, source_interrupted, count, self.kept(count.nodes(self.repeated())));
+        let placements = self.laid_out_in(source, source_interrupted, count, self.kept(count, count.nodes(self.repeated())));
         let refused = placements.is_none();
         let interrupted = refused || (source_interrupted && !matches!(self.kind, RepeatKind::Repeater(_)));
         let RepeatPlacements { kept: transforms, generated: placement_count, grid_source } = placements.unwrap_or_default();
@@ -2427,6 +2437,26 @@ mod tests {
         let kept = outer.instances(None);
         assert!(kept > 0);
         assert!(kept * expanded_cost <= MAX_REPEAT_COPIES, "the outer copies include the complex boundary");
+    }
+
+    #[test]
+    fn a_clipped_repeater_reserves_its_boundary_before_keeping_copies() {
+        let boundary = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default()));
+        // 999 squares of 5 units and 4 empty groups of 1: 5,000 units a copy, a whole divisor of the allowance.
+        let source = (0..999).map(|_| sq(0.0, 0.0, 1.0)).chain((0..4).map(|_| Arc::new(Node::group(NodeId(3), vec![])))).collect();
+        let mut r = RepeatSpec::repeater(source, boundary);
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            (g.extent_w, g.extent_h, g.space_x, g.space_y) = (1.0, 1.0, 0.0, 0.0);
+        }
+        let count = NestedCount::new(None);
+        let per_copy = count.nodes(r.repeated()).copies + 1;
+        assert_eq!(per_copy, 5000);
+        assert!(r.count_from(&count) * per_copy > MAX_REPEAT_COPIES, "the copy allowance limits this Repeater: {}", r.count_from(&count));
+        assert!(r.in_all(&count).copies <= MAX_REPEAT_COPIES, "{} copies with the clip", r.in_all(&count).copies);
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            g.clipped = false;
+        }
+        assert_eq!(r.kept(&count, count.nodes(r.repeated())), MAX_REPEAT_COPIES / per_copy, "the unclipped allowance is unchanged");
     }
 
     #[test]

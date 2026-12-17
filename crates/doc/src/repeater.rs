@@ -18,7 +18,7 @@ mod backdrop;
 mod path_layout;
 
 pub use backdrop::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterBackdrop};
-pub use path_layout::{GuideShape, PathMode, RepeaterGeometry, RepeaterPath};
+pub use path_layout::{GuideShape, MIN_FIXED_SEGMENT_GAP, PathMode, RepeaterGeometry, RepeaterPath};
 
 fn hundred() -> f64 {
     100.0
@@ -209,7 +209,7 @@ impl RepeaterGrid {
             p.spacing = (p.spacing * sx).clamp(0.001, 1e6);
             p.shift = (p.shift * sx).clamp(-1e6, 1e6);
             p.amplitude = (p.amplitude * sy).clamp(0.0, 1e6);
-            let min_gap = if p.fixed_segment_gap { 0.001 } else { 0.0 };
+            let min_gap = if p.fixed_segment_gap { MIN_FIXED_SEGMENT_GAP } else { 0.0 };
             p.gap = (p.gap * sy).clamp(min_gap, 1e6);
         }
         // The across axis sets the angle, so a reflection reverses the remaining down axis.
@@ -819,7 +819,6 @@ fn guide_instances(
     source: Rect,
     local: &BezPath,
     frame: Affine,
-    rule: FillRule,
     bounds: Rect,
     index: &BoundaryIndex,
     shared: Option<&dyn Fn(u64) -> Option<()>>,
@@ -829,7 +828,7 @@ fn guide_instances(
     let on_boundary = |at: Point, work_left: &mut LayoutWork<'_>| {
         // Accept points on the exact edge, where winding alone can report either side.
         for probe in [Vec2::ZERO, Vec2::new(1e-6, 0.0), Vec2::new(-1e-6, 0.0), Vec2::new(0.0, 1e-6), Vec2::new(0.0, -1e-6)] {
-            if index.inside_limited(rule, at + probe, work_left)? {
+            if index.inside_limited(index.rule, at + probe, work_left)? {
                 return Some(true);
             }
         }
@@ -857,8 +856,7 @@ fn guide_instances(
             * Affine::rotate(rotation)
             * Affine::scale_non_uniform(1.0 / aspect, 1.0)
             * grid_axes.inverse();
-        let transform =
-            Affine::translate(center.to_vec2()) * turn * Affine::rotate(tangent) * Affine::scale(p.scaling / 100.0 * scale) * to_origin;
+        let transform = Affine::translate(center.to_vec2()) * turn * Affine::rotate(tangent) * Affine::scale(p.scaling / 100.0 * scale) * to_origin;
         if !transform.is_finite() {
             return None;
         }
@@ -900,7 +898,7 @@ pub(crate) fn measured_repeater_instances(
         } else {
             local
         };
-        return guide_instances(grid, source, &guide, frame, rule, Rect::from_center_size(Point::ZERO, bounds.size()), &index, shared);
+        return guide_instances(grid, source, &guide, frame, Rect::from_center_size(Point::ZERO, bounds.size()), &index, shared);
     }
     let mut contour = BezPath::new();
     let mut components = vec![];

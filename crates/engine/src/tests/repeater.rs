@@ -127,6 +127,37 @@ fn options_name_only_repeaters() {
 }
 
 #[test]
+fn locked_artwork_is_neither_wrapped_nor_edited_by_explicit_ids() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    s.execute("object.lock", &json!({"ids": [boundary.0]})).unwrap();
+    let before = undo_steps(&s);
+    let e = s.execute("object.repeater.make", &json!({"ids": [boundary.0, square.0]})).unwrap_err().to_string();
+    assert!(e.contains("editable"), "{e}");
+    assert_eq!(undo_steps(&s), before);
+    assert!(s.doc().unwrap().doc.parent_of(boundary).is_some_and(|p| s.doc().unwrap().doc.node(p).is_some_and(|n| n.is_layer())));
+
+    s.execute("object.unlockAll", &json!({})).unwrap();
+    let locked = id_of(&s.execute("object.repeater.make", &json!({"ids": [boundary.0, square.0]})).unwrap());
+    let (b2, sq2) = (rect(&mut s, 0.0, 0.0, 100.0, 100.0), rect(&mut s, 0.0, 0.0, 10.0, 10.0));
+    let open = id_of(&s.execute("object.repeater.make", &json!({"ids": [b2.0, sq2.0]})).unwrap());
+    s.execute("object.lock", &json!({"ids": [locked.0]})).unwrap();
+    let before = undo_steps(&s);
+    let e = s.execute("object.repeater.options", &json!({"ids": [open.0, locked.0], "spaceX": 7})).unwrap_err().to_string();
+    assert!(e.contains("editable"), "{e}");
+    assert_eq!(undo_steps(&s), before, "a mixed batch changes nothing");
+    let space = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Repeat(spec) => match &spec.kind {
+            RepeatKind::Repeater(g) => g.space_x,
+            _ => panic!("a Repeater"),
+        },
+        _ => panic!("a Repeat"),
+    };
+    assert_eq!((space(&s, open), space(&s, locked)), (2.5, 2.5));
+    assert_eq!(s.execute("object.repeater.options", &json!({"ids": [open.0], "spaceX": 7})).unwrap()["changed"], 1);
+}
+
+#[test]
 fn backdrop_options_change_the_layout_as_one_undo_step() {
     let mut s = session();
     shapes(&mut s);
