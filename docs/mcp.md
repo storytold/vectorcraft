@@ -3117,6 +3117,10 @@ since the epoch records that instant instead of the clock, and the bytes repeat
 SOURCE_DATE_EPOCH=1791208980 vectorcraft-cli run --cmd file.new --params '{}' --export out.pdf
 ```
 
+Create Font also uses `SOURCE_DATE_EPOCH` for both OpenType dates in TTF, OTF, WOFF and WOFF2
+files. Otherwise it uses the session clock, then the system clock. If neither supplies a usable
+time, the font records 1970-01-01 UTC. Session-free Wasm exports have no system clock.
+
 A command that takes its own date (`file.new {created}`, a save's `modified`) still wins over the
 variable. A blank, negative or non-numeric value is ignored and the clock decides, so an export is
 never refused over the environment. SVG output carries no time and was already reproducible.
