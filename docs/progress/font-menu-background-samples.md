@@ -1,0 +1,1 @@
+Type › Font keeps choosing and scrolling available while sample faces load. Rows fill their existing sample areas when the faces are ready. Text that the family cannot draw still uses the generic sample.
