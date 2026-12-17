@@ -178,6 +178,17 @@ pub(crate) fn shortcut_offer(ctx: &egui::Context, time: f64) -> Option<PrepareCl
     Some(Box::new(move |mimes, ours| offer(mimes, ours)))
 }
 
+/// A Copy or Cut whose formats could not be written ([`VectorcraftApp::unwritten_copy_unchecked`]).
+#[cfg(any(windows, test))]
+pub(crate) struct UnwrittenCopy<'a> {
+    /// The copy's number ([`VectorcraftApp::forget_unwritten_copy`]).
+    pub(crate) copied: u64,
+    /// The clipboard's text when the write failed.
+    pub(crate) held: Option<&'a [u8]>,
+    /// The text of the copy's formats, if they have text.
+    pub(crate) text: Option<&'a str>,
+}
+
 /// Prepares a text-only read from the offer captured for a keyboard paste.
 #[cfg(any(windows, test))]
 pub(crate) fn shortcut_paste_text(ctx: &egui::Context, arrival: f64) -> Option<Option<DeferredClipboardRead>> {
@@ -866,6 +877,23 @@ impl VectorcraftApp {
     pub(crate) fn unwritten_clipboard_text(&mut self) -> Option<String> {
         self.clipboard_publishing.unwritten.as_ref()?.1.as_ref()?;
         self.unwritten_copy().flatten()
+    }
+
+    /// The latest Copy or Cut whose formats could not be written, without reading the clipboard: that copy's number
+    /// ([`Self::forget_unwritten_copy`]), the clipboard's text when the write failed and that copy's text. A paste whose
+    /// read ran on a worker compares the text it read with the clipboard's, as [`Self::holds_unwritten_copy`] does,
+    /// and takes the copy's text when they match.
+    #[cfg(any(windows, test))]
+    pub(crate) fn unwritten_copy_unchecked(&self) -> Option<UnwrittenCopy<'_>> {
+        let (held, text) = self.clipboard_publishing.unwritten.as_ref()?;
+        Some(UnwrittenCopy { copied: self.clipboard_publishing.latest(), held: held.as_deref(), text: text.as_deref() })
+    }
+
+    /// Drops the failed Copy or Cut numbered `copied` ([`Self::unwritten_copy_unchecked`]) when a worker's read found
+    /// other text on the clipboard, unless a later Copy or Cut has replaced it.
+    #[cfg(any(windows, test))]
+    pub(crate) fn forget_unwritten_copy(&mut self, copied: u64) {
+        self.clipboard_publishing.forget_unwritten(copied);
     }
 
     /// While [`Self::holds_unwritten_copy`]: the text of that copy's formats, `None` inside when

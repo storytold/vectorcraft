@@ -187,8 +187,10 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
         let editing = app.canvas.value_keys.iter().any(|key| !matches!(key, ValueKey::Paste { .. }));
         let open = app.session.tool_value_box_open();
         let (completed, dropped) = app.canvas.value_reads.finish(open, editing);
-        for result in completed {
-            finish_paste(app, result, decimal, view);
+        // In paste order, so a read that drops a failed Copy or Cut's text does so before the next read uses it.
+        for (result, copied) in completed {
+            let text = result.map(|held| read_text(app, held, copied));
+            finish_paste(app, text, decimal, view);
         }
         if dropped > 0 {
             app.status(tl!("The paste was canceled before the clipboard could be read"));
@@ -196,12 +198,15 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
     }
     // Keep the offer even when a host event holds the paste until a later pass.
     #[cfg(any(windows, test))]
-    for key in &mut app.canvas.value_keys {
-        if let ValueKey::Paste { arrival, input, .. } = key
-            && matches!(input, PasteInput::Clipboard)
-            && let Some(read) = crate::sysclip::shortcut_paste_text(ui.ctx(), *arrival)
-        {
-            *input = read.map_or(PasteInput::Delivered(None), PasteInput::Read);
+    if app.canvas.value_keys.iter().any(|key| matches!(key, ValueKey::Paste { input: PasteInput::Clipboard, .. })) {
+        let textless = textless_paste(app);
+        for key in &mut app.canvas.value_keys {
+            if let ValueKey::Paste { arrival, input, .. } = key
+                && matches!(input, PasteInput::Clipboard)
+                && let Some(read) = crate::sysclip::shortcut_paste_text(ui.ctx(), *arrival)
+            {
+                *input = captured(read, textless.as_ref());
+            }
         }
     }
     let host = app.canvas.value_keys.iter().position(|k| matches!(k, ValueKey::Host(_) | ValueKey::Pointer { .. }));
@@ -266,7 +271,8 @@ pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired
         if fired.source == FireSource::Key
             && let Some(read) = crate::sysclip::shortcut_paste_text(ctx, fired.time)
         {
-            paste(app, read.map_or(PasteInput::Delivered(None), PasteInput::Read), decimal_sign(&Env::of_root(ctx).units()), app.view_info());
+            let input = captured(read, textless_paste(app).as_ref());
+            paste(app, input, decimal_sign(&Env::of_root(ctx).units()), app.view_info());
             return true;
         }
         PasteInput::Clipboard
@@ -285,12 +291,49 @@ fn paste(app: &mut VectorcraftApp, input: PasteInput, decimal: char, view: ViewI
         PasteInput::Read(read) => {
             if let Some(ctx) = app.ui_ctx.clone() {
                 let jobs = app.jobs();
-                app.canvas.value_reads.start(&ctx, &*jobs, read);
+                let copied = app.unwritten_copy_unchecked().map(|copy| copy.copied);
+                app.canvas.value_reads.start(&ctx, &*jobs, read, copied);
             }
             return;
         }
     };
     finish_paste(app, Ok(text), decimal, view);
+}
+
+/// The text a paste takes when the clipboard holds no text: that of a Copy or Cut whose formats could not be written
+/// while the clipboard held no text, empty when that copy has none ([`VectorcraftApp::field_paste_text`]).
+#[cfg(any(windows, test))]
+fn textless_paste(app: &VectorcraftApp) -> Option<String> {
+    app.unwritten_copy_unchecked().filter(|copy| copy.held.is_none()).map(|copy| copy.text.unwrap_or_default().to_owned())
+}
+
+/// What a keyboard paste takes from the offer captured at its key: the offer's read, or with no text on the clipboard,
+/// `textless` ([`textless_paste`]).
+#[cfg(any(windows, test))]
+fn captured(read: Option<crate::sysclip::DeferredClipboardRead>, textless: Option<&String>) -> PasteInput {
+    match (read, textless) {
+        (Some(read), _) => PasteInput::Read(read),
+        (None, textless) => PasteInput::Delivered(textless.cloned()),
+    }
+}
+
+/// The text a finished read of `held` types, for a paste pressed while `copied` was the number of the latest Copy or
+/// Cut whose formats could not be written. While that copy is still the latest and the clipboard still holds the text
+/// it held when the write failed, that copy's text, or nothing when it has none, as
+/// [`VectorcraftApp::field_paste_text`] gives a text field; other text there drops that copy. A Copy or Cut after the
+/// press leaves the read's text as it is.
+#[cfg(any(windows, test))]
+fn read_text(app: &mut VectorcraftApp, held: Option<Vec<u8>>, copied: Option<u64>) -> Option<String> {
+    let newer = match app.unwritten_copy_unchecked().filter(|copy| Some(copy.copied) == copied) {
+        Some(copy) if copy.held == held.as_deref() => return Some(copy.text.unwrap_or_default().to_owned()),
+        // As `holds_unwritten_copy`: only other text shows another app's copy.
+        Some(copy) => held.is_some().then_some(copy.copied),
+        None => None,
+    };
+    if let Some(copied) = newer {
+        app.forget_unwritten_copy(copied);
+    }
+    held.and_then(|data| String::from_utf8(data).ok())
 }
 
 /// Types the completed read or reports why the clipboard could not be read.
@@ -311,9 +354,14 @@ fn finish_paste(app: &mut VectorcraftApp, text: Result<Option<String>, String>, 
     super::apply_requests(app, r);
 }
 
-/// A text read in flight for the current box.
+/// A finished text read: the clipboard's text as read ([`read_text`]), or why it could not be read.
 #[cfg(any(windows, test))]
-type TextRead = std::sync::mpsc::Receiver<Result<Option<String>, String>>;
+type ReadText = Result<Option<Vec<u8>>, String>;
+
+/// A text read in flight for the current box, with the number of the failed Copy or Cut that was the latest when its
+/// paste was pressed ([`read_text`]).
+#[cfg(any(windows, test))]
+type TextRead = (std::sync::mpsc::Receiver<ReadText>, Option<u64>);
 
 /// Pending Windows text reads, served in shortcut order.
 #[cfg(any(windows, test))]
@@ -325,8 +373,9 @@ pub(crate) struct ValueReads {
 
 #[cfg(any(windows, test))]
 impl ValueReads {
-    /// Runs the captured offer's read on a worker and wakes the input viewport.
-    fn start(&mut self, ctx: &egui::Context, jobs: &dyn craft::host::Jobs, mut read: crate::sysclip::DeferredClipboardRead) {
+    /// Runs the captured offer's read on a worker and wakes the input viewport. `copied` is the number of the latest
+    /// Copy or Cut whose formats could not be written, if any.
+    fn start(&mut self, ctx: &egui::Context, jobs: &dyn craft::host::Jobs, mut read: crate::sysclip::DeferredClipboardRead, copied: Option<u64>) {
         use craft::platform::clipboard::TEXT;
 
         let (send, receive) = std::sync::mpsc::channel();
@@ -336,27 +385,30 @@ impl ValueReads {
             jobs,
             "clipboard-value-text",
             Box::new(move |_| {
-                let result = read(&[TEXT]).map(|text| text.and_then(|f| String::from_utf8(f.data).ok())).map_err(|error| error.to_string());
+                let result = read(&[TEXT]).map(|text| text.map(|f| f.data)).map_err(|error| error.to_string());
                 let _ = send.send(result);
                 ctx.request_repaint_of(viewport);
             }),
         );
-        self.pending.push_back(receive);
+        self.pending.push_back((receive, copied));
     }
 
     /// Takes completed reads before the next edit. An edit cancels unfinished reads as in a text editor.
-    /// Returns the completed reads and how many unfinished ones were dropped.
-    fn finish(&mut self, open: bool, editing: bool) -> (Vec<Result<Option<String>, String>>, usize) {
+    /// Returns the completed reads, each with its failed Copy or Cut's number, and how many unfinished ones were dropped.
+    fn finish(&mut self, open: bool, editing: bool) -> (Vec<(ReadText, Option<u64>)>, usize) {
         use std::sync::mpsc::TryRecvError;
 
         let mut completed = Vec::new();
         if open {
-            while let Some(first) = self.pending.front() {
-                completed.push(match first.try_recv() {
-                    Ok(result) => result,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => Err("Clipboard text read stopped".into()),
-                });
+            while let Some((first, copied)) = self.pending.front() {
+                completed.push((
+                    match first.try_recv() {
+                        Ok(result) => result,
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => Err("Clipboard text read stopped".into()),
+                    },
+                    *copied,
+                ));
                 self.pending.pop_front();
             }
         }

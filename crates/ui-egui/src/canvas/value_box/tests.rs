@@ -513,6 +513,104 @@ fn keyboard_paste_reads_the_captured_windows_offer_on_a_worker() {
     assert_eq!(objects(&app), before);
 }
 
+/// A system clipboard another app holds open: the app's writes fail, and reads give the text it held before.
+struct HeldOpen(String);
+
+impl ClipboardBackend for HeldOpen {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Err(ClipboardError::Other("another app has the clipboard open".into()))
+    }
+
+    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        Ok(mimes.contains(&TEXT).then(|| Flavor::text(self.0.as_str())))
+    }
+
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&TEXT)
+    }
+
+    fn readable_any_time(&self) -> bool {
+        true
+    }
+}
+
+/// The Circle tool before its first point after a Copy of the text `25` whose formats could not be written while the
+/// clipboard held `99`.
+fn after_a_failed_copy() -> (VectorcraftApp, egui::Context) {
+    let services = crate::Services { clipboard: Some(Box::new(HeldOpen("99".into()))), ..Default::default() };
+    let (mut app, ctx) = circle_tool_with(services);
+    let source = app.run("text.create", json!({"x": 300, "y": 250, "text": "25", "size": 12, "color": "#000000"})).unwrap()["id"].as_u64().unwrap();
+    let v = app.view_info();
+    app.session.select_tool("type", v).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": source, "start": 0, "end": 2}));
+    crate::panels::character::intercept_text_command(&mut app, "edit.copy");
+    crate::background::wait_all(&mut app);
+    app.select_tool("circle");
+    step(&mut app, &ctx, vec![]);
+    (app, ctx)
+}
+
+/// After a Copy whose formats could not be written, a keyboard paste with the clipboard unchanged types that copy's
+/// text, as a paste into a text field does, and the captured offer is still read by a queued job. Once a paste reads
+/// another app's copy, it types the clipboard's text, also when the clipboard later holds the earlier text again, and
+/// also when both reads finish before either is typed.
+#[test]
+fn a_keyboard_paste_after_a_failed_copy_types_that_copy_s_text() {
+    let cases = [(vec!["99"], false, "125"), (vec!["77"], false, "177"), (vec!["77", "99"], false, "17799"), (vec!["77", "99"], true, "17799")];
+    for (offers, together, expected) in cases {
+        let (mut app, ctx) = after_a_failed_copy();
+        place_first_point(&mut app, &ctx);
+        let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+        craft::host::Host::builder(craft::host::AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") })
+            .jobs(jobs.clone())
+            .install(&ctx);
+        step(&mut app, &ctx, key(Key::Num1, "1"));
+        let before = objects(&app);
+        for (i, clipboard) in offers.iter().copied().enumerate() {
+            let time = 10.0 + i as f64;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+                time: Some(time),
+                events: chord(Key::V),
+                ..Default::default()
+            };
+            crate::sysclip::remember_shortcut_offer(&ctx, time, move |_, _| Some(Box::new(move |_| Ok(Some(Flavor::text(clipboard))))));
+            crate::testing::app_frame(&mut app, &ctx, raw);
+            crate::sysclip::clear_shortcut_offers(&ctx);
+            if !together {
+                assert!(jobs.run_all() > 0, "the clipboard read was queued");
+                step(&mut app, &ctx, vec![]);
+            }
+        }
+        if together {
+            // One job drains the lane's reads in order.
+            assert!(jobs.run_all() > 0, "the clipboard reads were queued");
+            step(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(shown(&mut app).unwrap()[0].text, expected, "clipboard {offers:?}, together {together}");
+        assert_eq!(objects(&app), before);
+    }
+}
+
+/// A read takes a failed Copy's text only for a paste pressed while that copy was the latest: a paste pressed before it
+/// types the clipboard's text and keeps the copy for later pastes.
+#[test]
+fn a_failed_copy_after_the_paste_was_pressed_leaves_its_read_alone() {
+    let (mut app, _ctx) = after_a_failed_copy();
+    let copied = app.unwritten_copy_unchecked().expect("the copy's formats were not written").copied;
+    assert_eq!(read_text(&mut app, Some(b"99".to_vec()), None).as_deref(), Some("99"));
+    assert_eq!(read_text(&mut app, Some(b"77".to_vec()), None).as_deref(), Some("77"));
+    assert_eq!(read_text(&mut app, Some(b"99".to_vec()), Some(copied)).as_deref(), Some("25"));
+}
+
 /// Enter before the clipboard read finishes cancels the paste and says so; the late read types nothing.
 #[test]
 fn enter_before_a_windows_paste_is_read_says_it_was_canceled() {
