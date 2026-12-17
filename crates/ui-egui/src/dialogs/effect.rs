@@ -176,6 +176,9 @@ fn check_target(app: &VectorcraftApp, effect: &str) -> Result<(), String> {
 /// object's effects; omitted: the active item's, else the object's) prefilled with its values,
 /// or add `effect`, first asking when that list already has it.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if p.get("aligned").is_some_and(|value| !value.is_boolean()) {
+        return Err("`aligned` must be a boolean".into());
+    }
     let id = p.get("effect").and_then(Value::as_str).unwrap_or_default();
     // An SVG filter is chosen and edited in Apply SVG Filter.
     if id == vectorcraft_effects::SVG_FILTER {
