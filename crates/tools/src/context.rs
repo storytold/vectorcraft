@@ -351,6 +351,9 @@ pub struct ToolContext<'a> {
     /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
     /// Selection adds an anchor there.
     pub double_click_adds_anchor: bool,
+    /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
+    /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
+    pub paintbrush_click_dot: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
     /// with the Selection tool has armed it ([`Self::behind_armed`]), a Cmd/Ctrl-click selects the
     /// object under the selected one, the next click the one under that.
