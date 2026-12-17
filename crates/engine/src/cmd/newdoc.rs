@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
 
-use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -451,7 +451,8 @@ impl DocSettings {
         origins.into_iter().map(|o| Rect::from_origin_size(o, (self.width, self.height))).collect()
     }
 
-    /// The new document (title and swatches set by `file.new`).
+    /// The new document (title and swatches set by `file.new`). The transparency grid is shown in a
+    /// document of the Film & Video profile and hidden in the others.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
         d.units = self.units;
@@ -459,6 +460,7 @@ impl DocSettings {
         d.setup.bleed = self.bleed;
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
+        d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
         d.artboards = self
             .boards()
             .into_iter()
@@ -830,6 +832,11 @@ pub const CATEGORIES: &[Category] = &[
 /// (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/pixel-preview-mode-for-web-graphics.html>).
 const PIXEL_ALIGNED_CATEGORIES: [&str; 2] = ["Mobile", "Web"];
 
+/// The New Document profile whose documents start with View › Show Transparency Grid on: Film &
+/// Video, the profile that has transparency grid options
+/// (<https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68>).
+const TRANSPARENCY_GRID_PROFILE: &str = "Film & Video";
+
 /// The category tabs in order: Recent, Saved, then the built-in categories.
 pub fn category_names() -> impl Iterator<Item = &'static str> {
     ["Recent", "Saved"].into_iter().chain(CATEGORIES.iter().map(|c| c.0))
@@ -949,7 +956,8 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     let (profile, profile_error) = match settings.profile.as_deref() {
         Some(name) => match s.read_profile(name) {
             Ok(p) => (p, None),
-            Err(e) => (None, Some(e)),
+            Err(e @ EngineError::Cancelled) => return Err(e),
+            Err(e) => (None, Some(e.to_string())),
         },
         None => (None, None),
     };
@@ -1143,7 +1151,7 @@ impl Session {
     /// the reason when the request being served may not read it, or its file is a link or a folder,
     /// can't be read, is larger than [`MAX_PROFILE_BYTES`] or isn't a native document VectorCraft
     /// reads.
-    fn read_profile(&self, name: &str) -> std::result::Result<Option<ReadProfile>, String> {
+    fn read_profile(&self, name: &str) -> Result<Option<ReadProfile>> {
         let Some(path) = self.profile_path(name) else { return Ok(None) };
         let file = path.to_string_lossy().to_string();
         // Checked before the file is looked for, so a request that may not read the folder learns
@@ -1163,17 +1171,19 @@ impl Session {
             // Read without following a link, so a link put in the file's place since the check
             // above is refused too.
             crate::store::read_capped_plain(&path, MAX_PROFILE_BYTES).map(Some)
-        })?;
+        })
+        .map_err(EngineError::Other)?;
         let Some(bytes) = read else { return Ok(None) };
         // The color profiles the file carries are installed where missing, as opening it installs
         // them, so the new document's assigned profiles draw and are saved with it.
-        let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes).map_err(|e| e.to_string())?;
+        let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes)?;
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
         crate::file_access::app_folder_read(|| {
             super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
         });
+        vectorcraft_doc::cancel::check()?;
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
         Ok(Some(ReadProfile { doc, file, warnings }))
     }
@@ -1284,6 +1294,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(Some(p)) => (p.doc, p.warnings),
         // The shipped profile: the defaults of a new document in this color mode.
         Ok(None) => (Document::new_with_mode(1.0, 1.0, mode), vec![]),
+        Err(e @ EngineError::Cancelled) => return Err(e),
         Err(e) => return Err(bad(C, format!("the {name} profile can't be read: {e}"))),
     };
     if src.color_mode != mode {

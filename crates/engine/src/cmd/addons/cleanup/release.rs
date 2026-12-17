@@ -15,7 +15,7 @@ use vectorcraft_tools::builder::is_live_paint;
 
 use super::checks::{MAX_OBJECTS, Scope};
 use super::{named, retain_targets, scope_of};
-use crate::cmd::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, switch_or};
+use crate::cmd::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, selected_root_ids, switch_or};
 use crate::{EngineError, Result, Session};
 
 /// The command.
@@ -41,10 +41,33 @@ struct Kinds {
     compounds: bool,
 }
 
+/// How an object is taken apart.
+enum Container {
+    /// A group, with whether it clips.
+    Group(bool),
+    /// A compound path.
+    Compound,
+    /// A path with several subpaths.
+    Path,
+}
+
 impl Kinds {
+    /// The kinds taken apart when no options are given.
+    const ALL: Self = Self { groups: true, clips: true, compounds: true };
+
     /// Whether a group is taken apart: a clipping group (`clip`) with `clips`, another with `groups`.
     fn takes_group(self, clip: bool) -> bool {
         if clip { self.clips } else { self.groups }
+    }
+
+    /// The kind of container to take apart at `n`, if enabled.
+    fn container(self, n: &Node) -> Option<Container> {
+        match &n.kind {
+            NodeKind::Group { clip, .. } if self.takes_group(*clip) => Some(Container::Group(*clip)),
+            NodeKind::Compound { .. } if self.compounds => Some(Container::Compound),
+            NodeKind::Path { path, clipping: false, guide: false, .. } if self.compounds && path.subpaths.len() > 1 => Some(Container::Path),
+            _ => None,
+        }
     }
 }
 
@@ -89,6 +112,18 @@ fn live(n: &Node) -> bool {
         || is_live_paint(n)
 }
 
+/// Whether Release All Containers with default options would take apart a container in the selected art.
+pub fn selection_has_releasable_container(s: &Session) -> bool {
+    let Some(st) = s.active() else { return false };
+    let d = &st.doc;
+    let mut roots = selected_root_ids(s);
+    retain_targets(d, &mut roots, false, |id| *id);
+    let kinds = Kinds::ALL;
+    let held = held_art(d, &roots, kinds);
+    let run = Release::new(kinds, false, &held);
+    roots.into_iter().any(|id| run.starts_at(d, id) && d.node(id).is_some_and(|n| run.has_container(n)))
+}
+
 /// The artwork under `n` is added to `out`.
 fn candidates(n: &Node, clips: bool, out: &mut Vec<NodeId>) {
     let candidate = match &n.kind {
@@ -105,7 +140,12 @@ fn candidates(n: &Node, clips: bool, out: &mut Vec<NodeId>) {
     }
 }
 
-impl Release<'_> {
+impl<'a> Release<'a> {
+    /// Starts a release with the requested kinds and the artwork held by locked artboards.
+    fn new(kinds: Kinds, named: bool, held: &'a HashSet<NodeId>) -> Self {
+        Self { kinds, named, held, counts: [0; 3], made: 0, left: HashMap::new() }
+    }
+
     fn total(&self) -> usize {
         self.counts.iter().sum()
     }
@@ -113,6 +153,22 @@ impl Release<'_> {
     /// Whether `n` is left as it is: locked or hidden (unless named), on a locked artboard, or live.
     fn keeps(&self, n: &Node) -> bool {
         (!self.named && (n.locked || !n.visible)) || self.held.contains(&n.id) || live(n)
+    }
+
+    /// Whether a root is outside the clipping masks and protected containers above it.
+    fn starts_at(&self, d: &Document, id: NodeId) -> bool {
+        !in_clipping_mask(d, id)
+            && !d
+                .ancestry(id)
+                .is_some_and(|chain| chain.iter().take(chain.len().saturating_sub(1)).filter_map(|id| d.node(*id)).any(|n| self.keeps(n)))
+    }
+
+    /// Whether releasing from `n` would take apart a container, stopping at the first one.
+    fn has_container(&self, n: &Node) -> bool {
+        !self.keeps(n)
+            && (self.kinds.container(n).is_some()
+                || self.releases_layer_mask(n)
+                || n.is_layer() && n.children().is_some_and(|children| children.iter().skip(usize::from(n.clips())).any(|c| self.has_container(c))))
     }
 
     /// `n` with the containers in it released, into `out`; `member` counts what a container left.
@@ -124,22 +180,21 @@ impl Release<'_> {
             out.push(n);
             return Ok(());
         }
-        match &n.kind {
-            NodeKind::Group { clip, .. } if self.kinds.takes_group(*clip) => {
-                let clip = *clip;
+        match self.kinds.container(&n) {
+            Some(Container::Group(clip)) => {
                 self.counts[usize::from(clip)] += 1;
                 self.take_apart(d, n, clip, false, out)
             }
-            NodeKind::Compound { .. } if self.kinds.compounds => {
+            Some(Container::Compound) => {
                 self.counts[2] += 1;
                 self.take_apart(d, n, false, true, out)
             }
-            NodeKind::Path { path, clipping: false, guide: false, .. } if self.kinds.compounds && path.subpaths.len() > 1 => {
+            Some(Container::Path) => {
                 self.counts[2] += 1;
                 self.split(d, (*n).clone(), out)
             }
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.keep(d, n, member, out),
-            _ => {
+            None if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) => self.keep(d, n, member, out),
+            None => {
                 if member {
                     self.made(1)?;
                 }
@@ -155,13 +210,10 @@ impl Release<'_> {
     fn take_apart(&mut self, d: &mut Document, n: Arc<Node>, clip: bool, compound: bool, out: &mut Vec<Arc<Node>>) -> Result<()> {
         let Some(children) = n.children() else { return Ok(()) };
         let mut parts = vec![];
-        for (k, c) in children.iter().enumerate() {
+        for c in children {
             let mut c = (**c).clone();
-            if clip
-                && k == 0
-                && let NodeKind::Path { clipping, .. } = &mut c.kind
-            {
-                *clipping = false;
+            if clip {
+                c.set_clipping_path(false);
             }
             if compound {
                 c.appearance = n.appearance.clone();
@@ -213,15 +265,15 @@ impl Release<'_> {
         }
         let before = self.total();
         let mut clips = n.clips();
-        if clips && n.is_layer() && self.kinds.clips && !n.children().is_some_and(|children| children.iter().any(|c| self.holds_art(c))) {
+        if self.releases_layer_mask(&n) {
             self.counts[1] += 1;
             let n = Arc::make_mut(&mut n);
             n.set_clips(false);
             clips = false;
-            if let Some(first) = n.children_mut().and_then(|c| c.first_mut())
-                && let NodeKind::Path { clipping, .. } = &mut Arc::make_mut(first).kind
-            {
-                *clipping = false;
+            if let Some(children) = n.children_mut() {
+                for child in children.iter_mut().filter(|c| c.is_clipping_path()) {
+                    Arc::make_mut(child).set_clipping_path(false);
+                }
             }
         }
         let Some(children) = n.children() else {
@@ -248,6 +300,12 @@ impl Release<'_> {
         Ok(())
     }
 
+    /// Whether releasing clipping groups also stops this layer from clipping.
+    fn releases_layer_mask(&self, n: &Node) -> bool {
+        n.clips() && n.is_layer() && self.kinds.clips && !n.children().is_some_and(|children| children.iter().any(|c| self.holds_art(c)))
+    }
+
+    /// Whether `n` or a descendant is held by a locked artboard.
     fn holds_art(&self, n: &Node) -> bool {
         self.held.contains(&n.id) || n.children().is_some_and(|children| children.iter().any(|c| self.holds_art(c)))
     }
@@ -291,57 +349,9 @@ fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
     })
 }
 
-fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
-    if !p.is_object() {
-        return Err(bad(COMMAND, "parameters must be an object"));
-    }
-    for key in ["groups", "clipGroups", "compoundPaths"] {
-        if p.get(key).is_some_and(|v| !v.is_boolean()) {
-            return Err(bad(COMMAND, format!("`{key}` must be true or false")));
-        }
-    }
-    if p.get("scope").is_some_and(|v| !matches!(v.as_str(), Some("selection" | "document"))) {
-        return Err(bad(COMMAND, "`scope` must be \"selection\" or \"document\""));
-    }
-    if let Some(ids) = p.get("ids").filter(|v| !v.is_null()) {
-        let ids = ids.as_array().ok_or_else(|| bad(COMMAND, "`ids` must be an array of non-negative integer object ids"))?;
-        let mut seen = HashSet::new();
-        for id in ids {
-            let id = id.as_u64().ok_or_else(|| bad(COMMAND, "`ids` must contain non-negative integer object ids"))?;
-            if !seen.insert(id) {
-                return Err(bad(COMMAND, format!("duplicate object id {id} in `ids`")));
-            }
-        }
-    }
-    let kinds = Kinds {
-        groups: switch_or(p, "groups", true, COMMAND)?,
-        clips: switch_or(p, "clipGroups", true, COMMAND)?,
-        compounds: switch_or(p, "compoundPaths", true, COMMAND)?,
-    };
-    if !(kinds.groups || kinds.clips || kinds.compounds) {
-        return Err(bad(COMMAND, "`groups`, `clipGroups` and `compoundPaths` are all false: there is nothing to release"));
-    }
-    let named = named(p);
-    if named && p.get("scope").is_some() {
-        return Err(bad(COMMAND, "give `scope` or `ids`, not both"));
-    }
-    let (roots, name) = if named {
-        let mut roots = checked_ids_or_selection(s, p, COMMAND)?;
-        retain_targets(&s.doc()?.doc, &mut roots, true, |id| *id);
-        (roots, "ids")
-    } else {
-        match scope_of(s, p, COMMAND)? {
-            (Scope::Document, name) => (s.doc()?.doc.layers.iter().map(|l| l.id).collect(), name),
-            (Scope::Objects(mut roots), name) => {
-                retain_targets(&s.doc()?.doc, &mut roots, false, |id| *id);
-                (roots, name)
-            }
-        }
-    };
-    let st = s.doc()?;
-    let (mut d, mut sel) = ((*st.doc).clone(), st.selection.clone());
-    // The artwork on a locked artboard, found while nothing is changed yet.
-    let held: HashSet<NodeId> = if d.artboards.iter().any(|a| a.locked) {
+/// The artwork on locked artboards that stays whole during this release.
+fn held_art(d: &Document, roots: &[NodeId], kinds: Kinds) -> HashSet<NodeId> {
+    if !roots.is_empty() && d.artboards.iter().any(|a| a.locked) {
         let mut found = vec![];
         for n in roots.iter().filter_map(|id| d.node(*id)) {
             candidates(n, kinds.clips, &mut found);
@@ -372,14 +382,64 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
         held
     } else {
         HashSet::new()
+    }
+}
+
+/// Takes apart the requested containers and selects the artwork they leave behind.
+fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
+    if !p.is_object() {
+        return Err(bad(COMMAND, "parameters must be an object"));
+    }
+    for key in ["groups", "clipGroups", "compoundPaths"] {
+        if p.get(key).is_some_and(|v| !v.is_boolean()) {
+            return Err(bad(COMMAND, format!("`{key}` must be true or false")));
+        }
+    }
+    if p.get("scope").is_some_and(|v| !matches!(v.as_str(), Some("selection" | "document"))) {
+        return Err(bad(COMMAND, "`scope` must be \"selection\" or \"document\""));
+    }
+    if let Some(ids) = p.get("ids").filter(|v| !v.is_null()) {
+        let ids = ids.as_array().ok_or_else(|| bad(COMMAND, "`ids` must be an array of non-negative integer object ids"))?;
+        let mut seen = HashSet::new();
+        for id in ids {
+            let id = id.as_u64().ok_or_else(|| bad(COMMAND, "`ids` must contain non-negative integer object ids"))?;
+            if !seen.insert(id) {
+                return Err(bad(COMMAND, format!("duplicate object id {id} in `ids`")));
+            }
+        }
+    }
+    let kinds = Kinds {
+        groups: switch_or(p, "groups", Kinds::ALL.groups, COMMAND)?,
+        clips: switch_or(p, "clipGroups", Kinds::ALL.clips, COMMAND)?,
+        compounds: switch_or(p, "compoundPaths", Kinds::ALL.compounds, COMMAND)?,
     };
-    let mut run = Release { kinds, named, held: &held, counts: [0; 3], made: 0, left: HashMap::new() };
+    if !(kinds.groups || kinds.clips || kinds.compounds) {
+        return Err(bad(COMMAND, "`groups`, `clipGroups` and `compoundPaths` are all false: there is nothing to release"));
+    }
+    let named = named(p);
+    if named && p.get("scope").is_some() {
+        return Err(bad(COMMAND, "give `scope` or `ids`, not both"));
+    }
+    let (roots, name) = if named {
+        let mut roots = checked_ids_or_selection(s, p, COMMAND)?;
+        retain_targets(&s.doc()?.doc, &mut roots, true, |id| *id);
+        (roots, "ids")
+    } else {
+        match scope_of(s, p, COMMAND)? {
+            (Scope::Document, name) => (s.doc()?.doc.layers.iter().map(|l| l.id).collect(), name),
+            (Scope::Objects(mut roots), name) => {
+                retain_targets(&s.doc()?.doc, &mut roots, false, |id| *id);
+                (roots, name)
+            }
+        }
+    };
+    let st = s.doc()?;
+    let (mut d, mut sel) = ((*st.doc).clone(), st.selection.clone());
+    let held = held_art(&d, &roots, kinds);
+    let mut run = Release::new(kinds, named, &held);
     let mut items = vec![];
     for id in roots {
-        // Direct targets inside a live object or clipping mask stay whole.
-        let protected =
-            d.ancestry(id).is_some_and(|chain| chain.iter().take(chain.len().saturating_sub(1)).filter_map(|id| d.node(*id)).any(|n| run.keeps(n)));
-        if in_clipping_mask(&d, id) || protected {
+        if !run.starts_at(&d, id) {
             continue;
         }
         let Some(n) = d.node_arc(id).cloned() else { continue };

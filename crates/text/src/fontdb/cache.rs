@@ -12,7 +12,7 @@ pub(super) type GlyphImages = GlyphCache<(u32, u32), Arc<GlyphImage>>;
 pub(super) type GlyphColours = GlyphCache<(u32, u32, Option<TextColours>), ColourContent>;
 
 /// The text's fill and stroke colours, as a cache key ([`Color::key`]).
-pub(super) type TextColours = ([u32; 5], Option<[u32; 5]>);
+pub(super) type TextColours = ([u32; 5], Option<[u32; 5]>, Option<(String, u32)>);
 
 /// What a glyph's colour content (an image, layers) takes of memory, in bytes.
 pub(super) trait Weight {

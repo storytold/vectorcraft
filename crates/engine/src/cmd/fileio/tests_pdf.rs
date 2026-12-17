@@ -37,6 +37,28 @@ fn as_export(p: &Value) -> Value {
 }
 
 #[test]
+fn pdf_preparation_reports_lobe_fallbacks_only_on_exported_pages() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_trim_inner_lobes};
+
+    for (x, on_page) in [(30.0, true), (700.0, false)] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 30.0, x + 12.0, 42.0)), Appearance::default_art());
+        // Simulate a fallback from Outline Stroke on art that still needs raster preparation.
+        art.extras_mut().baked_stroke_lobes = true;
+        art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+        for p in [json!({"preserveEditing": false, "thumbnails": false, "range": "all"}), json!({"preserveEditing": false, "thumbnails": false})] {
+            let (bytes, notes) = with_trim_inner_lobes(true, || super::pdf::encode("document.exportPdf", &doc, &p)).unwrap();
+            assert_eq!(pages(&bytes), 1);
+            assert_eq!(notes.iter().any(|n| n.text == STROKE_OUTLINE_LOBES), on_page, "source x={x}, {p}");
+        }
+    }
+}
+
+#[test]
 fn export_pdf_writes_the_compatibility_header_and_the_range() {
     let mut s = session(3);
     let v = export(&mut s, json!({}));
@@ -534,6 +556,50 @@ fn pdf_settings_summarise_changes_and_warnings() {
     assert_eq!(s.execute("document.pdfSettings", &json!({})).unwrap()["warnings"], json!([]));
     let full = s.execute("document.pdfSettings", &json!({"includeDocument": true})).unwrap();
     assert!(warnings(&full).iter().any(|w| w.contains("knockout groups")), "{}", full["warnings"]);
+}
+
+#[test]
+fn document_check_refuses_unknown_pdf_options() {
+    let s = Session::new();
+    let params = json!({"compatiblity": "1.5"});
+    let error = pdf::document_check(&s, "document.pdfSettings", &params).err().expect("the misspelled option is refused");
+    assert!(error.to_string().contains("`compatiblity`"), "{error}");
+}
+
+#[test]
+fn a_canceled_pdf_draws_no_page_thumbnail() {
+    use vectorcraft_doc::cancel;
+
+    let s = session(2);
+    let doc = &s.doc().unwrap().doc;
+    let token = cancel::CancelToken::new();
+    let opts = vectorcraft_pdf::PdfOptions::default();
+    let thumbnails = || cancel::scope(&token, None, || pdf::thumbnails(doc, &opts));
+    assert_eq!(thumbnails().unwrap().len(), 2);
+    token.cancel();
+    assert!(matches!(thumbnails(), Err(vectorcraft_pdf::PdfError::Cancelled)));
+}
+
+#[test]
+fn a_canceled_pdf_does_not_write_its_editing_data() {
+    use vectorcraft_doc::cancel;
+
+    let s = session(2);
+    let doc = &s.doc().unwrap().doc;
+    let token = cancel::CancelToken::new();
+    let wrote = std::cell::Cell::new(false);
+    let encode = || {
+        let native = || {
+            wrote.set(true);
+            Ok(vectorcraft_format::save(doc, false))
+        };
+        cancel::scope(&token, None, || pdf::encode_carrying("document.exportPdf", doc, &json!({}), native, || Ok(None)))
+    };
+    encode().unwrap();
+    assert!(wrote.replace(false), "the default preset embeds the editing data");
+    token.cancel();
+    assert!(matches!(encode(), Err(EngineError::Cancelled)));
+    assert!(!wrote.get(), "the editing data is not written");
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
-use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Ink, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
+use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -22,8 +22,12 @@ pub(super) fn silhouette(pm: &vello_cpu::Pixmap, colored: bool) -> Vec<u8> {
     if colored { pm.data().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect() } else { pm.data().iter().map(|p| p.a).collect() }
 }
 
-pub(super) fn pcolor(ink: Ink, c: &vectorcraft_doc::color::Color) -> peniko::Color {
-    let [r, g, b] = ink.rgb(c);
+pub(super) fn effect_rgb(f: &Frame, color: vectorcraft_doc::color::Color) -> [f32; 3] {
+    f.ink.rgb(&crate::proof::effect_color(f.doc, f.opts, color))
+}
+
+pub(super) fn effect_paint(f: &Frame, color: vectorcraft_doc::color::Color) -> peniko::Color {
+    let [r, g, b] = effect_rgb(f, color);
     peniko::Color::new([r, g, b, 1.0])
 }
 
@@ -68,6 +72,22 @@ pub(super) fn content_changing(fx: &&RasterFx) -> bool {
 /// smaller? (Smaller ones show as the share of each raster pixel they cover, as smooth edges do.)
 pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
     matches!(chain.first(), Some(RasterFx::Rasterize(r)) if !r.anti_alias && r.cell(72.0) >= px)
+}
+
+/// The destination ink plane or black coverage when `chain` holds a transparent Bitmap Rasterize.
+/// The effects run in screen colors using a source that may be blended in both ink planes.
+/// The finished raster is converted into the destination plane.
+pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
+    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap);
+    ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
+}
+
+/// Separate `pixels`, premultiplied RGBA8 in screen colors, into `plane` when there is one
+/// ([`bitmap_plane`]).
+pub(super) fn separate_bitmap(plane: Option<super::Ink>, pixels: &mut [u8]) {
+    if let Some(plane) = plane {
+        plane.separate(pixels);
+    }
 }
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
@@ -139,9 +159,12 @@ pub(crate) struct PixelEntry {
     /// ([`crate::paint::decode_failures`]): each frame that draws the raster counts them
     /// again ([`crate::paint::add_decode_failures`]).
     pub(super) failed: u64,
+    /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
+    pub(super) lobe_fallback: bool,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
+    pub(super) contour_fallbacks: usize,
     pub(crate) stamp: u64,
 }
 

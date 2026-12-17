@@ -76,12 +76,12 @@ fn open_edited(s: &mut Session, id: &str) -> (usize, Option<usize>, usize, usize
     before
 }
 
-/// A fresh folder for files this test writes.
+/// Creates a fresh test folder and returns its ordinary absolute path.
 fn tmp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("vc-plugin-import-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    vectorcraft_engine::cmd::findfiles::plain(std::fs::canonicalize(&d).unwrap())
 }
 
 fn path_of(p: &std::path::Path) -> String {

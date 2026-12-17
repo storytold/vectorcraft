@@ -60,6 +60,12 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("e4x", "for each (var v in list) {}", "for (var k in list) {}"),
     ("e4x", "default xml namespace = ns;", "var namespace = ns;"),
     ("externalObject", "var lib = new ExternalObject('lib:' + name);", "var lib = new External(name);"),
+    ("externalObject", "var lib = new ExternalObject('lib:other');", "var lib = new ExternalObject('lib:AdobeXMPScript');"),
+    ("externalObject", "var lib = new ExternalObject('lib:AdobeXMPScript', 1);", "var lib = new ExternalObject(\"lib:AdobeXMPScript\");"),
+    ("externalObject", "var make = ExternalObject;", "var ok = ExternalObject.search('lib:x');"),
+    ("externalObject.xmp", "var lib = new ExternalObject('lib:AdobeXMPScript');", "var lib = new ExternalObject('lib:AdobeXMPScriptX');"),
+    ("externalObject.xmp", "if (!ExternalObject.AdobeXMPScript) {}", "if (!External.AdobeXMPScript) {}"),
+    ("externalObject.xmp", "var ok = ExternalObject['search']('lib:x');", "var ok = ExternalObject['call'](o, 'lib:x');"),
     ("file.dialog", "var f = File.openDialog('Pick');", "var f = picker.openDialog('Pick');"),
     ("file.dialog", "var d = Folder.selectDialog();", "var d = Folder.select();"),
     ("file.dialog", "var f = target.saveDlg('Save');", "var f = target.save('Save');"),
@@ -108,7 +114,79 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("unitValue", "var u = new UnitValue(1, 'in');", "var u = units.UnitValue;"),
     ("xml", "var x = new XML(s);", "var x = new Xml(s);"),
     ("xmp", "var m = new XMPMeta();", "var m = new Meta();"),
+    ("xmp", "var ns = XMPConst.NS_DC;", "var f = new XMPFile(p, 0, 0);"),
+    ("xmp.file", "var f = new XMPFile(p, 0, 0);", "var m = new XMPMeta();"),
+    ("xmp.other", "var d = new XMPDateTime();", "var m = new XMPMeta();"),
+    ("xmp.other", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
 ];
+
+#[test]
+fn a_script_that_loads_the_xmp_library_needs_no_native_code() {
+    let r = report(concat!(
+        "if (ExternalObject.AdobeXMPScript == undefined) {\n",
+        "    ExternalObject.AdobeXMPScript = new ExternalObject('lib:AdobeXMPScript');\n",
+        "}\n",
+        "var m = new XMPMeta();\n",
+        "m.setProperty(XMPConst.NS_DC, 'title', 'T');\n",
+    ));
+    assert_eq!(feature(&r, "externalObject.xmp").map(|f| f.lines.as_slice()), Some(&[1, 2][..]), "{:?}", r.features);
+    assert_eq!(feature(&r, "xmp").map(|f| f.lines.as_slice()), Some(&[4, 5][..]), "{:?}", r.features);
+    assert!(feature(&r, "externalObject").is_none(), "{:?}", r.features);
+    assert_eq!(r.needs, [Need::Language]);
+    assert!(r.outside.is_empty(), "{:?}", r.outside);
+}
+
+#[test]
+fn any_other_use_of_external_object_needs_native_code() {
+    for src in [
+        "var lib = new ExternalObject('lib:Other');",
+        "var lib = new ExternalObject(name);",
+        "var lib = new ExternalObject('lib:AdobeXMPScript' + v);",
+        "var lib = new ExternalObject;",
+        "var t = typeof ExternalObject;",
+        "ExternalObject",
+        "var lib = ExternalObject.call(o, 'lib:Other');",
+        "var lib = ExternalObject.apply(o, ['lib:Other']);",
+        "var make = ExternalObject.bind(o);",
+        "var make = ExternalObject.prototype.constructor;",
+        "var lib = ExternalObject['call'](o, 'lib:Other');",
+        "var make = ExternalObject.valueOf(); new make('lib:Other');",
+        "var make = ExternalObject['valueOf']();",
+        "var b = ExternalObject['propertyIsEnumerable']('x');",
+        "var b = ExternalObject['value\\u004Ff']();",
+        "var v = ExternalObject[k];",
+        "var v = ExternalObject.",
+    ] {
+        let r = report(src);
+        assert!(feature(&r, "externalObject").is_some(), "{src}: {:?}", r.features);
+        assert!(feature(&r, "externalObject.xmp").is_none(), "{src}: {:?}", r.features);
+        assert!(r.needs.contains(&Need::HostOnly), "{src}: {:?}", r.needs);
+        assert!(r.outside.iter().any(|o| o.id == "nativeCode"), "{src}: {:?}", r.outside);
+    }
+}
+
+#[test]
+fn inherited_extendscript_external_members_keep_the_native_classification() {
+    for src in [
+        "ExternalObject.toSource();",
+        "ExternalObject['toSource']();",
+        "ExternalObject['to\\u0053ource']();",
+        "ExternalObject.reflect.properties;",
+        "ExternalObject['reflect'].properties;",
+        "ExternalObject['refl\\u0065ct'].properties;",
+    ] {
+        let r = report(src);
+        assert_eq!(feature(&r, "externalObject").map(|f| f.lines.as_slice()), Some(&[1][..]), "{src}: {:?}", r.features);
+        assert!(feature(&r, "externalObject.xmp").is_none(), "{src}: {:?}", r.features);
+        assert!(r.needs.contains(&Need::HostOnly), "{src}: {:?}", r.needs);
+        assert!(r.outside.iter().any(|o| o.id == "nativeCode"), "{src}: {:?}", r.outside);
+        let next = report("ExternalObject.search;\nExternalObject.AdobeXMPScript;");
+        assert_eq!(feature(&next, "externalObject.xmp").map(|f| f.lines.as_slice()), Some(&[1, 2][..]), "{:?}", next.features);
+        assert!(feature(&next, "externalObject").is_none(), "{:?}", next.features);
+        assert!(!next.needs.contains(&Need::HostOnly), "{:?}", next.needs);
+        assert!(!next.outside.iter().any(|o| o.id == "nativeCode"), "{:?}", next.outside);
+    }
+}
 
 #[test]
 fn each_feature_is_found_where_it_is_and_nowhere_else() {
@@ -901,6 +979,52 @@ fn a_changed_or_shared_own_save_as_writes_a_file() {
     // before the computed key included.
     let r = report("var f = new File(p);\nvar c = {saveAs: function () {}};\nc.saveAs(f);\nc[k] = w;\nc.saveAs(f);\n");
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 5][..]));
+}
+
+/// A `var` without a value that names the variable again leaves its value as it is (ECMA-262 3rd
+/// edition, section 10.1.3), so its `saveAs` stays the script's own, first, last or in the middle of
+/// the statement, and in a loop. A `for … in` that names it gives it another value, a use as a value
+/// in a call or an array may share it, and a function body's own `var` of that name is another
+/// variable: their calls write a file.
+#[test]
+fn a_var_without_a_value_keeps_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var a = {saveAs: function () {}}; var b = {saveAs: function () {}}; var c = {saveAs: function () {}};\n",
+        "var d = {saveAs: function () {}}; var e = {saveAs: function () {}}; var g = {saveAs: function () {}};\n",
+        "var a;\n",
+        "a.saveAs(f);\n",
+        "var x = 1, b, y;\n",
+        "b.saveAs(f);\n",
+        "var y = 2, a;\n",
+        "a.saveAs(f);\n",
+        "var z = 3, b\n",
+        "b.saveAs(f);\n",
+        "while (again()) { g.saveAs(f); var g; }\n",
+        "for (var c in o) {}\n",
+        "c.saveAs(f);\n",
+        "function h() { var b; b.saveAs(f); }\n",
+        "var u = use(1, d);\n",
+        "d.saveAs(f);\n",
+        "var v = [1, e];\n",
+        "e.saveAs(f);\n",
+        "use(a);\n",
+        "a.saveAs(f);\n",
+        "var k = {saveAs: function () {}};\n",
+        "configure(options.var, k, 0);\n",
+        "k.saveAs(f);\n",
+        "var m = {saveAs: function () {}};\n",
+        "o.var\n",
+        "m;\n",
+        "m.saveAs(f);\n",
+        "var n = {saveAs: function () {}};\n",
+        "xml.(remember(@var, n, 0));\n",
+        "n.saveAs(f);\n",
+        "var q = {saveAs: function () {}};\n",
+        "var wrapper = {var: 0, q};\n",
+        "q.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[14, 15, 17, 19, 21, 24, 28, 31, 34][..]));
 }
 
 /// A variable assigned in a loop may hold a document when a later iteration calls its `saveAs`,

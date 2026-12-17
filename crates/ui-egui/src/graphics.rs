@@ -116,6 +116,11 @@ impl VectorcraftApp {
             return;
         }
         if self.context != 0 {
+            // These questions belong to the adopted context's dialog host. Its replacement
+            // cannot deliver their answers: cancel them before file polling can wait on them.
+            // Deferred profile questions have no host yet and still get their turn.
+            self.pending_plugin_install = None;
+            crate::dialogs::profile_mismatch::cancel_open(self);
             log::info!("vectorcraft: new graphics context: uploading the UI again");
             forget_textures();
             // The IME tracker's pass numbers are per context. A new context starts at pass 0; only
@@ -147,8 +152,33 @@ pub(crate) fn doc_image(size_px: [usize; 2], build: impl FnOnce(f64, f64) -> Opt
 /// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
 /// thumbnails).
 pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32) -> egui::ColorImage {
+    region_image_overprints(doc, region, px, false)
+}
+
+/// A region thumbnail with character overprints darkened when drawing a separated plate or a
+/// simulated composite.
+pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32, overprints: bool) -> egui::ColorImage {
     let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, true));
+    let opts = vectorcraft_render::RenderOptions {
+        background: Some([255, 255, 255, 255]),
+        skip_templates: true,
+        overprint_preview: overprints,
+        ..Default::default()
+    };
+    render_region(doc, region, scale, &opts)
+}
+
+pub(crate) fn transparent_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
+    render_region(doc, region, scale, &vectorcraft_render::RenderOptions { background: None, ..Default::default() })
+}
+
+fn render_region(
+    doc: &vectorcraft_doc::Document,
+    region: craft_geom::Rect,
+    scale: f64,
+    opts: &vectorcraft_render::RenderOptions,
+) -> egui::ColorImage {
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, opts));
     crate::canvas::color_image_owned(img)
 }
 

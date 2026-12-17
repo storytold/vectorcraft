@@ -215,6 +215,36 @@ fn a_question_waits_for_an_open_dialog(app: &mut VectorcraftApp, tagged: &[u8]) 
     assert_eq!(app.session.documents().len(), docs + 1);
 }
 
+/// File › Open of a file that waits for its profile question, the one asked or one queued behind
+/// another dialog, does not read it again: no second question is queued, and one answer opens one
+/// document. `tagged` asks with the settings in force.
+fn a_file_waiting_for_its_question_is_not_read_again(app: &mut VectorcraftApp, tagged: &[u8]) {
+    let dir = crate::tests_folder::Folder::new("profile-mismatch-reopen");
+    let path = dir.file("waiting.vectorcraft", tagged);
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    let docs = app.session.documents().len();
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), json!({ "dialog": OPEN_KIND }));
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), Value::Null, "the asked file is not read again");
+    assert!(app.queued_profile_opens.is_empty(), "no second question");
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 1);
+    // Closed, so the next open reads the file again instead of bringing its tab to the front.
+    app.session.execute("file.close", &json!({})).unwrap();
+    app.sync_views();
+
+    crate::dialogs::confirm::tell(app, "Waiting", "");
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), json!({ "dialog": OPEN_KIND, "queued": true }));
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), Value::Null, "the queued file is not read again");
+    assert_eq!(app.queued_profile_opens.len(), 1, "one question waits");
+    let id = open_id::<crate::dialogs::confirm::Message>(app);
+    answer_cancel(app, id);
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert!(!is_open::<ProfileMismatchDialog>(app) && app.queued_profile_opens.is_empty(), "nothing else asks");
+    assert_eq!(app.session.documents().len(), docs + 1);
+}
+
 /// A file read off the UI thread waits for another file's question, and Color Settings change so
 /// that it has none any more: once the first question closes, the rest of its read is done off the
 /// UI thread too, and it opens when that is done. `tagged` asks with the settings in force, which
@@ -225,7 +255,15 @@ fn a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(app: &mut
     let path = "/tmp/background.vectorcraft".to_string();
     let file = fileio::read_for_open_asking("background.vectorcraft", tagged, Some(path.clone()), &json!({}), false, false, true).unwrap();
     assert!(file.read_left());
-    let r = open_or_ask(app, file, Some(path.clone()), true).unwrap();
+    let before = std::mem::replace(&mut app.session.prefs.pdf_text_as, "text".into());
+    let r = open_or_ask_then(
+        app,
+        file,
+        Some(path.clone()),
+        OpenRead::Background { hidden: false },
+        Some(Box::new(|app| app.session.prefs.pdf_text_as = "outlines".into())),
+    )
+    .unwrap();
     assert_eq!(r, json!({ "dialog": OPEN_KIND, "queued": true }));
     app.run("edit.colorSettings", json!({"askMismatchOpen": false})).unwrap();
     let id = open_id::<ProfileMismatchDialog>(app);
@@ -233,12 +271,112 @@ fn a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(app: &mut
         answer_cancel(app, id);
         assert!(app.queued_profile_opens.is_empty());
         assert_eq!(app.opening.pending.len(), 1, "read off the UI thread");
+        assert!(crate::opening::any_shown(app));
         assert_eq!(app.session.documents().len(), docs, "not open before its read is done");
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "the queued completion still waits");
         crate::opening::tests::open_ready(app);
+        assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the queued completion runs after opening");
     });
     assert_eq!(app.session.documents().len(), docs + 1);
     assert_eq!(app.ui.recent_files.first(), Some(&path));
     app.run("edit.colorSettings", json!({"askMismatchOpen": true})).unwrap();
+    app.session.prefs.pdf_text_as = before;
+}
+
+/// A profile question deferred behind progress holds the next file until its answer is
+/// consumed, even with an independent read pending. Cancel and a policy change release it too;
+/// a later failed read keeps its message.
+fn files_picked_together_wait_for_deferred_profile_questions(app: &mut VectorcraftApp, tagged: &[u8]) {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    for outcome in ["confirm", "cancel", "policy"] {
+        let tagged = tagged.to_vec();
+        let pdf = pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(200.0, 100.0, "")], None);
+        let reader = app.services.read.replace(Box::new(move |path: &str| {
+            if path.ends_with("bad.vectorcraft") {
+                Err("read failed".into())
+            } else {
+                Ok(if path.ends_with(".pdf") { pdf.clone() } else { tagged.clone() })
+            }
+        }));
+        crate::opening::tests::with_threads(|| {
+            let before = app.session.documents().len();
+            let paths = [format!("/art/deferred-{outcome}.vectorcraft"), "/art/bad.vectorcraft".into(), "/art/next.pdf".into()];
+            crate::opening::queue(app, paths.map(|p| (p, None)));
+            crate::opening::start(app, "/art/independent.vectorcraft", file(None));
+            // Both reads can show progress, so the delay cannot hide the independent one.
+            for pending in &mut app.opening.pending {
+                pending.started -= 2.0 * crate::export_progress::DELAY;
+            }
+            let ctx = app.ui_ctx.clone().unwrap();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
+                out.textures_delta.clear();
+            }
+            assert!(app.any_dialog_open() && !app.asking_dialog_open(), "progress alone is visible");
+            crate::opening::tests::open_ready(app);
+            assert_eq!(app.queued_profile_opens.len(), 1, "the profile question waits behind progress");
+            assert_eq!(app.opening.queued.len(), 2, "later files wait for the deferred question");
+            assert!(crate::dialogs::confirm::open_message(app).is_none());
+            assert_eq!(app.opening.pending.len(), 1, "the independent read still waits");
+            // The deferred question must supersede progress even with another read pending.
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
+            out.textures_delta.clear();
+            if outcome == "policy" {
+                app.run("edit.colorSettings", json!({"askMismatchOpen": false})).unwrap();
+            }
+            pump(app);
+            if outcome != "policy" {
+                let id = open_id::<ProfileMismatchDialog>(app);
+                if outcome == "cancel" {
+                    host(app, |h| h.cancel_by_id(&ctx, id));
+                } else {
+                    assert!(host(app, |h| h.confirm_by_id(&ctx, id)));
+                }
+                crate::opening::poll(app);
+                assert_eq!(app.opening.queued.len(), 2, "the closed question still waits for its answer to be consumed");
+                pump(app);
+            }
+            crate::opening::tests::open_ready(app);
+            assert_eq!(app.session.documents().len(), before + 1 + usize::from(outcome != "cancel"));
+            assert_eq!(crate::dialogs::confirm::open_message(app), Some(("Can't open “bad.vectorcraft”.".into(), "read failed".into())));
+            assert_eq!(app.opening.queued.len(), 1, "the failed read's message holds the PDF");
+            let id = open_id::<crate::dialogs::confirm::Message>(app);
+            answer_cancel(app, id);
+            crate::opening::poll(app);
+            assert!(is_open::<crate::dialogs::import_pdf::ImportPdfDialog>(app), "the PDF asks after the profile and error are settled");
+            let id = open_id::<crate::dialogs::import_pdf::ImportPdfDialog>(app);
+            answer_cancel(app, id);
+            assert!(app.opening.queued.is_empty());
+        });
+        app.services.read = reader;
+        app.run("edit.colorSettings", json!({"askMismatchOpen": true})).unwrap();
+    }
+}
+
+fn files_picked_together_keep_background_visibility_through_profile_confirmation(app: &mut VectorcraftApp, tagged: &[u8]) {
+    let plain = file(None);
+    let tagged = tagged.to_vec();
+    let reader = app
+        .services
+        .read
+        .replace(Box::new(move |path: &str| Ok(if path.ends_with("profile-tagged.vectorcraft") { tagged.clone() } else { plain.clone() })));
+    crate::opening::tests::with_threads(|| {
+        let before = app.session.documents().len();
+        let paths = ["/art/profile-plain.vectorcraft", "/art/profile-tagged.vectorcraft"];
+        crate::opening::queue(app, paths.map(|path| (path.to_string(), None)));
+        assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 2);
+        crate::opening::tests::open_ready(app);
+        crate::opening::tests::open_ready(app);
+        let id = open_id::<ProfileMismatchDialog>(app);
+        assert_eq!(app.session.documents().len(), before + 1);
+        assert!(answer_ok(app, id));
+        assert_eq!(app.opening.pending.len(), 1);
+        assert!(!crate::opening::any_shown(app), "the remaining profile read stays in the background");
+        crate::opening::tests::open_ready(app);
+        assert_eq!(app.session.documents().len(), before + 2);
+    });
+    app.services.read = reader;
 }
 
 /// Color Settings change the open question while it is open: OK asks the question as it is now
@@ -425,6 +563,42 @@ fn a_drop_approval_does_not_copy_restored_source_art() {
     assert_eq!(after.history.undo.len(), undo + 1);
 }
 
+/// Undo can free a source node ID for different artwork without changing the document or profile.
+fn a_drop_approval_does_not_copy_source_art_replaced_after_undo() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let first = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = first["id"].as_u64().unwrap();
+    let source = app.session.active().unwrap();
+    let (uid, restores) = (source.uid, source.history_restores);
+    let original = source.doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let drop = json!({"sourceDocument": uid, "ids": [id], "grab": [0, 0], "at": [50, 50]});
+    assert_eq!(app.run(DROP, drop.clone()).unwrap(), json!({"dialog": PASTE_KIND}));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let replacement = app.run("shape.rectangle", json!({"x": 35, "y": 35, "width": 12, "height": 14})).unwrap();
+    assert_eq!(replacement["id"], json!(id), "Undo frees the old node ID");
+    let source = app.session.active().unwrap();
+    assert_eq!(source.uid, uid);
+    assert_eq!(source.history_restores, restores + 1);
+    assert_ne!(source.doc.node(vectorcraft_doc::NodeId(id)), Some(&original));
+    assert_eq!(rgb_profile(&app).as_deref(), Some(cms::DISPLAY_P3));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    answer_ok(&mut app, paste_id_open());
+    assert!(app.session.active().unwrap().doc == before, "stale approval leaves the destination intact");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    assert!(app.pending_paste.is_none());
+    assert_eq!(app.run(DROP, drop).unwrap(), json!({"dialog": PASTE_KIND}));
+    answer_ok(&mut app, paste_id_open());
+    let after = app.session.active().unwrap();
+    assert_eq!(after.doc.layers[0].children().unwrap().len(), 1, "fresh approval still drops the replacement");
+    assert_eq!(after.history.undo.len(), undo + 1);
+}
+
 /// A paste question about both models has a choice for each, starting on its model's policy, and
 /// setting one model's choice in the dialog leaves the other's as it was.
 #[test]
@@ -448,6 +622,33 @@ fn a_paste_question_about_both_models_has_a_choice_for_each() {
         chosen(&DialogFields::from_pairs([("rgb", "convert"), ("cmyk", "preserveNumbers")]), &both),
         json!({"rgb": "convert", "cmyk": "preserveNumbers"})
     );
+}
+
+/// A lost graphics context cancels only the question it showed. A deferred question still opens
+/// on the replacement host and can be answered there.
+fn a_replaced_context_releases_profile_questions(tagged: &[u8]) {
+    for closed in [false, true] {
+        let mut app = app();
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::io::open_bytes(&mut app, "lost.vectorcraft", tagged, None).unwrap();
+        crate::io::open_bytes(&mut app, "next.vectorcraft", tagged, None).unwrap();
+        let before = app.session.documents().len();
+        if closed {
+            let id = open_id::<ProfileMismatchDialog>(&app);
+            host(&app, |h| assert!(h.cancel_by_id(&ctx, id)));
+        }
+        app.adopt_context(&ctx);
+        assert!(app.pending_profile_open.is_some(), "same-context adoption keeps the unsettled question");
+        let fresh = crate::testing::ui_context();
+        app.adopt_context(&fresh);
+        assert!(app.pending_profile_open.is_none(), "the lost host's question must not hold later files");
+        pump(&mut app);
+        assert!(app.queued_profile_opens.is_empty(), "the deferred question moved to the replacement host");
+        let id = open_id::<ProfileMismatchDialog>(&app);
+        answer_ok(&mut app, id);
+        assert_eq!(app.session.documents().len(), before + 1, "only the deferred file opens");
+        assert!(app.pending_profile_open.is_none());
+    }
 }
 
 /// With Color Settings' Ask boxes on, File › Open asks about a document whose profile is not the
@@ -506,7 +707,11 @@ fn opening_and_pasting_ask_about_profiles() {
     links_read_under_the_roots_of_the_open(&mut app);
     files_opened_together_ask_in_turn(&mut app, &tagged);
     a_question_waits_for_an_open_dialog(&mut app, &tagged);
+    a_file_waiting_for_its_question_is_not_read_again(&mut app, &tagged);
     a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(&mut app, &tagged);
+    files_picked_together_keep_background_visibility_through_profile_confirmation(&mut app, &tagged);
+    files_picked_together_wait_for_deferred_profile_questions(&mut app, &tagged);
+    a_replaced_context_releases_profile_questions(&tagged);
 
     // Missing Profiles: Ask When Opening, and a profile the list doesn't offer.
     app.run("edit.colorSettings", json!({"askMismatchOpen": false, "askMissingOpen": true, "rgbPolicy": "preserveEmbedded"})).unwrap();
@@ -540,6 +745,7 @@ fn opening_and_pasting_ask_about_profiles() {
     paste_asked_before_another_document_is_active(&mut app);
     paste_asked_before_its_drawing_is_reverted(&mut app);
     a_drop_approval_does_not_copy_restored_source_art();
+    a_drop_approval_does_not_copy_source_art_replaced_after_undo();
     drop_asks_as_paste_does(&mut app, count);
     let before = count(&app);
     app.run("edit.colorSettings", json!({"askMismatchPaste": false})).unwrap();

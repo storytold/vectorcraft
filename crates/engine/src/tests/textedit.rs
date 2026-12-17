@@ -43,6 +43,90 @@ fn undo_labels(s: &Session) -> Vec<String> {
     s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect()
 }
 
+/// Parallel rotated labels have intersecting page bounds but separate text boxes.
+fn overlapping_rotated_labels() -> (Session, NodeId, NodeId, Point) {
+    use craft_geom::Affine;
+
+    let mut s = session();
+    let (back, front) = (text(&mut s, "MMMMMMMMMMMM"), text(&mut s, "MMMMMMMMMMMM"));
+    let local = obj(&s, back).local_bounds();
+    let advance = local.height() + 12.0;
+    let rotation = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let place = Affine::translate((200.0, 200.0)) * rotation;
+    for (id, offset) in [(back, 0.0), (front, advance)] {
+        let next = place * Affine::translate((0.0, offset)) * obj(&s, id).xf.inverse();
+        s.execute("object.transform", &json!({"ids": [id.0], "matrix": next.as_coeffs()})).unwrap();
+    }
+    let p = obj(&s, back).xf * local.center();
+    let front_text = obj(&s, front);
+    assert!(front_text.bounds().unwrap().contains(p), "the nearer label's page bounds reach the click");
+    assert!(!front_text.local_bounds().inflate(8.0, 8.0).contains(front_text.xf.inverse() * p), "the nearer label itself is clear of the click");
+    s.execute("select.none", &json!({})).unwrap();
+    (s, back, front, p)
+}
+
+#[test]
+fn the_type_tool_edits_the_rotated_label_under_the_click() {
+    let (mut s, back, front, p) = overlapping_rotated_labels();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.tool_options()["editing"], back.0, "the Type tool must edit the hit label");
+    s.tool_typed_text("X", v).unwrap();
+    assert!(obj(&s, back).plain_text().contains('X'));
+    assert!(!obj(&s, front).plain_text().contains('X'));
+}
+
+#[test]
+fn selection_picks_the_rotated_label_under_the_click() {
+    let (mut s, back, _, p) = overlapping_rotated_labels();
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.doc().unwrap().selection.objects, [back]);
+}
+
+#[test]
+fn selection_double_click_edits_the_rotated_label_under_the_click() {
+    let (mut s, back, front, p) = overlapping_rotated_labels();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    click(&mut s, p.x, p.y);
+    click(&mut s, p.x, p.y);
+    let requests = s.pointer(&PointerEvent::new(PointerKind::DoubleClick, p.x, p.y), v).unwrap();
+    assert_eq!(requests, [UiRequest::SwitchTool("type".into())]);
+    // The canvas applies the request and replays the click with the Type tool to place the caret.
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("prevTool", &json!("selection"));
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.tool_options()["editing"], back.0, "double-click must edit the hit label");
+    s.tool_typed_text("X", v).unwrap();
+    assert!(obj(&s, back).plain_text().contains('X'));
+    assert!(!obj(&s, front).plain_text().contains('X'));
+}
+
+#[test]
+fn edit_range_takes_paragraph_attributes_and_ruby() {
+    let mut s = session();
+    let id = text(&mut s, "one\ntwo\nthree");
+    let before = obj(&s, id);
+    let indent = |v: f64| serde_json::to_value(vectorcraft_doc::ParaStyle { left_indent: v, ..before.para.clone() }).unwrap();
+    let indents = |s: &Session| obj(s, id).paragraph_styles().iter().map(|p| p.left_indent).collect::<Vec<_>>();
+    let p = json!({"id": id.0, "start": 4, "end": 7, "insert": "a\nb", "paras": [indent(5.0), indent(6.0)], "ruby": [{"start": 6, "end": 7, "text": "bee"}]});
+    s.execute("text.editRange", &p).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "one\na\nb\nthree");
+    assert_eq!(indents(&s), [0.0, 5.0, 6.0, 0.0]);
+    assert_eq!(obj(&s, id).ruby, [vectorcraft_doc::RubySpan::new(6, 7, "bee")]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(obj(&s, id), before);
+    // One entry per paragraph of the new text, and a list of each.
+    for bad in [json!({"paras": [indent(5.0)]}), json!({"paras": 5}), json!({"ruby": "bee"})] {
+        let mut p = json!({"id": id.0, "start": 4, "end": 7, "insert": "a\nb"});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("text.editRange", &p).is_err(), "{bad}");
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
 #[test]
 fn edit_range_replaces_and_undoes() {
     let mut s = session();
@@ -216,7 +300,9 @@ fn feature_values_are_set_replaced_and_saved() {
     assert!(String::from_utf8_lossy(&saved).contains("\"salt=2\""));
     range(&mut s, json!({"featureChanges": ["-salt"]})).unwrap();
     assert_eq!(features(&s)[1].1, ["ss01"], "-salt turns it off");
-    range(&mut s, json!({"featureChanges": ["salt=2"], "features": null})).unwrap();
+    assert!(range(&mut s, json!({"featureChanges": ["salt=2"], "features": null})).is_err());
+    assert_eq!(features(&s)[1].1, ["ss01"]);
+    range(&mut s, json!({"featureChanges": ["salt=2"]})).unwrap();
     range(&mut s, json!({"featureChanges": ["salt=0"]})).unwrap();
     assert_eq!(features(&s)[1].1, ["ss01"], "salt=0 turns it off");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -510,8 +596,8 @@ fn set_range_style_defaults_to_all_text_and_get_range() {
 }
 
 /// The type commands refuse a number or an on/off option given as text or as another value of the
-/// wrong kind, naming the key, and leave the document and its undo history as they were; true,
-/// false, numbers and null still work.
+/// wrong kind, naming the key, and leave the document and its undo history as they were. A null is
+/// refused too; true, false and numbers still work.
 #[test]
 fn type_commands_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -583,12 +669,20 @@ fn type_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    let style = json!({"id": id.0, "size": 30, "underline": true, "tracking": null, "start": null, "noBreak": true});
+    for (cmd, p) in [
+        ("text.setRangeStyle", json!({"id": id.0, "size": 30, "tracking": null})),
+        ("text.setFormat", json!({"ids": [id.0], "strikethrough": true, "hyphenate": null})),
+        ("type.size.increase", json!({"by": null})),
+        ("type.ruby", json!({"text": "a", "size": null, "overhang": false})),
+    ] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}: a null is refused");
+    }
+    let style = json!({"id": id.0, "size": 30, "underline": true, "noBreak": true});
     s.execute("text.setRangeStyle", &style).unwrap();
-    s.execute("text.setFormat", &json!({"ids": [id.0], "strikethrough": true, "hyphenate": null})).unwrap();
-    s.execute("type.size.increase", &json!({"by": null})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id.0], "strikethrough": true})).unwrap();
+    s.execute("type.size.increase", &json!({})).unwrap();
     s.execute("type.opticalMarginAlignment", &json!({"on": true})).unwrap();
-    s.execute("type.ruby", &json!({"text": "a", "size": null, "overhang": false})).unwrap();
+    s.execute("type.ruby", &json!({"text": "a", "overhang": false})).unwrap();
     let t = obj(&s, id);
     let st = &t.runs[0].style;
     assert!(st.underline && st.strikethrough && st.no_break && t.optical_margin && st.size > 30.0, "{st:?}");
@@ -597,8 +691,8 @@ fn type_commands_refuse_a_number_or_boolean_given_as_text() {
 
 /// The Character commands, Ruby and Move Type Path Handle refuse a param of the wrong type with an
 /// error naming the param, also when another param would change something, and leave the
-/// document, its revision, the selection and the undo history as they were. Null counts as a param
-/// left out, which keeps its default, and `size` and `leading` take a length with a unit.
+/// document, its revision, the selection and the undo history as they were. A param left out keeps
+/// its default, and `size` and `leading` take a length with a unit.
 #[test]
 fn character_ruby_and_path_handle_refuse_a_param_of_the_wrong_type() {
     use crate::tests::{history, not_a_number, select_with_a_step_to_redo};
@@ -660,24 +754,25 @@ fn character_ruby_and_path_handle_refuse_a_param_of_the_wrong_type() {
         })
         .collect();
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    // Null keeps each default; a size and a leading with a unit are lengths.
-    let r = json!({"font": null, "style": null, "justify": null, "tracking": null, "features": null, "leading": null, "size": "5 mm"});
-    s.execute("text.setStyle", &r).unwrap();
+    // A null is refused; a key left out keeps its default, and a size and a leading with a unit are
+    // lengths.
+    assert!(s.execute("text.setStyle", &json!({"font": null, "size": "5 mm"})).is_err());
+    assert!(state(&s) == before, "a refused null changes nothing");
+    s.execute("text.setStyle", &json!({"size": "5 mm"})).unwrap();
     let st = obj(&s, id).runs[0].style.clone();
     assert!((st.size - 5.0 * 72.0 / 25.4).abs() < 1e-6 && st.tracking == 0.0 && st.leading.is_none(), "{st:?}");
     s.execute("text.setStyle", &json!({"size": "12 pt", "leading": "18 pt", "tracking": 50})).unwrap();
     let st = obj(&s, id).runs[0].style.clone();
     assert_eq!((st.size, st.leading, st.tracking), (12.0, Some(18.0), 50.0));
-    s.execute("type.ruby", &json!({"text": "a", "position": null, "align": null})).unwrap();
+    s.execute("type.ruby", &json!({"text": "a"})).unwrap();
     let ruby = obj(&s, id).ruby;
     assert!(ruby.iter().all(|r| r.position == vectorcraft_doc::RubyPosition::Above && r.align == vectorcraft_doc::RubyAlign::Center), "{ruby:?}");
-    s.execute("text.setPathHandle", &handle(Value::Null)).unwrap();
 }
 
 /// Range edits, Set Text, area and on-path type and the glyph commands refuse a param of the wrong
 /// type with an error naming the param, and leave the document and the undo history as they were:
 /// text that is not a string, a byte offset that is fractional or negative, and a point that is not
-/// two numbers. Null counts as a param left out, which keeps its default.
+/// two numbers, or a null. A param left out keeps its default.
 #[test]
 fn text_edits_refuse_a_param_of_the_wrong_type() {
     use crate::tests::not_refused;
@@ -707,10 +802,12 @@ fn text_edits_refuse_a_param_of_the_wrong_type() {
     .collect();
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    // Null keeps each default: nothing inserted, area type with no text, no start point.
-    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1, "insert": null})).unwrap();
+    // A null is refused; left out, each takes its default: nothing inserted, area type with no text,
+    // no start point.
+    assert!(s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1, "insert": null})).is_err());
+    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1})).unwrap();
     assert_eq!(obj(&s, id).plain_text(), "bc");
-    let r = s.execute("text.createInPath", &json!({"path": frame, "mode": null, "text": null, "at": null})).unwrap();
+    let r = s.execute("text.createInPath", &json!({"path": frame})).unwrap();
     let t = obj(&s, NodeId(r["id"].as_u64().unwrap()));
     assert!(matches!(t.kind, TextKind::Area { .. }) && t.plain_text().is_empty(), "{:?}", t.kind);
     s.execute("text.createInPath", &json!({"path": line, "mode": "onPath", "text": "a", "at": [100, 400]})).unwrap();
@@ -1603,17 +1700,17 @@ fn a_typed_list_takes_its_levels_from_tab_and_shift_tab() {
 }
 
 /// A byte offset given as a negative or fractional number is an error, not the end of the text
-/// (`at`) or its start or end (`start`, `end`), and the text is left as it was. Null keeps the default.
+/// (`at`) or its start or end (`start`, `end`), and the text is left as it was. Null is refused.
 #[test]
 fn byte_offsets_that_are_not_whole_numbers_are_refused() {
     let mut s = session();
     let id = text(&mut s, "x\n# ");
-    for at in [json!(-1), json!(1.5)] {
+    for at in [json!(-1), json!(1.5), json!(null)] {
         let e = s.execute("text.startList", &json!({"id": id.0, "at": at})).unwrap_err().to_string();
         assert!(e.contains("`at`"), "{e}");
     }
     assert_eq!(obj(&s, id).plain_text(), "x\n# ", "no list was started");
-    assert_eq!(s.execute("text.startList", &json!({"id": id.0, "at": null})).unwrap()["started"], json!(true));
+    assert_eq!(s.execute("text.startList", &json!({"id": id.0})).unwrap()["started"], json!(true));
     let id = text(&mut s, "Hello");
     for (cmd, p, key) in [
         ("text.getRange", json!({"id": id.0, "start": -1, "end": 2}), "start"),
@@ -1626,7 +1723,9 @@ fn byte_offsets_that_are_not_whole_numbers_are_refused() {
         assert!(e.contains(&format!("`{key}`")), "{cmd} {p}: {e}");
     }
     assert_eq!(obj(&s, id).plain_text(), "Hello");
-    assert_eq!(s.execute("text.getRange", &json!({"id": id.0, "start": 1.0, "end": null})).unwrap()["text"], json!("ello"));
+    let error = s.execute("text.getRange", &json!({"id": id.0, "start": 1.0, "end": null})).unwrap_err().to_string();
+    assert!(error.contains("end"), "{error}");
+    assert_eq!(s.execute("text.getRange", &json!({"id": id.0, "start": 1.0})).unwrap()["text"], json!("ello"));
 }
 
 /// #1881: a Cmd/Ctrl drag while typing (the Selection tool lent to the Type tool) moves the type
@@ -1999,6 +2098,101 @@ fn select_all_edits_the_first_frame_that_holds_text() {
     assert_eq!(o, json!({"editing": b.0, "start": 0, "end": 13, "story": [a.0, b.0]}));
     key(&mut s, ToolKey::Delete, Mods::default());
     assert_eq!((obj(&s, a).plain_text(), obj(&s, b).plain_text()), (String::new(), String::new()));
+}
+
+/// The journal of `s` replayed in a new session, where no text is being edited.
+fn replayed(s: &Session) -> Session {
+    let mut r = Session::new();
+    for (id, p) in s.journal.iter() {
+        r.execute(id, p).unwrap();
+    }
+    r
+}
+
+/// A replay of Select All of the text being edited leaves the selection as it was, alone or as a
+/// batch step, and selects the frame of threaded text that it selected.
+#[test]
+fn select_all_of_the_text_being_edited_replays_the_same_selection() {
+    for (batch, typed) in [(false, false), (true, false), (false, true)] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+        let id = text(&mut s, "abc def");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 7, "caret": 7}));
+        assert!(s.tool_wants_text());
+        if typed {
+            s.tool_text("!", ViewInfo::default()).unwrap();
+        }
+        if batch {
+            s.execute("command.batch", &json!({"commands": [{"command": "select.all"}]})).unwrap();
+        } else {
+            s.execute("select.all", &json!({})).unwrap();
+        }
+        assert_eq!(s.in_interaction(), typed, "batch {batch}, typed {typed}: the typing goes on");
+        // Leaving the Type tool ends the typing.
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let at = format!("batch {batch}, typed {typed}");
+        assert_eq!(s.doc().unwrap().selection.objects, [id], "{at}");
+        let r = replayed(&s);
+        assert_eq!(r.doc().unwrap().selection.objects, [id], "{at}: the replay keeps the text selected");
+        let typed_text = if typed { "abc def!" } else { "abc def" };
+        assert_eq!(obj(&s, id).plain_text(), typed_text, "{at}: the typing is kept");
+        assert_eq!(obj(&r, id).plain_text(), typed_text, "{at}: the replay types the same text");
+    }
+    // The frame it selected is journaled also when the params give `editing: true`.
+    for params in [json!({}), json!({"editing": true})] {
+        let (mut s, a, _, _) = threaded_story_edited_in_its_second_frame();
+        let start = s.journal.len();
+        s.execute("select.all", &params).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, [a], "{params}");
+        assert_eq!(replayed(&s).doc().unwrap().selection.objects, [a], "{params}: the replay selects the story's first frame");
+        // An action recorded around it does not name this document's frame.
+        assert_eq!(s.journal_for_action(start), [("select.all".to_string(), json!({"editing": true}))], "{params}");
+    }
+}
+
+/// `select.all` takes `editing` as true or the id of a type object, and selects every object
+/// without it.
+#[test]
+fn select_all_checks_editing() {
+    let mut s = session();
+    let r = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let id = text(&mut s, "abc");
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    for bad in [json!(false), json!("1"), json!(-1), json!(99_999), r.clone()] {
+        assert!(s.execute("select.all", &json!({"editing": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(r.as_u64().unwrap())], "{bad}: the selection stays");
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.all", &json!({"editing": true})).unwrap(), json!({"count": 0}));
+    assert_eq!(s.execute("select.all", &json!({"editing": id.0})).unwrap(), json!({"count": 1}));
+    assert_eq!(s.doc().unwrap().selection.objects, [id]);
+    assert_eq!(s.execute("select.all", &json!({"editing": null})).unwrap(), json!({"count": 2}));
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.all", &json!({})).unwrap(), json!({"count": 2}));
+    // A bad value is refused also while text is being edited.
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 0}));
+    assert!(s.tool_wants_text());
+    assert!(s.execute("select.all", &json!({"editing": false})).is_err(), "while text is being edited");
+}
+
+/// When the story's first frame is on a locked artboard, a replay of Select All of the text being
+/// edited ends with the art selection the command left.
+#[test]
+fn select_all_of_a_story_whose_first_frame_is_on_a_locked_artboard_replays_the_same_selection() {
+    let (mut s, a, b, _) = threaded_story_edited_in_its_second_frame();
+    s.execute("artboard.new", &json!({"x": 0, "y": 0, "width": 180, "height": 100})).unwrap();
+    let last = s.doc().unwrap().doc.artboards.len() - 1;
+    s.execute("artboard.setProps", &json!({"index": last, "locked": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b.0, "anchor": 0, "caret": 0}));
+    assert!(s.tool_wants_text());
+    let o = s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(o["editing"], json!(a.0));
+    let live = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(replayed(&s).doc().unwrap().selection.objects, live, "the replay ends with the same selection");
 }
 
 #[test]
@@ -4225,4 +4419,94 @@ fn tool_set_option_answers_the_missing_font_question() {
     s.tool_poll(v, false).unwrap();
     assert!(s.tool_wants_text());
     assert_eq!(s.tool_options()["editing"], json!(id.0));
+}
+
+/// Paragraph indexing uses the same UTF-8 boundary as the inserted runs.
+#[test]
+fn edit_range_paragraphs_follow_normalized_offsets() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut s = session();
+        let id = text(&mut s, "漢字");
+        let paras = [
+            vectorcraft_doc::ParaStyle { left_indent: 5.0, ..Default::default() },
+            vectorcraft_doc::ParaStyle { left_indent: 6.0, ..Default::default() },
+        ];
+        s.execute("text.editRange", &json!({"id": id.0, "start": start, "end": end, "insert": "\n", "paras": paras})).unwrap();
+        let t = obj(&s, id);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        assert_eq!(t.paragraph_styles(), paras);
+        let before = t.clone();
+        assert!(s.execute("text.editRange", &json!({"id": id.0, "start": start, "end": end, "insert": "\n", "paras": []})).is_err());
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
+/// With deferred drawing, a same-text paste retains its semantic attributes on the next edit.
+#[test]
+fn deferred_same_text_paste_keeps_paragraphs_and_ruby() {
+    for realtime in [false, true] {
+        let mut s = session();
+        s.prefs.real_time_drawing = realtime;
+        let id = text(&mut s, "a");
+        let original = obj(&s, id);
+        let para = vectorcraft_doc::ParaStyle { left_indent: 9.0, ..original.para.clone() };
+        let ruby = vectorcraft_doc::RubySpan::new(0, 1, "aye");
+        let f = vectorcraft_doc::TypeFragment { runs: original.runs.clone(), paras: vec![para.clone()], ruby: vec![ruby.clone()] };
+        let v = ViewInfo::default();
+        s.select_tool("type", v).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": 1}));
+        s.set_tool_option("copy", &json!(f));
+        s.tool_text("a", v).unwrap();
+        s.set_tool_option("copy", &json!([]));
+        s.tool_text("!", v).unwrap();
+        s.keep_typing().unwrap();
+        let pasted = obj(&s, id);
+        assert_eq!(pasted.plain_text(), "a!");
+        assert_eq!(pasted.para_at(0), &para);
+        assert_eq!(pasted.ruby, [ruby]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), original);
+    }
+}
+
+#[test]
+fn ordinary_same_text_edit_updates_paragraphs() {
+    for realtime in [false, true] {
+        let mut s = session();
+        let id = text(&mut s, "a\nb");
+        s.execute("text.setFormat", &json!({"id": id.0, "start": 0, "end": 1, "leftIndent": 10})).unwrap();
+        s.execute("text.setFormat", &json!({"id": id.0, "start": 2, "end": 3, "leftIndent": 20})).unwrap();
+        let before = obj(&s, id);
+        assert_ne!(before.para_at(0), before.para_at(1));
+        s.prefs.real_time_drawing = realtime;
+        let view = ViewInfo::default();
+        s.select_tool("type", view).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": 1, "end": 2}));
+        s.tool_text("\n", view).unwrap();
+        s.keep_typing().unwrap();
+        let after = obj(&s, id);
+        assert_eq!(after.plain_text(), before.plain_text());
+        assert_eq!(after.para_at(0), after.para_at(1));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
+#[test]
+fn failed_deferred_typing_is_canceled_when_settled() {
+    let mut s = session();
+    let id = text(&mut s, "Original");
+    let before = obj(&s, id);
+    s.prefs.real_time_drawing = false;
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": before.plain_text().len()}));
+    s.tool_text("Pending", view).unwrap();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().preview.as_mut().unwrap().1["ruby"] = json!("invalid");
+    s.keep_typing().unwrap();
+    assert_eq!(obj(&s, id), before);
+    assert!(!s.in_interaction());
+    assert_ne!(s.tool_options().get("typing").and_then(Value::as_bool), Some(true));
+    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": before.plain_text().len(), "insert": "Later"})).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Later");
 }

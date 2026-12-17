@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
-use super::select::selectable_ids;
+use super::select::{locked_guide_path, open_groups, selectable_ids};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, object_param, str_param, switch_or};
 
 /// Magic Wand panel settings. Tolerances: colors as a Euclidean distance, 0–255 between RGB
@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Magic Wand",
             [],
             None,
-            "{id, mode?: set|add|subtract} select objects similar to `id` by the Magic Wand settings → {count}",
+            "{id, mode?: set|add|subtract} select objects similar to `id` by the Magic Wand settings; subtract takes one inside a selected group out too, and the rest of that group stays selected → {count}",
             has_doc,
             magic_wand
         ),
@@ -233,14 +233,20 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = st.doc.color_mode;
     // In isolation mode only the isolated group's contents can be picked, as for Select Same.
     let inside = st.isolation.map(|iso| selectable_ids(&st.doc, Some(iso)));
-    let hits: Vec<NodeId> = paintable(&st.doc)
+    let mut hits: Vec<NodeId> = paintable(&st.doc)
         .into_iter()
         .filter(|i| inside.as_ref().is_none_or(|set| set.contains(i)))
         .filter(|i| st.doc.node(*i).is_some_and(|n| w.matches(&reference, n, mode)))
         .collect();
     let ids: Vec<NodeId> = match str_param(p, "mode").unwrap_or("set") {
         "add" => added(&st.selection.objects, hits),
-        "subtract" => subtracted(&st.selection.objects, hits),
+        // A hit inside a selected group leaves the rest of it selected.
+        "subtract" => {
+            let mut selection = st.selection.clone();
+            hits.retain(|id| !locked_guide_path(&st.doc, *id, s.menu.guides_locked));
+            open_groups(&st.doc, &mut selection, &hits);
+            subtracted(&selection.objects, hits)
+        }
         "set" => hits,
         other => return Err(bad("select.magicWand", format!("unknown mode `{other}` (set, add, subtract)"))),
     };
@@ -289,6 +295,49 @@ mod tests {
         s.select_tool("pen", Default::default()).unwrap();
         assert_eq!(s.execute("magicWand.options", &json!({})).unwrap()["strokeWeight"], true);
         assert_eq!(s.execute("magicWand.set", &json!({"reset": true})).unwrap(), json!(WandSettings::default()));
+    }
+
+    /// Alt-click on an object of a selected group: the objects like it leave the selection, and
+    /// the group's other objects stay selected.
+    #[test]
+    fn subtract_takes_objects_out_of_a_selected_group() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+        let a = rect(&mut s, 0.0, "#ff0000", 1.0);
+        let b = rect(&mut s, 20.0, "#00ff00", 1.0);
+        let c = rect(&mut s, 40.0, "#ff0000", 1.0);
+        let other = rect(&mut s, 60.0, "#0000ff", 1.0);
+        s.execute("select.set", &json!({"ids": [a, b, c]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [group, other]})).unwrap();
+        s.execute("select.magicWand", &json!({"id": a, "mode": "subtract"})).unwrap();
+        assert_eq!(selected(&s), [b, other]);
+        // With no object of the group like the one clicked, the group stays selected whole.
+        s.execute("select.set", &json!({"ids": [group, other]})).unwrap();
+        s.execute("select.magicWand", &json!({"id": other, "mode": "subtract"})).unwrap();
+        assert_eq!(selected(&s), [group]);
+    }
+
+    #[test]
+    fn subtracting_a_locked_guide_keeps_its_group_selected() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let guide = rect(&mut s, 0.0, "#ff0000", 1.0);
+        let sibling = rect(&mut s, 20.0, "#00ff00", 1.0);
+        s.execute("select.set", &json!({"ids": [guide, sibling]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Path { guide: flag, .. }) = doc.node_mut(NodeId(guide)).map(|n| &mut n.kind) else { panic!("a path") };
+        *flag = true;
+        s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+        for (command, params) in [
+            ("select.anchorsMany", json!({"items": [{"id": guide, "anchors": [[0, 0]]}], "mode": "subtract"})),
+            ("select.magicWand", json!({"id": guide, "mode": "subtract"})),
+        ] {
+            s.execute("select.set", &json!({"ids": [group]})).unwrap();
+            s.execute(command, &params).unwrap();
+            assert_eq!(selected(&s), [group], "{command}");
+        }
     }
 
     #[test]

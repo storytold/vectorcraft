@@ -16,8 +16,12 @@ The profile's horizontal distance from a vertical axis is its radius. **Axis sid
 edge of the profile's bounds; **Offset** moves the axis outward. For a cylinder made from a vertical
 line, give it a nonzero offset. A vertical line at zero offset lies on the axis and has no surface.
 
-**Revolve angle** sweeps 0 to 360 degrees. **Rotation X/Y/Z** rotates the viewing direction, with all three axes defaulting to 0 degrees. **Perspective**
-runs 0° to 160°, as documented: 0° is an orthographic view, and wider angles bring the eye nearer (see
+**Revolve angle** sweeps 0 to 360 degrees. In the dialog or the 3D and Materials panel, **Presets** in the **View**
+section chooses a facing, off-axis or isometric view (see [Rotation presets](three-d.md#rotation-presets)).
+The menu follows **Rotation X/Y/Z** and the artboard rings, showing **Custom** when the angles match no preset.
+The rotation fields range from -360° to 360°; all three axes default to 0°, shown as **Front**, and Reset all
+restores that view. Choosing a preset changes only those three angles. **Perspective** runs 0° to 160°, as
+documented: 0° is an orthographic view, and wider angles bring the eye nearer (see
 [three-d.md](three-d.md#perspective)). **Segments** controls radial resolution (8 to 128 for a full turn).
 Lighting supports one to ten directional lights with the documented Light Settings (see [three-d.md](three-d.md#lighting)):
 **Color**, **Intensity**, **Rotation**, **Height**, **Softness** and **Ambient Light**, and **Light behind the object**.
@@ -118,7 +122,7 @@ with the standard command.
 
 ## Architecture
 
-Revolve geometry in `vectorcraft-three-d` uses `craft-geom`; the crate also uses `vectorcraft-pathops`
+Revolve geometry in `vectorcraft-three-d` uses `craft-geom`; the crate also uses `craft-pathops`
 for the other 3D types. It creates a surface of revolution,
 applies Euler view rotation, projects it, shades faces and sorts their depth. It has no UI or GPU dependency.
 `vectorcraft-effects` turns those faces into document art. The renderer, export baking and

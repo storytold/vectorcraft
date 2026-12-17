@@ -1,6 +1,26 @@
 use super::*;
+use crate::bbox::rotate_for_drag;
 use crate::testutil::*;
 use vectorcraft_doc::Selection;
+
+#[test]
+fn a_centered_line_marks_and_measures_its_full_matching_edge() {
+    let fixed = (Point::new(70.0, 100.0), Point::new(190.0, 160.0));
+    let doc = doc_holding_paths([craft_geom::shapes::line(fixed.0, fixed.1)]);
+    let selection = Selection::default();
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut tool = ShapeTool::new("lineSegment");
+    let alt = Mods { alt: true, ..Mods::default() };
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 260.0, 220.0));
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 300.0, 240.0).with_mods(alt));
+
+    let (from, to) = (Point::new(220.0, 200.0), Point::new(300.0, 240.0));
+    let overlays = tool.overlays(&cx);
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Line { a, b, .. } if (*a, *b) == (from, to))), "{overlays:?}");
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Line { a, b, .. } if (*a, *b) == fixed)), "{overlays:?}");
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Measure { text, .. } if text == &cx.segment_measure_label(from, to))));
+}
 
 #[test]
 fn rect_drag() {
@@ -14,6 +34,54 @@ fn rect_drag() {
     assert_eq!(a[0], Action::Begin("Rectangle".into()));
     assert_eq!(a[1], Action::Preview("shape.rectangle".into(), json!({"x": 10.0, "y": 10.0, "width": 40.0, "height": 20.0})));
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 30.0)), vec![Action::Commit]);
+}
+
+#[test]
+fn an_upright_polygon_shows_the_vertex_gridlines_reached_by_its_constrained_radius() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let grid_guides = |tool: &ShapeTool| {
+        tool.overlays(&cx)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::GridSnapGuide { a, b, .. } => Some((a, b)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for id in ["polygon", "star"] {
+        let mut tool = ShapeTool::new(id);
+        tool.sides = 3;
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
+        assert_eq!(grid_guides(&tool).len(), 2);
+        let shift = Mods { shift: true, ..Default::default() };
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 41.0, 22.0).with_mods(shift));
+        assert!(matches!(grid_guides(&tool).as_slice(), [(a, b)] if a.x == 0.0 && b.x == 0.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 0.0, -40.0).with_mods(shift));
+        assert_eq!(grid_guides(&tool).len(), 2);
+    }
+}
+
+#[test]
+fn a_shift_constrained_rotated_shape_shows_its_corner_alignment() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, constrain_angle: 30.0, ..cx(&doc, &selection, &paint) };
+    let guides = |tool: &ShapeTool| tool.overlays(&c).into_iter().filter(|o| matches!(o, Overlay::GridSnapGuide { .. })).count();
+    for id in ["rectangle", "roundedRectangle", "ellipse"] {
+        let mut tool = ShapeTool::new(id);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
+        assert_eq!(guides(&tool), 2, "{id}");
+        let shift = Mods { shift: true, ..Default::default() };
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0).with_mods(shift));
+        assert_eq!(guides(&tool), 0, "{id}");
+    }
 }
 
 #[test]
@@ -1727,6 +1795,29 @@ fn a_shape_tool_moves_the_selection_by_its_centre_point_and_turns_it_from_a_corn
     assert!(t.drawing_boxed() && !t.moving() && !t.transforming());
 }
 
+/// #12272: with Smart Guides › Angle Ticks While Rotating on, a shape tool's turn from a corner of
+/// the selection's box shows the angle ticks around its center and a turn near one takes its angle;
+/// off, it does neither.
+#[test]
+fn a_shape_tools_turn_snaps_to_angle_ticks_with_the_preference_on() {
+    let (d, s) = unfilled_live_rect();
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(76f64.to_radians()) * (outside - centre).hypot();
+    for (ticks_on, want, ticks) in [(true, 30.0, 72), (false, 31.0, 0)] {
+        let c = ToolContext { rotation_angle_ticks: ticks_on, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}: {m:?}");
+        let shown =
+            t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+        assert_eq!(shown, ticks, "{ticks_on}");
+    }
+}
+
 /// The shape tools that show the selection's bounding box report a shape being drawn once the drag
 /// has begun, until the release or Escape. The Line Segment tool shows no box and reports none.
 #[test]
@@ -1808,20 +1899,21 @@ fn a_shape_tool_scales_the_selection_by_its_bounding_box_handles() {
     assert_eq!(a.first(), Some(&Action::Begin("Line".into())), "{a:?}");
 }
 
-/// A shape tool's press scales the selection only on the drawn handle square: 3 screen points from
-/// the handle's centre along each axis at the default Anchor Size, at any zoom. A press 4 points
-/// from it draws a new shape; at Anchor Size 7 the square is 10 points wide and that press scales.
+/// A shape tool's press scales the selection only on the drawn handle square: 4 screen points from
+/// the handle's centre along each axis at the default Anchor Size (the theme's 8-point handle), at
+/// any zoom. A press 5 points from it draws a new shape; at Anchor Size 7 the square is 12 points
+/// wide and that press scales.
 #[test]
 fn a_shape_tool_draws_from_a_press_just_beside_a_handle() {
     let (d, s) = unfilled_live_rect();
     let p = paint();
     for zoom in [1.0, 4.0] {
         let c = ToolContext { zoom, ..cx(&d, &s, &p) };
-        let on = Point::new(200.0 + 3.0 / zoom, 200.0 - 3.0 / zoom);
+        let on = Point::new(200.0 + 4.0 / zoom, 200.0 - 4.0 / zoom);
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&c, on, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, on.x, on.y)), vec![Action::Begin("Scale".into())], "{zoom}");
-        let beside = Point::new(200.0 + 2.0 / zoom, 200.0 + 4.0 / zoom);
+        let beside = Point::new(200.0 + 2.0 / zoom, 200.0 + 5.0 / zoom);
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&c, beside, Mods::default()), Cursor::Crosshair, "{zoom}");
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, beside.x, beside.y));
@@ -1831,6 +1923,20 @@ fn a_shape_tool_draws_from_a_press_just_beside_a_handle() {
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&big, beside, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
         assert_eq!(t.pointer(&big, &PointerEvent::new(PointerKind::Down, beside.x, beside.y)), vec![Action::Begin("Scale".into())], "{zoom}");
+        // A theme with a 10-point handle draws it 5 points from its centre, and the press there scales.
+        let wide = ToolContext { theme_handle_side: 10.0, ..c };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&wide, &PointerEvent::new(PointerKind::Down, beside.x, beside.y)), vec![Action::Begin("Scale".into())], "{zoom}");
+        // A theme side that is not a positive number counts as the 8-point default.
+        for side in [f64::NAN, 0.0, -10.0] {
+            let odd = ToolContext { theme_handle_side: side, ..c };
+            assert_eq!(ShapeTool::new("rectangle").cursor(&odd, on, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom} {side}");
+            assert_eq!(ShapeTool::new("rectangle").cursor(&odd, beside, Mods::default()), Cursor::Crosshair, "{zoom} {side}");
+        }
+        // A 2-point theme handle at Size 1 still draws, and takes, a 1-point square.
+        let tiny = ToolContext { theme_handle_side: 2.0, anchor_size: 1, ..c };
+        let near = Point::new(200.0 + 0.4 / zoom, 200.0 - 0.4 / zoom);
+        assert_eq!(ShapeTool::new("rectangle").cursor(&tiny, near, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
     }
     // In a view turned 45°, the drawn square stays square to the screen: a press 3 screen points
     // right of and below the handle's centre, 4.24 pt along the box's x axis, scales.

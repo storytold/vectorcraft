@@ -1,0 +1,1 @@
+Expand Appearance, Object › Envelope Distort › Expand, and Object › Expand with Object on report a stroke that an envelope with Distort Appearance cannot outline completely, and leave the envelope unchanged. Tests in `crates/engine/src/tests/outlinestroke.rs`.

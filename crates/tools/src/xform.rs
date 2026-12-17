@@ -21,12 +21,13 @@ use crate::{Overlay, Tool};
 pub use artboard::{ArtboardTool, EDGE_BUTTON_TIP, EDGE_BUTTON_TIP_LOCKED};
 pub use eyedropper::EyedropperTool;
 pub use free::{DistortMode, FreeTransformTool};
-pub use gradient::GradientTool;
+pub(crate) use free::{shear_angle, shear_cursor, shear_for_side};
+pub use gradient::{GradientTool, annotatable_gradient_source, gradient_source, vector_gradient_source};
 pub(crate) use measure::end_point as measure_end_point;
 pub use measure::{MeasureTool, measure};
 pub use transform::{TransformKind, TransformTool};
-pub(crate) use wand::lasso_select;
-pub use wand::{LassoTool, MagicWandTool};
+pub use wand::{LINKED_PAGE, LassoTool, MagicWandTool};
+pub(crate) use wand::{is_linked_page, lasso_select};
 
 /// Create a transform/utility tool by id (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
