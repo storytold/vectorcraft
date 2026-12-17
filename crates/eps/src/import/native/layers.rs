@@ -96,8 +96,8 @@ pub(in super::super) fn layered(
                     let name = doc.next_layer_name();
                     if let Some(l) = doc.layers.get_mut(i) {
                         let l = Arc::make_mut(l);
-                        if l.extras().eps_page_layer.is_some() {
-                            l.extras_mut().eps_page_layer = name.strip_prefix("Layer ").and_then(|n| n.parse().ok());
+                        if l.extras().auto_layer_name.is_some() {
+                            l.extras_mut().auto_layer_name = name.strip_prefix("Layer ").and_then(|n| n.parse().ok());
                         }
                         l.name = Some(name);
                     }
@@ -1050,7 +1050,7 @@ fn generated_page_layer((mut doc, warnings): (Document, Vec<String>)) -> (Docume
     if let Some(layer) = doc.layers.first_mut()
         && layer.name.as_deref() == Some("Layer 1")
     {
-        Arc::make_mut(layer).extras_mut().eps_page_layer = Some(1);
+        Arc::make_mut(layer).extras_mut().auto_layer_name = Some(1);
     }
     (doc, warnings)
 }

@@ -353,8 +353,8 @@ fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
             }
         } else {
             let name = if xml_id { vectorcraft_doc::xml_id::to_object_name(v) } else { v.to_string() };
-            if n.extras().eps_page_layer.is_some() {
-                n.extras_mut().eps_page_layer = None;
+            if n.extras().auto_layer_name.is_some() {
+                n.extras_mut().auto_layer_name = None;
             }
             n.name = Some(name.chars().take(512).collect());
         }
@@ -413,7 +413,7 @@ fn changes_options(n: &Node, p: &Value, xml_id: bool) -> bool {
         NodeKind::Layer { color, template, printable, preview, dim_images, .. } => Some((*color, *template, *printable, *preview, *dim_images)),
         _ => None,
     };
-    after.extras().eps_page_layer != n.extras().eps_page_layer
+    after.extras().auto_layer_name != n.extras().auto_layer_name
         || after.name != n.name
         || after.visible != n.visible
         || after.locked != n.locked
@@ -1622,6 +1622,20 @@ fn artboard_fit_sel(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_layer_names_clear_automatic_names_even_when_equal() {
+        let mut layer = Node::layer(NodeId(1), "Layer 1", vectorcraft_doc::LayerColor::Preset(0));
+        layer.extras_mut().auto_layer_name = Some(1);
+        let rename = serde_json::json!({"name": "Layer 1"});
+        let visibility = serde_json::json!({"visible": false, "preview": false});
+        assert!(changes_options(&layer, &rename, false));
+        apply_options(&mut layer, &visibility, false);
+        assert_eq!(layer.extras().auto_layer_name, Some(1));
+        apply_options(&mut layer, &rename, false);
+        assert!(layer.extras().auto_layer_name.is_none());
+        assert!(!changes_options(&layer, &rename, false));
+    }
+
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeLayer, SymbolBoxes};
 

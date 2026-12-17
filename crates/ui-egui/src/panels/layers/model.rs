@@ -74,7 +74,7 @@ pub(super) fn label_of(color: LayerColor) -> Option<LabelColor> {
 /// user data (an unnamed text object shows its text, which can look like `<Path>`; only an empty
 /// one is called `<Text>`).
 pub(super) fn painted_name(n: &Node, name: &str, lang: crate::i18n::Lang) -> String {
-    if let Some(number) = n.extras().eps_page_layer
+    if let Some(number) = n.extras().auto_layer_name
         && let Some(stored) = n.name.as_deref()
         && stored == format!("Layer {number}")
     {

@@ -34,7 +34,7 @@ impl Serialize for Node {
             e.mask.is_none(),
             e.trace.is_none(),
             e.wrap.is_none(),
-            e.eps_page_layer.is_none(),
+            e.auto_layer_name.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
             is_default(&e.graph_design_art),
@@ -93,7 +93,7 @@ impl Serialize for Node {
         field!("mask", &e.mask);
         field!("trace", &e.trace);
         field!("wrap", &e.wrap);
-        field!("eps_page_layer", &e.eps_page_layer);
+        field!("auto_layer_name", &e.auto_layer_name);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
         field!("graph_design_art", &e.graph_design_art);
@@ -251,7 +251,8 @@ pub(super) struct NodeWire {
     #[serde(default)]
     graph: Option<Box<crate::graph::GraphSpec>>,
     #[serde(default)]
-    eps_page_layer: Option<u64>,
+    #[serde(alias = "eps_page_layer")]
+    auto_layer_name: Option<u64>,
     #[serde(default)]
     series_index: Option<u32>,
     #[serde(default)]
@@ -535,7 +536,7 @@ impl From<NodeWire> for Node {
             mask: w.mask,
             trace: w.trace,
             wrap: w.wrap,
-            eps_page_layer: w.eps_page_layer,
+            auto_layer_name: w.auto_layer_name,
             graph: w.graph,
             series_index: w.series_index,
             graph_design_art: w.graph_design_art,

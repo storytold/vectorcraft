@@ -38,7 +38,7 @@ fn only_automatic_eps_page_names_are_localized() {
     let page = doc.alloc_id();
     let authored = doc.alloc_id();
     let mut generated = Node::layer(page, "Layer 1", vectorcraft_doc::LayerColor::Preset(0));
-    generated.extras_mut().eps_page_layer = Some(1);
+    generated.extras_mut().auto_layer_name = Some(1);
     doc.layers = vec![Arc::new(Node::layer(authored, "Layer 1", vectorcraft_doc::LayerColor::Preset(0))), Arc::new(generated)];
     let bytes = vectorcraft_format::save_file(&doc);
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -54,7 +54,7 @@ fn only_automatic_eps_page_names_are_localized() {
     app.run("layer.setProps", json!({"ids": [page.0], "name": "Layer 1"})).unwrap();
     assert_eq!(shown(&app, page), "Layer 1");
     assert_eq!(shown(&app, authored), "Layer 1");
-    assert!(app.session.active().unwrap().doc.node(page).unwrap().extras().eps_page_layer.is_none());
+    assert!(app.session.active().unwrap().doc.node(page).unwrap().extras().auto_layer_name.is_none());
 }
 
 /// The key of a layer row.

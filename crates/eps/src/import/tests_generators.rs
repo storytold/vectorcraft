@@ -895,7 +895,7 @@ fn metafile_and_epsi_previews_stand_in() {
     bytes.extend(&wmf);
     let r = import(&bytes).unwrap();
     assert!(r.preview);
-    assert_eq!(r.document.layers[0].extras().eps_page_layer, Some(1));
+    assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
     assert!(r.warnings[0].contains("frobnicate") && r.warnings[0].contains("metafile"), "{:?}", r.warnings);
     let paths: Vec<_> = all(&r.document).into_iter().filter(|n| n.kind_label() == "Path").collect();
     assert!(!paths.is_empty());
@@ -905,7 +905,7 @@ fn metafile_and_epsi_previews_stand_in() {
     let epsi = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n%%BeginPreview: 4 2 1 2\n% C0\n% C0\n%%EndPreview\nfrobnicate\n";
     let r = import(epsi.as_bytes()).unwrap();
     assert!(r.preview, "{:?}", r.warnings);
-    assert_eq!(r.document.layers[0].extras().eps_page_layer, Some(1));
+    assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
     assert_eq!([pixel(&r.document, 0, 0), pixel(&r.document, 3, 1)], [[0, 0, 0, 255], [255, 255, 255, 255]]);
 }
 

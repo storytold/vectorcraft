@@ -448,7 +448,7 @@ fn finish(mut out: Out) -> Imported {
     let kept = std::mem::take(&mut out.file_glyphs).keep(&mut out.doc.images);
     file_fonts::keep_file_fonts(&mut children, &kept, &out.doc.images);
     let mut layer = Node::layer(out.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
-    layer.extras_mut().eps_page_layer = Some(1);
+    layer.extras_mut().auto_layer_name = Some(1);
     if let Some(c) = layer.children_mut() {
         *c = children;
     }

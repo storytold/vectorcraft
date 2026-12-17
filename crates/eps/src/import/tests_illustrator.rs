@@ -144,7 +144,7 @@ fn a_missing_legacy_prolog_distinguishes_authored_and_generated_layer_names() {
     let r = import(authored.as_bytes()).unwrap();
     assert!(r.warnings.is_empty() && !r.preview, "{:?}", r.warnings);
     assert_eq!(r.document.layers[0].name.as_deref(), Some("Layer 1"));
-    assert!(r.document.layers.iter().all(|l| l.extras().eps_page_layer.is_none()));
+    assert!(r.document.layers.iter().all(|l| l.extras().auto_layer_name.is_none()));
 
     // Keep the same header and procset references, with art but no layer operators.
     let start = NAMED_PROLOG.find("%AI5_BeginLayer").unwrap();
@@ -155,7 +155,7 @@ fn a_missing_legacy_prolog_distinguishes_authored_and_generated_layer_names() {
     assert_eq!(r.document.layers.len(), 1);
     let page = &r.document.layers[0];
     assert_eq!(page.name.as_deref(), Some("Layer 1"));
-    assert_eq!(page.extras().eps_page_layer, Some(1));
+    assert_eq!(page.extras().auto_layer_name, Some(1));
     assert_eq!(tree(page.children().unwrap()), "p");
 }
 
@@ -557,7 +557,7 @@ fn a_legacy_file_without_layers_comes_in_through_its_art_on_one_layer() {
     assert!(r.warnings.is_empty() && !r.preview, "{:?}", r.warnings);
     let d = &r.document;
     assert_eq!(d.layers.len(), 1);
-    assert_eq!(d.layers[0].extras().eps_page_layer, Some(1));
+    assert_eq!(d.layers[0].extras().auto_layer_name, Some(1));
     let art = d.layers[0].children().unwrap();
     assert_eq!(tree(art), "p");
     assert!(art[0].locked, "the lock is kept");

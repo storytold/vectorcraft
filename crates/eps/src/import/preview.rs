@@ -100,7 +100,7 @@ fn image_doc(img: image::RgbaImage, frame: Rect) -> Option<Document> {
     );
     n.name = Some("Preview".into());
     // Document::new supplies the synthetic page layer.
-    std::sync::Arc::make_mut(doc.layers.first_mut()?).extras_mut().eps_page_layer = Some(1);
+    std::sync::Arc::make_mut(doc.layers.first_mut()?).extras_mut().auto_layer_name = Some(1);
     let layer = doc.layers.first().map(|l| l.id)?;
     doc.insert(Some(layer), 0, n).ok()?;
     Some(doc)
@@ -121,7 +121,7 @@ fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
     if let Some(layer) = doc.layers.first_mut()
         && layer.name.as_deref() == Some("Layer 1")
     {
-        std::sync::Arc::make_mut(layer).extras_mut().eps_page_layer = Some(1);
+        std::sync::Arc::make_mut(layer).extras_mut().auto_layer_name = Some(1);
     }
     for layer in &mut doc.layers {
         let layer = std::sync::Arc::make_mut(layer);
