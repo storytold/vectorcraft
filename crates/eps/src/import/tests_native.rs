@@ -7496,6 +7496,32 @@ fn envelope_beside_a_differing_square(family: &str, page_bend: f64) -> (String, 
     (native_with_text(&layer("Art", true, &body), &doc), format!("{}\n{cyan}\n{page}", page_square(10, 10)))
 }
 
+/// An asset holding the type of an envelope that trusted layers leave its drawn art (the page
+/// draws it bent the other way, and other art differs too) holds that type, put back hidden, not
+/// the live envelope's (#9231).
+#[test]
+fn an_asset_holding_an_envelope_s_type_keeps_it_when_trusted_layers_leave_the_drawn_art() {
+    let Some(family) = installed_family() else { return };
+    let doc = type_envelope_text(&family, None);
+    let text = made_envelope_type(&doc);
+    let (drawn, _) = drawn_envelope(&arc_envelope(&text, 30.0));
+    let (_, page) = drawn_envelope(&arc_envelope(&text, -30.0));
+    let envelope = type_envelope_with(&arc_keys(0.3), &drawn, &asset_art_id(2).replace("%_", ""));
+    let body = format!("{}\n{}\n{envelope}", square(10, 10), square_16(76, BLACK));
+    let art = native_with_text(&(assets_record(&[("Flux", &[2])]) + &layer("Art", true, &body)), &doc);
+    let cyan = "1 0 0 0 setcmykcolor 76 10 moveto 92 10 lineto 92 26 lineto 76 26 lineto closepath fill";
+    let r = crate::import_trusting(&eps(&format!("{}\n{cyan}\n{page}", page_square(10, 10)), &art), true, true).unwrap();
+    assert_eq!(envelopes_and_type(&r.document), (vec![], vec![("FLUX".to_string(), false)]), "{:?}", r.warnings);
+    let mut text = vec![];
+    r.document.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            text.push(n.id);
+        }
+    });
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = r.document.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Flux", text)], "{:?}", r.warnings);
+}
+
 /// Layers whose objects that draw differently from the page come in as its art keep an envelope of
 /// type live where the envelope draws as the page: the art that differs isn't the envelope's, and
 /// the layers with it then draw as the page (#3179).

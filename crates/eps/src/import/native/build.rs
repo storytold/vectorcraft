@@ -594,7 +594,6 @@ pub(super) fn build_weighing(
     // A live envelope's type is the text object it took the place of, under an id of its own: a
     // variable bound to that text object binds the type in the envelope instead.
     let retyped_ids: std::collections::HashMap<NodeId, NodeId> = retyped.iter().copied().collect();
-    assets_follow(&mut doc, &retyped_ids);
     let made_ids: std::collections::HashMap<NodeId, (u32, usize)> = made.iter().map(|(story, frame, id)| (*id, (*story, *frame))).collect();
     made.extend(retyped.into_iter().filter_map(|(old, new)| made_ids.get(&old).map(|(story, frame)| (*story, *frame, new))));
     // Each live envelope of type's place among the envelopes of type, by its id.
@@ -704,8 +703,11 @@ pub(super) fn build_weighing(
         let own_scales = crate::import::ate::linked_own_scales(kept);
         doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
-    // Later steps take objects out (a blank point-type slot merged away, type the page doesn't
-    // draw, art the page replaces): an asset keeps what is left of its art, or goes.
+    // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
+    // assets follow the type of the live envelopes left. Other steps take objects out (a blank
+    // point-type slot merged away, type the page doesn't draw, art the page replaces): an asset
+    // keeps what is left of its art, or goes.
+    assets_follow(&mut doc, &retyped_ids);
     doc.prune_assets();
     Ok((doc, notes))
 }
