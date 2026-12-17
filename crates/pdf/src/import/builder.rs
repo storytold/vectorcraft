@@ -1109,8 +1109,9 @@ impl<'p> Builder<'p> {
         Some((self.colors.native(space, &[1.0])?.paint(), gray))
     }
 
-    /// Place a DeviceN image of one process plate and one spot ink as one native separated TIFF,
-    /// a plate per ink in source order. `false` when the image's space doesn't mix a spot ink with
+    /// Place a DeviceN image that mixes spot inks with other colorants as one native separated TIFF,
+    /// a plate per ink in source order ([`crate::import_color::Colors::mixed_raster_inks`] says
+    /// which images it keeps). `false` when the image's space doesn't mix a spot ink with
     /// other colorants, and, with a warning, when such an image can't be kept that way: the caller
     /// then draws its alternate appearance. A drawing context
     /// that can't keep it (overprint, blending, opacity, masks, groups) is decided apart from
@@ -1164,20 +1165,24 @@ impl<'p> Builder<'p> {
             }
             let bad_samples = "mixed DeviceN images with unsupported or unreadable samples or masks use their alternate appearance";
             let pixels = mixed_ink_pixels(r, names.len()).ok_or(bad_samples)?;
-            let (mut plates, spot, color) = self
-                .colors
-                .mixed_raster_inks(&space, &names)
-                .ok_or("mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance")?;
+            let unsupported =
+                "mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance";
+            let inks = self.colors.mixed_raster_inks(&space, &names).ok_or(unsupported)?;
             let img = mixed_ink_samples(r, &names, pixels).ok_or(bad_samples)?;
-            let [first, second] = &mut plates;
-            first.data.reserve_exact(pixels);
-            second.data.reserve_exact(pixels);
-            for &[a, b] in img.samples.as_chunks::<2>().0 {
-                first.data.push(a);
-                second.data.push(b);
+            if !inks.shows(&img.samples) {
+                return Err(unsupported);
+            }
+            let crate::import_color::RasterInks { mut plates, spots, .. } = inks;
+            for plate in &mut plates {
+                plate.data.reserve_exact(pixels);
+            }
+            for px in img.samples.chunks_exact(names.len()) {
+                for (plate, &v) in plates.iter_mut().zip(px) {
+                    plate.data.push(v);
+                }
             }
             let unread = "mixed DeviceN images whose separated image could not be stored use their alternate appearance";
-            let separated = Separated::new(w, h, Vec::from(plates)).ok_or(unread)?;
+            let separated = Separated::new(w, h, plates).ok_or(unread)?;
             let blob = ImageBlob::separated_tiff(&separated, None, &[]).ok_or(unread)?;
             let alpha = match img.alpha {
                 Some(a) if a.data.iter().any(|&v| v != 255) => {
@@ -1185,9 +1190,9 @@ impl<'p> Builder<'p> {
                 }
                 _ => None,
             };
-            Ok((blob, alpha, spot, color, img.scale_factors))
+            Ok((blob, alpha, spots, img.scale_factors))
         })();
-        let (blob, alpha, spot, color, (sx, sy)) = match read {
+        let (blob, alpha, spots, (sx, sy)) = match read {
             Ok(image) => image,
             Err(why) => {
                 self.mixed_raster_declines.insert((key, plain));
@@ -1202,7 +1207,9 @@ impl<'p> Builder<'p> {
         }
         let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
         let mask = self.placed_alpha_mask(mkey, w, h, xf);
-        self.colors.mark_raster_ink(&names[spot], color);
+        for (source, name, color) in spots {
+            self.colors.mark_raster_ink(&source, &name, color);
+        }
         self.add_image_masked(key, || Some((blob, w, h)), xf, mask, None, false);
         self.raster_scales.insert(key, (sx, sy));
         true

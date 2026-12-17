@@ -273,13 +273,14 @@ fn apply8(t: &DisplayTransform, [r, g, b]: [u8; 3]) -> [u8; 3] {
     [px[0], px[1], px[2]]
 }
 
-/// `pixels` (premultiplied RGBA8) through `t`, using every core for a large frame.
+/// `pixels` (premultiplied RGBA8) through `t`, using every processor the process may run on, up to 16,
+/// for a large frame.
 pub(crate) fn convert(t: Option<&DisplayTransform>, pixels: &mut [u8]) {
     let Some(t) = t else { return };
     #[cfg(not(target_arch = "wasm32"))]
     {
         const PIECE: usize = 256 * 1024 * 4;
-        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+        let threads = vectorcraft_render::usable_threads().min(16);
         if threads > 1 && pixels.len() > PIECE {
             let per = pixels.len().div_ceil(threads).div_ceil(4) * 4;
             std::thread::scope(|scope| {
@@ -560,7 +561,7 @@ pub(crate) fn convert_over(t: Option<&DisplayTransform>, pixels: &mut [u8], widt
     #[cfg(not(target_arch = "wasm32"))]
     {
         const PIECE: usize = 256 * 1024 * 4;
-        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+        let threads = vectorcraft_render::usable_threads().min(16);
         if threads > 1 && pixels.len() > PIECE {
             let rows = (pixels.len() / (width * 4)).div_ceil(threads);
             let over = &over;
