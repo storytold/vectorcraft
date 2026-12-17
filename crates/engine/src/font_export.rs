@@ -1351,6 +1351,11 @@ impl MetricOutline {
     }
 }
 
+/// Whether TrueType export can place `path` at a custom left bearing within the coordinate limits.
+pub(crate) fn true_type_bearing_fits(path: &BezPath, bearing: i16, point_bearing: bool) -> bool {
+    MetricOutline::TrueType.validate(path, bearing, point_bearing, || crate::font_design::outline(path)).is_ok()
+}
+
 fn family_origins_valid(
     family: &[char],
     paths: &[&BezPath],

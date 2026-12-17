@@ -214,13 +214,22 @@ impl Plan {
         self.masters.get(&ch).into_iter().chain(self.intermediate_masters.get(&ch).into_iter().flat_map(BTreeMap::values)).copied()
     }
 
-    /// Removes the weight masters of `ch` that `keep` rejects and returns them. Without its heavy
-    /// master a glyph has no weight axis, so rejecting the heavy master removes every master.
+    /// Removes the weight masters of `ch` that `keep` rejects and returns them. When `keep` rejects
+    /// the heavy master, the lightest intermediate master that `keep` accepts takes its place, so the
+    /// remaining masters can still be compared with the glyph.
     pub(crate) fn drop_weight_sources(&mut self, ch: char, keep: impl Fn(char) -> bool) -> Vec<char> {
-        if self.masters.get(&ch).is_some_and(|&heavy| !keep(heavy)) {
-            let dropped = self.weight_sources(ch).collect();
+        if let Some(&heavy) = self.masters.get(&ch).filter(|&&heavy| !keep(heavy)) {
             self.masters.remove(&ch);
-            self.intermediate_masters.remove(&ch);
+            let mut dropped = vec![heavy];
+            let mut kept = self.intermediate_masters.remove(&ch).unwrap_or_default();
+            dropped.extend(kept.values().copied().filter(|&master| !keep(master)));
+            kept.retain(|_, master| !dropped.contains(master));
+            if let Some((_, master)) = kept.pop_first() {
+                self.masters.insert(ch, master);
+            }
+            if !kept.is_empty() {
+                self.intermediate_masters.insert(ch, kept);
+            }
             return dropped;
         }
         let Some(intermediate) = self.intermediate_masters.get_mut(&ch) else {

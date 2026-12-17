@@ -234,12 +234,16 @@ that no issues were found. Click a glyph in the report to open its artboard.
 `intermediateMasters`, `glyphMetrics`, `components`, `baseAnchors`,
 `markAnchors` and `trueTypeBearings`, and uses the saved settings for omitted
 options. Glyphs with `glyphMetrics` keep their source contours, as they do in
-export. It returns `issues`, each with `character`, the zero-based artboard
-`index`, `message` and `detail`; `weightError`, which holds an invalid weight
-master rule; and `componentError`, which holds a component recipe, anchor or
-glyph metrics error that names no mapped glyph. While `weightError` is set, no
-master contours are compared, and the recipes a `componentError` affects are
-not compared. The command does not change the drawing.
+export. With `autoSpace` on, they keep their custom advance and only their
+origin is fitted to the margin. Their outlines are checked against TrueType
+limits at their custom bearing. It returns `issues`, each with `character`,
+the zero-based artboard `index`, `message` and `detail`; `weightError`, which
+holds an invalid weight master rule; and `componentError`, which holds a
+component recipe, anchor or glyph metrics error that names no mapped glyph. A
+spacing glyph whose weight master has no advance is reported on that glyph,
+and the other glyphs are still compared. While `weightError` is set, no master
+contours are compared, and the recipes a `componentError` affects are not
+compared. The command does not change the drawing.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
