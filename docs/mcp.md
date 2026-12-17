@@ -17516,10 +17516,12 @@ While the Type tool edits text (a click into type, `pointer_gesture` with `"tool
 `press_key {key: "A", mods: {cmd: true}}`) selects all of that text instead of the art, as in the reference app, and
 returns `{editing, start, end}` (the text's id and the selected byte range, which `text.getRange` and
 `text.setRangeStyle` take); the art selection stays as it is. Without text being edited it selects every object and
-returns `{count}`. Its journal entry has `editing: true`, or the frame's id when it selected a frame of threaded text.
-A replay, where no text is being edited, leaves the selection as it is for `editing: true` and selects that frame for an
-id; an action records `editing: true`. `editing: null` is the same as leaving it out. Any other value, including an
-id that is not a type object, is an error, also while text is being edited, and the selection stays as it was.
+returns `{count}`. A Select All of the text being edited has a journal entry with `editing: true`, or the frame's id
+when it selected a frame of threaded text. A replay, where no text is being edited, leaves the selection as it is for
+`editing: true` and selects that frame for an id; an action recorded from it has `editing: true`. A Select All of the
+objects has a journal entry and an action with `{}`, and its replay selects every object. `editing: null` is the same
+as leaving it out. Any other value, including an id that is not a type object, is an error, also while text is being
+edited, and the selection stays as it was.
 In a frame of threaded text, `select.all` selects the whole story: the Type tool then edits the
 thread's first frame that holds text (which is selected when it was not) with the text of every frame selected, and the reply adds
 `story`, the frames in thread order. `text.getRange {id, story: true}` returns the story's text and runs, which Copy
