@@ -416,6 +416,8 @@ fn undo_show_only(app: &mut VectorcraftApp, cell: ActionSelection) -> Result<(),
     if preview.cell != cell || preview.revision != list.revision() {
         return Ok(());
     }
+    // The recording's measured file size counts the preview's flags; measure the restored set again.
+    app.ui.recording_base = None;
     // Restore the previously accepted flags directly as one cancellation.
     for (action, disabled) in preview.disabled {
         for step in 0..list.step_count(action) {
