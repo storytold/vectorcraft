@@ -837,3 +837,48 @@ fn graphic_thumbnails_decode_a_few_a_frame_and_once() {
     assert!(later > 0, "the rest decode in later frames");
     assert_eq!(decoded(&mut panel), 0, "a shown thumbnail is not decoded again");
 }
+
+/// The shared tile/list chip draws non-linear gradients across both dimensions.
+#[test]
+fn gradient_chips_show_the_stored_geometry() {
+    use craft::ui::contract::Show as _;
+    use craft::ui::display::Picture;
+    use craft::ui::list::ThumbAspect;
+    use craft::ui::testing::Fixture;
+    use egui::Mesh;
+    use vectorcraft_color::{Gradient, GradientKind};
+
+    fn meshes<'a>(shape: &'a Shape, found: &mut Vec<&'a Mesh>) {
+        match shape {
+            Shape::Mesh(mesh) => found.push(mesh),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| meshes(s, found)),
+            _ => {}
+        }
+    }
+
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform] {
+        let mut paint = GradientPaint::new(Gradient { kind, ..Default::default() });
+        paint.gradient.stops[0].opacity = 0.5;
+        let mut fixture = Fixture::new(move |ui| {
+            let paint = paint.clone();
+            Picture::painter("", ThumbAspect::new(1, 1), move |cx, rect| Look::Gradient(&paint).paint(cx, rect)).show(ui);
+        });
+        fixture.frame(vec![]);
+        let shapes = fixture.frame_shapes();
+        let mut found = Vec::new();
+        shapes.iter().for_each(|s| meshes(s, &mut found));
+        let mesh = found.last().expect("the gradient chip paints a mesh");
+        let vertices = &mesh.vertices;
+        assert!(vertices.iter().any(|v| v.color.a() < 255), "translucent stop remains translucent");
+        if kind == GradientKind::Linear {
+            assert!(vertices.iter().any(|a| vertices.iter().any(|b| a.pos.x != b.pos.x && a.color != b.color)));
+            assert!(!vertices.iter().any(|a| vertices.iter().any(|b| a.pos.x == b.pos.x && a.color != b.color)));
+        } else {
+            assert!(vertices.len() > 4);
+            let colors: std::collections::HashSet<_> = vertices.iter().map(|v| v.color).collect();
+            assert!(colors.len() > 1, "{kind:?} should show more than one color");
+            let rows_differ = vertices.iter().any(|a| vertices.iter().any(|b| b.pos.x == a.pos.x && b.pos.y != a.pos.y && b.color != a.color));
+            assert!(rows_differ, "{kind:?} should vary vertically");
+        }
+    }
+}
