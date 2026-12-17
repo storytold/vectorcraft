@@ -1,6 +1,6 @@
 use crate::font_design::Letters;
 use crate::font_metadata::FontMetadata;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use unicode_script::{Script as WritingSystem, UnicodeScript};
 use write_fonts::{
     FontBuilder,
@@ -279,21 +279,6 @@ fn check_normalization(letters: &Letters, sequence: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Checks that adjacent nonzero combining classes are in canonical order.
-fn combining_marks_in_canonical_order(source: &[char]) -> bool {
-    use unicode_normalization::char::canonical_combining_class;
-
-    let mut previous_class = 0;
-    for &ch in source {
-        let class = canonical_combining_class(ch);
-        if class != 0 && previous_class > class {
-            return false;
-        }
-        previous_class = class;
-    }
-    true
-}
-
 /// The number of characters a ligature of `input` stands for in text: its grapheme clusters, the
 /// units the caret moves between.
 fn components(input: &str) -> usize {
@@ -324,24 +309,9 @@ fn ligatures_by_first(rules: &BTreeMap<Vec<char>, char>) -> LigaturesByFirst<'_>
     sets
 }
 
-/// Whether `text` fits in one script run with one bidi level.
-fn fits_shaping_run(text: &str) -> bool {
-    script_runs(text, 0..text.len(), false).len() == 1 && !unicode_bidi::BidiInfo::new(text, None).levels.windows(2).any(|p| p[0] != p[1])
-}
-
-/// Whether a fraction candidate fits in one script run and shares a bidi level in any checked context.
-fn fraction_candidate_fits_shaping_run(text: &str) -> bool {
-    if script_runs(text, 0..text.len(), false).len() != 1 {
-        return false;
-    }
-
-    ["", "A", "א", "ا"].into_iter().any(|prefix| {
-        let paragraph = format!("{prefix}{text}");
-        [None, Some(unicode_bidi::Level::rtl())].into_iter().any(|direction| {
-            let bidi = unicode_bidi::BidiInfo::new(&paragraph, direction);
-            !bidi.levels[prefix.len()..].windows(2).any(|levels| levels[0] != levels[1])
-        })
-    })
+/// Whether the text belongs to a single script run.
+fn fits_script_run(text: &str) -> bool {
+    script_runs(text, 0..text.len(), false).len() == 1
 }
 
 fn record_caret_source(sources: &mut BTreeMap<usize, String>, count: usize, source: &str) {
@@ -357,26 +327,19 @@ fn caret_count_conflict(sources: BTreeMap<usize, String>) -> String {
     )
 }
 
-/// Records the shortest single-run source found for each character count of a fraction. Each input
+/// Records the shortest source in one script run for each character count of a fraction. Each input
 /// glyph can come from a typed character or a ligature. Also counts alternates of either when
-/// `allow_input_alternates` is true, because `salt` can apply before the fraction. Counts a source
-/// in one script run if its characters share a bidi level on their own or after a Latin, Hebrew,
-/// or Arabic letter, with paragraph direction inferred from the text or set to right-to-left.
-/// Skips sources with combining marks out of canonical order or with more occurrences of a mapped
-/// character in NFC than in the original text.
+/// `allow_input_alternates` is true, because `salt` can apply before the fraction.
 /// Stops at the first conflicting count. All fractions and caret entries in one `Features::apply`
 /// call share a budget of 4,096 candidate sources. Cached results for the same input and alternate
 /// mode use no budget.
 fn fraction_caret_counts(
     input: &[char],
     plan: &Plan,
-    letters: &Letters,
     allow_input_alternates: bool,
     known_sources: &BTreeMap<usize, String>,
     candidates_left: &mut usize,
 ) -> Result<BTreeMap<usize, String>, String> {
-    use unicode_normalization::UnicodeNormalization;
-
     let choices: Vec<Vec<_>> = input
         .iter()
         .map(|glyph| {
@@ -409,27 +372,8 @@ fn fraction_caret_counts(
             source.extend_from_slice(characters);
         }
         let text: String = source.iter().collect();
-        if !fraction_candidate_fits_shaping_run(&text) {
+        if !fits_script_run(&text) {
             continue;
-        }
-        if !combining_marks_in_canonical_order(&source) {
-            continue;
-        }
-        let normalized: String = text.nfc().collect();
-        if normalized != text {
-            let mut remaining = HashMap::<_, usize>::new();
-            for &ch in &source {
-                *remaining.entry(ch).or_default() += 1;
-            }
-            if normalized.chars().any(|ch| match remaining.get_mut(&ch) {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
-                    false
-                }
-                _ => letters.contains_key(&ch),
-            }) {
-                continue;
-            }
         }
         let count = components(&text);
         record_caret_source(&mut counts, count, &text);
@@ -502,7 +446,8 @@ impl Features {
                 return Err("Use 2 to 32 characters per ligature.".into());
             }
             check_normalization(letters, seq)?;
-            if !fits_shaping_run(seq) {
+            let bidi = unicode_bidi::BidiInfo::new(seq, None);
+            if script_runs(seq, 0..seq.len(), false).len() > 1 || bidi.levels.windows(2).any(|p| p[0] != p[1]) {
                 return Err(format!("Keep each ligature in one script and text direction.\n{seq}"));
             }
             if chars.iter().any(|ch| !letters.contains_key(ch)) || plan.ligatures.insert(chars, glyph(dst)?).is_some() {
@@ -689,9 +634,6 @@ impl Features {
             let matches_alternate_output = |target: &char| plan.alternates.get(target).is_some_and(|alts| alts.iter().any(matches_output));
             let mut sources = BTreeMap::new();
             for (input, _) in plan.ligatures.iter().filter(|&(_, target)| matches_output(target) || matches_alternate_output(target)) {
-                if !combining_marks_in_canonical_order(input) {
-                    continue;
-                }
                 let source: String = input.iter().collect();
                 record_caret_source(&mut sources, components(&source), &source);
             }
@@ -708,7 +650,7 @@ impl Features {
                 let totals: &BTreeMap<_, _> = match fraction_counts.entry((input, allow_input_alternates)) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(fraction_caret_counts(input, &plan, letters, allow_input_alternates, &sources, &mut fraction_candidates_left)?)
+                        entry.insert(fraction_caret_counts(input, &plan, allow_input_alternates, &sources, &mut fraction_candidates_left)?)
                     }
                 };
                 for (&count, source) in totals {
@@ -958,15 +900,19 @@ fn weight_deltas(a: &SimpleGlyph, b: &SimpleGlyph, aw: u16, bw: u16) -> Result<V
     Ok(deltas)
 }
 
+fn specific_script(ch: char) -> Option<WritingSystem> {
+    let script = ch.script();
+    (!matches!(script, WritingSystem::Common | WritingSystem::Inherited | WritingSystem::Unknown)).then_some(script)
+}
+
 pub(crate) fn script_runs(text: &str, range: std::ops::Range<usize>, rtl: bool) -> Vec<std::ops::Range<usize>> {
     let mut start = range.start;
     let mut current = None;
     let mut runs = Vec::new();
     for (offset, ch) in text[range.clone()].char_indices() {
-        let script = ch.script();
-        if matches!(script, WritingSystem::Common | WritingSystem::Inherited | WritingSystem::Unknown) {
+        let Some(script) = specific_script(ch) else {
             continue;
-        }
+        };
         if current.is_some_and(|s| s != script) {
             let end = range.start + offset;
             runs.push(start..end);
@@ -1970,15 +1916,16 @@ mod tests {
     }
 
     #[test]
-    fn ligature_caret_lists_exclude_ligature_inputs_with_reordered_marks() -> Result<(), String> {
+    fn ligature_caret_lists_count_ligature_inputs_with_out_of_order_marks() -> Result<(), String> {
         let mut glyphs = sample();
         let drawing = glyphs[&'A'].clone();
         for ch in ['a', '\u{315}', '\u{340}'] {
             glyphs.glyphs.insert(ch, drawing.clone());
         }
         // U+0340 normalizes to unmapped U+0300, so the ligature rule passes the mapped NFC check.
-        Features { ligatures: "a\u{315}\u{340}=A,fi=A".into(), ligature_carets: "A=100".into(), ..Default::default() }.apply(&mut glyphs)?;
-        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('A', vec![100])]));
+        let features = Features { ligatures: "a\u{315}\u{340}=A,fi=A".into(), ligature_carets: "A=100".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a ligature with conflicting counts")?;
+        assert_eq!(error, "Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\na\u{315}\u{340}, fi");
         Ok(())
     }
 
@@ -2173,14 +2120,47 @@ mod tests {
     }
 
     #[test]
-    fn ligature_caret_lists_exclude_fraction_inputs_across_shaping_runs() -> Result<(), String> {
+    fn ligature_caret_lists_count_fraction_inputs_with_mixed_bidi_levels() -> Result<(), String> {
         let mut glyphs = sample();
         let drawing = glyphs[&'A'].clone();
         for ch in ['א', 'ב', '1', '/', '2', '½'] {
             glyphs.glyphs.insert(ch, drawing.clone());
         }
-        Features { ligatures: "אב=1".into(), fractions: "1/2=½".into(), ligature_carets: "½=100+200".into(), ..Default::default() }
-            .apply(&mut glyphs)?;
+        // אב has level 1 throughout. In either expanded source, the digit has level 2 and the other characters have level 1.
+        for (ligatures, alternates, sources) in [("אב=1", "", "1/2, אב/2"), ("אב=A", "A=2", "1/2, 1/אב")] {
+            let features = Features {
+                ligatures: ligatures.into(),
+                alternates: alternates.into(),
+                fractions: "1/2=½".into(),
+                ligature_carets: "½=100+200".into(),
+                ..Default::default()
+            };
+            let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts")?;
+            assert_eq!(
+                error,
+                format!("Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\n{sources}")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_exclude_fraction_inputs_across_scripts() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '½', 'क', '्', 'ক'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // The virama joins the consonants into one grapheme, but the consonants belong to different scripts.
+        assert!(components("1क्ক") < components("1/2"));
+        Features {
+            ligatures: "क्=/".into(),
+            alternates: "ক=2".into(),
+            fractions: "1/2=½".into(),
+            ligature_carets: "½=100+200".into(),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
         assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('½', vec![100, 200])]));
         Ok(())
     }
@@ -2200,62 +2180,20 @@ mod tests {
     }
 
     #[test]
-    fn ligature_caret_lists_exclude_fraction_inputs_that_compose() -> Result<(), String> {
+    fn ligature_caret_lists_count_fraction_inputs_that_compose() -> Result<(), String> {
         let mut glyphs = sample();
         let drawing = glyphs[&'A'].clone();
-        for ch in ['1', '/', '2', '3', '½', 'ᄀ', 'ᅡ', '가'] {
+        for ch in ['1', '/', '2', '3', '4', '½', 'ᄀ', 'ᅡ', '가'] {
             glyphs.glyphs.insert(ch, drawing.clone());
         }
-        Features { fractions: "1/23=½".into(), alternates: "ᄀ=2,ᅡ=3".into(), ligature_carets: "½=100+200+300".into(), ..Default::default() }
-            .apply(&mut glyphs)?;
-        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('½', vec![100, 200, 300])]));
-
-        glyphs.glyphs.insert('4', drawing);
-        Features {
+        let features = Features {
             fractions: "1/234=½".into(),
             alternates: "ᄀ=2,ᅡ=3,가=4".into(),
             ligature_carets: "½=100+200+300+400".into(),
             ..Default::default()
-        }
-        .apply(&mut glyphs)?;
-        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('½', vec![100, 200, 300, 400])]));
-        Ok(())
-    }
-
-    #[test]
-    fn ligature_caret_lists_exclude_fraction_inputs_that_partly_compose() -> Result<(), String> {
-        let mut glyphs = sample();
-        let drawing = glyphs[&'A'].clone();
-        for ch in ['1', '/', '2', '3', '4', '½', 'ᄀ', 'ᅡ', 'ᄂ', '가'] {
-            glyphs.glyphs.insert(ch, drawing.clone());
-        }
-        // In 1/가나, the first jamo pair composes to mapped 가, while 나 is unmapped.
-        Features {
-            ligatures: "나=4".into(),
-            fractions: "1/234=½".into(),
-            alternates: "ᄀ=2,ᅡ=3,ᄂ=4".into(),
-            ligature_carets: "½=100+200+300+400".into(),
-            ..Default::default()
-        }
-        .apply(&mut glyphs)?;
-        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('½', vec![100, 200, 300, 400])]));
-        Ok(())
-    }
-
-    #[test]
-    fn ligature_caret_lists_exclude_fraction_inputs_with_reordered_marks() -> Result<(), String> {
-        let mut glyphs = sample();
-        let drawing = glyphs[&'A'].clone();
-        for ch in ['1', '/', '2', '½', 'a', 'b', '\u{315}', '\u{340}'] {
-            glyphs.glyphs.insert(ch, drawing.clone());
-        }
-        // Only a\u{315}\u{340}b/2 adds a fourth cluster. Its NFC form introduces unmapped à.
-        let features =
-            Features {
-                ligatures: "a\u{315}\u{340}b=1".into(), fractions: "1/2=½".into(), ligature_carets: "½=100+200".into(), ..Default::default()
-            };
-        features.apply(&mut glyphs)?;
-        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('½', vec![100, 200])]));
+        };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts")?;
+        assert_eq!(error, "Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\n1/가4, 1/234");
         Ok(())
     }
 
