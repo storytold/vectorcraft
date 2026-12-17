@@ -2693,3 +2693,67 @@ fn type_in_the_copy_its_pdf_part_sets_comes_back_in_it_from_a_save() {
     let private = vectorcraft_pdf::illustrator_data(&bytes, None).unwrap();
     assert_eq!(versions(&vectorcraft_eps::ai_alone(&private).unwrap().0), ["1.1"]);
 }
+
+/// A page selected from an AI file opens through its PDF artwork. A 40 pt run at 125% height
+/// and a genuine 50 pt run both draw at 50 pt, but must stay distinct in the Character panel.
+#[test]
+fn selected_ai_page_preserves_font_size_separately_from_character_scale() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 560})).unwrap();
+    let cases = [
+        ("Normal", 40.0, 100.0, 100.0),
+        ("Vertical", 40.0, 100.0, 125.0),
+        ("Wide", 40.0, 125.0, 100.0),
+        ("Both", 40.0, 125.0, 125.0),
+        ("Actual", 50.0, 100.0, 100.0),
+        ("Smaller", 40.0, 90.0, 80.0),
+    ];
+    for (i, (text, size, h, v)) in cases.iter().enumerate() {
+        s.execute("text.create", &json!({"text": text, "x": 30, "y": 70 + i * 85, "size": size})).unwrap();
+        s.execute("text.setFormat", &json!({"hScale": h, "vScale": v})).unwrap();
+    }
+    let saved = s.execute("document.save", &json!({"format": "ai"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let report = open(&mut s, "type.ai", &bytes, json!({"page": 1})).unwrap();
+    assert_eq!(report["restored"], false);
+    let mut seen = Vec::new();
+    s.doc().unwrap().doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let text = t.plain_text();
+            let style = t.effective_char_style(&t.first_style()).unwrap();
+            let &(_, size, h, v) = cases.iter().find(|c| c.0 == text).unwrap();
+            assert!((style.size - size).abs() < 0.01, "{text}: expected {size} pt, got {}", style.size);
+            assert!((style.h_scale - h).abs() < 0.01 && (style.v_scale - v).abs() < 0.01, "{text}: {} × {}", style.h_scale, style.v_scale);
+            seen.push(text);
+        }
+    });
+    assert!(cases.iter().all(|c| seen.iter().any(|name| name == c.0)), "{seen:?}");
+}
+
+#[test]
+fn repeated_ai_labels_need_a_unique_size_for_the_drawn_width_and_height() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 500, "height": 560})).unwrap();
+    for (i, (text, size, h, v)) in
+        [("Repeated", 40, 100, 125), ("Repeated", 40, 100, 125), ("Repeated", 50, 100, 100), ("Ambiguous", 40, 125, 125), ("Ambiguous", 50, 100, 100)]
+            .iter()
+            .enumerate()
+    {
+        s.execute("text.create", &json!({"text":text, "x":40, "y":80+95*i, "size":size})).unwrap();
+        s.execute("text.setFormat", &json!({"hScale":h,"vScale":v})).unwrap();
+    }
+    let saved = s.execute("document.save", &json!({"format":"ai"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    open(&mut s, "labels.ai", &bytes, json!({"page":1})).unwrap();
+    let mut labels = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let style = t.effective_char_style(&t.first_style()).unwrap();
+            labels.push((t.plain_text(), style.size.round() as i32, style.v_scale.round() as i32));
+        }
+    });
+    labels.sort();
+    let normal = |name: &str| (name.to_owned(), 50, 100);
+    let tall = ("Repeated".to_owned(), 40, 125);
+    assert_eq!(labels, [normal("Ambiguous"), normal("Ambiguous"), tall.clone(), tall, normal("Repeated")]);
+}

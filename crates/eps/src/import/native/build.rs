@@ -184,7 +184,7 @@ impl ReadText {
     /// `page_widths` the file's page gives its fonts ([`Texts::with_page_widths`]). They are given
     /// when it is first read, before any of its fonts is found: each is found once, with the widths
     /// it has then. Every check and build of one open passes the same widths.
-    fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
+    pub(super) fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
         self.forget_in_tests();
         self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }

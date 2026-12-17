@@ -701,6 +701,24 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             if !read.2 {
                 file_info = opened.as_ref().ok().map(|o| o.file_info());
             }
+            // A page selection must not restore the entire editing document. Its PDF type
+            // can still recover the original point size and independent character scales.
+            if opts.pages.is_some()
+                && opts.layers
+                && opts.editing_data
+                && !editing_data
+                && !read.2
+                && text_as != vectorcraft_pdf::TextAs::Outlines
+                && matches!(format.id, "ai" | "ait")
+                && opened.as_ref().is_ok_and(|o| o.has_illustrator_data())
+            {
+                let mut has_type = false;
+                read.0.walk(|n| has_type |= matches!(n.kind, NodeKind::Text(_)));
+                if has_type && let Some(Ok(data)) = opened.as_ref().ok().and_then(decoded_copy) {
+                    vectorcraft_eps::recover_ai_page_sizes(&mut read.0, &data);
+                    vectorcraft_doc::cancel::check()?;
+                }
+            }
             // A restored document opens on the artboard that the editing copy beside it names as
             // active, as a file read from that copy does (the restored document never holds one).
             if read.2

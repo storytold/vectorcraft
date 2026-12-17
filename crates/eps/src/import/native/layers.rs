@@ -193,6 +193,9 @@ pub fn layered_ai_from(
     };
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
+        if !outlined && let Some(texts) = text.texts(&data, &page_widths) {
+            texts.recover_page_sizes(&mut visible);
+        }
         let (boards, active) = ai::artboards(&data, &mut ai::Names::default());
         if board_scale(&boards, &visible, unit).is_some() {
             visible.opened_artboard = active_page(active, &visible);
@@ -315,7 +318,13 @@ pub fn layered_ai_from(
             cancel::check().map_err(|e| e.to_string())?;
             Ok((done, all, true))
         }
-        Err(why) => from_pdf_part(visible, warnings, &why, layers_read),
+        Err(why) => {
+            let mut visible = visible;
+            if !outlined && let Some(texts) = text.texts(&data, &page_widths) {
+                texts.recover_page_sizes(&mut visible);
+            }
+            from_pdf_part(visible, warnings, &why, layers_read)
+        }
     }
 }
 
