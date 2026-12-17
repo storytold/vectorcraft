@@ -9134,6 +9134,7 @@ dependencies = [
  "getrandom 0.4.3",
  "image",
  "log",
+ "rayon-core",
  "rustix 1.1.6",
  "serde",
  "serde_json",
