@@ -427,8 +427,10 @@ fn eps_preview_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
     let preview = super::tests_eps::preview_tiff(&b64(&out));
     let center = preview.get_pixel(preview.width() / 2, preview.height() / 2).0;
     let corner = preview.get_pixel(preview.width() / 10, preview.height() / 10).0;
-    assert!(center[..3].iter().all(|&c| c >= 250), "EPS preview shows white where the 40% black art clears: {center:?}");
-    assert!(corner[..3].iter().all(|&c| c <= 5), "EPS preview keeps the opaque black art: {corner:?}");
+    let [r, g, b, _] = center;
+    assert!(r.min(g).min(b) >= 250, "EPS preview shows white where the 40% black art clears: {center:?}");
+    let [r, g, b, _] = corner;
+    assert!(r.max(g).max(b) <= 5, "EPS preview keeps the opaque black art: {corner:?}");
 }
 
 /// The PDF page thumbnail shows the cleared 40% black art as white and keeps the opaque corner dark.
@@ -442,8 +444,10 @@ fn pdf_thumbnail_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
     let thumbnail = image::RgbImage::from_raw(width, height, rgb).unwrap();
     let center = thumbnail.get_pixel(width / 2, height / 2).0;
     let corner = thumbnail.get_pixel(width / 10, height / 10).0;
-    assert!(center.iter().all(|&c| c >= 250), "PDF thumbnail shows white where the 40% black art clears: {center:?}");
-    assert!(corner.iter().all(|&c| c <= 5), "PDF thumbnail keeps the opaque black art: {corner:?}");
+    let [r, g, b] = center;
+    assert!(r.min(g).min(b) >= 250, "PDF thumbnail shows white where the 40% black art clears: {center:?}");
+    let [r, g, b] = corner;
+    assert!(r.max(g).max(b) <= 5, "PDF thumbnail keeps the opaque black art: {corner:?}");
 }
 
 /// PDF export reports a Rasterize fallback once when only the page thumbnail needs it.
@@ -685,8 +689,9 @@ fn print_as_bitmap_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
     let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
     let img = vectorcraft_render::Renderer::new().render_region_with(&bitmap, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &opts);
     let at = (50 * img.width as usize + 50) * 4;
-    let printed = &img.pixels[at..at + 4];
-    assert!(printed.iter().all(|&c| c >= 250), "Print as Bitmap cuts the art off on the image's own pixels: {printed:?}");
+    let printed: [u8; 4] = img.pixels[at..at + 4].try_into().unwrap();
+    let [r, g, b, a] = printed;
+    assert!(r.min(g).min(b).min(a) >= 250, "Print as Bitmap cuts the art off on the image's own pixels: {printed:?}");
     let at = (10 * img.width as usize + 10) * 4;
     let printed = &img.pixels[at..at + 4];
     assert!(printed[..3].iter().all(|&c| c <= 5) && printed[3] == 255, "Print as Bitmap keeps the opaque art: {printed:?}");
