@@ -380,47 +380,64 @@ fn plain_text(n: &Node) -> String {
     if let NodeKind::Text(t) = &n.kind { t.plain_text() } else { String::new() }
 }
 
-/// The words of a text object of the page ([`object_words`]), each with where it is ([`At`]), not
-/// yet laid out ([`lay_out_words`]).
+/// The words of a text object of the page ([`object_words`]), each with where it is in its text
+/// ([`At`]), not yet laid out ([`lay_out_words`]).
 fn placed_words(o: &[Arc<Node>]) -> Placed {
     o.iter()
         .enumerate()
         .flat_map(|(piece, n)| {
             let NodeKind::Text(t) = &n.kind else { return vec![] };
-            let [a, b, c, d, ..] = t.xf.as_coeffs();
-            let look = [a, b, c, d, t.runs.first().map_or(0.0, |r| r.style.size)];
             let text = t.plain_text();
             word_pieces(&text)
                 .filter_map(|w| {
                     // The word is a slice of the text: where in it the word starts.
                     let byte = (w.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+                    let len = w.len();
                     let w = spelling(w);
-                    (!w.is_empty()).then_some((w, At { piece, byte, look, start: None }))
+                    (!w.is_empty()).then_some((w, At { piece, byte, len, start: None, look: None }))
                 })
                 .collect()
         })
         .collect()
 }
 
-/// Where each of `words`, the page's words of its text object `o`, starts to draw on the page: each
-/// piece of type with one of them is laid out once, as the import set it, and the word starts where
-/// the glyph of its first character does. Where no glyph starts there, its start stays unknown.
+/// Where each of `words`, the page's words of its text object `o`, starts to draw on the page, and
+/// how its glyphs are drawn: each piece of type with one of them is laid out once, as the import set
+/// it. The word starts where the glyph of its first character is drawn, and its look is the em of
+/// each of its glyphs in turn ([`Look`]). Where no glyph starts there, its start stays unknown; where
+/// a glyph's font isn't known, its look does.
 fn lay_out_words(o: &[Arc<Node>], words: &mut Placed) {
-    let mut starts: std::collections::HashMap<usize, Vec<Option<Point>>> = std::collections::HashMap::new();
+    // Each piece's glyphs by the byte their character starts at: where the first is drawn, and its em.
+    type Drawn = Vec<Option<(Point, Option<[f64; 4]>)>>;
+    let db = vectorcraft_text::FontDb::global();
+    let mut pieces: std::collections::HashMap<usize, Drawn> = std::collections::HashMap::new();
+    let mut ems: std::collections::HashMap<u32, Option<f64>> = std::collections::HashMap::new();
     for (_, at) in words.iter_mut() {
-        let piece = starts.entry(at.piece).or_insert_with(|| {
+        let drawn = pieces.entry(at.piece).or_insert_with(|| {
             let Some(NodeKind::Text(t)) = o.get(at.piece).map(|n| &n.kind) else { return vec![] };
-            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let layout = vectorcraft_text::layout(db, t);
             let mut by_byte = vec![None; t.plain_text().len() + 1];
             for g in &layout.glyphs {
-                if let Some(start) = by_byte.get_mut(g.byte) {
-                    start.get_or_insert(t.xf * g.origin);
+                let xf = t.xf * g.xf;
+                let em = *ems.entry(g.font_id).or_insert_with(|| db.face_by_id(g.font_id).map(|f| f.units_per_em()));
+                let [a, b, c, d, ..] = xf.as_coeffs();
+                let em = em.map(|u| [a, b, c, d].map(|v| v * u)).filter(|m| m.iter().all(|v| v.is_finite()));
+                if let Some(first) = by_byte.get_mut(g.byte) {
+                    first.get_or_insert((xf * Point::ZERO, em));
                 }
             }
             by_byte
         });
-        at.start = piece.get(at.byte).copied().flatten();
+        let Some(Some((start, _))) = drawn.get(at.byte).copied() else { continue };
+        at.start = Some(start);
+        let glyphs = drawn.get(at.byte..(at.byte + at.len).min(drawn.len())).unwrap_or_default().iter().flatten();
+        at.look = glyphs.map(|&(_, em)| em.map(|m| m.map(|v| steps(v, 0.01)))).collect();
     }
+}
+
+/// Whole steps of `v`, kept far from where adding one would overflow (NaN is 0).
+fn steps(v: f64, step: f64) -> i64 {
+    (v / step).round().clamp(-1e15, 1e15) as i64
 }
 
 /// The words of the page's text object `o` (see [`word_pieces`]), each as its [`spelling`], the
@@ -563,7 +580,7 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
                             words.retain(|(w, at)| {
                                 let has = spelled.contains(w.as_str());
                                 if has {
-                                    takes.take_one(w, *at, &spelled);
+                                    takes.take_one(w, at, &spelled);
                                 }
                                 !has
                             });
@@ -590,17 +607,27 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
     Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count())
 }
 
-/// Where one of the page's words is: its piece of type (its place in its text object), the byte of
-/// the piece's text it starts at, how the piece is scaled and turned and its size (its matrix's
-/// linear part, then its size), and, once laid out ([`lay_out_words`]), where it starts to draw on
-/// the page.
-#[derive(Clone, Copy, Debug)]
+/// Where one of the page's words is: its piece of type (its place in its text object), the bytes of
+/// the piece's text it takes (where it starts, and how many), and, once laid out
+/// ([`lay_out_words`]), where it starts to draw on the page and how its glyphs are drawn ([`Look`]).
+#[derive(Clone, Debug)]
 struct At {
     piece: usize,
     byte: usize,
-    look: [f64; 5],
+    len: usize,
     start: Option<Point>,
+    look: Option<Look>,
 }
+
+/// How a word's glyphs are drawn on the page: each glyph's em in turn (the piece's matrix times the
+/// glyph's own, in points: its size, Horizontal and Vertical Scale, turn and slant), each number to a
+/// hundredth of a point. A word drawn twice the same way has the same look, a word on a curve or in
+/// runs of different sizes included, and a word drawn at another size, or with any of its glyphs at
+/// another size, has another. The numbers are compared exactly once rounded, not with the cells
+/// round them as places are: copies painted twice are the same numbers through the same reader and
+/// layout, so they round alike, and two that only fall either side of a hundredth are taken as two
+/// copies, which keeps the note.
+type Look = Vec<[i64; 4]>;
 
 /// Words of the page, each with where it is.
 type Placed = Vec<(String, At)>;
@@ -616,54 +643,51 @@ const SAME_PLACE: f64 = 0.5;
 /// shows once is one of the page's text objects that draw it, and another one is left. It is found
 /// in the text's spelling, as other made type finds it, so a piece of a word, or two words the page
 /// joined, is found too, and words don't take from each other: the order the page gives them in
-/// doesn't change what is found. The page's copies of a word that start to draw at one place, as
-/// big and turned the same (it paints type once for its fill and again for its stroke, line by line
-/// or in two passes, in pieces cut alike or not), take it once. A copy whose start isn't known is
+/// doesn't change what is found. The page's copies of a word that start to draw at one place, their
+/// glyphs drawn alike (it paints type once for its fill and again for its stroke, line by line or in
+/// two passes, in pieces cut alike or not), take it once. A copy whose start or look isn't known is
 /// taken on its own: it is never at one place with another.
 #[derive(Default)]
 struct Takes(std::collections::HashMap<String, Taken>);
 
 /// One word made type's text has taken: where in the text's spelling the next time it spells it is
-/// looked for, and the places on the page that took it ([`Place`]).
+/// looked for, and the places on the page that took it: by how the copy there is drawn ([`Look`]),
+/// the cells ([`SAME_PLACE`]) it starts to draw in.
 #[derive(Default)]
 struct Taken {
     next: usize,
-    places: std::collections::HashSet<Place>,
+    places: std::collections::HashMap<Look, std::collections::HashSet<(i64, i64)>>,
 }
-
-/// One of the page's words where it is ([`At`]), as a key: the cells ([`SAME_PLACE`]) it starts to
-/// draw in, and its piece's scale and turn and size to a hundredth.
-type Place = (i64, i64, [i64; 5]);
 
 impl Takes {
     /// Take the words of one of the page's text objects that made type's text, spelled `spelled`,
     /// has left, leaving the others in `words`.
     fn take(&mut self, words: &mut Placed, spelled: &str) {
-        words.retain(|(w, at)| !self.take_one(w, *at, spelled));
+        words.retain(|(w, at)| !self.take_one(w, at, spelled));
     }
 
     /// Take the page's word `w` at `at`, if a copy of it there took it already or made type's text
     /// spells it once more.
-    fn take_one(&mut self, w: &str, at: At, spelled: &str) -> bool {
+    fn take_one(&mut self, w: &str, at: &At, spelled: &str) -> bool {
         let taken = match self.0.get_mut(w) {
             Some(taken) => taken,
             None => self.0.entry(w.to_owned()).or_default(),
         };
-        // Whole steps of `v`, kept far from where adding one would overflow (NaN is 0).
-        let steps = |v: f64, step: f64| (v / step).round().clamp(-1e15, 1e15) as i64;
         // A start that isn't a point on the page isn't known.
         let start = at.start.filter(|p| p.x.is_finite() && p.y.is_finite());
-        let place = start.map(|p| (steps(p.x, SAME_PLACE), steps(p.y, SAME_PLACE), at.look.map(|v| steps(v, 0.01))));
+        let place = start.zip(at.look.as_ref()).map(|(p, look)| ((steps(p.x, SAME_PLACE), steps(p.y, SAME_PLACE)), look));
         // The place's cell, and those round it: copies a cell apart are at one place too.
-        if let Some((cx, cy, look)) = place
-            && (-1..=1).any(|dx| (-1..=1).any(|dy| taken.places.contains(&(cx + dx, cy + dy, look))))
+        if let Some(((cx, cy), look)) = place
+            && taken.places.get(look).is_some_and(|cells| (-1..=1).any(|dx| (-1..=1).any(|dy| cells.contains(&(cx + dx, cy + dy)))))
         {
             return true;
         }
         match spelled.get(taken.next..).and_then(|rest| rest.find(w)) {
             Some(i) => {
                 taken.next += i + w.len();
-                taken.places.extend(place);
+                if let Some((cell, look)) = place {
+                    taken.places.entry(look.clone()).or_default().insert(cell);
+                }
                 true
             }
             None => {
@@ -1263,6 +1287,39 @@ mod tests {
         assert!(!left_out(&[vec![on_path], vec![again]]));
     }
 
+    /// Type on a path in a story threaded through two frames takes the page's words as many times as
+    /// its share spells them in both of its boxes, as threaded frames do: two "TOP"s the path's box
+    /// holds, where the frame shows "TOP" once, leave one out. Outside a thread they clear against
+    /// the one word, as on `main` ([`a_word_the_path_s_box_holds_leaves_none_for_the_glyphs_box`]).
+    #[test]
+    fn threaded_type_on_a_path_counts_the_words_its_path_s_box_holds() {
+        let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 30.0, ..CharStyle::default() };
+        let on_path = |id, s: &str, y: f64| {
+            let mut t = TextObject::point(Point::ZERO, s, style.clone());
+            t.xf = Affine::IDENTITY;
+            let points = [Point::new(5.0, y), Point::new(195.0, y), Point::new(198.0, y + 10.0)];
+            t.kind = TextKind::OnPath { path: craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
+            Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), None))
+        };
+        let word = |id, at| {
+            vec![Arc::new(Node::new(
+                NodeId(id),
+                NodeKind::Text(Box::new(TextObject::point(at, "TOP", CharStyle { size: 8.0, ..CharStyle::default() }))),
+            ))]
+        };
+        // Both in the first path's box, as in `a_word_the_path_s_box_holds_leaves_none_for_the_glyphs_box`.
+        let page = [word(3, Point::new(150.0, 108.0)), word(4, Point::new(60.0, 108.0))];
+        let info = |frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None };
+        let left_out = |infos: &[SlotInfo], made: Vec<Option<Made>>| {
+            let mut warn = vec![];
+            let _ = made_only(infos, &vec![None; infos.len()], made, [&page, &[]], &mut warn);
+            warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT)
+        };
+        assert!(!left_out(&[info(0)], vec![on_path(1, "TOP", 100.0)]));
+        // The story is whole in the first frame's text object; the second frame, far below, shows none of it.
+        assert!(left_out(&[info(0), info(1)], vec![on_path(1, "TOP", 100.0), on_path(2, "", 300.0)]));
+    }
+
     /// Type on a path's glyphs hold a line the page paints for its fill as one piece ("ON TOP") and
     /// for its stroke in two pieces cut elsewhere ("ON", then "TOP" where the fill's "TOP" starts) as
     /// one copy of each word: the copies start to draw at one place.
@@ -1357,7 +1414,7 @@ mod tests {
         let whole = piece(11, vec![TextRun::new("ONE ", wide.clone()), TextRun::new("TWO", wide)], 0.0);
         let NodeKind::Text(t) = &whole.kind else { panic!("type") };
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let at = |b: usize| layout.glyphs.iter().find(|g| g.byte == b).map(|g| g.origin.x).expect("a glyph");
+        let at = |b: usize| layout.glyphs.iter().find(|g| g.byte == b).map(|g| (g.xf * Point::ZERO).x).expect("a glyph");
         let (two, plain) = (at(4) - at(0), drawn_at("ONE TWO", 4));
         assert!(two - plain > 2.0, "{two} {plain}");
         let alone = |id, x| piece(id, vec![TextRun::new("TWO", style.clone())], x);
@@ -1426,8 +1483,8 @@ mod tests {
     #[test]
     fn a_word_far_out_on_the_page_is_taken_as_any_other() {
         let left = |start: Option<Point>| {
-            let at = At { piece: 0, byte: 0, look: [1.0, 0.0, 0.0, 1.0, 12.0], start };
-            let mut words = vec![("two".to_owned(), at), ("two".to_owned(), at), ("six".to_owned(), at)];
+            let at = At { piece: 0, byte: 0, len: 3, start, look: Some(vec![[1200, 0, 0, 1200]; 3]) };
+            let mut words = vec![("two".to_owned(), at.clone()), ("two".to_owned(), at.clone()), ("six".to_owned(), at)];
             Takes::default().take(&mut words, "onetwo");
             words.into_iter().map(|(w, _)| w).collect::<Vec<_>>()
         };
@@ -1440,6 +1497,11 @@ mod tests {
             assert_eq!(left(Some(Point::new(x, x))), ["two", "six"], "{x}");
         }
         assert_eq!(left(None), ["two", "six"]);
+        // Nor are copies whose look isn't known.
+        let at = At { piece: 0, byte: 0, len: 3, start: Some(Point::new(20.0, 50.0)), look: None };
+        let mut words = vec![("two".to_owned(), at.clone()), ("two".to_owned(), at)];
+        Takes::default().take(&mut words, "onetwo");
+        assert_eq!(words.len(), 1);
     }
 
     /// How far along its line from its first glyph the glyph at byte `byte` of `s`, a piece of type,
@@ -1448,7 +1510,7 @@ mod tests {
         let piece = text(1, s);
         let NodeKind::Text(t) = &piece.kind else { panic!("type") };
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let at = |b: usize| layout.glyphs.iter().find(|g| g.byte == b).map(|g| g.origin.x).expect("a glyph");
+        let at = |b: usize| layout.glyphs.iter().find(|g| g.byte == b).map(|g| (g.xf * Point::ZERO).x).expect("a glyph");
         at(byte) - at(0)
     }
 
@@ -1459,6 +1521,138 @@ mod tests {
     fn a_threaded_frame_s_line_painted_in_pieces_cut_differently_takes_its_words_once() {
         let space = 20.0 + drawn_at("ONE TWO", 3);
         assert_eq!(left_out_of_a_thread("ONE TWO", &[&[("ONE TWO", 20.0, 50.0)], &[("ONE", 20.0, 50.0), (" TWO", space, 50.0)]]), Some(0));
+    }
+
+    /// The page's piece of type (`runs`, each its text and size) starting at `at`, as a text object.
+    fn sized(id: u64, runs: &[(&str, f64)], at: Point) -> Vec<Arc<Node>> {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.runs = runs.iter().map(|(s, size)| TextRun::new(*s, CharStyle { size: *size, ..CharStyle::default() })).collect();
+        t.xf = Affine::translate(at.to_vec2());
+        vec![Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))]
+    }
+
+    /// Where the glyph at byte `byte` of the page's piece `o` starts to draw.
+    fn starts_at(o: &[Arc<Node>], byte: usize) -> Point {
+        let NodeKind::Text(t) = &o[0].kind else { panic!("type") };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        layout.glyphs.iter().find(|g| g.byte == byte).map(|g| t.xf * g.xf * Point::ZERO).expect("a glyph")
+    }
+
+    /// Copies of a word in later runs of their pieces are as big as their own runs draw them, not as
+    /// their pieces' first runs: "TWO" after "ONE " at 12 points and, where it starts, at 6, is two
+    /// copies, though both pieces start with a 12 point run; and "TWO" at 12 points after a 6 point
+    /// "A " and alone where it starts is one.
+    #[test]
+    fn copies_of_a_word_in_later_runs_are_as_big_as_their_runs_draw_them() {
+        // GUARDS: a word was as big as its piece's first run, so a smaller "TWO" where the frame's
+        // starts was the same copy, and a "TWO" after a smaller run another one.
+        let at = Point::new(20.0, 50.0);
+        let big = sized(11, &[("ONE ", 12.0), ("TWO", 12.0)], at);
+        let small = sized(12, &[("ONE ", 12.0), ("TWO", 6.0)], at);
+        assert!((starts_at(&big, 4) - starts_at(&small, 4)).hypot() < SAME_PLACE, "the two \"TWO\"s start in one cell");
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[big.clone(), big.clone()]), Some(0));
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[big, small]), Some(1));
+        let after = sized(13, &[("A ", 6.0), ("TWO", 12.0)], at);
+        let alone = sized(14, &[("TWO", 12.0)], starts_at(&after, 2));
+        assert_eq!(left_out_of_a_thread_nodes("A TWO", &[after, alone]), Some(0));
+    }
+
+    /// Copies of a word drawn the same way are one, also where its glyphs are drawn at two sizes: a
+    /// "TWO" with its "T" at 12 points and "WO" at 6, twice where it starts, is one copy, and with its
+    /// "WO" at 8 points another.
+    #[test]
+    fn copies_of_a_word_drawn_at_two_sizes_are_one_where_drawn_alike() {
+        let at = Point::new(20.0, 50.0);
+        let mixed = |id, rest| sized(id, &[("T", 12.0), ("WO", rest)], at);
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[mixed(11, 6.0), mixed(12, 6.0)]), Some(0));
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[mixed(11, 6.0), mixed(12, 8.0)]), Some(1));
+    }
+
+    /// Copies of a word on a curve, each glyph turned along it, are one where drawn the same way: two
+    /// "TWO"s on one arc are one copy.
+    #[test]
+    fn copies_of_a_word_on_a_curve_are_one_where_drawn_alike() {
+        // GUARDS: a word's glyphs had to be drawn alike for it to have a look, so two copies of a
+        // word on a curve were two.
+        let on_arc = |id: u64| {
+            let r = 40.0;
+            let points: Vec<Point> = (0..=40)
+                .map(|k| std::f64::consts::PI * (1.0 + f64::from(k) / 40.0))
+                .map(|a| Point::new(100.0 + r * a.cos(), 90.0 + r * a.sin()))
+                .collect();
+            let mut t = TextObject::point(Point::ZERO, "TWO", CharStyle { size: 12.0, ..CharStyle::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::OnPath { path: craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
+            vec![Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))]
+        };
+        let one = on_arc(11);
+        let NodeKind::Text(t) = &one[0].kind else { panic!("type") };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let turn = |k: usize| layout.glyphs.get(k).map(|g| g.angle).expect("a glyph");
+        assert!((turn(0) - turn(2)).abs() > 0.05, "the glyphs are turned along the arc: {} {}", turn(0), turn(2));
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[one, on_arc(12)]), Some(0));
+    }
+
+    /// The page's text objects that the PDF reader makes of `content`, a page's content stream in 12
+    /// point Helvetica (`/F`), 400 by 100 points.
+    fn read_from_pdf(content: &str) -> Vec<Vec<Arc<Node>>> {
+        let stream = format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len());
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 100] /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>".to_owned(),
+            stream,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![];
+        for (k, o) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend(format!("{} 0 obj\n{o}\nendobj\n", k + 1).bytes());
+        }
+        let xref = bytes.len();
+        bytes.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for at in offsets {
+            bytes.extend(format!("{at:010} 00000 n \n").bytes());
+        }
+        bytes.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+        let doc = vectorcraft_pdf::import(&bytes).expect("a PDF");
+        fn texts(n: &Arc<Node>, out: &mut Vec<Vec<Arc<Node>>>) {
+            if let NodeKind::Text(_) = &n.kind {
+                out.push(vec![n.clone()]);
+            }
+            for c in n.children().into_iter().flatten() {
+                texts(c, out);
+            }
+        }
+        let mut out = vec![];
+        for layer in &doc.layers {
+            for c in layer.children().into_iter().flatten() {
+                texts(c, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The PDF reader joins a line's shows into one piece of type, a run for each size: "ONE " at 12
+    /// points then "TWO" at 12, and "ONE " at 12 then "TWO" at 6 where the other "TWO" starts, read as
+    /// two such pieces, are two copies of "TWO", though both pieces start with a 12 point run.
+    #[test]
+    fn copies_of_a_word_the_pdf_reader_puts_in_later_runs_are_as_big_as_their_runs() {
+        let big = read_from_pdf("BT /F 12 Tf 1 0 0 1 20 40 Tm (ONE TWO) Tj ET");
+        let small = read_from_pdf("BT /F 12 Tf 1 0 0 1 20 40 Tm (ONE ) Tj /F 6 Tf (TWO) Tj ET");
+        let sizes = |o: &[Vec<Arc<Node>>]| match o {
+            [piece] => match &piece[0].kind {
+                NodeKind::Text(t) => t.runs.iter().map(|r| r.style.size).collect::<Vec<_>>(),
+                _ => vec![],
+            },
+            _ => vec![],
+        };
+        assert_eq!(sizes(&big).first(), sizes(&small).first(), "{:?} {:?}", sizes(&big), sizes(&small));
+        assert!(sizes(&small).iter().any(|s| *s < sizes(&small)[0]), "one piece, a smaller run in it: {:?}", sizes(&small));
+        assert!((starts_at(&big[0], 4) - starts_at(&small[0], 4)).hypot() < SAME_PLACE, "the two \"TWO\"s start in one cell");
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[big[0].clone(), big[0].clone()]), Some(0));
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[big[0].clone(), small[0].clone()]), Some(1));
     }
 
     /// The same word after other words in two pieces of type that start together ("A TWO", "LONG
