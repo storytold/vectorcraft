@@ -13118,7 +13118,9 @@ destination and overridden Save/Export paths use the chosen stem with the output
 steps and the Folder destination's final output reserve the unnumbered name for their extensions, regardless of step
 order. Before each redirected export runs, Batch tries the unnumbered name, then `-2`, `-3`, and so on before the
 extension. It uses the current artboard names and compares file names without case. It skips names reserved for saves
-or the Folder destination and names already written earlier in the batch, including per-artboard files. For numbered
+or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files. A
+step that keeps its recorded path, such as `document.exportPdf`, reserves no name, so a later redirected export that
+writes to the same file replaces it. For numbered
 names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
 skips the names of the original input file and the document's current file (its file after the latest Save As, or the
 file it was imported from) when those files are in the destination folder. Batch estimates output names
