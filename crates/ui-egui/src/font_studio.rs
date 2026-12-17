@@ -339,7 +339,8 @@ impl Studio {
                 return Err("No file picker is available.".into());
             }
             let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff", "woff2"]);
-            let pending = file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
+            let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
+            let pending = file_asks::ask_reading_at_most(app, request, limit, Owner::Free, move |app, picked| {
                 let result = import_picked_font(app, &characters, picked);
                 if let Err(error) = &result
                     && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open)
@@ -556,11 +557,16 @@ fn spacing_csv_request() -> PickRequest {
 }
 
 fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked) -> Result<serde_json::Value, String> {
+    let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
     if let Picked::Failed(error) = picked {
+        // The browser picker refuses a file over the read limit before reading it, with its own English sentence.
+        if error.starts_with(&format!("Choose a file no larger than {limit} bytes.")) {
+            return Err("Choose a font file of at most 32 MiB.".into());
+        }
         return Err(error);
     }
     if let Picked::Contents(files) = &picked
-        && files.first().is_some_and(|(_, bytes)| bytes.len() > vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES)
+        && files.first().is_some_and(|(_, bytes)| bytes.len() > limit)
     {
         return Err("Choose a font file of at most 32 MiB.".into());
     }
@@ -1207,6 +1213,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let f = &mut s.features;
                 for (title, field) in [
                     ("Ligatures (fi=ﬁ)", &mut f.ligatures),
+                    ("Ligature carets in font units (ﬃ=200+400)", &mut f.ligature_carets),
                     ("Alternates (A=BC)", &mut f.alternates),
                     ("Color layers (A=B#FF0000+C#0066FF)", &mut f.layers),
                     ("Weight masters (A=B)", &mut f.weight_masters),
@@ -2448,6 +2455,32 @@ mod tests {
         assert!(collect(&doc, "", 800).is_err());
         Ok(())
     }
+    /// The OpenType features section edits the ligature caret list.
+    #[test]
+    fn the_ligature_caret_field_edits_the_caret_list() {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 300, "height": 500, "name": "Carets"})).unwrap();
+        let uid = app.session.active().map(|st| st.uid);
+        let features = Features { ligatures: "fi=ﬁ".into(), ligature_carets: "ﬁ=100".into(), ..Default::default() };
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), features, ..Default::default() });
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        let edge = panel.rect("Resize window bottom edge");
+        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        panel.click("OpenType features");
+        panel.advance(1.);
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text == "Ligature carets in font units (ﬃ=200+400)"), "the section labels the field");
+        let field = panel.rect_role_with_value(craft::ui::contract::Role::TEXT_INPUT, "ﬁ=100");
+        panel.click_at(field.center());
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("ﬁ=150");
+        panel.frame();
+        let carets = panel.app().ui.font_studio.as_ref().map(|s| s.features.ligature_carets.clone());
+        assert_eq!(carets.as_deref(), Some("ﬁ=150"), "the field sets the caret list");
+    }
 
     #[test]
     fn setting_custom_metrics_reports_duplicates_and_preserves_edits() -> Result<(), String> {
@@ -2512,6 +2545,97 @@ mod tests {
         panel.frame();
         assert_eq!(panel.app().ui.status, previous);
         assert!(!panel.shows_role(&previous, Role::ALERT));
+    }
+
+    /// A file service that records the read limit of each pick and leaves the answers to a [`ScriptedFiles`].
+    struct ReadLimits {
+        files: std::sync::Arc<craft::host::ScriptedFiles>,
+        limits: std::sync::Mutex<Vec<Option<usize>>>,
+    }
+
+    impl ReadLimits {
+        fn limits(&self) -> Vec<Option<usize>> {
+            self.limits.lock().map(|limits| limits.clone()).unwrap_or_default()
+        }
+
+        fn record(&self, limit: Option<usize>) {
+            if let Ok(mut limits) = self.limits.lock() {
+                limits.push(limit);
+            }
+        }
+    }
+
+    impl craft::host::Files for ReadLimits {
+        fn pick(&self, request: PickRequest) -> craft::host::PickId {
+            self.record(None);
+            self.files.pick(request)
+        }
+        fn pick_with_read_limit(&self, request: PickRequest, limit: usize) -> craft::host::PickId {
+            self.record(Some(limit));
+            self.files.pick(request)
+        }
+        fn take_answer(&self, id: craft::host::PickId) -> Option<Picked> {
+            self.files.take_answer(id)
+        }
+        fn forget(&self, id: craft::host::PickId) {
+            self.files.forget(id);
+        }
+        fn pending_pick(&self) -> Option<craft::host::PendingPick> {
+            self.files.pending_pick()
+        }
+        fn read(&self, path: &std::path::Path) -> Result<Vec<u8>, craft::host::FileError> {
+            self.files.read(path)
+        }
+        fn write(&self, path: &std::path::Path, bytes: &[u8], intent: craft::host::WriteIntent) -> Result<bool, craft::host::FileError> {
+            self.files.write(path, bytes, intent)
+        }
+        fn last_folder(&self, purpose: &str) -> Option<std::path::PathBuf> {
+            self.files.last_folder(purpose)
+        }
+        fn save(&self, request: PickRequest, bytes: Vec<u8>) -> craft::host::PickId {
+            self.files.save(request, bytes)
+        }
+        fn can_pick(&self) -> bool {
+            self.files.can_pick()
+        }
+        fn browser_saves(&self) -> bool {
+            self.files.browser_saves()
+        }
+    }
+
+    #[test]
+    fn outline_import_asks_the_picker_to_refuse_a_font_over_32_mib_before_reading_it() {
+        use crate::tests::panel_harness::Panel;
+        use craft::host::ScriptedFiles;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let picker = Arc::new(ScriptedFiles::held().in_browser());
+        let files = Arc::new(ReadLimits { files: Arc::clone(&picker), limits: Default::default() });
+        let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
+        app.host.with_files(files.clone()).install(&ctx);
+        app.run("type.createFont", json!({})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 800.));
+        panel.type_into("Characters to import", "A");
+        let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
+
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
+        assert_eq!(files.limits(), [Some(limit)]);
+        picker.answer(Picked::Failed(format!("Choose a file no larger than {limit} bytes. large.ttf exceeds this limit.")));
+        file_asks::poll(&mut panel.app());
+        panel.frame();
+        assert_eq!(panel.app().ui.font_import_error.as_deref(), Some("Choose a font file of at most 32 MiB."));
+        assert!(panel.app().session.documents().is_empty());
+
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
+        assert_eq!(files.limits(), [Some(limit), Some(limit)]);
+        picker.answer(Picked::Cancelled);
+        file_asks::poll(&mut panel.app());
+        panel.frame();
+        assert!(panel.app().session.documents().is_empty());
     }
 
     #[test]

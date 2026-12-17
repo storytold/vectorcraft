@@ -59,6 +59,8 @@ pub struct Features {
     pub preview_width: u8,
     #[serde(skip_serializing_if = "is_default_slant")]
     pub preview_slant: i8,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ligature_carets: String,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -155,6 +157,7 @@ impl Default for Features {
             slant_axis: false,
             preview_width: 100,
             preview_slant: 0,
+            ligature_carets: String::new(),
         }
     }
 }
@@ -178,6 +181,7 @@ pub(crate) struct Plan {
     intermediate_masters: BTreeMap<char, BTreeMap<u16, char>>,
     width_axis: bool,
     slant_axis: bool,
+    ligature_carets: BTreeMap<char, Vec<i16>>,
 }
 
 struct BearingPlacement {
@@ -190,17 +194,19 @@ use write_fonts::{
         colr::{BaseGlyph, Colr, Layer},
         cpal::{ColorRecord, Cpal},
         fvar::{AxisInstanceArrays, Fvar, InstanceRecord, VariationAxisRecord},
+        gdef::{CaretValue, Gdef, LigCaretList, LigGlyph},
         gsub::{
             AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, ReverseChainSingleSubstFormat1,
             SingleSubstFormat2, SubstitutionChainContext, SubstitutionLookup,
         },
         gvar::{GlyphDelta, GlyphDeltas, GlyphVariations, Gvar, Tent},
         layout::{
-            ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageTable, Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag,
-            LookupList, Script, ScriptList, ScriptRecord, SequenceLookupRecord,
+            ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageTable, DeviceOrVariationIndex, Feature, FeatureList, FeatureRecord,
+            LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord, SequenceLookupRecord,
         },
         name::NameRecord,
         stat::{AxisRecord, AxisValueFormat1, AxisValueTableFlags, Stat},
+        variations::{ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList},
     },
     types::{F2Dot14, Fixed, GlyphId, GlyphId16, NameId, Tag},
 };
@@ -222,6 +228,7 @@ impl Plan {
             && self.replacements.is_empty()
             && self.fractions.is_empty()
             && self.contextual.is_empty()
+            && self.ligature_carets.is_empty()
     }
 
     pub(crate) fn is_variable(&self) -> bool {
@@ -263,19 +270,132 @@ fn parse_rules(text: &str, allow_incomplete: bool) -> Result<Vec<(&str, &str)>, 
         .collect()
 }
 
-fn check_normalization(letters: &Letters, sequence: &str) -> Result<(), String> {
+/// Returns the NFC form when it differs from `text` and every character in it is mapped.
+fn mapped_normalization(letters: &Letters, text: &str) -> Option<String> {
     use unicode_normalization::UnicodeNormalization;
+    let composed: String = text.nfc().collect();
+    (composed != text && composed.chars().all(|ch| letters.contains_key(&ch))).then_some(composed)
+}
+
+fn check_normalization(letters: &Letters, sequence: &str) -> Result<(), String> {
     for (start, _) in sequence.char_indices() {
         let tail = &sequence[start..];
         for end in tail.char_indices().skip(2).map(|(i, _)| i).chain([tail.len()]) {
-            let part = &tail[..end];
-            let composed: String = part.nfc().collect();
-            if composed != part && composed.chars().all(|ch| letters.contains_key(&ch)) {
+            if let Some(composed) = mapped_normalization(letters, &tail[..end]) {
                 return Err(format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{composed}"));
             }
         }
     }
     Ok(())
+}
+
+/// The number of characters a ligature of `input` stands for in text: its grapheme clusters, the
+/// units the caret moves between.
+fn components(input: &str) -> usize {
+    let mut count = 0;
+    let mut at = 0;
+    while at < input.len() {
+        let next = vectorcraft_text::edit::next_cluster(input, at);
+        at = if next > at { next } else { input.len() };
+        count += 1;
+    }
+    count
+}
+
+/// Ligature rules grouped by their first character, each group in the order the font tries them.
+type LigaturesByFirst<'a> = BTreeMap<char, Vec<(&'a [char], char)>>;
+
+/// Groups `rules` by first character, longer inputs first within a group.
+fn ligatures_by_first(rules: &BTreeMap<Vec<char>, char>) -> LigaturesByFirst<'_> {
+    let mut sets = LigaturesByFirst::new();
+    for (input, &output) in rules {
+        if let Some(&first) = input.first() {
+            sets.entry(first).or_default().push((input, output));
+        }
+    }
+    for set in sets.values_mut() {
+        set.sort_by_key(|(input, _)| std::cmp::Reverse(input.len()));
+    }
+    sets
+}
+
+/// Whether the text belongs to a single script run.
+fn fits_script_run(text: &str) -> bool {
+    script_runs(text, 0..text.len(), false).len() == 1
+}
+
+fn record_caret_source(sources: &mut BTreeMap<usize, String>, count: usize, source: &str) {
+    if sources.get(&count).is_none_or(|current| source.chars().count() < current.chars().count()) {
+        sources.insert(count, source.into());
+    }
+}
+
+fn caret_count_conflict(sources: BTreeMap<usize, String>) -> String {
+    format!(
+        "Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\n{}",
+        sources.into_values().collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// Records the shortest source in one script run for each character count of a fraction. Each input
+/// glyph can come from a typed character or a ligature. Also counts alternates of either when
+/// `allow_input_alternates` is true, because `salt` can apply before the fraction.
+/// Stops at the first conflicting count. All fractions and caret entries in one `Features::apply`
+/// call share a budget of 4,096 candidate sources. Cached results for the same input and alternate
+/// mode use no budget.
+fn fraction_caret_counts(
+    input: &[char],
+    plan: &Plan,
+    allow_input_alternates: bool,
+    known_sources: &BTreeMap<usize, String>,
+    candidates_left: &mut usize,
+) -> Result<BTreeMap<usize, String>, String> {
+    let choices: Vec<Vec<_>> = input
+        .iter()
+        .map(|glyph| {
+            let alternate_sources = plan
+                .alternates
+                .iter()
+                .filter(|(_, alternates)| allow_input_alternates && alternates.contains(glyph))
+                .map(|(base, _)| std::slice::from_ref(base));
+            std::iter::once(std::slice::from_ref(glyph))
+                .chain(alternate_sources)
+                .chain(plan.ligatures.iter().filter_map(|(source, target)| {
+                    (*target == *glyph || (allow_input_alternates && plan.alternates.get(target).is_some_and(|alts| alts.contains(glyph))))
+                        .then_some(source.as_slice())
+                }))
+                .collect()
+        })
+        .collect();
+    let expansion_count = choices.iter().fold(1_usize, |total, options| total.saturating_mul(options.len()));
+
+    let known_count = known_sources.keys().next().copied();
+    let mut counts = BTreeMap::new();
+    let mut source = Vec::new();
+    for mut expansion in 0..expansion_count {
+        *candidates_left =
+            candidates_left.checked_sub(1).ok_or("Use fewer overlapping ligatures or alternates when setting carets for fractions.")?;
+        source.clear();
+        for options in &choices {
+            let characters = options[expansion % options.len()];
+            expansion /= options.len();
+            source.extend_from_slice(characters);
+        }
+        let text: String = source.iter().collect();
+        if !fits_script_run(&text) {
+            continue;
+        }
+        let count = components(&text);
+        record_caret_source(&mut counts, count, &text);
+        if counts.len() > 1 || known_count.is_some_and(|known| known != count) {
+            let mut sources = known_sources.clone();
+            for (count, source) in counts {
+                record_caret_source(&mut sources, count, &source);
+            }
+            return Err(caret_count_conflict(sources));
+        }
+    }
+    Ok(counts)
 }
 
 impl Features {
@@ -536,6 +656,76 @@ impl Features {
                 || plan.contextual.insert((before, base, after), replacement).is_some()
             {
                 return Err("Use distinct contextual rules and mapped glyphs in one script.".into());
+            }
+        }
+        let caret_rules = rules(&self.ligature_carets)?;
+        let mut fraction_counts = BTreeMap::new();
+        let mut fraction_candidates_left = 4096;
+        for (output, positions) in caret_rules {
+            let ligature = glyph(output)?;
+            // Walk the single-glyph lookups in reverse GSUB order. Each lookup can be skipped
+            // or replace a glyph once, so collect its inputs before adding them to the set.
+            let mut outputs = BTreeSet::from([ligature]);
+            for substitutions in plan.replacements.values().rev() {
+                let inputs: Vec<_> = substitutions.iter().filter_map(|(&input, target)| outputs.contains(target).then_some(input)).collect();
+                outputs.extend(inputs);
+            }
+            // A contextual rule counts whether or not its neighbors can occur around the glyph, so a
+            // rule whose context never forms can still make the counts conflict.
+            let inputs: Vec<_> = plan.contextual.iter().filter_map(|(&(_, input, _), target)| outputs.contains(target).then_some(input)).collect();
+            outputs.extend(inputs);
+            let matches_output = |target: &char| outputs.contains(target);
+            let matches_alternate_output = |target: &char| plan.alternates.get(target).is_some_and(|alts| alts.iter().any(matches_output));
+            let mut sources = BTreeMap::new();
+            for (input, _) in plan.ligatures.iter().filter(|&(_, target)| matches_output(target) || matches_alternate_output(target)) {
+                let source: String = input.iter().collect();
+                record_caret_source(&mut sources, components(&source), &source);
+            }
+            for (input, target) in &plan.fractions {
+                if sources.len() > 1 {
+                    break;
+                }
+                // In most runs salt applies before frac in lookup order. Shapers that split GSUB into
+                // stages, such as the Arabic and Indic shapers, apply frac in an earlier stage than
+                // salt, so salt can then replace the fraction output. Both orders count here.
+                // An output path through salt leaves no alternate step for the inputs. When the
+                // output also reaches the caret glyph without salt, the expanded inputs cover both paths.
+                let allow_input_alternates = matches_output(target);
+                if !allow_input_alternates && !matches_alternate_output(target) {
+                    continue;
+                }
+                let totals: &BTreeMap<_, _> = match fraction_counts.entry((input, allow_input_alternates)) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(fraction_caret_counts(input, &plan, allow_input_alternates, &sources, &mut fraction_candidates_left)?)
+                    }
+                };
+                for (&count, source) in totals {
+                    record_caret_source(&mut sources, count, source);
+                }
+            }
+            let Some(&count) = sources.keys().next() else {
+                return Err(format!("Set carets on the output glyph of a ligature.\n{output}"));
+            };
+            if sources.len() > 1 {
+                return Err(caret_count_conflict(sources));
+            }
+            if count < 2 {
+                return Err(format!("Set carets only on ligatures of two or more characters.\n{output}"));
+            }
+            let mut carets = Vec::new();
+            for position in positions.split('+') {
+                let value = position.trim().parse::<i16>().ok().filter(|&x| x > 0);
+                let Some(value) = value.filter(|&x| carets.last().is_none_or(|&last| x > last)) else {
+                    return Err(format!("Enter increasing whole numbers of font units between 0 and the glyph advance.\n{output}={positions}"));
+                };
+                carets.push(value);
+            }
+            if carets.len() != count - 1 {
+                return Err(format!("Enter one caret position fewer than the characters the ligature stands for.\n{output}={positions}"));
+            }
+            if plan.ligature_carets.insert(ligature, carets).is_some() {
+                return Err(format!("Enter one caret list per ligature glyph.\n{output}"));
             }
         }
         self.validate_metrics(letters)?;
@@ -887,17 +1077,19 @@ fn weight_deltas(a: &SimpleGlyph, b: &SimpleGlyph, aw: u16, bw: u16) -> Result<V
     Ok(deltas)
 }
 
+fn specific_script(ch: char) -> Option<WritingSystem> {
+    let script = ch.script();
+    (!matches!(script, WritingSystem::Common | WritingSystem::Inherited | WritingSystem::Unknown)).then_some(script)
+}
+
 pub(crate) fn script_runs(text: &str, range: std::ops::Range<usize>, rtl: bool) -> Vec<std::ops::Range<usize>> {
     let mut start = range.start;
     let mut current = None;
     let mut runs = Vec::new();
     for (offset, ch) in text[range.clone()].char_indices() {
-        let script = ch.script();
-        if matches!(script, WritingSystem::Common | WritingSystem::Inherited | WritingSystem::Unknown)
-            || vectorcraft_text::retype::is_nonspacing_mark(ch)
-        {
+        let Some(script) = specific_script(ch).filter(|_| !vectorcraft_text::retype::is_nonspacing_mark(ch)) else {
             continue;
-        }
+        };
         if current.is_some_and(|s| s != script) {
             let end = range.start + offset;
             runs.push(start..end);
@@ -944,20 +1136,15 @@ fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, 
     let required = [b"bng2", b"dev2", b"gjr2", b"gur2", b"knd2", b"mlm2", b"ory2", b"tml2", b"tel2", b"khmr"].map(Tag::new);
     let has_required = plan.ligatures.keys().flatten().any(|&ch| required.contains(&script_tag(ch)));
     let ligature_table = |rules: &BTreeMap<Vec<char>, char>| {
-        let mut sets = BTreeMap::<GlyphId16, Vec<Ligature>>::new();
-        for (input, output) in rules {
-            let Some((first, rest)) = input.split_first() else { continue };
-            sets.entry(id(first)).or_default().push(Ligature::new(id(output), rest.iter().map(id).collect()));
-        }
-        let coverage = sets.keys().copied().collect();
-        let sets = sets
-            .into_values()
-            .map(|mut v| {
-                v.sort_by_key(|lig| std::cmp::Reverse(lig.component_glyph_ids.len()));
-                LigatureSet::new(v)
+        let sets: BTreeMap<_, _> = ligatures_by_first(rules)
+            .into_iter()
+            .map(|(first, rules)| {
+                let ligatures = rules.into_iter().map(|(input, output)| Ligature::new(id(&output), input[1..].iter().map(id).collect())).collect();
+                (id(&first), LigatureSet::new(ligatures))
             })
             .collect();
-        LigatureSubstFormat1::new(coverage, sets)
+        let coverage = sets.keys().copied().collect();
+        LigatureSubstFormat1::new(coverage, sets.into_values().collect())
     };
     if !plan.ligatures.is_empty() {
         let sub = ligature_table(&plan.ligatures);
@@ -1029,10 +1216,17 @@ fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, 
     Ok(())
 }
 
-pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+/// Adds substitution, color, and variation tables and returns the caret data for `GDEF`.
+pub(crate) fn add_tables(
+    font: &mut FontBuilder<'_>,
+    name: &mut Name,
+    letters: &Letters,
+    ids: &BTreeMap<char, u16>,
+    cff: bool,
+) -> Result<Option<Gdef>, String> {
     let plan = &letters.plan;
     if plan.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     add_gsub(font, letters, ids)?;
@@ -1063,9 +1257,293 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), layers)).map_err(|e| e.to_string())?;
     }
     if plan.is_variable() {
-        add_variations(font, name, letters, ids, cff)?;
+        let (axis_count, caret_variations) = add_variations(font, name, letters, ids, cff)?;
+        return caret_gdef(letters, ids, axis_count, &caret_variations);
+    }
+    caret_gdef(letters, ids, 0, &BTreeMap::new())
+}
+
+/// Checks that caret glyphs are spacing glyphs and their last caret lies inside the glyph advance.
+pub(crate) fn validate_ligature_caret_bounds(letters: &Letters, advance: impl Fn(char) -> u16) -> Result<(), String> {
+    let anchors = &letters.plan.anchors;
+    let positions_marks = anchors.positions_marks();
+    for (&ch, carets) in &letters.plan.ligature_carets {
+        if positions_marks && anchors.is_mark(ch) {
+            return Err(format!("Set carets only on ligature glyphs that are not combining marks.\n{ch}"));
+        }
+        let advance = advance(ch);
+        if carets.last().is_some_and(|&last| i32::from(last) >= i32::from(advance)) {
+            return Err(format!("Place each ligature caret inside the glyph advance.\n{ch}"));
+        }
     }
     Ok(())
+}
+
+/// The regions where a glyph's outline varies, each with the change of its advance there.
+type AdvanceVariations = Vec<(Vec<RegionAxisCoordinates>, i16)>;
+
+/// Builds the `GDEF` ligature caret list and fits variable carets to the glyph's proportional
+/// advance at each variation peak.
+fn caret_gdef(
+    letters: &Letters,
+    ids: &BTreeMap<char, u16>,
+    axis_count: u16,
+    variations: &BTreeMap<char, AdvanceVariations>,
+) -> Result<Option<Gdef>, String> {
+    let plan = &letters.plan;
+    if plan.ligature_carets.is_empty() {
+        return Ok(None);
+    }
+    validate_ligature_caret_bounds(letters, |ch| letters[&ch].1)?;
+    let mut regions: Vec<Vec<RegionAxisCoordinates>> = Vec::new();
+    let mut rows: Vec<Vec<(usize, i16)>> = Vec::new();
+    let mut glyphs = BTreeMap::new();
+    for (ch, carets) in &plan.ligature_carets {
+        let advance = f64::from(letters[ch].1);
+        let tuples = variations.get(ch).map(Vec::as_slice).unwrap_or_default();
+        let deltas = caret_variation_deltas(carets, tuples, advance)
+            .ok_or_else(|| format!("Space the ligature carets further apart so they stay in order inside the narrowest variable glyph.\n{ch}"))?;
+        let mut values = Vec::new();
+        for (&caret, caret_deltas) in carets.iter().zip(&deltas) {
+            if tuples.is_empty() {
+                values.push(CaretValue::format_1(caret));
+                continue;
+            }
+            let mut row = Vec::new();
+            for ((region, _), &delta) in tuples.iter().zip(caret_deltas) {
+                let index = regions.iter().position(|known| known == region).unwrap_or_else(|| {
+                    regions.push(region.clone());
+                    regions.len() - 1
+                });
+                row.push((index, delta));
+            }
+            let inner = u16::try_from(rows.len()).map_err(|_| "Use fewer ligature carets in a variable font.")?;
+            rows.push(row);
+            values.push(CaretValue::format_3(caret, DeviceOrVariationIndex::variation_index(0, inner)));
+        }
+        glyphs.insert(GlyphId16::new(ids[ch]), LigGlyph::new(values));
+    }
+    let coverage: CoverageTable = glyphs.keys().copied().collect();
+    let mut gdef = Gdef::new(None, None, Some(LigCaretList::new(coverage, glyphs.into_values().collect())), None);
+    if !rows.is_empty() {
+        let count = u16::try_from(regions.len()).ok().filter(|&n| n < 0x8000).ok_or("Use fewer variation regions for ligature carets.")?;
+        let mut bytes = Vec::new();
+        for row in &rows {
+            let mut line = vec![0_i16; regions.len()];
+            for &(index, delta) in row {
+                line[index] = delta;
+            }
+            bytes.extend(line.into_iter().flat_map(i16::to_be_bytes));
+        }
+        let items = u16::try_from(rows.len()).map_err(|_| "Use fewer ligature carets in a variable font.")?;
+        let data = ItemVariationData::new(items, count, (0..count).collect(), bytes);
+        let list = VariationRegionList::new(axis_count, regions.into_iter().map(VariationRegion::new).collect());
+        gdef.item_var_store = Some(ItemVariationStore::new(list, vec![Some(data)])).into();
+    }
+    Ok(Some(gdef))
+}
+
+/// Fits assignments to each tuple's peak after accounting for earlier tuples and prefers the
+/// nearest integer residual for the proportional offset. It considers up to three integers whose
+/// interpolated and whole-unit positions stay within one unit of the proportional position.
+/// The fit leaves at least one unit between carets and at both glyph edges.
+/// For tuples with zero advance delta, tries an eligible all-zero assignment first without charging a visit.
+/// Searches depth-first, revisiting earlier rounding choices until an assignment fits at every
+/// axis breakpoint. Visits at most 4,096 candidate tuple assignments per glyph and returns
+/// `None` if no assignment fits within that limit.
+fn caret_variation_deltas(carets: &[i16], tuples: &[(Vec<RegionAxisCoordinates>, i16)], advance: f64) -> Option<Vec<Vec<i16>>> {
+    let mut deltas: Vec<Vec<i16>> = carets.iter().map(|_| Vec::with_capacity(tuples.len())).collect();
+    let mut visits_left = 4096;
+    fit_caret_tuples(carets, tuples, advance, 0, &mut deltas, &mut visits_left)?;
+    Some(deltas)
+}
+
+fn fit_caret_tuples(
+    carets: &[i16],
+    tuples: &[(Vec<RegionAxisCoordinates>, i16)],
+    advance: f64,
+    index: usize,
+    deltas: &mut [Vec<i16>],
+    visits_left: &mut usize,
+) -> Option<()> {
+    if index == tuples.len() {
+        return carets_stay_ordered(carets, deltas, tuples, advance).then_some(());
+    }
+    let (region, advance_delta) = &tuples[index];
+    let unchanged_advance = *advance_delta == 0;
+    let choices = caret_tuple_choices(carets, tuples, advance, index, deltas)?;
+    if unchanged_advance {
+        // A correction with zero influence at the next peak cannot make an ineligible next tuple fit.
+        if let Some((next_region, next_advance_delta)) = tuples.get(index + 1)
+            && *next_advance_delta != 0
+        {
+            let next_peak: Vec<_> = next_region.iter().map(|axis| axis.peak_coord.to_f32()).collect();
+            if region_scalar(region, &next_peak) == 0.
+                && caret_tuple_choices(carets, tuples, advance, index + 1, deltas)
+                    .is_none_or(|choices| caret_tuple_roundings(&choices).next().is_none())
+            {
+                return None;
+            }
+        }
+
+        let left_positions = std::iter::once(0.).chain(choices.iter().map(|&(base, _)| base));
+        if choices.iter().zip(left_positions).all(|(&(base, candidates), left)| candidates.contains(&Some(0)) && base >= left + 1.) {
+            for row in deltas.iter_mut() {
+                row.push(0);
+            }
+            if fit_caret_tuples(carets, tuples, advance, index + 1, deltas, visits_left).is_some() {
+                return Some(());
+            }
+            for row in deltas.iter_mut() {
+                row.pop();
+            }
+        }
+    }
+    for rounding in caret_tuple_roundings(&choices) {
+        if unchanged_advance && rounding.iter().all(|&delta| delta == 0) {
+            continue;
+        }
+        *visits_left = visits_left.checked_sub(1)?;
+        for (row, delta) in deltas.iter_mut().zip(rounding) {
+            row.push(delta);
+        }
+        if fit_caret_tuples(carets, tuples, advance, index + 1, deltas, visits_left).is_some() {
+            return Some(());
+        }
+        for row in deltas.iter_mut() {
+            row.pop();
+        }
+    }
+    None
+}
+
+/// Finds each caret's position and eligible deltas at the tuple's peak, leaving room for the carets to its right.
+fn caret_tuple_choices(
+    carets: &[i16],
+    tuples: &[(Vec<RegionAxisCoordinates>, i16)],
+    advance: f64,
+    index: usize,
+    deltas: &[Vec<i16>],
+) -> Option<Vec<(f64, [Option<i16>; 3])>> {
+    let (region, _) = &tuples[index];
+    let peak: Vec<_> = region.iter().map(|axis| axis.peak_coord.to_f32()).collect();
+    let scalars: Vec<_> = tuples.iter().map(|(region, _)| f64::from(region_scalar(region, &peak))).collect();
+    let advance_change = tuples.iter().zip(&scalars).map(|((_, delta), scalar)| f64::from(*delta) * scalar).sum::<f64>();
+    let width = advance + advance_change;
+    let at = |changes: &[i16]| changes.iter().zip(&scalars).map(|(&d, s)| f64::from(d) * s).sum::<f64>();
+    let mut choices = Vec::with_capacity(carets.len());
+    let mut right = width;
+    for (&caret, caret_deltas) in carets.iter().zip(deltas).rev() {
+        let caret = f64::from(caret);
+        let offset = caret * advance_change / advance;
+        let base = caret + at(caret_deltas);
+        let target = caret + offset;
+        let residual = target - base;
+        let nearest = residual.round();
+        let step = if residual < nearest { -1. } else { 1. };
+        let candidates = [nearest, nearest + step, nearest - step].map(|delta| {
+            let position = base + delta;
+            ((f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&delta)
+                && (position - target).abs() <= 1.
+                && (position.round() - target).abs() <= 1.
+                && position <= right - 1.)
+                .then_some(delta as i16)
+        });
+        // The rightmost feasible position leaves the most room for the remaining carets.
+        right = base + f64::from(candidates.into_iter().flatten().max()?);
+        choices.push((base, candidates));
+    }
+    choices.reverse();
+    Some(choices)
+}
+
+/// Yields feasible delta vectors, choosing carets from left to right and trying each nearest delta first.
+fn caret_tuple_roundings(choices: &[(f64, [Option<i16>; 3])]) -> impl Iterator<Item = Vec<i16>> + '_ {
+    let mut remaining: Vec<_> = choices.iter().map(|&(_, candidates)| candidates).collect();
+    let mut deltas = Vec::with_capacity(choices.len());
+    let mut exhausted = false;
+    std::iter::from_fn(move || {
+        while !exhausted {
+            let index = deltas.len();
+            let Some(&(base, candidates)) = choices.get(index) else {
+                let rounding = deltas.clone();
+                exhausted = deltas.pop().is_none();
+                return Some(rounding);
+            };
+            let left = deltas.last().map_or(0., |&delta| choices[index - 1].0 + f64::from(delta));
+            if let Some(delta) = remaining[index].iter_mut().filter_map(Option::take).find(|&delta| base + f64::from(delta) >= left + 1.) {
+                deltas.push(delta);
+            } else {
+                remaining[index] = candidates;
+                exhausted = deltas.pop().is_none();
+            }
+        }
+        None
+    })
+}
+
+/// How much a region's deltas count at `location`, one normalized coordinate per axis.
+fn region_scalar(region: &[RegionAxisCoordinates], location: &[f32]) -> f32 {
+    let mut scalar = 1.;
+    for (axis, &at) in region.iter().zip(location) {
+        let (start, peak, end) = (axis.start_coord.to_f32(), axis.peak_coord.to_f32(), axis.end_coord.to_f32());
+        if peak == 0. || at == peak {
+            continue;
+        }
+        if at <= start || at >= end {
+            return 0.;
+        }
+        scalar *= if at < peak { (at - start) / (peak - start) } else { (end - at) / (end - peak) };
+    }
+    scalar
+}
+
+/// Whether the caret positions leave one font unit between carets and at both glyph edges.
+fn caret_positions_fit(positions: impl Iterator<Item = f64>, width: f64) -> bool {
+    let mut previous = 0.;
+    for x in positions {
+        if x < previous + 1. {
+            return false;
+        }
+        previous = x;
+    }
+    previous <= width - 1.
+}
+
+/// Checks that the first caret is at least one font unit above zero, each successive caret is
+/// at least one unit after the previous caret, and the last caret is at least one unit below the
+/// interpolated advance at every combination of axis breakpoints. Caret positions and advance
+/// are multilinear between breakpoints. Rejects grids over 4,096 locations.
+fn carets_stay_ordered(carets: &[i16], deltas: &[Vec<i16>], tuples: &[(Vec<RegionAxisCoordinates>, i16)], advance: f64) -> bool {
+    let axis_count = tuples.iter().map(|(region, _)| region.len()).max().unwrap_or_default();
+    let mut breakpoints = vec![vec![0.]; axis_count];
+    for (region, _) in tuples {
+        for (points, axis) in breakpoints.iter_mut().zip(region) {
+            points.extend([axis.start_coord.to_f32(), axis.peak_coord.to_f32(), axis.end_coord.to_f32()]);
+        }
+    }
+    let mut location_count = 1_usize;
+    for points in &mut breakpoints {
+        points.sort_unstable_by(f32::total_cmp);
+        points.dedup();
+        if points.len() > 4096 / location_count {
+            return false;
+        }
+        location_count *= points.len();
+    }
+
+    let advance_deltas: Vec<i16> = tuples.iter().map(|(_, delta)| *delta).collect();
+    let mut location = vec![0.; axis_count];
+    (0..location_count).all(|mut index| {
+        for (at, points) in location.iter_mut().zip(&breakpoints) {
+            *at = points[index % points.len()];
+            index /= points.len();
+        }
+        let scalars: Vec<f64> = tuples.iter().map(|(region, _)| f64::from(region_scalar(region, &location))).collect();
+        let at = |base: f64, changes: &[i16]| base + changes.iter().zip(&scalars).map(|(&d, s)| f64::from(d) * s).sum::<f64>();
+        let width = at(advance, &advance_deltas);
+        caret_positions_fit(carets.iter().zip(deltas).map(|(&caret, row)| at(f64::from(caret), row)), width)
+    })
 }
 
 pub(crate) fn normalized_weight(weight: u16) -> F2Dot14 {
@@ -1075,7 +1553,14 @@ pub(crate) fn normalized_weight(weight: u16) -> F2Dot14 {
     F2Dot14::from_bits(((fixed + 2) >> 2) as i16)
 }
 
-fn add_variations(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+/// Writes the variation tables and returns the axis count with each caret glyph's advance variations.
+fn add_variations(
+    font: &mut FontBuilder<'_>,
+    name: &mut Name,
+    letters: &Letters,
+    ids: &BTreeMap<char, u16>,
+    cff: bool,
+) -> Result<(u16, BTreeMap<char, AdvanceVariations>), String> {
     let plan = &letters.plan;
     if cff {
         return Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into());
@@ -1135,9 +1620,11 @@ fn add_variations(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters
     font.add_table(&Fvar::new(AxisInstanceArrays::new(axes, instances))).map_err(|e| e.to_string())?;
     font.add_table(&Stat::new(stat, values, NameId::new(2))).map_err(|e| e.to_string())?;
     let has_weight = !plan.masters.is_empty();
+    let slant_axis = plan.slant_axis.then_some(usize::from(has_weight) + usize::from(plan.width_axis));
     let space =
         if plan.width_axis { vec![GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(std::iter::empty(), -75))] } else { Vec::new() };
     let mut vars = vec![GlyphVariations::new(GlyphId::new(0), vec![]), GlyphVariations::new(GlyphId::new(1), space)];
+    let mut caret_variations = BTreeMap::new();
     for ch in letters.keys() {
         let id = u32::from(ids[ch]).into();
         if !plan.width_axis && !plan.slant_axis && !plan.masters.contains_key(ch) {
@@ -1188,18 +1675,38 @@ fn add_variations(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters
                 let advance = (f64::from(advance) * -0.25).round() as i16;
                 tuples.push(GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(deltas, advance)));
             }
-            if plan.slant_axis {
+            if let Some(axis) = slant_axis {
                 let shear = 12_f64.to_radians().tan();
                 let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.y) * shear).round() as i16, 0));
-                let axis = usize::from(has_weight) + usize::from(plan.width_axis);
                 tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
             }
+        }
+        if plan.ligature_carets.contains_key(ch) {
+            // Slant leaves advances unchanged, and regions with a zero slant peak apply at every slant.
+            // In reverse order the single-axis tuples come before the combined tuples that correct them.
+            let upright = tuples.iter().rev().filter(|tuple| slant_axis.is_none_or(|axis| tuple.peak_tuple.values[axis] == F2Dot14::ZERO));
+            let advance_deltas = upright.map(|tuple| {
+                let peak = &tuple.peak_tuple.values;
+                let bounds = tuple.intermediate_region.as_ref().map(|(start, end)| (&start.values, &end.values));
+                let region = peak
+                    .iter()
+                    .enumerate()
+                    .map(|(axis, &peak)| {
+                        let (start, end) = bounds
+                            .and_then(|(start, end)| Some((*start.get(axis)?, *end.get(axis)?)))
+                            .unwrap_or((peak.min(F2Dot14::ZERO), peak.max(F2Dot14::ZERO)));
+                        RegionAxisCoordinates::new(start, peak, end)
+                    })
+                    .collect();
+                (region, tuple.deltas.iter().rev().nth(2).map_or(0, |delta| delta.x))
+            });
+            caret_variations.insert(*ch, advance_deltas.collect());
         }
         vars.push(GlyphVariations::new(id, tuples));
     }
     let gvar = Gvar::new(vars, count as u16).map_err(|e| format!("Invalid font variations.\n{e:?}"))?;
     font.add_table(&gvar).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok((count as u16, caret_variations))
 }
 
 fn axis_deltas(deltas: impl Iterator<Item = GlyphDelta>, advance: i16) -> Vec<GlyphDelta> {
@@ -1514,6 +2021,838 @@ mod tests {
         heavy.0 = heavy.0.reverse_subpaths();
         Features { weight_masters: "A=B".into(), ..Default::default() }.apply(&mut glyphs)?;
         assert!(export(&glyphs, "Sample", "", "ttf").is_err());
+        Ok(())
+    }
+
+    /// A text layout in exported font `bytes` of family `family`, with the database that holds it.
+    fn caret_layout(bytes: Vec<u8>, family: &str, text: &str) -> (vectorcraft_text::FontDb, vectorcraft_text::TextLayout) {
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let style = vectorcraft_doc::CharStyle { font_family: family.into(), size: 100.0, ..Default::default() };
+        let layout = vectorcraft_text::layout(&db, &vectorcraft_text::TextObject::point(kurbo::Point::ZERO, text, style));
+        (db, layout)
+    }
+
+    #[test]
+    fn ligature_carets_place_the_caret_and_selection_in_text() -> Result<(), String> {
+        let mut glyphs = sample();
+        Features { ligatures: "fi=ﬁ".into(), ligature_carets: "ﬁ=150".into(), ..Default::default() }.apply(&mut glyphs)?;
+        for kind in ["ttf", "otf"] {
+            let (_, layout) = caret_layout(export(&glyphs, "Caret Proof", "", kind)?, "Caret Proof", "fi");
+            assert_eq!(layout.glyphs.len(), 1, "{kind}: f and i form one glyph");
+            let glyph = &layout.glyphs[0];
+            assert_eq!(glyph.carets.len(), 1, "{kind}");
+            assert!((glyph.carets[0].1 - 0.25).abs() < 1e-9, "{kind}: the caret stands at 150 of 600 units: {:?}", glyph.carets);
+            let caret = vectorcraft_text::caret_position(&layout, 1).0.x;
+            assert!((caret - glyph.advance * 0.25).abs() < 1e-6, "{kind}: caret at {caret}");
+            let quads = vectorcraft_text::selection_quads(&layout, 0, 1);
+            assert_eq!(quads.len(), 1, "{kind}");
+            assert!((quads[0][1].x - quads[0][0].x - glyph.advance * 0.25).abs() < 1e-6, "{kind}: selecting f ends at the caret: {quads:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mark_positioning_preserves_variable_ligature_carets() -> Result<(), String> {
+        use skrifa::{MetadataProvider, raw::TableProvider};
+
+        let rect = |width, advance| (Rect::new(20., 0., width, 650.).to_path(0.1), advance);
+        let mark = '\u{300}';
+        let entries = [('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(640., 900)), (mark, rect(70., 100))];
+        let mut glyphs = Letters::from(entries);
+        Features {
+            ligatures: "fi=ﬁ".into(),
+            ligature_carets: "ﬁ=150".into(),
+            weight_masters: "ﬁ=W".into(),
+            base_anchors: "f=top:100:650".into(),
+            mark_anchors: format!("{mark}=top:30:0"),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Mark Proof", "", "ttf")?;
+        let font = skrifa::FontRef::new(&bytes).map_err(|e| e.to_string())?;
+        let gdef = font.gdef().map_err(|e| e.to_string())?;
+        let ligature = font.charmap().map('ﬁ').ok_or("Missing ligature glyph")?;
+        let caret_index = gdef.lig_caret_list().and_then(Result::ok).and_then(|list| list.coverage().ok()?.get(ligature));
+        assert!(caret_index.is_some(), "GDEF contains the ligature's caret list entry");
+        let mark = font.charmap().map(mark).ok_or("Missing combining mark glyph")?;
+        let mark_class = gdef.glyph_class_def().and_then(Result::ok).map(|classes| classes.get(mark));
+        assert_eq!(mark_class, Some(3), "GDEF classifies the combining glyph as a mark");
+        assert!(matches!(gdef.item_var_store(), Some(Ok(_))), "GDEF contains the caret variation store");
+        Ok(())
+    }
+
+    #[test]
+    fn variable_ligature_carets_follow_the_advance() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs = Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(640., 900))]);
+        Features {
+            ligatures: "fi=ﬁ".into(),
+            ligature_carets: "ﬁ=150".into(),
+            weight_masters: "ﬁ=W".into(),
+            weight_instances: BTreeMap::from([(900, "Black".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Weight", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let carets = |style| db.face("Caret Weight", style).and_then(|face| face.ligature_carets(gid, 1));
+        assert_eq!(carets("Regular"), Some(vec![150.]));
+        assert_eq!(carets("Black"), Some(vec![225.]), "the caret keeps its share of the heavier glyph's 900-unit advance");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_are_validated() -> Result<(), String> {
+        let mut glyphs = sample();
+        let apply = |ligatures: &str, carets: &str, glyphs: &mut Letters| {
+            Features { ligatures: ligatures.into(), ligature_carets: carets.into(), ..Default::default() }.apply(glyphs)
+        };
+        apply("fi=ﬁ,ffi=A", "ﬁ=100,A=100+200", &mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('ﬁ', vec![100]), ('A', vec![100, 200])]));
+        for (ligatures, carets) in [
+            ("fi=ﬁ", "A=100"),
+            ("fi=ﬁ", "ﬁ=100+200"),
+            ("ffi=ﬁ", "ﬁ=100"),
+            ("fi=ﬁ", "ﬁ=0"),
+            ("fi=ﬁ", "ﬁ=-5"),
+            ("fi=ﬁ", "ﬁ=1.5"),
+            ("ffi=ﬁ", "ﬁ=300+200"),
+            ("ffi=ﬁ", "ﬁ=200+200"),
+            ("fi=ﬁ", "ﬁ=100,ﬁ=200"),
+            ("fi=ﬁ", "ﬁ"),
+        ] {
+            assert!(apply(ligatures, carets, &mut sample()).is_err(), "{ligatures} with {carets}");
+        }
+        apply("fi=ﬁ,ffi=ﬁ", "", &mut glyphs)?;
+        let conflict = apply("fi=ﬁ,ffi=ﬁ", "ﬁ=100", &mut glyphs).err().ok_or("Conflicting ligatures were accepted")?;
+        assert!(conflict.ends_with("\nfi, ffi"), "the message names both substitutions: {conflict}");
+        let count = apply("ffi=ﬁ", "ﬁ=100", &mut glyphs).err().ok_or("A short caret list was accepted")?;
+        assert!(count.ends_with("\nﬁ=100") && !count.lines().next().is_some_and(|key| key.contains(char::is_numeric)), "{count}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_reject_unanchored_marks_when_positioning_marks() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{300}', '\u{301}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features {
+            ligatures: "fi=\u{301}".into(),
+            ligature_carets: "\u{301}=100".into(),
+            base_anchors: "A=top:300:650".into(),
+            mark_anchors: "\u{300}=top:30:0".into(),
+            ..Default::default()
+        };
+        features.validate_draft(&mut glyphs, false)?;
+        let expected = "Set carets only on ligature glyphs that are not combining marks.\n\u{301}";
+        let error = validate_ligature_caret_bounds(&glyphs, |ch| glyphs[&ch].1).err().ok_or("Settings accepted carets on an unanchored mark")?;
+        assert_eq!(error, expected);
+
+        features.apply(&mut glyphs)?;
+        let error = export(&glyphs, "Caret Proof", "", "ttf").err().ok_or("Export accepted carets on an unanchored mark")?;
+        assert_eq!(error, expected);
+
+        features.mark_anchors.clear();
+        features.validate_draft(&mut glyphs, false)?;
+        validate_ligature_caret_bounds(&glyphs, |ch| glyphs[&ch].1)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_ligature_inputs_with_out_of_order_marks() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['a', '\u{315}', '\u{340}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // U+0340 normalizes to unmapped U+0300, so the ligature rule passes the mapped NFC check.
+        let features = Features { ligatures: "a\u{315}\u{340}=A,fi=A".into(), ligature_carets: "A=100".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a ligature with conflicting counts")?;
+        assert_eq!(error, "Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\na\u{315}\u{340}, fi");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_accept_stylistic_replacements() -> Result<(), String> {
+        let mut glyphs = sample();
+        let mut features = Features {
+            ligatures: "fi=ﬁ".into(),
+            stylistic_sets: BTreeMap::from([(1, "ﬁ=C".into())]),
+            ligature_carets: "C=150".into(),
+            ..Default::default()
+        };
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('C', vec![150])]));
+        features.ligature_carets = "C=150+200".into();
+        let error = features.apply(&mut glyphs).err().ok_or("Too many carets were accepted for the replacement glyph")?;
+        assert!(error.starts_with("Enter one caret position fewer"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_reject_conflicting_counts_after_contextual_substitution() -> Result<(), String> {
+        let mut glyphs = sample();
+        let mut features =
+            Features { ligatures: "fi=C,ffi=A".into(), contextual: "BAC=C".into(), ligature_carets: "C=150".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Conflicting counts after contextual substitution were accepted")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters"), "{error}");
+
+        features.small_caps = "C=B".into();
+        features.stylistic_sets = BTreeMap::from([(1, "B=ﬁ".into())]);
+        features.ligature_carets = "ﬁ=150".into();
+        let error = features.apply(&mut glyphs).err().ok_or("Conflicting counts after chained substitutions were accepted")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_alternates_of_ligature_outputs() -> Result<(), String> {
+        let mut glyphs = sample();
+        let features = Features { ligatures: "fi=ﬁ".into(), alternates: "ﬁ=A".into(), ligature_carets: "A=100".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('A', vec![100])]));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_fraction_alternates_as_fraction_sources() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '½'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features { fractions: "1/2=½".into(), alternates: "½=A".into(), ligature_carets: "A=100".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Too few carets were accepted for a fraction alternate")?;
+        assert!(error.starts_with("Enter one caret position fewer"), "{error}");
+
+        features.ligature_carets = "A=100+200".into();
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('A', vec![100, 200])]));
+
+        features.ligatures = "fi=A".into();
+        features.ligature_carets = "A=100".into();
+        let error = features.apply(&mut glyphs).err().ok_or("Conflicting counts from a ligature and a fraction alternate were accepted")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_exclude_fraction_sources_that_need_alternates_twice() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '½'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features {
+            ligatures: "ff=A".into(),
+            alternates: "A=1,½=B".into(),
+            fractions: "1/2=½".into(),
+            ligature_carets: "B=100+200".into(),
+            ..Default::default()
+        };
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('B', vec![100, 200])]));
+
+        features.ligature_carets = "B=100+200,½=100+200".into();
+        let error = features.apply(&mut glyphs).err().ok_or("The fraction output reused the alternate output's input counts")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters") && error.ends_with("\n1/2, ff/2"), "{error}");
+
+        features.ligature_carets = "B=100+200".into();
+        features.small_caps = "½=B".into();
+        let error = features.apply(&mut glyphs).err().ok_or("The fraction output's path through small caps was omitted")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters") && error.ends_with("\n1/2, ff/2"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_reject_conflicting_counts_from_fraction_inputs() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '½'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features =
+            Features { ligatures: "11=1".into(), fractions: "1/2=½".into(), ligature_carets: "½=100+200".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters") && error.ends_with("\n1/2, 11/2"), "{error}");
+
+        // Enabling liga on just the first two characters lets 11/2 supply the same fraction as 1/2.
+        features.ligatures = "11=1,11/2=A".into();
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with an overlapping ligature source")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters") && error.ends_with("\n1/2, 11/2"), "{error}");
+
+        features.ligatures = "11=A".into();
+        features.alternates = "A=1".into();
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts through an alternate")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters") && error.ends_with("\n1/2, 11/2"), "{error}");
+
+        features.ligatures.clear();
+        features.alternates.clear();
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('½', vec![100, 200])]));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_share_the_fraction_candidate_budget() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ('0'..='9').chain(['/', '½']) {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // Nine positions per fraction each have two possible sources with the same count.
+        let fractions = |digits: &str| digits.chars().map(|digit| format!("1111/11111{digit}=½")).collect::<Vec<_>>().join(",");
+        let positions = "100+200+300+400+500+600+700+800+900+1000";
+        let mut features = Features {
+            fractions: fractions("02345678"),
+            alternates: "2=1".into(),
+            small_caps: "½=A".into(),
+            ligature_carets: format!("½={positions},A={positions}"),
+            ..Default::default()
+        };
+        features.apply(&mut glyphs)?;
+
+        features.fractions = fractions("023456789");
+        let error = features.apply(&mut glyphs).err().ok_or("Carets exceeded the shared fraction candidate budget")?;
+        assert_eq!(error, "Use fewer overlapping ligatures or alternates when setting carets for fractions.");
+
+        features.small_caps.clear();
+        features.fractions = format!("{},1111/111119=A", fractions("02345678"));
+        let error = features.apply(&mut glyphs).err().ok_or("A second caret entry exceeded the shared fraction candidate budget")?;
+        assert_eq!(error, "Use fewer overlapping ligatures or alternates when setting carets for fractions.");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_report_a_fraction_conflict_before_exhausting_the_budget() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '2', '/', '½'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let features = Features {
+            ligatures: "fi=½".into(),
+            fractions: "111111/1111111=½".into(),
+            alternates: "2=1".into(),
+            ligature_carets: "½=100".into(),
+            ..Default::default()
+        };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters") && error.ends_with("\nfi, 111111/1111111"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_fraction_inputs_with_ligatures_disabled() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '½'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let features =
+            Features { ligatures: "1/2=A,11=1".into(), fractions: "1/2=½".into(), ligature_carets: "½=100+200+300".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts when ligatures are off")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_fraction_inputs_with_range_specific_ligatures() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '3', '½'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // Liga can substitute 11 while leaving 23 unchanged, so both 11/23 and 1/23 supply the fraction.
+        let features =
+            Features { ligatures: "11=1,23=A".into(), fractions: "1/23=½".into(), ligature_carets: "½=100+200".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts from ranged ligatures")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_fraction_inputs_with_mixed_bidi_levels() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['א', 'ב', '1', '/', '2', '½'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // אב has level 1 throughout. In either expanded source, the digit has level 2 and the other characters have level 1.
+        for (ligatures, alternates, sources) in [("אב=1", "", "1/2, אב/2"), ("אב=A", "A=2", "1/2, 1/אב")] {
+            let features = Features {
+                ligatures: ligatures.into(),
+                alternates: alternates.into(),
+                fractions: "1/2=½".into(),
+                ligature_carets: "½=100+200".into(),
+                ..Default::default()
+            };
+            let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts")?;
+            assert_eq!(
+                error,
+                format!("Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\n{sources}")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_exclude_fraction_inputs_across_scripts() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '½', 'क', '्', 'ক'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // The virama joins the consonants into one grapheme, but the consonants belong to different scripts.
+        assert!(components("1क्ক") < components("1/2"));
+        Features {
+            ligatures: "क्=/".into(),
+            alternates: "ক=2".into(),
+            fractions: "1/2=½".into(),
+            ligature_carets: "½=100+200".into(),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('½', vec![100, 200])]));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_fraction_inputs_with_arabic_paragraph_context() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '½', '\u{0605}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let features =
+            Features { alternates: "\u{0605}=/".into(), fractions: "1/2=½".into(), ligature_carets: "½=100+200".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts in Arabic context")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_fraction_inputs_that_compose() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '3', '4', '½', 'ᄀ', 'ᅡ', '가'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let features = Features {
+            fractions: "1/234=½".into(),
+            alternates: "ᄀ=2,ᅡ=3,가=4".into(),
+            ligature_carets: "½=100+200+300+400".into(),
+            ..Default::default()
+        };
+        let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts")?;
+        assert_eq!(error, "Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\n1/가4, 1/234");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_accept_direct_alternates_in_fraction_inputs() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['1', '/', '2', '3', '½', '\u{301}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features {
+            ligatures: "1/2=A".into(),
+            alternates: "3=1".into(),
+            fractions: "1/2=½".into(),
+            ligature_carets: "½=100+200".into(),
+            ..Default::default()
+        };
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('½', vec![100, 200])]));
+
+        // A combining mark can supply the slash while still belonging to the preceding character.
+        features.alternates = "3=1,\u{301}=/".into();
+        let error =
+            features.apply(&mut glyphs).err().ok_or("Carets were accepted for a fraction with conflicting counts through a typed alternate")?;
+        assert!(error.starts_with("Substitute ligatures with different numbers of characters"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_stay_inside_the_glyph() -> Result<(), String> {
+        let mut glyphs = sample();
+        Features { ligatures: "fi=ﬁ".into(), ligature_carets: "ﬁ=600".into(), ..Default::default() }.apply(&mut glyphs)?;
+        let past = export(&glyphs, "Caret Proof", "", "ttf").err().ok_or("A caret at the advance was exported")?;
+        assert!(past.starts_with("Place each ligature caret inside the glyph advance."), "{past}");
+        let mut glyphs = sample();
+        let mut features =
+            Features { ligatures: "fffffi=ﬁ".into(), ligature_carets: "ﬁ=1+2+3+4+5".into(), width_axis: true, ..Default::default() };
+        features.apply(&mut glyphs)?;
+        // At 75% width, five carets have only four eligible positions inside the glyph (1 through 4).
+        let narrow = export(&glyphs, "Caret Proof", "", "ttf").err().ok_or("Carets that meet at 75% width were exported")?;
+        assert!(narrow.starts_with("Space the ligature carets further apart"), "{narrow}");
+
+        features.ligature_carets = "ﬁ=100+101+102+103+104".into();
+        features.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        let face = db.instance(&regular, &BTreeMap::from([("wdth".into(), 75.)]));
+        let advance = face.advance(gid);
+        assert!(advance < regular.advance(gid));
+        let carets = face.ligature_carets(gid, 5).ok_or("Missing carets at 75% width")?;
+        assert!(caret_positions_fit(carets.iter().copied(), advance));
+        let scale = advance / regular.advance(gid);
+        assert_eq!(carets.len(), 5);
+        assert!(carets.iter().zip(100..=104).all(|(&caret, original)| (caret - f64::from(original) * scale).abs() <= 1.));
+
+        features.ligatures = "ffi=ﬁ".into();
+        features.ligature_carets = "ﬁ=100+300".into();
+        features.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let face = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        assert_eq!(face.ligature_carets(gid, 2), Some(vec![100., 300.]));
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_keep_their_spacing_at_an_intermediate_weight_master() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(640., 1000)), ('M', rect(490., 600))]);
+        Features {
+            ligatures: "ffi=ﬁ".into(),
+            ligature_carets: "ﬁ=100+101".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(650, "ﬁ=M".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        assert_eq!(regular.ligature_carets(gid, 2), Some(vec![100., 101.]));
+        let face = db.instance(&regular, &BTreeMap::from([("wght".into(), 650.)]));
+        let advance = face.advance(gid);
+        let regular_advance = regular.advance(gid);
+        assert_eq!(advance, regular_advance, "the intermediate master keeps the 600-unit advance");
+        let carets = face.ligature_carets(gid, 2).ok_or("Missing carets at weight 650")?;
+        assert!(caret_positions_fit(carets.iter().copied(), advance));
+        let scale = advance / regular_advance;
+        assert_eq!(carets.len(), 2);
+        assert!(carets.iter().zip([100., 101.]).all(|(&caret, original)| (caret - original * scale).abs() <= 1.));
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_round_apart_at_an_intermediate_weight_master() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(640., 1000)), ('M', rect(490., 600))]);
+        Features {
+            ligatures: "ffi=ﬁ".into(),
+            ligature_carets: "ﬁ=102+103".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(650, "ﬁ=M".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        assert_eq!(regular.ligature_carets(gid, 2), Some(vec![102., 103.]));
+        let face = db.instance(&regular, &BTreeMap::from([("wght".into(), 650.)]));
+        let advance = face.advance(gid);
+        let regular_advance = regular.advance(gid);
+        assert_eq!(advance, regular_advance, "the intermediate master keeps the 600-unit advance");
+        let carets = face.ligature_carets(gid, 2).ok_or("Missing carets at weight 650")?;
+        assert!(caret_positions_fit(carets.iter().copied(), advance));
+        let scale = advance / regular_advance;
+        assert_eq!(carets.len(), 2);
+        assert!(carets.iter().zip([102., 103.]).all(|(&caret, original)| (caret - original * scale).abs() <= 1.));
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_round_away_from_zero_at_a_narrow_weight_master() -> Result<(), String> {
+        let mut glyphs = sample();
+        glyphs.glyphs.insert('W', (Rect::new(20., 0., 140., 650.).to_path(0.1), 200));
+        Features { ligatures: "fi=ﬁ".into(), ligature_carets: "ﬁ=1".into(), weight_masters: "ﬁ=W".into(), ..Default::default() }
+            .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        assert_eq!(regular.ligature_carets(gid, 1), Some(vec![1.]));
+        let face = db.instance(&regular, &BTreeMap::from([("wght".into(), 900.)]));
+        let advance = face.advance(gid);
+        assert_eq!(advance, 200.);
+        let carets = face.ligature_carets(gid, 1).ok_or("Missing carets at weight 900")?;
+        assert_eq!(carets.len(), 1);
+        assert!(caret_positions_fit(carets.iter().copied(), advance));
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_stay_inside_the_glyph_between_weight_masters() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(341., 601)), ('M', rect(170., 300))]);
+        Features {
+            ligatures: "fi=ﬁ".into(),
+            ligature_carets: "ﬁ=599".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(650, "ﬁ=M".into())]),
+            weight_instances: BTreeMap::from([(650, "Medium".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let carets = |style| db.face("Caret Proof", style).and_then(|face| face.ligature_carets(gid, 1));
+        assert_eq!(carets("Regular"), Some(vec![599.]));
+        let medium = db.face("Caret Proof", "Medium").map(|face| face.advance(gid)).ok_or("Missing Medium")?;
+        let caret = carets("Medium").and_then(|carets| carets.first().copied()).ok_or("Missing Medium caret")?;
+        assert!(caret > 290. && caret <= medium - 1., "the caret at {caret} stays at least one unit inside the {medium}-unit advance at weight 650");
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_correct_rounding_in_a_zero_advance_region() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(5., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(20., 30)), ('i', rect(10., 20)), ('ﬁ', rect(90., 100)), ('W', rect(85., 99)), ('M', rect(45., 55))]);
+        Features {
+            ligatures: "fffi=ﬁ".into(),
+            ligature_carets: "ﬁ=95+96+97".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(650, "ﬁ=M".into())]),
+            width_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        let face = db.instance(&regular, &BTreeMap::from([("wdth".into(), 75.), ("wght".into(), 650.)]));
+        let carets = face.ligature_carets(gid, 3).ok_or("Missing carets at 75% width and weight 650")?;
+        assert!(caret_positions_fit(carets.iter().copied(), face.advance(gid)));
+        Ok(())
+    }
+
+    #[test]
+    fn caret_variation_deltas_correct_proportional_error_in_a_zero_advance_region() {
+        let axis = |peak| RegionAxisCoordinates::new(F2Dot14::ZERO, F2Dot14::from_f32(peak), F2Dot14::from_f32(peak));
+        let tuples = [
+            (vec![axis(1.), axis(0.), axis(0.)], 1),
+            (vec![axis(0.), axis(1.), axis(0.)], 1),
+            (vec![axis(0.), axis(0.), axis(1.)], 1),
+            (vec![axis(1.), axis(1.), axis(1.)], 0),
+        ];
+        let caret = 50;
+        let advance = 100.;
+        let Some(deltas) = caret_variation_deltas(&[caret], &tuples, advance) else {
+            panic!("Expected a proportional caret fit");
+        };
+        assert_eq!(deltas, vec![vec![1, 1, 1, -2]]);
+
+        let combined_peak = [1., 1., 1.];
+        let scalars = tuples.each_ref().map(|(region, _)| f64::from(region_scalar(region, &combined_peak)));
+        let width = advance + tuples.iter().zip(scalars).map(|((_, delta), scalar)| f64::from(*delta) * scalar).sum::<f64>();
+        let position = f64::from(caret) + deltas[0].iter().zip(scalars).map(|(&delta, scalar)| f64::from(delta) * scalar).sum::<f64>();
+        let target = f64::from(caret) * width / advance;
+        assert!((position - target).abs() <= 1., "caret {position}, target {target}");
+    }
+
+    #[test]
+    fn exported_ligature_carets_fit_a_narrow_intermediate_weight_with_slant() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(5., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(20., 30)), ('i', rect(10., 20)), ('ﬁ', rect(65., 80)), ('W', rect(190., 220)), ('M', rect(45., 60))]);
+        Features {
+            ligatures: "ffffi=ﬁ".into(),
+            ligature_carets: "ﬁ=40+41+42+43".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(775, "ﬁ=M".into())]),
+            width_axis: true,
+            slant_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        let face = db.instance(&regular, &BTreeMap::from([("wdth".into(), 75.), ("wght".into(), 775.), ("slnt".into(), -12.)]));
+        let carets = face.ligature_carets(gid, 4).ok_or("Missing carets at 75% width, weight 775, and slant −12")?;
+        assert!(caret_positions_fit(carets.iter().copied(), face.advance(gid)));
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_caret_variations_leave_out_slant_regions() -> Result<(), String> {
+        use skrifa::raw::TableProvider;
+
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(341., 1000)), ('M', rect(170., 500))]);
+        Features {
+            ligatures: "fi=ﬁ".into(),
+            ligature_carets: "ﬁ=150".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(775, "ﬁ=M".into())]),
+            slant_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let font = skrifa::FontRef::new(&bytes).map_err(|e| e.to_string())?;
+        let gdef = font.gdef().map_err(|e| e.to_string())?;
+        let store = gdef.item_var_store().ok_or("Missing caret variation store")?.map_err(|e| e.to_string())?;
+        let regions = store.variation_region_list().map_err(|e| e.to_string())?;
+        let mut count = 0;
+        for region in regions.variation_regions().iter() {
+            let region = region.map_err(|e| e.to_string())?;
+            let slant = region.region_axes().get(1).ok_or("Missing slant axis in a caret region")?;
+            assert_eq!(slant.peak_coord().to_f32(), 0., "slant leaves the advance unchanged, so no caret region peaks on it");
+            count += 1;
+        }
+        assert!(count > 0, "the caret variation store contains at least one region");
+
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        let caret_at = |weight, slant| {
+            let face = db.instance(&regular, &BTreeMap::from([("wght".into(), weight), ("slnt".into(), slant)]));
+            assert_eq!(face.axis_value(*b"slnt"), Some(slant as f32), "the instance applies the requested slant");
+            assert_eq!(face.axis_value(*b"wght"), Some(weight as f32), "the instance applies the requested weight");
+            let caret = face
+                .ligature_carets(gid, 1)
+                .and_then(|carets| carets.first().copied())
+                .ok_or_else(|| format!("Missing caret at weight {weight} and slant {slant}"))?;
+            let target = 150. * face.advance(gid) / 600.;
+            assert!((caret - target).abs() <= 1., "caret {caret}, target {target} at weight {weight} and slant {slant}");
+            Ok::<_, String>(caret)
+        };
+        let check_slant = |weight| {
+            let upright = caret_at(weight, 0.)?;
+            let slanted = caret_at(weight, -12.)?;
+            assert_eq!(upright, slanted, "slant leaves the caret unchanged at weight {weight}");
+            Ok::<_, String>(upright)
+        };
+        let regular_caret = check_slant(400.)?;
+        check_slant(775.)?;
+        let heavy_caret = check_slant(900.)?;
+        assert!(heavy_caret > regular_caret, "the caret moves with the wider advance at weight 900");
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_stay_inside_the_glyph_with_slant() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(341., 601)), ('M', rect(170., 300))]);
+        Features {
+            ligatures: "fi=ﬁ".into(),
+            ligature_carets: "ﬁ=599".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(650, "ﬁ=M".into())]),
+            slant_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let face = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        assert_eq!(face.ligature_carets(gid, 1), Some(vec![599.]));
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_keep_their_regular_positions_with_slant() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(341., 1000)), ('M', rect(170., 500))]);
+        Features {
+            ligatures: "fffffffi=ﬁ".into(),
+            ligature_carets: "ﬁ=150+151+152+153+154+155+599".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(775, "ﬁ=M".into())]),
+            slant_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing Regular")?;
+        assert_eq!(regular.ligature_carets(gid, 7), Some(vec![150., 151., 152., 153., 154., 155., 599.]));
+        Ok(())
+    }
+
+    #[test]
+    fn exported_ligature_carets_retry_rounding_to_stay_inside_the_advance_between_weight_masters() -> Result<(), String> {
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(341., 1000)), ('M', rect(170., 500))]);
+        Features {
+            ligatures: "fi=ﬁ".into(),
+            ligature_carets: "ﬁ=599".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(775, "ﬁ=M".into())]),
+            weight_instances: BTreeMap::from([(775, "Medium".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing Regular")?;
+        assert_eq!(regular.ligature_carets(gid, 1), Some(vec![599.]));
+        let medium = db.face("Caret Proof", "Medium").ok_or("Missing Medium")?;
+        let advance = medium.advance(gid);
+        let caret = medium.ligature_carets(gid, 1).and_then(|carets| carets.first().copied()).ok_or("Missing Medium caret")?;
+        assert!(caret <= advance - 1., "the caret at {caret} stays at least one unit inside the {advance}-unit advance at weight 775");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_export_fails_when_no_rounding_fits_an_intermediate_weight_master() -> Result<(), String> {
+        let mut glyphs = sample();
+        glyphs.glyphs.insert('W', (Rect::new(20., 0., 640., 650.).to_path(0.1), 1000));
+        glyphs.glyphs.insert('M', (Rect::new(20., 0., 140., 650.).to_path(0.1), 200));
+        Features {
+            ligatures: "ffffi=ﬁ".into(),
+            ligature_carets: "ﬁ=100+101+102+103".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(775, "ﬁ=M".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        // At weight 775, four carets share the three whole-unit positions (33, 34, 35) within one unit of their targets.
+        let error = export(&glyphs, "Caret Proof", "", "ttf").err().ok_or("Carets that cannot round apart were exported")?;
+        assert!(error.starts_with("Space the ligature carets further apart"), "{error}");
         Ok(())
     }
 
