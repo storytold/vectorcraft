@@ -256,8 +256,9 @@ confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. With s
 the backmost object's, or the first selected object's when `aligned` is true or `item` is omitted and a row is active,
 and, without `index`, the applied effect's dialog edits the effect found and its match in each other object, as
 `effect.setParams` with `aligned: true` does, and not another effect at the same place in their lists. For a row named
-by `item` without `aligned: true` it adds `itemFallback: true`, so an object with no equal row is edited in its row at
-the same index. Warp Options without `index`, unless `aligned` is true or `item` is omitted and a row is active,
+by `item` without `aligned: true` it adds `itemFallback: true`, so an object with no equal row uses its row at the
+same index; the object is edited only when that row has the effect's match, and is left out otherwise. Warp Options
+without `index`, unless `aligned` is true or `item` is omitted and a row is active,
 keeps the index of the Warp found
 instead and names only the objects that have a Warp there, of whatever style: Warps of different styles are edited
 together, and an object with another effect there is left out. A dialog opened with `index`, Warp Options and the 3D
