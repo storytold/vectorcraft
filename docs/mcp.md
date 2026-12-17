@@ -11462,8 +11462,8 @@ pixels divided by the zoom, kept within the ranges. The `radius` and `tolerance`
 
 These commands refuse a string, a number or another value that is not true or false with
 `` `closed` must be true or false ``, naming the key; the document does not change and no undo step is recorded:
-`independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected` and
-`fill` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
+`independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
+`fill` and `dot` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
 in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
 `merge` in `path.blob`. An explicit null is refused; omit the key to keep its default.
 
@@ -11474,6 +11474,16 @@ in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegmen
 `connect needs extend`, and checks a `connect` given with `extend` (its `id`, a path other than the one extended with
 an open end, and an `end` of "start" or "end") before a stroke of one point returns, so a bad `connect` is refused
 there too and a `brush.freehand` call does not change the path's brush or the selection.
+
+`path.freehand` with `dot: true` draws a dot: its one point becomes a new open path of one zero-length segment (two
+corner anchors at the point), with the current stroke. So that the dot shows, a butt cap becomes round, and the dot
+takes none of the dashes, width profile, arrowheads or named brush of the new-art appearance; it is one undo step. With
+New Art Has Basic Appearance off, new art does not take the appearance of the dot that was just drawn, so the next
+stroke keeps what the dot dropped. A dot selected later, by a selection tool or by Undo and Redo restoring the
+selection, gives new art its appearance, as any selected object does. A Paintbrush click that does not drag sends it while the `paintbrushClickDrawsDot` preference is on. A
+`dot` with more than one point, without `style: "brush"`, with `closed`, `preview`, `extend` or `redraw`, or from
+`brush.freehand` with a `brush` is refused with `dot needs one point and style "brush", without a named brush, closed,
+preview, extend or redraw`, and the document does not change.
 
 A `pointer_gesture` with `mods: {cmd: true}` held at the press, with any tool but the selection tools (Command on
 macOS, Ctrl elsewhere), drags with the selection tool chosen last (`select_tool`), or Direct Selection with the Pen,
@@ -13309,6 +13319,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for a negative slope) blended with the straight chord between its ends, so a narrow or shallow arc turns less sharply at
   its ends and a thick stroke shows less of a hook there. A closed arc, and a slope of ±100 or 0, draw the same arc either
   way. Off, each end leaves along its base axis.
+- `paintbrushClickDrawsDot` (General › Paintbrush Click Draws a Dot, off by default): on, a Paintbrush click that does
+  not drag draws a dot at the press (`path.freehand` with `dot: true`) with the current stroke, as one undo step, while
+  no named brush is applied; with a named brush the click still draws nothing. Drags, and Pencil clicks, draw as
+  before. Off, a Paintbrush click draws nothing.
 - `hideCornerWidgetAbove` (177° by default): corners wider than this show no Live Corners widget (a rectangle's right
   angles hide below 90°).
 - `transformPatternTiles` (off by default): the default of the transforms' `patterns` param (`object.transform`,

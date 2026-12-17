@@ -66,6 +66,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
     ),
     (
+        "paintbrushClickDrawsDot",
+        "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
+    ),
+    (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
     ),
