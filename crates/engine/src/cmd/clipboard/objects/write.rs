@@ -230,10 +230,13 @@ impl<'a> Writer<'a> {
         Group { children: out, clip: if clip { ClipMode::Outline } else { ClipMode::None }, isolate, knockout }
     }
 
+    /// The image's pixels as an asset: PNG and JPEG as stored, other encodings as PNG, and a linked
+    /// image whose file can't be read as its preview.
     fn image(&mut self, img: &vectorcraft_doc::ImageObject) -> Option<CoKind> {
         let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
-        let (mime, bytes) = match blob.mime.as_str() {
-            "image/png" | "image/jpeg" if !blob.bytes.is_empty() => (blob.mime.clone(), blob.bytes.to_vec()),
+        let (mime, bytes) = match (blob.mime.as_str(), &blob.proxy) {
+            (_, Some(proxy)) if blob.bytes.is_empty() => ("image/png".to_string(), proxy.to_vec()),
+            ("image/png" | "image/jpeg", _) => (blob.mime.clone(), blob.bytes.to_vec()),
             _ => ("image/png".to_string(), repng(&blob)?),
         };
         let asset = self.payload.add_asset(mime, bytes);
