@@ -214,6 +214,26 @@ impl Plan {
         self.masters.get(&ch).into_iter().chain(self.intermediate_masters.get(&ch).into_iter().flat_map(BTreeMap::values)).copied()
     }
 
+    /// Removes the weight masters of `ch` that `keep` rejects and returns them. Without its heavy
+    /// master a glyph has no weight axis, so rejecting the heavy master removes every master.
+    pub(crate) fn drop_weight_sources(&mut self, ch: char, keep: impl Fn(char) -> bool) -> Vec<char> {
+        if self.masters.get(&ch).is_some_and(|&heavy| !keep(heavy)) {
+            let dropped = self.weight_sources(ch).collect();
+            self.masters.remove(&ch);
+            self.intermediate_masters.remove(&ch);
+            return dropped;
+        }
+        let Some(intermediate) = self.intermediate_masters.get_mut(&ch) else {
+            return Vec::new();
+        };
+        let dropped: Vec<char> = intermediate.values().copied().filter(|&master| !keep(master)).collect();
+        intermediate.retain(|_, master| !dropped.contains(master));
+        if intermediate.is_empty() {
+            self.intermediate_masters.remove(&ch);
+        }
+        dropped
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.ligatures.is_empty()
             && self.alternates.is_empty()
@@ -852,6 +872,18 @@ fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<Si
         std::iter::once(ch).chain(letters.plan.weight_sources(ch)).zip(crate::font_design::masters(&sources)?).map(|(ch, glyph)| position(ch, glyph));
     let regular = compiled.next().ok_or("Missing regular outline.")??;
     Ok((regular, compiled.collect::<Result<_, _>>()?))
+}
+
+/// Converts a glyph with its weight masters and compares their points as variable export does.
+pub(crate) fn check_weight_masters(letters: &Letters, ch: char) -> Result<(), String> {
+    let rules = || letters.plan.weight_sources(ch).map(|master| format!("{ch}={master}")).collect::<Vec<_>>().join(" ");
+    let (regular, compiled) =
+        converted_masters(letters, ch).map_err(|error| if error.contains('\n') { error } else { format!("{error}\n{}", rules()) })?;
+    let advance = letters[&ch].1;
+    for (master, outline) in letters.plan.weight_sources(ch).zip(&compiled) {
+        weight_deltas(&regular, outline, advance, letters[&master].1).map_err(|error| format!("{error}\n{ch}={master}"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn base_outline(letters: &Letters, ch: char) -> Result<SimpleGlyph, String> {

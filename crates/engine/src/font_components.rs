@@ -240,7 +240,7 @@ fn resolve(ch: char, sources: &Sources<'_>, cache: &mut BTreeMap<char, Glyph>, w
     Ok(())
 }
 
-fn glyph_character(text: &str) -> Option<char> {
+pub(crate) fn glyph_character(text: &str) -> Option<char> {
     let text = text.trim();
     if let Some(hex) = text.strip_prefix("\\u{").and_then(|text| text.strip_suffix('}')) {
         return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);

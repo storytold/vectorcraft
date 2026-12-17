@@ -71,6 +71,10 @@ pub(crate) struct Studio {
     #[serde(skip)]
     checked_format: Option<&'static str>,
     #[serde(skip)]
+    audit: Option<vectorcraft_engine::font_export::OutlineAudit>,
+    #[serde(skip)]
+    audit_page: usize,
+    #[serde(skip)]
     kern_left: String,
     #[serde(skip)]
     kern_right: String,
@@ -367,6 +371,28 @@ impl Studio {
                 self.spacing = None;
                 self.checked_format = None;
             }
+            return Ok(());
+        }
+        if ext == "audit" {
+            self.audit = None;
+            let params = serde_json::json!({
+                "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800), "autoSpace": self.auto_space, "margin": self.margin,
+                "features": {
+                    "weightMasters": self.features.weight_masters,
+                    "intermediateMasters": self.features.intermediate_masters,
+                    "glyphMetrics": self.features.glyph_metrics,
+                    "components": self.features.components,
+                    "baseAnchors": self.features.base_anchors,
+                    "markAnchors": self.features.mark_anchors,
+                    "trueTypeBearings": self.features.true_type_bearings
+                }
+            });
+            let result = app.session.execute("document.auditFontOutlines", &params).map_err(|e| match e {
+                vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
+                other => other.to_string(),
+            })?;
+            self.audit = Some(serde_json::from_value(result).map_err(|e| e.to_string())?);
+            self.audit_page = 0;
             return Ok(());
         }
         let doc = &app.session.active().ok_or("Open a document first.")?.doc;
@@ -694,6 +720,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         s.spacing = None;
         s.mapped.clear();
         s.checked_format = None;
+        s.audit = None;
     }
     let lang = app.ui_language();
     let tr = |v: &'static str| crate::i18n::tr(lang, v);
@@ -1012,6 +1039,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 s.error.clear();
                 s.mapped.clear();
                 s.checked_format = None;
+                s.audit = None;
             }
             ui.horizontal(|ui| {
                 if ui.button(tr("Save Settings")).clicked() {
@@ -1025,6 +1053,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 }
                 if ui.button(tr("Validate TTF")).clicked() {
                     action = Some("validate");
+                }
+                if Button::new(tr("Check Outlines")).show(ui).clicked() {
+                    action = Some("audit");
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -1041,6 +1072,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             if let Some(format) = s.checked_format {
                 let message = format!("{format} {}", tr("export is ready."));
                 Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            }
+            if let Some(audit) = &s.audit {
+                jump = jump.or(show_outline_audit(ui, audit, &mut s.audit_page, lang));
             }
             if !s.mapped.is_empty() {
                 ui.label(&s.mapped);
@@ -1128,6 +1162,69 @@ fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char, auto_space: bool) -> R
     value["index"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| "Missing glyph artboard index.".into())
 }
 
+/// The audit found no issues and every check ran.
+fn audit_passed(audit: &vectorcraft_engine::font_export::OutlineAudit) -> bool {
+    audit.issues.is_empty() && audit.weight_error.is_none() && audit.component_error.is_none()
+}
+
+/// Lists the outline check's findings one glyph per row and returns the artboard to open.
+fn show_outline_audit(
+    ui: &mut egui::Ui,
+    audit: &vectorcraft_engine::font_export::OutlineAudit,
+    page: &mut usize,
+    lang: crate::i18n::Lang,
+) -> Option<usize> {
+    let tr = |text| crate::i18n::tr(lang, text);
+    let mut glyphs: Vec<(char, usize, Vec<&vectorcraft_engine::font_export::OutlineIssue>)> = Vec::new();
+    for issue in &audit.issues {
+        match glyphs.last_mut() {
+            Some((ch, _, issues)) if *ch == issue.character => issues.push(issue),
+            _ => glyphs.push((issue.character, issue.index, vec![issue])),
+        }
+    }
+    let summary = if audit_passed(audit) {
+        Some((Tone::Good, tr("No outline issues found.").to_owned()))
+    } else if glyphs.is_empty() {
+        // The notices below say which checks could not run.
+        None
+    } else {
+        Some((Tone::Neutral, format!("{} {}. {} {}.", tr("Glyphs with outline issues"), glyphs.len(), tr("Outline issues"), audit.issues.len())))
+    };
+    if let Some((tone, summary)) = summary {
+        Notice::new(tone, summary).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+    }
+    if let Some(error) = &audit.weight_error {
+        let (key, detail) = error.split_once('\n').unwrap_or((error, ""));
+        let message = format!("{} {} {detail}", tr("Correct the weight master rules to compare master contours."), crate::i18n::tr(lang, key));
+        Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+    }
+    if let Some(error) = &audit.component_error {
+        let (key, detail) = error.split_once('\n').unwrap_or((error, ""));
+        let message = format!("{} {} {detail}", tr("Correct the glyph component rules to compare composed glyphs."), crate::i18n::tr(lang, key));
+        Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+    }
+    let mut jump = None;
+    ui.push_id("outline-audit", |ui| {
+        let range = glyph_page(ui, glyphs.len(), page, lang);
+        for (ch, index, issues) in &glyphs[range] {
+            ui.horizontal_wrapped(|ui| {
+                if glyph_button(ui, *ch, tr("Go to glyph artboard"), true).clicked() {
+                    jump = Some(*index);
+                }
+                let text: Vec<_> = issues
+                    .iter()
+                    .map(|issue| {
+                        let message = crate::i18n::tr(lang, &issue.message);
+                        if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
+                    })
+                    .collect();
+                ui.label(text.join(" "));
+            });
+        }
+    });
+    jump
+}
+
 fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export::SpacingGlyph], lang: crate::i18n::Lang) {
     let tr = |text| crate::i18n::tr(lang, text);
     let headings = [
@@ -1199,6 +1296,16 @@ mod tests {
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc, None);
         VectorcraftApp::new(session, Default::default())
+    }
+
+    #[test]
+    fn outline_audit_passes_only_when_every_check_ran() {
+        let clean = vectorcraft_engine::font_export::OutlineAudit::default();
+        assert!(audit_passed(&clean));
+        let weight = vectorcraft_engine::font_export::OutlineAudit { weight_error: Some("Bad rule.".into()), ..clean.clone() };
+        assert!(!audit_passed(&weight));
+        let components = vectorcraft_engine::font_export::OutlineAudit { component_error: Some("Bad recipe.".into()), ..clean };
+        assert!(!audit_passed(&components));
     }
 
     #[test]
@@ -2073,5 +2180,50 @@ mod tests {
                 "focused {name} at {rect:?} scrolls inside the room and above the window edge at {window_bottom}"
             );
         }
+    }
+
+    #[test]
+    fn check_outlines_lists_issues_by_glyph_and_opens_the_artboard() {
+        use crate::tests::panel_harness::Panel;
+        use craft_geom::{BezPath, PathData};
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut doc = Document::new(300., 500.);
+        doc.artboards[0].name = "A".into();
+        let mut board = doc.artboards[0].clone();
+        board.id = doc.next_artboard_id();
+        board.name = "B".into();
+        board.rect = Rect::new(340., 0., 640., 500.);
+        doc.artboards.push(board);
+        let layer = doc.layers[0].id;
+        let mut open = BezPath::new();
+        open.move_to((40., 60.));
+        open.line_to((200., 60.));
+        open.line_to((200., 300.));
+        for (index, path) in [PathData::from_bezpath(&open), shapes::rectangle(Rect::new(400., 60., 660., 300.))].into_iter().enumerate() {
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), index, node).unwrap();
+        }
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.run("type.createFont", serde_json::json!({})).unwrap();
+        let revision = app.session.active().unwrap().revision;
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.)).frame();
+        let bottom_edge = "Resize window bottom edge";
+        let edge = panel.rect(bottom_edge);
+        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        panel.frame();
+        panel.click("Check Outlines");
+        panel.frame();
+        assert!(panel.shows("Glyphs with outline issues 2. Outline issues 2."));
+        assert!(!panel.painted("Close all paths on this artboard.").is_empty());
+        assert!(!panel.painted("The outline extends outside its artboard.").is_empty());
+        assert_eq!(panel.app().session.active().unwrap().revision, revision);
+        panel.click("B  U+0042 Go to glyph artboard");
+        panel.frame();
+        assert_eq!(panel.app().view().map(|view| view.artboard), Some(1));
+        assert!(panel.shows("Active glyph artboard B"));
     }
 }

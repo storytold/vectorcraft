@@ -2,6 +2,7 @@ use crate::cmd::{
     bad, fileio,
     newdoc::{side_error, side_in_range},
 };
+pub use crate::font_audit::{OutlineAudit, OutlineIssue, outline_audit};
 use crate::font_design::GLYPH_LIMIT_ERROR;
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
@@ -16,7 +17,7 @@ use write_fonts::tables::glyf::SimpleGlyph;
 
 pub const KEY: &str = "vectorcraftFontDesign";
 pub const MAX_KERNING_PAIRS: usize = crate::font_design::MAX_PAIRS;
-const GLYPH_ADVANCE_RANGE: RangeInclusive<f64> = 1.0..=16000.;
+pub(crate) const GLYPH_ADVANCE_RANGE: RangeInclusive<f64> = 1.0..=16000.;
 pub const ARTBOARD_NAME_MAPPING_GUIDANCE: &str = "Rename each glyph artboard to match its character in the sequence, then clear the character sequence and save font settings before adding a glyph artboard.";
 
 pub fn validate(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
@@ -866,11 +867,11 @@ struct Settings {
     sample: String,
 }
 
-fn default_margin() -> u16 {
+pub(crate) fn default_margin() -> u16 {
     50
 }
 
-fn default_baseline() -> u16 {
+pub(crate) fn default_baseline() -> u16 {
     800
 }
 
@@ -1083,7 +1084,7 @@ enum OutlineUse<'a> {
 
 type GlyphBoard = (char, craft_geom::Rect, Affine);
 
-fn rounded_advance(width: f64, height: f64) -> f64 {
+pub(crate) fn rounded_advance(width: f64, height: f64) -> f64 {
     (width * (1000. / height)).round()
 }
 
@@ -1211,12 +1212,12 @@ fn map_artboards(
     Ok(ArtboardMapping { letters, boards, sampled, families })
 }
 
-struct OutlineSource<'a> {
-    bounds: Rect,
-    rule: Option<FillRule>,
-    node: &'a Node,
-    clipped: bool,
-    filled: bool,
+pub(crate) struct OutlineSource<'a> {
+    pub(crate) bounds: Rect,
+    pub(crate) rule: Option<FillRule>,
+    pub(crate) node: &'a Node,
+    pub(crate) clipped: bool,
+    pub(crate) filled: bool,
 }
 
 #[cfg(test)]
@@ -1224,7 +1225,7 @@ thread_local! {
     static OUTLINE_PATH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn outline_path(node: &Node) -> Option<BezPath> {
+pub(crate) fn outline_path(node: &Node) -> Option<BezPath> {
     #[cfg(test)]
     OUTLINE_PATH_BUILDS.set(OUTLINE_PATH_BUILDS.get() + 1);
     node.stroke_path()
@@ -1261,7 +1262,7 @@ fn has_visible_outline_effects(node: &Node) -> bool {
 }
 
 /// Artwork export can assign to a glyph, including objects that would produce an export error.
-fn outline_sources<'a, T>(
+pub(crate) fn outline_sources<'a, T>(
     doc: &'a Document,
     symbols: &'a SymbolBoxes<'_>,
     mut visit_container: impl FnMut(&'a Node) + 'a,

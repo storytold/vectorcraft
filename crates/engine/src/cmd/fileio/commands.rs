@@ -32,6 +32,15 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::font_export::coverage
         ),
         cmd!(
+            query "document.auditFontOutlines",
+            "Audit Font Outlines",
+            [],
+            None,
+            "{sequence?, baseline?, autoSpace?, margin?, features?: {weightMasters?, intermediateMasters?, glyphMetrics?, components?, baseAnchors?, markAnchors?, trueTypeBearings?}} checks every glyph artboard and returns {issues: [{character, index, message, detail}], weightError, componentError}. Issues cover open paths, artwork that is not a filled path, zero-width or zero-height contours, outlines that cross their artboard's edge, artwork that crosses an artboard it does not belong to, overlapping artboards, invalid artboard sizes, outlines TrueType cannot encode, component recipes that cannot be built, weight masters whose contours do not match, and weight masters left out of the comparison because they or their components have issues of their own. index is the zero-based artboard index. Omitted options use the saved font settings; without them the baseline is 800 units and the margin 50 units. Glyphs with glyphMetrics keep their source contours, as in export. Glyphs that components build may have empty artboards, and their masters are compared as the components build them; a recipe that cannot be built is reported on its glyph and the other recipes are still built, while a component list that cannot be read stops every recipe, as in export. Components use the glyphMetrics advance of their sources, and glyphMetrics on a composed glyph are reported on that glyph. A combining mark anchor without a matching base anchor is reported on the mark. Composed glyphs whose components have glyphMetrics are listed as not compared and are not checked against TrueType limits. When nothing else stops export, the audit runs export's checks of component placement at the custom bearings, anchors, weight master anchors and glyph metrics, and reports their error. With more than 64 recipes, a recipe error that names no glyph stops the comparison of every composed glyph, and so do more than 64 failed builds. weightError holds an invalid weight master rule, and no master contours are compared while it is set. componentError holds a component recipe, anchor or glyph metrics error that names no mapped glyph, and the recipes it affects are not compared.",
+            has_doc,
+            crate::font_audit::command
+        ),
+        cmd!(
             "document.addGlyphArtboard",
             "Add Glyph Artboard",
             [],
