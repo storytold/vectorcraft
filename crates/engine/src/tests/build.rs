@@ -1671,7 +1671,8 @@ fn crowded_circles(s: &mut Session) -> Vec<NodeId> {
 }
 
 /// When the gap search passes its work limit, Shape Builder, Fill Area and Live Paint's Gap Options
-/// and Info stop with the work-limit status instead of closing only some of the gaps.
+/// stop with the work-limit status instead of closing only some of the gaps, and Live Paint Info
+/// reports the limit with `gapsLimited`.
 #[test]
 fn gap_search_past_its_work_limit_is_an_error() {
     let limit = |r: std::result::Result<Value, crate::EngineError>| r.expect_err("the gap search passes its work limit").to_string();
@@ -1694,8 +1695,11 @@ fn gap_search_past_its_work_limit_is_an_error() {
     let msg = limit(s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})));
     assert!(msg.contains(lp), "{msg}");
     assert_eq!(history_state(&s).0, depth, "Close Gaps With Paths adds no path");
-    let msg = limit(s.execute("livePaint.info", &json!({"group": g.0})));
-    assert!(msg.contains(lp), "{msg}");
+    // Gap Options opens from Info, so Info still answers, with the stored options and gapsLimited.
+    let info = s.execute("livePaint.info", &json!({"group": g.0})).expect("Info answers past the gap search's work limit");
+    assert_eq!(info["gapsLimited"], json!(true), "{info}");
+    assert!(info["gapOptions"]["points"].as_f64().is_some(), "{info}");
+    assert!(info["gaps"].is_array(), "{info}");
 }
 
 #[test]

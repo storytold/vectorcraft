@@ -614,8 +614,8 @@ fn open_gaps(group: &Node, options: GapOptions) -> Result<Vec<[Point; 2]>> {
 
 /// The gaps View › Show Live Paint Gaps shows on `group`: those up to its Gap Options' size wide,
 /// as `livePaint.info` lists them. None when `group` is not a Live Paint group. When the gap search
-/// passes its work limit, the view still shows the gaps the search found before it stopped, and
-/// `livePaint.info` and Gap Options report the limit.
+/// passes its work limit, the view still shows the gaps the search found before it stopped,
+/// `livePaint.info` lists them with `gapsLimited`, and Gap Options stops with the status.
 pub fn live_paint_gaps(group: &Node) -> Vec<[Point; 2]> {
     if is_live_paint(group) { po::find_gaps(&source_shapes(&source_nodes(group)).0, group.gap_options().size.points()) } else { vec![] }
 }
@@ -1119,11 +1119,18 @@ pub(super) fn lp_info(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let sources = b::sources(n).and_then(|g| g.children()).map(|c| c.len()).unwrap_or(0);
     let options = n.gap_options();
+    // Gap Options opens from this query, so past the gap search's work limit it still answers, with
+    // the gaps the search found before it stopped and gapsLimited.
+    let (gaps, limited) = match open_gaps(n, options) {
+        Ok(gaps) => (gaps, false),
+        Err(_) => (live_paint_gaps(n), true),
+    };
     Ok(json!({
         "faces": faces,
         "edges": edges,
         "sources": sources,
         "gapOptions": gap_options_json(options),
-        "gaps": gaps_json(&open_gaps(n, options)?),
+        "gaps": gaps_json(&gaps),
+        "gapsLimited": limited,
     }))
 }
