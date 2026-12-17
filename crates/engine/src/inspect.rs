@@ -524,7 +524,8 @@ pub(crate) fn scale_layer(st: &mut StrokeLayer, s: f64) {
 
 /// A stroke's options in `stroke.set` terms: cap, join, miterLimit, align, dash (null when
 /// solid), dashOffset, alignDashes, startArrow/endArrow (null for none), arrowAlign and profile,
-/// plus widthPoints: the profile's `[t, left, right]` points (width factors; null when uniform)
+/// plus widthPoints: the profile's `[t, left, right]` points (width factors; null when uniform),
+/// profileStart: where the width profile starts on closed subpaths (`0..1`, `0` when uniform),
 /// and gradientMode: how a gradient lies on it (`paint.editGradient` strokeMode).
 pub fn stroke_options(st: &StrokeLayer) -> Value {
     json!({
@@ -540,6 +541,7 @@ pub fn stroke_options(st: &StrokeLayer) -> Value {
         "arrowAlign": if st.arrow_align == ArrowAlign::Tip { "tip" } else { "extend" },
         "profile": WidthProfile::id_of(st.profile.as_ref()),
         "widthPoints": st.profile.as_ref().map(|p| &p.points),
+        "profileStart": st.profile_start_norm(),
         "gradientMode": st.gradient_mode.name(),
     })
 }

@@ -155,6 +155,8 @@ pub(crate) struct HeldInteraction {
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// Stamps for objects set aside with the preview, restored only with that preview.
+    pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
     /// isolation when the command began; a cancel puts back the ones it changed as it left them.
     pub(crate) state: ViewState,
@@ -254,6 +256,9 @@ pub struct UndoGroup {
     pub(crate) redo: Vec<crate::HistoryEntry>,
     /// The earlier cleared redo steps that remain valid if the group is canceled.
     pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
+    /// The saved Reselect layer target cleared by an edit in this group.
+    pub(crate) undone_target: Option<NodeId>,
+    pub(crate) reselect_changed: bool,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.

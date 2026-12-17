@@ -234,7 +234,7 @@ impl FlattenReport {
 
 /// What flattening `roots` of `doc` with `o` would do.
 pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<FlattenReport> {
-    report_with_plan(doc, || plan(doc, roots, o, false))
+    report_with_plan(doc, || plan(doc, roots, o, false, None))
 }
 
 /// Build the preview plan, collecting any stroke outline fallback for the report.
@@ -337,7 +337,7 @@ fn preview_reports_stroke_outline_fallbacks() {
             report_with_plan(&doc, || {
                 note_lobe_fallback();
                 let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
-                plan(&doc, &[id], &options, false)
+                plan(&doc, &[id], &options, false, None)
             })
             .unwrap()
         };

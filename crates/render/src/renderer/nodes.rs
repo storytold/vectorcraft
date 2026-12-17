@@ -502,6 +502,9 @@ impl Renderer {
     }
 
     pub(crate) fn draw_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        if !f.opts.outline && !self.knockout && self.opacity_of(a) <= 0.0 && effects::requires_complete_outlines() {
+            return;
+        }
         if f.patch_rejected() || self.skipped(f, a) {
             return;
         }

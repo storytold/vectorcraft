@@ -830,6 +830,16 @@ fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
     m.export_settings = want.export_settings;
 }
 
+fn prune_reselect_target(st: &mut crate::DocState) {
+    let Some(last) = &mut st.last_selection_cmd else { return };
+    if last.target.is_some_and(|id| st.doc.node(id).is_none()) {
+        last.undone_target = last.target.take();
+    }
+    if last.undone_target.is_some_and(|id| st.doc.node(id).is_some()) {
+        last.target = last.undone_target.take();
+    }
+}
+
 fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let menu = s.menu.clone();
@@ -871,12 +881,16 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
+    // Move ordinary stamps for IDs the restored allocator can give to a new object.
+    let previous_next_id = turned.doc.peek_next_id();
+    turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
     st.history.redo.push(turned);
     st.history.trim();
-    st.history_restores += 1;
+    st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
+    prune_reselect_target(st);
     // Guides locked and slices locked or hidden since the step was made stay deselected.
     crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
     st.sync_new_art();
@@ -939,12 +953,15 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
+    st.svg_source_targets.extend(e.svg_source_targets);
+    let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
     st.history.undo.push(turned);
     st.history.trim();
-    st.history_restores += 1;
+    st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
+    prune_reselect_target(st);
     crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
     st.sync_new_art();
     super::maskedit::follow_history(st, editing);
@@ -977,9 +994,13 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     let cleared = st.history.undo.len() + st.history.redo.len();
     st.history.undo.clear();
     st.history.redo.clear();
+    if let Some(last) = &mut st.last_selection_cmd {
+        last.undone_target = None;
+    }
     if let Some(group) = &mut st.undo_group {
         group.redo.clear();
         group.earlier_redo.clear();
+        group.undone_target = None;
     }
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))

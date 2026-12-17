@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
-use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 use vectorcraft_doc::arrow;
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
@@ -37,8 +37,8 @@ pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use expand::expand;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
 pub use outline::{
-    OUTLINE_TOL, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
-    trimmed_stroke_hit, trimmed_stroke_hit_segment,
+    OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
+    trimmed_stroke_hit, trimmed_stroke_hit_segment, try_outline_region, written_region,
 };
 pub use width::round_cap_support;
 
@@ -412,10 +412,11 @@ fn profile_outline(line: &BezPath, profile: &WidthProfile, st: &StrokeLayer, wid
     let Some(d) = st.dash.as_ref().and_then(|d| dash(line, d)) else {
         return width::width_outline(line, width, profile, st, tol, trim);
     };
-    let (mut out, lobes) = width::outline_spans(&d.path, &d.spans, width, profile, st, tol, trim);
+    let (mut out, lobes) = width::outline_spans(&d.path, (&d.spans, &d.span_closed), width, profile, st, tol, trim);
     for dot in &d.dots {
-        // The dot spans the profile's left and right widths there.
-        let (l, r) = profile.at(dot.t);
+        // The dot spans the profile's left and right widths there (at a shifted seam, the
+        // widths the outline draws either side of it).
+        let (l, r) = st.profile_width_at(profile, dot.t, dot.closed);
         let (l, r) = (l.max(0.0), r.max(0.0));
         let at = dot.at + width::left(dot.dir) * (width * (l - r) / 4.0);
         out.extend(dot_outline(&[Dot { at, ..*dot }], width * (l + r) / 2.0, st.cap, tol).iter());
@@ -450,6 +451,123 @@ fn outline_by(
             out.extend(dot_outline(&point_dots(line), width, st.cap, tol).iter());
             out
         }
+    }
+}
+
+/// [`line_outline`] of a stroke without a width profile as pieces whose union is the whole outline.
+/// After dashing, cut runs once they have at least `per` segments and reach the stroke width,
+/// or have at least [`MAX_RUN_SEGMENTS`] segments and reach [`MIN_SPLIT_WIDTH`]. Merge a short
+/// tail if it has fewer than `per` segments, is shorter than [`MIN_SPLIT_WIDTH`], or is shorter
+/// than the stroke width and fits in the previous run within the segment cap.
+/// Skip stationary segments and include the preceding segment for the join at each cut.
+/// Cuts use butt caps. Open subpath ends keep the stroke's caps. Uncut subpaths share batches
+/// with dots (see [`dot_outline`]). The subpaths of strokes thinner than [`MIN_SPLIT_WIDTH`]
+/// stay uncut.
+/// Returns `None` for strokes with a width profile, whose widths are measured along the whole line.
+pub(crate) fn line_outline_pieces(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64, per: usize) -> Option<Vec<BezPath>> {
+    if st.profile.is_some() {
+        return None;
+    }
+    if line.elements().is_empty() || width <= 0.0 || !width.is_finite() {
+        return Some(vec![]);
+    }
+    let (tol, per) = (tol.max(1e-4), per.max(1));
+    let arclen_accuracy = (width * 1e-2).max(1e-3);
+    let style = style(st, width);
+    let (path, dots) = match st.dash.as_ref().and_then(|d| dash(line, d)) {
+        Some(d) => (d.path, d.dots),
+        None => (line.clone(), point_dots(line)),
+    };
+    let els = path.elements();
+    let mut out = vec![];
+    // Batch whole subpath outlines so one cleanup call can handle many small subpaths.
+    let mut batch = BezPath::new();
+    let mut add = |out: &mut Vec<BezPath>, outline: BezPath| {
+        batch.extend(outline.iter());
+        if batch.elements().len() >= BATCH_ELEMENTS {
+            out.push(std::mem::take(&mut batch));
+        }
+    };
+    for (r, closed) in subpaths(&path) {
+        let Some(sub) = els.get(r) else { continue };
+        if width < MIN_SPLIT_WIDTH {
+            add(&mut out, expand(&BezPath::from_vec(sub.to_vec()), &style, tol));
+            continue;
+        }
+        // Segments that never leave their start draw nothing and have no direction: a cut next to
+        // one would lose the join or the cap there.
+        let segs: Vec<PathSeg> = kurbo::segments(sub.iter().copied()).filter(|s| !still(s)).collect();
+        let n = segs.len();
+        let mut cuts = vec![0];
+        let (mut count, mut run) = (0, 0.0);
+        for (i, s) in segs.iter().enumerate() {
+            count += 1;
+            run += s.arclen(arclen_accuracy);
+            let full = (count >= per && run >= width) || (count >= MAX_RUN_SEGMENTS && run >= MIN_SPLIT_WIDTH);
+            if full && i + 1 < n {
+                cuts.push(i + 1);
+                (count, run) = (0, 0.0);
+            }
+        }
+        if let [.., previous, _] = cuts.as_slice()
+            && (run < MIN_SPLIT_WIDTH || count < per || (run < width && n - *previous <= MAX_RUN_SEGMENTS))
+        {
+            cuts.pop();
+        }
+        cuts.push(n);
+        if cuts.len() <= 2 {
+            add(&mut out, expand(&BezPath::from_vec(sub.to_vec()), &style, tol));
+            continue;
+        }
+        for w in cuts.windows(2) {
+            let [start, end] = [w[0], w[1]];
+            // The segment before the piece, for the join at its start: the closing segment for the
+            // first piece of a closed subpath, none at the start of an open one.
+            let before = match start {
+                0 if closed => segs.last(),
+                0 => None,
+                _ => segs.get(start - 1),
+            };
+            let mut piece = BezPath::new();
+            let Some(first) = before.or(segs.get(start)) else { continue };
+            piece.move_to(first.start());
+            for s in before.into_iter().chain(segs.get(start..end).unwrap_or_default()) {
+                push_seg(&mut piece, s);
+            }
+            let mut cut = style.clone();
+            if closed || start > 0 {
+                cut.start_cap = kurbo::Cap::Butt;
+            }
+            if closed || end < n {
+                cut.end_cap = kurbo::Cap::Butt;
+            }
+            out.push(expand(&piece, &cut, tol));
+        }
+    }
+    for d in &dots {
+        add(&mut out, dot_outline(std::slice::from_ref(d), width, st.cap, tol));
+    }
+    out.push(batch);
+    out.retain(|o| !o.elements().is_empty());
+    Some(out)
+}
+
+/// Minimum stroke width for cutting into runs. Short pieces of thinner strokes can have a mean
+/// width below [`craft_pathops::DEFAULT_PRECISION`] and be discarded as slivers during cleanup.
+const MIN_SPLIT_WIDTH: f64 = 5.0 * craft_pathops::DEFAULT_PRECISION;
+
+/// Segment count that triggers a cut once the run is long enough to survive cleanup.
+const MAX_RUN_SEGMENTS: usize = 64;
+
+/// Element count at which [`line_outline_pieces`] flushes a batch of whole subpath outlines and dots.
+const BATCH_ELEMENTS: usize = 1024;
+
+/// Does segment `s` stay at its start point, control points included?
+fn still(s: &PathSeg) -> bool {
+    match s {
+        PathSeg::Line(l) => l.p1 == l.p0,
+        PathSeg::Quad(q) => q.p1 == q.p0 && q.p2 == q.p0,
+        PathSeg::Cubic(c) => c.p1 == c.p0 && c.p2 == c.p0 && c.p3 == c.p0,
     }
 }
 
@@ -545,7 +663,7 @@ fn point_dots(line: &BezPath) -> Vec<Dot> {
                 PathEl::CurveTo(a, b, c) => *a == at && *b == at && *c == at,
                 PathEl::ClosePath => true,
             });
-            still.then_some(Dot { at, dir: kurbo::Vec2::new(1.0, 0.0), t: 0.0 })
+            still.then_some(Dot { at, dir: kurbo::Vec2::new(1.0, 0.0), t: 0.0, closed: false })
         })
         .collect()
 }

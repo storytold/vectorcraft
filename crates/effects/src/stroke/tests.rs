@@ -464,7 +464,7 @@ fn a_closed_path_with_segments_left_out_is_dashed_in_open_pieces() {
 
 #[test]
 fn dot_outlines_take_the_cap_shape_and_wind_like_stroked_dashes() {
-    let dots = [Dot { at: Point::new(10.0, 0.0), dir: Vec2::new(1.0, 0.0), t: 0.0 }];
+    let dots = [Dot { at: Point::new(10.0, 0.0), dir: Vec2::new(1.0, 0.0), t: 0.0, closed: false }];
     let round = dot_outline(&dots, 4.0, LineCap::Round, 1e-4);
     assert!(near(round.area(), std::f64::consts::PI * 4.0, 1e-3));
     let sq = dot_outline(&dots, 4.0, LineCap::Square, 1e-4);
@@ -989,7 +989,7 @@ fn nearly_collinear_turns_keep_the_same_lobe_classification_at_each_fit() {
             assert_eq!(has_inner_lobe(&path, &st, st.width, tol), has_lobe, "{svg} at {tol}");
         }
         for trim in [true, false] {
-            let written = with_trim_inner_lobes(trim, || for_writer(&path, &st));
+            let written = with_trim_inner_lobes(trim, || for_writer(&path, FillRule::NonZero, &st));
             assert_eq!(matches!(written.shape, WrittenShape::Fill(_)), trim && has_lobe, "{svg} with trimming {trim}");
         }
     }

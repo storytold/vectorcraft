@@ -36,10 +36,12 @@ use crate::{Frame, RenderOptions, Rendered, Renderer};
 const MAX_TILE_PX: f64 = 2048.0;
 
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
-/// plane, document color mode, the undecoded-image mark, image smoothing, Low-quality 3D
-/// ([`RenderOptions::three_d_draft`]), effective Rasterize banding settings, document raster
-/// effects PPI, plate tables, neutral mark reference and visibility probe.
-type TileKey = (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool, bool, u64), Option<u64>, (bool, u8), Option<(u8, bool)>);
+/// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
+/// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
+/// effective Rasterize banding settings, document raster effects PPI, plate tables, neutral mark
+/// reference and visibility probe.
+type TileKey =
+    (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool, bool, bool, u64), Option<u64>, (bool, u8), Option<(u8, bool)>);
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
 /// fallback counts, and whether its Rasterize images depended on the frame's band work. Its flags indicate whether
@@ -174,8 +176,8 @@ impl PatternCache {
 thread_local! {
     static CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::default());
     static IMAGES_LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// How many times a draft on this thread showed a tile kept at stored quality because the
-    /// pattern was nested too deep to draw it at Low quality: a tile drawn around one isn't kept.
+    static STRICT_NESTING_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Draft and strict renders that used a fallback for a tile past the nesting limit.
     static STILL_IN_DRAFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many tiles [`rasterize`] drew on this thread, nested ones included.
     #[cfg(test)]
@@ -194,8 +196,14 @@ pub(crate) fn images_left_out() -> u64 {
     IMAGES_LEFT_OUT.with(std::cell::Cell::get)
 }
 
-/// How many times a draft on this thread showed a tile kept at stored quality, or grey, for a
-/// pattern nested too deep to draw at Low quality: a raster drawn around one isn't kept.
+/// How many times on this thread a render requiring complete outlines hit the pattern
+/// nesting limit. Edits compare the count before and after rendering to detect placeholders.
+pub fn strict_pattern_nesting_failures() -> u64 {
+    STRICT_NESTING_FAILURES.with(std::cell::Cell::get)
+}
+
+/// Changes when a draft draws a tile kept at stored quality or when a draft or strict render uses
+/// a grey placeholder. Raster caches compare the count and discard results that used a fallback.
 pub(crate) fn stills_in_draft() -> u64 {
     STILL_IN_DRAFT.with(std::cell::Cell::get)
 }
@@ -206,8 +214,7 @@ pub(crate) fn restore_tile_counts(images_left_out: u64, stills_in_draft: u64) {
     STILL_IN_DRAFT.set(stills_in_draft);
 }
 
-/// Count a draw of pixels that hold a tile kept at stored quality, or grey, in a draft, when
-/// `showed_still` is true.
+/// Count a draw that used a fallback tile when `showed_still` is true.
 pub(crate) fn note_still_in_draft(showed_still: bool) {
     STILL_IN_DRAFT.with(|n| n.set(n.get().wrapping_add(u64::from(showed_still))));
 }
@@ -302,7 +309,7 @@ fn rasterize(
     def: &PatternDef,
     region: Rect,
     size: (u16, u16),
-    images: (bool, bool, bool),
+    images: (bool, bool, bool, bool),
     rasterize_bands: bool,
 ) -> (Pixmap, bool, bool, usize) {
     let marks = std::cell::Cell::new(false);
@@ -352,7 +359,7 @@ fn rasterize_as<T>(
     def: &PatternDef,
     (region, size, exact_pans): (Rect, (u16, u16), bool),
     tile: TileDraw<'_>,
-    (mark_undecoded_images, smooth_images, three_d_draft): (bool, bool, bool),
+    (mark_undecoded_images, smooth_images, hard_image_masks, three_d_draft): (bool, bool, bool, bool),
     finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
 ) -> (T, bool) {
     #[cfg(test)]
@@ -365,6 +372,7 @@ fn rasterize_as<T>(
     let opts = RenderOptions {
         mark_undecoded_images,
         smooth_images,
+        hard_image_masks,
         three_d_draft,
         rasterize_bands: tile.rasterize_bands,
         proof: proof.cloned(),
@@ -424,13 +432,15 @@ fn rasterize_as<T>(
 /// Run `f` with the shared off-screen renderer (None when nested too deep: a pattern whose art
 /// uses a pattern whose art uses a pattern…).
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
+    let keep = !vectorcraft_effects::requires_complete_outlines();
     let r = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.depth >= 3 {
             return None;
         }
         c.depth += 1;
-        Some(c.renderer.take().unwrap_or_else(|| {
+        let kept = if keep { c.renderer.take() } else { None };
+        Some(kept.unwrap_or_else(|| {
             let mut r = Renderer::new();
             r.threads = 0;
             Box::new(r)
@@ -449,7 +459,7 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
     drop(guard);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.renderer.is_none() {
+        if keep && c.renderer.is_none() {
             c.renderer = Some(r);
         }
     });
@@ -511,14 +521,19 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             scale.to_bits(),
             ink,
             std::mem::discriminant(&doc.color_mode),
-            (f.opts.mark_undecoded_images, f.opts.smooth_images, draft, rasterize_bands, doc.raster_effects_ppi.to_bits()),
+            (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, draft, rasterize_bands, doc.raster_effects_ppi.to_bits()),
             plate_generation,
             (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),
         )
     };
     let cms = vectorcraft_color::cms::active();
+    // A normal tile can hide an outline failure, and a strict tile can omit partial outlines.
+    let keep = !vectorcraft_effects::requires_complete_outlines();
     let lookup = |key: &TileKey| {
+        if !keep {
+            return None;
+        }
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             c.check_plugins();
@@ -581,8 +596,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         Some(hit) => kept(hit),
         None => {
             let draft_sensitive = draft_can_change(doc, &def.art);
-            let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.three_d_draft && draft_sensitive);
-            let key = key_for(images.2);
+            let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
+            let key = key_for(images.3);
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
             let before = crate::paint::decode_failures();
@@ -596,9 +611,10 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 let Some(still) = still else {
                     // The tiles around this grey are not kept for later drafts, which draw them
                     // again once this pattern's tile is kept.
-                    if f.opts.three_d_draft {
-                        STILL_IN_DRAFT.with(|n| n.set(n.get().wrapping_add(1)));
+                    if !keep {
+                        STRICT_NESTING_FAILURES.with(|n| n.set(n.get().wrapping_add(1)));
                     }
+                    note_still_in_draft(f.opts.three_d_draft || !keep);
                     ctx.set_paint(missing());
                     return true;
                 };
@@ -623,7 +639,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let showed_still = STILL_IN_DRAFT.with(std::cell::Cell::get) != still_in_draft;
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
             CACHE.with(|c| {
-                if vectorcraft_doc::cancel::is_cancelled() || showed_still {
+                if !keep || vectorcraft_doc::cancel::is_cancelled() || showed_still {
                     return;
                 }
                 let mut c = c.borrow_mut();
@@ -691,7 +707,7 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
     let at = (region, (px, px), true);
-    let images = (false, true, false);
+    let images = (false, true, true, false);
     let opts = RenderOptions::default();
     let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its

@@ -354,6 +354,21 @@ pub(super) fn encode_save(doc: &Document, p: &Value) -> Result<Encoded> {
     encode_document(doc, p, true)
 }
 
+pub(super) fn check_save_options(doc: &Document, p: &Value) -> Result<()> {
+    let set = parse(p)?;
+    check_artwork_scope(doc, p, true)?;
+    set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?;
+    Ok(())
+}
+
+fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
+    check_editable_scope(doc, p)?;
+    if saving && bool_or(p, "selectedOnly", false) {
+        return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
+    }
+    Ok(())
+}
+
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
@@ -373,10 +388,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let mut set = parse(p)?;
     // EPS flattens over white and keeps no alpha.
     set.flatten.preserve_alpha = false;
-    check_editable_scope(doc, p)?;
-    if saving && bool_or(p, "selectedOnly", false) {
-        return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
-    }
+    check_artwork_scope(doc, p, saving)?;
     let original = doc;
     let (full, warnings) = crate::cmd::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();

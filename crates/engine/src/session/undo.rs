@@ -42,6 +42,8 @@ impl Session {
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
+                undone_target: None,
+                reselect_changed: false,
                 journal: vec![],
                 steps: vec![],
                 label,
@@ -70,6 +72,8 @@ impl Session {
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
+                    undone_target: None,
+                    reselect_changed: false,
                     journal: vec![],
                     steps: vec![],
                     label: label.clone(),
@@ -243,9 +247,12 @@ impl Session {
                 st.sync_new_art();
                 cmd::globaledit::follow_history(st);
                 st.drop_stale_variables_highlight();
-                st.history_restores += 1;
+                st.note_history_restore(undone.peek_next_id());
                 swatches_restored.push((st.uid, e.swatch_edits));
                 st.revision += 1;
+            }
+            if cancel {
+                restore_reselect_target(st, g.undone_target, g.reselect_changed);
             }
         }
         for (uid, edits) in swatches_restored {
@@ -574,7 +581,7 @@ impl Session {
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
         if !Arc::ptr_eq(&undone, &st.doc) {
-            st.history_restores += 1;
+            st.note_history_restore(undone.peek_next_id());
         }
         st.revision += 1;
         if discarded_preview {
@@ -598,5 +605,24 @@ impl Session {
         self.remove_undo_group_journal(journal, &steps);
         // A canceled scope's Assign Profile is undone with it.
         self.sync_front_profiles();
+    }
+}
+
+/// Reconciles the Reselect target with the document and history after cancellation.
+fn restore_reselect_target(st: &mut crate::DocState, target: Option<crate::NodeId>, reselect_changed: bool) {
+    let Some(last) = &mut st.last_selection_cmd else { return };
+    if reselect_changed {
+        last.target = last.target.or(last.undone_target.take()).or(target).filter(|id| st.doc.node(*id).is_some());
+        return;
+    }
+    if let Some(target) = target
+        && last.target.is_none()
+        && last.undone_target.is_none()
+    {
+        if st.doc.node(target).is_some() {
+            last.target = Some(target);
+        } else if st.history.undo.iter().chain(&st.history.redo).any(|entry| entry.doc.node(target).is_some()) {
+            last.undone_target = Some(target);
+        }
     }
 }
