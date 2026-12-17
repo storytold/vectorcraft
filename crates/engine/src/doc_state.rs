@@ -281,6 +281,11 @@ pub struct DocState {
     /// The last move of the selected objects that changed nothing else they show ([`Moved`]).
     /// Not saved.
     pub moved: Option<Moved>,
+    /// The object Draw Inside drew into when another document became current, with
+    /// [`crate::Session::draw_mode_picks`] at that moment: Draw Inside comes back on it when this
+    /// document is current again and no drawing mode was picked meanwhile
+    /// ([`crate::Session::resume_draw_inside`]). Not saved.
+    pub(crate) draw_inside_left: Option<(NodeId, u64)>,
 }
 
 /// Objects that hold no face or edge of a Live Paint group that counts with its group
@@ -698,6 +703,7 @@ impl DocState {
             selection_record: None,
             outside_live_paint: Default::default(),
             moved: None,
+            draw_inside_left: None,
         }
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected

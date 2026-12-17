@@ -183,6 +183,12 @@ fn cut_from_end(segs: &[PathSeg], dist: f64) -> Option<(usize, f64)> {
     None
 }
 
+/// Whether `trim(segs, s0, s1)` retains a subpath fragment. Used by both [`stroke_pieces`] and
+/// the Across-gradient dash mapper so retained subpath indices match identically.
+pub fn trim_retains(segs: &[PathSeg], s0: f64, s1: f64) -> bool {
+    (s0 == 0.0 && s1 == 0.0) || cut_from_start(segs, s0).zip(cut_from_end(segs, s1)).is_some_and(|(a, b)| a < b)
+}
+
 /// The segments with `s0` of arc length removed from the start and `s1` from the end (empty when
 /// nothing is left).
 fn trim(segs: &[PathSeg], s0: f64, s1: f64) -> Vec<PathSeg> {
