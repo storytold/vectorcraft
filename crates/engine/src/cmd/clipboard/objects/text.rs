@@ -145,7 +145,11 @@ fn story(w: &mut Writer<'_>, t: &TextObject, own: &mut Vec<&'static str>) -> co:
         .paragraph_styles()
         .iter()
         .zip(text.split('\n'))
-        .map(|(p, s)| co::Paragraph { style: p.style_name.as_deref().and_then(|name| para_style_id(w, name)), attrs: para_attrs(p, s) })
+        .map(|(p, s)| co::Paragraph {
+            style: p.style_name.as_deref().and_then(|name| para_style_id(w, name)),
+            attrs: para_attrs(p, s),
+            ..co::Paragraph::default()
+        })
         .collect();
     co::Story { text, paragraphs, runs, ..co::Story::default() }
 }
@@ -455,7 +459,8 @@ pub(super) fn from_objects(r: &mut Reader, node: &co::Node, _text: &co::Text) ->
 }
 
 /// Before the nodes are read: the payload's text styles as the document's, and the type each text
-/// node of `roots` pastes as, its story shared out among the frames that show it.
+/// node of `roots` pastes as, its story shared out among the frames that show it. Stories already
+/// prepared keep their type.
 pub(super) fn prepare(r: &mut Reader, roots: &[co::Node]) {
     let mut frames = HashMap::new();
     collect(roots, &mut frames);
@@ -466,6 +471,9 @@ pub(super) fn prepare(r: &mut Reader, roots: &[co::Node]) {
     let stories = std::mem::take(&mut r.payload.stories);
     for story in &stories {
         let shown: Vec<(co::NodeId, &co::Text)> = story.frames.iter().filter_map(|id| Some((*id, *frames.get(id)?))).collect();
+        if shown.iter().any(|(id, _)| r.texts.contains_key(id)) {
+            continue;
+        }
         let (runs, paras) = story_runs(r, story);
         let mut types: Vec<TextObject> = shown.iter().map(|(_, text)| frame_type(r, text)).collect();
         match types.as_mut_slice() {
@@ -492,6 +500,56 @@ pub(super) fn prepare(r: &mut Reader, roots: &[co::Node]) {
         }
     }
     r.payload.stories = stories;
+}
+
+/// Where a table lifted out of a story whose frames are `frames` goes, as craft-objects
+/// recommends: in the frame that shows the end of paragraph `after`, its top just below that
+/// paragraph's last line (the top of the first frame when `after` is `None`) and its start side,
+/// by the table's direction, at the frame's start edge. The frame's id and the table's transform
+/// in the frame node's own space; `None` when no frame of the story pastes as type.
+pub(super) fn inline_table_place(r: &Reader, frames: &[co::NodeId], after: Option<usize>, table: &co::Table) -> Option<(co::NodeId, Affine)> {
+    let shown: Vec<(co::NodeId, &TextObject)> = frames.iter().filter_map(|id| Some((*id, r.texts.get(id)?))).collect();
+    let refs: Vec<&TextObject> = shown.iter().map(|(_, t)| *t).collect();
+    let continued = vectorcraft_text::thread::continued(&refs);
+    // The frame holding the end of paragraph `after`, and that paragraph's index in its text.
+    let (mut at, mut local) = (0, None);
+    if let Some(after) = after {
+        let mut first = 0;
+        for (i, t) in refs.iter().enumerate() {
+            if i > 0 && continued[i] {
+                first -= 1;
+            }
+            let count = t.paragraph_count();
+            if (first..first + count).contains(&after) {
+                (at, local) = (i, Some(after - first));
+            }
+            first += count;
+        }
+    }
+    let (id, t) = *shown.get(at)?;
+    let layout = vectorcraft_text::layout(FontDb::global(), t);
+    let area = match &t.kind {
+        TextKind::Area { frame } => frame.bounds(),
+        _ => None,
+    };
+    let top = match local {
+        Some(p) => {
+            let text = t.plain_text();
+            let start: usize = text.split('\n').take(p).map(|s| s.len() + 1).sum();
+            let end = start + text[start..].find('\n').unwrap_or(text.len() - start);
+            let line = layout.lines.iter().rev().find(|l| l.start >= start && l.end <= end).or(layout.lines.last());
+            line.map(|l| l.baseline + l.descent)
+        }
+        None => None,
+    };
+    let top = top.or(area.map(|b| b.y0)).or(layout.lines.first().map(|l| l.baseline - l.ascent)).unwrap_or(0.0);
+    let (left, right) = area.map_or((layout.bounds.x0, layout.bounds.x1), |b| (b.x0, b.x1));
+    let x = match table.direction {
+        co::Direction::Rtl => right - table.columns.iter().sum::<f64>(),
+        _ => left,
+    };
+    // Pasted type is horizontal: its lines' space is its text space.
+    Some((id, t.xf * Affine::translate((x, top))))
 }
 
 /// Every text node among `nodes` and their members, by id. Fallbacks hold no text.

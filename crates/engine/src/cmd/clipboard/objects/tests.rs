@@ -209,8 +209,9 @@ fn an_effect_pastes_as_its_fallback() {
     assert!((b.x0 - 5.0).abs() < 0.5 && (b.y1 - 45.0).abs() < 0.5, "{b:?}");
 }
 
-/// craft-libs' version 1.0 sample pastes its paths, gradients, image and type, its table as
-/// editable objects, and reports what it draws as a fallback or drops.
+/// craft-libs' version 1.0 sample pastes its paths, gradients, image and type, its tables as
+/// editable objects (the one in a story's text flow below the paragraph it followed), and reports
+/// what it draws as a fallback or drops.
 #[test]
 fn the_sample_payload_pastes() {
     let decoded: Decoded = bundle::decode(fixtures::VECTOR_V1_0, &Limits::DEFAULT).unwrap();
@@ -230,25 +231,37 @@ fn the_sample_payload_pastes() {
     assert_eq!(clip.images.len(), 1);
     assert_eq!(clip.source_artboard, Some(Rect::new(0.0, 0.0, 612.0, 792.0)));
     let dropped = report.dropped();
-    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table] {
+    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable] {
         assert!(dropped.contains(&f), "{f:?} not in {dropped:?}");
     }
     // Its point, threaded and on-path text pastes as type.
     assert!(!dropped.contains(&Feature::Text), "{dropped:?}");
     let mut texts = vec![];
-    let mut table = None;
+    let (mut table, mut inline) = (None, None);
     for n in &clip.nodes {
         n.walk(&mut |c| {
             if let NodeKind::Text(t) = &c.kind {
                 texts.push(t.plain_text());
             }
-            if c.name.as_deref() == Some("Price table") {
-                table = Some(c.clone());
+            match c.name.as_deref() {
+                Some("Price table") => table = Some(c.clone()),
+                Some("Inline table") => inline = Some(c.clone()),
+                _ => {}
             }
         });
     }
-    assert_eq!(texts.len(), 8, "{texts:?}");
-    assert!(texts.contains(&"Point text".to_string()) && texts.contains(&"Along a curve".to_string()), "{texts:?}");
+    // Four frames, the inline table's story without it, and six cells.
+    assert_eq!(texts.len(), 11, "{texts:?}");
+    for text in ["Point text", "Along a curve", "Before the table.\nAfter the table.", "Size", "A4"] {
+        assert!(texts.contains(&text.to_string()), "{text:?} not in {texts:?}");
+    }
+
+    // The inline table: 2 × 1 at the area frame's left edge (400, 460), just below its first
+    // paragraph's 10 pt line.
+    let inline = inline.expect("the inline table pastes as a group named after it");
+    let b = inline.geometric_bounds().unwrap();
+    assert!((b.x0 - 400.0).abs() < 0.5 && (b.width() - 120.0).abs() < 1.0 && (b.height() - 16.0).abs() < 1.0, "{b:?}");
+    assert!(b.y0 > 465.0 && b.y0 < 480.0, "{b:?}");
 
     // The 3 × 3 table: a group of filled cell rectangles, border paths and area type per cell
     // with text.

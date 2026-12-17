@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
 use craft_objects::model::{
-    self as co, Align, ArrowheadShape, Cap, ClipMode, Colour, ColourSpace, Fallback, Feature, GradientShape, Join, NodeKind as CoKind, SubPath,
+    self as co, Align, ArrowheadShape, Cap, ClipMode, Colour, ColourSpace, Fallback, Feature, GradientShape, Join, LiftedTable, NodeKind as CoKind,
+    SubPath,
 };
 use craft_objects::{Decoded, Payload, Report};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
@@ -18,12 +19,21 @@ use super::write::ARROWHEAD_WIDTHS;
 
 pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
     let Decoded { mut payload, mut report } = decoded;
-    payload.explode_tables(&mut report);
-    let roots = std::mem::take(&mut payload.nodes);
+    let lifted = payload.lift_inline_tables(&mut report);
     let mut r = Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0, texts: HashMap::new() };
     r.doc.swatches = Default::default();
     r.doc.images = Default::default();
     r.swatches();
+    // Tables go below the text they were lifted from, so that text is laid out first; then every
+    // table explodes into objects whose cell text is prepared with it.
+    if !lifted.is_empty() {
+        let roots = std::mem::take(&mut r.payload.nodes);
+        text::prepare(&mut r, &roots);
+        r.payload.nodes = roots;
+        r.place(lifted);
+    }
+    r.payload.explode_tables(&mut r.report);
+    let roots = std::mem::take(&mut r.payload.nodes);
     text::prepare(&mut r, &roots);
     let nodes: Vec<Arc<Node>> = roots.into_iter().filter_map(|n| r.node(n)).map(Arc::new).collect();
     let mut layer = Node::layer(r.id(), "Pasted", vectorcraft_doc::LayerColor::Preset(0));
@@ -35,6 +45,26 @@ pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
     let mut clip = Clipboard::from_document(&r.doc);
     clip.source_artboard = r.payload.page.map(|size| Rect::from_origin_size(Point::ZERO, size));
     (clip, r.report)
+}
+
+/// Put `node` just after node `frame`, among `nodes` or a group's members, placed by `xf` in
+/// `frame`'s own space. `node` is `None` once placed.
+fn insert_after(nodes: &mut Vec<co::Node>, frame: co::NodeId, xf: Affine, node: &mut Option<co::Node>) {
+    for i in 0..nodes.len() {
+        if nodes[i].id == frame {
+            if let Some(mut n) = node.take() {
+                n.transform = Some(nodes[i].transform.unwrap_or(Affine::IDENTITY) * xf);
+                nodes.insert(i + 1, n);
+            }
+            return;
+        }
+        if let CoKind::Group(g) = &mut nodes[i].kind {
+            insert_after(&mut g.children, frame, xf, node);
+            if node.is_none() {
+                return;
+            }
+        }
+    }
 }
 
 pub(super) struct Reader {
@@ -52,6 +82,17 @@ impl Reader {
     pub(super) fn id(&mut self) -> NodeId {
         self.next_id += 1;
         NodeId(self.next_id)
+    }
+
+    /// Each table lifted out of a story placed by its story's frames and added after the frame
+    /// that holds it. A table whose story has no frame left is dropped with it.
+    fn place(&mut self, lifted: Vec<LiftedTable>) {
+        for LiftedTable { story, after, node, .. } in lifted {
+            let Some(frames) = self.payload.stories.get(story.0 as usize).map(|s| s.frames.clone()) else { continue };
+            let CoKind::Table(table) = &node.kind else { continue };
+            let Some((frame, xf)) = text::inline_table_place(self, &frames, after, table) else { continue };
+            insert_after(&mut self.payload.nodes, frame, xf, &mut Some(node));
+        }
     }
 
     /// The payload's swatches as document swatches, their paints unlinked.
