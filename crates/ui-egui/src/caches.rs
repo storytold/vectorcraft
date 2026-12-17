@@ -96,9 +96,8 @@ pub struct CanvasCache {
     /// The shown web frame can still be patched outside this enclosure in its own raster pixels.
     /// Present only when all frame-size-dependent output has a known bound.
     pub view_sized_bounds: Option<craft_geom::Rect>,
-    /// Draws patches of a web frame and samples artwork for Color Picker. The whole-frame
-    /// renderer keeps its raster and derived-art state across both operations.
-    pub patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Scratch rendering for web patches and Color Picker, and the last UI patch's cost.
+    pub(crate) patch_renderer: Option<PatchCache>,
     /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
@@ -322,6 +321,15 @@ pub struct CanvasCache {
     pub map_surfaces: Option<MapSurfacesCache>,
     /// The command palette's built rows, for the palette's build key.
     pub(crate) palette: Option<(crate::palette::BuildKey, Arc<crate::palette::Built>)>,
+}
+
+#[derive(Default)]
+pub(crate) struct PatchCache {
+    /// Allocated on demand so timing a patch does not create a renderer.
+    pub renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Milliseconds spent measuring and drawing the last patch over the worker's frame.
+    /// Zero after its cooldown is consumed; `None` before the first attempt in this cache.
+    pub last_ms: Option<f64>,
 }
 
 /// Document UID, revision, bounds measure, and the stroke trimming key for preview bounds.

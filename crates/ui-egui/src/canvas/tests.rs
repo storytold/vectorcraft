@@ -3373,8 +3373,8 @@ fn an_interaction_stays_on_the_worker_that_drew_the_frame_shown() {
 /// that frame, here, in the frame of the press or the move: each shows the document's revision and
 /// queues nothing on the worker. When the frame shown drew effect rasters
 /// from before their objects moved, when a part drawn here would have differed from it, or when
-/// the part's share of the whole frame's time is over 8 ms, the next move renders on the worker,
-/// and the moves after the worker's frame are drawn here again. A frame of an older revision on
+/// the previous UI patch took over 8 ms, the next move renders on the worker, and the moves after
+/// the worker's frame are drawn here again. A frame of an older revision on
 /// its way does not hold a move back.
 #[test]
 fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
@@ -3423,7 +3423,13 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
         match case {
             "moved" => app.canvas.moved = true,
             "differs" => app.canvas.whole_frames = true,
-            _ => app.canvas.last_ms = 10_000.0,
+            _ => {
+                let previous = super::raster::TEST_RENDER_MS.replace(20.0);
+                drag(&mut app);
+                super::raster::TEST_RENDER_MS.set(previous);
+                assert_eq!(shown(&app), revision(&app), "the costly patch still draws its own move");
+                assert!(side.jobs.try_recv().is_err(), "the costly patch queues nothing on the worker");
+            }
         }
         drag(&mut app);
         assert!(shown(&app) < revision(&app), "{case}: the move is not drawn here");
@@ -6758,6 +6764,62 @@ fn the_task_bar_lock_button_locks_selected_art_in_isolation_mode() {
     app.session.execute("select.set", &json!({"ids": [g.clone()]})).unwrap();
     click_lock(&mut app);
     assert!(locked(&app, &g), "the group is locked outside isolation mode");
+}
+
+/// #6333: the Contextual Task Bar's Unite is the Pathfinder panel's Shape Mode. A click unites
+/// the selection into one path; Alt-click makes a live compound shape and keeps the originals;
+/// selected members of a compound shape take Add instead of being united; the Compound Shapes
+/// setting swaps click and Alt-click.
+#[test]
+fn the_task_bar_unite_makes_a_compound_shape_on_alt_click() {
+    let two_squares = || {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let a = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+        let b = app.session.execute("shape.rectangle", &json!({"x": 180, "y": 130, "width": 60, "height": 60})).unwrap()["id"].clone();
+        app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        app.select_tool("selection");
+        app
+    };
+    let click_unite = |app: &mut VectorcraftApp, mods: egui::Modifiers| on_canvas(app, |rig| rig.click_with("Unite", mods));
+    let top = |app: &VectorcraftApp| {
+        let top = app.session.active().unwrap().doc.layers[0].children().unwrap();
+        (top.len(), top.iter().filter(|n| n.is_compound_shape()).count())
+    };
+    let mut app = two_squares();
+    click_unite(&mut app, egui::Modifiers::NONE);
+    assert_eq!(top(&app), (1, 0), "a click unites into one path");
+
+    let mut app = two_squares();
+    click_unite(&mut app, egui::Modifiers::ALT);
+    assert_eq!(top(&app), (1, 1), "Alt-click makes a compound shape");
+
+    // Both members selected and set to Minus Front: Unite gives them Add, keeping the shape.
+    let shape = app.session.active().unwrap().selection.objects[0];
+    let members: Vec<_> = app.session.active().unwrap().doc.node(shape).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
+    app.session.execute("select.set", &json!({"ids": members})).unwrap();
+    app.session.execute("object.compoundShape.setMode", &json!({"mode": vectorcraft_doc::ShapeMode::Subtract.name()})).unwrap();
+    assert_eq!(
+        vectorcraft_engine::cmd::selected_member_modes(&app.session),
+        [vectorcraft_doc::ShapeMode::Subtract, vectorcraft_doc::ShapeMode::Subtract]
+    );
+    click_unite(&mut app, egui::Modifiers::NONE);
+    assert_eq!(top(&app), (1, 1), "the compound shape is kept");
+    assert_eq!(
+        vectorcraft_engine::cmd::selected_member_modes(&app.session),
+        [vectorcraft_doc::ShapeMode::Add, vectorcraft_doc::ShapeMode::Add],
+        "the members take Add"
+    );
+
+    // With the Compound Shapes setting on, click and Alt-click swap.
+    let mut app = two_squares();
+    app.run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    click_unite(&mut app, egui::Modifiers::NONE);
+    assert_eq!(top(&app), (1, 1), "with the setting on, a click makes a compound shape");
+    let mut app = two_squares();
+    app.run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    click_unite(&mut app, egui::Modifiers::ALT);
+    assert_eq!(top(&app), (1, 0), "with the setting on, Alt-click is permanent");
 }
 
 /// The name of the Contextual Task Bar's Lock button: Lock with the key Object › Lock › Selection has, as

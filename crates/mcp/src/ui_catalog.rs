@@ -602,7 +602,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.toolbarAdvanced",
         "Toolbar: Advanced / Basic",
         "",
-        "{advanced?: bool} give the Tools panel the Advanced toolbar (true) or the Basic one (false), as the All Tools drawer's menu does, which then edits the Tools panel's toolbar also when it was editing one made with New Toolbar; omitted, toggle between them; an open strip torn off the Tools panel whose group the new toolbar lacks closes; returns the new state",
+        "{advanced?: bool} give the Tools panel the Advanced toolbar (true) or the Basic one (false), as the All Tools drawer's menu does, which then edits the Tools panel's toolbar also when it was editing one made with New Toolbar; omitted or null, toggle between them; a value other than true, false or null is an error and changes nothing; an open strip torn off the Tools panel whose group the new toolbar lacks closes; returns the new state",
     ),
     (
         "window.toolbarCompact",
@@ -723,7 +723,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.pathfinder.compoundShapes",
         "Shape Mode Buttons Make Compound Shapes",
         "",
-        "{} toggles the Compound Shapes add-on's setting: on, the Pathfinder panel's Shape Mode buttons make a compound shape and Alt-click gives the permanent Pathfinder result; off (the default), the other way round. Members of a compound shape selected always take the mode",
+        "{} toggles the Compound Shapes add-on's setting: on, the Shape Mode buttons (the Pathfinder panel's, the Properties panel's and the Contextual Task Bar's Unite) make a compound shape and Alt-click gives the permanent Pathfinder result; off (the default), the other way round. With members of a compound shape selected, a click gives them the mode and Alt-click makes a compound shape of the two or more selected objects, with the setting on or off",
     ),
     (
         "window.taskBar.pin",

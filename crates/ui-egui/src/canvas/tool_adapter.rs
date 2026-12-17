@@ -217,9 +217,15 @@ impl<'a> SessionTool<'a> {
     }
 
     /// Keeps `ev`, a drag or the release, for [`Self::send_samples`] when the tool takes every position the pointer
-    /// passed; otherwise hands the kept samples and then `ev` to the session.
+    /// passed, and a drag while the selection tool moves or copies the selection
+    /// ([`vectorcraft_engine::Session::tool_moves_selection`]): the tool still gets every move, and the session
+    /// applies only the last move's preview of the pass. Otherwise hands the kept samples and then `ev` to the session.
     fn send_sample(&self, ev: PointerEvent) {
-        if self.app().session.tool_wants_samples() {
+        let keep = {
+            let app = self.app();
+            app.session.tool_wants_samples() || ev.kind == PointerKind::Drag && app.session.tool_moves_selection()
+        };
+        if keep {
             self.samples.borrow_mut().push(ev);
         } else {
             self.send_samples();
@@ -460,6 +466,13 @@ impl CanvasTool for SessionTool<'_> {
         }
         // Art carried off the canvas waits where it last moved; back on the canvas the move goes on.
         let covered = self.covered(pointer);
+        if !self.samples.borrow().is_empty()
+            && (covered || !cx.rect.contains(pointer.pos))
+            && super::drops::carried(&self.app(), cx, pointer, covered).is_some()
+        {
+            // A carry records the source's revision: the moves kept in this pass are applied first.
+            self.send_samples();
+        }
         let carried = super::drops::carry_out(&mut self.app(), cx, pointer, covered);
         if !carried {
             // The moves of the pass that releases the press came before its release, with the keys held then.

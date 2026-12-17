@@ -323,6 +323,20 @@ fn save_as_template_writes_ait_when_it_is_picked() {
     assert!(bytes.starts_with(b"%PDF"));
 }
 
+/// The native Preview checkbox starts on and its choice reaches the file.
+#[test]
+fn the_native_preview_checkbox_decides_the_embedded_preview() {
+    let (mut app, written) = web();
+    for (i, on) in [false, true].into_iter().enumerate() {
+        save_as(&mut app, "file.saveCopy");
+        assert_eq!(flag(&dialog(&mut app), "preview"), Some(true), "a copy starts from the document's own choice");
+        set(&mut app, "preview", json!(on));
+        assert!(ok(&mut app), "saved: {}", app.ui.status);
+        let bytes = written.borrow()[i].1.clone();
+        assert_eq!(vectorcraft_format::preview(&bytes).is_some(), on, "preview {on}");
+    }
+}
+
 /// A name typed in the Save as Template panel with a Save As format's extension has it
 /// replaced with the template's, as Save As replaces the extension of a format it doesn't write.
 #[test]

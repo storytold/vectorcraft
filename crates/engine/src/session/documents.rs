@@ -102,6 +102,7 @@ impl Session {
             tool_set_since_reset: false,
             draw_mode: DrawMode::Normal,
             draw_inside: None,
+            draw_mode_picks: 0,
             untitled_counter: 0,
             menu: Default::default(),
             gradient_stop: None,
@@ -153,6 +154,7 @@ impl Session {
             activations: 0,
             ui_language: None,
             journal_note: Default::default(),
+            batch_input_notes: None,
             note_depth: 1,
             journal_query: false,
             defaults_only_ran: None,
@@ -272,8 +274,42 @@ impl Session {
     }
 
     /// Finish the tool's pending work in the current document and give it fresh state, so nothing
-    /// (e.g. uncommitted typing) leaks into the document we are switching to.
+    /// (e.g. uncommitted typing) leaks into the document we are switching to. Draw Inside ends as
+    /// well: the object it draws into belongs to the document being left, and node ids start again
+    /// at 1 in every document, so the same id names an unrelated object in the next one. Draw
+    /// Inside goes back to Draw Normal, and the document being left keeps its object for
+    /// [`Self::resume_draw_inside`]; Draw Behind, which names no object, stays.
     fn reset_tool_for_doc_switch(&mut self) {
+        if self.active.is_none() {
+            return;
+        }
+        self.restart_tool();
+        let inside = self.draw_inside.take().filter(|_| self.draw_mode == crate::DrawMode::Inside);
+        if self.draw_mode == crate::DrawMode::Inside {
+            self.draw_mode = crate::DrawMode::Normal;
+        }
+        let picks = self.draw_mode_picks;
+        if let Some(st) = self.active_mut() {
+            st.draw_inside_left = inside.map(|t| (t, picks));
+        }
+    }
+
+    /// Draw Inside comes back on the object the current document drew into when another document
+    /// became current ([`DocState::draw_inside_left`]), unless a drawing mode was picked meanwhile,
+    /// Draw Inside or Draw Behind is on, or the object is no longer in the document.
+    pub(super) fn resume_draw_inside(&mut self) {
+        let picks = self.draw_mode_picks;
+        let idle = self.draw_mode == crate::DrawMode::Normal && self.draw_inside.is_none();
+        let Some(st) = self.active_mut() else { return };
+        let left = st.draw_inside_left.take();
+        if let Some((t, _)) = left.filter(|(t, at)| idle && *at == picks && st.doc.node(*t).is_some()) {
+            self.draw_mode = crate::DrawMode::Inside;
+            self.draw_inside = Some(t);
+        }
+    }
+
+    /// Finish the tool's pending work in the current document and give it fresh state.
+    fn restart_tool(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -303,9 +339,10 @@ impl Session {
     }
 
     /// Finish the tool's pending work and give it fresh state, as a switch to another document
-    /// does, while the current document stays the same (a switch to another view of it).
+    /// does, while the current document stays the same (a switch to another view of it). Draw
+    /// Inside keeps drawing into the same object.
     pub fn reset_tool(&mut self) {
-        self.reset_tool_for_doc_switch();
+        self.restart_tool();
     }
 
     /// The tab indices of the open documents from the front: the current document first, then
@@ -345,6 +382,7 @@ impl Session {
             if switched {
                 self.sync_front_composite_fonts();
                 self.sync_front_profiles();
+                self.resume_draw_inside();
             }
             true
         } else {
@@ -559,6 +597,7 @@ impl Session {
 
     /// Replace the document in tab `index` (File → Revert): new content, cleared history and
     /// selection, saved state. The tab keeps its place, path, format and view.
+    /// Replacing the current document ends Draw Inside.
     pub fn replace_document(&mut self, index: usize, mut doc: Document) -> bool {
         if index >= self.docs.len() {
             return false;
@@ -707,6 +746,7 @@ impl Session {
         }
         self.sync_front_composite_fonts();
         self.sync_front_profiles();
+        self.resume_draw_inside();
         true
     }
 
