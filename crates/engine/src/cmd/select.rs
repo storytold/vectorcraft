@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Objects",
             [],
             None,
-            "{ids: [id…]} all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{ids: [id…]} all ids must be non-negative integers naming existing objects. An explicit pick of a live drawing preview stays selected on release → {count, ids} (resulting selection)",
             has_doc,
             set
         ),
@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Segments",
             [],
             None,
-            "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections",
+            "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections. Playback deselects the path and returns {skipped: true, reason} if a recorded segment no longer exists, its endpoint picks do not match, or its subpath anchor count changes",
             has_doc,
             segments
         ),
@@ -121,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Anchors",
             [],
             None,
-            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
+            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
             has_doc,
             anchors_many
         ),
@@ -553,25 +553,23 @@ fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Resu
     let d = &st.doc;
     let locks = d.locked_artboards();
     let target = last.target.filter(|id| d.is_editable_with(&locks, *id) && super::layer::in_isolation(d, st.isolation, *id));
-    let ids: Vec<_> = last
+    // Saved type paths that are hidden, locked or outside the isolated group are left out.
+    let kept: Vec<&Node> = last
         .objects
         .iter()
-        .copied()
-        .filter(|id| {
-            d.node(*id).is_some_and(|n| {
-                !last.type_paths
-                    || (n.extras().perspective.is_none()
-                        && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some())
-                        && d.is_editable_with(&locks, *id)
-                        && is_selectable(d, st.isolation, &locks, *id))
-            })
-        })
+        .filter_map(|id| d.node(*id))
+        .filter(|n| !last.type_paths || (d.is_editable_with(&locks, n.id) && is_selectable(d, st.isolation, &locks, n.id)))
         .collect();
+    // Type that can no longer have a type path (attached to a perspective plane, or no longer area
+    // or path type) comes back as the type object itself, with the rest of the saved objects.
+    let type_paths = last.type_paths
+        && kept.iter().all(|n| n.extras().perspective.is_none() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some()));
+    let ids: Vec<_> = kept.iter().map(|n| n.id).collect();
     if ids.is_empty() && target.is_none() {
         return Ok(false);
     }
     s.select(|_, sel| {
-        if last.type_paths {
+        if type_paths {
             sel.set_type_paths(ids);
         } else {
             sel.set(ids);
@@ -581,19 +579,24 @@ fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Resu
     let st = s.doc()?;
     let sel = &st.selection;
     // The saved row goes back only on the object the command takes its reference from again: the
-    // equal row wherever the stack holds it now, else the row at the saved place while it is still
-    // of the same kind (a fill or stroke edited in place).
+    // equal row wherever the stack holds it now, else the row at the saved place while the stack
+    // still holds the same fills and strokes in the same order (rows edited in place). A row that
+    // moved into the place of a deleted one is not the saved row, and neither is a row of another
+    // object's stack (a path that became a compound path's member shows the compound's).
     let refn = same_reference(st, &last.command).ok().map(|(n, _)| n);
-    if let Some((index, row)) = &last.appearance_item
-        && let Some(refn) = refn.filter(|n| Some(n.id) == last.reference)
+    if let Some((index, owner, saved)) = &last.appearance_item
+        && let Some(row) = saved.get(*index)
+        && refn.is_some_and(|n| Some(n.id) == last.reference)
         && sel.target == last.target
         && sel.is_type_paths() == last.type_paths
         && last.target.as_ref().or(last.objects.first()) == sel.subjects().first()
+        && let Some((now_owner, rows)) = indexed_rows(s)
+        && now_owner == *owner
     {
-        let rows = &refn.appearance.items;
+        let edited_in_place = || rows.len() == saved.len() && rows.iter().zip(saved).all(|(now, was)| now.is_fill() == was.is_fill());
         let at = match rows.get(*index) {
             Some(r) if r == row => Some(*index),
-            r => rows.iter().position(|x| x == row).or(r.filter(|r| r.is_fill() == row.is_fill()).map(|_| *index)),
+            _ => rows.iter().position(|x| x == row).or_else(|| edited_in_place().then_some(*index)),
         };
         if let Some(index) = at {
             s.reactivate_appearance_item(index);
@@ -618,9 +621,44 @@ fn step(s: &mut Session, dir: i64) -> Result<Value> {
     ok()
 }
 
+pub(crate) const RESTORED_NEW_ART: &str = "restoredNewArt";
+pub(crate) const RESTORE_NEW_ART_ONLY: &str = "restoreNewArtOnly";
+/// A post-draw restoration replaces the preview pick even when every saved object is gone.
+pub(crate) const CLEAR_MISSING_SELECTION: &str = "clearMissingSelection";
+
+/// Whether a selection command loads paint proxies. A replay step that prepares the selection
+/// for a specialized target leaves the proxies for the target command that follows.
+pub(crate) fn loads_paints(command: &str, params: &Value) -> bool {
+    (command.starts_with("select.") || command == "layer.target") && !(command == "select.set" && params[RESTORE_NEW_ART_ONLY] == true)
+}
+
+/// Keep the surviving IDs of a saved selection. A departing tool leaves the current selection
+/// alone when its saved objects are all gone. Explicit commands still validate every ID.
+fn selection_ids(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
+    if !s.restoring_selection {
+        return checked_ids_param(s, p, "ids", command);
+    }
+    let mut ids = super::ids_param(p, "ids", command)?.ok_or_else(|| bad(command, "missing ids"))?;
+    let doc = &s.doc()?.doc;
+    let first = ids.first().copied();
+    ids.retain(|id| doc.node(*id).is_some());
+    if ids.is_empty()
+        && p[CLEAR_MISSING_SELECTION] != true
+        && let Some(first) = first
+    {
+        return Err(crate::EngineError::NoNode(first));
+    }
+    Ok(ids)
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = checked_ids_param(s, p, "ids", "select.set")?;
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    let ids = selection_ids(s, p, "select.set")?;
+    let new_art = if s.replaying() || s.batch_stash.is_some() { super::ids_param(p, RESTORED_NEW_ART, "select.set")? } else { None };
+    if new_art.is_some() || s.restoring_selection {
+        s.select_recorded_objects(ids, new_art.unwrap_or_default().into_iter().collect(), false, p[CLEAR_MISSING_SELECTION] == true)?;
+    } else {
+        s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    }
     selection_result(s)
 }
 
@@ -641,13 +679,17 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     selection_result(s)
 }
 
+pub(crate) fn has_selectable_type_path(n: &Node) -> bool {
+    n.extras().perspective.is_none() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some())
+}
+
 /// `select.typePath`: the type paths of area type and type on a path outside perspective
 /// ([`Selection::type_paths`]); every target must be editable and selectable within isolation.
 /// Invalid targets leave the selection unchanged. Attaching selected type to perspective ends this mode during pruning.
 fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.typePath";
-    let ids = checked_ids_param(s, p, "ids", C)?;
-    if ids.is_empty() {
+    let mut ids = selection_ids(s, p, C)?;
+    if ids.is_empty() && !(s.restoring_selection && p[CLEAR_MISSING_SELECTION] == true) {
         return Err(bad(C, "`ids` must name at least one object"));
     }
     let mode = match text_param(p, "mode", C)? {
@@ -656,18 +698,48 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         Some("toggle") => "toggle",
         Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
     };
+    let new_art = if mode == "set" && (s.replaying() || s.batch_stash.is_some()) {
+        super::ids_param(p, RESTORED_NEW_ART, C)?.map(|ids| ids.into_iter().collect::<HashSet<_>>())
+    } else {
+        None
+    };
     let st = s.doc()?;
     let d = &st.doc;
     let locks = d.locked_artboards();
-    for id in &ids {
-        let n = d.node(*id).ok_or(super::EngineError::NoNode(*id))?;
-        let has_path = matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some());
-        if !has_path || n.extras().perspective.is_some() {
-            return Err(bad(C, format!("object {} is not area type or type on a path outside perspective", id.0)));
+    let invalid = |id: NodeId| {
+        let Some(n) = d.node(id) else { return Some(super::EngineError::NoNode(id)) };
+        if !has_selectable_type_path(n) {
+            return Some(bad(C, format!("object {} is not area type or type on a path outside perspective", id.0)));
         }
-        if !d.is_editable_with(&locks, *id) || !is_selectable(d, st.isolation, &locks, *id) {
-            return Err(bad(C, format!("object {} is hidden, locked or outside the isolated object", id.0)));
+        let selectable = if let Some(new_art) = &new_art {
+            is_selectable_on_any_artboard(d, st.isolation, id)
+                && !d.layer_object(id).is_some_and(|object| !new_art.contains(&object.id) && locks.overlaps(object))
+        } else {
+            d.is_editable_with(&locks, id) && is_selectable(d, st.isolation, &locks, id)
+        };
+        if !selectable {
+            return Some(bad(C, format!("object {} is hidden, locked or outside the isolated object", id.0)));
         }
+        None
+    };
+    if s.restoring_selection {
+        // A departing tool's restoration leaves the selection alone when no saved frame is eligible.
+        let first_error = ids.iter().copied().find_map(invalid);
+        let requested = !ids.is_empty();
+        ids.retain(|id| invalid(*id).is_none());
+        if requested
+            && ids.is_empty()
+            && p[CLEAR_MISSING_SELECTION] != true
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+    } else if let Some(error) = ids.iter().copied().find_map(invalid) {
+        return Err(error);
+    }
+    if let Some(new_art) = new_art {
+        s.select_recorded_objects(ids, new_art, true, p[CLEAR_MISSING_SELECTION] == true)?;
+        return selection_result(s);
     }
     s.select(|_, sel| {
         let mut picked: Vec<NodeId> = if mode == "set" || !sel.is_type_paths() { vec![] } else { sel.objects.clone() };
@@ -996,6 +1068,20 @@ fn segment_endpoints(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>
     Ok(endpoints)
 }
 
+pub(crate) const RECORDED_SEGMENT_ENDPOINTS: &str = "recordedSegmentEndpoints";
+
+/// The subpath index, start and end anchor indices, and anchor count for each segment.
+pub(crate) fn recorded_segment_endpoints(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>) -> Option<Value> {
+    let path = doc.node(id).and_then(|n| n.path_data())?;
+    let mut endpoints = Vec::with_capacity(refs.len());
+    for &(si, seg) in refs {
+        let sp = path.subpaths.get(si).filter(|sp| seg < sp.segment_count())?;
+        let n = sp.anchors.len();
+        endpoints.push(json!([si, seg, (seg + 1) % n.max(1), n]));
+    }
+    Some(Value::Array(endpoints))
+}
+
 fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.segments";
     let id = checked_id(s, p.get("id").ok_or_else(|| bad(C, "missing id"))?, C)?;
@@ -1006,7 +1092,19 @@ fn segments(s: &mut Session, p: &Value) -> Result<Value> {
         Some("toggle") => "toggle",
         Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
     };
-    let endpoints = segment_endpoints(&s.doc()?.doc, id, &refs, C)?;
+    let st = s.doc()?;
+    if s.restoring_selection && !st.doc.is_editable(id) {
+        return ok();
+    }
+    let endpoints = segment_endpoints(&st.doc, id, &refs, C);
+    if s.restoring_selection
+        && (p.get(RECORDED_SEGMENT_ENDPOINTS).is_some_and(|recorded| recorded_segment_endpoints(&st.doc, id, &refs).as_ref() != Some(recorded))
+            || !endpoints.as_ref().is_ok_and(|endpoints| st.selection.anchors.get(&id).is_some_and(|anchors| endpoints.is_subset(anchors))))
+    {
+        s.select(|_, sel| sel.remove(id))?;
+        return Ok(json!({"skipped": true, "reason": "recorded segment no longer matches the path or its selected anchors"}));
+    }
+    let endpoints = endpoints?;
     s.select(|d, sel| {
         if mode == "set" {
             sel.clear();
@@ -1079,6 +1177,9 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         Some("toggle") => "toggle",
         Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
     };
+    if s.restoring_selection && !s.doc()?.doc.is_editable(id) {
+        return ok();
+    }
     s.select(|d, sel| {
         if mode == "set" {
             sel.clear();
@@ -1121,30 +1222,43 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
 fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchorsMany";
     let raw = p.get("items").and_then(Value::as_array).ok_or_else(|| bad(C, "`items` must be an array of {id, anchors}"))?;
-    let items: Vec<(NodeId, BTreeSet<(usize, usize)>)> = raw
+    let mut items: Vec<(NodeId, BTreeSet<(usize, usize)>)> = raw
         .iter()
         .map(|it| {
-            let id = checked_id(s, it.get("id").ok_or_else(|| bad(C, "each item needs an id"))?, C)?;
+            let id = it.get("id").ok_or_else(|| bad(C, "each item needs an id"))?;
+            let id = if s.restoring_selection {
+                id.as_u64().map(NodeId).ok_or_else(|| bad(C, format!("invalid object id {id}: expected a non-negative integer")))?
+            } else {
+                checked_id(s, id, C)?
+            };
             let refs = checked_refs(it.get("anchors"), C)?;
             Ok((id, refs.into_iter().collect()))
         })
         .collect::<Result<_>>()?;
     // `add: true` is the older spelling of mode add.
     let mode = match str_param(p, "mode") {
-        Some(m @ ("set" | "add" | "toggle" | "subtract")) => m,
+        Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
         Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
         None if bool_or(p, "add", false) => "add",
         None => "set",
     };
+    if s.restoring_selection {
+        let doc = &s.doc()?.doc;
+        let editable = doc.editable();
+        items.retain(|(id, _)| editable(*id) && doc.node(*id).is_some_and(|node| !node.is_ruler_guide()));
+    }
     let open = switch_or(p, "openGroups", true, C)? && matches!(mode, "toggle" | "subtract");
     let guides_locked = s.menu.guides_locked;
+    // A recorded point pick on an object that is no longer a path is dropped, so playback does not
+    // leave the whole object selected in its place.
+    let drop_non_paths = s.restoring_selection && mode == "replace";
     s.select(|d, sel| {
         if open {
             let parts: Vec<NodeId> =
                 items.iter().filter(|(id, refs)| !locked_guide_path(d, *id, guides_locked) && names_part(d, *id, refs)).map(|(id, _)| *id).collect();
             open_groups(d, sel, &parts);
         }
-        select_anchor_items(d, sel, items, mode);
+        select_anchor_items(d, sel, items, mode, drop_non_paths);
     })?;
     ok()
 }
@@ -1179,7 +1293,9 @@ fn names_part(d: &Document, id: NodeId, refs: &BTreeSet<AnchorRef>) -> bool {
 /// `select.anchorsMany`'s change to `sel`: each item in order, with the selected objects kept in a
 /// [`Members`] map while the items run, so that an item's membership check and change don't go
 /// through `sel.objects`.
-fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str) {
+/// With `drop_non_paths`, replace mode deselects a listed object that is not a path instead of
+/// leaving it selected.
+fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
     if mode == "set" {
         sel.clear();
     }
@@ -1191,6 +1307,22 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
         let all: BTreeSet<AnchorRef> =
             d.node(id).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, i, _)| (s, i)).collect()).unwrap_or_default();
+        if mode == "replace" {
+            // Only paths take point picks here; other listed objects keep their selection unless
+            // playback drops them.
+            let is_path = d.node(id).and_then(|n| n.path_data()).is_some();
+            if !is_path && drop_non_paths && members.contains(id) {
+                members.remove(sel, id);
+            } else if is_path && members.contains(id) {
+                let picked: BTreeSet<_> = refs.intersection(&all).copied().collect();
+                if picked.is_empty() {
+                    members.remove(sel, id);
+                } else {
+                    sel.anchors.insert(id, picked);
+                }
+            }
+            continue;
+        }
         // An object without anchors changes selection as a whole.
         if all.is_empty() {
             match mode {
@@ -1535,7 +1667,6 @@ pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Do
 pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Vec<NodeId>) -> Result<()> {
     let st = s.doc()?;
     let sel = &st.selection;
-    // The active row as Select Same reads it: at its index in the reference object's own stack.
     let refn = same_reference(st, cmd).ok().map(|(n, _)| n);
     let last = LastSelectionCommand {
         command: cmd.to_string(),
@@ -1545,7 +1676,10 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
         undone_target: None,
         type_paths: sel.is_type_paths(),
         reference: refn.map(|n| n.id),
-        appearance_item: s.appearance_item().and_then(|i| Some((i, refn?.appearance.items.get(i)?.clone()))),
+        // Save the active row's index with the object whose stack it indexes and the whole stack.
+        appearance_item: s
+            .appearance_item()
+            .and_then(|i| refn.and(indexed_rows(s)).filter(|(_, rows)| i < rows.len()).map(|(owner, rows)| (i, owner, rows.to_vec()))),
     };
     s.select(|_, sel| sel.set(ids))?;
     let st = s.doc_mut()?;
@@ -1555,6 +1689,20 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
     }
     st.last_selection_cmd = Some(last);
     Ok(())
+}
+
+/// The stack the active Appearance row indexes ([`Session::appearance_item`]): the stack the panel
+/// lists for the first subject, or that type path's own stack while type paths are selected, with
+/// the object that holds it.
+fn indexed_rows(s: &Session) -> Option<(NodeId, &[vectorcraft_doc::AppearanceItem])> {
+    let type_paths = s.active()?.selection.is_type_paths();
+    let n = s.first_appearance_subject()?;
+    let rows = match &n.kind {
+        NodeKind::Text(t) if type_paths => &t.type_path_paint.as_deref()?.items,
+        _ if type_paths => return None,
+        _ => &n.appearance.items,
+    };
+    Some((n.id, rows))
 }
 
 /// The objects [`walk_selectable`] visits that `f` accepts, in paint order, not looking inside
@@ -1618,10 +1766,15 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     // Inside an isolated compound path, a given row is the member's own.
     let own_stack = members && (explicit.is_some() || item.is_none());
     let listed = if own_stack { refn } else { s.appearance_subject(refn.id).unwrap_or(refn) };
-    let row = item.and_then(|i| match &listed.kind {
-        NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
-        _ => listed.appearance.items.get(i),
-    });
+    // For a targeted layer or object, the active row indexes the target's own stack, which the panel
+    // lists, rather than its first selected object's.
+    let row = match (explicit, item) {
+        (None, Some(i)) if st.selection.target.is_some() => indexed_rows(s).and_then(|(_, rows)| rows.get(i)),
+        _ => item.and_then(|i| match &listed.kind {
+            NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
+            _ => listed.appearance.items.get(i),
+        }),
+    };
     let ap = if members { &refn.appearance } else { &listed.appearance };
     let attr = match (row, ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),

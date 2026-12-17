@@ -13,6 +13,17 @@ pub type AnchorRef = (usize, usize);
 /// (subpath index, segment index) inside a path.
 pub type SegmentRef = (usize, usize);
 
+/// The endpoint the Pen picked automatically while drawing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PenEndpoint(pub Option<(NodeId, AnchorRef)>);
+
+/// Endpoint provenance leaves selection equality based on the picks.
+impl PartialEq for PenEndpoint {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// The most objects [`Selection::add_all`] adds by looking for each one in the selected objects.
 const FEW_TO_ADD: usize = 8;
 
@@ -24,6 +35,9 @@ pub struct Selection {
     /// `objects` with no entry here is fully selected; `segments` distinguishes segment picks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    /// The endpoint selected by the Pen when it appended an anchor.
+    #[serde(skip)]
+    pub pen_endpoint: PenEndpoint,
     /// Explicitly selected segments. Their endpoints in `anchors` move with them (the arrow keys
     /// bend a curved one instead), but are not selected anchor points: Delete cuts connections and
     /// their anchor squares stay hollow.
@@ -35,8 +49,8 @@ pub struct Selection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<NodeId>,
     /// The object, group or layer targeted through its target circle in the Layers panel, which
-    /// appearance, transparency and opacity-mask commands then act on (a targeted layer has its
-    /// art selected). Any other selection change clears it.
+    /// appearance, transparency and opacity-mask commands then act on. Targeting a layer normally
+    /// selects its art. A restored target can coexist with a separately restored selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<NodeId>,
     /// Slices selected with the Slice Selection tool: user slice ids and the ids of objects whose
@@ -111,6 +125,7 @@ impl Selection {
     pub fn clear(&mut self) {
         self.objects.clear();
         self.anchors.clear();
+        self.pen_endpoint.0 = None;
         self.segments.clear();
         self.key = None;
         self.target = None;
@@ -193,6 +208,9 @@ impl Selection {
     pub fn select_path_whole(&mut self, id: NodeId) {
         self.anchors.remove(&id);
         self.segments.remove(&id);
+        if self.pen_endpoint.0.is_some_and(|(path, _)| path == id) {
+            self.pen_endpoint.0 = None;
+        }
         self.renumber_key_anchor(id, |_| None);
     }
     /// Point a key anchor on path `id` at `to` of its (subpath, anchor): where the same point is
@@ -512,6 +530,9 @@ impl Selection {
             self.type_paths.clear();
         }
         self.anchors.retain(|id, _| found.contains_key(id));
+        if self.pen_endpoint.0.is_some_and(|(id, anchor)| !self.anchors.get(&id).is_some_and(|refs| refs.contains(&anchor))) {
+            self.pen_endpoint.0 = None;
+        }
         self.segments.retain(|id, refs| {
             let Some(path) = found.get(id).and_then(|p| doc.node_at(p)).and_then(|n| n.path_data()) else { return false };
             refs.retain(|&(si, seg)| path.subpaths.get(si).is_some_and(|sp| seg < sp.segment_count()));

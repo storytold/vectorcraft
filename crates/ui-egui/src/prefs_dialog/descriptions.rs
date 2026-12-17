@@ -74,6 +74,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Tap a key to run its usual shortcut. Hold it past the delay to run the action assigned in Edit › Keyboard Shortcuts once. A Hold assignment takes priority over temporarily switching tools.",
     ),
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
+    (
+        "selectNewlyDrawnObjects",
+        "Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.",
+    ),
     ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),
@@ -266,6 +270,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("transformToolsGuides", "Shows the size or angle next to the pointer while you scale, rotate, shear or reflect art."),
     ("constructionGuides", "While you draw, points snap to lines at the chosen Angles through the point the segment or shape starts from."),
     ("constructionAngles", "The set of angles the construction guides follow while Construction Guides is on."),
+    (
+        "typePathAngleTicks",
+        "While you drag a bracket of type on a circle or an ellipse, shows a tick every 5 degrees around it and snaps the bracket to a nearby tick.",
+    ),
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),

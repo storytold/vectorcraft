@@ -1083,7 +1083,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.quickActions.add",
         "Add to Quick Actions",
         "",
-        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions leaves out, by the id toolbar.addCommand takes for it; the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, `select.globalEdit` (even when the Global Edit control is hidden), a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and leaves the Quick Actions arrangement unchanged → {kind, changed, actions: [{command, label}]}",
+        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions leaves out, by the id toolbar.addCommand takes for it, or a tool of the Tools submenu of Add to Quick Actions as `tool:` and its id (tool:pen; tool.select with a tool param names the same button), whose button chooses the tool; the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command or tool, one the Quick Actions or the Image Trace button show already, `select.globalEdit` (even when the Global Edit control is hidden), a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and leaves the Quick Actions arrangement unchanged → {kind, changed, actions: [{command, label}]}",
     ),
     (
         "ui.quickActions.remove",
@@ -1107,7 +1107,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.quickActions.list",
         "List Quick Actions",
         "",
-        "{} the Properties panel's Quick Actions for the selection and what its More Quick Actions menu lists: the default Quick Actions the selection offers that were removed, then every Object menu item, and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar, each command once (the Type menu's font lists and installed plug-ins' commands are left out); the Image Trace button of one image and the Embed and Unembed… buttons of several images stand before the Quick Actions, and the Global Edit controls stand after them. These fixed controls are left out of actions; nothing selected is an error → {kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]} (`addable` false for a command shown already or run by the Image Trace button a selected image shows, a default Quick Action this selection does not offer, or any command while the kind holds 64)",
+        "{} the Properties panel's Quick Actions for the selection and what its More Quick Actions menu lists: the default Quick Actions the selection offers that were removed, then every Object menu item, and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar, each command once (the Type menu's font lists and installed plug-ins' commands are left out); the Image Trace button of one image and the Embed and Unembed… buttons of several images stand before the Quick Actions, and the Global Edit controls stand after them. These fixed controls are left out of actions; nothing selected is an error → {kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}], tools: [{command, label, shown, addable}]} (tools: every tool of the Tools submenu of Add to Quick Actions, by its tool: id; `addable` false for a command or tool shown already or run by the Image Trace button a selected image shows, a default Quick Action this selection does not offer, or any command while the kind holds 64)",
     ),
     (
         "ui.recolorDialog",
@@ -1233,7 +1233,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.colorPicker",
         "Color Picker…",
         "",
-        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: hex or color, channel, webOnly, swatches); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. Artboard preview and OK require the opening document to be active",
+        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. Artboard preview and OK require the opening document to be active",
     ),
     (
         "ui.sampleScreenColor",
@@ -2131,7 +2131,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} → {printers: [{name, default}] (the system's printers), service (printing is available; else Print saves a PDF), setup (print.printerSetup can open the printer settings)}",
     ),
-    ("print.printerSetup", "Printer Setup…", "", "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop)"),
+    (
+        "print.printerSetup",
+        "Printer Setup…",
+        "",
+        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs)",
+    ),
     (
         "ui.printPresetsDialog",
         "Print Presets…",

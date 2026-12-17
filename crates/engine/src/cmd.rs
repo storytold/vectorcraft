@@ -32,7 +32,7 @@ mod docmenu;
 pub(crate) mod docsetup;
 mod draw2;
 mod edit;
-mod effectcmd;
+pub(crate) mod effectcmd;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
@@ -107,6 +107,7 @@ mod stroke;
 mod style;
 pub use style::styled_node;
 pub mod stylelib;
+mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
 mod swatch;
@@ -457,6 +458,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
         v.extend(svgfilter::specs());
+        v.extend(svg_source::specs());
         v.extend(newart::specs());
         v.extend(colortheme::specs());
         v.extend(fileio::pdf::specs());
@@ -518,6 +520,9 @@ pub(crate) fn index_by_id(specs: &[CommandSpec]) -> std::collections::HashMap<&'
 pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<Value> {
     if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
+    }
+    if crate::DRAWS_NEW_ART.contains(&spec.id) {
+        return create::unselected_if_asked(s, p, spec.id, |s| (spec.run)(s, p));
     }
     if matches!(spec.id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
         return paint::object_only(s, p, spec.id, |s| (spec.run)(s, p));

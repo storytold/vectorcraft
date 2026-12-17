@@ -251,7 +251,11 @@ fn command(app: &VectorcraftApp, open: &Open, fields: &Map<String, Value>) -> Op
     for key in ["raysOn", "ringsOn"] {
         tool.set_option(key, &json!(on(fields, key)));
     }
-    let params = flare_params(&tool.options(), at);
+    let mut params = flare_params(&tool.options(), at);
+    // Preferences › Selection & Anchor Display › Select Newly Drawn Objects off: the flare is drawn unselected.
+    if !app.session.prefs.select_newly_drawn_objects {
+        params["select"] = json!(false);
+    }
     Some(vectorcraft_engine::perspective_click(&app.session, "shape.flare", &params, at).unwrap_or_else(|| ("shape.flare".into(), params)))
 }
 
@@ -483,6 +487,25 @@ mod tests {
         press_ok(&mut app);
         let parts = flare_parts(&app);
         assert_eq!(parts.iter().filter(|p| *p == "Ring").count(), 3, "{parts:?}");
+    }
+
+    /// With Select Newly Drawn Objects off, the flare a click's dialog draws is left unselected and
+    /// the selection from before stays; on, the flare is selected.
+    #[test]
+    fn a_click_flare_follows_select_newly_drawn_objects() {
+        for select_new in [true, false] {
+            let mut app = app();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            let seed = app.session.doc().unwrap().selection.objects.clone();
+            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
+            crate::dialogs::open_tool_dialog(&mut app, "flare", json!({"x": 300, "y": 300}));
+            press_ok(&mut app);
+            let doc = &app.session.doc().unwrap().doc;
+            let flare = doc.layers[0].children().unwrap().last().map(|n| n.id).unwrap();
+            assert_eq!(doc.node(flare).and_then(|n| n.name.as_deref()), Some("Flare"));
+            let expected = if select_new { vec![flare] } else { seed };
+            assert_eq!(app.session.doc().unwrap().selection.objects, expected, "select new {select_new}");
+        }
     }
 
     #[test]

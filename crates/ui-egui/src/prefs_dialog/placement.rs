@@ -107,6 +107,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
+                    "selectNewlyDrawnObjects",
                     "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
@@ -168,7 +169,15 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("", &["__smartGuides"]),
             section(
                 "Guides",
-                &["alignmentGuides", "transformToolsGuides", "spacingGuides", "distanceGuides", "constructionGuides", "constructionAngles"],
+                &[
+                    "alignmentGuides",
+                    "transformToolsGuides",
+                    "spacingGuides",
+                    "distanceGuides",
+                    "constructionGuides",
+                    "constructionAngles",
+                    "typePathAngleTicks",
+                ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
             section(
