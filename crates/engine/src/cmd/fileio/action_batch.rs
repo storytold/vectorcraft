@@ -57,15 +57,44 @@ impl Default for Capture {
 #[cfg(not(target_arch = "wasm32"))]
 impl Capture {
     fn charge(&mut self, bytes: usize) -> Result<()> {
-        self.remaining = self.remaining.and_then(|remaining| remaining.checked_sub(bytes));
-        if self.remaining.is_none() {
-            return Err(EngineError::Other(format!(
-                "action.batch replay capture exceeds the {} MiB limit. Source edits or files may already have changed",
-                Journal::MAX_BYTES >> 20
-            )));
-        }
-        Ok(())
+        charge(&mut self.remaining, bytes)
     }
+}
+
+/// Takes `bytes` from the replay capture's `remaining` estimate, or fails and leaves it `None`
+/// (a fatal overflow) when it holds less.
+fn charge(remaining: &mut Option<usize>, bytes: usize) -> Result<()> {
+    *remaining = remaining.and_then(|remaining| remaining.checked_sub(bytes));
+    if remaining.is_none() {
+        return Err(crate::EngineError::Other(format!(
+            "action.batch replay capture exceeds the {} MiB limit. Source edits or files may already have changed",
+            crate::journal::Journal::MAX_BYTES >> 20
+        )));
+    }
+    Ok(())
+}
+
+/// Keeps what a step of an action batch pass resolved beyond its `requested` params, leaving out
+/// the `path` and `folder` that Override Save and Export rewrite. Each value, and the step's key
+/// when it keeps any, is charged to the pass's replay capture before it is kept, so a source whose
+/// steps resolve large values stops at the step that passes the limit.
+pub(super) fn keep_step_note(kept: &mut crate::BatchInputNotes, requested: Option<&Value>, noted: &Value) -> Result<()> {
+    let mut step = serde_json::Map::new();
+    if let Value::Object(noted) = noted {
+        for (key, value) in noted {
+            if matches!(key.as_str(), "path" | "folder") || requested.and_then(|p| p.get(key.as_str())) == Some(value) {
+                continue;
+            }
+            if step.is_empty() {
+                // The step's key is its place in the action, below 256: at most three digits.
+                charge(&mut kept.remaining, crate::journal::json_member_overhead(3))?;
+            }
+            charge(&mut kept.remaining, crate::journal::json_member_overhead(key.len()) + crate::journal::json_heap_bytes(value))?;
+            step.insert(key.clone(), value.clone());
+        }
+    }
+    kept.notes.push(if step.is_empty() { Value::Null } else { Value::Object(step) });
+    Ok(())
 }
 
 /// Shared Batch options for one run.
@@ -140,6 +169,11 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut captured = Capture::default();
     captured.charge(json_member_overhead(RESOLVED_STEPS.len()))?;
+    // The journal entry also keeps the rows the params give: [`Session::noted`] merges them over
+    // the new ones, so a replay that adds sources holds both.
+    if let Some(given) = p.get(RESOLVED_STEPS).filter(|rows| !rows.is_null()) {
+        captured.charge(json_heap_bytes(given))?;
+    }
     let captured = std::cell::RefCell::new(captured);
     let run = Run {
         label: &label,
@@ -438,10 +472,32 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], mut commands: Ve
             }
         }
     }
-    let outer = s.batch_input_notes.replace((s.depth + 1, Vec::new()));
+    // A replayed source's recorded row wins over a new one when the entry merges them, and was
+    // charged when the batch started, so its pass keeps no notes. Any other pass charges its
+    // source's key now and each step's values and key as the step runs ([`keep_step_note`]).
+    let replayed = run.resolved.and_then(|rows| rows.get(source)).is_some_and(|row| !row.is_null());
+    let before = run.captured.borrow().remaining;
+    let outer = if replayed {
+        s.batch_input_notes.take()
+    } else {
+        run.captured.borrow_mut().charge(json_member_overhead(source.len()))?;
+        let remaining = run.captured.borrow().remaining;
+        s.batch_input_notes.replace(crate::BatchInputNotes { depth: s.depth + 1, notes: Vec::new(), remaining })
+    };
     let result = s.execute("command.batch", &json!({"label": run.label, "commands": commands, "requireSavePath": true}));
-    let notes = s.batch_input_notes.take().map(|(_, notes)| notes).unwrap_or_default();
+    let kept = s.batch_input_notes.take();
     s.batch_input_notes = outer;
+    let notes = match kept {
+        Some(kept) => {
+            run.captured.borrow_mut().remaining = kept.remaining;
+            kept.notes
+        }
+        None => Vec::new(),
+    };
+    // A failed pass publishes no notes, so its estimate is given back unless it passed the limit.
+    if result.is_err() && run.captured.borrow().remaining.is_some() {
+        run.captured.borrow_mut().remaining = before;
+    }
     let result = result.map_err(|e| {
         let text = e.to_string();
         let Some((n, id, reason)) = batch_step_failure(&text) else { return e };
@@ -451,27 +507,14 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], mut commands: Ve
             _ => e,
         }
     })?;
+    if replayed {
+        return Ok(result);
+    }
     let mut captured = run.captured.borrow_mut();
-    captured.charge(json_member_overhead(source.len()))?;
     let mut recorded = serde_json::Map::new();
-    for ((command, note), place) in commands.iter().zip(notes).zip(places) {
-        let Value::Object(note) = note else { continue };
-        let before = command.get("params");
-        let mut additions = note
-            .into_iter()
-            .filter(|(key, value)| !matches!(key.as_str(), "path" | "folder") && before.and_then(|p| p.get(key.as_str())) != Some(value))
-            .peekable();
-        if additions.peek().is_none() {
-            continue;
-        }
-        let place = place.to_string();
-        captured.charge(json_member_overhead(place.capacity()))?;
-        let mut step = serde_json::Map::new();
-        for (key, value) in additions {
-            captured.charge(json_member_overhead(key.capacity()) + json_heap_bytes(&value))?;
-            step.insert(key, value);
-        }
-        recorded.insert(place, Value::Object(step));
+    for (note, place) in notes.into_iter().zip(places) {
+        let Value::Object(step) = note else { continue };
+        recorded.insert(place.to_string(), Value::Object(step));
     }
     // A failed child batch publishes no partial notes. A later destination failure does not
     // undo successful child execution, whose per-source values still belong to its journal.
@@ -523,29 +566,20 @@ fn process_one_file(
     Ok(json!({"path": path, "result": batch}))
 }
 
-/// The key under which each data set's resolved values are kept, in the order of `names`: the first
-/// data set with a name is keyed by its name, and each later one with that name by `<name>#2`,
-/// `<name>#3`… skipping any key that is a data set's name, so every pass replays its own values.
+/// The key under which each data set's resolved values are kept, in the order of `names`: the name
+/// with each `#` doubled, and for each later data set with the same name, `#2`, `#3`… added. A key
+/// with a single `#` before its last digits names a repeat, so a data set literally named `Same#2`
+/// (keyed `Same##2`) never gets the values of the second data set named `Same`, in any document.
 #[cfg(not(target_arch = "wasm32"))]
 fn capture_keys(names: &[String]) -> Vec<String> {
-    let all: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    let mut used = std::collections::HashSet::new();
-    // The next suffix to try for each name, so each candidate key is made once.
-    let mut next: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     names
         .iter()
         .map(|name| {
-            if used.insert(name.clone()) {
-                return name.clone();
-            }
-            let n = next.entry(name.as_str()).or_insert(2);
-            loop {
-                let key = format!("{name}#{n}");
-                *n += 1;
-                if !all.contains(key.as_str()) && used.insert(key.clone()) {
-                    return key;
-                }
-            }
+            let key = name.replace('#', "##");
+            let n = seen.entry(name.as_str()).or_insert(0);
+            *n += 1;
+            if *n == 1 { key } else { format!("{key}#{n}") }
         })
         .collect()
 }
@@ -1729,9 +1763,17 @@ mod tests {
     }
 
     #[test]
-    fn capture_keys_keep_unique_names_and_skip_keys_that_name_a_data_set() {
+    fn capture_keys_keep_unique_names_and_number_repeats() {
         let names: Vec<String> = ["A", "B", "A", "A#2", "A"].iter().map(|n| n.to_string()).collect();
-        assert_eq!(capture_keys(&names), ["A", "B", "A#3", "A#2", "A#4"]);
+        assert_eq!(capture_keys(&names), ["A", "B", "A#2", "A##2", "A#3"]);
+    }
+
+    #[test]
+    fn capture_keys_of_a_repeat_never_match_a_data_set_named_like_it_in_another_document() {
+        let repeated: Vec<String> = ["Same", "Same"].iter().map(|n| n.to_string()).collect();
+        let literal: Vec<String> = ["Same", "Same#2"].iter().map(|n| n.to_string()).collect();
+        let (repeated, literal) = (capture_keys(&repeated), capture_keys(&literal));
+        assert_ne!(repeated[1], literal[1], "the second `Same` pass and a data set named `Same#2` keep their own values");
     }
 
     #[test]
@@ -1813,6 +1855,56 @@ mod tests {
         assert!(std::path::Path::new(path).ends_with("b.svg"), "the third source must never run: {path}");
         assert!(s.journal.since(before).iter().all(|(id, _)| id != "action.batch"), "no incomplete outer replay is journaled");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Adds a library graphic made from a new ellipse → a `library.use` step that places it, whose
+    /// recorded data the batch keeps for replay.
+    fn graphic_step(s: &mut Session) -> Value {
+        let shape = s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+        s.execute("select.set", &json!({"ids": [shape["id"]]})).unwrap();
+        let graphic = s.execute("library.add", &json!({"kind": "graphic"})).unwrap();
+        json!({"command": "library.use", "params": {"kind": "graphic", "library": graphic["library"], "item": graphic["id"]}})
+    }
+
+    fn last_batch_entry(s: &Session) -> Value {
+        s.journal.iter().rev().find(|(id, _)| id == "action.batch").expect("the batch is journaled").1.clone()
+    }
+
+    #[test]
+    fn a_source_stops_at_the_step_whose_capture_passes_the_limit() {
+        let mut s = with_data_sets(&["First"]);
+        let place = graphic_step(&mut s);
+        let single = s.execute("action.batch", &json!({"source": "datasets", "commands": [place]})).unwrap();
+        assert_eq!(single["failed"], 0);
+        let step = json_heap_bytes(&last_batch_entry(&s)[RESOLVED_STEPS]["First"]["0"]);
+        assert!(step > 0, "the step keeps the graphic's data");
+        // The limit holds one step's values and half of another's.
+        let limit = json_member_overhead(RESOLVED_STEPS.len()) + step + step / 2;
+        s.prefs.ease_arc_ends = false;
+        let commands = json!([place, place, {"command": "prefs.set", "params": {"key": "easeArcEnds", "value": true}}]);
+        let saved_limit = CAPTURE_LIMIT.replace(limit);
+        let result = s.execute("action.batch", &json!({"source": "datasets", "commands": commands}));
+        CAPTURE_LIMIT.set(saved_limit);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("replay capture exceeds"), "{err}");
+        assert!(!s.prefs.ease_arc_ends, "the step after the one that passed the limit never runs");
+    }
+
+    #[test]
+    fn a_replay_that_adds_sources_counts_the_recorded_rows_too() {
+        let mut s = with_data_sets(&["First"]);
+        let place = graphic_step(&mut s);
+        let single = s.execute("action.batch", &json!({"source": "datasets", "commands": [place]})).unwrap();
+        assert_eq!(single["failed"], 0);
+        let entry = last_batch_entry(&s);
+        let recorded = json_member_overhead(RESOLVED_STEPS.len()) + json_heap_bytes(&entry[RESOLVED_STEPS]);
+        s.execute("dataset.new", &json!({"name": "Second"})).unwrap();
+        // The recorded rows fit, and so do the new data set's, but not both in one entry.
+        let saved_limit = CAPTURE_LIMIT.replace(recorded + recorded / 2);
+        let result = s.replay("action.batch", &entry);
+        CAPTURE_LIMIT.set(saved_limit);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("replay capture exceeds"), "{err}");
     }
 
     #[test]

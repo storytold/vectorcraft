@@ -347,10 +347,10 @@ fn run_steps(
         };
         // Capture requested steps before restored-selection prefixes are inserted or unchanged
         // SVG edits are omitted. Nested shape trails have a different depth and keep their notes.
-        if let Some((depth, notes)) = &mut s.batch_input_notes
-            && *depth == s.depth
+        if let Some(kept) = &mut s.batch_input_notes
+            && kept.depth == s.depth
         {
-            notes.push(noted.clone());
+            super::action_batch::keep_step_note(kept, c.get("params"), &noted)?;
         }
         if keep_paints {
             // The enclosing batch inherits after its last step, so use the restored source.
