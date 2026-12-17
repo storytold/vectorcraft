@@ -40,8 +40,9 @@ use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
 
-use crate::bbox::{Handle, move_delta, rotate_for_drag, scale_for_drag};
+use crate::bbox::{Handle, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::corners::{self, CornerDrag};
+use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{DrawSnap, Leave, PointSnap, TangentLine, square};
 use crate::pie::{self, PieDrag};
 use crate::select::{MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, rotate_zone, screen_offset, shown_box};
@@ -403,8 +404,9 @@ impl ShapeTool {
             }
             (PointerKind::Drag, SelectionDrag::Rotate { center, start, last }) => {
                 *last = Some((ev.pos, ev.mods.alt));
-                let (a, deg) = rotate_for_drag(*center, *start, ev.pos, ev.mods.shift);
+                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, ev.mods.shift, TickSnap::rotation(cx));
                 self.measure = cx.transform_tools_guides.then(|| (ev.pos, format!("{:.1}°", -deg)));
+                self.guides = rotation_ticks(cx, *center, *start, ev.pos);
                 // Alt rotates a copy and leaves the original, as the Selection tool's rotation does.
                 let mut params = json!({"matrix": matrix_json(a), "copy": ev.mods.alt});
                 if ev.mods.alt {
@@ -421,7 +423,8 @@ impl ShapeTool {
                 let (a, guides) = snap.snap_scale(cx, bx, *handle, a, m.shift, m.alt);
                 self.guides = guides;
                 let nr = a.transform_rect_bbox(bx.rect);
-                self.measure = cx.transform_tools_guides.then(|| (ev.pos, cx.size_label(nr.width(), nr.height())));
+                let (w, h) = bx.shown_size(nr);
+                self.measure = cx.transform_tools_guides.then(|| (ev.pos, cx.size_label(w, h)));
                 let [sx, _, _, sy, _, _] = a.as_coeffs();
                 let (cmd, mut params) = if !ev.backquote && cx.preview_bounds && sx > 0.0 && sy > 0.0 {
                     let reference = if m.alt { 4 } else { handle.opposite().reference() };
@@ -643,11 +646,19 @@ fn draws_something(cmd: &str, params: &Value) -> bool {
 /// axes (`None` for the page's own: 0° or a whole turn, where the box is on the page exactly).
 /// The drawn shape and its size label both come from it.
 pub(crate) fn turned_box(start: Point, p: Point, m: Mods, base: f64) -> (Rect, Option<Affine>) {
+    let ((a, b), axes) = turned_ends(start, p, m, base);
+    (Rect::from_points(a, b), axes)
+}
+
+/// The ends of the diagonal a drag from `start` to `p` draws ([`drag_ends`]), in the page axes
+/// turned by Constrain Angle `base`, and the axes (`None` for the page's own). [`turned_box`] is
+/// the box with these ends as its corners.
+pub(crate) fn turned_ends(start: Point, p: Point, m: Mods, base: f64) -> ((Point, Point), Option<Affine>) {
     match craft_geom::constrain_axes(base) {
-        None => (drag_rect(start, p, m), None),
+        None => (drag_ends(start, p, m), None),
         Some(axes) => {
             let back = axes.inverse();
-            (drag_rect(back * start, back * p, m), Some(axes))
+            (drag_ends(back * start, back * p, m), Some(axes))
         }
     }
 }
@@ -678,8 +689,16 @@ pub(crate) fn space_moves(start: &mut Point, last: &mut Point, ev: &PointerEvent
 /// The rectangle a drag from `start` to `p` draws: Shift makes it a square, Alt draws it from its
 /// centre.
 pub(crate) fn drag_rect(start: Point, p: Point, m: Mods) -> Rect {
+    let (a, b) = drag_ends(start, p, m);
+    Rect::from_points(a, b)
+}
+
+/// The ends of the diagonal a drag from `start` to `p` draws, in the drag's direction: the second
+/// end is the pointer (on the square's corner on the pointer's side with Shift), and the first is
+/// `start`, or with Alt the point opposite the second across `start`.
+pub(crate) fn drag_ends(start: Point, p: Point, m: Mods) -> (Point, Point) {
     let d = if m.shift { square(p - start) } else { p - start };
-    if m.alt { Rect::from_points(start - d, start + d) } else { Rect::from_points(start, start + d) }
+    (if m.alt { start - d } else { start }, start + d)
 }
 
 impl Tool for ShapeTool {
@@ -1005,6 +1024,32 @@ impl Tool for ShapeTool {
         // A line on a common tangent shows that snap's guides, and its length and angle.
         let tangent = self.tangent_line.line().filter(|_| self.start.is_some());
         let mut o = if tangent.is_some() { self.tangent_line.guides(cx) } else { self.snap.guides().to_vec() };
+        if let Some(start) = self.start.filter(|_| self.began && self.mods.shift)
+            && o.iter().any(|overlay| matches!(overlay, Overlay::GridSnapGuide { .. }))
+        {
+            match self.id {
+                "polygon" | "star" => {
+                    // Shift fixes the orientation independently of the snapped radius.
+                    let axes = craft_geom::constrain_axes(cx.constrain_angle).unwrap_or(Affine::IDENTITY);
+                    let radius = start.distance(self.last).max(0.01);
+                    let vertex = start + (axes * Point::new(0.0, -radius)).to_vec2();
+                    o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+                    o.extend(crate::guides::grid_snap_guides(cx, [vertex]));
+                }
+                "rectangle" | "roundedRectangle" | "ellipse" => {
+                    // Shift squares the box in the drawing axes, potentially moving its corner
+                    // off the gridline reached by the cursor.
+                    let (r, axes) = turned_box(start, self.last, self.mods, cx.constrain_angle);
+                    let axes = axes.unwrap_or(Affine::IDENTITY);
+                    let inverse = axes.inverse();
+                    let d = inverse * self.last - inverse * start;
+                    let corner = axes * Point::new(if d.x < 0.0 { r.x0 } else { r.x1 }, if d.y < 0.0 { r.y0 } else { r.y1 });
+                    o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+                    o.extend(crate::guides::grid_snap_guides(cx, [corner]));
+                }
+                _ => {}
+            }
+        }
         if self.id == "lineSegment"
             && self.began
             && tangent.is_none()

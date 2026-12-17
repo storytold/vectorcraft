@@ -9,9 +9,10 @@
 //! without a password; `null` until it is checked or cleared, when it follows the pages picked: on
 //! for All, off for a range; picking the other of All and Range sets it back to `null`; `linksOn`
 //! is the effective flag, `__linkable` is false for a file `linkPages` does not take, such as one
-//! over its size limit), `cropTo` (when opening, it starts on `trim` for a file with editing data,
-//! else `crop`; OK names the box only when it differs from the box it started on, so a file with
-//! the starting box opens as it does without the dialog), `textAs` (`text` | `outlines`; it starts
+//! over its size limit, and on the web, which can't read a linked page's file again), `cropTo`
+//! (when opening, it starts on `trim` for a file with editing data, else `crop`; OK names the box
+//! only when it differs from the box it started on, so a file with the starting box opens as it
+//! does without the dialog), `textAs` (`text` | `outlines`; it starts
 //! from the `pdfTextAs` preference for a PDF (`__pdf`; Editable for a `.ai` or `.ait` file and for a
 //! PDF that carries an editor's copy of its art or a VectorCraft document, known once the file is
 //! unlocked), or from the `textAs` a place gives (`__textAsGiven`), or, for a PDF, from the
@@ -129,18 +130,19 @@ pub(super) fn render_preview(
     ctx: &egui::Context,
     doc: &vectorcraft_engine::doc::Document,
 ) -> Option<Arc<egui::ColorImage>> {
-    render_page_preview(&mut app.canvas.renderer, ctx.pixels_per_point(), doc)
+    render_page_preview(&mut app.canvas.renderer, ctx.pixels_per_point(), doc, true)
 }
 
 fn render_page_preview(
     renderer: &mut vectorcraft_render::Renderer,
     pixels_per_point: f32,
     doc: &vectorcraft_engine::doc::Document,
+    white: bool,
 ) -> Option<Arc<egui::ColorImage>> {
     let region = doc.artboards.first()?.rect;
     let px = PREVIEW_PX * pixels_per_point as f64;
     let scale = px / region.width().max(region.height()).max(1.0);
-    let img = renderer.render_region_words(doc, region, scale, true);
+    let img = renderer.render_region_words(doc, region, scale, white);
     Some(Arc::new(crate::canvas::color_image_owned(img)))
 }
 
@@ -237,7 +239,7 @@ impl State {
         self.locked = false;
         self.page_count = opened.page_count();
         // Unlocked, a PDF that carries an editor's copy of its art or a VectorCraft document is told
-        // apart: the PDF Text preference does not apply to it, so a choice the preference started
+        // apart: the Import PDF Text As preference does not apply to it, so a choice the preference started
         // goes back to Editable.
         if self.pdf && fileio::carries_copy(&opened) {
             self.pdf = false;
@@ -246,7 +248,8 @@ impl State {
             }
         }
         if self.place.is_none() {
-            let start_crop = opening_crop(Some(&opened));
+            let editor_document = fileio::detect(&self.name, &self.file.bytes).is_some_and(|f| matches!(f.id, "ai" | "ait"));
+            let start_crop = opening_crop(Some(&opened), editor_document);
             if self.crop == self.start_crop {
                 self.crop = start_crop;
             }
@@ -593,10 +596,10 @@ fn pick_pages(ui: &mut egui::Ui, s: &mut State, count: usize, current: usize) {
     }
 }
 
-/// The box Crop To starts on when opening the file `opened`: Trim Box for a file with editing
-/// data, which opens on its trim boxes when no box is named, else Crop Box.
-fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>) -> CropTo {
-    if opened.is_some_and(vectorcraft_pdf::Opened::has_illustrator_data) { CropTo::Trim } else { CropTo::default() }
+/// The box Crop To starts on, using the same default as `document.open`. A file awaiting its
+/// password starts on Crop Box until its editing data can be inspected.
+fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>, editor_document: bool) -> CropTo {
+    opened.map_or_else(CropTo::default, |opened| fileio::LoadOptions::default().page_crop(opened, editor_document))
 }
 
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when the
@@ -621,8 +624,8 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
     if place.is_none() && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
         return false;
     }
-    let crop = if place.is_none() { opening_crop(opened.as_ref().ok()) } else { CropTo::default() };
-    // The PDF Text preference is for PDFs that carry neither an editor's copy of their art nor a
+    let crop = if place.is_none() { opening_crop(opened.as_ref().ok(), format != "pdf") } else { CropTo::default() };
+    // The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
     // VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
     // or are placed without the dialog. An encrypted file is told apart once it is unlocked
     // ([`State::unlock`]).
@@ -651,7 +654,8 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         password: String::new(),
         locked,
         password_only: password_only && place.is_some(),
-        linkable: fileio::pages_can_link(name, bytes),
+        // A linked page is read from its file again, which the web can't do.
+        linkable: fileio::pages_can_link(name, bytes) && !crate::io::is_web(app),
         text_as_given: false,
         text_as_picked: false,
     };
@@ -843,8 +847,14 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
 /// The preview of the page and boxes `s` shows; `None` for a page that can't be read.
 fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> Option<Arc<egui::ColorImage>> {
     let opts = fileio::LoadOptions { crop: s.crop, password: s.password(), text_as: s.preview_text_as(), ..Default::default() };
-    let (doc, _) = fileio::page_document(&s.file.bytes, s.page().saturating_sub(1), &opts).ok()?;
-    render_page_preview(renderer, pixels_per_point, &doc)
+    let page = s.page().saturating_sub(1);
+    let doc = if s.place.is_some() {
+        vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)?
+    } else {
+        fileio::page_document(&s.file.bytes, page, &opts).ok()?.0
+    };
+    let illustrator_place = s.place.is_some() && fileio::detect(&s.name, &s.file.bytes).is_some_and(|format| matches!(format.id, "ai" | "ait"));
+    render_page_preview(renderer, pixels_per_point, &doc, !illustrator_place)
 }
 
 /// The host pump: judges the OK the dialog holds (opening or placing the file; a refusal keeps the dialog open with
@@ -915,5 +925,80 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 dialog.set_preview(revision, image);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn editable_pdf_with_an_unresolved_attachment_starts_on_crop_box() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        let mut bytes = fileio::encode_all(doc, "pdf", &json!({"preserveEditing": true})).unwrap().files.remove(0).1;
+        let attachment = bytes.windows(3).position(|w| w == b"/EF").unwrap();
+        bytes[attachment..attachment + 3].copy_from_slice(b"/XX");
+        let opened = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+        assert!(opened.has_illustrator_data() && opened.has_editing_file() && opened.editing().is_none());
+        assert_eq!(opening_crop(Some(&opened), false), CropTo::Crop);
+    }
+
+    #[test]
+    fn place_previews_the_selected_editable_ai_artboard() {
+        let mut doc = vectorcraft_engine::doc::Document::new(100.0, 100.0);
+        doc.artboards.push(vectorcraft_engine::doc::Artboard {
+            id: 2,
+            name: "Second artboard".into(),
+            rect: craft_geom::Rect::new(150.0, 0.0, 250.0, 100.0),
+            ..doc.artboards[0].clone()
+        });
+        doc.artboards[0].color = Some(vectorcraft_color::Color::rgb8(25, 200, 75));
+        let mut session = Session::new();
+        session.add_document(doc, None);
+        for (x, width, color) in [(20, 60, "#e00000"), (170, 100, "#0000e0")] {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": width, "height": 60})).unwrap();
+            session.execute("paint.setFill", &json!({"color": color})).unwrap();
+        }
+        let doc = &session.active().unwrap().doc;
+        let mut renderer = vectorcraft_render::Renderer::new();
+        for compatible in [false, true] {
+            let bytes = fileio::encode_all(doc, "ai", &json!({"pdfCompatible": compatible})).unwrap().files.remove(0).1;
+            let mut state = State {
+                place: Some(json!({"link": true})),
+                name: "drawing.ai".into(),
+                file: DialogFile::new(bytes),
+                page_count: 2,
+                crop: CropTo::Crop,
+                ..Default::default()
+            };
+            for page in [1, 2] {
+                state.page = page;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the artboard has a preview");
+                let [width, height] = preview.size;
+                let color = preview.pixels[(height / 2) * width + width / 2];
+                let (major, minor) = if page == 1 { (color.r(), color.b()) } else { (color.b(), color.r()) };
+                assert!(major > 180 && minor < 50 && color.g() < 50, "page {page}, compatibility {compatible}: {color:?}");
+                let paper = preview.pixels[5 * width + 5];
+                if page == 1 {
+                    assert!(paper.r() < 80 && paper.g() > 160 && paper.b() < 90, "colored paper, compatibility {compatible}: {paper:?}");
+                } else {
+                    assert_eq!(paper.a(), 0, "unfilled Illustrator paper keeps its alpha, compatibility {compatible}: {paper:?}");
+                }
+            }
+            if compatible {
+                state.place = None;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the compatible artboard has an Open preview");
+                assert_eq!(preview.pixels[5 * preview.size[0] + 5].a(), 255, "Open keeps the opaque preview backdrop");
+            } else {
+                state.crop = CropTo::Bounding;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the art bounds have a preview");
+                let [width, height] = preview.size;
+                assert!(width > height, "the preview uses the drawing's wide bounds, including its overhang: {width} by {height}");
+            }
+        }
     }
 }

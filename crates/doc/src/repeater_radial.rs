@@ -8,6 +8,25 @@ const MAX_GUIDE_POINTS: usize = 16_384;
 const MAX_SUNFLOWER_CANDIDATES: usize = 16 * MAX_GUIDE_POINTS;
 const STEPS_PER_TURN: usize = 64;
 
+/// The work allowance that guide construction and its visitors draw from.
+pub(crate) trait GuideWork {
+    /// The work left.
+    fn left(&self) -> usize;
+    /// Take `amount` from the allowance, or `None` when it has run out.
+    fn charge(&mut self, amount: usize) -> Option<()>;
+}
+
+impl GuideWork for usize {
+    fn left(&self) -> usize {
+        *self
+    }
+
+    fn charge(&mut self, amount: usize) -> Option<()> {
+        *self = self.checked_sub(amount)?;
+        Some(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct RadialExtent {
     pub center: Point,
@@ -52,12 +71,12 @@ pub fn concentric_guides(extent: RadialExtent, spacing: RingSpacing, shift: f64)
 }
 
 /// Visit one closed ring at a time. Each ring's seam advances by `shift` radians.
-pub(crate) fn visit_concentric_guides(
+pub(crate) fn visit_concentric_guides<W: GuideWork>(
     extent: RadialExtent,
     spacing: RingSpacing,
     shift: f64,
-    work: &mut usize,
-    mut visit: impl FnMut(BezPath, &mut usize) -> Option<bool>,
+    work: &mut W,
+    mut visit: impl FnMut(BezPath, &mut W) -> Option<bool>,
 ) -> Option<()> {
     if !extent.is_valid() || !shift.is_finite() {
         return Some(());
@@ -81,7 +100,7 @@ pub(crate) fn visit_concentric_guides(
             continue;
         }
         // A move, four quarter-circle cubics and a close.
-        *work = work.checked_sub(6)?;
+        work.charge(6)?;
         let path = circle_guide(extent.center, radius, rotation + index as f64 * shift);
         if !path.is_finite() {
             return None;
@@ -136,14 +155,14 @@ pub fn spiral_guide(extent: RadialExtent, spec: SpiralSpec, outline: &[Point]) -
     checked_spiral_guide(extent, spec, outline, &mut work)
 }
 
-pub(crate) fn checked_spiral_guide(extent: RadialExtent, spec: SpiralSpec, outline: &[Point], work: &mut usize) -> Option<BezPath> {
+pub(crate) fn checked_spiral_guide(extent: RadialExtent, spec: SpiralSpec, outline: &[Point], work: &mut impl GuideWork) -> Option<BezPath> {
     let Some((turns, direction)) = spec.directions(extent) else {
         return Some(BezPath::new());
     };
     let steps = guide_steps(turns * STEPS_PER_TURN as f64, 1)?;
     let normalized = outline.len() >= 3 && outline.iter().all(|point| point.x.hypot(point.y) <= 1.0);
     if !normalized {
-        *work = work.checked_sub(steps + 1)?;
+        work.charge(steps + 1)?;
         return Some(guide((0..=steps).map(|step| {
             let step = if spec.reversed { steps - step } else { step };
             let progress = step as f64 / steps as f64;
@@ -151,7 +170,7 @@ pub(crate) fn checked_spiral_guide(extent: RadialExtent, spec: SpiralSpec, outli
         })));
     }
 
-    let limit = (*work).min(MAX_GUIDE_POINTS);
+    let limit = work.left().min(MAX_GUIDE_POINTS);
     let sides = outline.len();
     let end_vertex = turns * sides as f64;
     if steps >= limit || end_vertex.floor() >= limit as f64 {
@@ -163,7 +182,7 @@ pub(crate) fn checked_spiral_guide(extent: RadialExtent, spec: SpiralSpec, outli
         if points.len() == MAX_GUIDE_POINTS {
             return None;
         }
-        *work = work.checked_sub(1)?;
+        work.charge(1)?;
         let radius = radial_at(extent, progress, spec.decay);
         points.push(extent.center + Vec2::new(radius * (point.x * cos - point.y * sin), radius * (point.x * sin + point.y * cos)));
         Some(())
@@ -210,7 +229,7 @@ pub fn polygonal_guide(extent: RadialExtent, spec: PolygonalSpec) -> Option<BezP
     checked_polygonal_guide(extent, spec, &mut work)
 }
 
-pub(crate) fn checked_polygonal_guide(extent: RadialExtent, spec: PolygonalSpec, work: &mut usize) -> Option<BezPath> {
+pub(crate) fn checked_polygonal_guide(extent: RadialExtent, spec: PolygonalSpec, work: &mut impl GuideWork) -> Option<BezPath> {
     if !(spec.bending.is_finite() && spec.spinning.is_finite() && spec.corner.is_finite()) {
         return Some(BezPath::new());
     }
@@ -225,7 +244,7 @@ pub(crate) fn checked_polygonal_guide(extent: RadialExtent, spec: PolygonalSpec,
     if elements > MAX_GUIDE_POINTS {
         return None;
     }
-    *work = work.checked_sub(elements)?;
+    work.charge(elements)?;
     let step_angle = direction * TAU / sides as f64;
     let spinning = spec.spinning.clamp(-TAU, TAU);
     let points: Vec<_> = (0..=steps)
@@ -273,20 +292,20 @@ pub fn swirling_guides(extent: RadialExtent, arms: usize, twirl: f64, stretch: f
     Some(guides)
 }
 
-pub(crate) fn visit_swirling_guides(
+pub(crate) fn visit_swirling_guides<W: GuideWork>(
     extent: RadialExtent,
     arms: usize,
     twirl: f64,
     stretch: f64,
-    work: &mut usize,
-    mut visit: impl FnMut(BezPath, &mut usize) -> Option<bool>,
+    work: &mut W,
+    mut visit: impl FnMut(BezPath, &mut W) -> Option<bool>,
 ) -> Option<()> {
     if !extent.is_valid() || !twirl.is_finite() || !stretch.is_finite() {
         return None;
     }
     let steps = guide_steps(twirl.abs() / TAU * STEPS_PER_TURN as f64, 16)?;
     for arm in 0..arms {
-        *work = work.checked_sub(steps + 1)?;
+        work.charge(steps + 1)?;
         let angle = TAU * arm as f64 / arms as f64;
         let path = guide((0..=steps).map(|step| {
             let progress = step as f64 / steps as f64;
@@ -314,6 +333,12 @@ pub fn sunflower_positions(extent: RadialExtent, count: usize, density: f64) -> 
 /// If the requested distribution misses the filled area, sample evenly over the disk
 /// and select accepted points by radial rank to apply the density.
 pub fn sunflower_positions_in(extent: RadialExtent, count: usize, density: f64, mut keep: impl FnMut(Point) -> bool) -> Vec<Point> {
+    sunflower_select(extent, count, density, |point| keep(point).then_some(point))
+}
+
+/// As [`sunflower_positions_in`], but `accept` turns each accepted point into the value the
+/// selection returns, so a caller can keep what it computed while testing a point.
+pub(crate) fn sunflower_select<T>(extent: RadialExtent, count: usize, density: f64, mut accept: impl FnMut(Point) -> Option<T>) -> Vec<T> {
     if !extent.is_valid() || !density.is_finite() {
         return Vec::new();
     }
@@ -335,7 +360,7 @@ pub fn sunflower_positions_in(extent: RadialExtent, count: usize, density: f64, 
                 let progress = ((index as f64 + 0.5) / candidate_count as f64).powf(exponent);
                 extent.at(extent.inner + (extent.outer - extent.inner) * progress, index as f64 * golden_angle)
             })
-            .filter(|&point| keep(point))
+            .filter_map(&mut accept)
             .collect();
         if first && accepted.len() == count {
             return accepted;
@@ -354,20 +379,23 @@ pub fn sunflower_positions_in(extent: RadialExtent, count: usize, density: f64, 
     select_radial_ranks(best, count, density)
 }
 
-fn select_radial_ranks(points: Vec<Point>, count: usize, density: f64) -> Vec<Point> {
+fn select_radial_ranks<T>(points: Vec<T>, count: usize, density: f64) -> Vec<T> {
     if points.len() <= count {
         return points;
     }
     let mut first_available = 0;
-    (0..count)
+    // The ranks rise strictly, so the selection keeps the points' order.
+    let ranks: Vec<usize> = (0..count)
         .map(|index| {
             let fraction = ((index as f64 + 0.5) / count as f64).powf(1.0 / density);
             let last_available = points.len() - (count - index);
             let rank = ((fraction * points.len() as f64) as usize).clamp(first_available, last_available);
             first_available = rank + 1;
-            points[rank]
+            rank
         })
-        .collect()
+        .collect();
+    let mut ranks = ranks.into_iter().peekable();
+    points.into_iter().enumerate().filter_map(|(at, point)| ranks.next_if_eq(&at).map(|_| point)).collect()
 }
 
 fn radial_at(extent: RadialExtent, progress: f64, decay: f64) -> f64 {

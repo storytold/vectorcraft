@@ -657,9 +657,9 @@ pub struct FillAreaTool {
     pressing: bool,
 }
 
-/// The document revision, the gap, the open-filled rule and the isolated object an [`AreaFinder`]
-/// was made with.
-type FinderKey = ((u64, u64), f64, bool, Option<NodeId>);
+/// The document revision, gap, open-filled rule, isolated object and stroke trimming key an
+/// [`AreaFinder`] was made with.
+type FinderKey = ((u64, u64), f64, bool, Option<NodeId>, u64);
 
 /// A search for the area under `p` on another thread, which hands back the finder it took.
 struct HoverJob {
@@ -724,7 +724,7 @@ impl FillAreaTool {
     }
 
     fn finder_key(&self, cx: &ToolContext) -> FinderKey {
-        (cx.revision, self.gap(), self.open_filled_as_closed(), cx.isolation)
+        (cx.revision, self.gap(), self.open_filled_as_closed(), cx.isolation, vectorcraft_effects::stroke::trim_key())
     }
 
     /// The finder for the document as `cx` has it, made again when the key changed. In isolation
@@ -943,7 +943,38 @@ impl Tool for FillAreaTool {
 #[cfg(test)]
 mod mask_boundary_tests {
     use super::*;
+    use crate::testutil::{cx, doc_with_stroke_lobe_clip, paint};
     use craft_geom::shapes;
+
+    /// Trimming a live mask invalidates the cached finder and any pending search of its old paths.
+    #[test]
+    fn fill_area_refreshes_its_finder_when_stroke_trimming_changes() {
+        use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+        let (doc, a, b) = doc_with_stroke_lobe_clip();
+        let (selection, paint) = (Default::default(), paint());
+        let cx = cx(&doc, &selection, &paint);
+        let p = a.lerp(b, 0.5);
+        let has_edge = |finder: &AreaFinder| finder.inputs.iter().any(|(s, ..)| s.path.nearest(p).is_some_and(|(.., d)| d < CONTACT));
+        let mut tool = FillAreaTool::new();
+        let key = with_trim_inner_lobes(false, || {
+            let _ = tool.area_at(&cx, p);
+            assert!(has_edge(&tool.finder.as_ref().unwrap().1));
+            tool.finder_key(&cx)
+        });
+        with_trim_inner_lobes(true, || {
+            assert!(!has_edge(&tool.take_finder(&cx)));
+        });
+
+        let old = with_trim_inner_lobes(false, || tool.take_finder(&cx));
+        let (tx, done) = std::sync::mpsc::channel();
+        assert!(tx.send((old, None)).is_ok());
+        tool.job = Some(HoverJob { key, p, done });
+        with_trim_inner_lobes(true, || {
+            tool.settle(&cx, false, false);
+            assert!(tool.finder.is_none(), "the completed search used the old mask");
+        });
+    }
 
     #[test]
     fn fill_area_mask_rounded_rectangles_cancel() {

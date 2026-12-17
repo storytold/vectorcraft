@@ -1088,6 +1088,31 @@ fn anchor_size_scales_anchors_and_handles() {
     assert_eq!(options(3, "solid").handles, HandleStyle::Solid);
 }
 
+#[test]
+fn anchor_marks_skip_invisible_outlines_and_keep_the_selected_segment() {
+    let (mut app, curve) = scene();
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0));
+    let view = CanvasView::new(rect, Point::new(500.0, 500.0), 1.0);
+    let look = mark_look(20.0);
+    let shapes = |app: &VectorcraftApp| {
+        let anchors = marks(app);
+        let mut shapes = Vec::new();
+        for set in mark_sets(&anchors) {
+            mark_shapes(&mut shapes, &set, &view, rect, &look, None);
+        }
+        shapes
+    };
+
+    let selected_path = shapes(&app);
+    assert!(selected_path.iter().any(|shape| matches!(shape, Shape::Rect(_) | Shape::Circle(_))));
+    assert!(selected_path.iter().all(|shape| !matches!(shape, Shape::Path(path) if path.stroke.width <= 0.0)));
+
+    app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 0)].into_iter().collect());
+    assert!(shapes(&app).iter().any(|shape| matches!(shape, Shape::Path(path) if path.stroke.width == look.thick)));
+}
+
 /// The anchor squares and the handle-end dots `mark_shapes` draws for the marks of `app`'s selection under `look`,
 /// each mark's fill and edge as two shapes, on a canvas of `rect` in a view that shows the document's points unchanged.
 /// Each mark must have a larger halo behind it; the returned shapes contain its fill and edge.
@@ -1394,8 +1419,8 @@ thread_local! {
     pub(super) static OVERLAY_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`AnchorMarks`] paints its shapes one by one instead of as a mesh.
     pub(in crate::canvas) static RAW_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// How many meshes [`AnchorMarks`] tessellated.
-    pub(super) static MESHES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many meshes [`AnchorMarks`] and the tools' kept lines tessellated.
+    pub(in crate::canvas) static MESHES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The anchor marks as `show` drew them before [`AnchorMarks`]: two `BezierOverlay`s under `BezierTool::Anchors`.
@@ -1440,8 +1465,16 @@ fn canvas_shapes(app: &mut VectorcraftApp, ctx: &egui::Context, overlay: bool) -
     let out = canvas_frame(app, ctx, vec![]);
     OVERLAY_MARKS.with(|on| on.set(false));
     RAW_MARKS.with(|on| on.set(false));
-    // A placeholder that was never filled paints nothing.
-    crate::tests::labels::flat_painted_shapes(&out.shapes).into_iter().filter(|shape| !matches!(shape, egui::Shape::Noop)).collect()
+    // The overlay can emit open paths with a zero-width stroke. Like an unused placeholder,
+    // these paths paint no pixels, so compare only the geometry that each implementation draws.
+    crate::tests::labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .filter(|shape| match shape {
+            egui::Shape::Noop => false,
+            egui::Shape::Path(path) => path.fill != Color32::TRANSPARENT || !path.stroke.is_empty(),
+            _ => true,
+        })
+        .collect()
 }
 
 /// `marks` with each run of shapes that `overlay` paints as one kept mesh replaced by that run tessellated into one
@@ -1824,6 +1857,34 @@ fn an_idle_frame_tessellates_no_anchor_marks() {
     assert_eq!(frames(&mut app, 5), 0, "nothing selected, nothing to tessellate");
 }
 
+#[test]
+fn reselecting_unchanged_art_reuses_its_anchor_mesh_after_deselecting() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..3 {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    assert_eq!(frames(&mut app), 1, "selecting the curve builds its mesh");
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(frames(&mut app), 0, "clearing draws no new mesh");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    assert_eq!(frames(&mut app), 0, "reselecting unchanged art keeps the anchor mesh");
+
+    app.run("select.none", json!({})).unwrap();
+    app.run("object.move", json!({"ids": [curve.0], "dx": 12, "dy": 0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(frames(&mut app), 0, "an edit with no selection left draws no marks");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    assert_eq!(frames(&mut app), 1, "the new curve geometry needs new marks");
+}
+
 /// What a press-drag and Tab presses did: the curve's bounds, its selected anchors, and the focused accessibility node
 /// after each Tab.
 type Reached = (craft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
@@ -1912,6 +1973,26 @@ fn the_canvas_builds_the_selection_marks_once_per_change() {
     assert_eq!(kept(&app), (boxes, all_selected(&shown.selection) + all_selected(&shown.plain_selection)));
     app.select_tool("directSelection");
     assert_eq!(frames(&mut app, 5), 1, "another tool builds the marks once");
+}
+
+#[test]
+fn closing_the_last_document_releases_reusable_selection_marks() {
+    let (mut app, curve) = scene();
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+    };
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    frame(&mut app);
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    assert!(app.canvas.selection_marks.is_some(), "deselection keeps reusable marks for the open drawing");
+    app.session.execute("file.close", &json!({})).unwrap();
+    assert!(app.session.active().is_none());
+    frame(&mut app);
+    assert!(app.canvas.selection_marks.is_none(), "the closed drawing's marks are released");
 }
 
 /// Every point of the outlines, the anchors and their handles, and the dots, in order.

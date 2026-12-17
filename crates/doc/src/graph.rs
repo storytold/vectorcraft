@@ -119,6 +119,25 @@ impl GraphDesign {
 }
 
 impl crate::Document {
+    /// Whether a node is a direct child of a graph with a valid series index.
+    pub fn is_graph_series_group(&self, n: &crate::Node) -> bool {
+        let Some(index) = n.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
+        let graph = self.parent_of(n.id).and_then(|parent| self.node(parent)).and_then(|parent| parent.extras().graph.as_deref());
+        graph.is_some_and(|spec| index < MAX_GRAPH_SERIES && (index == 0 || spec.rows.iter().any(|row| row.len() > index)))
+    }
+
+    /// Whether a graph regenerates this object's appearance from a design.
+    /// A path directly in a series group is a mark whose own paint can be edited.
+    pub fn is_graph_design_art(&self, id: crate::NodeId) -> bool {
+        let Some(chain) = self.ancestry(id) else { return false };
+        let Some(at) = chain.iter().position(|a| self.node(*a).is_some_and(|n| self.is_graph_series_group(n))) else { return false };
+        match chain.len() - at {
+            1 => false,
+            2 => self.node(id).is_some_and(|n| !matches!(n.kind, crate::NodeKind::Path { .. })),
+            _ => true,
+        }
+    }
+
     /// The graph designs a file gave, made safe to list and draw: at most [`GraphDesign::MAX`], each with a clean,
     /// unique name, art of at most [`GraphDesign::MAX_NODES`] objects and no graph inside.
     pub fn tidy_graph_designs(&mut self) {
@@ -590,6 +609,11 @@ pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
 pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
 
 impl GraphSpec {
+    /// The number of series drawn from the rows, bounded by the supported graph size.
+    pub fn series_count(&self) -> usize {
+        self.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, MAX_GRAPH_SERIES)
+    }
+
     /// How wide Draw Filled Lines draws a line, in points: [`Self::line_width`], else [`DEFAULT_FILLED_LINE_WIDTH`]. A
     /// width a file gives outside [`MIN_FILLED_LINE_WIDTH`] to [`MAX_FILLED_LINE_WIDTH`], or not finite, draws the
     /// default.

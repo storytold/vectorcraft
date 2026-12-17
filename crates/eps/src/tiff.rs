@@ -110,6 +110,18 @@ impl Tiff<'_> {
 /// An 8-bit palette TIFF, with or without an alpha sample (`ExtraSamples`), uncompressed and
 /// interleaved, as RGBA: the layout of other apps' EPS previews. `None` for anything else.
 pub(crate) fn palette_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
+    palette(bytes, None)
+}
+
+/// [`palette_rgba`] of the first directory when it has an alpha sample, the default orientation
+/// and the size `dimensions`, its colormap colors kept as stored whichever `ExtraSamples` value
+/// tags the alpha. `None` for anything else.
+pub(crate) fn palette_alpha_rgba(bytes: &[u8], dimensions: (u32, u32)) -> Option<image::RgbaImage> {
+    palette(bytes, Some(dimensions))
+}
+
+/// [`palette_rgba`], or [`palette_alpha_rgba`] when `dimensions` is given.
+fn palette(bytes: &[u8], dimensions: Option<(u32, u32)>) -> Option<image::RgbaImage> {
     let big = match bytes.get(..4)? {
         b"II*\0" => false,
         b"MM\0*" => true,
@@ -125,9 +137,15 @@ pub(crate) fn palette_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
     }
     let get = |tag: u16| fields.get(&tag).and_then(|at| t.values(*at));
     let one = |tag: u16| get(tag).and_then(|v| v.first().copied());
-    let (w, h) = (one(256)? as usize, one(257)? as usize);
+    let (width, height) = (one(256)?, one(257)?);
     let samples = one(277).unwrap_or(1) as usize;
     let alpha = samples == 2 && matches!(get(338)?.as_slice(), [0..=2]);
+    if let Some(dimensions) = dimensions
+        && (dimensions != (width, height) || !alpha || one(274).unwrap_or(1) != 1)
+    {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
     let plain = one(259).unwrap_or(1) == 1 && one(262)? == 3 && one(284).unwrap_or(1) == 1;
     if !plain || !(samples == 1 || alpha) || get(258)?.iter().any(|b| *b != 8) || w == 0 || h == 0 || w.checked_mul(h)? > MAX_PIXELS {
         return None;

@@ -134,7 +134,8 @@ impl Parts {
             self.shapes.push((path.clone(), rule));
         }
         for s in strokes {
-            let outline = vectorcraft_effects::stroke::outline_region(path, rule, s);
+            // The file's own art: Trim Inner Stroke Lobes on Tight Curves does not apply.
+            let outline = vectorcraft_effects::stroke::outline_region_untrimmed(path, rule, s);
             self.room(outline.anchor_count())?;
             if !outline.subpaths.is_empty() {
                 self.shapes.push((outline, FillRule::NonZero));

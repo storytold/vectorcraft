@@ -46,7 +46,7 @@ use serde_json::{Value, json};
 use vectorcraft_tools::tool_info;
 
 use crate::state::{CustomToolbar, UiState};
-use crate::toolbar::{Owner, strip_id};
+use crate::toolbar::Owner;
 use crate::{VectorcraftApp, panel_docking};
 
 pub(crate) mod items;
@@ -276,11 +276,7 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
     let k = index(&app.ui, name)?;
     let Some(bar) = app.ui.custom_toolbars.get(k) else { return Err(format!("no toolbar named `{name}`")) };
     let (id, bar_name) = (bar.id, bar.name.clone());
-    let mut panels: Vec<String> = crate::toolbar::strips(app, Some(&bar_name))
-        .iter()
-        .filter_map(|tools| tools.first())
-        .map(|first| strip_id(&Owner::Toolbar(id), first))
-        .collect();
+    let mut panels = crate::toolbar::open_strips(app, &Owner::Toolbar(id));
     panels.push(panel_id(id));
     close_drawer(&mut app.ui, &bar_name, None);
     close_panels(app, panels);
@@ -346,15 +342,9 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
 /// starts with another tool or holds one tool alone goes back); the others show the group's tools as
 /// they are, since a strip reads them from the toolbar's slot.
 pub(crate) fn keep_strips(app: &mut VectorcraftApp, id: u32) {
-    let Some(bar) = app.ui.custom_toolbars.iter().find(|b| b.id == id) else { return };
-    let holds = |first: &str| bar.slots.iter().any(|s| s.len() > 1 && s.first().map(String::as_str) == Some(first));
-    let gone: Vec<String> = crate::toolbar::strips(app, Some(&bar.name))
-        .iter()
-        .filter_map(|tools| tools.first())
-        .filter(|first| !holds(first))
-        .map(|first| strip_id(&Owner::Toolbar(id), first))
-        .collect();
-    close_panels(app, gone);
+    if app.ui.custom_toolbars.iter().any(|b| b.id == id) {
+        crate::toolbar::close_gone_strips(app, &Owner::Toolbar(id));
+    }
 }
 
 /// Shows or hides the panel of toolbar `name` (none: toggles); returns whether it shows. Showing ends
@@ -1113,6 +1103,7 @@ mod tests {
 
     use super::*;
     use crate::menus::Node;
+    use crate::toolbar::strip_id;
 
     fn app() -> VectorcraftApp {
         VectorcraftApp::new(Session::new(), Default::default())

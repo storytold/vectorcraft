@@ -3,13 +3,13 @@
 use craft_geom::{BezPath, Point, Rect};
 use serde::{Deserialize, Serialize};
 
-use crate::repeater_path::{PathPlacement, checked_path_placements};
+use crate::repeater_path::{PathPlacement, visit_path_placements};
 use crate::repeater_radial::{
     PolygonalSpec, RadialExtent, RingSpacing, SpiralSpec, checked_polygonal_guide, checked_spiral_guide, sunflower_positions_in,
     visit_concentric_guides, visit_swirling_guides,
 };
 
-use super::{RepeaterGeometry, RepeaterPath};
+use super::{LayoutWork, RepeaterGeometry, RepeaterPath};
 
 fn radial_extent(area: Rect, inner: f64) -> RadialExtent {
     let outer = (area.width() / 2.0).hypot(area.height() / 2.0);
@@ -124,14 +124,14 @@ impl RepeaterRadial {
         sunflower_positions_in(extent, count, self.density, |at| keep(placement(at))).into_iter().map(placement).collect()
     }
 
-    pub(super) fn visit(
+    pub(super) fn visit<'w>(
         &self,
         geometry: RepeaterGeometry,
         area: Rect,
         path: &RepeaterPath,
         source_height: f64,
-        work: &mut usize,
-        mut place: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
+        work: &mut LayoutWork<'w>,
+        mut place: impl FnMut(PathPlacement, &mut LayoutWork<'w>) -> Option<bool>,
     ) -> Option<()> {
         let gap = self.gap + if path.fixed_segment_gap { 0.0 } else { source_height * path.scaling / 100.0 };
         let inner = self.inner_radius + if geometry == RepeaterGeometry::OffsetSpiral { self.inner_turns * gap } else { 0.0 };
@@ -145,18 +145,15 @@ impl RepeaterRadial {
             return Some(());
         }
         let spacing = path.spacing_mode();
-        let mut visit_guide = |guide: BezPath, work: &mut usize| {
-            // Construction has already been charged. The visitor charges each
-            // candidate and its boundary queries against the same budget.
-            let limit = *work;
-            let placements = checked_path_placements(&guide, spacing, path.shift, limit)?;
-            let exhausted = placements.len() == limit;
-            for at in placements {
-                if !place(at, work)? {
-                    return Some(false);
-                }
-            }
-            (!exhausted).then_some(true)
+        // Construction has already been charged. `place` charges each sampled candidate and its
+        // boundary queries against the same allowance, so sampling stops when it runs out.
+        let mut visit_guide = |guide: BezPath, work: &mut LayoutWork<'w>| {
+            let mut more = true;
+            visit_path_placements(&guide, spacing, path.shift, |at| {
+                more = place(at, work)?;
+                Some(more)
+            })?;
+            Some(more)
         };
         let guide = match geometry {
             RepeaterGeometry::Concentric => {
@@ -213,12 +210,12 @@ mod tests {
         for fixed_rings in [0, 600] {
             let radial = RepeaterRadial { inner_radius: 1.0, gap: 1.0, fixed_rings, ..RepeaterRadial::default() };
             assert!(radial.valid());
-            let mut work = 5_000;
+            let mut work = LayoutWork::new(5_000, None);
             let mut rejected = 0;
             let mut accepted = None;
             radial
                 .visit(RepeaterGeometry::Concentric, area, &path, 1.0, &mut work, |place, work| {
-                    *work = work.checked_sub(1)?;
+                    work.charge(1)?;
                     if place.at.x > 400.0 {
                         accepted = Some(place.at);
                         return Some(false);
@@ -229,9 +226,9 @@ mod tests {
                 .unwrap();
             assert!(rejected > 256);
             assert!(accepted.is_some());
-            assert_eq!(work, 5_000 - 7 * (rejected + 1));
+            assert_eq!(work.left, 5_000 - 7 * (rejected + 1));
 
-            let mut work = 5;
+            let mut work = LayoutWork::new(5, None);
             assert!(radial.visit(RepeaterGeometry::Concentric, area, &path, 1.0, &mut work, |_, _| panic!("ring is over budget")).is_none());
         }
     }
@@ -242,10 +239,10 @@ mod tests {
         let path = RepeaterPath { fixed_count: 5, ..RepeaterPath::default() };
         let area = Rect::new(-10.0, -10.0, 10.0, 10.0);
         let guides = swirling_guides(radial_extent(area, 0.0), radial.arms as usize, 0.0, 0.0).unwrap();
-        let mut work = guides[0].elements().len() + 3;
+        let mut work = LayoutWork::new(guides[0].elements().len() + 3, None);
         let mut accepted = 0;
         let result = radial.visit(RepeaterGeometry::SwirlingLines, area, &path, 1.0, &mut work, |_, work| {
-            *work = work.checked_sub(2)?;
+            work.charge(2)?;
             accepted += 1;
             Some(true)
         });

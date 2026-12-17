@@ -65,6 +65,8 @@ pub struct Targets {
     pub(super) perpendicular: bool,
     /// How the guides these targets produce look.
     pub(super) style: GuideStyle,
+    /// Grid spacing, half the guide length and the color of resize feedback.
+    pub(super) grid_resize_mark: Option<(f64, f64, [u8; 3])>,
     /// Smart Guides › Snap to Last Location: a move goes back to where it began when it comes near
     /// ([`Self::snap_back`]). Set only for moving the selection itself ([`Self::for_move`]).
     pub(super) last_location: bool,
@@ -860,8 +862,12 @@ impl Targets {
     /// The gridlines (one every `step` from the page's origin, as
     /// [`craft_geom::snap::snap_to_grid`] places them) at and either side of the nearest one
     /// to each of `points`, as lines to line up with.
-    pub(super) fn grid_lines(points: impl IntoIterator<Item = Point>, step: f64) -> Self {
-        let mut t = Targets::default();
+    pub(super) fn grid_lines(points: impl IntoIterator<Item = Point>, step: f64, mark: Option<(f64, [u8; 3])>) -> Self {
+        let mut t = Targets {
+            style: GuideStyle { lines: false, labels: false, ..Default::default() },
+            grid_resize_mark: mark.map(|(reach, color)| (step, reach, color)),
+            ..Default::default()
+        };
         let line = |v: f64, k: i32| craft_geom::snap::snap_to_grid(v, step, 0.0) + f64::from(k) * step;
         for p in points {
             for k in -1..=1 {
@@ -918,6 +924,15 @@ impl Targets {
     /// a segment, a construction guide or a target's line), whether or not its guides show. A
     /// point Shift kept to its angle without lining up with a target landed on none.
     pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
+        self.snap_result(p, from, tol, true)
+    }
+
+    /// The same snap, counting a construction line alone as direction rather than a target.
+    pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
+        self.snap_result(p, from, tol, false)
+    }
+
+    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, construction_target: bool) -> (Point, Vec<Overlay>, bool) {
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
@@ -949,15 +964,15 @@ impl Targets {
         }
         // A construction guide through the point it leaves, else a dragged segment's extension:
         // it lands on the guide, sliding into line with a target crossing it nearby.
-        if let Some((at, dir, q)) = from
-            .and_then(|f| f.construction(p, tol).map(|(dir, q)| (f.at, dir, q)))
-            .or_else(|| self.extension(p, tol))
-            .or_else(|| self.on_angled(p, tol))
+        if let Some((at, dir, q, own_construction)) = from
+            .and_then(|f| f.construction(p, tol).map(|(dir, q)| (f.at, dir, q, true)))
+            .or_else(|| self.extension(p, tol).map(|(at, dir, q)| (at, dir, q, false)))
+            .or_else(|| self.on_angled(p, tol).map(|(at, dir, q)| (at, dir, q, false)))
         {
             let construction = |q: Point| Overlay::Line { a: at, b: q, color: self.style.color, dashed: false };
             return match self.slide(at, dir, q, tol, false) {
                 Some((q, target)) => (q, std::iter::once(construction(q)).chain(self.lined_up(q, target)).collect(), true),
-                None => (q, vec![construction(q)], true),
+                None => (q, vec![construction(q)], construction_target || !own_construction),
             };
         }
         let (out, ov, held) = self.snap_line_up(p, tol, &self.xs, &self.ys);
@@ -1769,7 +1784,7 @@ impl Targets {
     ) -> (Affine, Vec<Overlay>) {
         type Hit = Option<(f64, Point)>;
         // Where a snap lands: in line with a target's x and/or y, or on an anchor or centre.
-        type Snap = (Hit, Hit, Option<(Point, Kind)>);
+        type Snap = (Hit, Hit, Option<(Point, Kind)>, Handle);
         let r = bx.rect;
         let origin = if from_center { r.center() } else { handle.opposite().pos(r) };
         let (d0, [sx, _, _, sy, _, _]) = (handle.pos(r) - origin, a.as_coeffs());
@@ -1797,8 +1812,20 @@ impl Targets {
                 .filter(|(t, _)| (t - v).abs() <= tol)
                 .min_by(|p, q| (p.0 - v).abs().total_cmp(&(q.0 - v).abs()))
         };
+        // For a side or proportional corner, one parameter `s` gives scale `c + s·e` on each axis.
+        let (ax, _) = handle.axes();
+        let (e, c, s0) = match (handle.is_corner(), ax, proportional) {
+            (true, _, _) => ((sx.signum(), sy.signum()), (0.0, 0.0), sx.abs()),
+            (false, true, true) => ((1.0, sx.signum()), (0.0, 0.0), sx),
+            (false, true, false) => ((1.0, 0.0), (0.0, 1.0), sx),
+            (false, false, true) => ((sy.signum(), 1.0), (0.0, 0.0), sy),
+            (false, false, false) => ((0.0, 1.0), (1.0, 0.0), sy),
+        };
+        // The points that may land on a target: the handle, and the two ends of its side.
+        let i = handle as usize;
+        let ends = if handle.is_corner() { [None, None] } else { [Handle::ALL.get((i + 1) % 8), Handle::ALL.get((i + 7) % 8)] };
         let (mut nx, mut ny) = (sx, sy);
-        let mut snap: Snap = (None, None, None);
+        let mut snap: Snap = (None, None, None, handle);
         if handle.is_corner() && !proportional {
             // The corner goes anywhere: onto an anchor or centre, else it takes the target's x, its
             // y, or both.
@@ -1817,23 +1844,11 @@ impl Targets {
                     (cx, cy) = (if tx.is_some() { cx } else { sx }, if ty.is_some() { cy } else { sy });
                 }
                 if valid(cx, sx) && valid(cy, sy) {
-                    (nx, ny, snap) = (cx, cy, (tx, ty, at));
+                    (nx, ny, snap) = (cx, cy, (tx, ty, at, handle));
                     break;
                 }
             }
         } else {
-            // One parameter `s`: the scale is `c + s·e` on each axis.
-            let (ax, _) = handle.axes();
-            let (e, c, s0) = match (handle.is_corner(), ax, proportional) {
-                (true, _, _) => ((sx.signum(), sy.signum()), (0.0, 0.0), sx.abs()),
-                (false, true, true) => ((1.0, sx.signum()), (0.0, 0.0), sx),
-                (false, true, false) => ((1.0, 0.0), (0.0, 1.0), sx),
-                (false, false, true) => ((sy.signum(), 1.0), (0.0, 0.0), sy),
-                (false, false, false) => ((0.0, 1.0), (1.0, 0.0), sy),
-            };
-            // The points that may land on a target: the handle, and the two ends of its side.
-            let i = handle as usize;
-            let ends = if handle.is_corner() { [None, None] } else { [Handle::ALL.get((i + 1) % 8), Handle::ALL.get((i + 7) % 8)] };
             // How far the handle travels per unit of `s`: a snap may not drag it far from the
             // pointer, as it would for a target the side runs almost along.
             let travel = (e.0 * d0.x).hypot(e.1 * d0.y);
@@ -1856,14 +1871,14 @@ impl Targets {
                 if l2 > 1e-18
                     && let Some((q, k)) = self.nearest_point(p, tol)
                 {
-                    consider((q - base).dot(dir) / l2, false, (None, None, Some((q, k))));
+                    consider((q - base).dot(dir) / l2, false, (None, None, Some((q, k)), h));
                 }
                 for (is_x, b, d) in [(true, base.x, dir.x), (false, base.y, dir.y)] {
                     if d.abs() <= 1e-9 {
                         continue;
                     }
                     let Some(hit) = nearest(p, is_x) else { continue };
-                    consider((hit.0 - b) / d, true, if is_x { (Some(hit), None, None) } else { (None, Some(hit), None) });
+                    consider((hit.0 - b) / d, true, if is_x { (Some(hit), None, None, h) } else { (None, Some(hit), None, h) });
                 }
             }
             if let Some((s, _, _, found)) = best {
@@ -1871,7 +1886,34 @@ impl Targets {
             }
         }
         let mut out = Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-origin.to_vec2());
-        let (hit_x, hit_y, on) = snap;
+        let (hit_x, hit_y, on, snapped_handle) = snap;
+        if let Some((step, reach, color)) = self.grid_resize_mark {
+            let point = to_doc * at(nx, ny, snapped_handle);
+            // The one-parameter solver records one winning axis. Its other candidates can
+            // reach gridlines at the same scale, including a side's endpoints.
+            let check_intersection = proportional && (hit_x.is_some() || hit_y.is_some());
+            let aligned = |hit: Hit, is_x: bool| {
+                if let Some((line, _)) = hit {
+                    return Some(if is_x { Point::new(line, point.y) } else { Point::new(point.x, line) });
+                }
+                if !check_intersection {
+                    return None;
+                }
+                std::iter::once(snapped_handle).chain(std::iter::once(handle)).chain(ends.into_iter().flatten().copied()).find_map(|h| {
+                    let p = to_doc * at(nx, ny, h);
+                    // Movement per unit of scale, rather than displacement from the original
+                    // point: snapping back to scale one still reaches an intersection.
+                    let dir = to_doc * at(e.0, e.1, h) - to_doc * at(0.0, 0.0, h);
+                    let (value, movement) = if is_x { (p.x, dir.x) } else { (p.y, dir.y) };
+                    (movement.abs() > 1e-9)
+                        .then_some(value)
+                        .and_then(|n| super::snap::aligned_grid_line(n, step))
+                        .map(|line| if is_x { Point::new(line, p.y) } else { Point::new(p.x, line) })
+                })
+            };
+            let marks = [aligned(hit_x, true).map(|p| (p, Vec2::new(0.0, reach))), aligned(hit_y, false).map(|p| (p, Vec2::new(reach, 0.0)))];
+            return (out, marks.into_iter().flatten().map(|(p, arm)| Overlay::GridSnapGuide { a: p - arm, b: p + arm, color }).collect());
+        }
         if let Some((q, k)) = on {
             return (out, self.label(q, k.label()).into_iter().collect());
         }

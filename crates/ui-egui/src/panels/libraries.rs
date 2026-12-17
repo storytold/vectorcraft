@@ -946,11 +946,15 @@ fn kind_param(kind: ItemKind) -> &'static str {
     }
 }
 
-/// A gradient's stops as a strip from left to right, over the checkerboard where a stop is
-/// see-through.
-// shortcut: a radial, conic or freeform gradient shows its stops as a strip, not laid out as on
-// art; upgrade when the content-paint kit draws a gradient by its kind.
+/// Paint the stored gradient as a chip, retaining the familiar linear strip.
 fn paint_gradient(cx: &ContentPainterCx<'_>, rect: Rect, paint: &GradientPaint) {
+    if paint.gradient.kind != vectorcraft_color::GradientKind::Linear {
+        if paint.gradient.stops.iter().any(|s| s.color.to_rgba8(s.opacity)[3] < u8::MAX) {
+            cx.checker(rect);
+        }
+        crate::paint_preview::paint_face(paint).paint(cx, rect);
+        return;
+    }
     let stops: Vec<(f32, [u8; 4])> = paint.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgba8(s.opacity))).collect();
     if stops.iter().any(|(_, [.., a])| *a < u8::MAX) {
         cx.checker(rect);

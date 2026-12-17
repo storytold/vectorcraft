@@ -165,6 +165,47 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
 }
 
 #[test]
+fn the_type_menu_closes_a_submenu_when_its_row_scrolls_out_of_view() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+
+    const SUBMENU: &str = "Insert Break Character";
+    const CHILD: &str = "Forced Line Break";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let text = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.room(egui::vec2(800.0, 600.0)).frame();
+    menu.click("Type");
+
+    assert!(menu.seen_rect_role(SUBMENU, Role::MENU_ITEM).is_some(), "the Insert Break Character row starts visible");
+    menu.hover(SUBMENU);
+    menu.frame();
+    assert!(menu.count_named(CHILD) > 0, "hovering opens the real submenu");
+
+    let back = menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_BACK).expect("the Type menu overflows");
+    let forward = menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_FORWARD).expect("the lower scrolling strip");
+    let scrolled_out = |menu: &Panel| menu.count_named(SUBMENU) == 0 || menu.rect_role(SUBMENU, Role::MENU_ITEM).bottom() <= back.bottom();
+    for _ in 0..80 {
+        menu.advance(0.1);
+        menu.frame_with(vec![egui::Event::PointerMoved(forward.center())]);
+        if scrolled_out(&menu) {
+            break;
+        }
+    }
+    assert!(scrolled_out(&menu), "the Type menu scrolled the opener outside its visible rows");
+    menu.frame();
+    assert!(menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_BACK).is_some(), "the parent menu remains open");
+    assert_eq!(menu.count_named(CHILD), 0, "the submenu closes after its opener scrolls out");
+}
+
+#[test]
 fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
@@ -428,6 +469,22 @@ fn a_new_font_rebuilds_the_menus() {
         app_frame(&mut app, &ctx, vec![]);
     }
     assert_eq!(app.menus.rebuilds, after, "idle frames keep the menus");
+}
+
+#[test]
+fn create_font_is_available_with_or_without_an_active_drawing() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let type_menu = menu_nodes("Type");
+    assert!(command_rows(&type_menu).iter().any(|(_, id, _)| *id == "type.createFont"));
+    assert!(enabled(&app, "type.createFont"), "Create Font can import into a new drawing");
+    assert!(app.run("type.createFont", json!({"unexpected":true})).is_err());
+    app.run("type.createFont", json!({})).unwrap();
+    assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    assert!(enabled(&app, "type.createFont"));
+    app.run("type.createFont", json!({})).unwrap();
+    assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
 }
 
 #[test]
@@ -837,18 +894,19 @@ fn effect_menu_follows_the_appearance_target() {
             is_on("effect.dialog", Some("blur.gaussian")),
             is_on("effect.applyLast", None),
             is_on("effect.last", None),
+            is_on("ui.effectGalleryDialog", None),
         ]
     };
-    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+    assert_eq!(states(&app), [false; 5], "an empty selection has no effect target");
 
     let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
     app.run("layer.target", json!({"id": layer})).unwrap();
     assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
-    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+    assert_eq!(states(&app), [true; 5], "targeting a layer makes the effects available");
 
     let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [art]})).unwrap();
-    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+    assert_eq!(states(&app), [true; 5], "ordinary artwork can take effects");
 }
 
 /// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
@@ -1899,6 +1957,25 @@ fn expand_appearance_is_an_object_menu_item_only() {
     assert_eq!(paths, [vec!["Object".to_string()]]);
 }
 
+/// Object › Blend › Make… opens Blend Options first, so its menu item and its command (the Command palette and
+/// Keyboard Shortcuts row) end with "…" and Insert Menu Item does not list it as an action step. Blend Options…
+/// stays: Make needs two or more selected objects and always makes a blend, while Blend Options… edits the selected
+/// blends' options or, with no blend selected, the options new blends start with, without making a blend.
+#[test]
+fn blend_make_is_labeled_as_opening_a_dialog_and_blend_options_stays() {
+    let object = menu_nodes("Object");
+    let blend = submenu_nodes(&object, "Blend").expect("Object › Blend");
+    assert_eq!(ids_labelled(blend, "Make…"), ["object.blend.make"]);
+    assert_eq!(vectorcraft_engine::find_command("object.blend.make").map(|c| c.label), Some("Make…"), "the command label matches the menu item");
+    let palette = crate::palette::items();
+    let in_palette = palette.iter().any(|(label, id)| (label.as_str(), id.as_str()) == ("Object › Blend › Make…", "object.blend.make"));
+    assert!(in_palette, "in the command palette");
+    let steps = crate::menus::insertable_items(true, &crate::menus::Listed::default());
+    assert!(!steps.iter().any(|item| item.command == "object.blend.make"), "an item that asks for values first is not an action step");
+    assert!(steps.iter().any(|item| item.command == "object.blend.release"), "its submenu's other items still are");
+    assert_eq!(ids_labelled(blend, "Blend Options…"), ["object.blend.options"]);
+}
+
 /// Object › Distribute follows Object › Align and lists the Align panel's Distribute Objects and
 /// Distribute Spacing buttons, each item running the button's command: dimmed with nothing
 /// selected, spacing three objects evenly, and with a key object sending the Distribute Spacing value.
@@ -2155,6 +2232,105 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
         failures.push(result);
     }
     assert_eq!(failures, vec![Err(failure.to_string()), Err(failure.to_string())], "both failed valid choices must reach the command caller");
+}
+
+#[test]
+fn selection_tools_toggle_can_keep_the_drawing_tool_for_one_modifier_hold() {
+    for os in [egui::os::OperatingSystem::Windows, egui::os::OperatingSystem::Mac] {
+        check_selection_tools_toggle_during_hold(os);
+    }
+}
+
+fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    let mut app = app_with_a_rectangle();
+    let ctx = crate::testing::ui_context();
+    ctx.set_os(os);
+    let mac_cmd = os == egui::os::OperatingSystem::Mac;
+    let hold = egui::Modifiers { ctrl: !mac_cmd, mac_cmd, command: true, ..Default::default() };
+    let cmd = Mods { cmd: true, ..Default::default() };
+    let frame = |app: &mut VectorcraftApp, modifiers, mut events: Vec<egui::Event>| {
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { events, ..Default::default() });
+    };
+    let toggle = |app: &mut VectorcraftApp| app.run("tool.switchSelectionTools", json!({})).unwrap();
+
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    frame(&mut app, hold, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "a saved preference missing the key keeps the ordinary permanent switch");
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    app.run("prefs.set", json!({"key": "keepDrawingToolDuringSelectionHold", "value": true})).unwrap();
+
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"));
+    let before = app.session.active().unwrap().history.undo.len();
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"));
+    let view = app.view_info();
+    let pointer = |kind| PointerEvent { mods: cmd, ..PointerEvent::new(kind, 20.0, 20.0) };
+    app.session.pointer(&pointer(PointerKind::Down), view).unwrap();
+    assert_eq!(app.session.tool_id(), "directSelection");
+    let _ = toggle(&mut app);
+    assert_eq!(app.session.tool_id(), "directSelection", "the held pointer keeps its tool");
+    app.session.pointer(&pointer(PointerKind::Up), view).unwrap();
+    assert_eq!(app.session.tool_id(), "rectangle");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "a pointer release is still the same modifier hold");
+
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a new hold has the usual borrowed tool");
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    frame(&mut app, hold, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::ModifiersChanged(hold)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a release and re-press in one frame start a fresh hold");
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    crate::testing::app_frame(
+        &mut app,
+        &ctx,
+        egui::RawInput { focused: false, events: vec![egui::Event::WindowFocused(false)], ..Default::default() },
+    );
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "focus loss clears a choice whose release may be missed");
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "{os:?}: the command still switches tools when the key is up");
+    frame(&mut app, hold, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "directSelection"}), "{os:?}: explicit Selection still switches permanently");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), before, "switching tools leaves artwork history intact");
+
+    let shortcut = if mac_cmd { "Cmd+Shift+F7" } else { "Ctrl+Shift+F7" };
+    app.run("shortcuts.set", json!({"id": "tool.switchSelectionTools", "shortcut": shortcut})).unwrap();
+    app.run("tool.select", json!({"tool": "pen"})).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), view).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 50.0), view).unwrap();
+    assert!(app.session.tool_ends_on_escape(view), "there is an unfinished Pen path to protect");
+    let shift_hold = egui::Modifiers { shift: true, ..hold };
+    let key = |pressed| egui::Event::Key { key: egui::Key::F7, physical_key: Some(egui::Key::F7), pressed, repeat: false, modifiers: shift_hold };
+    frame(&mut app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    frame(&mut app, egui::Modifiers::NONE, vec![key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    frame(
+        &mut app,
+        hold,
+        vec![
+            egui::Event::ModifiersChanged(shift_hold),
+            key(true),
+            key(false),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::ModifiersChanged(hold),
+        ],
+    );
+    assert_eq!(app.session.tool_id(), "pen", "a key dispatched after the modifier release cannot make a permanent switch");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "the expired shortcut cannot alter the new hold");
+    assert!(app.session.tool_ends_on_escape(view), "the same Pen path remains open");
+
+    app.run("tool.select", json!({"tool": "groupSelection"})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"));
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "Group Selection has the same switch direction as an explicit choice");
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"), "the new hold again borrows the user's normal choice");
 }
 
 #[test]

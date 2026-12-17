@@ -2176,6 +2176,107 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// Bitmap on a transparent background, made from the art drawn at the view's zoom: each image pixel
+/// is black or clear where it is at least a raster pixel wide, and a wider raster pixel shows the
+/// black that covers it.
+#[test]
+fn rasterize_bitmap_on_nothing_is_black_and_clear_at_any_zoom() {
+    const K: [u8; 4] = [0, 0, 0, 255];
+    const W: [u8; 4] = [255; 4];
+    const O: [u8; 4] = [0; 4];
+    // `art` has rows of `w` raster pixels `px` points wide. The view transform is `to_doc`.
+    let apply = |params: Value, art: &[[u8; 4]], w: usize, px: f64, to_doc: Affine, bounds: Rect, source_anti_alias: bool| {
+        let mut p = json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap"});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        let r = match raster_effects(&[fx(RASTERIZE, p)]).as_slice() {
+            [RasterFx::Rasterize(r)] => *r,
+            other => panic!("{other:?}"),
+        };
+        let space = PixelSpace {
+            to_doc,
+            px,
+            center: bounds.center(),
+            size: bounds.size().to_vec2(),
+            channels: pixel::Channels::Rgb,
+            line: 1.0,
+            extent: std::f64::consts::SQRT_2,
+        };
+        let mut data = art.concat();
+        r.apply(&mut data, w, art.len() / w, &space, bounds, source_anti_alias);
+        data.as_chunks::<4>().0.to_vec()
+    };
+    // Two by two raster pixels to an image pixel: white, black, half black and a quarter black.
+    let art = [W, W, K, K, W, W, K, K, K, K, K, O, O, O, O, O];
+    let area = Rect::new(0.0, 0.0, 2.0, 2.0);
+    let zoomed = apply(json!({}), &art, 4, 0.5, Affine::scale(0.5), area, true);
+    assert_eq!(zoomed, [O, O, K, K, O, O, K, K, K, K, O, O, K, K, O, O], "200%");
+    // Without anti-aliasing, the raster pixel at the image pixel's center.
+    let hard = apply(json!({"antiAlias": "none"}), &art, 4, 0.5, Affine::scale(0.5), area, false);
+    assert_eq!(hard, [O, O, K, K, O, O, K, K, O, O, O, O, O, O, O, O], "200%, hard edges");
+    // A view turned a quarter of a circle: raster rows are image columns, from the right.
+    let turned = Affine::new([0.0, 0.5, -0.5, 0.0, 2.0, 0.0]);
+    let quarter = apply(json!({}), &art, 4, 0.5, turned, area, true);
+    assert!(quarter.iter().all(|p| [K, O].contains(p)), "{quarter:?}");
+    assert!(quarter.iter().filter(|p| **p == K).count() == 8, "{quarter:?}");
+    // At 100%, a black pixel with at least 50% alpha becomes opaque.
+    let half = [0, 0, 0, 128];
+    let quarter_black = [0, 0, 0, 64];
+    let row = [W, K, half, quarter_black];
+    let wide = Rect::new(0.0, 0.0, 4.0, 1.0);
+    assert_eq!(apply(json!({}), &row, 4, 1.0, Affine::IDENTITY, wide, true), [O, K, K, O], "100%");
+    // At 50%, a raster pixel is two image pixels wide: black keeps its coverage and white goes.
+    let small = Rect::new(0.0, 0.0, 8.0, 2.0);
+    let white_half = [128; 4];
+    let row = [W, K, quarter_black, white_half];
+    assert_eq!(apply(json!({}), &row, 4, 2.0, Affine::scale(2.0), small, true), [O, K, quarter_black, O], "50%");
+    // The image covers a quarter of the last raster pixel, as black does.
+    let edge = Rect::new(0.25, 0.0, 2.25, 1.0);
+    let row = [[0, 0, 0, 191], K, quarter_black, O];
+    assert_eq!(apply(json!({}), &row, 4, 1.0, Affine::IDENTITY, edge, true), row, "the image's edges");
+    // Image-edge coverage follows the cutoff for translucent black art.
+    let faint = [[0, 0, 0, 48], quarter_black, [0, 0, 0, 16], O];
+    assert_eq!(apply(json!({}), &faint, 4, 1.0, Affine::IDENTITY, edge, true), [O; 4], "the image's edges, 25% black");
+    let dark = [[0, 0, 0, 143], [0, 0, 0, 191], [0, 0, 0, 48], O];
+    assert_eq!(apply(json!({}), &dark, 4, 1.0, Affine::IDENTITY, edge, true), row, "the image's edges, 75% black");
+    // A two-unit image pixel starts at x = 0.25; partial raster edges weight the cutoff.
+    let strip_area = Rect::new(0.25, 0.0, 2.25, 2.0);
+    for (end, alpha, expected) in [(1.20, 51, [O; 6]), (1.45, 115, [[0, 0, 0, 191], K, quarter_black, [0, 0, 0, 191], K, quarter_black])] {
+        let strip = [[0, 0, 0, 191], [0, 0, 0, alpha], O].repeat(2);
+        let got = apply(json!({"resolution": 36, "antiAlias": "art"}), &strip, 3, 1.0, Affine::IDENTITY, strip_area, true);
+        assert_eq!(got, expected, "black strip from x = 0.25 to {end}");
+    }
+    // Hard-edged art holds its own opacity before the cutoff, then takes the image's share.
+    let faint = [[0, 0, 0, 102], O, O, O];
+    assert_eq!(apply(json!({"antiAlias": "none"}), &faint, 4, 1.0, Affine::IDENTITY, edge, false), [O; 4], "the image's edges, hard 40% black");
+    assert_eq!(
+        apply(json!({"antiAlias": "none"}), &[K, O, O, O], 4, 1.0, Affine::IDENTITY, edge, false),
+        [[0, 0, 0, 191], O, O, O],
+        "the image's edges, hard opaque black"
+    );
+    // Hard-edged 40% black stays clear with smooth effect edges and 60% image overlap.
+    let overlap = Rect::new(0.4, 0.0, 1.4, 1.0);
+    for resolution in [72, 36] {
+        assert_eq!(
+            apply(json!({"antiAlias": "art", "resolution": resolution}), &[[0, 0, 0, 102]], 1, 1.0, Affine::IDENTITY, overlap, false),
+            [O],
+            "smooth effect edges, hard 40% black, {resolution} ppi"
+        );
+    }
+    // An image pixel slightly wider than a raster pixel keeps black at a partially covered corner.
+    // Anti-aliased art includes the image's share of each raster pixel; hard-edged art holds its own
+    // opacity.
+    let corner = Rect::new(0.48, 0.48, 1.48, 1.48);
+    let shares = |a: [u8; 4]| a.map(|a| [0, 0, 0, a]);
+    for (anti_alias, drawn) in [("art", shares([69, 64, 64, 59])), ("none", [K, K, K, K])] {
+        let params = json!({"resolution": 72.0 / 1.01, "antiAlias": anti_alias});
+        let got = apply(params, &drawn, 2, 1.0, Affine::IDENTITY, corner, anti_alias != "none");
+        assert_eq!(got[0], [0, 0, 0, 69], "the image's corner, {anti_alias}");
+    }
+    // On white, the image is black and white.
+    let white = apply(json!({"background": "white"}), &art, 4, 0.5, Affine::scale(0.5), area, true);
+    assert_eq!(white, [W, W, K, K, W, W, K, K, K, K, W, W, K, K, W, W], "white, 200%");
+}
+
 #[test]
 fn blend_mode_names() {
     use vectorcraft_doc::color::BlendMode;
@@ -2312,4 +2413,41 @@ fn a_pathfinder_effects_stored_precision_that_is_not_a_number_is_the_default() {
             assert!((scaled - d * 3.0).abs() < 1e-12, "{id} {v}: {scaled}");
         }
     }
+}
+
+#[test]
+fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let tile = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+    let kind = vectorcraft_doc::RepeatKind::Grid {
+        h_spacing: 2.0,
+        v_spacing: 2.0,
+        rows: 10,
+        cols: 10,
+        grid_type: vectorcraft_doc::TileType::Grid,
+        flip_rows: false,
+        flip_cols: false,
+    };
+    let repeat = Node::new(NodeId(2), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(tile)] }));
+    let mut masked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(repeat, true)));
+    let mut art = Node::group(NodeId(4), vec![Arc::new(masked)]);
+    // The Repeat hook reserves two nodes for each of the 100 copies: 200 of the 250 allowed.
+    let left = std::cell::Cell::new(250_usize);
+    let charged = std::cell::Cell::new(0_usize);
+    let reserve = |nodes: usize| {
+        charged.set(charged.get() + nodes);
+        left.get().checked_sub(nodes).is_some_and(|rest| {
+            left.set(rest);
+            true
+        })
+    };
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    assert!(project_leaves_reserving(&mut art, &h, None, &reserve), "charged {}", charged.get());
+    assert_eq!(charged.get(), 200);
+    let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
+    assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
 }

@@ -1,13 +1,28 @@
+use std::cell::Cell;
+
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
-use super::mesh::GradientMesh;
+use super::mesh::{GradientMesh, MeshPiece};
 use super::warp::map_nonlinear;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
-    blend_expand,
 };
 
 /// Optional hook that converts nodes the pure evaluation can't map (text) to outlines.
 pub type Outliner<'a> = Option<&'a dyn Fn(&Node) -> Option<Node>>;
+
+/// An outliner that receives the number of ancestor levels and whether the node supplies a clip region.
+#[derive(Clone, Copy)]
+pub struct DepthOutliner<'a> {
+    outline: &'a dyn Fn(&Node, usize, bool) -> Option<Node>,
+    level: usize,
+    clipping: bool,
+}
+
+impl<'a> DepthOutliner<'a> {
+    pub fn new(outline: &'a dyn Fn(&Node, usize, bool) -> Option<Node>) -> Self {
+        Self { outline, level: 0, clipping: false }
+    }
+}
 
 /// Distort Pattern Fills: the tiles pattern swatch `name` painted with placement `xf` lays over
 /// `region` (see [`crate::PatternDef::instances_in`]); `None` without such a swatch.
@@ -18,6 +33,8 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 pub struct Hooks<'a> {
     /// Type as its glyph outlines, a symbol instance as its art (see [`Outliner`]).
     pub outline: Outliner<'a>,
+    /// Outline the node at its drawing depth when evaluating print artwork.
+    pub outline_at_depth: Option<DepthOutliner<'a>>,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
     /// when it has none to bake).
     pub appearance: Outliner<'a>,
@@ -26,11 +43,39 @@ pub struct Hooks<'a> {
     /// the bent outlines at their own weight (#6644). `None` when a piece has nothing to bake, and
     /// without this hook nothing in type's outlines is baked.
     pub type_appearance: Outliner<'a>,
+    /// Bake appearance only for visible envelope output.
+    pub visible_appearance_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
     /// instances ([`crate::RepeatSpec::expand`]).
     pub symbols: Option<&'a crate::Document>,
+    /// Charge generated nodes, or check cancellation with zero. After refusal, keep returning false.
+    pub reserve: Option<&'a dyn Fn(usize) -> bool>,
+    /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
+    /// separate art, before an envelope maps it (`None` when it has no such clip).
+    pub separate_clip: Outliner<'a>,
+}
+
+impl Hooks<'_> {
+    pub(super) fn child(self) -> Self {
+        Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { level: o.level + 1, ..o }), ..self }
+    }
+
+    fn with_clipping(self, clipping: impl FnOnce(bool) -> bool) -> Self {
+        Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { clipping: clipping(o.clipping), ..o }), ..self }
+    }
+
+    fn member(self, is_clip: bool) -> Self {
+        self.child().with_clipping(|clipping| clipping || is_clip)
+    }
+
+    fn outline_node(self, n: &Node) -> Option<Node> {
+        match self.outline_at_depth {
+            Some(o) => (o.outline)(n, o.level, o.clipping),
+            None => self.outline.and_then(|h| h(n)),
+        }
+    }
 }
 
 impl<'a> From<Outliner<'a>> for Hooks<'a> {
@@ -72,12 +117,47 @@ pub(super) struct Warper<'a> {
     /// along the bent outlines at their own weight (#6644). Groups so marked in the contents as
     /// they are, art an earlier Expand made of type, are plain art.
     pub(super) type_outlines: bool,
+    /// Reservations made by the expansion or hook whose result the envelope is mapping.
+    pub(super) prepaid: Option<&'a Cell<usize>>,
+    /// The print transfer retains hidden source geometry without generating its artwork.
+    pub(super) hidden: bool,
 }
 
 impl Warper<'_> {
     /// This warper one hook deeper (`None` past [`MAX_HOOK_DEPTH`]).
     fn deeper(&self) -> Option<Self> {
         (self.depth < MAX_HOOK_DEPTH).then_some(Self { depth: self.depth + 1, ..*self })
+    }
+
+    fn map_generated(&self, node: &Node, before: usize) -> Option<Node> {
+        // Remapping nodes already charged by their producer should use those reservations.
+        // Keep that credit local to this output so a later sibling pays for its own work.
+        let reserved = before - PlacementBudget::left();
+        let prepaid = if PlacementBudget::active() {
+            let count = node.count_with_masks();
+            // Hooks without a producer reservation still have to pay for the art they
+            // already returned, including when its mapping or a later sibling refuses.
+            let uncharged = count.saturating_sub(reserved);
+            if !PlacementBudget::charge_generated(uncharged) {
+                return None;
+            }
+            count
+        } else {
+            0
+        };
+        let prepaid = Cell::new(prepaid);
+        map_node(node, &Warper { prepaid: Some(&prepaid), ..*self })
+    }
+
+    fn reserve_node(&self) -> bool {
+        if let Some(prepaid) = self.prepaid
+            && let Some(left) = prepaid.get().checked_sub(1)
+        {
+            prepaid.set(left);
+            true
+        } else {
+            PlacementBudget::reserve(1)
+        }
     }
 }
 
@@ -95,22 +175,95 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
-pub(super) fn map_node(n: &Node, w: &Warper) -> Node {
+pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
+    if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
+        return None;
+    }
+    if w.hidden {
+        return map_plain_node(n, w);
+    }
+    // Live generators use their source appearance before their output reaches this check.
+    let hidden;
+    let w = if w.hooks.visible_appearance_only && (!n.visible || n.is_template()) {
+        hidden = Warper { hooks: Hooks { appearance: None, type_appearance: None, visible_appearance_only: false, ..w.hooks }, ..*w };
+        &hidden
+    } else {
+        w
+    };
+    // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
+    // strokes, frame and inline art are kept apart from the region first.
+    if n.clips()
+        && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
+        && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
+    {
+        return map_node(&separated, w);
+    }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art.
+    let before = PlacementBudget::left();
     if w.options.distort_appearance
         && let Some(d) = &deeper
         && let Some(o) = w.hooks.appearance.and_then(|h| h(n))
     {
-        return map_node(&o, d);
+        return d.map_generated(&o, before);
+    }
+    if PlacementBudget::refused() {
+        return None;
     }
     // Distort Pattern Fills: the tiles bend with the art (not the patterns inside them).
+    let before = PlacementBudget::left();
     if w.options.patterns()
         && let Some(d) = &deeper
         && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p))
     {
         let inner = Warper { options: EnvelopeOptions { distort_pattern_fills: false, ..d.options }, ..*d };
-        return map_node(&o, &inner);
+        return inner.map_generated(&o, before);
+    }
+    if PlacementBudget::refused() {
+        return None;
+    }
+    let before = PlacementBudget::left();
+    match &n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+            if let Some(d) = deeper {
+                // Type outlined while expanding this artwork stays type under the outer warp.
+                let d = Warper { type_outlines: true, ..d };
+                return d.map_generated(&expanded_group_hooks(n, w.hooks), before);
+            }
+        }
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => {
+            if let Some(d) = deeper
+                && let Some(o) = w.hooks.outline_node(n)
+            {
+                let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
+                return d.map_generated(&carry_look(n, o), before);
+            }
+        }
+        // Its art is plain, so it warps at this depth.
+        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_group_hooks(n, w.hooks), before),
+        _ => {}
+    }
+    map_plain_node(n, w)
+}
+
+fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
+    // A warped vector node takes work even if another member later refuses the expansion.
+    // Images reserve their mesh pieces separately.
+    if PlacementBudget::refused() || (!matches!(&n.kind, NodeKind::Image(_)) && !w.reserve_node()) {
+        return None;
+    }
+    let reserve = |nodes| w.hooks.reserve.is_none_or(|reserve| reserve(nodes));
+    if w.hooks.reserve.is_some() {
+        let members = if is_live(n) {
+            // A live object at the depth limit is retained whole.
+            n.children().into_iter().flatten().map(|c| c.count_with_masks()).sum::<usize>()
+        } else {
+            0
+        };
+        let unlinked = n.extras().mask.as_ref().filter(|m| !m.linked).map_or(0, |m| m.art.count_with_masks());
+        if !reserve(usize::from(!n.is_ruler_guide()) + members + unlinked) {
+            return None;
+        }
     }
     let mut out = n.clone();
     // Distort Linear Gradients: the gradient vectors follow the warp where they sit.
@@ -121,7 +274,8 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Node {
     }
     // A linked opacity mask bends with the object it masks; an unlinked one stays where it is.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
-        m.art = Arc::new(map_node(&m.art, w));
+        let hooks = w.hooks.child().with_clipping(|_| false);
+        m.art = Arc::new(map_node(&m.art, &Warper { hooks, ..*w })?);
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -136,36 +290,28 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Node {
             // mask, mapped above, bends as other art does.
             let typed = Warper { hooks: Hooks { appearance: w.hooks.type_appearance, ..w.hooks }, ..*w };
             let w = if w.type_outlines && n.extras().type_outlines { &typed } else { w };
-            for c in children.iter_mut() {
-                *c = Arc::new(map_node(c, w));
+            let geometry_children = geometry_children(n);
+            let clips = n.clips();
+            for (index, c) in children.iter_mut().enumerate() {
+                let hidden = w.hidden || (w.hooks.reserve.is_some() && index >= geometry_children && !c.visible);
+                let hooks = w.hooks.member(index == 0 && clips);
+                *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
             }
         }
-        NodeKind::Mesh(m) => m.map(w.f),
-        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-            if let Some(d) = &deeper {
-                // The type's outlines in its art are type (an envelope inside the envelope, #6644).
-                return map_node(&expanded_group_hooks(n, w.hooks), &Warper { type_outlines: true, ..*d });
+        NodeKind::Mesh(m) => {
+            m.map(w.f);
+            if let Some(extras) = out.extras_if_any() {
+                extras.mesh_grid = None;
             }
         }
-        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => {
-            if let Some(d) = &deeper
-                && let Some(o) = w.hooks.outline.and_then(|h| h(n))
-            {
-                // Type's outlines are type (#6644, the group arm above).
-                let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..*d };
-                return map_node(&carry_look(n, o), &d);
-            }
-        }
-        NodeKind::Image(im) => {
+        NodeKind::Image(im) if !w.hidden => {
             let im = im.clone();
-            return warp_image(&out, &im, w);
+            let art = warp_image(&out, &im, w);
+            return (!PlacementBudget::refused() && reserve(0)).then_some(art);
         }
-        // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => return map_node(&expanded_group_hooks(n, w.hooks), w),
-        // A ruler guide has no shape to warp.
-        NodeKind::RulerGuide { .. } => {}
+        _ => {}
     }
-    out
+    Some(out)
 }
 
 /// The affine map taking triangle `s` to triangle `d` (`None` when `s` is degenerate).
@@ -191,7 +337,7 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
         g.kind = NodeKind::Group { children: vec![], clip: false };
         return g;
     }
-    mesh_warp_image(n, im, w.f, k, !w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency)
+    warp_image_pieces(n, im, w.f, k, (!w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency), None, w.hooks.reserve)
 }
 
 /// How many objects [`mesh_warp_image`] makes of one image with `cells` rows and columns: two
@@ -212,18 +358,18 @@ pub fn mesh_warp_cost(cells: usize) -> usize {
 /// partly transparent image keeps its own alpha there. More cells than [`MAX_GENERATED`] objects
 /// allow make an empty group.
 pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, cells: usize, pixelated: bool, masked: bool) -> Node {
-    mesh_warp_image_with(n, im, f, cells, pixelated, masked, None)
+    warp_image_pieces(n, im, f, cells, (pixelated, masked), None, None)
 }
 
-/// [`mesh_warp_image`], each piece reaching `overlap` points past its edges when given.
-pub(crate) fn mesh_warp_image_with(
+/// Spend the shared budget before allocating each surviving triangle and stop on refusal.
+pub(crate) fn warp_image_pieces(
     n: &Node,
     im: &ImageObject,
     f: &dyn Fn(Point) -> Point,
     cells: usize,
-    pixelated: bool,
-    masked: bool,
+    (pixelated, masked): (bool, bool),
     overlap: Option<f64>,
+    reserve: Option<&dyn Fn(usize) -> bool>,
 ) -> Node {
     let k = cells.max(1);
     let mut g = n.clone();
@@ -237,6 +383,7 @@ pub(crate) fn mesh_warp_image_with(
         e.embedded_profile = false;
     }
     if mesh_warp_cost(k) > MAX_GENERATED {
+        PlacementBudget::refuse();
         return g;
     }
     // A grayscale image's fill color colorizes each piece, overprinting and opaque as the image's
@@ -250,14 +397,20 @@ pub(crate) fn mesh_warp_image_with(
     // A distorted image's pixels reach the page through its projective map.
     let to_page = n.image_map().filter(|_| n.is_distorted_image());
     let place = |p: Point| to_page.and_then(|m| m.apply(p)).unwrap_or(im.xf * p);
-    let mut pieces = Vec::with_capacity(2 * k * k);
-    for j in 0..k {
+    let mut pieces = if reserve.is_none() { Vec::with_capacity(2 * k * k) } else { Vec::new() };
+    'rows: for j in 0..k {
+        if reserve.is_some_and(|charge| !charge(0)) {
+            break;
+        }
         for i in 0..k {
             let s = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
             let d = s.map(|p| f(place(p)));
             for t in [[0, 1, 2], [0, 2, 3]] {
                 let (st, dt) = (t.map(|v| s[v]), t.map(|v| d[v]));
                 let Some(xf) = affine_between(st, dt) else { continue };
+                if !reserve.is_none_or(|charge| charge(if masked { 2 } else { 3 })) {
+                    break 'rows;
+                }
                 let c = Point::new((dt[0].x + dt[1].x + dt[2].x) / 3.0, (dt[0].y + dt[1].y + dt[2].y) / 3.0);
                 let tri: Vec<Point> = match overlap {
                     Some(g) => grown_triangle(dt, g),
@@ -338,7 +491,13 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
         },
         _ => None,
     };
-    let plain = |items: Vec<AppearanceItem>| {
+    let plain = |items: Vec<AppearanceItem>, outer_group: usize| {
+        if !reserve_placement_work(|| {
+            let mask_count = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+            n.count_with_masks() - mask_count + outer_group
+        }) {
+            return None;
+        }
         let mut p = Node {
             appearance: Appearance { items, ..Default::default() }.into(),
             opacity: 1.0,
@@ -350,17 +509,25 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
             ..n.clone()
         };
         p.extras_mut().mask = None;
-        Arc::new(p)
+        Some(Arc::new(p))
     };
     let mut pieces = vec![];
     let mut rest = vec![];
     for i in &n.appearance.items {
-        let Some((tiles, opacity, blend)) = def(i) else {
+        let tile_art = def(i);
+        if PlacementBudget::refused() {
+            return None;
+        }
+        let Some((tiles, opacity, blend)) = tile_art else {
             rest.push(i.clone());
             continue;
         };
+        // Each tiled fill adds a clip and its group, and the first adds the outer group.
+        if !PlacementBudget::reserve(2 + usize::from(pieces.is_empty())) {
+            return None;
+        }
         if !rest.is_empty() {
-            pieces.push(plain(std::mem::take(&mut rest)));
+            pieces.push(plain(std::mem::take(&mut rest), 0)?);
         }
         let mut clip = Node::path(n.id, path.clone(), Appearance::default());
         if let NodeKind::Path { clipping, rule: r, .. } = &mut clip.kind {
@@ -373,7 +540,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
         pieces.push(Arc::new(g));
     }
     if !rest.is_empty() {
-        pieces.push(plain(rest));
+        pieces.push(plain(rest, usize::from(pieces.is_empty()))?);
     }
     Some(Node {
         kind: NodeKind::Group { children: pieces, clip: false },
@@ -407,11 +574,16 @@ pub fn is_drawn_live(n: &Node) -> bool {
 }
 
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
-/// where the colour hardly changes ([`GradientMesh::pieces`]).
+/// where the color hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
+    mesh_piece_nodes(m, m.pieces(n))
+}
+
+/// Turn the mesh pieces into filled paths and carry over their source inks.
+pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
-    m.pieces(n)
+    pieces
         .into_iter()
         .map(|q| {
             // Pieces of one patch share attribution, including after envelopes move them.
@@ -459,28 +631,135 @@ pub fn expand_live_with(n: &Node, outline: Outliner) -> Vec<Node> {
 /// [`expand_live_with`] with everything an envelope can ask of the crates above (see [`Hooks`]).
 pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
     let _generating = Generating::enter();
+    let reserve = |nodes| hooks.reserve.is_none_or(|charge| charge(nodes));
+    if !reserve(0) {
+        return vec![];
+    }
     match &n.kind {
-        NodeKind::Blend { children, spec } => blend_expand(children, spec),
+        NodeKind::Blend { children, spec } => {
+            if let Some(charge) = hooks.reserve
+                && !charge(blend_cost(children, spec))
+            {
+                return vec![];
+            }
+            crate::blend::blend_expand_with(children, spec, PlacementBudget::active().then_some(PlacementBudget::reserve)).unwrap_or_default()
+        }
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
-        NodeKind::Mesh(m) => mesh_quad_nodes(m, 8),
-        NodeKind::Repeat(r) => r.expand(hooks.symbols),
-        NodeKind::PlacedDocument(p) => p.art(n),
-        NodeKind::Intertwine { children } => crate::intertwine::expand(children),
-        NodeKind::Image(_) => vec![crate::image_quad::distorted_art(n).unwrap_or_else(|| n.clone())],
+        NodeKind::Mesh(m) => {
+            const SUBDIVISION: usize = 8;
+            if let Some(reserve) = hooks.reserve {
+                let mut art = Vec::new();
+                let complete = m.try_piece_patches(SUBDIVISION, reserve, |pieces| art.extend(mesh_piece_nodes(m, pieces)));
+                return if complete { art } else { vec![] };
+            }
+            mesh_quad_nodes(m, SUBDIVISION)
+        }
+        NodeKind::Repeat(r) if hooks.reserve.is_none() && !PlacementBudget::active() => r.expand(hooks.symbols),
+        // Both budgets are charged for every copy before any source art is cloned.
+        NodeKind::Repeat(r) => r.expand_bounded(hooks.symbols, |cost| reserve(cost) && PlacementBudget::reserve(cost)).unwrap_or_default(),
+        NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve).into_iter().collect(),
+        NodeKind::Intertwine { children } if PlacementBudget::active() => {
+            crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
+        }
+        NodeKind::Intertwine { children } => crate::intertwine::expand_budgeted(children, hooks.reserve),
+        NodeKind::Image(_) if n.is_distorted_image() => {
+            crate::image_quad::distorted_art_budgeted(n, crate::image_quad::Density::PAGE, hooks.reserve).into_iter().collect()
+        }
         _ => vec![n.clone()],
     }
 }
 
-/// A live object evaluated into a plain group (keeping the object's id, name and transparency).
+/// Reserve all key copies and bound the size of each interpolated step before preparing the pairs.
+fn blend_cost(keys: &[Arc<Node>], spec: &crate::BlendSpec) -> usize {
+    let keys_cost = keys.iter().map(|k| k.count_with_masks()).sum::<usize>();
+    keys.windows(2)
+        .zip(crate::blend::blend_steps(keys, spec))
+        .filter(|(_, steps)| *steps != 0)
+        .fold(keys_cost, |total, (pair, steps)| total.saturating_add(steps.saturating_mul(blend_step_cost(&pair[0], &pair[1]))))
+}
+
+fn blend_step_cost(a: &Node, b: &Node) -> usize {
+    match (&a.kind, &b.kind) {
+        // Paired groups may retain members from both keys.
+        (NodeKind::Group { children: a, clip: ac }, NodeKind::Group { children: b, clip: bc }) if ac == bc && (!ac || a.len() == b.len()) => {
+            let paired = a.iter().zip(b).map(|(a, b)| blend_step_cost(a, b)).sum::<usize>();
+            // An unmatched member interpolates against its collapsed copy, so it can expand as a
+            // pair of itself does (a compound split into one member per contour).
+            let rest = a.iter().skip(b.len()).chain(b.iter().skip(a.len())).map(|n| blend_step_cost(n, n).max(n.count_with_masks())).sum::<usize>();
+            1 + paired + rest
+        }
+        // Compound interpolation can split the contours into individual members.
+        (NodeKind::Compound { children: a, .. }, NodeKind::Compound { children: b, .. }) => {
+            let contours = |nodes: &[Arc<Node>]| nodes.iter().filter_map(|n| n.path_data()).map(|p| p.subpaths.len()).sum::<usize>();
+            1 + contours(a).max(contours(b))
+        }
+        _ => a.count_with_masks().max(b.count_with_masks()),
+    }
+}
+
+/// A live object evaluated into a group (keeping the object's id, name and transparency).
 pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
     expanded_group_hooks(n, outline.into())
+}
+
+/// Like [`expanded_group_hooks`], with a generation budget for placed copies and image warps.
+/// Return the group and its object count, or `None` if the budget is exceeded.
+pub fn expanded_group_bounded(n: &Node, hooks: Hooks, mut limit: usize) -> Option<(Node, usize)> {
+    expanded_group_charged(n, hooks, &mut limit)
+}
+
+/// Like [`expanded_group_bounded`], debiting generation reservations even when evaluation
+/// refuses the expansion or the caller discards the returned group.
+pub fn expanded_group_charged(n: &Node, hooks: Hooks, left: &mut usize) -> Option<(Node, usize)> {
+    with_placement_work(left, || {
+        let group = expanded_group_hooks(n, hooks);
+        let used = group.count_with_masks();
+        (group, used)
+    })
+}
+
+/// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
+/// and the caller's count of newly constructed nodes, even when placement is refused.
+pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
+    let limit = *left;
+    let _budget = PlacementBudget::enter(limit);
+    let (art, used) = build();
+    let reserved = limit - PlacementBudget::left();
+    if PlacementBudget::refused() {
+        *left -= reserved;
+        return None;
+    }
+    *left -= reserved.max(used).min(limit);
+    (used <= limit).then_some((art, used))
 }
 
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     let _generating = Generating::enter();
-    let children = expand_live_hooks(n, hooks).into_iter().map(Arc::new).collect();
-    let mut g = Node::new(n.id, NodeKind::Group { children, clip: false });
+    let clipped = matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped));
+    if PlacementBudget::active() {
+        let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+        // A clipped Repeater's expansion already includes the group that becomes its root.
+        if !PlacementBudget::reserve(mask.saturating_add(usize::from(!clipped))) {
+            return Node::group(n.id, vec![]);
+        }
+    }
+    expanded_group_with_children(n, expand_live_hooks(n, hooks))
+}
+
+/// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
+/// and opacity mask. Its effects and other extras are left to the caller.
+pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
+    let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
+        && expanded.len() == 1
+        && expanded[0].clips()
+    {
+        let mut clip = expanded.remove(0);
+        clip.id = n.id;
+        clip
+    } else {
+        Node::new(n.id, NodeKind::Group { children: expanded.into_iter().map(Arc::new).collect(), clip: false })
+    };
     g.name = n.name.clone();
     g.visible = n.visible;
     g.locked = n.locked;
@@ -507,7 +786,26 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
+    expand_deep_drawing(n, hooks, false)
+}
+
+/// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
+pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
+    expand_deep_drawing(n, hooks, true)
+}
+
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
+    if hooks.visible_appearance_only && (!n.visible || n.is_template()) {
+        return n.clone();
+    }
     let _generating = Generating::enter();
+    if keep_mounted
+        && let NodeKind::PlacedDocument(p) = &n.kind
+        && hooks.symbols.and_then(|doc| doc.mounted_placement(p)).is_some()
+    {
+        // The writer charges the artwork when it draws this placement.
+        return n.clone();
+    }
     let mut out = if is_drawn_live(n) {
         let g = expanded_group_hooks(n, hooks);
         if !Generating::charge(g.count()) {
@@ -517,24 +815,49 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     } else {
         n.clone()
     };
+    let geometry_children = geometry_children(&out);
+    let clips = out.clips();
     if let Some(ch) = out.children_mut() {
-        for c in ch.iter_mut() {
+        for (index, c) in ch.iter_mut().enumerate() {
+            if hooks.reserve.is_some() && index >= geometry_children && !c.visible {
+                continue;
+            }
+            if !hooks.reserve.is_none_or(|reserve| reserve(0)) {
+                break;
+            }
             // A distorted image with fills, strokes or effects of its own stays an image: whoever
             // draws the art draws it with them, as it draws a distorted image anywhere else.
             if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                *c = Arc::new(expand_deep_hooks(c, hooks));
+                let hooks = hooks.member(index == 0 && clips);
+                *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
             }
         }
     }
     out
 }
 
+/// Hidden contours and clipping paths still supply geometry to their containers.
+fn geometry_children(n: &Node) -> usize {
+    if matches!(n.kind, NodeKind::Compound { .. }) { usize::MAX } else { usize::from(n.clips()) }
+}
+
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything
 /// inside them) may make.
 pub const MAX_GENERATED: usize = 4_000_000;
+
+/// Share one budget across a drawn expansion and the live objects it draws later.
+pub fn with_generation_budget<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    let _generating = Generating::with_limit(limit);
+    run()
+}
+
+/// Charge deferred artwork drawn inside a generation budget.
+pub fn charge_generated(n: usize) -> bool {
+    Generating::charge(n)
+}
 
 std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
@@ -542,25 +865,105 @@ std::thread_local! {
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+std::thread_local! {
+    static PLACEMENT_BUDGET: std::cell::Cell<Option<PlacementWork>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct PlacementWork {
+    left: usize,
+    refused: bool,
+}
+
+struct PlacementBudget(Option<PlacementWork>);
+
+impl PlacementBudget {
+    fn enter(limit: usize) -> Self {
+        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false })))
+    }
+
+    fn active() -> bool {
+        PLACEMENT_BUDGET.get().is_some()
+    }
+
+    fn left() -> usize {
+        PLACEMENT_BUDGET.get().map_or(0, |work| work.left)
+    }
+
+    fn refused() -> bool {
+        PLACEMENT_BUDGET.get().is_some_and(|work| work.refused)
+    }
+
+    fn refuse() {
+        if let Some(mut work) = PLACEMENT_BUDGET.get() {
+            work.refused = true;
+            PLACEMENT_BUDGET.set(Some(work));
+        }
+    }
+
+    /// Debit work a hook already completed, even when its output exceeds the allowance.
+    fn charge_generated(count: usize) -> bool {
+        let Some(mut work) = PLACEMENT_BUDGET.get() else { return true };
+        work.refused |= count > work.left;
+        work.left = work.left.saturating_sub(count);
+        PLACEMENT_BUDGET.set(Some(work));
+        !work.refused
+    }
+
+    fn reserve(count: usize) -> bool {
+        let Some(mut work) = PLACEMENT_BUDGET.get() else { return true };
+        if let Some(left) = work.left.checked_sub(count).filter(|_| !work.refused) {
+            work.left = left;
+        } else {
+            work.refused = true;
+        }
+        PLACEMENT_BUDGET.set(Some(work));
+        !work.refused
+    }
+}
+
+impl Drop for PlacementBudget {
+    fn drop(&mut self) {
+        PLACEMENT_BUDGET.set(self.0);
+    }
+}
+
+/// Reserve the nodes a live-expansion hook will generate before it allocates them.
+/// The estimate runs only during bounded placement.
+pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
+    !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
+}
+
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
 struct Generating(bool);
 
 impl Generating {
     fn enter() -> Self {
+        Self::with_limit(MAX_GENERATED)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         let outermost = GENERATED_LEFT.get().is_none();
         if outermost {
-            GENERATED_LEFT.set(Some(MAX_GENERATED));
+            GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
         }
         Self(outermost)
     }
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
+        if !PlacementBudget::reserve(n) {
+            return false;
+        }
         match GENERATED_LEFT.get() {
             None => true,
             Some(left) => {
                 GENERATED_LEFT.set(Some(left.saturating_sub(n)));
-                n <= left
+                if n > left {
+                    PlacementBudget::refuse();
+                    return false;
+                }
+                true
             }
         }
     }
@@ -588,10 +991,11 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
     any
 }
 
-/// Largest stroke outset in a subtree (for visual bounds of envelopes, blends and repeats, and the
-/// reach of symbol art), type's character strokes included as type's own visual bounds measure them
-/// ([`crate::TextObject::char_stroke_outset`]): in an envelope they paint at their own weight
-/// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). With
+/// Largest paint outset in a subtree (for visual bounds of envelopes, blends and repeats, and the
+/// reach of symbol art), character fills and strokes included as type's own visual bounds measure them
+/// ([`crate::TextObject::char_paint_outset`]): in an envelope they paint at their own weight
+/// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
+/// type frames and baselines also count outside perspective, where the type path draws. With
 /// `symbols`, the outsets in the art of the symbols its instances show count too
 /// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
@@ -602,7 +1006,10 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
         n.walk_art(&mut |c| {
             o = o.max(c.appearance.outset());
             if let NodeKind::Text(t) = &c.kind {
-                o = o.max(t.char_stroke_outset());
+                o = o.max(t.char_paint_outset());
+                if c.extras().perspective.is_none() {
+                    o = o.max(t.type_path_outset());
+                }
             }
             if let (Some(s), NodeKind::SymbolInstance { symbol, .. }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)
@@ -613,4 +1020,269 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
         });
     }
     o
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn image_envelope() -> Node {
+        let image = Node::new(
+            NodeId(1),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "fixture".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        Node::new(
+            NodeId(2),
+            NodeKind::Envelope {
+                content: vec![Arc::new(image)],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 0.0,
+                editing: false,
+            },
+        )
+    }
+
+    #[test]
+    fn review_refused_warp_charges_earlier_vectors() {
+        let path =
+            Arc::new(Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let remaining = |paths| {
+            let mut warp = image_envelope();
+            let NodeKind::Envelope { content, .. } = &mut warp.kind else { panic!("expected an envelope") };
+            content.insert(0, Arc::new(Node::group(NodeId(4), vec![path.clone(); paths])));
+            let mut left = 32;
+            assert!(expanded_group_charged(&warp, Hooks::default(), &mut left).is_none(), "the image mesh must refuse");
+            left
+        };
+        assert!(remaining(12) < remaining(1), "the larger discarded vector warp must spend more generation capacity");
+    }
+
+    #[test]
+    fn review_unmetered_hook_output_spends_budget_on_refusal() {
+        let path =
+            Arc::new(Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut warp = image_envelope();
+        let NodeKind::Envelope { content, options, .. } = &mut warp.kind else { panic!("expected an envelope") };
+        *content = vec![path.clone()];
+        options.distort_appearance = true;
+        let appearance = |n: &Node| {
+            (n.id == path.id).then(|| {
+                let children = (5..17).map(|id| Arc::new(Node::group(NodeId(id), vec![]))).collect();
+                Node::group(NodeId(4), children)
+            })
+        };
+        let hooks = Hooks { appearance: Some(&appearance), ..Default::default() };
+        let mut left = 8;
+        assert!(expanded_group_charged(&warp, hooks, &mut left).is_none());
+        assert_eq!(left, 0, "work an unmetered hook already produced spends the remaining allowance");
+        let (expanded, count) = expanded_group_bounded(&warp, hooks, 20).unwrap();
+        assert_eq!(count, expanded.count_with_masks());
+    }
+
+    #[test]
+    fn review_warp_generation_refusal_aborts_bounded_placement() {
+        let warp = image_envelope();
+        let (_, cost) = expanded_group_bounded(&warp, Hooks::default(), 1000).unwrap();
+        assert!(cost > 2, "the image produces mesh pieces");
+        let _generating = Generating::enter();
+        assert!(Generating::charge(MAX_GENERATED - mesh_warp_cost(4) + 1));
+        let mut left = 1000;
+        assert!(expanded_group_charged(&warp, Hooks::default(), &mut left).is_none(), "missing mesh pieces must refuse the arrangement");
+        assert!(left < 1000, "a refused expansion still charges its reservations");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mesh_fixture() -> Node {
+        let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
+        let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
+        Node::new(NodeId(1), NodeKind::Mesh(mesh))
+    }
+
+    #[test]
+    fn print_mesh_leaves_the_unused_estimate_for_later_art() {
+        let node = mesh_fixture();
+        let art = expand_live(&node);
+        let actual = art.len();
+        let upper = 2 * 8_usize.pow(2);
+        assert!(actual < upper);
+        let budget = upper + actual - 1;
+        let remaining = std::cell::Cell::new(budget);
+        let reserve = |nodes| {
+            remaining.get().checked_sub(nodes).is_some_and(|left| {
+                remaining.set(left);
+                true
+            })
+        };
+        let hooks = Hooks { reserve: Some(&reserve), ..Default::default() };
+        assert_eq!(expand_live_hooks(&node, hooks), art);
+        assert_eq!(expand_live_hooks(&node, hooks), art, "a later mesh can use the unused estimate");
+        assert_eq!(remaining.get(), budget - 2 * actual);
+    }
+
+    #[test]
+    fn print_mesh_reserves_each_patch_and_stops_on_cancel_or_refusal() {
+        let node = mesh_fixture();
+        let ordinary = expand_live(&node);
+        let first_charge = std::cell::Cell::new(None);
+        let stopped = std::cell::Cell::new(false);
+        for cancel in [false, true] {
+            first_charge.set(None);
+            stopped.set(false);
+            let reserve = |nodes| {
+                assert!(!stopped.get(), "stop after the first refusal");
+                if nodes == 0 {
+                    stopped.set(cancel && first_charge.get().is_some());
+                    return !stopped.get();
+                }
+                if first_charge.get().is_none() {
+                    first_charge.set(Some(nodes));
+                    return nodes < ordinary.len();
+                }
+                stopped.set(true);
+                false
+            };
+            assert!(expand_live_hooks(&node, Hooks { reserve: Some(&reserve), ..Default::default() }).is_empty());
+            assert_eq!(first_charge.get(), Some(1), "the first patch merges into one piece");
+            assert!(stopped.get(), "the next patch must encounter cancellation or a refused charge");
+        }
+        let balance = std::cell::Cell::new(ordinary.len());
+        let reserve = |nodes| {
+            balance.get().checked_sub(nodes).is_some_and(|left| {
+                balance.set(left);
+                true
+            })
+        };
+        assert_eq!(expand_live_hooks(&node, Hooks { reserve: Some(&reserve), ..Default::default() }), ordinary);
+        assert_eq!(balance.get(), 0);
+    }
+
+    #[test]
+    fn print_envelope_reserves_image_triangles_before_retaining_them() {
+        let image = Node::new(
+            NodeId(1),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "image".into(),
+                width: 32,
+                height: 32,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        for preserve_shape in [PreserveShape::ClippingMask, PreserveShape::Transparency] {
+            let envelope = Node::new(
+                NodeId(2),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(image.clone())],
+                    kind: Box::new(crate::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 30.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: crate::live::WARP_NET,
+                    }),
+                    fidelity: 100.0,
+                    options: EnvelopeOptions { preserve_shape, ..EnvelopeOptions::NEW },
+                    frame: Box::new(Affine::IDENTITY),
+                    editing: false,
+                },
+            );
+            let art = expand_live(&envelope);
+            let actual = art.iter().map(Node::count_with_masks).sum::<usize>();
+            assert!(actual > 100);
+            let balance = std::cell::Cell::new(actual);
+            let refused = std::cell::Cell::new(None);
+            let reserve = |nodes| {
+                if refused.get().is_some() {
+                    return false;
+                }
+                if let Some(left) = balance.get().checked_sub(nodes) {
+                    balance.set(left);
+                    true
+                } else {
+                    refused.set(Some(nodes));
+                    false
+                }
+            };
+            let hooks = Hooks { reserve: Some(&reserve), ..Default::default() };
+            assert_eq!(expand_live_hooks(&envelope, hooks), art);
+            assert_eq!(balance.get(), 0);
+            balance.set(10);
+            assert!(expand_live_hooks(&envelope, hooks).is_empty());
+            assert_eq!(refused.get(), Some(if preserve_shape == PreserveShape::Transparency { 2 } else { 3 }));
+        }
+    }
+
+    #[test]
+    fn print_envelope_skips_hidden_direct_content_and_keeps_group_geometry() {
+        let shape = |id, size, visible| {
+            let mut node = Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+            node.visible = visible;
+            Arc::new(node)
+        };
+        let group = Node::group(NodeId(4), vec![shape(1, 10.0, true), shape(2, 20.0, false)]);
+        let envelope = Node::new(
+            NodeId(5),
+            NodeKind::Envelope {
+                content: vec![shape(3, 30.0, false), Arc::new(group)],
+                kind: Box::new(crate::EnvelopeKind::Warp {
+                    style: "arc".into(),
+                    bend: 35.0,
+                    h: 0.0,
+                    v: 0.0,
+                    horizontal: true,
+                    version: crate::live::WARP_NET,
+                }),
+                fidelity: 100.0,
+                options: EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+                editing: false,
+            },
+        );
+        let ordinary = expand_live(&envelope);
+        let actual = expand_live_hooks(&envelope, Hooks { reserve: Some(&|_| true), ..Default::default() });
+        assert_eq!(actual, ordinary[1..]);
+    }
+
+    #[test]
+    fn repeat_and_blend_charge_before_copying_and_stop_on_refusal() {
+        let mut key = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut mask = crate::OpacityMask::new(Node::group(NodeId(2), vec![]), true);
+        mask.linked = false;
+        let mask_art = Arc::clone(&mask.art);
+        key.extras_mut().mask = Some(Box::new(mask));
+        let key = Arc::new(key);
+        let repeat = NodeKind::Repeat(crate::RepeatSpec::grid(vec![key.clone()], 2.0, 2.0));
+        let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(3), ..Default::default() };
+        let blend = NodeKind::Blend { children: vec![key.clone(), key], spec: Box::new(spec) };
+        for kind in [repeat, blend] {
+            let node = Node::new(NodeId(3), kind);
+            let charged = std::cell::Cell::new(0);
+            let references = Arc::strong_count(&mask_art);
+            let reserve = |nodes| {
+                assert_eq!(Arc::strong_count(&mask_art), references, "reserve before copying the keys or source");
+                charged.set(charged.get() + nodes);
+                nodes == 0
+            };
+            assert!(expand_live_hooks(&node, Hooks { reserve: Some(&reserve), ..Default::default() }).is_empty());
+            let generated = expand_live(&node).iter().map(Node::count_with_masks).sum::<usize>();
+            assert!(generated > 0 && generated <= charged.get());
+        }
+    }
 }

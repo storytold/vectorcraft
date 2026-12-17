@@ -15,8 +15,11 @@ pub(super) const INKSCAPE: &str = "http://www.inkscape.org/namespaces/inkscape";
 /// The layer name on root element `root` (`<svg id="Main">`, or its `data-name`), as exports of
 /// one-layer documents write it. An Inkscape root's id (`svg8`) is one Inkscape made up, not a name.
 pub(super) fn root_layer_name(root: XNode) -> Option<String> {
-    let id = root.attribute("id").filter(|_| root.attribute((INKSCAPE, "version")).is_none());
-    root.attribute("data-name").or(id).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+    root.attribute("data-name").or_else(|| root_layer_id(root)).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+pub(super) fn root_layer_id<'a>(root: XNode<'a, '_>) -> Option<&'a str> {
+    root.attribute("id").filter(|_| root.attribute((INKSCAPE, "version")).is_none())
 }
 
 /// The title the file gives root element `root`: the text of its first `<title>` child (the one
@@ -350,11 +353,26 @@ const MAX_GUIDES: usize = 10_000;
 pub(super) struct SavedGuide {
     vertical: bool,
     pos: f64,
+    /// The angle of an angled guide ([`vectorcraft_doc::Guide::angle`]); 0 for the others.
+    angle: f64,
     artboard: bool,
     pub(super) layer: Option<String>,
     name: Option<String>,
     hidden: bool,
     locked: bool,
+}
+
+/// An angled guide of the settings (`orientation="angled"`, with `position` and `angle`), its line taken through `user`:
+/// vertical, horizontal or angled as `user` turns it. None when `position` or `angle` is missing or not a finite number, or
+/// the mapped position is out of range; an error when `user` collapses the line.
+fn angled_guide<'a, 'input>(g: XNode<'a, 'input>, user: Affine) -> Option<Result<(XNode<'a, 'input>, bool, f64, f64), ()>> {
+    use vectorcraft_doc::MAX_COORD;
+
+    let number = |name| g.attribute(name)?.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let line = vectorcraft_doc::Guide { angle: number("angle")?, ..vectorcraft_doc::Guide::new(false, number("position")?) };
+    let Some(mapped) = line.mapped(user) else { return Some(Err(())) };
+    let tolerance = 8.0 * (MAX_COORD.next_up() - MAX_COORD);
+    (mapped.pos.abs() <= MAX_COORD + tolerance).then(|| Ok((g, mapped.vertical, mapped.pos.clamp(-MAX_COORD, MAX_COORD), mapped.angle)))
 }
 
 /// Settings must be in SVG or namespace-less metadata, matching usvg's accepted namespaces.
@@ -371,7 +389,8 @@ pub(super) fn settings_element<'a, 'input>(xml: &'a roxmltree::Document<'input>)
 /// `user` (user units → document points). `None` when the file has no such element. Unknown units
 /// read as none, and guides with an unknown orientation or a non-finite or out-of-range mapped
 /// position are skipped. Root transforms can swap guide axes; diagonal or collapsed guides are skipped
-/// with a warning. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
+/// with a warning. An angled guide ([`angled_guide`]) keeps its line through any root transform that
+/// does not collapse it. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
 /// says so when more were left out.
 pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
     let el = settings_element(xml)?;
@@ -380,6 +399,7 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         let vertical = match g.attribute("orientation")? {
             "vertical" => true,
             "horizontal" => false,
+            "angled" => return angled_guide(g, user),
             _ => return None,
         };
         let at = g.attribute("position")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
@@ -399,20 +419,21 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         let p = user * if vertical { craft_geom::Point::new(at, 0.0) } else { craft_geom::Point::new(0.0, at) };
         let vertical = mapped_vertical;
         let pos = if vertical { p.x } else { p.y };
-        (pos.is_finite() && pos.abs() <= vectorcraft_doc::MAX_COORD).then_some(Ok((g, vertical, pos)))
+        (pos.is_finite() && pos.abs() <= vectorcraft_doc::MAX_COORD).then_some(Ok((g, vertical, pos, 0.0)))
     });
     let mut guides = Vec::new();
     let (mut truncated, mut skipped_direction) = (false, false);
     for entry in valid {
         match entry {
             Err(()) => skipped_direction = true,
-            Ok((g, vertical, pos)) => {
+            Ok((g, vertical, pos, angle)) => {
                 if guides.len() == MAX_GUIDES {
                     truncated = true;
                 } else {
                     guides.push(SavedGuide {
                         vertical,
                         pos,
+                        angle,
                         artboard: g.attribute("artboard") == Some("true"),
                         layer: g.attribute("layer").map(str::to_string),
                         name: g.attribute("name").map(str::to_string),
@@ -453,8 +474,10 @@ pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides
     let mut by_layer: HashMap<NodeId, Vec<Arc<Node>>> = HashMap::new();
     for g in guides {
         let layer = g.layer.as_deref().and_then(|name| layers.get(name).copied()).unwrap_or(home);
-        let mut node =
-            Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: 0.0, artboard: board.filter(|_| g.artboard) });
+        let mut node = Node::new(
+            doc.alloc_id(),
+            NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: g.angle, artboard: board.filter(|_| g.artboard) },
+        );
         node.name = g.name;
         node.visible = !g.hidden;
         node.locked = g.locked;
@@ -528,7 +551,7 @@ mod tests {
     }
 
     fn guide(layer: Option<String>, pos: f64) -> SavedGuide {
-        SavedGuide { vertical: true, pos, artboard: false, layer, name: None, hidden: false, locked: false }
+        SavedGuide { vertical: true, pos, angle: 0.0, artboard: false, layer, name: None, hidden: false, locked: false }
     }
 
     /// Many guides on many layers: each guide lands on its named layer, a duplicate name means
