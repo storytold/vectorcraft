@@ -50,7 +50,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             // The tool's map has the outline edges, which erasing and splitting need.
             Some((m, _)) if m.shapes == shapes => m.as_ref(),
             _ => {
-                built = BuilderMap::of_shapes(shapes, erase || split_tol.is_some(), gap);
+                built = BuilderMap::checked(shapes, erase || split_tol.is_some(), gap);
                 &built
             }
         };
@@ -59,7 +59,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         if map.shapes.is_empty() {
             return Err(EngineError::Other("Shape Builder: select paths or compound paths".into()));
         }
-        if b::gap_search_limited(&map.shapes, gap) {
+        // The tool's map keeps the answer once it has one, so later commands over it do not search
+        // again.
+        if map.gaps_limited() {
             return Err(sb_gaps_too_many());
         }
         if let Some(tol) = split_tol
@@ -247,8 +249,9 @@ pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["gap"], "shapeBuilder.regions")?;
     let roots = root_ids(s, p)?;
     let d = &s.doc()?.doc;
-    let (map, leaves) = BuilderMap::with_gap(d, &roots, true, open_filled_as_closed, gap_param(p));
-    if b::gap_search_limited(&map.shapes, gap_param(p)) {
+    let (shapes, leaves) = b::shape_builder_shapes(d, &roots, open_filled_as_closed);
+    let map = BuilderMap::checked(shapes, true, gap_param(p));
+    if map.gaps_limited() {
         return Err(sb_gaps_too_many());
     }
     let id_of = |i: usize| leaves.get(i).map(|n| n.id.0);

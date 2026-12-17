@@ -71,8 +71,14 @@ fn spawn_build(shapes: Vec<po::Shape>, live: bool, gap: f64) -> Option<Receiver<
         // The sender goes first, so the count comes after the result or the build's failure.
         #[cfg(test)]
         let (_tell, tx) = (tell, tx);
+        let map = build_map(shapes, live, gap);
+        // The merge command checks the gap search's work limit on the map it is given; finding
+        // that out here keeps the search off the thread that handles the click.
+        if !live {
+            map.gaps_limited();
+        }
         // The tool may have dropped the receiver meanwhile (another tool, another selection).
-        let _ = tx.send(build_map(shapes, live, gap));
+        let _ = tx.send(map);
     });
     spawned.is_ok().then_some(done)
 }

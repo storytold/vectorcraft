@@ -1,4 +1,4 @@
-use super::lookup::{Face, MAPS_BUILT, MERGES_COMPUTED, faces_of, node_outline, outline_snap, shape_builder_shapes};
+use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, node_outline, outline_snap, shape_builder_shapes};
 use super::*;
 
 /// Shape Builder hover hatch colour (neutral grey) and Live Paint highlight red.
@@ -18,6 +18,12 @@ pub fn merges_computed() -> usize {
     MERGES_COMPUTED.with(std::cell::Cell::get)
 }
 
+/// How many checked gap searches ([`gap_search_limited`]) this thread has run, for tests that
+/// count them.
+pub fn gap_searches() -> usize {
+    GAP_SEARCHES.with(std::cell::Cell::get)
+}
+
 /// The Shape Builder's planar map of a selection.
 #[derive(Default)]
 pub struct BuilderMap {
@@ -30,17 +36,23 @@ pub struct BuilderMap {
     /// Pieces of the other inputs' outlines (cut wherever paths meet), keyed by input index, with
     /// their bounds: the edges erasing deletes. Only in a map made `with_edges`.
     pub edges: Vec<(po::Shape, Rect)>,
+    /// The Gap Detection distance the map closes gaps up to (0: off).
+    pub gap: f64,
+    /// Whether the gap search over `shapes` with `gap` passes its work limit, once
+    /// [`BuilderMap::gaps_limited`] or [`BuilderMap::checked`] has found out.
+    pub gaps_limited: std::sync::OnceLock<bool>,
 }
 
 /// Does the gap search that [`po::shape_builder_with_gap`] runs over `shapes` with `gap` pass its
 /// work limit ([`po::try_find_gaps`])? The map then closes only some of the gaps up to `gap`.
-/// This runs the search again, so the commands call it and the tools' hover maps do not.
+/// This runs the search again; [`BuilderMap::gaps_limited`] keeps the answer with a map.
 pub fn gap_search_limited(shapes: &[po::Shape], gap: f64) -> bool {
     let segments: usize = shapes.iter().flat_map(|s| &s.path.subpaths).map(|sp| sp.segment_count()).sum();
-    gap.is_finite()
-        && gap > 0.0
-        && segments <= po::SHAPE_BUILDER_MAX_SEGMENTS
-        && po::try_find_gaps(shapes, gap.min(po::SHAPE_BUILDER_MAX_GAP)).is_err()
+    if !(gap.is_finite() && gap > 0.0 && segments <= po::SHAPE_BUILDER_MAX_SEGMENTS) {
+        return false;
+    }
+    GAP_SEARCHES.with(|n| n.set(n.get() + 1));
+    po::try_find_gaps(shapes, gap.min(po::SHAPE_BUILDER_MAX_GAP)).is_err()
 }
 
 /// What a Shape Builder gesture touches at a point.
@@ -102,7 +114,24 @@ impl BuilderMap {
         // it, so a merge or an erase removes them as it does the rest of the line. The pieces in
         // front come first, so a hit where pieces lie on each other takes the one in front.
         let lines = arr.lines.into_iter().chain(arr.lines_under).collect();
-        Self { shapes, regions: faces_of(arr.regions), lines: bounded(lines), edges: bounded(arr.edges) }
+        Self { shapes, regions: faces_of(arr.regions), lines: bounded(lines), edges: bounded(arr.edges), gap, gaps_limited: Default::default() }
+    }
+
+    /// [`BuilderMap::of_shapes`] for a command, which stops when the gap search passes its work
+    /// limit: the search runs first, and past the limit the map holds only `shapes`, with no
+    /// regions, lines or edges, and [`BuilderMap::gaps_limited`] is true.
+    pub fn checked(shapes: Vec<po::Shape>, with_edges: bool, gap: f64) -> Self {
+        let limited = gap_search_limited(&shapes, gap);
+        let map = if limited { Self { shapes, gap, ..Default::default() } } else { Self::of_shapes(shapes, with_edges, gap) };
+        let _ = map.gaps_limited.set(limited);
+        map
+    }
+
+    /// Does the gap search over the map's inputs pass its work limit ([`gap_search_limited`])? The
+    /// map then closes only some of the gaps up to its gap. The first call runs the search, and
+    /// the map keeps the answer.
+    pub fn gaps_limited(&self) -> bool {
+        *self.gaps_limited.get_or_init(|| gap_search_limited(&self.shapes, self.gap))
     }
 
     /// The region containing `p`.

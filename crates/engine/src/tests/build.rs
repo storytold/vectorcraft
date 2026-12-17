@@ -1700,6 +1700,46 @@ fn gap_search_past_its_work_limit_is_an_error() {
     assert_eq!(info["gapsLimited"], json!(true), "{info}");
     assert!(info["gapOptions"]["points"].as_f64().is_some(), "{info}");
     assert!(info["gaps"].is_array(), "{info}");
+    // A new preview color, or a new size with Gap Detection off, needs no complete list of gaps.
+    for params in [json!({"id": g.0, "color": "Green"}), json!({"id": g.0, "detect": false, "size": 0.05})] {
+        let r = s.execute("livePaint.gapOptions", &params).expect("Gap Options applies a change that needs no complete gap search");
+        assert_eq!(r["gapsLimited"], json!(true), "{params}: {r}");
+    }
+    let applied = history_state(&s).0;
+    assert_eq!(applied, depth + 2, "each change is one undo step");
+    assert!((gap_options(&s, g).size.points() - 0.05).abs() < 1e-9, "{:?}", gap_options(&s, g));
+    assert_eq!(gap_options(&s, g).color, [0x4f, 0xff, 0x4f], "the preview color is Green");
+    // Gap Detection on builds the faces with every gap closed, so it stops with the status.
+    let msg = limit(s.execute("livePaint.gapOptions", &json!({"id": g.0, "detect": true})));
+    assert!(msg.contains(lp), "{msg}");
+    assert_eq!(history_state(&s).0, applied, "Gap Detection on changes nothing");
+}
+
+/// Shape Builder and its regions query run the checked gap search once, before building a map,
+/// and past the work limit build no map. A map keeps the answer, so asking it again does not
+/// search again.
+#[test]
+fn gap_search_runs_once_before_the_map() {
+    use vectorcraft_tools::builder::{BuilderMap, gap_searches, maps_built, shape_builder_shapes, sorted_roots};
+    let mut s = session();
+    let ids = crowded_circles(&mut s);
+    let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let past_limit = [
+        ("shapeBuilder.regions", json!({"ids": all, "gap": 0.05})),
+        ("shapeBuilder.merge", json!({"ids": all, "points": [[100.0, 100.0]], "gap": 0.05})),
+    ];
+    for (cmd, params) in past_limit {
+        let (searches, maps) = (gap_searches(), maps_built());
+        assert!(s.execute(cmd, &params).is_err(), "{cmd} passes the gap search's work limit");
+        assert_eq!((gap_searches() - searches, maps_built() - maps), (1, 0), "{cmd}: one search and no map");
+    }
+    let d = &s.doc().unwrap().doc;
+    let (shapes, _) = shape_builder_shapes(d, &sorted_roots(d, &ids), true);
+    let map = BuilderMap::of_shapes(shapes, false, 0.05);
+    let searches = gap_searches();
+    assert!(map.gaps_limited());
+    assert!(map.gaps_limited());
+    assert_eq!(gap_searches() - searches, 1, "the map keeps the answer");
 }
 
 #[test]
