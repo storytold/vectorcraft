@@ -35,6 +35,7 @@ const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
 #[cfg(test)]
 thread_local! {
     static STROKE_ROW_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PIXEL_CONTENT_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
     /// The raster buffer the bands compose into.
     pub(super) static BAND_DESTINATION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Image-stack work charged in each band for tests of the ink passes.
@@ -92,6 +93,18 @@ fn holds(outer: Rect, inner: Rect) -> bool {
 }
 
 impl Renderer {
+    /// Marks a band for rejection when an effect's reduced grid can vary between bands.
+    /// The frame-resolution retry stays out of caches because a smaller crop can fit the budget.
+    fn rejects_reduced_band_effect(&mut self, scale: f64) -> bool {
+        if scale < 1.0 && self.rasterize_band.is_some() && !self.rasterize_band_fixed_grid {
+            if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
+                self.rasterize_band = Some(crate::RasterizeBand::WorkDenied);
+            }
+            return true;
+        }
+        false
+    }
+
     /// The key of the raster kept for effect `slot` of `n`, painted in `ink` in frame `f`. The ink
     /// passes of a transparent Bitmap effect keep theirs apart: transparent Bitmap effects nested in
     /// it read their content in screen colors, and as outermost ones blended in inks
@@ -212,7 +225,11 @@ impl Renderer {
         if !(full.area().is_finite() && full.x1 > screen.x0 && full.y1 > screen.y0 && full.x0 < screen.x1 && full.y0 < screen.y1) {
             return;
         }
-        let fits = full.area() <= PIXEL_BUDGET;
+        #[cfg(test)]
+        let budget = PIXEL_CONTENT_BUDGET.get();
+        #[cfg(not(test))]
+        let budget = PIXEL_BUDGET;
+        let fits = full.area() <= budget;
         // Device pixels from a pixel to the content deciding it (`None`: anywhere).
         // De-Interlace's field lines and Color Halftone's pixels: the rows of the document's
         // raster grid (1 to 2400 ppi).
@@ -240,13 +257,14 @@ impl Renderer {
         let room = match (margin, drag_margin) {
             (_, Some(e)) => screen.inflate(e, e),
             (Some(m), None) if !fits && again => {
-                let e = pan_margin((screen.width(), screen.height()), m, PIXEL_BUDGET, f64::from(crate::MAX_RASTER_SIDE));
+                let e = pan_margin((screen.width(), screen.height()), m, budget, f64::from(crate::MAX_RASTER_SIDE));
                 screen.inflate(e, e)
             }
             _ => screen,
         };
-        let region = match margin {
-            Some(m) if !fits => full.intersect(room.inflate(m, m)),
+        let crop_margin = margin.filter(|_| !fits);
+        let region = match crop_margin {
+            Some(m) => full.intersect(room.inflate(m, m)),
             _ => full,
         };
         // The origin and the sizes, rounded to 2^-20 device pixels, keep the raster's place, dimensions
@@ -259,7 +277,11 @@ impl Renderer {
         let (rw, rh) = (round_size((region.x1 - x0).max(1.0)), round_size((region.y1 - y0).max(1.0)));
         // (vello_cpu panics drawing near `u16::MAX` pixels a side.)
         let side = f64::from(crate::MAX_RASTER_SIDE);
-        let k = (PIXEL_BUDGET / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
+        let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
+        // A band's padded view can contain the whole effect while another band crops it and uses a different grid.
+        if crop_margin.is_some() && self.rejects_reduced_band_effect(k) {
+            return;
+        }
         let (w, h) = ((rw * k).ceil().clamp(1.0, side), (rh * k).ceil().clamp(1.0, side));
         // The scale of a drag's kept raster: 1 when the frame's region fits the drag's budget at full
         // resolution, else the scale at which the view, its margin and the reach around them fit
@@ -1085,7 +1107,8 @@ impl Renderer {
             (true, true) => crate::AntiAlias::Type,
             (true, false) => crate::AntiAlias::Art,
         };
-        let opts = crate::RenderOptions { anti_alias, rasterize_bands: whole_image.is_none() && f.opts.rasterize_bands, ..f.opts.clone() };
+        // Pattern tiles inherit the output's banding mode and use their own work allowances.
+        let opts = crate::RenderOptions { anti_alias, ..f.opts.clone() };
         // The image's pixels are the output's.
         let visible = whole_image.unwrap_or(rect);
         let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, opts: &opts, output: view, ..*f };
@@ -1151,12 +1174,13 @@ impl Renderer {
         if let Some(image) = self.rasterize_kept_image(f, content, r, rect, paint) {
             return Some(Rasterized::Image(image, rect));
         }
+        if self.rasterize_band.is_some() {
+            // The nested image uses its band's grid, which can differ from another frame's grid.
+            note_band_work_fallback(true);
+            add_rasterize_band_fallbacks(1);
+            return None;
+        }
         if !draws_in_bands(f.opts) {
-            if self.rasterize_band.is_some() {
-                // The nested image uses its band's grid, which can differ from another frame's grid.
-                note_band_work_fallback(true);
-                add_rasterize_band_fallbacks(1);
-            }
             return None;
         }
         let (w, h) = (usize::from(wu), usize::from(hu));
@@ -1185,8 +1209,8 @@ impl Renderer {
     /// ([`Self::rasterize_image`]) and composed into the rows it decides
     /// ([`effects::Rasterize::compose`]). Each band starts with the same work allowances, and a
     /// completed image charges the frame the largest band charge of each kind. Repeated and discarded band work can spend
-    /// one extra allowance in the frame. An incomplete mask, filter region reduced on the band's
-    /// grid, or denied charge discards the bands and restores the starting allowances for the
+    /// one extra allowance in the frame. An incomplete mask, effect reduced on a grid cropped to the band,
+    /// or denied charge discards the bands and restores the starting allowances for the
     /// frame-resolution retry. Stops when the export is canceled.
     pub(super) fn rasterize_bands(
         &mut self,
@@ -1361,12 +1385,7 @@ impl Renderer {
             }
             None => (x0, y0, w, h, k),
         };
-        if k < 1.0 && self.rasterize_band.is_some() && !self.rasterize_band_fixed_grid {
-            // A reduced filter region can sample on a different grid in each band. A smaller
-            // crop can fit the filter budget, so the frame-resolution retry stays out of caches.
-            if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
-                self.rasterize_band = Some(crate::RasterizeBand::WorkDenied);
-            }
+        if self.rejects_reduced_band_effect(k) {
             return;
         }
         let mut off = f.offscreen_context(w, h);

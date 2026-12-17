@@ -2456,6 +2456,123 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
     });
 }
 
+/// A pixel effect reduced on a cropped grid rejects the bands. The frame-resolution retry counts
+/// one fallback and stays out of the cache.
+#[test]
+fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME, band_work_fallbacks};
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: Some(0), reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let child = Content { cache: None, ..content };
+        let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
+        let blur = [RasterFx::GaussianBlur { radius: 2.0, linear: false }];
+        let mut r = Renderer::new();
+        let before = crate::rasterize_band_fallbacks();
+        let work_fallbacks = band_work_fallbacks();
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let budget = RASTERIZE_BUDGET.replace(288.0);
+        // The blur region exceeds the pixel content budget on the higher-resolution band grid
+        // and fits on the frame grid.
+        let pixel_budget = PIXEL_CONTENT_BUDGET.replace(600.0);
+        let mut bands_attempted = 0;
+        let mut source_draws_in_band = 0;
+        let mut source_draws_from_frame = 0;
+        r.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &outer, &mut |r, ctx, f| {
+            let in_band = r.rasterize_band.is_some();
+            bands_attempted += usize::from(in_band);
+            r.pixel_content(ctx, f, &child, &blur, &mut |_, _, _| {
+                if in_band {
+                    source_draws_in_band += 1;
+                } else {
+                    source_draws_from_frame += 1;
+                }
+            });
+        });
+        PIXEL_CONTENT_BUDGET.set(pixel_budget);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(source_draws_in_band, 0, "the reduced band rejects the blur before painting its source");
+        assert_eq!(bands_attempted, 1, "the first band reaches the blur");
+        assert_eq!(source_draws_from_frame, 1, "the frame-resolution retry paints the blur source");
+        assert_eq!(crate::rasterize_band_fallbacks() - before, 1);
+        assert_eq!(band_work_fallbacks() - work_fallbacks, 1);
+        assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1);
+        assert!(r.pixel_fx.is_empty(), "the frame-resolution retry stays out of the cache");
+    });
+}
+
+/// The first band's padded region contains the whole blur and reduces it. The next band crops
+/// the blur and fits it at full resolution, so Rasterize falls back to the frame.
+#[test]
+fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::RASTERIZE_BUDGET;
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let blur_rect = Rect::new(3.0, 3.0, 9.0, 5.5);
+        let child = Content { reach: blur_rect, object: blur_rect, ..content };
+        let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
+        let blur = [RasterFx::GaussianBlur { radius: 2.0, linear: false }];
+        let before = crate::rasterize_band_fallbacks();
+        let budget = RASTERIZE_BUDGET.replace(288.0);
+        let pixel_budget = PIXEL_CONTENT_BUDGET.replace(500.0);
+        Renderer::new().pixel_content(&mut f.offscreen_context(12, 12), f, &content, &outer, &mut |r, ctx, f| {
+            r.pixel_content(ctx, f, &child, &blur, &mut |_, _, _| {});
+        });
+        PIXEL_CONTENT_BUDGET.set(pixel_budget);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(crate::rasterize_band_fallbacks() - before, 1);
+    });
+}
+
+/// A whole-object pixel effect reduced below full resolution samples the same grid in every band,
+/// so the image keeps its bands.
+#[test]
+fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use vectorcraft_effects::pixel::PixelFx;
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
+        let blur = [RasterFx::Pixel(PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6, center: [0.5, 0.5] })];
+        let mut r = Renderer::new();
+        let before = crate::rasterize_band_fallbacks();
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let budget = RASTERIZE_BUDGET.replace(288.0);
+        let pixel_budget = PIXEL_CONTENT_BUDGET.replace(600.0);
+        let mut reduced_draws_in_bands = 0;
+        r.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &outer, &mut |r, ctx, f| {
+            r.pixel_content(ctx, f, &content, &blur, &mut |r, _, reduced| {
+                reduced_draws_in_bands += usize::from(r.rasterize_band.is_some() && reduced.px > f.px);
+            });
+        });
+        PIXEL_CONTENT_BUDGET.set(pixel_budget);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert!(reduced_draws_in_bands > 1, "several bands draw the blur at reduced resolution");
+        assert_eq!(crate::rasterize_band_fallbacks() - before, 0);
+        assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 0);
+    });
+}
+
 /// A filter reduced on a nested Rasterize image's own grid is reduced the same way in every band,
 /// so the outer image keeps its bands.
 #[test]

@@ -89,8 +89,8 @@ pub use raster::rasterize_band_fallbacks;
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 pub(crate) use raster::{
-    PIXEL_BUDGET, PixelEntry, add_rasterize_band_fallbacks, band_work_fallbacks, draws_in_bands, linear_key, restore_band_work_fallbacks,
-    restore_rasterize_band_fallbacks,
+    PIXEL_BUDGET, PixelEntry, add_rasterize_band_fallbacks, band_work_fallbacks, draws_in_bands, linear_key, note_band_work_fallback,
+    restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
 };
 #[cfg(test)]
 pub(crate) use raster::{RASTERIZE_BUDGET, RASTERIZED};

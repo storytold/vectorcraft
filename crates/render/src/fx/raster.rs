@@ -80,7 +80,7 @@ pub(crate) fn restore_band_work_fallbacks(before: u64) {
     BAND_WORK_FALLBACKS.set(before);
 }
 
-pub(super) fn note_band_work_fallback(fell_back: bool) {
+pub(crate) fn note_band_work_fallback(fell_back: bool) {
     BAND_WORK_FALLBACKS.set(BAND_WORK_FALLBACKS.get().wrapping_add(u64::from(fell_back)));
 }
 
