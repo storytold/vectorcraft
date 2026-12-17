@@ -536,7 +536,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         s_cap_height: extended.then_some(authored.cap_height.unwrap_or(0)),
         us_default_char: extended.then_some(0),
         us_break_char: extended.then_some(32),
-        us_max_context: extended.then_some(letters.plan.ligatures.keys().map(Vec::len).max().unwrap_or(1).max(kern_context) as u16),
+        us_max_context: extended.then_some(letters.plan.max_context().max(kern_context).min(usize::from(u16::MAX)) as u16),
         ul_unicode_range_1: ranges[0],
         ul_unicode_range_2: ranges[1],
         ul_unicode_range_3: ranges[2],

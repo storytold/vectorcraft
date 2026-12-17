@@ -560,6 +560,26 @@ mod tests {
         }
     }
     #[test]
+    fn authored_metrics_report_the_longest_substitution_context() -> Result<(), String> {
+        use crate::font_opentype::{Features, FontMetrics};
+        let outline = sample().iter().next().map(|(_, (path, _))| path.clone()).ok_or("Missing sample outline.")?;
+        let glyphs = ['A', 'B', 'C', '1', '2', '/', '\u{bd}'].map(|ch| (ch, (outline.clone(), 600)));
+        let font_metrics = FontMetrics { cap_height: Some(700), ..Default::default() };
+        let max_context = |features: Features| -> Result<Option<u16>, String> {
+            let mut letters = Letters::from(glyphs.clone());
+            features.apply(&mut letters)?;
+            let bytes = export(&letters, "Context", "", "ttf")?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let os2 = face.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).ok_or("Missing OS/2 table.")?;
+            Ok(os2.get(94..96).map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]])))
+        };
+        assert_eq!(max_context(Features { font_metrics, ..Default::default() })?, Some(1));
+        assert_eq!(max_context(Features { font_metrics, contextual: "ABA=C".into(), ..Default::default() })?, Some(2));
+        assert_eq!(max_context(Features { font_metrics, fractions: "1/2=\u{bd}".into(), ..Default::default() })?, Some(4));
+        Ok(())
+    }
+
+    #[test]
     fn font_metrics_export_with_authored_space_and_height() -> Result<(), String> {
         use crate::font_opentype::{Features, FontMetrics};
         let mut letters = sample();

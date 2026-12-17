@@ -2333,6 +2333,8 @@ mod tests {
         tall.move_to((0., 0.));
         tall.quad_to((250., 110_000.), (500., 0.));
         tall.close_path();
+        // A matching foot keeps the outline's center on the artboard while only the ascent overflows.
+        tall.extend(Rect::new(0., -55_000., 500., -54_000.).to_path(0.1));
         let mut session = crate::Session::new();
         session.add_document(metric_artboards([('A', tall)])?, None);
         let result = session.execute(command, &json!({"format":"ufoz","family":"Tall"}))?;

@@ -286,6 +286,17 @@ impl Plan {
         !self.masters.is_empty() || self.width_axis || self.slant_axis
     }
 
+    /// The longest glyph context any substitution or mark rule reads, counting input and lookahead
+    /// glyphs but not backtrack: ligature components, a fraction with the digit after it, a
+    /// contextual alternate with the glyph after it, or a mark with its base.
+    pub(crate) fn max_context(&self) -> usize {
+        let ligatures = self.ligatures.keys().map(Vec::len);
+        let fractions = self.fractions.keys().map(|input| input.len() + 1);
+        let contextual = (!self.contextual.is_empty()).then_some(2);
+        let marks = self.anchors.positions_marks().then_some(2);
+        ligatures.chain(fractions).chain(contextual).chain(marks).max().unwrap_or(1)
+    }
+
     pub(crate) fn palette_color(&self, palette: usize, color: [u8; 3]) -> [u8; 3] {
         palette.checked_sub(1).and_then(|i| self.palettes.get(i)).and_then(|colors| colors.get(&color)).copied().unwrap_or(color)
     }
