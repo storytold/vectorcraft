@@ -22,6 +22,7 @@ use serde_json::Value;
 const MAX_CATALOG_BYTES: usize = 8 << 20;
 
 fn main() {
+    cursor_icons();
     if let Err(e) = pack_catalogs() {
         println!("cargo::error=packing the interface language catalogs: {e}");
     }
@@ -87,6 +88,40 @@ fn language_name(text: &[u8]) -> String {
         .filter(|name| !name.is_empty() && !name.chars().any(|c| c == '\t' || c == '\\' || c.is_control() || c == '\u{feff}'))
         .unwrap_or_default()
         .to_owned()
+}
+
+/// The app's cursor icon set (`cursors::CURSOR_ICONS`): every `*.svg` in `assets/cursors`
+/// becomes an icon named by its file stem, so dropping a polished file in registers it. The
+/// generated table holds absolute paths: it lands in `OUT_DIR`, whose spot in `target/` is not
+/// fixed.
+fn cursor_icons() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/cursors");
+    println!("cargo::rerun-if-changed={}", dir.display());
+    let mut icons: Vec<String> = Vec::new();
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".svg") {
+                    icons.push(name);
+                }
+            }
+            icons.sort();
+        }
+        Err(e) => println!("cargo::warning={}: {e}; no cursor icons", dir.display()),
+    }
+    let mut src = String::from("&[\n");
+    for file in &icons {
+        let _ = writeln!(src, "    ({:?}, include_bytes!({:?})),", file.trim_end_matches(".svg"), dir.join(file).display().to_string());
+    }
+    src.push(']');
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("cursor_icons.rs");
+    if std::fs::read_to_string(&out).is_ok_and(|old| old == src) {
+        return;
+    }
+    if let Err(e) = std::fs::write(&out, src) {
+        println!("cargo::warning=writing {}: {e}", out.display());
+    }
 }
 
 fn credits() {

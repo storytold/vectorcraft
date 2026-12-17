@@ -333,4 +333,135 @@ impl Cursor {
             c => c,
         }
     }
+
+    /// The name the cursor's art is filed under: the variant's name (`PenAdd`), with
+    /// `RotateToward`'s octant appended (`RotateToward3`). The cursor sheet, the assets'
+    /// `map.toml` and the exported file names all key on it.
+    pub fn design_id(self) -> String {
+        match self {
+            Cursor::RotateToward(o) => format!("RotateToward{}", o.rem_euclid(8)),
+            c => format!("{c:?}"),
+        }
+    }
+
+    /// Every cursor, with `RotateToward` expanded to its eight octants: the variations a
+    /// designer ships art for.
+    pub fn all_variations() -> Vec<Cursor> {
+        Self::ALL
+            .into_iter()
+            .flat_map(|c| match c {
+                Cursor::RotateToward(_) => (0..8).map(Cursor::RotateToward).collect(),
+                c => vec![c],
+            })
+            .collect()
+    }
+
+    /// Every `Cursor` value once (`RotateToward` appears as octant 1; [`Cursor::all_variations`]
+    /// expands it), including the OS wait pointer (`Busy`).
+    pub const ALL: [Cursor; 104] = [
+        Cursor::Hand,
+        Cursor::HandGrab,
+        Cursor::ZoomIn,
+        Cursor::ZoomOut,
+        Cursor::NotAllowed,
+        Cursor::Busy,
+        Cursor::Arrow,
+        Cursor::ArrowHollow,
+        Cursor::DirectAnchor,
+        Cursor::DirectAnchorSelected,
+        Cursor::ReshapeSegment,
+        Cursor::GroupSelection,
+        Cursor::SelectByPath,
+        Cursor::SelectionCopy,
+        Cursor::SelectionMove,
+        Cursor::Move,
+        Cursor::Crosshair,
+        Cursor::ResizeH,
+        Cursor::ResizeV,
+        Cursor::ResizeNwSe,
+        Cursor::ResizeNeSw,
+        Cursor::ShearH,
+        Cursor::ShearV,
+        Cursor::Rotate,
+        Cursor::RotateToward(1),
+        Cursor::CornerRadius,
+        Cursor::Pen,
+        Cursor::PenDrawing,
+        Cursor::PenAdd,
+        Cursor::PenDelete,
+        Cursor::PenClose,
+        Cursor::PenContinue,
+        Cursor::PenJoin,
+        Cursor::PenConvert,
+        Cursor::AnchorPoint,
+        Cursor::Curvature,
+        Cursor::Text,
+        Cursor::Eyedropper,
+        Cursor::AddStop,
+        Cursor::RemoveStop,
+        Cursor::Slice,
+        Cursor::SliceSelect,
+        Cursor::Width,
+        Cursor::WidthAdd,
+        Cursor::WidthPoint,
+        Cursor::Blend,
+        Cursor::BlendObject,
+        Cursor::BlendAnchor,
+        Cursor::ObjectsOnPath,
+        Cursor::PathBracket,
+        Cursor::TypeWidget,
+        Cursor::LoadedText,
+        Cursor::LoadedTextLink,
+        Cursor::ShapeBuilder,
+        Cursor::ShapeBuilderErase,
+        Cursor::Lasso,
+        Cursor::MagicWand,
+        Cursor::Pencil,
+        Cursor::PencilNew,
+        Cursor::PencilClose,
+        Cursor::PencilStraight,
+        Cursor::PencilContinue,
+        Cursor::Paintbrush,
+        Cursor::PaintbrushClose,
+        Cursor::BlobBrush,
+        Cursor::Eraser,
+        Cursor::Smooth,
+        Cursor::PathEraser,
+        Cursor::Join,
+        Cursor::Knife,
+        Cursor::Shaper,
+        Cursor::LivePaintBucket,
+        Cursor::LivePaintBucketFace,
+        Cursor::LivePaintBucketEdge,
+        Cursor::LivePaintSelectFace,
+        Cursor::LivePaintSelectEdge,
+        Cursor::LivePaintSelectOutside,
+        Cursor::Measure,
+        Cursor::PrintTiling,
+        Cursor::SymbolSprayer,
+        Cursor::SymbolShifter,
+        Cursor::SymbolScruncher,
+        Cursor::SymbolSizer,
+        Cursor::SymbolSpinner,
+        Cursor::SymbolStainer,
+        Cursor::SymbolScreener,
+        Cursor::SymbolStyler,
+        Cursor::TypeVertical,
+        Cursor::TypeArea,
+        Cursor::TypeAreaVertical,
+        Cursor::TypeOnPath,
+        Cursor::TypeOnPathVertical,
+        Cursor::Scissors,
+        Cursor::ScissorsNotAllowed,
+        Cursor::MeshAdd,
+        Cursor::PuppetPin,
+        Cursor::AnchorEraser,
+        Cursor::ExtendPath,
+        Cursor::MeasureInspect,
+        Cursor::ParametricShape,
+        Cursor::CornerTool,
+        Cursor::SlideAnchor,
+        Cursor::SharedEdge,
+        Cursor::SmartPen,
+    ];
 }
