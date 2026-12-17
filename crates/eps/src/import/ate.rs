@@ -1388,9 +1388,13 @@ fn length_fraction(segments: &[[f64; 8]], t: f64, template: (f64, f64), to_doc: 
     }
     let whole = t.floor().max(0.0) as usize;
     let before: f64 = lengths.iter().take(whole).sum();
-    let within = match segments.get(whole) {
-        Some(s) => arc_length(PathSeg::Cubic(cubic(s).subsegment(0.0..t.fract().clamp(0.0, 1.0)))),
-        None => 0.0,
+    // The part of the segment `t` is on, held to the segment's whole length: a segment too far out
+    // to measure has none, though a part near its start may lie close enough in to measure, and a
+    // part measured on its own may come out a little longer than the whole. So the fraction never
+    // passes the next segment's start.
+    let within = match (segments.get(whole), lengths.get(whole)) {
+        (Some(s), Some(&of)) if of > 0.0 => arc_length(PathSeg::Cubic(cubic(s).subsegment(0.0..t.fract().clamp(0.0, 1.0)))).min(of),
+        _ => 0.0,
     };
     ((before + within) / total).clamp(0.0, 1.0)
 }
@@ -3382,6 +3386,19 @@ mod tests {
         let measure = |t: f64| length_fraction(&segments, t, (0.0, 0.0), Affine::IDENTITY);
         assert_eq!(measure(1.0), 1.0);
         assert!((measure(0.5) - 0.5).abs() < 1e-9, "{}", measure(0.5));
+    }
+
+    /// Brackets on a segment too far out to measure, which has no length, lie at its start, even
+    /// where the part of it before the bracket lies close enough in to measure: a bracket on it
+    /// never lies past one at the end of it.
+    #[test]
+    fn a_bracket_on_a_segment_too_far_out_to_measure_lies_at_its_start() {
+        let segments = [[0.0, 0.0, 2e9, 0.0, 2e9, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 100.0, 0.0]];
+        let measure = |t: f64| length_fraction(&segments, t, (0.0, 0.0), Affine::IDENTITY);
+        for t in [0.01, 0.5, 0.99] {
+            assert!(measure(t) <= measure(1.0), "{t}: {} past {}", measure(t), measure(1.0));
+        }
+        assert!(measure(1.5) > measure(1.0));
     }
 
     /// A path whose outline would take more than [`MAX_TURN_POINTS`] points is measured on at most
