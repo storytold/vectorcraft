@@ -877,9 +877,7 @@ fn gradient_chips_show_the_stored_geometry() {
             assert!(vertices.len() > 4);
             let colors: std::collections::HashSet<_> = vertices.iter().map(|v| v.color).collect();
             assert!(colors.len() > 1, "{kind:?} should show more than one color");
-            let rows_differ = vertices.iter().any(|a| {
-                vertices.iter().any(|b| b.pos.x == a.pos.x && b.pos.y != a.pos.y && b.color != a.color)
-            });
+            let rows_differ = vertices.iter().any(|a| vertices.iter().any(|b| b.pos.x == a.pos.x && b.pos.y != a.pos.y && b.color != a.color));
             assert!(rows_differ, "{kind:?} should vary vertically");
         }
     }
