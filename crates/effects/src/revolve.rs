@@ -1530,7 +1530,8 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
     }
     if crate::solids::renders_wireframe(fx) {
         // In wireframe mode the edges of every member's faces, with no shadow.
-        let paths = shapes.iter().filter(|s| surface_item(&s.items).is_some()).map(|s| (&s.path, s.rule));
+        let paths =
+            shapes.iter().filter(|s| surface_item(&s.items).is_some() && !s.scopes.iter().any(|s| s.exclude_effect_paint)).map(|s| (&s.path, s.rule));
         let mut art = n.clone();
         art.kind = NodeKind::Group { children: vec![wire_art(n.id, paths, b, fx, options)?], clip: false };
         art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index), ..Default::default() }.into();

@@ -613,7 +613,7 @@ pub fn envelope_grid(rows: u32, cols: u32, points: &[Point], handles: &[[Vec2; 4
         smooth = smooth_handles(rows, cols, points);
         &smooth
     };
-    let points = points.iter().zip(handles).map(|(p, h)| MeshPoint { p: *p, color: Color::BLACK, opacity: 1.0, handles: *h }).collect();
+    let points = points.iter().zip(handles).map(|(p, h)| MeshPoint::new(*p, Color::BLACK, 1.0, *h)).collect();
     Some(GradientMesh { rows, cols, points })
 }
 
@@ -827,7 +827,14 @@ pub(super) fn expand_envelope(
     frame: Affine,
     hooks: Hooks,
 ) -> Vec<Node> {
-    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else { return content.iter().map(|c| (**c).clone()).collect() };
+    // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
+    let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
+    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
+        return members
+            .map(|c| hooks.reserve.is_none_or(|reserve| reserve(c.count_with_masks())).then(|| (**c).clone()))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+    };
     let src = map.src();
     let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
     let f = |p: Point| map.map(p);
@@ -836,12 +843,13 @@ pub(super) fn expand_envelope(
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
-        hooks,
+        hooks: hooks.child(),
         options,
         depth: 0,
         type_outlines: false,
+        hidden: false,
     };
-    content.iter().map(|c| map_node(c, &w)).collect()
+    members.map(|c| map_node(c, &w)).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Envelope bounds: a mesh's points, a top object's path, the warp's surface (sampled).

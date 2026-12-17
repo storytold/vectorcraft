@@ -427,6 +427,7 @@ font-technology	Variable	Варіативні
 	Changes made since it was last saved will be lost.	Зміни, зроблені після останнього збереження, будуть втрачені.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Зміна цих параметрів впливає на вигляд растрових ефектів під час експорту, об’єднання або розбирання.
 	Channel	Канал
+	Channels	Канали
 	Character	Символ
 	Character Alignment	Вирівнювання символів
 	Character / Paragraph	Символ / Абзац

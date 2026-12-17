@@ -1104,7 +1104,7 @@ fn transform_each_absolute_takes_each_object_to_the_size_given() {
     }
 }
 
-/// Absolute measures each object's own box, rotated with it, as the Transform panel shows it: a
+/// Absolute measures each object's own box, rotated with it: a
 /// square turned 45° keeps its size when the size it shows is applied, and a width applied is the
 /// square's own width, not its bounding box's.
 #[test]
@@ -1218,14 +1218,15 @@ fn transform_each_refuses_a_number_given_as_text() {
         refuses_non_number(&mut s, "object.transformEach", &p, key);
         assert_eq!((undo_len(&s), bounds(&s, a)), before, "{p}");
     }
-    s.execute("object.transformEach", &json!({"scaleH": 50, "scaleV": 50, "moveH": 10, "moveV": null})).unwrap();
+    refuses_non_number(&mut s, "object.transformEach", &json!({"moveH": 10, "moveV": null}), "moveV");
+    s.execute("object.transformEach", &json!({"scaleH": 50, "scaleV": 50, "moveH": 10})).unwrap();
     assert_eq!(bounds(&s, a), Rect::new(35.0, 25.0, 85.0, 75.0));
 }
 
 /// Transform Each refuses Reflect X, Reflect Y, Random, Copy, Relative, Scale Strokes & Effects,
 /// Scale Corners, Transform Objects or Transform Patterns given as text or as another value that is
-/// not true or false, and the object stays as it was and is not copied; true, false and null still
-/// work.
+/// not true or false, null included, and the object stays as it was and is not copied; true and
+/// false still work.
 #[test]
 fn transform_each_refuses_a_boolean_given_as_text() {
     let mut s = session();
@@ -1245,11 +1246,12 @@ fn transform_each_refuses_a_boolean_given_as_text() {
         ("corners", json!({"scaleH": 50, "corners": 1})),
         ("objects", json!({"moveH": 10, "objects": "false"})),
         ("patterns", json!({"moveH": 10, "patterns": [true]})),
+        ("copy", json!({"moveH": 10, "copy": null})),
     ] {
         refuses_non_boolean(&mut s, "object.transformEach", &p, key);
         assert_eq!((undo_len(&s), bounds(&s, a), count(&s)), before, "{p}");
     }
-    let p = json!({"moveH": 10, "reflectX": true, "random": false, "copy": null, "objects": null, "patterns": false});
+    let p = json!({"moveH": 10, "reflectX": true, "random": false, "patterns": false});
     s.execute("object.transformEach", &p).unwrap();
     assert_eq!((bounds(&s, a), count(&s)), (Rect::new(10.0, 0.0, 110.0, 100.0), before.2));
 }
@@ -1258,7 +1260,7 @@ fn transform_each_refuses_a_boolean_given_as_text() {
 /// `strokes` given as text, such as "false", fails: the saved document, the undo history and what
 /// Transform Again repeats stay as they were, and Transform Again still repeats the Transform Each
 /// before it. `strokes: false` scales the rectangle and keeps its stroke weight; `strokes: true`
-/// and a null (the preference) scale both.
+/// and `strokes` left out (the preference) scale both.
 #[test]
 fn transform_each_refuses_strokes_given_as_text_and_keeps_transform_again() {
     let mut s = session();
@@ -1278,8 +1280,11 @@ fn transform_each_refuses_strokes_given_as_text_and_keeps_transform_again() {
     let weight = |s: &Session| node(s, a).appearance.stroke_width();
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!((bounds(&s, a), weight(&s)), (Rect::new(20.0, 0.0, 120.0, 100.0), 4.0), "the move before it repeats");
-    for (strokes, w) in [(json!(false), 4.0), (json!(true), 8.0), (Value::Null, 8.0)] {
-        let p = json!({"scaleH": 200, "scaleV": 200, "strokes": strokes});
+    for (strokes, w) in [(Some(json!(false)), 4.0), (Some(json!(true)), 8.0), (None, 8.0)] {
+        let mut p = json!({"scaleH": 200, "scaleV": 200});
+        if let Some(strokes) = strokes {
+            p["strokes"] = strokes;
+        }
         s.execute("object.transformEach", &p).unwrap();
         assert_eq!((bounds(&s, a), weight(&s)), (Rect::new(-30.0, -50.0, 170.0, 150.0), w), "{p}");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -1910,7 +1915,7 @@ fn crop_image_refuses_a_rect_given_as_text() {
 }
 
 /// Crop Image refuses a `trim` given as text or as another value that is not true or false, and the
-/// image stays as it was; a null `trim` crops to `rect` as a missing one does.
+/// image stays as it was; so does a null `trim`. Left out, it crops to `rect`.
 #[test]
 fn crop_image_refuses_a_trim_given_as_text() {
     let mut s = session();
@@ -1918,11 +1923,16 @@ fn crop_image_refuses_a_trim_given_as_text() {
     sel(&mut s, &[a]);
     let img = id_of(&s.execute("object.rasterize", &json!({"ppi": 72})).unwrap());
     let before = (undo_len(&s), node(&s, img));
-    for p in [json!({"trim": "true"}), json!({"trim": "false", "rect": [10, 10, 50, 40]}), json!({"trim": 1})] {
+    for p in [
+        json!({"trim": "true"}),
+        json!({"trim": "false", "rect": [10, 10, 50, 40]}),
+        json!({"trim": 1}),
+        json!({"trim": null, "rect": [10, 10, 50, 40]}),
+    ] {
         refuses_non_boolean(&mut s, "object.cropImage", &p, "trim");
         assert_eq!((undo_len(&s), node(&s, img)), before, "{p}");
     }
-    s.execute("object.cropImage", &json!({"trim": null, "rect": [10, 10, 50, 40]})).unwrap();
+    s.execute("object.cropImage", &json!({"rect": [10, 10, 50, 40]})).unwrap();
     let b = bounds(&s, img);
     assert!(close(b.x0, 10.0) && close(b.y0, 10.0) && close(b.width(), 50.0) && close(b.height(), 40.0), "{b:?}");
 }
@@ -1987,6 +1997,7 @@ fn trim_marks_refuse_a_number_given_as_text() {
         ("bleed", json!({"style": "japanese", "bleed": "3"})),
         ("weight", json!({"weight": true})),
         ("offset", json!({"allArtboards": true, "offset": {"value": 10}})),
+        ("bleed", json!({"offset": 10, "length": 20, "bleed": null})),
     ];
     for ids in [vec![a], vec![]] {
         sel(&mut s, &ids);
@@ -1996,11 +2007,12 @@ fn trim_marks_refuse_a_number_given_as_text() {
             assert_eq!((undo_len(&s), s.doc().unwrap().doc.layers[0].children().unwrap().len()), before, "{p}");
         }
     }
-    s.execute("object.createTrimMarks", &json!({"offset": 10, "length": 20, "bleed": null})).unwrap();
+    s.execute("object.createTrimMarks", &json!({"offset": 10, "length": 20})).unwrap();
 }
 
 /// Create Trim Marks refuses an `allArtboards` that is not true or false and a `style` that is not
-/// text, around the selection and around the artboards, and makes no marks; null takes the default.
+/// text, around the selection and around the artboards, and makes no marks; a key left out takes the
+/// default.
 #[test]
 fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
     let mut s = session();
@@ -2012,6 +2024,7 @@ fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
         (json!({"style": 5}), style),
         (json!({"allArtboards": true, "style": true}), style),
         (json!({"style": ["roman"]}), style),
+        (json!({"allArtboards": null}), "`allArtboards` must be true or false"),
     ];
     for ids in [vec![a], vec![]] {
         sel(&mut s, &ids);
@@ -2022,7 +2035,7 @@ fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
             assert_eq!((undo_len(&s), s.doc().unwrap().doc.layers[0].children().unwrap().len()), before, "{p}");
         }
     }
-    s.execute("object.createTrimMarks", &json!({"allArtboards": null, "style": null})).unwrap();
+    s.execute("object.createTrimMarks", &json!({})).unwrap();
 }
 
 // ---------- Convert to Shape ----------
@@ -2257,11 +2270,12 @@ fn rearrange_refuses_a_boolean_given_as_text() {
         ("moveArtwork", json!({"moveArtwork": "false"})),
         ("moveArtwork", json!({"columns": 1, "moveArtwork": 0})),
         ("patterns", json!({"patterns": "true"})),
+        ("byColumn", json!({"byColumn": null})),
     ] {
         refuses_non_boolean(&mut s, "artboard.rearrange", &p, key);
         assert_eq!((boards(&s), undo_len(&s), bounds(&s, b)), before, "{p}");
     }
-    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "byColumn": null, "moveArtwork": false})).unwrap();
+    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "moveArtwork": false})).unwrap();
     assert_eq!((boards(&s)[1], bounds(&s, b)), (Rect::new(0.0, 650.0, 400.0, 950.0), before.2));
 }
 
@@ -2315,7 +2329,7 @@ fn artboard_options_and_fit_to_selected_art_refuse_an_index_that_names_no_artboa
         (json!(-1), Some("`index` must be a whole number")),
         (json!(1.5), Some("`index` must be a whole number")),
         (json!("1"), Some("`index` must be a whole number")),
-        (Value::Null, Some("missing index")),
+        (Value::Null, Some("`index` must be a whole number")),
     ] {
         for (cmd, p) in [("artboard.setProps", json!({"index": index, "width": 300})), ("artboard.fitToSelection", json!({"index": index}))] {
             let want = error.map_or_else(|| "no such artboard".to_string(), |e| format!("invalid parameters for `{cmd}`: {e}"));
@@ -2700,7 +2714,7 @@ fn find_and_replace_moves_the_ruby_after_a_match() {
 /// The Type menu's commands and Find and Replace and Find Next refuse a param of the wrong type, or
 /// `ids` that name no object, with an error naming the param, and leave the text, the selection and
 /// the undo history as they were, even when Insert Character is also given a source it would use
-/// first. Null counts as a param left out, which keeps its default.
+/// first. Only omitted params keep their defaults.
 #[test]
 fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
     let mut s = session();
@@ -2741,6 +2755,7 @@ fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
         ("type.insert", json!({"text": 5}), string("text")),
         ("type.insert", json!({"unicode": 176}), string("unicode")),
         ("type.insert", json!({"char": "bullet", "unicode": 176}), string("unicode")),
+        ("type.insert", json!({"code": null, "unicode": "00B0"}), "`code` must be a whole number".to_string()),
         ("type.insert", json!({"text": "x", "code": "a"}), "`code` must be a whole number".to_string()),
         ("type.insert", json!({"text": "x", "code": 1.5}), "`code` must be a whole number".to_string()),
         ("type.pathOptions", json!({"flip": "true"}), switch("flip")),
@@ -2752,10 +2767,10 @@ fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert_eq!((history(&s), plain(&s, t), plain(&s, on_path), selected(&s)), before, "{cmd} {p}");
     }
-    // `code: null` gives way to `unicode`, and null switches and ids take their defaults.
-    s.execute("type.insert", &json!({"code": null, "unicode": "00B0", "ids": [on_path.0]})).unwrap();
+    // Omitted sources, switches and ids take their defaults.
+    s.execute("type.insert", &json!({"unicode": "00B0", "ids": [on_path.0]})).unwrap();
     assert_eq!(plain(&s, on_path), "cat°");
-    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog", "matchCase": null, "wholeWord": null, "ids": null})).unwrap();
+    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap();
     assert_eq!((r["count"].as_u64(), plain(&s, t), plain(&s, on_path)), (Some(4), "\"dog\" -- dog dogalog...".to_string(), "dog°".to_string()));
 }
 
@@ -3824,7 +3839,7 @@ fn select_all_on_artboard_refuses_an_artboard_that_is_not_a_whole_number() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2, "artboardLayout": {"layout": "row", "spacing": 0}})).unwrap();
     let (first, second) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 110.0, 10.0, 20.0, 20.0));
-    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({})] {
+    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({}), json!(null)] {
         s.execute("select.none", &json!({})).unwrap();
         let err = s.execute("select.allOnArtboard", &json!({"artboard": bad})).unwrap_err().to_string();
         assert_eq!(err, "invalid parameters for `select.allOnArtboard`: `artboard` must be a whole number", "{bad}");
@@ -3833,7 +3848,7 @@ fn select_all_on_artboard_refuses_an_artboard_that_is_not_a_whole_number() {
     s.execute("select.none", &json!({})).unwrap();
     assert_eq!(s.execute("select.allOnArtboard", &json!({"artboard": 9})).unwrap_err().to_string(), "no such artboard");
     assert!(selected(&s).is_empty());
-    for p in [json!({}), json!({"artboard": null}), json!({"artboard": 0})] {
+    for p in [json!({}), json!({"artboard": 0})] {
         s.execute("select.none", &json!({})).unwrap();
         s.execute("select.allOnArtboard", &p).unwrap();
         assert_eq!(selected(&s), vec![first], "{p}");
@@ -4728,6 +4743,42 @@ fn release_guides_turns_ruler_guides_into_paths() {
     assert_eq!(guides(&s).len(), 1);
 }
 
+/// Release Guides leaves an angled artboard guide that touches only a corner of its artboard as a ruler guide: it has
+/// no line of any length to make a path of, also where rounding leaves the ends of its line a hair apart (an artboard
+/// off the origin). Released with a guide that does have one, only that one becomes a path.
+#[test]
+fn release_guides_keeps_a_guide_that_touches_only_a_corner() {
+    let no_line = "Release Guides: the selected guides have no line on their artboards to release";
+    for (x0, angle) in [(0.0, 45.0), (1.0, 15.0)] {
+        let mut s = session();
+        assert!(matches!(s.execute("view.guides.release", &json!({})), Err(EngineError::Other(m)) if m == "Release Guides: no guides"));
+        s.edit("Move", |d, _| {
+            d.artboards[0].rect = Rect::new(x0, 0.0, x0 + 800.0, 600.0);
+            Ok(())
+        })
+        .unwrap();
+        let board = s.doc().unwrap().doc.artboards[0].clone();
+        let corner = vectorcraft_doc::Guide { angle, artboard: Some(board.id), ..vectorcraft_doc::Guide::new(false, 0.0) };
+        let corner = vectorcraft_doc::Guide { pos: corner.normal().dot(craft_geom::Vec2::new(board.rect.x0, board.rect.y0)), ..corner };
+        s.edit("Add", |d, _| Ok(d.add_ruler_guide(&corner))).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+        let n = undo_len(&s);
+        for p in [json!({}), json!({"index": 0})] {
+            let err = s.execute("view.guides.release", &p).unwrap_err();
+            assert!(matches!(&err, EngineError::Other(m) if m == no_line), "{angle}°, {p}: {err}");
+        }
+        assert_eq!((guides(&s).len(), undo_len(&s), selected_guides(&s)), (1, n, vec![0]), "{angle}°");
+        s.execute("guide.add", &json!({"vertical": false, "pos": 50, "artboard": 0})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0, 1]})).unwrap();
+        assert_eq!(s.execute("view.guides.release", &json!({})).unwrap(), json!({"count": 1, "skipped": 1}), "{angle}°");
+        let [line] = selected(&s)[..] else { panic!("{angle}°: one path selected") };
+        assert_eq!(line_ends(&s, line), (vec![(board.rect.x0, 50.0), (board.rect.x1, 50.0)], false), "{angle}°");
+        let d = &s.doc().unwrap().doc;
+        let [kept] = &d.ruler_guides()[..] else { panic!("{angle}°: one ruler guide: {:?}", d.ruler_guides()) };
+        assert_eq!((kept.slant(), kept.artboard), (Some(angle), Some(board.id)), "the corner guide stays");
+    }
+}
+
 /// The direction of a two-anchor line, in degrees from the page's x axis (y down), from 0 to 180.
 fn line_angle(ends: &[(f64, f64)]) -> f64 {
     let [(x0, y0), (x1, y1)] = ends[..] else { panic!("not a line of two anchors") };
@@ -4735,16 +4786,55 @@ fn line_angle(ends: &[(f64, f64)]) -> f64 {
 }
 
 /// A selected ruler guide rotates with `object.rotate` on its own, in one undo step, about the
-/// middle of the line Release Guides makes of it. At 30° it becomes a selected guide path along
-/// the turned line; Transform Again turns that path on, and undo gives the ruler guide back.
+/// middle of the line Release Guides makes of it. At 30° it stays a selected ruler guide at that
+/// angle through the same middle, running edge to edge; Transform Again turns it on, a third turn
+/// makes it horizontal, and undo gives the first guide back. `guide.list` reports the angle.
 #[test]
-fn rotating_a_ruler_guide_makes_an_angled_guide() {
+fn rotating_a_ruler_guide_keeps_an_angled_ruler_guide() {
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    let line = s.doc().unwrap().doc.guide_line(&s.doc().unwrap().doc.ruler_guides()[0]).unwrap();
+    let mid = line.0.midpoint(line.1);
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    assert!(selected(&s).is_empty(), "no guide path is made");
+    assert_eq!(selected_guides(&s), vec![0], "the guide stays selected");
+    let one = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let [g] = &d.ruler_guides()[..] else { panic!("one ruler guide: {:?}", d.ruler_guides()) };
+        assert_eq!(d.guide_span(g), None, "a canvas guide runs edge to edge");
+        g.clone()
+    };
+    let g = one(&s);
+    // Counter-clockwise on the page: the vertical line now runs at 120°, which is -60°.
+    assert!(!g.vertical && g.slant().is_some_and(|a| close(a, -60.0)), "{g:?}");
+    assert!(g.offset(mid).abs() < 1e-6, "it turns about its middle: {g:?}");
+    let listed = s.execute("guide.list", &json!({})).unwrap();
+    assert!(close(listed[0]["angle"].as_f64().unwrap(), -60.0), "{listed}");
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    assert!(one(&s).slant().is_some_and(|a| close(a, -30.0)), "{:?}", one(&s));
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let [(vertical, _)] = guides(&s)[..] else { panic!("one ruler guide") };
+    assert!(!vertical && one(&s).slant().is_none(), "a quarter turn in all makes it horizontal: {:?}", one(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(guides(&s), vec![(true, 100.0)]);
+    assert!(s.execute("guide.list", &json!({})).unwrap()[0].get("angle").is_none(), "a vertical guide lists no angle");
+}
+
+/// With `guideLines: false`, a selected ruler guide rotated to 30° becomes a selected guide path
+/// along the turned line; Transform Again turns that path on, and undo gives the ruler guide back.
+#[test]
+fn rotating_a_ruler_guide_without_guide_lines_makes_a_guide_path() {
     let mut s = session();
     s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
     let line = s.doc().unwrap().doc.guide_line(&s.doc().unwrap().doc.ruler_guides()[0]).unwrap();
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
     let n = undo_len(&s);
-    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30, "guideLines": false})).unwrap();
     assert_eq!(undo_len(&s), n + 1);
     assert!(guides(&s).is_empty(), "the ruler guide is replaced");
     let [path] = selected(&s)[..] else { panic!("one guide path selected") };
@@ -4773,8 +4863,8 @@ fn rotating_a_ruler_guide_makes_an_angled_guide() {
     assert!(s.doc().unwrap().doc.node(path).is_none());
 }
 
-/// A horizontal and a vertical ruler guide reflected with art across a slanted axis become guide paths whose boxes
-/// turn as the art's box does, so the selection box keeps that angle.
+/// A horizontal and a vertical ruler guide reflected with art across a slanted axis with `guideLines: false` become
+/// guide paths whose boxes turn as the art's box does, so the selection box keeps that angle.
 #[test]
 fn reflecting_ruler_guides_keeps_their_box_axes_together() {
     let mut s = session();
@@ -4783,7 +4873,7 @@ fn reflecting_ruler_guides_keeps_their_box_axes_together() {
     s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
     sel(&mut s, &[a]);
     s.execute("guide.select", &json!({"indexes": [0, 1], "toggle": true})).unwrap();
-    s.execute("object.reflect", &json!({"axis": 75})).unwrap();
+    s.execute("object.reflect", &json!({"axis": 75, "guideLines": false})).unwrap();
     assert!(guides(&s).is_empty(), "both ruler guides become paths");
     let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
     assert_eq!(paths.len(), 2, "both guide paths are selected with the art");
@@ -4822,6 +4912,7 @@ fn a_saved_rotate_without_guide_box_keeps_the_guide_path_square() {
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
     s.execute("object.rotate", &json!({"angle": 30})).unwrap();
     assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    assert_eq!(s.journal.last().unwrap().1["guideLines"], true, "{:?}", s.journal.last());
     // Transforms of art alone note it too, even when the resolved matrix is axis-aligned, so replaying on another
     // selection turns the guide path's box. A move always translates and notes nothing.
     let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
@@ -4835,6 +4926,7 @@ fn a_saved_rotate_without_guide_box_keeps_the_guide_path_square() {
     assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
     s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
     assert!(s.journal.last().unwrap().1.get("guideBox").is_none(), "{:?}", s.journal.last());
+    assert!(s.journal.last().unwrap().1.get("guideLines").is_none(), "{:?}", s.journal.last());
     s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
     assert!(s.journal.last().unwrap().1.get("guideBox").is_none(), "{:?}", s.journal.last());
     // guideBox: false leaves the box square, the journal keeps the false, and Transform Again repeats it.
@@ -4842,10 +4934,11 @@ fn a_saved_rotate_without_guide_box_keeps_the_guide_path_square() {
     s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
     s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
-    s.execute("object.rotate", &json!({"angle": 30, "guideBox": false})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30, "guideBox": false, "guideLines": false})).unwrap();
     let [path] = selected(&s)[..] else { panic!("one guide path selected") };
     assert!(close(node(&s, path).bbox_angle, 0.0), "guideBox false: {}", node(&s, path).bbox_angle);
     assert_eq!(s.journal.last().unwrap().1["guideBox"], false, "{:?}", s.journal.last());
+    assert_eq!(s.journal.last().unwrap().1["guideLines"], false, "{:?}", s.journal.last());
     sel(&mut s, &[]);
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
     s.execute("object.transformAgain", &json!({})).unwrap();
@@ -4853,12 +4946,13 @@ fn a_saved_rotate_without_guide_box_keeps_the_guide_path_square() {
     assert!(again != path && close(node(&s, again).bbox_angle, 0.0), "Transform Again: {}", node(&s, again).bbox_angle);
     assert_eq!(s.journal.last().unwrap().1["guideBox"], false, "{:?}", s.journal.last());
     assert!(s.execute("object.rotate", &json!({"angle": 30, "guideBox": 1})).is_err(), "guideBox must be a bool");
+    assert!(s.execute("object.rotate", &json!({"angle": 30, "guideLines": 1})).is_err(), "guideLines must be a bool");
     // An old saved repeat leaves the new guide path's box square even after a live rotation stored true.
     let mut s = session();
     s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
     s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
-    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30, "guideLines": false})).unwrap();
     let [path] = selected(&s)[..] else { panic!("one guide path selected") };
     assert!(close(node(&s, path).bbox_angle, 30.0), "default rotation: {}", node(&s, path).bbox_angle);
     sel(&mut s, &[]);
@@ -4907,20 +5001,22 @@ fn ruler_guides_turned_square_stay_ruler_guides() {
     let [(vertical, pos)] = guides(&s)[..] else { panic!("one ruler guide") };
     assert!(!vertical && close(pos, mid.y), "{pos}");
     assert_eq!((selected_guides(&s), undo_len(&s)), (vec![0], n + 1));
-    // A copy at 45° adds a guide path and keeps the ruler guide.
+    // A copy at 45° adds an angled ruler guide, selected, and keeps the first one.
     s.execute("object.rotate", &json!({"angle": 45, "copy": true})).unwrap();
-    assert_eq!(guides(&s).len(), 1);
-    let [path] = selected(&s)[..] else { panic!("the copy is selected") };
-    assert!(line_ends(&s, path).1);
+    assert_eq!(guides(&s).len(), 2);
+    assert!(selected(&s).is_empty());
+    assert_eq!(selected_guides(&s), vec![1], "the copy is selected");
+    let copy = s.doc().unwrap().doc.ruler_guides()[1].clone();
+    assert!(copy.slant().is_some_and(|a| close(a.abs(), 45.0)), "{copy:?}");
     // Locked guides are deselected, and nothing is left to rotate.
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
     s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
     assert!(s.execute("object.rotate", &json!({"angle": 30})).is_err());
-    assert_eq!(guides(&s).len(), 1);
+    assert_eq!(guides(&s).len(), 2);
 }
 
 /// Art and a ruler guide selected together rotate about the center of the art's box and the
-/// guide's line together, and the angled guide survives a save and reopen as a guide path.
+/// guide's line together, and the angled guide survives a save and reopen as an angled ruler guide.
 #[test]
 fn a_ruler_guide_rotates_with_the_selected_art() {
     let mut s = session();
@@ -4940,23 +5036,23 @@ fn a_ruler_guide_rotates_with_the_selected_art() {
     let turned = bounds(&s, a);
     assert!(close(turned.center().x, center.x + (150.0 - center.y)), "{turned:?}");
     s.execute("object.rotate", &json!({"angle": 20})).unwrap();
-    let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
-    let [path] = paths[..] else { panic!("the guide path is selected with the art") };
+    assert_eq!((selected(&s), selected_guides(&s)), (vec![a], vec![0]), "the guide stays a selected ruler guide");
+    let turned = s.doc().unwrap().doc.ruler_guides()[0].clone();
+    // The vertical guide turned 20° more runs at 110°, which is -70°.
+    assert!(turned.slant().is_some_and(|angle| close(angle, -70.0)), "{turned:?}");
     let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
-    let saved = back.node(path).unwrap();
-    assert!(matches!(&saved.kind, NodeKind::Path { guide: true, path: p, .. } if *p == match &node(&s, path).kind {
-        NodeKind::Path { path, .. } => path.clone(),
-        _ => panic!("not a path"),
-    }));
+    let [saved] = &back.ruler_guides()[..] else { panic!("one ruler guide reopened") };
+    assert_eq!((saved.vertical, saved.pos, saved.angle, saved.id), (turned.vertical, turned.pos, turned.angle, turned.id), "it reopens as it was");
     // With anchors selected with Direct Selection, the selected guide turns with them.
     s.execute("guide.add", &json!({"vertical": true, "pos": 600})).unwrap();
     s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
-    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [1], "toggle": true})).unwrap();
     assert!(!s.doc().unwrap().selection.anchors.is_empty());
     s.execute("object.rotate", &json!({"angle": 90})).unwrap();
-    assert!(!guides(&s)[0].0, "the vertical guide is horizontal now: {:?}", guides(&s));
-    // An oblique turn of direct-selected anchors turns the guide path's box unless guideBox is false.
-    for (params, angle) in [(json!({"angle": 30}), 30.0), (json!({"angle": 30, "guideBox": false}), 0.0)] {
+    assert!(!guides(&s)[1].0, "the vertical guide is horizontal now: {:?}", guides(&s));
+    // With guideLines false, an oblique turn of direct-selected anchors turns the guide path's box unless guideBox is
+    // false.
+    for (params, angle) in [(json!({"angle": 30, "guideLines": false}), 30.0), (json!({"angle": 30, "guideBox": false, "guideLines": false}), 0.0)] {
         let mut s = session();
         let a = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
         s.execute("guide.add", &json!({"vertical": true, "pos": 600})).unwrap();
@@ -4971,8 +5067,8 @@ fn a_ruler_guide_rotates_with_the_selected_art() {
     }
 }
 
-/// The reply to a transform lists the guide paths it makes of ruler guides: for a guide alone,
-/// with a copy, beside selected art and beside direct-selected anchors.
+/// The reply to a transform with `guideLines: false` lists the guide paths it makes of ruler guides: for a guide
+/// alone, with a copy, beside selected art and beside direct-selected anchors.
 #[test]
 fn a_transform_replies_with_the_guide_paths_it_makes() {
     fn reply_ids(r: &Value) -> Vec<NodeId> {
@@ -4982,12 +5078,12 @@ fn a_transform_replies_with_the_guide_paths_it_makes() {
     s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
     // A copy keeps the ruler guide and adds a guide path, the only new object.
-    let r = s.execute("object.rotate", &json!({"angle": 45, "copy": true})).unwrap();
+    let r = s.execute("object.rotate", &json!({"angle": 45, "copy": true, "guideLines": false})).unwrap();
     let [copy] = selected(&s)[..] else { panic!("the copy is selected") };
     assert_eq!(reply_ids(&r), vec![copy]);
     // Without a copy the guide becomes a guide path.
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
-    let r = s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let r = s.execute("object.rotate", &json!({"angle": 30, "guideLines": false})).unwrap();
     let [path] = selected(&s)[..] else { panic!("one guide path selected") };
     assert_ne!(path, copy);
     assert_eq!(reply_ids(&r), vec![path]);
@@ -4996,7 +5092,7 @@ fn a_transform_replies_with_the_guide_paths_it_makes() {
     s.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
     sel(&mut s, &[a]);
     s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
-    let r = s.execute("object.rotate", &json!({"angle": 20})).unwrap();
+    let r = s.execute("object.rotate", &json!({"angle": 20, "guideLines": false})).unwrap();
     let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
     let [mixed] = paths[..] else { panic!("the guide path is selected with the art") };
     assert_eq!(reply_ids(&r), vec![a, mixed]);
@@ -5005,7 +5101,7 @@ fn a_transform_replies_with_the_guide_paths_it_makes() {
     s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
     s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
     assert!(!s.doc().unwrap().selection.anchors.is_empty());
-    let r = s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let r = s.execute("object.rotate", &json!({"angle": 30, "guideLines": false})).unwrap();
     let anchored: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
     let [made] = anchored[..] else { panic!("the guide path is selected with the path") };
     assert!(line_ends(&s, made).1, "it is a guide path");
@@ -5073,9 +5169,10 @@ fn invalid_guide_lock_parameters_keep_guides_selected() {
         assert_eq!(selected_guides(&s), vec![0], "cleared selection for {params}");
         assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "recorded undo for {params}");
     }
-    // Left out, or null as for every command, it toggles.
+    // Left out, it toggles; a null is refused.
+    assert!(s.execute("view.guides.lock", &json!({"locked": null})).is_err());
     assert_eq!(s.execute("view.guides.lock", &json!(null)).unwrap(), json!({"locked": true}));
-    assert_eq!(s.execute("view.guides.lock", &json!({"locked": null})).unwrap(), json!({"locked": false}));
+    assert_eq!(s.execute("view.guides.lock", &json!({})).unwrap(), json!({"locked": false}));
 }
 
 /// #1534: Lock Guides locks the paths made into guides too: they can't be selected (so neither
@@ -5464,8 +5561,10 @@ fn invalid_clear_guides_parameters_delete_nothing() {
     assert!(s.execute("edit.clear", &json!({"guides": "false"})).is_err());
     assert!(!s.doc().unwrap().selection.anchors.is_empty());
     assert_eq!(undo_len(&s), n);
-    // Null, as for every command, is the same as leaving `guides` out: with ids, the guides stay.
-    s.execute("edit.clear", &json!({"ids": [a.0], "guides": null})).unwrap();
+    // A null `guides` is refused; with ids and `guides` left out, the guides stay.
+    assert!(s.execute("edit.clear", &json!({"ids": [a.0], "guides": null})).is_err());
+    assert!(s.doc().unwrap().doc.node(a).is_some());
+    s.execute("edit.clear", &json!({"ids": [a.0]})).unwrap();
     assert!(s.doc().unwrap().doc.node(a).is_none());
     assert_eq!(guides(&s).len(), 1);
 }
@@ -5517,10 +5616,11 @@ fn edit_guide_and_slice_commands_refuse_params_of_the_wrong_type() {
     refuses_wrong_type(&mut s, "object.slice.select", json!({"slices": [slice], "toggle": "no"}), "`toggle` must be true or false");
     s.execute("edit.undoGroup.begin", &json!({})).unwrap();
     refuses_wrong_type(&mut s, "edit.undoGroup.end", json!({"cancel": "yes"}), "`cancel` must be true or false");
-    // Null is read as a key left out.
-    s.execute("edit.undoGroup.end", &json!({"cancel": null})).unwrap();
+    refuses_wrong_type(&mut s, "edit.undoGroup.end", json!({"cancel": null}), "`cancel` must be true or false");
+    // A key left out takes its default.
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
-    s.execute("guide.move", &json!({"dx": 10, "dy": null, "copy": null})).unwrap();
+    s.execute("guide.move", &json!({"dx": 10})).unwrap();
     assert_eq!(guides(&s), vec![(true, 210.0)]);
 }
 
@@ -5714,20 +5814,20 @@ fn artboard_guides_go_with_their_artboard() {
 }
 
 /// `guide.add` refuses an `artboard` that is not a whole number, naming the parameter, and adds no
-/// guide; a whole number past the last artboard is `no such artboard`. Null makes a canvas guide,
-/// and a whole number an artboard guide.
+/// guide, null included; a whole number past the last artboard is `no such artboard`. Left out, it
+/// makes a canvas guide, and a whole number an artboard guide.
 #[test]
 fn guide_add_refuses_an_artboard_that_is_not_a_whole_number() {
     let mut s = session();
     s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 400, "height": 300})).unwrap();
     let add = |s: &mut Session, artboard: Value| s.execute("guide.add", &json!({"vertical": true, "pos": 10, "artboard": artboard}));
-    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({})] {
+    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({}), json!(null)] {
         let err = add(&mut s, bad.clone()).unwrap_err().to_string();
         assert_eq!(err, "invalid parameters for `guide.add`: `artboard` must be a whole number", "{bad}");
     }
     assert_eq!(add(&mut s, json!(9)).unwrap_err().to_string(), "no such artboard");
     assert!(s.doc().unwrap().doc.ruler_guides().is_empty());
-    add(&mut s, Value::Null).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 10})).unwrap();
     add(&mut s, json!(1)).unwrap();
     let d = &s.doc().unwrap().doc;
     let boards: Vec<_> = d.ruler_guides().iter().map(|g| g.artboard).collect();

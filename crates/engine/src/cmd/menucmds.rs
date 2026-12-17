@@ -9,7 +9,7 @@ use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
-use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RasterEffectsSettings, Scaling};
+use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rasterize…",
             ["Object"],
             None,
-            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\" (as raster exports say)}",
+            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\" (as raster exports say) or a stroke outline was too complex to trim}",
             has_selection,
             rasterize
         ),
@@ -198,12 +198,12 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// The whole number `p` gives for `key`, written `4` or `4.0`, or `default` when `p` gives none or null. A value that
-/// is not a number gives the [`check_numbers`] error, and a fraction or a negative number gives
+/// The whole number `p` gives for `key`, written `4` or `4.0`, or `default` when `p` gives none. A value that
+/// is not a number, null included, gives the [`check_numbers`] error, and a fraction or a negative number gives
 /// "`{key}` must be a whole number".
 pub(crate) fn whole_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
     check_numbers(p, &[key], cmd)?;
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(default) };
+    let Some(v) = super::given(p, key) else { return Ok(default) };
     match (v.as_u64(), v.as_f64()) {
         (Some(n), _) => Ok(n),
         // A whole number past `u64::MAX` saturates to it.
@@ -224,7 +224,9 @@ pub(crate) fn squash(s: &mut Session, from: usize, label: &str) {
     if let Some(st) = s.active_mut() {
         let h = &mut st.history.undo;
         if h.len() > from {
-            h.truncate(from + 1);
+            let edits: Vec<_> = h.drain(from + 1..).flat_map(|e| e.swatch_edits).collect();
+            h[from].swatch_edits.extend(edits);
+            h[from].recost_paints();
             h[from].label = label.to_string();
             st.history.recost_last(&st.doc);
         }
@@ -653,7 +655,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     if roots.is_empty() || (!copy && !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry) {
         return Ok(ids_json(&roots));
     }
-    let ids = s.edit(label, |d, sel| {
+    let ids = s.edit_with_mesh_transforms(label, |d, sel, record| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
         let symbols = d.symbol_boxes();
@@ -684,7 +686,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 k_mv = mv * (r_mv * 2.0 - 1.0);
                 k_rot = rot * (r_rot * 2.0 - 1.0);
             }
-            // The object's own box, turned with it, as the Transform panel and the dialog show it:
+            // The object's own box, turned with it, as the dialog shows it:
             // the scales act along its axes, about that box's reference point, so a turned square
             // keeps its shape and the size the dialog shows is the one it takes.
             let frame = vectorcraft_doc::OrientedBox { angle: d.bbox_angle(&[*id]), rect: own };
@@ -696,6 +698,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let m = Affine::translate((k_mh, k_mv)) * about(o, frame.conjugate(scale));
             if let Some(n) = d.node_mut(*id) {
                 super::object::transform_node(n, m, sc, objects);
+                if objects && !copy {
+                    record(*id, m, sc);
+                }
             }
             if objects {
                 super::object::keep_compound_aligned(d, *id, sc);
@@ -737,8 +742,9 @@ pub(crate) fn unique_key(d: &vectorcraft_doc::Document, stem: &str) -> String {
     }
 }
 
-/// `doc` rendered over `region` with `opts` in colour model `color` (premultiplied RGBA), with the
-/// note that an image in it couldn't be decoded ([`super::rasterfx::undecoded_warning`]).
+/// `doc` rendered over `region` with `opts` in colour model `color` (premultiplied RGBA; the
+/// background of `opts`, when it has one, is opaque and under all of `region`), with the note
+/// that an image in it couldn't be decoded ([`super::rasterfx::undecoded_warning`]).
 fn render_pixels(
     doc: &vectorcraft_doc::Document,
     region: Rect,
@@ -757,7 +763,7 @@ fn render_pixels(
     let failed = vectorcraft_render::decode_failures();
     let mut img = r.render_region_with(doc, region, scale, opts);
     let warning = super::rasterfx::undecoded_warning(failed);
-    RasterEffectsSettings { color_model: color, ..Default::default() }.finish_pixels(&mut img.pixels);
+    color.convert_pixels(&mut img.pixels, opts.background.is_some());
     Ok((img, warning))
 }
 
@@ -866,7 +872,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     let mut look = doc.raster_effects.clone();
     let mut background = (look.background == vectorcraft_doc::Background::White).then_some([255; 3]);
     let mut anti_alias = if look.anti_alias { AntiAlias::Art } else { AntiAlias::None };
-    for (k, v) in p.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+    for (k, v) in p.as_object().into_iter().flatten().filter(|(key, _)| super::given(p, key).is_some()) {
         match k.as_str() {
             "background" => background = fileio::background(v).map_err(|e| bad(cmd, e))?,
             "antiAlias" => {
@@ -897,12 +903,14 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         })
         .collect();
     // What the art draws, its geometry effects applied.
-    let each: Vec<Rect> = nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect();
+    let each: Vec<Rect> = vectorcraft_render::effects::stroke::without_lobe_fallback(|| {
+        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect()
+    });
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
     let mut clip_bounds = None;
-    if let Some(v) = p.get("clipBounds").filter(|v| !v.is_null()) {
+    if let Some(v) = super::given(p, "clipBounds") {
         let [x0, y0, x1, y1] = super::finite_numbers::<4>(v).ok_or_else(|| bad(cmd, "clipBounds must be four finite numbers [x0, y0, x1, y1]"))?;
         if x1 <= x0 || y1 <= y0 {
             return Err(bad(cmd, "clipBounds must have x1 greater than x0 and y1 greater than y0"));
@@ -1053,6 +1061,11 @@ fn image_in(node: &Node) -> NodeId {
 }
 
 fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
+    super::pathops::with_trim_param(s, p, "object.rasterize", |s| rasterize_selection(s, p))
+}
+
+/// Replace the source objects with their rendered image in the document.
+fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.rasterize";
     let given = p.get("ids").is_some_and(|v| !v.is_null());
     let roots = if given { rasterize_sources(s, p, C)? } else { selected_roots(s)? };
@@ -1828,7 +1841,7 @@ pub(crate) fn detect_shape(path: &PathData) -> Option<LiveShape> {
 
 fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let n = s.edit("Convert to Shape", |d, _| {
+    let n = s.edit("Convert to Shape", |d, sel| {
         let mut n = 0;
         for id in &roots {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
@@ -1836,7 +1849,29 @@ fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
                 continue;
             }
             if let Some(l) = detect_shape(path) {
-                *path = l.to_path();
+                let shape = l.to_path();
+                // A rectangle keeps the path's anchor order; an ellipse matches the closest contour order.
+                let to: Vec<Vec<Option<usize>>> = path
+                    .subpaths
+                    .iter()
+                    .zip(&shape.subpaths)
+                    .map(|(old, new)| {
+                        if matches!(l, LiveShape::Rectangle { .. }) {
+                            return (0..4).map(Some).collect();
+                        }
+                        let cost =
+                            |order: &[usize; 4]| old.anchors.iter().zip(order).map(|(a, &i)| a.p.distance_squared(new.anchors[i].p)).sum::<f64>();
+                        [1, 3]
+                            .into_iter()
+                            .flat_map(|step| (0..4).map(move |shift| std::array::from_fn(|i| (shift + step * i) % 4)))
+                            .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+                            .unwrap_or([0, 1, 2, 3])
+                            .map(Some)
+                            .to_vec()
+                    })
+                    .collect();
+                sel.renumber_anchors(*id, &to, &shape);
+                *path = shape;
                 *live = Some(Box::new(l));
                 n += 1;
             }
@@ -1983,10 +2018,12 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ids: Vec<NodeId> = art.iter().map(|(id, _)| *id).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
-    s.edit("Rearrange Artboards", |d, _| {
+    s.edit_with_mesh_transforms("Rearrange Artboards", |d, _, record| {
         for (id, dl) in &art {
             if let Some(n) = d.node_mut(*id) {
-                n.transform(Affine::translate(*dl), sc);
+                let xf = Affine::translate(*dl);
+                n.transform(xf, sc);
+                record(*id, xf, sc);
                 super::object::keep_pixel_aligned(n, sc);
             }
         }

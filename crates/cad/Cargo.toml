@@ -23,7 +23,14 @@ vectorcraft-text = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
-web-time = "1"
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-time = { version = "1", optional = true }
+
+[features]
+# The web UI enables the ten-second cache of failed DWG conversions. Without a clock,
+# only successful conversions can be reused.
+web-clock = ["dep:web-time"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

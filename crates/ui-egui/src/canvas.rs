@@ -21,11 +21,12 @@ use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
 use crate::state::ViewMove;
 
+mod accessibility;
 mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
 mod context_menu;
-mod contour_bar;
+pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
 mod fill;
@@ -45,9 +46,11 @@ pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod tool_adapter;
+pub(crate) mod value_box;
 mod widgets;
 
-pub(crate) use artboards::shows_transparency_grid;
+pub(crate) use accessibility::SelectionDescription;
+pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
 pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
@@ -59,7 +62,7 @@ pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
-pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, in_gesture, pose_on_page, tool_enter};
+pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, canvas_has_keys, in_gesture, pose_on_page, tool_enter, view_tool_held};
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
 /// Which body a document's canvas runs: the current window's interactive one, or a display-only
@@ -115,8 +118,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
         app.ui.home = None;
     }
-    // The Home screen and the empty window show no marks: a closed document's text nodes are not kept.
+    // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
+        app.canvas.selection_marks = None;
         marks::release_text_marks(app);
     }
     let full = ui.available_rect_before_wrap();
@@ -317,6 +321,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     {
         rulers::apply(app, ui, out);
     }
+    accessibility::describe_canvas(app, win, &output.response, kind == BodyKind::Live);
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
     let Body { reply, context_at, context_key, edited, hand_pan, arc_view, pan } = body;
     let request = reply
@@ -546,7 +551,8 @@ fn show_body(
         if was_visible && !task_bar_visible && app.session.tool_id() == "place" {
             ui.ctx().request_discard("canvas task bar hidden");
         }
-        let editing = app.session.tool_wants_text();
+        let view = app.view_info();
+        let edited = app.session.tool_ime_target(view);
         let editor = crate::type_editing::show(app, ui);
         if let Some(BodyTool { pass, advanced }) = tool {
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
@@ -554,15 +560,14 @@ fn show_body(
                 tool_adapter::show_overlays(app, ui, space, view_info);
             }
             out.reply = Some(reply);
-            if let Some(editor) = editor
-                && matches!(pass.press.phase, PressPhase::Release { .. } | PressPhase::Cancel { .. })
-            {
-                crate::type_editing::keep_keys(app, ui.ctx(), editor);
+            if let Some(editor) = editor {
+                crate::type_editing::keep_keys(app, ui.ctx(), pass.id, editor, pass.press.phase);
             }
         }
-        // An edit the tool host started (a double-click on type) shows its editor in the same pass, so the keys of the
-        // next frame are the edit's.
-        if !editing {
+        // An edit the tool host started (a double-click on type, a press in other type during an edit) shows its editor in
+        // the same pass, so the keys of the next frame are the edit's.
+        let view = app.view_info();
+        if app.session.tool_ime_target(view) != edited {
             crate::type_editing::show(app, ui);
         }
     }
@@ -584,7 +589,7 @@ fn paint_into(ui: &mut Ui, slot: PaintSlot, draw: impl FnOnce(&mut Ui)) {
 /// The keys held now, as the engine's tools read them, with `space` set while Space is down.
 pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
     let (m, space) = ctx.input(|i| (i.modifiers, i.key_down(egui::Key::Space)));
-    mods(m, space)
+    tool_adapter::held_tool_mods(m, craft::keymap::egui::platform(ctx), space)
 }
 
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool
@@ -666,24 +671,25 @@ fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Op
     (bar_view != space.view).then_some(bar_view)
 }
 
-/// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
-/// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
+/// The bounds of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
+/// the first when it has gone). The bounds are measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
 /// Fit All in Window zooms up to the greatest zoom of `scheme`, as Fit Artboard does.
 pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomScheme) -> ViewTarget {
     let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let target = ViewTarget::new(document_size(all)).fit_ceiling(scheme.max_device());
+    let target = ViewTarget::over(document_bounds(all)).fit_ceiling(scheme.max_device());
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,
     }
 }
 
-/// The size the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.
-pub(crate) fn document_size(all: Option<Rect>) -> Size {
-    all.map_or(Size::new(1.0, 1.0), |r| Size::new(r.width().max(1.0), r.height().max(1.0)))
+/// The bounds the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.
+/// They start wherever the topmost and leftmost of those are, which may be above or left of the first artboard.
+pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
+    all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))
 }
 
 #[cfg(test)]

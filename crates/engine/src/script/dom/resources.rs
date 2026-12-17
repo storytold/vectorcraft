@@ -1202,7 +1202,7 @@ fn brush_apply_to(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let (path, brushable, same) = with_doc(h, item.doc, |_, st| {
         let n = st.doc.node(item.id);
         let path = n.is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }));
-        let own_paint = n.is_some_and(|n| super::paths::paint_owner(&st.doc, item.id, n).id == item.id);
+        let own_paint = n.is_some_and(|n| crate::cmd::appearance_owner(&st.doc, n).id == item.id);
         let brushable = n.is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. })) && own_paint;
         let stroke = n.and_then(|n| n.appearance.stroke());
         let drawn =
