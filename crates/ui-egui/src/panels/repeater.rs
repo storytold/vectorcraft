@@ -15,9 +15,11 @@ use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::pickers::Select;
+use craft::ui::runtime::env::LengthUnits;
 use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
 
 use super::attributes::side_name;
 use super::selection_len;
@@ -81,6 +83,106 @@ fn number(ui: &mut Ui, name: &str, value: f64, unit: &'static str, range: std::o
     NumberField::new(name.to_owned(), Bind::given(Some(value))).unit(unit).range(range).show(ui).events.committed().copied().flatten()
 }
 
+fn show_path_options(ui: &mut Ui, layout: &str, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
+    // One undo step per patch, which can set several options together.
+    let mut edit = |fields: Value| edits.push(json!({ "pathOptions": fields }));
+    let value = |key: &str| options[key].as_f64().unwrap_or(0.0);
+    let mode = options["mode"].as_str().unwrap_or("distance");
+    let placement = [
+        Entry::new("distance".to_owned(), tl!("Distance")),
+        Entry::new("nodes".to_owned(), tl!("Path Nodes")),
+        Entry::new("nodesAndSegments".to_owned(), tl!("Nodes and Segment Centers")),
+    ];
+    row(ui, tl!("Mode:"), |ui, name| {
+        let pick = Select::new(name.to_owned(), Bind::given(mode.to_owned()), &placement).show(ui);
+        if let Some(selected) = pick.events.committed() {
+            edit(json!({ "mode": selected }));
+        }
+    });
+    let wave = matches!(layout, "zigZag" | "waves");
+    let shape = options["shape"].as_str().unwrap_or("default");
+    if !wave {
+        let presets = [
+            Entry::new("default".to_owned(), tl!("Default")),
+            Entry::new("line".to_owned(), tl!("Line")),
+            Entry::new("ellipse".to_owned(), tl!("Ellipse")),
+            Entry::new("rectangle".to_owned(), tl!("Rectangle")),
+        ];
+        row(ui, tl!("Shape:"), |ui, name| {
+            let pick = Select::new(name.to_owned(), Bind::given(shape.to_owned()), &presets).show(ui);
+            if let Some(selected) = pick.events.committed() {
+                edit(json!({ "shape": selected }));
+            }
+        });
+    }
+    let along = layout == "alongPath";
+    let distance_fields = [
+        ("shift", tl!("Shift:"), mode == "distance", -1e6..=1e6),
+        ("spacing", tl!("Spacing:"), mode == "distance" && value("fixedCount") == 0.0, 0.001..=1e6),
+        ("gap", tl!("Gap:"), !along, if options["fixedSegmentGap"] == true { MIN_FIXED_SEGMENT_GAP..=1e6 } else { 0.0..=1e6 }),
+        ("amplitude", tl!("Amplitude:"), wave, 0.0..=1e6),
+    ];
+    // A Gap typed in the same pass as a Fixed Segment Gap click is committed first.
+    let mut typed_gap = None;
+    for (key, heading, show, range) in distance_fields {
+        if show {
+            row(ui, heading, |ui, name| {
+                let out = NumberField::length(name.to_owned(), Bind::given(Some(value(key))), lengths).range(range.clone()).show(ui);
+                if let Some(v) = out.events.committed().copied().flatten() {
+                    if key == "gap" {
+                        typed_gap = Some(v);
+                    }
+                    edit(json!({ key: v }));
+                }
+            });
+        }
+    }
+    row(ui, tl!("Copy Scale:"), |ui, name| {
+        if let Some(v) = number(ui, name, value("scaling"), "%", 0.0..=1000.0) {
+            edit(json!({ "scaling": v }));
+        }
+    });
+    if wave {
+        row(ui, tl!("Frequency:"), |ui, name| {
+            if let Some(v) = number(ui, name, value("frequency"), "", 0.1..=256.0) {
+                edit(json!({ "frequency": v }));
+            }
+        });
+    }
+    for (key, heading, show, max) in [
+        ("fixedCount", tl!("Fixed Count (0 = Auto):"), mode == "distance", 10_000.0),
+        ("fixedStripes", tl!("Fixed Stripes (0 = Auto):"), layout == "offsetPath", 1024.0),
+        ("fixedSegments", tl!("Fixed Segments (0 = Auto):"), wave, 1024.0),
+    ] {
+        if show {
+            row(ui, heading, |ui, name| {
+                if let Some(v) = number(ui, name, value(key), "", 0.0..=max) {
+                    edit(json!({ key: v.round() as u32 }));
+                }
+            });
+        }
+    }
+    for (key, heading, show) in [
+        ("rotateByPath", tl!("Rotate by Path"), true),
+        ("scaledPath", tl!("Scaled Path"), !wave && (!along || shape != "default")),
+        ("proportionalScaling", tl!("Proportional Scaling"), !wave && matches!(shape, "ellipse" | "rectangle")),
+        ("fixedSegmentGap", tl!("Fixed Segment Gap"), wave),
+    ] {
+        if show {
+            let check = Checkbox::new(Bind::given(options[key] == true)).label(heading).id_salt(key).show(ui);
+            if let Some(&on) = check.events.committed() {
+                // A fixed segment gap needs a positive gap, so turning it on raises a zero gap with it.
+                let current = typed_gap.unwrap_or_else(|| value("gap"));
+                let gap = (key == "fixedSegmentGap" && on && current < MIN_FIXED_SEGMENT_GAP).then_some(MIN_FIXED_SEGMENT_GAP);
+                edit(match gap {
+                    Some(gap) => json!({ key: on, "gap": gap }),
+                    None => json!({ key: on }),
+                });
+            }
+        }
+    }
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(r) = selected(app) else {
         idle(app, ui);
@@ -95,51 +197,68 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut edits: Vec<Value> = vec![];
     let mut run: Option<&'static str> = None;
     FieldGroup::new(tl!("Repeater")).id_salt(r["id"].as_u64()).show(ui, |ui, _| {
-        let layouts = [Entry::new(0usize, tl!("Grid"))];
+        let layout = r["geometry"].as_str().unwrap_or("grid");
+        let layouts = [
+            Entry::new("grid".to_owned(), tl!("Grid")),
+            Entry::new("alongPath".to_owned(), tl!("Along Path")),
+            Entry::new("offsetPath".to_owned(), tl!("Offset Path")),
+            Entry::new("zigZag".to_owned(), tl!("ZigZag")),
+            Entry::new("waves".to_owned(), tl!("Waves")),
+        ];
         row(ui, tl!("Geometry:"), |ui, name| {
-            Select::new(name.to_owned(), Bind::given(0usize), &layouts).show(ui);
+            let pick = Select::new(name.to_owned(), Bind::given(layout.to_owned()), &layouts).show(ui);
+            edits.extend(pick.events.committed().map(|v| json!({ "geometry": v })));
         });
-        let (w, h) = (num("extentW"), num("extentH"));
-        Row::new().bracket(Bracket::Unlinked).show(ui, |ui, _| {
-            Stack::new().show(ui, |ui, _| {
-                for (key, label, value, other, ratio) in
-                    [("extentW", tl!("Extent W:"), w, "extentH", h / w), ("extentH", tl!("Extent H:"), h, "extentW", w / h)]
-                {
-                    row(ui, label, |ui, name| {
-                        let out = NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).show(ui);
-                        let keep = linked || out.submit_mods.cmd;
-                        if let Some(v) = out.events.committed().copied().flatten() {
-                            edits.push(if keep && ratio.is_finite() { json!({ key: v, other: v * ratio }) } else { json!({ key: v }) });
-                        }
-                    });
-                }
+        if layout == "grid" {
+            let (w, h) = (num("extentW"), num("extentH"));
+            Row::new().bracket(Bracket::Unlinked).show(ui, |ui, _| {
+                Stack::new().show(ui, |ui, _| {
+                    for (key, label, value, other, ratio) in
+                        [("extentW", tl!("Extent W:"), w, "extentH", h / w), ("extentH", tl!("Extent H:"), h, "extentW", w / h)]
+                    {
+                        row(ui, label, |ui, name| {
+                            let out = NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).show(ui);
+                            let keep = linked || out.submit_mods.cmd;
+                            if let Some(v) = out.events.committed().copied().flatten() {
+                                edits.push(if keep && ratio.is_finite() { json!({ key: v, other: v * ratio }) } else { json!({ key: v }) });
+                            }
+                        });
+                    }
+                });
+                link = link_toggle(tl!("Constrain Width and Height Proportions"), Bind::given(linked)).show(ui).value().copied();
             });
-            link = link_toggle(tl!("Constrain Width and Height Proportions"), Bind::given(linked)).show(ui).value().copied();
-        });
-        for (key, label) in [("spaceX", tl!("Space X:")), ("spaceY", tl!("Space Y:"))] {
-            row(ui, label, |ui, name| {
-                let out = NumberField::length(name.to_owned(), Bind::given(Some(num(key))), lengths).show(ui);
-                edits.extend(out.events.committed().copied().flatten().map(|v| json!({ key: v })));
-            });
-        }
-        for (key, label) in [("shiftX", tl!("Shift X:")), ("shiftY", tl!("Shift Y:"))] {
-            row(ui, label, |ui, name| edits.extend(number(ui, name, num(key), "%", -1000.0..=1000.0).map(|v| json!({ key: v }))));
-        }
-        row(ui, tl!("Content:"), |ui, name| edits.extend(number(ui, name, num("content"), "%", 0.0..=1000.0).map(|v| json!({ "content": v }))));
-        row(ui, tl!("Angle:"), |ui, name| edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0).map(|v| json!({ "angle": v }))));
-        for (key, label) in
-            [("fixedTileCount", tl!("Fixed Tile Count")), ("verticalFirst", tl!("Vertical First")), ("clipped", tl!("Clipped Content"))]
-        {
-            let out = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
-            edits.extend(out.events.committed().map(|on| json!({ key: on })));
-        }
-        Row::new().show(ui, |ui, _| {
-            for (key, label, icon) in FLIPS {
-                let label = tl!(label);
-                let out = ToggleButton::new(label, Bind::given(flag(key))).icon(IconId::new(icon)).icon_only().tooltip(label).show(ui);
+            for (key, label) in [("spaceX", tl!("Space X:")), ("spaceY", tl!("Space Y:"))] {
+                row(ui, label, |ui, name| {
+                    let out = NumberField::length(name.to_owned(), Bind::given(Some(num(key))), lengths).show(ui);
+                    edits.extend(out.events.committed().copied().flatten().map(|v| json!({ key: v })));
+                });
+            }
+            for (key, label) in [("shiftX", tl!("Shift X:")), ("shiftY", tl!("Shift Y:"))] {
+                row(ui, label, |ui, name| edits.extend(number(ui, name, num(key), "%", -1000.0..=1000.0).map(|v| json!({ key: v }))));
+            }
+            row(ui, tl!("Content:"), |ui, name| edits.extend(number(ui, name, num("content"), "%", 0.0..=1000.0).map(|v| json!({ "content": v }))));
+            row(ui, tl!("Angle:"), |ui, name| edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0).map(|v| json!({ "angle": v }))));
+            for (key, label) in [("fixedTileCount", tl!("Fixed Tile Count")), ("verticalFirst", tl!("Vertical First"))] {
+                let out = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
                 edits.extend(out.events.committed().map(|on| json!({ key: on })));
             }
-        });
+            Row::new().show(ui, |ui, _| {
+                for (key, label, icon) in FLIPS {
+                    let label = tl!(label);
+                    let out = ToggleButton::new(label, Bind::given(flag(key))).icon(IconId::new(icon)).icon_only().tooltip(label).show(ui);
+                    edits.extend(out.events.committed().map(|on| json!({ key: on })));
+                }
+            });
+        } else {
+            show_path_options(ui, layout, &r["pathOptions"], lengths, &mut edits);
+            if layout != "alongPath" || r["pathOptions"]["shape"] != "default" {
+                row(ui, tl!("Rotation:"), |ui, name| {
+                    edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0).map(|v| json!({ "angle": v })));
+                });
+            }
+        }
+        let clip = Checkbox::new(Bind::given(flag("clipped"))).label(tl!("Clipped Content")).id_salt("clipped").show(ui);
+        edits.extend(clip.events.committed().map(|on| json!({ "clipped": on })));
         let modes = [Entry::new("none", tl!("None")), Entry::new("backdropContent", tl!("Backdrop Content"))];
         for (key, heading) in [("colorizer", tl!("Colorizer:")), ("scaling", tl!("Scaling:"))] {
             row(ui, heading, |ui, name| {
@@ -327,6 +446,44 @@ mod tests {
         assert_eq!(option(&panel, "flipRowsHorizontal"), json!(false));
         panel.click("Clipped Content");
         assert_eq!(option(&panel, "clipped"), json!(false));
+    }
+
+    #[test]
+    fn geometry_select_shows_properties_of_the_selected_path_layout() {
+        let mut panel = panel();
+        panel.frame();
+        panel.click("Geometry");
+        panel.click("Offset Path");
+        assert_eq!(option(&panel, "geometry"), json!("offsetPath"));
+        panel.type_into("Spacing", "8");
+        assert_eq!(option(&panel, "pathOptions")["spacing"], json!(8.0));
+        panel.click("Rotate by Path");
+        assert_eq!(option(&panel, "pathOptions")["rotateByPath"], json!(true));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(option(&panel, "geometry"), json!("offsetPath"));
+        assert_eq!(option(&panel, "pathOptions")["rotateByPath"], json!(false));
+    }
+
+    #[test]
+    fn fixed_segment_gap_raises_a_zero_gap_in_the_same_undo_step() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "waves", "pathOptions": {"gap": 0}})).unwrap();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.frame();
+        panel.click("Fixed Segment Gap");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(MIN_FIXED_SEGMENT_GAP)));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(false), json!(0.0)));
+
+        // A positive gap stays as it is.
+        panel.app().run("object.repeater.options", json!({"pathOptions": {"gap": 7}})).unwrap();
+        panel.frame();
+        panel.click("Fixed Segment Gap");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(7.0)));
     }
 
     #[test]

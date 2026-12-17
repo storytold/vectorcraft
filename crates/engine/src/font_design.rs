@@ -26,6 +26,7 @@ use write_fonts::{
     FontBuilder,
     tables::{
         cmap::{Cmap, CmapSubtable, EncodingRecord, PlatformId, SequentialMapGroup},
+        gdef::Gdef,
         glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
         head::{Flags, Head, MacStyle},
         hhea::Hhea,
@@ -276,6 +277,7 @@ fn add_positioning(
     ids: &BTreeMap<char, u16>,
     input: &str,
     anchors: &crate::font_components::Anchors,
+    mut gdef: Option<Gdef>,
 ) -> Result<(), String> {
     use write_fonts::tables::{
         gpos::{Gpos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
@@ -320,7 +322,10 @@ fn add_positioning(
     if let Some((lookup, classes)) = anchors.positioning(ids) {
         features.push(FeatureRecord::new(Tag::new(b"mark"), Feature::new(None, vec![lookups.len() as u16])));
         lookups.push(lookup);
-        font.add_table(&classes).map_err(|e| e.to_string())?;
+        gdef.get_or_insert_with(Gdef::default).glyph_class_def = Some(classes).into();
+    }
+    if let Some(gdef) = gdef {
+        font.add_table(&gdef).map_err(|e| e.to_string())?;
     }
     if !features.is_empty() {
         let lang = LangSys::new((0..features.len() as u16).collect());
@@ -349,7 +354,7 @@ pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) ->
     }
     if !pairs.trim().is_empty() {
         let ids = letters.keys().enumerate().map(|(i, &c)| (c, i as u16 + 2)).collect();
-        add_positioning(&mut FontBuilder::new(), &ids, pairs, &letters.plan.anchors)?;
+        add_positioning(&mut FontBuilder::new(), &ids, pairs, &letters.plan.anchors, None)?;
     }
     Ok(())
 }
@@ -567,7 +572,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         max_component_depth: Some(0),
     };
     let mut font = FontBuilder::new();
-    crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, cff)?;
+    let gdef = crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, cff)?;
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
@@ -584,7 +589,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }
-    add_positioning(&mut font, &ids, pairs, &letters.plan.anchors)?;
+    add_positioning(&mut font, &ids, pairs, &letters.plan.anchors, gdef)?;
     let bytes = font.build();
     ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     Ok(bytes)

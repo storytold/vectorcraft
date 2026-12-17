@@ -75,6 +75,7 @@ pub mod rastersettings;
 mod reach;
 pub mod recolor;
 pub mod repeater;
+pub mod repeater_path;
 pub mod resample;
 pub mod selection;
 pub mod separated;
