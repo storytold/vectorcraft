@@ -82,7 +82,7 @@ fn is_sample_line_break(ch: char) -> bool {
 }
 
 /// Check that `sample` has 1 to 20 lines of up to 80 characters each.
-fn check_sample_limits(sample: &str) -> Result<(), String> {
+pub fn check_sample_limits(sample: &str) -> Result<(), String> {
     let mut lines = 1;
     let mut chars = 0;
     for ch in sample.chars() {
@@ -100,8 +100,8 @@ fn check_sample_limits(sample: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The sample lines of `sample`, or the first 80 mapped characters when it is empty: 1 to 20 lines
-/// of up to 80 characters, as the PNG proof takes them.
+/// The sample lines of `sample`, or of the first 80 mapped characters when it is empty. A sample with more
+/// than 20 lines or with a line over 80 characters is an error, also when that line is the only one.
 fn sample_lines<'a>(sample: &'a str, letters: &Letters) -> Result<Vec<Cow<'a, str>>, String> {
     let fallback = sample.is_empty().then(|| letters.keys().take(80).collect::<String>());
     check_sample_limits(fallback.as_deref().unwrap_or(sample))?;

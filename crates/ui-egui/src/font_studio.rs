@@ -21,7 +21,7 @@ use vectorcraft_engine::font_export::{
     export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_character_set,
     validate_png_sample,
 };
-use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, specimen};
+use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -282,7 +282,8 @@ impl Studio {
     fn perform_action(&mut self, app: &mut VectorcraftApp, action: &str) {
         self.error.clear();
         self.suggestion = None;
-        if action == "pdf" {
+        // The size notice describes the last specimen, so each export clears it.
+        if matches!(action, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png" | "csv" | "pdf") {
             self.specimen_sizes = None;
         }
         if action == "import" {
@@ -334,6 +335,9 @@ impl Studio {
         }
         if ext == "png" {
             validate_png_sample(&self.sample)?;
+        }
+        if ext == "pdf" {
+            check_sample_limits(&self.sample)?;
         }
         if ext == "import" {
             let characters = self.import_characters.clone();
@@ -1592,6 +1596,27 @@ mod tests {
         Ok(())
     }
 
+    /// PDF Specimen refuses a sample over its limits before it asks for a file, a single line over 80 characters
+    /// included, and asks for a file for a sample at the limits.
+    #[test]
+    fn pdf_specimen_checks_the_sample_before_asking_for_a_file() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mut studio = Studio { family: "Proof".into(), ..Default::default() };
+        for sample in ["A\n".repeat(21), format!("A\n{}", "é".repeat(81)), "A".repeat(81)] {
+            studio.sample = sample;
+            studio.perform_action(&mut app, "pdf");
+            assert!(picker.requests().is_empty(), "no file is asked for with {:?}", studio.sample);
+            assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
+        }
+
+        studio.sample = format!("{}{}", "A\r\n".repeat(19), "é".repeat(80));
+        studio.perform_action(&mut app, "pdf");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn browser_csv_saves_the_displayed_rows() -> Result<(), String> {
         let mut app = app_with_artboards(&[]);
@@ -2490,6 +2515,36 @@ mod tests {
         record_specimen_sizes(&mut panel.app(), uid, vec![72., 36., 24., 18.]);
         panel.frame();
         assert!(panel.announces("The specimen uses 72, 36, 24 and 18 pt. 48 and 12 pt did not fit the sample."));
+    }
+
+    /// Each export of the window, the CSV spacing proof included, clears the size notice of an earlier specimen. The
+    /// actions that write no file keep it.
+    #[test]
+    fn another_export_clears_the_specimen_size_notice() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        let shape = shapes::rectangle(Rect::new(20., 50., 230., 200.));
+        let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mut studio = Studio { family: "Proof".into(), ..Default::default() };
+        for action in ["", "spacing", "validate"] {
+            studio.specimen_sizes = Some(vec![72., 36.]);
+            studio.perform_action(&mut app, action);
+            assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+            assert!(studio.specimen_sizes.is_some(), "{action:?} keeps the size notice");
+        }
+        for (index, action) in ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png", "csv", "pdf"].into_iter().enumerate() {
+            studio.specimen_sizes = Some(vec![72., 36.]);
+            studio.perform_action(&mut app, action);
+            assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+            assert_eq!(picker.requests().len(), index + 1, "{action} asks for a file");
+            assert!(studio.specimen_sizes.is_none(), "{action} clears the size notice");
+            picker.cancel();
+            file_asks::poll(&mut app);
+        }
+        Ok(())
     }
 
     /// Tabbing to a font metadata field scrolls the whole field into view.
