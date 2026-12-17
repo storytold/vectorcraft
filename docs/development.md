@@ -440,10 +440,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
   Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
   directory (`open_relative_path.rs`) and every command run with junk parameters
-  (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
-  fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so
-  do `affinity_artboards`, `affinity_text` and `affinity_corpus`, which the Affinity corpus workflow
-  names.
+  (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too.
+  `import_fuzz` is the exception among the fuzz files: it is a module of `tests/it`, and a deeper
+  search runs it with `--test it import_fuzz::`. `affinity_artboards`, `affinity_text` and
+  `affinity_corpus`, which the Affinity corpus workflow names, keep their own binaries.
 - The dev profile builds the workspace crates with line tables only (`debug = "line-tables-only"`),
   so panics and backtraces still name file and line, and dependencies without debug info. For a
   debugger session, `CARGO_PROFILE_DEV_DEBUG=true cargo build` gives full debug info.
@@ -511,7 +511,7 @@ web build has no net at all.
 
 Untrusted input has property tests that must never panic:
 
-- `crates/engine/tests/import_fuzz.rs`: garbage, hostile and mutated SVG and PDF, and swatch
+- `crates/engine/tests/it/import_fuzz.rs`: garbage, hostile and mutated SVG and PDF, and swatch
   (`.vcswatches`, `.gpl`, `.ase`), graphic style (`.vcstyles`) and flattener preset (`.vcflattener`)
   libraries, loaded and used, then rendered and exported.
 - `crates/engine/tests/command_sweep.rs`: every command with junk parameters.
@@ -519,7 +519,7 @@ Untrusted input has property tests that must never panic:
 - `crates/mcp/tests/protocol_props.rs`: malformed MCP messages.
 
 CI runs a few dozen cases each. Before touching an importer, run a deeper search, e.g.
-`PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz`. When it finds a
+`PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test it import_fuzz::`. When it finds a
 panic, fix the code and add the input as a regular test.
 
 ## Bidirectional type
