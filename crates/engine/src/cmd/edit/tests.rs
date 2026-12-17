@@ -356,7 +356,10 @@ fn finding_the_selected_roots_walks_the_tree_once() {
     let mut s = session(2_000, square);
     let all = crate::tests_large_edits::layer(&s, 0);
     let reversed: Vec<u64> = all.iter().rev().map(|id| id.0).collect();
+    // Selecting reads the Appearance panel's first stack for the new art paints, which finds and keeps the roots.
+    let walks = tree_walks();
     s.execute("select.set", &json!({"ids": reversed})).unwrap();
+    assert!(tree_walks() - walks <= 1, "selecting walked the tree {} times", tree_walks() - walks);
     type Find = fn(&Session) -> Vec<NodeId>;
     let finds: [(&str, Find); 3] = [
         ("the selected roots", |s| selected_roots(s).unwrap()),
@@ -364,6 +367,8 @@ fn finding_the_selected_roots_walks_the_tree_once() {
         ("Copy's targets", |s| copy_cut_targets(s).unwrap().1),
     ];
     for (what, find) in finds {
+        // Each find starts without the roots kept by selecting.
+        forget_selection_roots();
         let walks = tree_walks();
         assert!(find(&s) == all, "{what} in paint order");
         assert_eq!(tree_walks() - walks, 1, "finding {what} walked the tree {} times", tree_walks() - walks);
