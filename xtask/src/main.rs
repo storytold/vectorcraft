@@ -291,17 +291,31 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 /// reports every crate that fails rather than only the first. Cargo's `build.warnings` setting
 /// makes a lint warning in a workspace crate fail the check, as `-D warnings` does for clippy.
 /// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
-/// apply.
+/// apply. The plug-in host is then checked on its own: in the shared build the web crates turn on
+/// its `web-clock` feature, so only this build compiles it without a clock. Both checks run.
+/// The web crates also select getrandom's browser source; the plug-in host alone has none, as an
+/// embedder supplies it, so that build selects getrandom's custom backend (it is only checked,
+/// never linked).
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
-    let mut c = cargo();
-    c.args(WASM_CHECK);
-    for (_, id) in &set {
-        c.args(["-p", id]);
+    let check = |set: &[(String, String)], extra: &[&str]| {
+        let mut c = cargo();
+        c.args(WASM_CHECK).args(extra);
+        for (_, id) in set {
+            c.args(["-p", id]);
+        }
+        let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
+        let [args @ .., config] = WASM_CHECK;
+        cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
+    };
+    let clockless: Vec<(String, String)> = set.iter().filter(|(name, _)| name == "vectorcraft-plugins").cloned().collect();
+    if clockless.is_empty() {
+        return Err("vectorcraft-plugins is not in the wasm set".to_owned());
     }
-    let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-    let [args @ .., config] = WASM_CHECK;
-    cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
+    let shared = check(&set, &[]);
+    // `--config` joins this flag to the wasm flags of `.cargo/config.toml`; `RUSTFLAGS` would replace them.
+    let custom_random = ["--config", "target.wasm32-unknown-unknown.rustflags=[\"--cfg\",\"getrandom_backend=\\\"custom\\\"\"]"];
+    shared.and(check(&clockless, &custom_random))
 }
 
 /// The arguments of [`cmd_wasm`]'s `cargo check`, before its `-p` list.
