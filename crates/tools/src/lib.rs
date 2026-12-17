@@ -9,6 +9,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
+pub mod angle_ticks;
 pub mod bbox;
 pub mod blendwidget;
 pub mod builder;
@@ -58,11 +59,13 @@ pub mod typewidget;
 pub mod value_box;
 pub mod xform;
 
-use craft_geom::{BezPath, Point, Rect, Vec2};
+use std::collections::BTreeSet;
+
+use craft_geom::{BezPath, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, NodeId, Selection, Unit};
+use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, Unit};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
@@ -191,6 +194,10 @@ pub trait Tool: Send {
     fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
         None
     }
+    /// Move the pending selection restoration along with a Type or Eyedropper text range.
+    fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        None
+    }
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
@@ -315,6 +322,8 @@ pub trait Tool: Send {
         None
     }
     fn notify(&mut self, _cx: &ToolContext, _what: &str) {}
+    /// A command the tool ran returned an object ID.
+    fn drew(&mut self, _cx: &ToolContext, _id: NodeId) {}
     /// The pointer stopped hovering for the tool while it holds no press: it left the canvas (for a
     /// panel or out of the window), went under a floating panel, menu, popup or dialog, or a press
     /// started panning, zooming or turning the view. Drop what shows only for the hover (the
@@ -493,6 +502,51 @@ pub(crate) fn previews_at(n: usize) -> bool {
     n <= PREVIEW_ALL_UNTIL || n.is_multiple_of(n / PREVIEW_ALL_UNTIL)
 }
 
+/// The selection before drawing and the subpaths its point and segment picks refer to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawingSelection {
+    selection: Selection,
+    subpaths: Vec<(NodeId, Vec<SubPath>)>,
+}
+
+impl DrawingSelection {
+    fn new(doc: &Document, selection: Selection) -> Self {
+        let ids: BTreeSet<_> =
+            selection.anchors.keys().chain(selection.segments.keys()).copied().chain(selection.key_anchor.map(|(id, _)| id)).collect();
+        let subpaths = ids.into_iter().filter_map(|id| Some((id, doc.node(id)?.path_data()?.subpaths.clone()))).collect();
+        Self { selection, subpaths }
+    }
+
+    /// Return the saved selection with picks cleared on paths whose subpaths changed or disappeared.
+    pub fn into_selection(self, doc: &Document) -> Selection {
+        let mut selection = self.selection;
+        for (id, subpaths) in self.subpaths {
+            if doc.node(id).and_then(|n| n.path_data()).is_none_or(|path| path.subpaths != subpaths) {
+                selection.select_path_whole(id);
+            }
+        }
+        selection
+    }
+}
+
+/// With Select Newly Drawn Objects off ([`ToolContext::select_new_art`]), the action that selects
+/// `before` again once the tool has finished `made`, the new object it drew ([`Action::Reselect`]).
+/// Keep the current selection if the preference is on or it includes another object, a type path,
+/// a segment, an anchor other than `tool_anchor` on `made`, or a guide or Layers target absent from `before`.
+pub(crate) fn reselect_after_drawing(cx: &ToolContext, before: DrawingSelection, made: NodeId, tool_anchor: Option<AnchorRef>) -> Option<Action> {
+    if cx.select_new_art
+        || cx.selection.objects != [made]
+        || cx.selection.is_type_paths()
+        || !cx.selection.segments.is_empty()
+        || cx.selection.anchors.iter().any(|(&id, anchors)| anchors.iter().any(|&anchor| id != made || Some(anchor) != tool_anchor))
+        || cx.selection.guides.iter().any(|id| !before.selection.guides.contains(id))
+        || cx.selection.target.is_some_and(|id| before.selection.target != Some(id))
+    {
+        return None;
+    }
+    Some(Action::Reselect(Box::new(before)))
+}
+
 pub(crate) fn json_ids(ids: &[NodeId]) -> Value {
     Value::Array(ids.iter().map(|i| Value::from(i.0)).collect())
 }
@@ -618,7 +672,7 @@ pub(crate) mod testutil {
             let mut moves = false;
             clip.walk(&mut |n| moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move"));
             if !moves {
-                return None;
+                return vectorcraft_effects::reshaped_clip_outline(clip);
             }
             Some(vectorcraft_doc::hit::clip_regions(clip).into_iter().next().map(|(mut bp, rule)| {
                 bp.apply_affine(craft_geom::Affine::translate((100.0, 0.0)));
@@ -636,6 +690,33 @@ pub(crate) mod testutil {
             Node::new(g, vectorcraft_doc::NodeKind::Group { children: vec![std::sync::Arc::new(path), std::sync::Arc::new(picture)], clip: true });
         d.insert(Some(l), 1, group).unwrap();
         (d, g, art)
+    }
+
+    /// A clip made from a wide outlined stroke, with a diagonal edge entirely inside its inner lobe.
+    pub fn doc_with_stroke_lobe_clip() -> (Document, Point, Point) {
+        use vectorcraft_effects::stroke::trim_key;
+
+        let (mut doc, group, art) = doc_with_moved_clip_region();
+        vectorcraft_doc::hit::set_live_art(|_, n| vectorcraft_doc::live::expand_live(n), trim_key);
+        let mask = doc.node(group).unwrap().children().unwrap()[0].id;
+        let center = Point::new(450.0, 450.0);
+        let mut arc = craft_geom::BezPath::new();
+        arc.move_to(center + (30.0, 0.0));
+        kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+        let mut clip = Node::path(mask, craft_geom::PathData::from_bezpath(&arc), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "path.outlineStroke".into(),
+            params: serde_json::json!({"width": 150}),
+            visible: true,
+        });
+        *doc.node_mut(mask).unwrap() = clip;
+        let (a, b) = (center + (8.0, -21.0), center + (24.0, -13.0));
+        let mut edge = craft_geom::BezPath::new();
+        edge.move_to(a);
+        edge.line_to(b);
+        let paint = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        *doc.node_mut(art).unwrap() = Node::path(art, craft_geom::PathData::from_bezpath(&edge), paint);
+        (doc, a, b)
     }
 
     /// A new layer of `d`, above the others, with the unpainted rectangle `mask` as its clipping
@@ -752,6 +833,7 @@ pub(crate) mod testutil {
             revision: (0, 0),
             deferred_text_preview: false,
             selection: s,
+            cancel_selection: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             isolation: None,
@@ -760,6 +842,7 @@ pub(crate) mod testutil {
             smart_guides: true,
             guides: true,
             guides_visible: true,
+            hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
             show_bbox: true,
@@ -792,6 +875,7 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            select_new_art: true,
             selection_tolerance: 3.0,
             anchor_size: 3,
             theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
@@ -821,6 +905,7 @@ pub(crate) mod testutil {
             snap_to_last_location: false,
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),
+            type_path_angle_ticks: false,
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,

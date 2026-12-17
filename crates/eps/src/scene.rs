@@ -181,6 +181,13 @@ impl Space {
             Space::Cmyk => 4,
         }
     }
+
+    fn paper(self, components: &[f32]) -> bool {
+        match self {
+            Self::Gray | Self::Rgb => components.iter().all(|v| *v >= 1.0),
+            Self::Cmyk => components.iter().all(|v| *v <= 0.0),
+        }
+    }
 }
 
 /// The color space a gradient's stops are written in: a process space, or one defined in the
@@ -203,8 +210,8 @@ impl GradientSpace {
     /// Whether components `c` in this space are paper white: no ink, or full light.
     fn paper(&self, c: &[f32]) -> bool {
         match self {
-            GradientSpace::Process(Space::Gray | Space::Rgb) => c.iter().all(|v| *v >= 1.0),
-            GradientSpace::Process(Space::Cmyk) | GradientSpace::Inks(..) => c.iter().all(|v| *v <= 0.0),
+            GradientSpace::Process(space) => space.paper(c),
+            GradientSpace::Inks(..) => c.iter().all(|v| *v <= 0.0),
         }
     }
 }
@@ -793,6 +800,21 @@ impl<'a> Scene<'a> {
         if p.is_none() {
             return;
         }
+        if let Paint::Gradient(g) = p
+            && g.contour().is_some()
+        {
+            let (body, warnings) = (self.body.len(), self.warnings.len());
+            let (placed, codes) = (self.placements.len(), self.codes.len());
+            let image = self.contour_image(g, bp, rule, overprint);
+            if image.is_none() || self.size() > self.max_body {
+                self.body.truncate(body);
+                self.warnings.truncate(warnings);
+                self.unplace(placed);
+                self.forget_codes(codes);
+                self.contour_fallback(g, bp, rule, overprint);
+            }
+            return;
+        }
         let on = self.overprint_on(overprint);
         match p {
             Paint::None => {}
@@ -811,6 +833,40 @@ impl<'a> Scene<'a> {
             }
         }
         self.overprint_off(on);
+    }
+
+    fn contour_fallback(&mut self, g: &GradientPaint, bp: &BezPath, rule: FillRule, overprint: bool) {
+        let Some(stop) = g.gradient.stops.first().filter(|stop| stop.opacity > 0.0) else {
+            self.warn("a contour gradient could not be rasterized and was left out");
+            return;
+        };
+        if stop.plates.is_some() {
+            self.warn("a contour gradient's first-stop fallback cannot preserve mixed inks");
+        }
+        let (body, setup, spots) = (self.body.len(), self.setup.len(), self.spots.len());
+        let ink = self.solid(&stop.color, stop.swatch.as_deref(), stop.tint);
+        if self.plate && overprint && matches!(ink, Ink::Process(space, values) if space.paper(&values[..space.n()])) {
+            self.warn("a contour gradient could not be rasterized and its first stop puts no ink on the plate");
+            return;
+        }
+        let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
+        let on = self.overprint_on(self.overprints(overprint, &paint));
+        self.set_ink(ink);
+        push_path(&mut self.body, bp);
+        self.body.push_str(fill_op(rule));
+        self.overprint_off(on);
+        if self.size() > self.max_body {
+            // Keep the other rows and discard any spot definition introduced by this fallback.
+            self.body.truncate(body);
+            self.setup.truncate(setup);
+            self.spots.truncate(spots);
+            self.warn("a contour gradient was left out because its first-stop fallback exceeds the EPS page size limit");
+            return;
+        }
+        self.warn("a contour gradient could not be rasterized and uses its first color stop");
+        if stop.opacity < 1.0 {
+            self.warn(TRANSPARENCY);
+        }
     }
 
     /// [`Self::paint_area`] for a fill or stroke that overprints when `overprint` is true.
@@ -860,22 +916,36 @@ impl<'a> Scene<'a> {
         if !stroke::is_plain(st) && self.brush_art(bp, st) {
             return;
         }
+        if matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops()) {
+            return;
+        }
         self.note_item(st.opacity, st.blend);
         let overprint = self.overprints(st.overprint, &st.paint);
         let paint_bounds = st.paint_bounds(bounds);
         let area_paint = match &st.paint {
             Paint::Pattern { .. } => true,
-            Paint::Gradient(g) => g.gradient.kind == GradientKind::Freeform,
+            Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
             _ => false,
         };
         if area_paint {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
-            // tiles or the freeform's image.
-            let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st).to_bezpath();
-            self.fill(&region, FillRule::NonZero, &st.paint, paint_bounds, overprint);
+            // tiles or the gradient's image.
+            let path = PathData::from_bezpath(bp);
+            let region = if matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some()) {
+                match stroke::contour_region(&path, rule, st, 0.0) {
+                    Ok(region) => region,
+                    Err(_) => {
+                        self.warn("a contour stroke outline could not be written and was left out");
+                        return;
+                    }
+                }
+            } else {
+                stroke::outline_region(&path, rule, st)
+            };
+            self.fill(&region.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), paint_bounds, overprint);
             return;
         }
-        let w = stroke::for_writer(bp, st);
+        let w = stroke::for_writer(bp, rule, st);
         let sided = match w.side {
             Some(StrokeAlign::Inside) => {
                 self.line("q");
@@ -1748,6 +1818,67 @@ impl<'a> Scene<'a> {
 
     // ---------- images ----------
 
+    fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, rule: FillRule, overprint: bool) -> Option<()> {
+        if g.has_only_transparent_stops() {
+            return Some(());
+        }
+        let scale = self.doc.raster_effects_ppi / 72.0;
+        let Some(mut raster) =
+            vectorcraft_effects::contour::ContourRaster::new(g, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
+        else {
+            return Some(());
+        };
+        if self.plate && overprint {
+            for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
+                let alpha = u16::from(*a);
+                let clear = |v| (255 - u16::from(v)) * alpha < 128;
+                if clear(*r) && clear(*g) && clear(*b) {
+                    *a = 0;
+                }
+            }
+        }
+        // A fully clear image is a successful render with no placement.
+        if !raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
+            return Some(());
+        }
+        let b = raster.bounds;
+        let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
+        if !invertible(place) {
+            return None;
+        }
+        let image = self.encode_image(&raster.rgba, raster.width.into(), raster.height.into())?;
+        // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
+        // rectangular image never puts down paper in the corners or through a hole.
+        let mask = if self.o.level == Level::Two {
+            let max_edges = self.max_body.saturating_sub(self.size()).saturating_sub(self.field_cost(&image)) / 12;
+            let Some(mask) = raster.coverage_path(1, max_edges) else {
+                self.warn(TOO_LARGE);
+                return None;
+            };
+            Some(mask)
+        } else {
+            None
+        };
+        let on = self.overprint_on(overprint);
+        if let Some(mask) = &mask {
+            self.line("q");
+            self.clip_path(mask, FillRule::NonZero);
+        }
+        let placed = self.place_field(image, place);
+        if mask.is_some() {
+            self.line("Q");
+        }
+        self.overprint_off(on);
+        if !placed {
+            return None;
+        }
+        self.warn("contour gradients are exported as raster images");
+        if g.gradient.stops.iter().any(|s| s.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|w| w.spot)) {
+            self.warn("contour gradients are exported without their spot inks");
+        }
+        Some(())
+    }
+
     /// Paint all of `area` with an image of freeform gradient `g` placed on `bounds`, sampled at
     /// the document's raster effects resolution (at most [`MAX_FIELD_PX`] a side).
     fn field_image(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
@@ -1851,10 +1982,7 @@ impl<'a> Scene<'a> {
         if let Some(bp) = &cells {
             // Each row's run of cells is a rectangle of five path elements, about 60 bytes. The
             // image is a reference when one encoded the same is already drawn.
-            let cost = self
-                .kept_field(&image)
-                .and_then(|i| self.codes.get(i))
-                .map_or(image.inline_len, |c| if c.uses == 0 { c.inline_len } else { c.ref_len });
+            let cost = self.field_cost(&image);
             if self.size().saturating_add(bp.elements().len().saturating_mul(12)).saturating_add(cost) > self.max_body {
                 self.warn(TOO_LARGE);
                 return;
@@ -1868,9 +1996,14 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Place freeform gradient image `image` on the unit square mapped by `place`, drawn from an
+    /// Bytes needed to emit a field image, using a reference when it is already placed.
+    fn field_cost(&self, image: &ImageCode) -> usize {
+        self.kept_field(image).and_then(|i| self.codes.get(i)).map_or(image.inline_len, |c| if c.uses == 0 { c.inline_len } else { c.ref_len })
+    }
+
+    /// Place gradient image `image` on the unit square mapped by `place`, drawn from an
     /// image already kept when one is encoded the same.
-    fn place_field(&mut self, image: ImageCode, place: Affine) {
+    fn place_field(&mut self, image: ImageCode, place: Affine) -> bool {
         let key = image.content_key();
         let i = match self.kept_field(&image) {
             Some(i) => i,
@@ -1878,17 +2011,17 @@ impl<'a> Scene<'a> {
                 // A field that can't be placed isn't kept.
                 if self.size().saturating_add(image.inline_len).saturating_add(64) > self.max_body {
                     self.warn(TOO_LARGE);
-                    return;
+                    return false;
                 }
                 let i = self.add_code(image);
                 self.fields.entry(key).or_default().push(i);
                 i
             }
         };
-        self.place_image(i, place);
+        self.place_image(i, place)
     }
 
-    /// The index in `codes` of a kept freeform gradient image encoded the same as `image`.
+    /// The index in `codes` of a kept gradient image encoded the same as `image`.
     fn kept_field(&self, image: &ImageCode) -> Option<usize> {
         let bucket = self.fields.get(&image.content_key())?;
         bucket.iter().copied().find(|&i| self.codes.get(i).is_some_and(|c| c.same_image(image)))
@@ -2264,15 +2397,15 @@ impl<'a> Scene<'a> {
 
     /// Draw the image of `codes[i]` on the unit square mapped by `place`. Its operators go in when
     /// the page is finished ([`Self::page`]), once it is known how many placements draw it.
-    fn place_image(&mut self, i: usize, place: Affine) {
+    fn place_image(&mut self, i: usize, place: Affine) -> bool {
         if !invertible(place) {
-            return;
+            return false;
         }
-        let Some(code) = self.codes.get(i) else { return };
+        let Some(code) = self.codes.get(i) else { return false };
         let cost = if code.uses == 0 { code.inline_len } else { code.ref_len };
         if self.size().saturating_add(cost).saturating_add(64) > self.max_body {
             self.warn(TOO_LARGE);
-            return;
+            return false;
         }
         self.line("q");
         let _ = writeln!(self.body, "{} cm", ps::matrix(place));
@@ -2282,6 +2415,7 @@ impl<'a> Scene<'a> {
             code.uses += 1;
         }
         self.line("Q");
+        true
     }
 
     /// Straight RGBA pixels (`w` × `h`, rows from the top) as the operators and data that draw

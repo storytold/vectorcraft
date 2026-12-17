@@ -169,6 +169,26 @@ fn line_break_hyphens_are_written_as_text_where_the_canvas_draws_them() {
     assert!(off < 0.5, "{real:?} vs {outlined:?}");
 }
 
+#[test]
+#[ignore = "requires pinned language data; run in packed-hyphenation workflow"]
+fn rfc93_packed_regional_pdf_de_ch() {
+    assert!(std::env::var_os("VECTORCRAFT_EXPECT_PROOF_PATTERNS").is_some(), "packed data is required for this validation");
+    let text = "Silbentrennung Silbentrennung Silbentrennung Silbentrennung";
+    let mut s = style(14.0);
+    s.language = Some("de-CH".into());
+    let d = doc(vec![hyphenated(text, s, true)]);
+    let (drawn, hyphens) = drawn_with_hyphens(&d);
+    assert!(!hyphens.is_empty(), "de-CH layout must use embedded patterns: {drawn:?}");
+    let solid = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    let all = texts(&back).concat();
+    assert_eq!(solid(&all), solid(&drawn), "exported text must follow the canvas layout");
+    let got = hyphen_origins(&back);
+    for p in &hyphens {
+        assert!(got.iter().any(|g| g.distance(*p) < 0.1), "hyphen at {p:?}: {got:?}");
+    }
+}
+
 /// Right-to-left area type broken at its soft hyphens writes each hyphen as text where the canvas
 /// draws it, and its letters come back in their order. Skipped without a font that covers Hebrew.
 #[test]
@@ -988,6 +1008,35 @@ fn dithered_type_keeps_its_resolution_when_scaled_and_stays_searchable() {
     let ops = String::from_utf8_lossy(&scaled).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(ops.contains("3 Tr"), "the characters as invisible text");
     assert_eq!(texts(&import_as(&scaled, TextAs::Text)), ["Dither"]);
+}
+
+/// Japanese type in the default font and Arabic type in Noto Sans Arabic draw in the craft-fonts
+/// faces, which desktop builds read from the font folder, and are written as text in embedded
+/// subsets of those faces.
+#[test]
+fn japanese_and_arabic_type_is_written_in_the_craft_fonts_faces() {
+    use skrifa::MetadataProvider;
+    let fonts = vectorcraft_text::craft_fonts::document_fonts();
+    let (Some(jp), Some(ar)) = (fonts.iter().find(|f| f.has_script("Jpan")), fonts.iter().find(|f| f.family == "Noto Sans Arabic")) else {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "the Japanese and Arabic craft-fonts faces are required");
+        eprintln!("SKIPPED: needs the craft-fonts Japanese faces and Noto Sans Arabic");
+        return;
+    };
+    let postscript = |f: &vectorcraft_text::EmbeddedFace| {
+        let font = skrifa::FontRef::from_index(f.bytes, f.index).unwrap();
+        font.localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME).english_or_first().unwrap().to_string()
+    };
+    let d = doc(vec![
+        TextObject::point(Point::new(20.0, 60.0), "日本語の文字", style(24.0)),
+        TextObject::point(Point::new(20.0, 120.0), "مرحبا", CharStyle { font_family: ar.family.to_string(), ..style(24.0) }),
+    ]);
+    let r = pdf(&d, false);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let text = String::from_utf8_lossy(&r.bytes);
+    for face in [jp, ar] {
+        assert!(text.contains(&format!("+{}", postscript(face))), "a subset of {} {}", face.family, face.style);
+    }
+    assert!(texts(&import_as(&r.bytes, TextAs::Text)).iter().any(|t| t == "日本語の文字"), "the Japanese type comes back as text");
 }
 
 /// Exact craft-fonts face: a substituted Arabic font would miss Noto's dot decomposition.

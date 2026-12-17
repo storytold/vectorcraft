@@ -2414,3 +2414,40 @@ fn a_pathfinder_effects_stored_precision_that_is_not_a_number_is_the_default() {
         }
     }
 }
+
+#[test]
+fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let tile = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+    let kind = vectorcraft_doc::RepeatKind::Grid {
+        h_spacing: 2.0,
+        v_spacing: 2.0,
+        rows: 10,
+        cols: 10,
+        grid_type: vectorcraft_doc::TileType::Grid,
+        flip_rows: false,
+        flip_cols: false,
+    };
+    let repeat = Node::new(NodeId(2), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(tile)] }));
+    let mut masked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(repeat, true)));
+    let mut art = Node::group(NodeId(4), vec![Arc::new(masked)]);
+    // The Repeat hook reserves two nodes for each of the 100 copies: 200 of the 250 allowed.
+    let left = std::cell::Cell::new(250_usize);
+    let charged = std::cell::Cell::new(0_usize);
+    let reserve = |nodes: usize| {
+        charged.set(charged.get() + nodes);
+        left.get().checked_sub(nodes).is_some_and(|rest| {
+            left.set(rest);
+            true
+        })
+    };
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    assert!(project_leaves_reserving(&mut art, &h, None, &reserve), "charged {}", charged.get());
+    assert_eq!(charged.get(), 200);
+    let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
+    assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
+}
