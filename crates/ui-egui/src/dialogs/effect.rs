@@ -219,10 +219,38 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         None => match applied.iter().rposition(|e| e.id == id) {
             Some(k) => {
                 open.index = Some(k);
+                // `k` is a place in the list read above, the first target's, and says nothing about another target's
+                // list. Unless the caller or an active row aligned the edit already, Edit changes that effect and its
+                // match in each other target (`aligned`), and keeps a named row as it keeps the active one. A Warp of
+                // another style at `k` is no match, and Warp Options edits those together: it keeps the index and
+                // leaves out the targets that have no Warp there.
+                if open.edit_target["aligned"] != true {
+                    if super::warp_effect::is_warp(id) {
+                        keep_warps_at(app, &mut open.edit_target, k);
+                    } else {
+                        open.aligned = true;
+                        open.edit_target["aligned"] = json!(true);
+                        if open.edit_target["item"].is_u64() {
+                            open.edit_target["itemFallback"] = json!(true);
+                        }
+                    }
+                }
                 ask(app, open)
             }
             None => launch(app, open, defaults_of(id), Map::new()),
         },
+    }
+}
+
+/// Leaves in the `ids` of `target` the objects that have a Warp, of any style, at `index` of the list its `item` names.
+fn keep_warps_at(app: &VectorcraftApp, target: &mut Value, index: usize) {
+    let Some(doc) = app.session.active().map(|st| &st.doc) else { return };
+    let item = target["item"].as_u64().map(|i| i as usize);
+    if let Some(ids) = target["ids"].as_array_mut() {
+        ids.retain(|id| {
+            let node = id.as_u64().and_then(|id| doc.node(vectorcraft_doc::NodeId(id)));
+            node.and_then(|n| n.appearance.effects_at(item)?.get(index)).is_some_and(|e| super::warp_effect::is_warp(&e.id))
+        });
     }
 }
 
@@ -962,6 +990,122 @@ mod tests {
         let (pa, pb) = (params(&app, a), params(&app, b));
         assert_eq!((pa["size"].as_f64(), pb["size"].as_f64()), (Some(20.0), Some(20.0)));
         assert_eq!((pa["detail"].as_f64(), pb["detail"].as_f64()), (Some(3.0), Some(8.0)), "each keeps its untouched value");
+    }
+
+    /// Chooses `effect` as the Effect menu does, with nothing but the effect's ID, and answers Edit to the question.
+    fn edit_from_the_menu(app: &mut VectorcraftApp, effect: &str) {
+        assert_eq!(app.run("effect.dialog", json!({"effect": effect})).unwrap(), json!({"pending": "effectExists"}));
+        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(app));
+        app.dialogs().unwrap().with(|h| {
+            h.set_json_field(&ctx, question, "choice", json!("proceed")).unwrap();
+            assert!(h.confirm_by_id(&ctx, question));
+        });
+        effect_frame(app);
+    }
+
+    /// The effects of `node`: its own, or those of its fill or stroke `item`.
+    fn effects_of(app: &VectorcraftApp, node: u64, item: Option<usize>) -> Vec<vectorcraft_doc::Effect> {
+        app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects_at(item).unwrap().clone()
+    }
+
+    /// Edit, answered to an effect chosen again from the Effect menu with several objects selected, changes the effect
+    /// the dialog shows, the backmost object's, and the same effect of another object, which keeps the settings the
+    /// dialog did not change. An object that has another effect at that index keeps it.
+    #[test]
+    fn edit_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
+        let mut app = app();
+        let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
+        for (node, effect, params) in [
+            (back, "distort.roughen", json!({"size": 5, "detail": 3})),
+            (middle, "distort.zigZag", json!({"size": 7})),
+            (front, "distort.roughen", json!({"size": 6, "detail": 8})),
+        ] {
+            app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": params})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
+        let (zig_zag, details) = (params(&app, middle), [back, front].map(|node| params(&app, node)["detail"].clone()));
+        edit_from_the_menu(&mut app, "distort.roughen");
+        assert_eq!(number(&mut app, "detail"), details[0].as_f64(), "the dialog shows the backmost object's Roughen");
+        set(&mut app, "size", json!(20));
+        ok(&mut app);
+        let (b, f) = (params(&app, back), params(&app, front));
+        assert_eq!((b["size"].as_f64(), f["size"].as_f64()), (Some(20.0), Some(20.0)), "both Roughens take the size");
+        assert_eq!([b["detail"].clone(), f["detail"].clone()], details, "each keeps the setting the dialog did not change");
+        assert_eq!(params(&app, middle), zig_zag, "a Zig Zag is not the Roughen the dialog showed");
+    }
+
+    /// An effect of a fill, looked for by naming the fill and no `index`, is edited like one found in the active row:
+    /// in the same fill of an object where that fill has another colour, and not where it has another effect.
+    #[test]
+    fn edit_of_an_effect_found_in_a_named_row_leaves_another_objects_other_effect_alone() {
+        let radius = |app: &VectorcraftApp, node: u64| effects_of(app, node, Some(0))[0].params["radius"].as_f64();
+        let mut app = app();
+        let [back, recoloured, front] = [10, 80, 140].map(|x| rect(&mut app, x));
+        app.run("paint.setFill", json!({"ids": [recoloured], "color": "#336699"})).unwrap();
+        app.run("effect.apply", json!({"ids": [back], "effect": "blur.gaussian", "item": 0})).unwrap();
+        app.run("effect.apply", json!({"ids": [recoloured], "effect": "blur.gaussian", "item": 0, "params": {"radius": 8}})).unwrap();
+        app.run("effect.apply", json!({"ids": [front], "effect": "stylize.feather", "item": 0, "params": {"radius": 3}})).unwrap();
+        app.run("select.set", json!({"ids": [front, recoloured, back]})).unwrap();
+        let feather = effects_of(&app, front, Some(0));
+        assert_eq!(app.run("effect.dialog", json!({"effect": "blur.gaussian", "item": 0})).unwrap(), json!({"pending": "effectExists"}));
+        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
+        app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
+        effect_frame(&mut app);
+        set(&mut app, "radius", json!(12));
+        ok(&mut app);
+        assert_eq!((radius(&app, back), radius(&app, recoloured)), (Some(12.0), Some(12.0)), "the fill in another colour has the Blur too");
+        assert_eq!(effects_of(&app, front, Some(0)), feather, "a Feather is not the Gaussian Blur the dialog showed");
+    }
+
+    /// A caller that asks for `aligned` itself and names a row gets what it asked for: the row of the first selected
+    /// object and the rows equal to it. The same fill in another colour is not that row, and its effect stays.
+    #[test]
+    fn an_aligned_dialog_for_a_named_row_leaves_an_unequal_row_alone() {
+        let mut app = app();
+        let [recoloured, first] = [10, 80].map(|x| rect(&mut app, x));
+        app.run("paint.setFill", json!({"ids": [recoloured], "color": "#336699"})).unwrap();
+        app.run("effect.apply", json!({"ids": [first], "effect": "blur.gaussian", "item": 0})).unwrap();
+        app.run("effect.apply", json!({"ids": [recoloured], "effect": "blur.gaussian", "item": 0, "params": {"radius": 8}})).unwrap();
+        app.run("select.set", json!({"ids": [first, recoloured]})).unwrap();
+        let (edited, other) = (effects_of(&app, first, Some(0)), effects_of(&app, recoloured, Some(0)));
+        let asked = app.run("effect.dialog", json!({"effect": "blur.gaussian", "item": 0, "aligned": true})).unwrap();
+        assert_eq!(asked, json!({"pending": "effectExists"}));
+        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
+        app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
+        effect_frame(&mut app);
+        set(&mut app, "radius", json!(12));
+        ok(&mut app);
+        assert_ne!(effects_of(&app, first, Some(0)), edited);
+        assert_eq!(effects_of(&app, recoloured, Some(0)), other, "a fill in another colour is not the row that was named");
+    }
+
+    /// Warp Options, opened from the Effect menu or for a named row, edits the Warp each object has at the index of
+    /// the one it found, whatever its style, and not another effect that an object has there.
+    #[test]
+    fn warp_options_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
+        for item in [None, Some(0)] {
+            let bend = |app: &VectorcraftApp, node: u64| effects_of(app, node, item)[0].params.get("bend").cloned();
+            let mut app = app();
+            let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
+            for (node, effect) in [(back, "warp.arc"), (middle, "stylize.feather"), (front, "warp.flag")] {
+                app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": item})).unwrap();
+            }
+            app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
+            let (feather, before) = (effects_of(&app, middle, item), bend(&app, back));
+            let mut p = json!({"effect": "warp.arc"});
+            if let Some(item) = item {
+                p["item"] = json!(item);
+            }
+            assert_eq!(app.run("effect.dialog", p).unwrap(), json!({"pending": "effectExists"}), "item {item:?}");
+            let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
+            app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
+            effect_frame(&mut app);
+            set(&mut app, "bend", json!(25));
+            ok(&mut app);
+            assert_ne!(bend(&app, back), before, "item {item:?}: the Arc is edited");
+            assert_eq!(bend(&app, front), bend(&app, back), "item {item:?}: a Flag is a Warp too");
+            assert_eq!(effects_of(&app, middle, item), feather, "item {item:?}: a Feather takes no Bend");
+        }
     }
 
     /// Zig Zag's Ridges per segment is a plain count and Roughen's Detail a count per inch: neither row shows a
