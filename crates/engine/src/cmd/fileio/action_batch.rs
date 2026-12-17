@@ -939,6 +939,11 @@ impl DatasetOutput {
     /// Assign the first number whose file names are all free.
     fn number_export(&mut self, stem: &str, parts: &[String], folder: Option<&str>, taken: impl Fn(&str) -> bool) -> Vec<String> {
         loop {
+            let base_name = format!("{}.{}", file_step_stem(stem, self.step_number), self.ext).to_lowercase();
+            if taken(&base_name) {
+                self.step_number += 1;
+                continue;
+            }
             let names = self.file_names(stem, parts);
             if !names.iter().any(|name| taken(name))
                 && !folder.filter(|_| self.step_number > 1).is_some_and(|folder| {

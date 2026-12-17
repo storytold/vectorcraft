@@ -100,7 +100,8 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     // Playback can already be in a batch. Its rollback and undo step cover the trail as well.
     let mut commands = steps.to_vec();
     let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
-    let results = run_steps(s, label, None, false, &mut commands, &mut vec![], true, |_| {})?;
+    let options = StepOptions { keep_shape_selection: true, ..StepOptions::default() };
+    let results = run_steps(s, label, options, &mut commands, &mut vec![], |_| {})?;
     Ok(json!({ "results": results }))
 }
 
@@ -160,9 +161,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let mut grouped = Vec::new();
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = crate::file_access::confine(no_files.as_ref(), || {
-        run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped, keep_shape_selection, hook)
-    });
+    let options = StepOptions { artboard, require_save_path, keep_shape_selection };
+    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, hook));
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -300,10 +300,17 @@ fn execution_options(p: &Value) -> Result<(Option<Arc<crate::file_access::Automa
     Ok((no_files, require_save_path))
 }
 
+#[derive(Default)]
+struct StepOptions {
+    artboard: Option<u64>,
+    require_save_path: bool,
+    keep_shape_selection: bool,
+}
+
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
 /// starts (one for all the steps in that document), so a step may open, switch or close documents.
 /// A step that acts on the active artboard ([`crate::ON_ACTIVE_ARTBOARD`]) and names none gets
-/// `artboard`, as the Artboards panel shows it in the document the step runs in: past that
+/// `options.artboard`, as the Artboards panel shows it in the document the step runs in: past that
 /// document's last artboard, the last one; a Paste in Place, in Front or in Back step that names
 /// `artboards` keeps them, and one that names neither, while the Artboard tool is chosen with
 /// several artboards selected, pastes on those. A Fit to Artwork Bounds step that names neither
@@ -313,22 +320,20 @@ fn execution_options(p: &Value) -> Result<(Option<Arc<crate::file_access::Automa
 /// gets that artboard as its `index`. A Fit to Artwork Bounds step that still names neither gets
 /// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
 /// `indices` or `index` it got.
-/// With `require_save_path`, a save step must write a file ([`save_without_file`]).
+/// With `options.require_save_path`, a save step must write a file ([`save_without_file`]).
 /// `cmds` becomes the journal's resolved sequence, including selection restored before a
 /// document switch. The results still correspond to the requested steps.
 /// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them.
 /// `hook` sees each step before it runs and its result after.
-#[allow(clippy::too_many_arguments)]
 fn run_steps(
     s: &mut Session,
     label: &str,
-    artboard: Option<u64>,
-    require_save_path: bool,
+    options: StepOptions,
     cmds: &mut Vec<Value>,
     grouped: &mut Vec<BatchStepGroups>,
-    keep_shape_selection: bool,
     mut hook: impl FnMut(Step<'_>),
 ) -> Result<Vec<Value>> {
+    let StepOptions { artboard, require_save_path, keep_shape_selection } = options;
     let opening_selection = if keep_shape_selection {
         let doc = s.doc()?;
         Some((doc.uid, doc.selection.clone(), s.active_appearance_item.clone()))
