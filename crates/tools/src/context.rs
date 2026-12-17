@@ -60,9 +60,17 @@ pub struct ScreenFrame {
     pub down: Vec2,
     /// The window's size in screen pixels.
     pub size: (f64, f64),
+    /// The widths of the strips the window's scroll bars take along its right and bottom edges, in
+    /// screen pixels (zero without scroll bars).
+    pub bars: (f64, f64),
 }
 
 impl ScreenFrame {
+    /// The window's size in screen pixels without the scroll bars' strips.
+    pub fn clear_size(&self) -> (f64, f64) {
+        ((self.size.0 - self.bars.0).max(0.0), (self.size.1 - self.bars.1).max(0.0))
+    }
+
     /// The document point `x`, `y` screen pixels from the window's top-left corner.
     pub fn at(&self, x: f64, y: f64) -> Point {
         self.origin + self.right * x + self.down * y
