@@ -268,6 +268,89 @@ fn contrast_measures_the_compounds_color_for_a_member() {
     }
 }
 
+#[test]
+fn contrast_uses_a_groups_top_fill_when_the_active_compound_row_is_missing() {
+    let (mut s, compound, [member, _], child) = compound_with_unused_paint(COMPOUNDS[0]);
+    let other_child = rect(&mut s, 145.0);
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [child.0, other_child.0]}));
+    run(&mut s, "select.set", json!({"ids": [child.0, other_child.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "appearance.addFill", json!({"ids": [group]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [group], "index": 0, "color": "#ff0000", "opacity": 50}));
+    run(&mut s, "appearance.addFill", json!({"ids": [compound.0]}));
+    run(&mut s, "select.set", json!({"ids": [member.0, group]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    s.fill_active = true;
+    let expected = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff", "opacity": 100}));
+    let measured = run(&mut s, "color.contrast", json!({"against": "#ffffff", "opacity": 100}));
+    assert_eq!(measured["ratio"], expected["ratio"]);
+}
+
+/// With a fill row active, a selected group without fills of its own counts with its contents' colors: beside an active
+/// row of no paint they differ from it.
+#[test]
+fn contrast_reads_the_contents_of_a_group_without_rows_beside_an_active_row() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let (first, a, b) = (rect(&mut s, 10.0), rect(&mut s, 120.0), rect(&mut s, 145.0));
+    run(&mut s, "paint.setFill", json!({"none": true, "ids": [first.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [a.0, b.0]}));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [first.0, group]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    s.fill_active = true;
+    let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "{e}");
+}
+
+#[test]
+fn contrast_accepts_matching_group_contents_beside_an_active_row() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let (first, a, b) = (rect(&mut s, 10.0), rect(&mut s, 120.0), rect(&mut s, 145.0));
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [first.0, a.0, b.0]}));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [first.0, group]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    s.fill_active = true;
+    assert!(!s.proxy_mixed().0);
+    let expected = run(&mut s, "color.contrast", json!({"color": "#0000ff", "against": "#ffffff"}));
+    let measured = run(&mut s, "color.contrast", json!({"against": "#ffffff"}));
+    assert_eq!(measured["ratio"], expected["ratio"]);
+
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [b.0]}));
+    assert_eq!(s.appearance_item(), Some(0));
+    assert!(s.proxy_mixed().0);
+    let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "{e}");
+}
+
+#[test]
+fn contrast_reads_a_targeted_layers_active_fill_row() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 60.0));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [a.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00", "ids": [b.0]}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000", "ids": [a.0]}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000", "ids": [b.0]}));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "object.group", json!({}));
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "appearance.addFill", json!({}));
+    run(&mut s, "appearance.setItem", json!({"index": 0, "color": "#0000ff"}));
+    assert!(s.proxy_mixed().0);
+
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    assert_eq!(s.proxy_mixed(), (false, true));
+    let expected = run(&mut s, "color.contrast", json!({"color": "#0000ff", "against": "#ffffff"}));
+    let measured = run(&mut s, "color.contrast", json!({"against": "#ffffff"}));
+    assert_eq!(measured["ratio"], expected["ratio"]);
+}
+
 /// With a selected path of a compound, "below" is the art under the whole compound, not the compound's
 /// own fill.
 #[test]

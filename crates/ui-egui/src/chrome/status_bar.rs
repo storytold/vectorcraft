@@ -1061,6 +1061,11 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_list(warnings);
     }
+    if let Some((original, parts)) = &app.ui.status_print_parts
+        && original == status
+    {
+        return crate::i18n::msg_print_parts(parts);
+    }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
     {
@@ -1094,6 +1099,10 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         && is(before, kept, after)
     {
         return crate::i18n::msg_keeping(before, kept, after);
+    }
+    let fallback = vectorcraft_engine::LOBE_FALLBACK_WARNING;
+    if let Some(warning) = status.strip_suffix(fallback).and_then(|base| base.strip_suffix("; ")) {
+        return format!("{}; {}", crate::i18n::msg(warning), crate::i18n::msg(fallback));
     }
     crate::i18n::msg(status)
 }

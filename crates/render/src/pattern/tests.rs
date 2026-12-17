@@ -4,6 +4,11 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternEdit, RepeatSpec, pattern_paint};
 use vectorcraft_doc::{Appearance, ColorMode, NodeId, NodeKind};
 
+thread_local! {
+    /// Report a fallback on the next tile rasterization, independently of the path union budget.
+    pub(super) static REPORT_LOBE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A 20×20 tile with a red 10×10 square in its top-left corner.
 fn doc_with_pattern(tt: TileType) -> Document {
     let mut d = Document::new(200.0, 200.0);
@@ -277,6 +282,27 @@ fn kept_tiles_count_the_images_they_could_not_decode() {
     assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
 }
 
+/// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
+#[test]
+fn kept_tiles_report_a_stroke_lobe_fallback() {
+    use crate::effects::stroke::with_trim_inner_lobes;
+
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (fallback, rasterized) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        with_trim_inner_lobes(true, || {
+            let d = doc_with_pattern(TileType::Grid);
+            let mut r = Renderer::new();
+            let start = tiles_rasterized();
+            REPORT_LOBE_FALLBACK.set(true);
+            frame(&mut r, &d, 1.0);
+            let (_, fallback) = with_lobe_fallback(|| frame(&mut r, &d, 1.0));
+            (fallback, tiles_rasterized() - start)
+        })
+    });
+    assert_eq!(rasterized, 1, "the second render reuses the tile");
+    assert!(fallback);
+}
+
 /// The images in a pattern's tile are drawn as the frame draws images (File Handling › Display
 /// Bitmaps as Anti-aliased Images, #10712): smoothed, a scaled-up 2×2 checker shows greys between
 /// its squares; not smoothed, every pixel is one of its own colors. Tiles drawn each way are kept
@@ -303,6 +329,53 @@ fn tiles_smooth_their_images_when_the_frame_does() {
     assert_eq!(greys(false), 0, "not smoothed: black, then white");
     assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
+}
+
+/// A black-and-white colorized image (a 1-bit image mask) in a pattern's tile is drawn as the
+/// frame draws such images ([`RenderOptions::hard_image_masks`]): magnified, hard with the option
+/// on, smoothed with it off, as the import's page check draws it, the same as a plain RGBA image of
+/// the same pixels in the tile. Tiles drawn each way are kept apart.
+#[test]
+fn tiles_draw_image_masks_as_the_frame_does() {
+    use vectorcraft_doc::{Document, ImageBlob, ImageObject};
+    let black = |x: u32, y: u32| (x + y).is_multiple_of(2);
+    let png = |img: image::DynamicImage| {
+        let mut out = vec![];
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    };
+    let mask = png(image::GrayImage::from_fn(2, 2, |x, y| image::Luma([if black(x, y) { 0 } else { 255 }])).into());
+    let plain = png(image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([0, 0, 255, if black(x, y) { 255 } else { 0 }])).into());
+    // The 2×2 image fills the 20×20 tile: the mask colorized blue (blue where it's black, clear
+    // where white), or the same pixels as a plain RGBA image, which is always smoothed.
+    let tile_of = |key: &str, png: Vec<u8>, colorized: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert(key.into(), ImageBlob::new("image/png", png));
+        let im =
+            ImageObject { key: key.into(), width: 2, height: 2, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(901), NodeKind::Image(Box::new(im)));
+        if colorized {
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        }
+        d.patterns[0].art = vec![Arc::new(n)];
+        d
+    };
+    let (d, reference) = (tile_of("mask", mask, true), tile_of("plain", plain, false));
+    let draw = |r: &mut Renderer, d: &Document, hard_image_masks: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), hard_image_masks, ..Default::default() };
+        r.render(d, 80, 80, Affine::scale(4.0), &opts)
+    };
+    // Across the first tile, 80 pixels wide at this zoom: neither the blue nor the white.
+    let blended = |out: &Rendered| (2..78).filter(|x| (16..240).contains(&out.pixel(*x, 20)[0])).count();
+    let mut r = Renderer::new();
+    assert_eq!(blended(&draw(&mut r, &d, true)), 0, "hard: blue, then white");
+    let smoothed = draw(&mut r, &reference, true);
+    assert!(blended(&smoothed) >= 4, "the plain image is smoothed");
+    let soft = draw(&mut r, &d, false);
+    assert_eq!(soft.pixels.len(), smoothed.pixels.len());
+    let apart = soft.pixels.iter().zip(&smoothed.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(apart <= 2, "hard image masks off: as the plain image draws, at most 2 apart, not {apart}");
+    assert_eq!(blended(&draw(&mut r, &d, true)), 0, "hard again: the smoothed tile is not shown");
 }
 
 /// The 3D effects in a pattern's tile draw at Low quality in a frame drawn with

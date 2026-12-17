@@ -62,6 +62,15 @@ fn do_script_plays_every_step_as_one_undo_step_with_the_script() {
 }
 
 #[test]
+fn do_script_skips_a_batch_selection_restoration_with_a_missing_target() {
+    let restoration = json!({"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true});
+    let actions = set(&[("Batch", vec![json!({"command": "command.batch", "params": {"commands": [restoration, rect(50)]}})])]);
+    let mut s = doc();
+    run_with(&mut s, "app.doScript('Batch', 'Set');", &actions).unwrap();
+    assert_eq!(objects(&s), 1);
+}
+
+#[test]
 fn a_later_throw_puts_back_what_the_action_did() {
     let mut s = doc();
     let before = (objects(&s), undo_labels(&s));

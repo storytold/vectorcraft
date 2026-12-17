@@ -130,6 +130,7 @@ pub(crate) fn series_marks_in(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 
 /// Group Selection on a graph series targets its constituent marks and legend swatch, not a
 /// group-level appearance which the generated art does not inherit. Other ids pass through.
+/// The given order is kept, and expanded targets are deduplicated by first occurrence.
 pub(crate) fn paint_targets(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let members = series_members(doc);
     if members.is_empty() {
@@ -149,8 +150,8 @@ pub(crate) fn paint_targets(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
             _ => out.push(*id),
         }
     }
-    out.sort_unstable();
-    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|id| seen.insert(*id));
     out
 }
 

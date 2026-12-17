@@ -1,8 +1,8 @@
 use super::plain::{char_range_to_bytes, plain_ceil_boundary, plain_chars_after, plain_chars_before, plain_floor_boundary, plain_len};
 use super::ports::{ported, ports, ports_shown};
 use super::{
-    Action, BezPath, Cursor, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect, Shape,
-    SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
+    Action, BezPath, Cursor, DrawingSelection, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect,
+    Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
 };
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`].
@@ -51,6 +51,7 @@ impl Tool for TypeTool {
                 }
             }
             self.fresh = before.fresh.filter(|id| self.editing == Some(*id));
+            self.before_new = before.before_new.filter(|_| self.editing == before.editing);
             (self.caret, self.anchor) = (before.caret, before.anchor);
         }
         self.selecting = false;
@@ -64,7 +65,13 @@ impl Tool for TypeTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Down => {
-                let before = super::BeforePress { editing: self.editing, fresh: self.fresh, caret: self.caret, anchor: self.anchor };
+                let before = super::BeforePress {
+                    editing: self.editing,
+                    fresh: self.fresh,
+                    before_new: self.before_new.clone(),
+                    caret: self.caret,
+                    anchor: self.anchor,
+                };
                 if let Some(byte) = self.hit_edited(cx, ev.pos) {
                     let same = self.clicks.0.is_some_and(|q| (q - ev.pos).hypot() <= cx.tol(4.0));
                     let n = if same { self.clicks.1 + 1 } else { 1 };
@@ -511,6 +518,9 @@ impl Tool for TypeTool {
             None => json!({"editing": null, "prevTool": self.prev_tool}),
         }
     }
+    fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        std::mem::replace(&mut self.before_new, before)
+    }
     /// `select {start, end}` / `selectAll` / `copy` (with `runs` of the selection) /
     /// `commitTyping` (the caller commits the engine interaction) / `missingFontEdit {token, ok}`
     /// (the answer to the question about type in missing fonts; never a saved setting).
@@ -536,6 +546,9 @@ impl Tool for TypeTool {
                     v.get("caret").or_else(|| v.get("end")).and_then(Value::as_u64),
                 ) && let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b))
                 {
+                    if self.editing != Some(NodeId(id)) {
+                        self.before_new = None;
+                    }
                     self.start_editing(NodeId(id), b);
                     self.anchor = a;
                     // The frames of a threaded story whose whole text Select All selected.
@@ -590,6 +603,11 @@ impl Tool for TypeTool {
                 self.typing = None;
                 self.preedit = None;
                 self.editing = None;
+                self.fresh = None;
+                // An option cannot restore the selection. Drop the pending restoration, including
+                // the copy a dropped press could bring back.
+                self.before_new = None;
+                self.before_press = None;
                 self.story.clear();
                 self.prev_tool = None;
             }

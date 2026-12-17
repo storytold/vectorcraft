@@ -1,0 +1,69 @@
+name: Packed hyphenation
+on:
+  pull_request:
+    paths:
+      - 'crates/text/**'
+      - 'crates/pdf/src/tests/realtext.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/packed-hyphenation.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/text/**'
+      - 'crates/pdf/src/tests/realtext.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/packed-hyphenation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: packed-hyphenation-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  packed:
+    name: Test hyphenation with Language data
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@fbffb606de3d4809dea44ae6a855c4a65288a533
+      - name: Set up Rust
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup override set "$TOOLCHAIN"
+      - name: Install Linux text build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libfontconfig1-dev libfreetype6-dev fonts-dejavu-core
+      # Validation only. This doesn't pin data in VectorCraft's release builds.
+      - name: Check out immutable Language data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: 217f4130d7d3dbb21a160f23f6b0021918906cc0
+          path: rfc93-language-data
+          persist-credentials: false
+      - name: Run packed hyphenation tests
+        shell: bash
+        env:
+          CRAFT_I18N_DIR: ${{ github.workspace }}/rfc93-language-data
+          CRAFT_I18N_REQUIRED: '1'
+          VECTORCRAFT_EXPECT_PROOF_PATTERNS: '1'
+        run: |
+          set -euo pipefail
+          test "$(git -C "$CRAFT_I18N_DIR" rev-parse HEAD)" = 217f4130d7d3dbb21a160f23f6b0021918906cc0
+          unset CRAFT_PROOF_EMBED
+          cargo test --locked -p vectorcraft-text --lib hyphen
+          cargo test --locked -p vectorcraft-pdf --lib realtext::line_break_hyphens -- --nocapture
+          cargo test --locked -p vectorcraft-pdf --lib realtext::rfc93_packed_regional_pdf_de_ch -- --ignored --nocapture

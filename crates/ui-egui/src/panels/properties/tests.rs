@@ -3755,6 +3755,97 @@ fn a_liquify_draft_uses_only_the_current_plain_number_before_canvas_press() {
     }
 }
 
+/// A focused field retains its press-ready number while clipped, including when the caret moves. Input that may
+/// edit the clipped text clears the value that a canvas press can use.
+#[test]
+fn a_liquify_draft_scrolled_out_of_view_keeps_its_plain_number() {
+    enum Input {
+        Text(&'static str),
+        Key(Key),
+        Undo,
+        SelectAllAndType(&'static str),
+        Paste,
+        Cut,
+        ImeCommit,
+    }
+    let cases = [
+        (None, Some(0.73)),
+        (Some(Input::Key(Key::ArrowLeft)), Some(0.73)),
+        (Some(Input::Key(Key::F13)), Some(0.73)),
+        (Some(Input::Undo), None),
+        (Some(Input::Text("+1")), None),
+        (Some(Input::Text("x")), None),
+        (Some(Input::Text("0")), None),
+        (Some(Input::Key(Key::Backspace)), None),
+        (Some(Input::SelectAllAndType("1+1")), None),
+        (Some(Input::Paste), None),
+        (Some(Input::Cut), None),
+        (Some(Input::ImeCommit), None),
+    ];
+    for (more, expected) in cases {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let before = app.session.tool_options_of("scallop")["intensity"].as_f64();
+        let clipped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clip = std::rc::Rc::clone(&clipped);
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if clip.get() {
+                ui.set_clip_rect(egui::Rect::NOTHING);
+            }
+            show(app, ui);
+        });
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        clipped.set(true);
+        panel.frame();
+        let expression = matches!(more, Some(Input::Paste | Input::ImeCommit));
+        let what = match more {
+            None => "nothing".to_owned(),
+            Some(Input::Text(text)) => {
+                panel.type_text(text);
+                format!("{text:?} typed")
+            }
+            Some(Input::Key(key)) => {
+                panel.key(key, Modifiers::NONE);
+                format!("{key:?} pressed")
+            }
+            Some(Input::Undo) => {
+                panel.key(Key::Z, Modifiers::COMMAND);
+                "undo".to_owned()
+            }
+            Some(Input::SelectAllAndType(text)) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(text);
+                format!("{text:?} typed over the text")
+            }
+            Some(Input::Paste) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Paste("40+2".into())]);
+                "paste".to_owned()
+            }
+            Some(Input::Cut) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Cut]);
+                "cut".to_owned()
+            }
+            Some(Input::ImeCommit) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Ime(egui::ImeEvent::Commit("40+2".into()))]);
+                "IME commit".to_owned()
+            }
+        };
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        let wanted = expected.or(before);
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), wanted, "out of view: {what}");
+        if expression {
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.42), "committed after {what}");
+        }
+    }
+}
+
 #[test]
 fn canvas_press_uses_explicit_intensity_even_when_the_display_is_unchanged() {
     for (clear, expected) in [(false, 0.3), (true, 0.304)] {

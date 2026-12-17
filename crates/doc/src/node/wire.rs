@@ -169,6 +169,12 @@ pub fn with_node_budget<T>(max: usize, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Give retained object metadata its own budget, with the same limit as the object list.
+pub(crate) fn with_separate_node_budget<T>(read: impl FnOnce() -> T) -> T {
+    let max = NODES_LEFT.get().map_or(MAX_READ_NODES, |(_, max)| max);
+    with_node_budget(max, read)
+}
+
 /// A node's id, counting the node against [`with_node_budget`]. Every node has exactly one id, so
 /// each counts once, and the id usually comes first, before the node's children are read.
 fn counted_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<NodeId, D::Error> {
@@ -519,6 +525,7 @@ impl From<NodeWire> for Node {
         let extras = NodeExtras {
             exclude_effect_paint: false,
             mesh_ink_sources: None,
+            baked_stroke_lobes: false,
             mesh_grid: None,
             expanded_mesh_session: None,
             mask: w.mask,
@@ -528,6 +535,7 @@ impl From<NodeWire> for Node {
             series_index: w.series_index,
             graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
+            outlined_text_stroke: false,
             converted_type: false,
             pixelated: w.pixelated,
             shaper: w.shaper,

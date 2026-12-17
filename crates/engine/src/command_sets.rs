@@ -33,6 +33,27 @@ pub const FIT_ACTIVE_ARTBOARD: [&str; 2] = ["artboard.fitToArt", "artboard.fitTo
 /// ([`crate::Session::take_shape_drawn`]).
 pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.polygon", "shape.star", "shape.line"];
 
+/// Drawing commands for Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
+/// Paintbrush, Blob Brush, Smart Connector and their drawing dialogs. They also cover the Circle
+/// Tool, the Tangent Circle Tool and its radius dialog, the Curvature Circle Tool, and the Ellipse
+/// tool's three Shift-clicks. Like [`DRAWS_SHAPE`], these commands take `select: false` to restore the
+/// prior selection in the same undo step. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the
+/// graph tools still select what they draw when Select Newly Drawn Objects is off.
+pub const DRAWS_NEW_ART: [&str; 12] = [
+    "shape.arc",
+    "shape.threePointArc",
+    "shape.spiral",
+    "shape.rectangularGrid",
+    "shape.polarGrid",
+    "shape.flare",
+    "path.freehand",
+    "brush.freehand",
+    "path.blob",
+    "connector.create",
+    "shape.circleThroughPoints",
+    "shape.curvatureCircle",
+];
+
 /// `(command, param)` pairs the journal records only so a replay reproduces the original run
 /// (dates from the clock: `cmd::clock_date`; the artboards the app passes to the
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
@@ -86,10 +107,18 @@ const REPLAY_ONLY: [(&str, &str); 43] = [
     ("artboard.move", "matchedArt"),
 ];
 
+pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
+    id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
+}
+
 /// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
         if let Value::Object(m) = p {
+            if id == "document.editSvgSource" && m.contains_key("recorded") {
+                m.retain(|key, _| key == "recorded");
+                return;
+            }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
         }
     };

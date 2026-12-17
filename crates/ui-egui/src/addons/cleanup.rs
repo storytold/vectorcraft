@@ -19,6 +19,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::sections::Section;
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_render::effects::stroke::trim_key;
 
 use crate::VectorcraftApp;
 use crate::menus::{Sep, c, cp, sub};
@@ -136,6 +137,8 @@ pub(crate) struct Results {
     doc: u64,
     /// The revision of that document it looked at.
     revision: u64,
+    /// The stroke trimming key when the check ran.
+    trim: u64,
     /// What it found: (kind, label, count).
     rows: Vec<(String, String, u64)>,
     /// The rows picked in the list, by position in `rows`.
@@ -150,7 +153,11 @@ impl Results {
     /// An empty result for `scope` of the active document as it is now.
     fn blank(app: &VectorcraftApp, scope: &str) -> Results {
         let (doc, revision) = app.session.active().map_or((0, 0), |st| (st.uid, st.revision));
-        Results { scope: scope.to_string(), doc, revision, ..Results::default() }
+        Results { scope: scope.to_string(), doc, revision, trim: trim_key(), ..Results::default() }
+    }
+
+    fn is_stale(&self, revision: u64) -> bool {
+        self.revision != revision || self.trim != trim_key()
     }
 
     /// The kinds of the picked rows.
@@ -202,6 +209,9 @@ fn check(app: &mut VectorcraftApp, scope: Option<&str>) {
             let row = |f: &Value| Some((f["kind"].as_str()?.to_string(), f["label"].as_str()?.to_string(), f["count"].as_u64()?));
             r.rows = v["findings"].as_array().into_iter().flatten().filter_map(row).collect();
             app.addon_panels.cleanup = Some(r);
+            if let Some(warning) = v["warning"].as_str() {
+                app.status(warning);
+            }
         }
         Err(e) => app.status(e.to_string()),
     }
@@ -261,7 +271,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if let Some(r) = app.addon_panels.cleanup.as_mut() {
         results(ui, r, &mut action);
-        if r.revision != revision {
+        if r.is_stale(revision) {
             Text::new(tl!("Changed since the last check.").to_string()).show(ui);
         }
     }

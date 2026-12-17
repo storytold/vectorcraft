@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::{History, HistoryEntry, swatch_state::Delivery};
+use crate::{BatchStepGroups, History, HistoryEntry, interaction::BatchUndoStep, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
 
@@ -92,7 +92,8 @@ impl Session {
     /// each group they opened and edited, and the group of the document with [`DocState::uid`] `doc`
     /// when they started in it and it is still the active one. A cancel drops them. The last entry of a command that changed the
     /// active document keeps the index of the document it left active. A `command.batch` entry also
-    /// keeps, in each group, the steps that belong to it ([`Session::batch_steps`]).
+    /// keeps, in each group, the steps that belong to it ([`Session::batch_steps`]), including
+    /// selections in documents the batch left.
     pub(super) fn journal_in_undo_groups(&mut self, doc: Option<u64>, grouped: &[(u64, *const Document)], from: usize) {
         let to = self.journal.len();
         let active = self.active().map(|d| d.uid);
@@ -107,7 +108,23 @@ impl Session {
                 Some(&(_, d)) => !std::ptr::eq(d, Arc::as_ptr(&st.doc)),
                 None => g.first.is_some(),
             };
-            if started || edited {
+            let owns_command = started || edited;
+            let own_steps = batch.as_ref().map(|steps| {
+                steps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, step)| match step {
+                        BatchStepGroups::Command { documents, switched } if owns_command && documents.contains(&st.uid) => {
+                            Some((i, BatchUndoStep::Command(*switched)))
+                        }
+                        BatchStepGroups::Selection(Some(uid)) if *uid == st.uid => Some((i, BatchUndoStep::Selection)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if owns_command || own_steps.as_ref().is_some_and(|steps| !steps.is_empty()) {
+                // A group that only owns selection steps takes just the batch entry.
+                let from = if owns_command { from } else { to - 1 };
                 // A committed interaction inside the command noted its entry already.
                 let noted = g.journal.partition_point(|&(n, _)| n < from);
                 g.journal.truncate(noted);
@@ -115,9 +132,8 @@ impl Session {
                 let end = if keep_last { to - 1 } else { to };
                 g.journal.extend((from..end).map(|n| (n, switched.filter(|_| n + 1 == to))));
                 g.steps.retain(|&(n, _)| n < from);
-                if let Some(steps) = &batch {
-                    let own = steps.iter().enumerate().filter(|(_, (uids, _))| uids.contains(&st.uid));
-                    g.steps.push((to - 1, own.map(|(i, &(_, switched))| (i, switched)).collect()));
+                if let Some(steps) = own_steps {
+                    g.steps.push((to - 1, steps));
                 }
             }
         }
@@ -227,7 +243,7 @@ impl Session {
                 st.sync_new_art();
                 cmd::globaledit::follow_history(st);
                 st.drop_stale_variables_highlight();
-                st.history_restores += 1;
+                st.note_history_restore(undone.peek_next_id());
                 swatches_restored.push((st.uid, e.swatch_edits));
                 st.revision += 1;
             }
@@ -248,12 +264,25 @@ impl Session {
             let m = if group_paints_restored { m.matching_defaults(&paint, &self.paint) } else { m };
             self.apply_restored_gradient_marks(uid, m, group_paints_restored, restore_gradient_row);
         }
+        self.remove_undo_group_journal(journal, &steps);
+        // The shared budget, which waits while an undo group is open, applies again once none is.
+        if self.depth == 0 {
+            self.trim_histories();
+        }
+        // A canceled group's Assign Profile is undone with it.
+        if cancel {
+            self.sync_front_profiles();
+        }
+    }
+
+    /// Remove canceled entries and steps, keeping the parts of shared batches that still ran.
+    fn remove_undo_group_journal(&mut self, mut journal: Vec<(usize, Option<usize>)>, steps: &[BatchSteps]) {
         // A batch that edited two of the documents is in both groups.
         journal.sort_unstable();
         journal.dedup_by_key(|&mut (n, _)| n);
         // A batch with steps outside the canceled groups keeps those steps.
         let mut rewritten: Vec<(usize, Vec<Option<usize>>)> = vec![];
-        journal.retain(|&(n, _)| match self.keep_batch_steps(n, &steps) {
+        journal.retain(|&(n, _)| match self.keep_batch_steps(n, steps) {
             Some(kept) => {
                 rewritten.push((n, kept));
                 false
@@ -283,28 +312,21 @@ impl Session {
                 *n -= below(*n);
             }
         }
-        // The shared budget, which waits while an undo group is open, applies again once none is.
-        if self.depth == 0 {
-            self.trim_histories();
-        }
-        // A canceled group's Assign Profile is undone with it.
-        if cancel {
-            self.sync_front_profiles();
-        }
     }
 
-    /// When journal entry `n` is a `command.batch` with `steps` noted in canceled undo groups and
-    /// other steps that are not `document.activate`: rewrite its `commands` without the noted steps
-    /// (a noted step that changed the active document becomes that change) → each step's number in
-    /// the rewritten `commands`, `None` for a noted step. `None` leaves the entry to be dropped as a
-    /// whole.
+    /// Rewrite a `command.batch` journal entry `n` without the `steps` noted in canceled undo
+    /// groups. Keep the batch if steps besides activations survive, or if only selection
+    /// steps were removed and at least one step survives. A noted step that changed the
+    /// active document becomes that switch. Return each step's number in the rewritten commands,
+    /// or `None` for a removed step. An empty batch is dropped as a whole.
     fn keep_batch_steps(&mut self, n: usize, steps: &[BatchSteps]) -> Option<Vec<Option<usize>>> {
-        let noted: Vec<(usize, Option<usize>)> = steps.iter().filter(|(e, _)| *e == n).flat_map(|(_, s)| s.iter().copied()).collect();
+        let noted: Vec<_> = steps.iter().filter(|(e, _)| *e == n).flat_map(|(_, s)| s.iter().copied()).collect();
         let (id, entry) = self.journal.get(n).filter(|(id, _)| id == "command.batch" && steps.iter().any(|(e, _)| *e == n))?;
         let commands = entry.get("commands").and_then(Value::as_array)?;
         let kept = |i: usize| !noted.iter().any(|&(s, _)| s == i);
         let activate = |c: &Value| c.get("command").and_then(Value::as_str) == Some("document.activate");
-        if commands.iter().enumerate().all(|(i, c)| !kept(i) || activate(c)) {
+        let only_selections = !noted.is_empty() && noted.iter().all(|(_, step)| matches!(step, BatchUndoStep::Selection));
+        if !only_selections && commands.iter().enumerate().all(|(i, c)| !kept(i) || activate(c)) {
             return None;
         }
         let (mut rewritten, mut numbers) = (Vec::with_capacity(commands.len()), Vec::with_capacity(commands.len()));
@@ -314,10 +336,13 @@ impl Session {
                 rewritten.push(c.clone());
             } else {
                 numbers.push(None);
-                if let Some(index) = noted.iter().find(|&&(s, _)| s == i).and_then(|&(_, index)| index) {
+                if let Some((_, BatchUndoStep::Command(Some(index)))) = noted.iter().find(|&&(s, _)| s == i) {
                     rewritten.push(serde_json::json!({ "command": "document.activate", "params": { "index": index } }));
                 }
             }
+        }
+        if rewritten.is_empty() {
+            return None;
         }
         let (id, mut entry) = (id.clone(), entry.clone());
         if let Some(o) = entry.as_object_mut() {
@@ -384,7 +409,7 @@ impl Session {
     /// the documents, histories, journal and paint editing state, leaving the original scope open.
     /// Other command kinds are refused because they may have effects outside this checkpoint.
     /// With entries to replay, the scope's document must still be active. A joined scope refuses
-    /// rollback when its journal tail contains entries outside its enclosing group.
+    /// rollback when its journal tail contains steps outside its enclosing group or switches tabs.
     /// Returns true after every replay is accepted; false leaves the original scope open.
     pub fn replay_paint_scope(
         &mut self,
@@ -408,15 +433,15 @@ impl Session {
         }) {
             return false;
         }
-        // A joined scope truncates its journal tail. Entries absent from its group's journal
-        // cannot be safely removed, including when there is nothing to replay.
+        // A paint split needs the whole tail removed. An undo group can own only some steps
+        // of a batch even when its journal lists the batch entry.
         if scope.joined.is_some()
             && self
                 .docs
                 .iter()
                 .find(|st| st.uid == scope.uid)
                 .and_then(|st| st.undo_group.as_ref())
-                .is_none_or(|group| (scope.journal..self.journal.len()).any(|entry| group.journal.binary_search_by_key(&entry, |(n, _)| *n).is_err()))
+                .is_none_or(|group| !self.undo_group_owns_tail(group, scope.journal))
         {
             return false;
         }
@@ -459,12 +484,33 @@ impl Session {
         success
     }
 
+    fn undo_group_owns_tail(&self, group: &UndoGroup, start: usize) -> bool {
+        if start < self.journal.first_kept() {
+            return false;
+        }
+        self.journal.since(start).iter().enumerate().all(|(offset, (command, params))| {
+            let entry = start + offset;
+            let Ok(index) = group.journal.binary_search_by_key(&entry, |(n, _)| *n) else { return false };
+            if group.journal[index].1.is_some() {
+                return false;
+            }
+            if command != "command.batch" {
+                return true;
+            }
+            // A committed preview can package single-document edits into a batch without step groups.
+            let Ok(index) = group.steps.binary_search_by_key(&entry, |(n, _)| *n) else { return true };
+            let steps = &group.steps[index].1;
+            params["commands"].as_array().is_some_and(|commands| commands.len() == steps.len())
+                && steps.iter().all(|(_, step)| !matches!(step, BatchUndoStep::Command(Some(_))))
+        })
+    }
+
     /// End `scope` in its own document, whichever document is active now; undo groups open in other
     /// documents stay open. The undo group the scope opened closes as [`Session::end_undo_group`]
     /// closes it. A scope that joined an open group leaves the group open; with `cancel`, it puts the
-    /// document and its selection back as they were when the scope began and cuts the journal back to
-    /// where the scope began (only while the group's step is still the newest one), and an undo step
-    /// that the scope's first edit recorded goes too. The open undo groups drop the cut entries.
+    /// document and its selection back as they were when the scope began (only while the group's
+    /// step is still the newest one). The journal drops the scope's entries and steps, and an
+    /// undo step that the scope's first edit recorded goes too.
     pub fn end_undo_scope(&mut self, scope: UndoScope, cancel: bool) {
         let Some((doc, selection, first)) = scope.joined else {
             self.close_undo_groups(cancel, Some(scope.uid), Some(scope.appearance_item));
@@ -512,6 +558,8 @@ impl Session {
             }
             Some(_) => return,
         }
+        let journal = g.journal.split_off(g.journal.partition_point(|&(n, _)| n < scope.journal));
+        let steps = g.steps.split_off(g.steps.partition_point(|&(n, _)| n < scope.journal));
         let undone = std::mem::replace(&mut st.doc, doc);
         // A joined scope restores its own baseline, just as a canceled group does.
         let interaction = st.discard_interaction();
@@ -526,7 +574,7 @@ impl Session {
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
         if !Arc::ptr_eq(&undone, &st.doc) {
-            st.history_restores += 1;
+            st.note_history_restore(undone.peek_next_id());
         }
         st.revision += 1;
         if discarded_preview {
@@ -547,12 +595,7 @@ impl Session {
         } else if let Some(paint) = canceled_paint {
             self.paint = paint;
         }
-        self.journal.truncate(scope.journal);
-        // The next commands take the cut entries' numbers, so no open undo group keeps them.
-        for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
-            g.journal.retain(|&(n, _)| n < scope.journal);
-            g.steps.retain(|&(n, _)| n < scope.journal);
-        }
+        self.remove_undo_group_journal(journal, &steps);
         // A canceled scope's Assign Profile is undone with it.
         self.sync_front_profiles();
     }

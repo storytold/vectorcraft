@@ -252,6 +252,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     // One key per preference or group (the flattener presets have commands of their own).
     let mut fields: Map<String, Value> = app.session.prefs.to_json().as_object().cloned().unwrap_or_default();
     fields.retain(|k, _| is_known(k));
+    fields.insert("trimInnerStrokeLobes".into(), json!(vectorcraft_render::effects::stroke::trims_inner_lobes_globally()));
     // A restored settings file can hold a Hold Shortcut Delay outside its range: the window shows,
     // and OK sets, the delay in use.
     let saved_delay = fields.get("keyHoldDelay").cloned();
