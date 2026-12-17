@@ -17510,8 +17510,9 @@ fn an_asset_object_in_an_envelope_written_as_its_art_is_left_out_with_a_warning(
 
 /// An object of an asset inside a live envelope of type is still the asset's when the file opens:
 /// the envelope's contents wait for its type while the assets are read, and go back into the
-/// envelope with it. Opened without the page, where the envelope stays its drawn art, the asset
-/// names no object that isn't there.
+/// envelope with it. So is the envelope itself, which takes its drawn art's place under an id of
+/// its own. Opened without the page, where the envelope stays its drawn art, the assets name no
+/// object that isn't there.
 #[test]
 fn an_asset_object_in_an_envelope_of_type_stays_the_assets_when_it_opens_live() {
     let mut doc = Document::new(200.0, 100.0);
@@ -17520,9 +17521,12 @@ fn an_asset_object_in_an_envelope_of_type_stays_the_assets_when_it_opens_live() 
         NodeKind::Envelope { content, .. } => content[0].id,
         k => panic!("{k:?}"),
     };
+    let whole = envelope.id;
     let mut doc = alone(envelope);
-    let id = doc.alloc_id().0;
-    doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Inside".into(), nodes: vec![member], format_3d: None });
+    for (name, nodes) in [("Inside", vec![member]), ("Whole", vec![whole])] {
+        let id = doc.alloc_id().0;
+        doc.assets.push(vectorcraft_doc::ExportAsset { id, name: name.into(), nodes, format_3d: None });
+    }
     let (p, warnings) = private_data(&doc, &opts()).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let mut page = doc.clone();
@@ -17535,9 +17539,10 @@ fn an_asset_object_in_an_envelope_of_type_stays_the_assets_when_it_opens_live() 
     let (read, notes, _) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
     let [back] = read.layers[0].children().unwrap().as_slice() else { panic!("{notes:?}") };
     let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
-    let [asset] = read.assets.as_slice() else { panic!("{:?}", read.assets) };
-    assert_eq!(asset.name, "Inside");
-    assert!(!asset.nodes.is_empty() && asset.nodes.iter().all(|id| content.iter().any(|c| c.id == *id)), "{:?}", asset.nodes);
+    let [inside, outer] = read.assets.as_slice() else { panic!("{:?}", read.assets) };
+    assert_eq!((inside.name.as_str(), outer.name.as_str()), ("Inside", "Whole"));
+    assert!(!inside.nodes.is_empty() && inside.nodes.iter().all(|id| content.iter().any(|c| c.id == *id)), "{:?}", inside.nodes);
+    assert_eq!(outer.nodes, [back.id]);
     let (drawn, _) = crate::ai_alone(&p.data).unwrap();
     assert!(drawn.assets.iter().flat_map(|a| &a.nodes).all(|id| drawn.node(*id).is_some()), "{:?}", drawn.assets);
 }

@@ -596,6 +596,10 @@ pub(super) fn build_weighing(
     let retyped_ids: std::collections::HashMap<NodeId, NodeId> = retyped.iter().copied().collect();
     let made_ids: std::collections::HashMap<NodeId, (u32, usize)> = made.iter().map(|(story, frame, id)| (*id, (*story, *frame))).collect();
     made.extend(retyped.into_iter().filter_map(|(old, new)| made_ids.get(&old).map(|(story, frame)| (*story, *frame, new))));
+    // A live envelope of type takes its drawn art's place under an id of its own (the drawn art is
+    // the last of what would take its place again): an asset holding that art holds the envelope.
+    let enveloped: std::collections::HashMap<NodeId, NodeId> =
+        typed.iter().filter_map(|(_, id, back)| back.last().map(|art| (art.id, *id))).collect();
     // Each live envelope of type's place among the envelopes of type, by its id.
     let places: Vec<(NodeId, usize)> = typed.iter().map(|(place, id, _)| (*id, *place)).collect();
     // The live envelopes and what takes the place of each again, when the layers with them don't
@@ -704,9 +708,10 @@ pub(super) fn build_weighing(
         doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
-    // assets follow the type of the live envelopes left. Other steps take objects out (a blank
+    // assets follow the live envelopes left, and their type. Other steps take objects out (a blank
     // point-type slot merged away, type the page doesn't draw, art the page replaces): an asset
     // keeps what is left of its art, or goes.
+    assets_follow(&mut doc, &enveloped);
     assets_follow(&mut doc, &retyped_ids);
     doc.prune_assets();
     Ok((doc, notes))
@@ -725,9 +730,10 @@ fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<No
     }
 }
 
-/// The Asset Export assets holding a text object a live envelope's type took the place of
-/// ([`settle_warped_type`]) hold that type instead, while it is in the document: an envelope given
-/// its drawn art back holds the text object again.
+/// The Asset Export assets holding an object another took the place of under an id of its own
+/// (`retyped`, old id to new) hold that one instead, while it is in the document: the drawn art of
+/// a live envelope of type, or a text object its type took the place of ([`settle_warped_type`]).
+/// An envelope given its drawn art back holds them again.
 fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId, NodeId>) {
     let live: std::collections::HashMap<NodeId, NodeId> =
         retyped.iter().filter(|(_, new)| doc.node(**new).is_some()).map(|(old, new)| (*old, *new)).collect();
