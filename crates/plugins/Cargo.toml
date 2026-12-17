@@ -25,10 +25,16 @@ thiserror = { workspace = true }
 vectorcraft-js = { workspace = true }
 wasmi = { workspace = true }
 wasmparser = { workspace = true }
-# The monotonic clock of run deadlines and the first-view budget: `std::time::Instant` on the
-# desktop, the page's `performance.now()` in the web build. It is MIT OR Apache-2.0 and already in
-# the build through eframe.
-web-time = "1"
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-time = { version = "1", optional = true }
+
+[features]
+# The web UI and the plug-in worker enable wall-clock deadlines. Without a clock,
+# fuel, memory and output budgets still apply.
+web-clock = ["dep:web-time"]
+# `vectorcraft_plugins::steady` for other crates' tests (dev-dependencies only).
+test-steady = []
 
 # Opens a `.wasm` in the plug-ins folder without waiting when it is a named pipe (`registry.rs`).
 # Already in Cargo.lock, so this adds no new crate.
@@ -40,7 +46,3 @@ wat = { workspace = true }
 # The `steady` gate vectorcraft-engine's tests turn on, also when this crate is tested without
 # vectorcraft-engine (`cargo xtask ci shard`).
 vectorcraft-plugins = { path = ".", features = ["test-steady"] }
-
-[features]
-# `vectorcraft_plugins::steady` for other crates' tests (dev-dependencies only).
-test-steady = []
