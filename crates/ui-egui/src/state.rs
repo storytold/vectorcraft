@@ -611,6 +611,10 @@ pub struct UiState {
     pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Import creates a drawing, so picker errors belong to the window instead of a drawing draft.
     pub(crate) font_import_error: Option<String>,
+    /// What the last saved font export left out, in English; the Create Font panel translates each
+    /// warning when it draws them.
+    #[serde(skip)]
+    pub(crate) font_export_warnings: Vec<String>,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -1670,6 +1674,7 @@ impl Default for UiState {
             font_studio: None,
             font_drafts: Default::default(),
             font_import_error: None,
+            font_export_warnings: Vec::new(),
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),

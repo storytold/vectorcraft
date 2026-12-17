@@ -1251,7 +1251,9 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
         let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
-        let unmapped: String = sample.chars().take(80).filter(|ch| !matches!(ch, ' ' | '\n' | '\r') && !letters.contains_key(ch)).collect();
+        // Exported fonts give the nonbreaking space the space glyph, so neither counts as unmapped.
+        let unmapped: String =
+            sample.chars().take(80).filter(|ch| !matches!(ch, ' ' | '\u{a0}' | '\n' | '\r') && !letters.contains_key(ch)).collect();
         let count = crate::font_design::parse_pairs(&pairs).map_err(|e| bad(cmd, e))?.len();
         return Ok(json!({"pairs":pairs, "unmapped":unmapped, "atCapacity":count == crate::font_design::MAX_PAIRS}));
     }
@@ -2328,6 +2330,8 @@ mod tests {
         let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
         assert_eq!((face.ascender(), face.descender(), face.line_gap()), (950, -250, 90));
         assert_eq!(face.glyph_index(' ').and_then(|id| face.glyph_hor_advance(id)), Some(420));
+        let suggested = session.execute("document.suggestKerning", &json!({"sample":"A\u{a0}A B"}))?;
+        assert_eq!(suggested["unmapped"], "B", "both spaces export with the space glyph");
 
         let mut tall = BezPath::new();
         tall.move_to((0., 0.));

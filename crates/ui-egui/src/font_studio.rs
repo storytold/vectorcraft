@@ -460,9 +460,8 @@ impl Studio {
                 }
                 params["path"] = path.to_str().ok_or("Choose a Unicode file name.")?.into();
                 let result = app.run("document.exportFont", params)?;
-                if let Some(warnings) = result["warnings"].as_array() {
-                    show_export_warnings(app, warnings.iter().filter_map(serde_json::Value::as_str));
-                }
+                let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+                show_export_warnings(app, warnings.iter().filter_map(serde_json::Value::as_str));
                 Ok(result)
             });
         }
@@ -558,11 +557,14 @@ fn show_in_panel(app: &mut VectorcraftApp, error: &str) {
     }
 }
 
+/// Shows what a saved export left out in the status bar and keeps it for the Create Font panel. A
+/// save without warnings clears the panel's earlier export warnings.
 fn show_export_warnings<'a>(app: &mut VectorcraftApp, warnings: impl IntoIterator<Item = &'a str>) {
     let warnings: Vec<_> = warnings.into_iter().collect();
     if !warnings.is_empty() {
         app.status_with_command_warnings(&warnings);
     }
+    app.ui.font_export_warnings = warnings.into_iter().map(str::to_owned).collect();
 }
 
 fn spacing_csv_request() -> PickRequest {
@@ -1399,6 +1401,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if !s.error.is_empty() {
             show_error(ui, lang, &s.error);
         }
+        if !app.ui.font_export_warnings.is_empty() {
+            let warnings: Vec<_> = app.ui.font_export_warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
+            Notice::new(Tone::Warn, warnings.join(" ")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        }
     });
     if add.is_some() || jump.is_some() {
         s.error.clear();
@@ -1714,6 +1720,48 @@ mod tests {
         studio.spacing = None;
         assert!(studio.build(&mut app, "csv").is_err());
         assert_eq!(picker.requests().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_ufoz_shows_an_omitted_metric_in_the_open_panel() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        // The curve's control point rises past 65,535 font units above the baseline; the foot keeps
+        // the outline's center on the artboard and its descent within range.
+        let mut tall = craft_geom::BezPath::new();
+        tall.move_to((20., 220.));
+        tall.quad_to((125., -29_780.), (230., 220.));
+        tall.close_path();
+        tall.extend(Rect::new(20., 14_920., 230., 15_220.).to_path(0.1));
+        let tall_id = doc.alloc_id();
+        let node = Node::path(tall_id, craft_geom::PathData::from_bezpath(&tall), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        app.ui.status_bar = false;
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let mut studio = Studio { family: "Tall".into(), sample: "A".into(), ..Default::default() };
+        studio.build(&mut app, "ufoz")?;
+        assert!(app.ui.font_import_error.is_none(), "the panel waits for the save");
+        picker.answer_saved("Tall-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert!(picker.file("Tall-Regular.ufoz").is_some());
+        assert_eq!(app.ui.font_export_warnings, ["UFOZ omits Windows ascent above 65,535 font units."]);
+        assert!(app.ui.font_import_error.is_none(), "an export warning is not an import error");
+
+        // A later save that omits nothing clears the warning.
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.remove(tall_id).map_err(|e| e.to_string())?;
+        let short = Rect::new(20., 20., 230., 220.).to_path(0.1);
+        let node = Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(&short), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        studio.build(&mut app, "ufoz")?;
+        picker.answer_saved("Short-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert!(picker.file("Short-Regular.ufoz").is_some());
+        assert!(app.ui.font_export_warnings.is_empty(), "a clean save clears the earlier warning");
         Ok(())
     }
 
