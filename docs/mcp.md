@@ -198,6 +198,48 @@ during font export, including sources that would cause an export error.
 Placement also avoids the painted bounds of visible groups and layers with
 effects that extend their bounds.
 
+Choose a **Character set** in **Glyph coverage** to check one of the built-in
+sets or a custom set. The built-in sets are:
+
+| Set | Characters |
+|-----|------------|
+| Basic Latin | `A` to `Z` and `a` to `z` (52) |
+| Western European | U+00C0 to U+00FF without U+00D7 and U+00F7 (62) |
+| Central European | U+0100 to U+017F (128) |
+| Greek | U+0386, U+0388 to U+038A, U+038C, U+038E to U+03A1 and U+03A3 to U+03CE (69) |
+| Cyrillic | U+0400 to U+045F (96) |
+| Digits | `0` to `9` (10) |
+
+To make a custom set, enter its characters, type a **Character set name** and
+click **Save as character set**. **Remove character set** deletes the selected
+custom set. Click **Save Settings** to keep custom sets with the document.
+**Add all missing artboards** adds an artboard for every missing character in
+one undo step and opens the first one. It adds at most 1,000 artboards at a
+time. **Character set coverage** lists, for each built-in and custom set, how
+many of its characters have artboards and how many are missing.
+
+`document.fontCoverage` also accepts `characterSet`, the name of a built-in set
+or a saved custom set, in place of `characters`. Passing both is an error, and
+an unknown name is an error. `document.addGlyphArtboards` accepts `characters`
+or `characterSet` and the optional `autoSpace`. It adds an artboard named by its
+`U+` code for each supported character that no artboard maps, sized and placed
+as `document.addGlyphArtboard` places one, in one undo step. It returns the new
+artboards' zero-based `indices` and the `unsupported` characters it skipped,
+including spaces and line breaks.
+When nothing is missing, `indices` is empty and the document does not change.
+It reports an error for more than 1,000 missing characters, when glyphs are
+not mapped by artboard name, or when the result would map more than 65,000
+glyphs. `document.fontCharacterSetCoverage` accepts an optional `sequence` and
+returns `sets`, one entry per built-in set and then per saved custom set, each
+with `name`, `custom`, `total` (distinct characters), `mapped` and `missing`.
+`document.setFontSettings` saves custom sets as `characterSets`, an object of
+up to 32 names to their characters. A name has 1 to 64 characters,
+no leading or trailing spaces, and is not a built-in set name; each set has 1
+to 4,096 characters, and every character can have a glyph artboard, so a set
+holds no spaces, line breaks or control characters. Omitting `characterSets`
+clears the saved sets. Click **Replace character set** to save new characters
+under a custom set's name.
+
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
 for every combination of up to 64 mapped characters on each side. The

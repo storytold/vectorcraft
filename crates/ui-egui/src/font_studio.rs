@@ -14,8 +14,9 @@ use craft::ui::pickers::Select;
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use vectorcraft_engine::font_export::{
-    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, GlyphMetrics, KEY, Letters, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, collect_for_metric_defaults,
-    collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv,
+    ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
+    MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults, collect_with_metrics,
+    export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_character_set,
     validate_png_sample,
 };
 
@@ -86,6 +87,14 @@ pub(crate) struct Studio {
     instance_name: String,
     #[serde(skip)]
     editing_set: Option<u8>,
+    #[serde(rename = "characterSets", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    character_sets: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
+    character_set: usize,
+    #[serde(skip)]
+    character_set_name: String,
+    #[serde(skip)]
+    add_all_missing: bool,
 }
 
 fn default_margin() -> u16 {
@@ -483,6 +492,11 @@ fn coverage_ui(
     ui.collapsing(tr("Glyph coverage"), |ui| {
         let label = ui.label(tr("Characters to check"));
         let coverage_input = ui.text_edit_singleline(&mut studio.coverage).labelled_by(label.id);
+        if coverage_input.changed() {
+            studio.character_set = 0;
+            studio.missing_page = 0;
+        }
+        character_sets_ui(ui, studio, ui_language, coverage_input.id);
         let glyphs = match glyph_artboards(doc, &studio.sequence) {
             Ok(glyphs) => glyphs,
             Err(error) => {
@@ -515,6 +529,18 @@ fn coverage_ui(
             if let Some(reason) = unavailable {
                 Notice::new(Tone::Neutral, tr(reason)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
+            let mut too_many = missing.len() > MAX_ADDED_GLYPH_ARTBOARDS;
+            if too_many {
+                ui.label(tr("Check at most 1,000 missing characters to add them all at once."));
+            } else if unavailable.is_none() && glyphs.len() + missing.len() > MAX_MAPPED_GLYPHS {
+                too_many = true;
+                ui.label(tr("Adding all missing characters would map more than 65,000 glyphs."));
+            }
+            if Button::new(tr("Add all missing artboards")).enabled(unavailable.is_none() && !too_many).show(ui).clicked() {
+                studio.add_all_missing = true;
+                // The button goes away once nothing is missing.
+                coverage_input.request_focus();
+            }
             ui.push_id("missing-glyphs", |ui| {
                 let page = glyph_page(ui, missing.len(), &mut studio.missing_page, ui_language);
                 ui.horizontal_wrapped(|ui| {
@@ -532,7 +558,7 @@ fn coverage_ui(
             studio.coverage_page = 0;
         }
         let filter = studio.coverage_filter.trim();
-        let matching: Vec<_> = glyphs.into_iter().filter(|&(ch, _)| matches_glyph(ch, filter)).collect();
+        let matching: Vec<_> = glyphs.iter().copied().filter(|&(ch, _)| matches_glyph(ch, filter)).collect();
         ui.push_id("font-glyphs", |ui| {
             let page = glyph_page(ui, matching.len(), &mut studio.coverage_page, ui_language);
             ui.horizontal_wrapped(|ui| {
@@ -543,8 +569,100 @@ fn coverage_ui(
                 }
             });
         });
+        show_set_coverage(ui, &glyphs, &studio.character_sets, ui_language);
     });
     (jump, add)
+}
+
+/// The characters of entry `index` of the character set picker: 0 is the typed characters, then the
+/// built-in sets, then the custom sets by name.
+fn character_set_characters(studio: &Studio, index: usize) -> Option<String> {
+    let custom = index.checked_sub(CHARACTER_SETS.len() + 1)?;
+    studio.character_sets.values().nth(custom).cloned()
+}
+
+/// Selects entry `picked` of the character set picker and checks its characters.
+fn pick_character_set(studio: &mut Studio, picked: usize) {
+    let characters = match picked.checked_sub(1).and_then(|index| CHARACTER_SETS.get(index)) {
+        Some(&(name, _)) => builtin_character_set(name),
+        None => character_set_characters(studio, picked),
+    };
+    studio.character_set = picked;
+    studio.character_set_name =
+        picked.checked_sub(CHARACTER_SETS.len() + 1).and_then(|index| studio.character_sets.keys().nth(index)).cloned().unwrap_or_default();
+    if let Some(characters) = characters {
+        studio.coverage = characters;
+        studio.missing_page = 0;
+    }
+}
+
+/// Saves the checked characters as the custom set named in the name field and selects it.
+fn save_character_set(studio: &mut Studio) {
+    let name = studio.character_set_name.trim().to_owned();
+    studio.character_sets.insert(name.clone(), studio.coverage.clone());
+    let position = studio.character_sets.keys().position(|key| *key == name).unwrap_or_default();
+    studio.character_set = CHARACTER_SETS.len() + 1 + position;
+}
+
+/// Removes the selected custom set and selects the typed characters.
+fn remove_character_set(studio: &mut Studio) {
+    if let Some(key) = studio.character_set.checked_sub(CHARACTER_SETS.len() + 1).and_then(|index| studio.character_sets.keys().nth(index)).cloned() {
+        studio.character_sets.remove(&key);
+    }
+    studio.character_set = 0;
+}
+
+fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang, characters_field: egui::Id) {
+    let tr = |message: &'static str| crate::i18n::tr(lang, message);
+    let mut entries = vec![Entry::new(0, tr("Typed characters").to_owned())];
+    entries.extend(CHARACTER_SETS.iter().enumerate().map(|(index, &(name, _))| Entry::new(index + 1, tr(name).to_owned())));
+    entries.extend(studio.character_sets.keys().enumerate().map(|(index, name)| Entry::new(CHARACTER_SETS.len() + 1 + index, name.clone())));
+    if studio.character_set >= entries.len() {
+        studio.character_set = 0;
+    }
+    if let Some(&picked) = Select::new(tr("Character set"), Bind::given(studio.character_set), &entries).show(ui).events.committed() {
+        pick_character_set(studio, picked);
+    }
+    let label = tr("Character set name");
+    ui.label(label);
+    TextField::new(label, Bind::bound(&mut studio.character_set_name)).show(ui);
+    let name = studio.character_set_name.trim();
+    let exists = studio.character_sets.contains_key(name);
+    let checked = validate_character_set(name, &studio.coverage);
+    if let (Err(error), false) = (&checked, name.is_empty()) {
+        let (message, detail) = error.split_once('\n').unwrap_or((error.as_str(), ""));
+        ui.label(format!("{} {detail}", crate::i18n::tr(lang, message)));
+    }
+    let valid = (exists || studio.character_sets.len() < MAX_CUSTOM_CHARACTER_SETS) && checked.is_ok();
+    let custom = studio.character_set > CHARACTER_SETS.len();
+    ui.horizontal(|ui| {
+        let save = if exists { tr("Replace character set") } else { tr("Save as character set") };
+        if Button::new(save).enabled(valid).show(ui).clicked() {
+            save_character_set(studio);
+        }
+        if Button::new(tr("Remove character set")).enabled(custom).show(ui).clicked() {
+            remove_character_set(studio);
+            // The button is disabled once Typed characters is selected.
+            ui.memory_mut(|memory| memory.request_focus(characters_field));
+        }
+    });
+    let saved = studio.saved.as_ref().and_then(|settings| settings.get("characterSets")).cloned().unwrap_or_else(|| serde_json::json!({}));
+    if serde_json::to_value(&studio.character_sets).ok().as_ref() != Some(&saved) {
+        ui.label(tr("Click Save Settings to keep custom character sets with the document."));
+    }
+}
+
+fn show_set_coverage(ui: &mut egui::Ui, glyphs: &[(char, usize)], custom: &std::collections::BTreeMap<String, String>, lang: crate::i18n::Lang) {
+    ui.collapsing(crate::i18n::tr(lang, "Character set coverage"), |ui| {
+        for row in character_set_coverage(glyphs, custom) {
+            let name = if row.custom { row.name.as_str() } else { crate::i18n::tr(lang, &row.name) };
+            let mapped = crate::i18n::tr(lang, "{mapped} of {total} mapped, {missing} missing")
+                .replace("{mapped}", &row.mapped.to_string())
+                .replace("{total}", &row.total.to_string())
+                .replace("{missing}", &row.missing.to_string());
+            ui.label(format!("{name}: {mapped}"));
+        }
+    });
 }
 
 fn glyph_page(ui: &mut egui::Ui, count: usize, page: &mut usize, lang: crate::i18n::Lang) -> std::ops::Range<usize> {
@@ -1079,6 +1197,14 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             Err(error) => s.error = error,
         }
     }
+    if std::mem::take(&mut s.add_all_missing) {
+        s.error.clear();
+        let required = if s.coverage.is_empty() { &s.sample } else { &s.coverage };
+        match add_glyph_artboards(app, required, s.auto_space) {
+            Ok(first) => jump = first,
+            Err(error) => s.error = error,
+        }
+    }
     if let Some(index) = jump {
         match app.run("view.goToArtboard", serde_json::json!({"index": index})) {
             Ok(_) => {
@@ -1099,17 +1225,29 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char, auto_space: bool) -> Result<usize, String> {
+    finish_edits_before_glyph_artboards(app, "document.addGlyphArtboard")?;
+    let value = app.run("document.addGlyphArtboard", serde_json::json!({"character": ch, "autoSpace": auto_space}))?;
+    value["index"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| "Missing glyph artboard index.".into())
+}
+
+/// Adds an artboard for every missing character and returns the first new artboard's index, if any.
+fn add_glyph_artboards(app: &mut VectorcraftApp, characters: &str, auto_space: bool) -> Result<Option<usize>, String> {
+    finish_edits_before_glyph_artboards(app, "document.addGlyphArtboards")?;
+    let value = app.run("document.addGlyphArtboards", serde_json::json!({"characters": characters, "autoSpace": auto_space}))?;
+    Ok(value["indices"].get(0).and_then(serde_json::Value::as_u64).and_then(|i| usize::try_from(i).ok()))
+}
+
+fn finish_edits_before_glyph_artboards(app: &mut VectorcraftApp, command: &str) -> Result<(), String> {
     let uid = app.session.active().ok_or("Open a document first.")?.uid;
     let document_changed = "The active document changed. Add the glyph artboard again.";
     // Finish tool work and keep typing before reading the artwork bounds.
-    app.wait_for_tool_edit("document.addGlyphArtboard");
+    app.wait_for_tool_edit(command);
     if app.session.active().is_none_or(|state| state.uid != uid) {
         return Err(document_changed.into());
     }
     app.keep_typing()?;
     app.session.active().filter(|state| state.uid == uid).ok_or(document_changed)?;
-    let value = app.run("document.addGlyphArtboard", serde_json::json!({"character": ch, "autoSpace": auto_space}))?;
-    value["index"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| "Missing glyph artboard index.".into())
+    Ok(())
 }
 
 fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export::SpacingGlyph], lang: crate::i18n::Lang) {
@@ -1460,6 +1598,86 @@ mod tests {
                 assert_eq!(button.accesskit_node().is_disabled(), is_disabled);
             }
         }
+    }
+
+    #[test]
+    fn character_set_picker_checks_built_in_and_custom_sets() {
+        let mut studio = Studio { coverage: "xyz".into(), missing_page: 3, ..Default::default() };
+        pick_character_set(&mut studio, 6);
+        assert_eq!(studio.coverage, "0123456789");
+        assert_eq!(studio.missing_page, 0);
+        studio.character_sets.insert("Mine".into(), ".,".into());
+        pick_character_set(&mut studio, CHARACTER_SETS.len() + 1);
+        assert_eq!(studio.coverage, ".,");
+        assert_eq!(studio.character_set, CHARACTER_SETS.len() + 1);
+        assert_eq!(studio.character_set_name, "Mine", "the name field follows the picked custom set");
+        pick_character_set(&mut studio, 0);
+        assert_eq!(studio.coverage, ".,", "Typed characters keeps the field");
+        assert_eq!(studio.character_set_name, "", "another pick clears the name, so a save does not replace Mine");
+    }
+
+    #[test]
+    fn character_sets_save_remove_and_add_every_missing_glyph() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "0".into();
+        let studio = Studio { coverage: "xyz".into(), character_set_name: "Mine ".into(), ..Default::default() };
+        let mut harness = Harness::builder().with_size(egui::vec2(640., 2400.)).build_ui_state(
+            |ui, studio: &mut Studio| {
+                coverage_ui(ui, studio, &doc, crate::i18n::Lang::EN);
+            },
+            studio,
+        );
+        harness.get_by_label("Glyph coverage").click();
+        harness.run();
+        let disabled = |harness: &Harness<'_, Studio>, label: &str| harness.get_by_label(label).accesskit_node().is_disabled();
+        assert!(!disabled(&harness, "Save as character set"));
+        assert!(disabled(&harness, "Remove character set"));
+        assert!(!disabled(&harness, "Add all missing artboards"));
+        save_character_set(harness.state_mut());
+        harness.run();
+        assert_eq!(harness.state().character_sets.get("Mine").map(String::as_str), Some("xyz"));
+        assert_eq!(harness.state().character_set, CHARACTER_SETS.len() + 1);
+        assert!(!disabled(&harness, "Remove character set"));
+        assert!(!disabled(&harness, "Replace character set"), "the name now names a saved set");
+        harness.get_by_label("Click Save Settings to keep custom character sets with the document.");
+        harness.get_by_label("Character set coverage").click();
+        harness.run();
+        harness.get_by_label("Digits: 1 of 10 mapped, 9 missing");
+        harness.get_by_label("Mine: 0 of 3 mapped, 3 missing");
+        remove_character_set(harness.state_mut());
+        harness.run();
+        assert!(harness.state().character_sets.is_empty());
+        assert_eq!(harness.state().character_set, 0);
+        assert!(harness.query_by_label("Click Save Settings to keep custom character sets with the document.").is_none());
+        harness.state_mut().character_set_name = "Greek".into();
+        harness.run();
+        assert!(disabled(&harness, "Save as character set"), "a built-in set name is taken");
+        harness.get_by_label("A built-in character set already uses this name. Greek");
+        harness.state_mut().character_set_name = "Spaced".into();
+        harness.state_mut().coverage = "x y".into();
+        harness.run();
+        assert!(disabled(&harness, "Save as character set"));
+        harness.get_by_label("Use only characters that can have glyph artboards in a character set. Spaced");
+    }
+
+    #[test]
+    fn add_all_missing_glyph_artboards_is_one_undo_step() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        assert_eq!(add_glyph_artboards(&mut app, "ABC", false)?, Some(1));
+        let state = app.session.active().ok_or("Missing drawing")?;
+        let names: Vec<_> = state.doc.artboards.iter().map(|board| board.name.clone()).collect();
+        assert_eq!(names, ["A", "U+0042", "U+0043"]);
+        let revision = state.revision;
+        assert_eq!(add_glyph_artboards(&mut app, "AB", false)?, None);
+        assert_eq!(app.session.active().ok_or("Missing drawing")?.revision, revision);
+        app.run("edit.undo", serde_json::json!({}))?;
+        assert_eq!(app.session.active().ok_or("Missing drawing")?.doc.artboards.len(), 1);
+        Ok(())
     }
 
     #[test]
