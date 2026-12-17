@@ -573,6 +573,70 @@ fn the_map_row_wins_over_the_codes_look() {
     }
 }
 
+/// `ui.cursors.export`'s sheet names every variation and gives it an icon box — the two things
+/// `xtask cursors-import` needs to find art for a cursor — and its manifest describes each frame.
+#[test]
+fn the_exported_sheet_carries_every_variation() {
+    let ctx = egui::Context::default();
+    let mut files: std::collections::BTreeMap<String, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut write = |path: &str, bytes: &[u8]| -> Result<(), String> {
+        files.insert(path.to_string(), bytes.to_vec());
+        Ok(())
+    };
+    export::export(&ctx, "out", &mut write).unwrap_or_else(|e| panic!("export: {e}"));
+    let sheet = String::from_utf8(files.remove("out/sheet.svg").unwrap_or_else(|| panic!("no sheet.svg")))
+        .unwrap_or_else(|_| panic!("sheet.svg is not utf-8"));
+    let manifest = String::from_utf8(files.remove("out/manifest.toml").unwrap_or_else(|| panic!("no manifest.toml")))
+        .unwrap_or_else(|_| panic!("manifest.toml is not utf-8"));
+    let variations = Cursor::all_variations();
+    for c in &variations {
+        let id = c.design_id();
+        assert!(sheet.contains(&format!("id=\"{id}\"")), "sheet.svg has no frame for {id}");
+        assert!(manifest.contains(&format!("id = \"{id}\"")), "manifest.toml has no entry for {id}");
+    }
+    assert_eq!(sheet.matches("data-icon").count(), variations.len(), "every frame needs one data-icon box");
+    assert!(!sheet.contains("data-icon ") && !sheet.contains("data-icon>"), "data-icon needs a value (SVG is XML)");
+}
+
+/// The frame slice for `id` in the exported sheet.
+fn frame<'a>(sheet: &'a str, id: &str) -> &'a str {
+    let start = sheet.find(&format!("<g id=\"{id}\"")).unwrap_or_else(|| panic!("no frame {id}"));
+    let rest = &sheet[start + 1..];
+    let end = rest.find("<g id=\"").map(|i| start + 1 + i).unwrap_or(sheet.len());
+    &sheet[start..end]
+}
+
+/// The children of a frame's `<g data-icon>` box, trimmed.
+fn icon_box(frame: &str) -> &str {
+    let start = frame.find("<g data-icon").unwrap_or_else(|| panic!("no data-icon box"));
+    let open_end = frame[start..].find('>').map(|i| start + i + 1).unwrap_or(frame.len());
+    let close = frame[open_end..].find("</g>").map(|i| open_end + i).unwrap_or(open_end);
+    frame[open_end..close].trim()
+}
+
+/// Only art drawn inside the icon box is imported. Frames the app already draws as icons carry
+/// their editable art there; painted and OS-drawn frames show a reference or label outside an
+/// empty box, so saving an unedited sheet cannot turn them into static icons.
+#[test]
+fn only_editable_icon_art_is_inside_the_icon_box() {
+    let ctx = egui::Context::default();
+    let mut files: std::collections::BTreeMap<String, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut write = |path: &str, bytes: &[u8]| -> Result<(), String> {
+        files.insert(path.to_string(), bytes.to_vec());
+        Ok(())
+    };
+    export::export(&ctx, "out", &mut write).unwrap_or_else(|e| panic!("export: {e}"));
+    let sheet = String::from_utf8(files.remove("out/sheet.svg").unwrap_or_default()).unwrap_or_default();
+    let inline = frame(&sheet, "Move");
+    assert!(icon_box(inline).contains("<path"), "an app cursor icon is editable in its box: {}", icon_box(inline));
+    let painted = frame(&sheet, "Hand");
+    assert!(icon_box(painted).is_empty(), "painted art stays out of the box: {}", icon_box(painted));
+    assert!(painted.contains("data-role=\"ref\""), "painted frame shows its reference art: {painted}");
+    let system = frame(&sheet, "Busy");
+    assert!(icon_box(system).is_empty(), "system art stays out of the box: {}", icon_box(system));
+    assert!(system.contains("OS:"), "system frame names its OS cursor: {system}");
+}
+
 /// `Cursor::ALL` drives the design sheet: the manifest and the array must list the same
 /// variations, or a new cursor silently goes missing from the sheet.
 #[test]
