@@ -220,8 +220,7 @@ pub fn outline_audit(
     };
     let mut weight_error = masters.apply(&mut letters).err();
     // A spacing glyph whose weight master has no advance is reported on that glyph, and the other glyphs are still compared.
-    loop {
-        let Some(error) = &weight_error else { break };
+    while let Some(error) = &weight_error {
         let Some(base) = error_glyph(error).filter(|ch| error.starts_with(SPACING_MASTER) && indices.contains_key(ch)) else { break };
         let remaining = without_rules_for(&masters, base);
         if remaining.weight_masters == masters.weight_masters && remaining.intermediate_masters == masters.intermediate_masters {
