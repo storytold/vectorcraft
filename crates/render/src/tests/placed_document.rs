@@ -477,20 +477,18 @@ fn outline_mode_draws_a_placed_document_as_its_box_crossed_unless_the_setup_show
     let r = outline(&d);
     assert!(inked(&r, 20, 15), "a placed document with a color adjustment is crossed");
     assert!(!inked(&r, 50, 20), "and none of its file's art is drawn");
-    // A Transform effect reshapes the crossed box: it is drawn moved 40 points down to
-    // (10, 50)–(90, 90), its bottom edge at y = 90 and crossed ((20, 55) is on its diagonal), with
-    // nothing where the box was and none of the file's art ((50, 60) is the top edge of the box the
-    // file places in itself, moved).
+    // Outline mode draws no effects, so a Transform effect that would move the box 40 points down
+    // to (10, 50)–(90, 90) leaves it where it is: crossed at (10, 10)–(90, 50), with nothing on
+    // the moved box's diagonal ((20, 55)) or bottom edge (y = 90).
     let mut d = doc_with("outline-cross-4", b"loop");
     assert!(inked(&outline(&d), 20, 15), "first drawn crossed");
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
     let r = outline(&d);
-    assert!(inked(&r, 50, 89) || inked(&r, 50, 90), "the box is drawn moved");
-    assert!(inked(&r, 20, 55), "crossed");
-    assert!(!inked(&r, 50, 60), "without the file's art");
-    assert!(!inked(&r, 20, 15), "and nothing is drawn where the box was");
-    // The same when the box was first drawn crossed with a drop shadow.
+    assert!(inked(&r, 20, 15), "the box is drawn crossed where it is");
+    assert!(!inked(&r, 50, 20), "without the file's art");
+    assert!(!inked(&r, 20, 55) && !inked(&r, 50, 89) && !inked(&r, 50, 90), "and nothing is drawn where the effect moves it");
+    // The same with a drop shadow before the Transform effect.
     let mut d = doc_with("outline-cross-5", b"loop");
     let shadow = serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
@@ -502,20 +500,21 @@ fn outline_mode_draws_a_placed_document_as_its_box_crossed_unless_the_setup_show
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
     let r = outline(&d);
-    assert!(inked(&r, 50, 89) || inked(&r, 50, 90), "the box is drawn moved after a drop shadow");
-    assert!(inked(&r, 20, 55), "and crossed");
+    assert!(inked(&r, 20, 15), "the box is drawn crossed where it is after a drop shadow");
+    assert!(!inked(&r, 20, 55), "and not moved");
 }
 
 #[test]
-fn outline_mode_reshapes_the_crossed_box_of_a_placed_document_by_its_groups_effects() {
+fn outline_mode_leaves_a_placed_document_where_it_is_whatever_its_groups_effects() {
     let outline = |r: &mut Renderer, d: &Document| {
         let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
         r.render(d, 100, 100, Affine::IDENTITY, &opts)
     };
     let inked = |r: &Rendered, x: u32, y: u32| r.pixel(x, y)[0] < 200;
-    // The box (10, 10)–(90, 50) in a group whose Transform effect moves it 40 points down: crossed at
-    // (10, 50)–(90, 90), whose diagonal from the top left passes (20, 55). The file places itself in
-    // its middle: moved, the top edge of that box passes (50, 60).
+    // The box (10, 10)–(90, 50) in a group whose Transform effect would move it 40 points down, to
+    // (10, 50)–(90, 90), whose diagonal from the top left passes (20, 55). Outline mode draws no
+    // effects: the box is crossed where it is, its diagonal passing (20, 15). The file places
+    // itself in its middle: the top edge of that box passes (50, 20).
     let mut d = doc_with("outline-group-1", b"loop");
     let placed = d.remove(NodeId(50)).unwrap();
     let mut group = Node::group(NodeId(80), vec![placed]);
@@ -527,15 +526,16 @@ fn outline_mode_reshapes_the_crossed_box_of_a_placed_document_by_its_groups_effe
     d.with_placed_art();
     let mut r = Renderer::new();
     let crossed = outline(&mut r, &d);
-    assert!(inked(&crossed, 20, 55), "the moved box is crossed");
-    assert!(!inked(&crossed, 50, 60), "without the file's art");
-    assert!(!inked(&crossed, 20, 15), "and nothing is drawn where the box was");
-    // With Show Images in Outline Mode the same renderer draws the file's art moved, not the art it
-    // kept for the crossed box, and back again without it.
+    assert!(inked(&crossed, 20, 15), "the box is crossed where it is");
+    assert!(!inked(&crossed, 50, 20), "without the file's art");
+    assert!(!inked(&crossed, 20, 55), "and nothing is drawn where the effect moves it");
+    // With Show Images in Outline Mode the same renderer draws the file's art where it is, and
+    // the crossed box again without it.
     d.setup.outline_images = true;
     let shown = outline(&mut r, &d);
-    assert!(!inked(&shown, 20, 55), "with Show Images in Outline Mode the box is not crossed");
-    assert!(inked(&shown, 50, 60), "and the file's art is drawn moved");
+    assert!(!inked(&shown, 20, 15), "with Show Images in Outline Mode the box is not crossed");
+    assert!(inked(&shown, 50, 20), "and the file's art is drawn where it is");
+    assert!(!inked(&shown, 50, 60), "not moved");
     assert!(shown.pixels == outline(&mut Renderer::new(), &d).pixels, "as a new renderer draws it");
     d.setup.outline_images = false;
     assert!(outline(&mut r, &d).pixels == crossed.pixels, "crossed again as at first");
@@ -566,28 +566,28 @@ fn a_template_layer_in_outline_mode_draws_a_placed_documents_art_its_effects_res
 }
 
 #[test]
-fn outline_mode_draws_the_crossed_box_its_effects_move_into_view_after_a_preview_frame() {
-    // A file that can't be read, in the box (10, 10)–(90, 50), moved 40 points down by a Transform
-    // effect: crossed at (10, 50)–(90, 90). The view shows the document from y = 55 down, below
-    // where the box is without the effect; the moved box's diagonal from the top left passes
-    // (30, 60), the pixel (30, 5).
+fn outline_mode_draws_the_crossed_box_where_it_is_after_a_preview_frame() {
+    // A file that can't be read, in the box (10, 10)–(90, 50), which a Transform effect moves 40
+    // points down in Preview, to (10, 50)–(90, 90). Outline mode draws no effects: the box is
+    // crossed where it is. The view shows the document from y = 5 to y = 45, above the moved box;
+    // the box's diagonal from the top left passes (20, 15), the pixel (20, 10).
     let mut d = doc_with("outline-cull-1", b"bad");
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
-    let view = Affine::translate((0.0, -55.0));
+    let view = Affine::translate((0.0, -5.0));
     let preview = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let outline = RenderOptions { outline: true, ..preview.clone() };
     let mut r = Renderer::new();
-    r.render(&d, 100, 100, view, &preview);
-    let crossed = r.render(&d, 100, 100, view, &outline);
-    assert!(crossed.pixel(30, 5)[0] < 200, "the moved box is drawn crossed after a frame in Preview");
-    assert!(crossed.pixels == Renderer::new().render(&d, 100, 100, view, &outline).pixels, "as a new renderer draws it");
+    r.render(&d, 100, 40, view, &preview);
+    let crossed = r.render(&d, 100, 40, view, &outline);
+    assert!(crossed.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is after a frame in Preview");
+    assert!(crossed.pixels == Renderer::new().render(&d, 100, 40, view, &outline).pixels, "as a new renderer draws it");
     // In Preview, a layer whose Preview is off draws in outline: the same.
     if let NodeKind::Layer { preview, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
         *preview = false;
     }
-    let r = Renderer::new().render(&d, 100, 100, view, &preview);
-    assert!(r.pixel(30, 5)[0] < 200, "the moved box is drawn crossed in a layer whose Preview is off");
+    let r = Renderer::new().render(&d, 100, 40, view, &preview);
+    assert!(r.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is in a layer whose Preview is off");
     // And in a sublayer whose Preview is off, in a layer whose Preview is on.
     if let NodeKind::Layer { preview, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
         *preview = true;
@@ -601,16 +601,16 @@ fn outline_mode_draws_the_crossed_box_its_effects_move_into_view_after_a_preview
     let l = d.layers[0].id;
     d.insert(Some(l), 0, sub).unwrap();
     let mut r = Renderer::new();
-    r.render(&d, 100, 100, view, &outline);
-    let r = r.render(&d, 100, 100, view, &preview);
-    assert!(r.pixel(30, 5)[0] < 200, "the moved box is drawn crossed in a sublayer whose Preview is off");
+    r.render(&d, 100, 40, view, &outline);
+    let r = r.render(&d, 100, 40, view, &preview);
+    assert!(r.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is in a sublayer whose Preview is off");
 }
 
 #[test]
 fn a_group_is_measured_again_when_show_images_in_outline_mode_changes_for_a_sublayer_in_it() {
     // As above, in a sublayer whose Preview is off, held in a group. With Show Images in Outline
-    // Mode the file that can't be read draws nothing; turned off, the sublayer draws the moved box
-    // crossed, and the same renderer measures the group again.
+    // Mode the file that can't be read draws nothing; turned off, the sublayer draws the box
+    // crossed where it is, and the same renderer measures the group again.
     let mut d = doc_with("outline-cull-2", b"bad");
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
@@ -622,21 +622,21 @@ fn a_group_is_measured_again_when_show_images_in_outline_mode_changes_for_a_subl
     }
     let l = d.layers[0].id;
     d.insert(Some(l), 0, Node::group(NodeId(91), vec![Arc::new(sub)])).unwrap();
-    let view = Affine::translate((0.0, -55.0));
+    let view = Affine::translate((0.0, -5.0));
     let preview = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let mut r = Renderer::new();
     d.setup.outline_images = true;
-    r.render(&d, 100, 100, view, &preview);
+    r.render(&d, 100, 40, view, &preview);
     d.setup.outline_images = false;
-    let crossed = r.render(&d, 100, 100, view, &preview);
-    assert!(crossed.pixel(30, 5)[0] < 200, "the moved box is drawn crossed");
-    assert!(crossed.pixels == Renderer::new().render(&d, 100, 100, view, &preview).pixels, "as a new renderer draws it");
+    let crossed = r.render(&d, 100, 40, view, &preview);
+    assert!(crossed.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is");
+    assert!(crossed.pixels == Renderer::new().render(&d, 100, 40, view, &preview).pixels, "as a new renderer draws it");
 }
 
 #[test]
 fn a_group_with_a_drop_shadow_measures_a_sublayer_in_it_in_the_sublayers_own_mode() {
     // As above, in a sublayer whose Preview is off, held in a group with a Drop Shadow effect: the
-    // sublayer draws the moved box crossed, and the group's cull bounds reach it.
+    // sublayer draws the box crossed where it is, and the group's cull bounds reach it.
     let mut d = doc_with("outline-cull-3", b"bad");
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
@@ -651,25 +651,30 @@ fn a_group_with_a_drop_shadow_measures_a_sublayer_in_it_in_the_sublayers_own_mod
     g.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
     let l = d.layers[0].id;
     d.insert(Some(l), 0, g).unwrap();
-    let view = Affine::translate((0.0, -55.0));
+    let view = Affine::translate((0.0, -5.0));
     let preview = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let r = Renderer::new().render(&d, 100, 100, view, &preview);
-    assert!(r.pixel(30, 5)[0] < 200, "the moved box is drawn crossed in a group with a drop shadow");
+    let r = Renderer::new().render(&d, 100, 40, view, &preview);
+    assert!(r.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is in a group with a drop shadow");
 }
 
 #[test]
-fn an_edit_in_outline_mode_redraws_where_the_effects_move_the_crossed_box() {
-    // A file that can't be read, in the box (10, 10)–(90, 50): a Transform effect added to it moves
-    // the crossed box 40 points down, to (10, 50)–(90, 90).
-    let old = doc_with("outline-changed-1", b"bad");
-    let mut new = old.clone();
+fn an_edit_in_outline_mode_redraws_the_box_where_it_is_not_where_its_effects_move_it() {
+    // A file that can't be read, in the box (10, 10)–(90, 50). With a Transform effect that moves it
+    // 40 points down in Preview, to (10, 50)–(90, 90), moving the object 20 points right redraws,
+    // in Outline mode, the box before and after the move, both where Outline mode draws them.
+    let mut old = doc_with("outline-changed-1", b"bad");
     let params = serde_json::json!({"moveV": 40});
-    new.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    old.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut new = old.clone();
+    new.node_mut(NodeId(50)).unwrap().transform(Affine::translate((20.0, 0.0)), false);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
     let mut r = Renderer::new();
     r.render(&old, 100, 100, Affine::IDENTITY, &opts);
     match r.changed(&old, &new, &opts) {
-        crate::changed::Changed::Area(a) => assert!(a.y1 >= 89.0, "the area reaches the moved box: {a:?}"),
+        crate::changed::Changed::Area(a) => {
+            assert!(a.y0 <= 10.0 && a.x1 >= 110.0, "the area holds the box before and after the move: {a:?}");
+            assert!(a.y1 < 89.0, "and not where the effect moves it: {a:?}");
+        }
         other => panic!("an area, not {other:?}"),
     }
 }
