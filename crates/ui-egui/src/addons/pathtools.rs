@@ -55,6 +55,7 @@ pub const BOUNDING_RECTANGLE: &str = "addon.pathtools.boundingRectangle";
 pub const BOUNDING_CIRCLE: &str = "addon.pathtools.boundingCircle";
 /// Add Inscribed Circle's command, whose menu item runs it with no dialog.
 pub const INSCRIBED_CIRCLE: &str = "addon.pathtools.inscribedCircle";
+pub const CENTERLINE: &str = "addon.pathtools.centerline";
 /// The close modes, as `addon.pathtools.close` names them, and their labels.
 const CLOSE_MODES: [(&str, &str); 3] = [("handles", "Keep Handles"), ("straight", "Straight"), ("smooth", "Smooth")];
 /// The Anchor Inspector's anchor edits: X and Y, and each handle's length and angle, label and field side by side.
@@ -120,9 +121,9 @@ pub(crate) fn effect_choices(effect: &str, key: &str) -> Option<&'static [(&'sta
 }
 
 /// Object › Plug-ins › Path Precision Tools.
-pub fn menu() -> Vec<Node> {
+pub fn menu(show_centerline: bool) -> Vec<Node> {
     let tool = |label, id: &str| cp(label, "tool.select", json!({ "tool": id }));
-    vec![
+    let mut items = vec![
         tool("Anchor Eraser Brush", anchor_eraser::ID),
         tool("Extend Path Tool", extend_path::ID),
         tool("Measure & Inspect Tool", measure_inspect::ID),
@@ -147,7 +148,15 @@ pub fn menu() -> Vec<Node> {
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
         cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
         cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
-    ]
+    ];
+    if show_centerline {
+        items.push(cp(
+            "Centerline…",
+            CENTERLINE,
+            json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false }),
+        ));
+    }
+    items
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.
@@ -168,7 +177,9 @@ fn polar(p: Point, h: Point) -> Option<(f64, f64)> {
 
 /// What the Anchor Inspector shows for the selection.
 pub(crate) fn readout(app: &VectorcraftApp) -> Readout {
-    let Some((a, count)) = first_anchor(app) else { return Readout { count: 0, anchor: None } };
+    let Some((a, count)) = first_anchor(app) else {
+        return Readout { count: 0, anchor: None };
+    };
     let origin = app.ruler_origin();
     let handles = [a.h_in, a.h_out].map(|h| polar(a.p, h));
     let anchor = AnchorReadout {

@@ -8,10 +8,12 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile, normalize_profile_start};
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
-use vectorcraft_tools::distort::{PinSet, arap, closed_stroke, collect_points, mesh_for, project_node, stroke_owner, warp_from_rest, warp_node_with};
+use vectorcraft_tools::distort::{
+    PinSet, arap, closed_stroke, collect_points, has_closed_subpath, mesh_for, project_node, stroke_owner, warp_from_rest, warp_node_with,
+};
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
 use super::{
@@ -37,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Point",
             [],
             None,
-            "{id, t: 0..1 (fraction of the path length), left, right: side widths in pt, index?: width point to edit or move, adjustAdjoining?: bool (the nearest points either side change their widths in proportion, using the sampled widths for a new point), outIndex?, outLeft, outRight: the outgoing half of the discontinuous point whose incoming half is index, single?: \"incoming\" | \"outgoing\"} → {index}. Without index a point already at t is replaced; a point moved onto another one's t joins it as a discontinuous point (on the side it came from), so the width steps there. With outIndex both halves change in one step and keep their place (t must be theirs); adjustAdjoining then changes the nearest point before from the incoming half and the nearest point after from the outgoing half. single keeps only that half's widths, leaving one continuous point. Creates a uniform profile first if needed. On a stroke whose subpaths are all closed, a width set on either of the matching points at t 0 and 1 sets both. A new point at t 0 or 1 also sets both when they match. When editing a matched seam, adjustAdjoining adjusts each adjoining point once. When editing one adjoining point, adjustAdjoining adjusts the matched seam once. Non-finite width factors are an error.",
+            "{id, t: 0..1 (fraction along the width profile), left, right: side widths in pt, index?: width point to edit or move, adjustAdjoining?: bool (the nearest points either side change their widths in proportion, using the sampled widths for a new point), outIndex?, outLeft, outRight: the outgoing half of the discontinuous point whose incoming half is index, single?: \"incoming\" | \"outgoing\"} → {index}. Without index a point already at t is replaced; a point moved onto another one's t joins it as a discontinuous point (on the side it came from), so the width steps there. With outIndex both halves change in one step and keep their place (t must be theirs); adjustAdjoining then changes the nearest point before from the incoming half and the nearest point after from the outgoing half. single keeps only that half's widths, leaving one continuous point. Creates a uniform profile first if needed. On a stroke whose subpaths are all closed, a width set on either of the matching points at t 0 and 1 sets both. A new point at t 0 or 1 also sets both when they match. When editing a matched seam, adjustAdjoining adjusts each adjoining point once. When editing one adjoining point, adjustAdjoining adjusts the matched seam once. Non-finite width factors are an error.",
             has_doc,
             width_point_set
         ),
@@ -67,6 +69,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform} Selected type paths without ids or id edit their active or top stroke row; explicit item and aligned parameters are not accepted.",
             has_doc,
             width_profile_set
+        ),
+        cmd!(
+            "stroke.widthProfile.setStart",
+            "Width Profile Start",
+            [],
+            None,
+            "{id, start: 0..1 (fraction along closed subpaths where the width profile starts; wraps modulo 1)} → {start}. Moves where the stroke's width profile starts along every closed subpath of a path or compound path (at least one closed subpath required; open subpaths ignore it and keep 0).",
+            has_doc,
+            width_profile_set_start
         ),
         cmd!(
             "object.liquify",
@@ -419,6 +430,9 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
         if !half.is_finite() || half <= 0.0 || !pt.1.is_finite() || !pt.2.is_finite() {
             return Err(bad(C, "width factors must be finite"));
         }
+        if st.profile.is_none() {
+            st.profile_start = 0.0;
+        }
         let mut prof = st.profile.take().unwrap_or_else(uniform);
         let seam = matched_seam(&prof, closed);
         let partner = |prof: &WidthProfile, i| {
@@ -502,6 +516,9 @@ fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
     super::overprint::edit_counted(s, "Copy Width Point", |d| {
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
+        if st.profile.is_none() {
+            st.profile_start = 0.0;
+        }
         let mut prof = st.profile.take().unwrap_or_else(uniform);
         let i = point_index(p, &prof, C)?.ok_or_else(|| bad(C, "missing index"))?;
         let (from, l, r) = prof.points[i];
@@ -557,6 +574,7 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if prof.points.is_empty() {
             st.profile = None;
+            st.profile_start = 0.0;
         }
         Ok(usize::from(st.profile != before))
     })?;
@@ -592,6 +610,9 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
         super::typepath::edit(s, &type_paths, "Width Profile", |ap, _, _| {
             if let Some(st) = ap.stroke_at_mut(index) {
                 st.profile = profile.clone();
+                if st.profile.is_none() {
+                    st.profile_start = 0.0;
+                }
             }
             Ok(())
         })?;
@@ -601,21 +622,54 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ids: Vec<NodeId> = targets(s, p)?.into_iter().map(|id| stroke_owner(doc, id)).collect();
     ids.sort_unstable();
     ids.dedup();
-    // When every stroke has the profile already, or there is no stroke, the document and its undo
-    // history stay as they are.
-    if ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.appearance.stroke().is_none_or(|st| st.profile == profile))) {
+    // When every stroke has the profile already (and uniform strokes already have zero offset), or
+    // there is no stroke, the document and its undo history stay as they are.
+    if ids.iter().all(|id| {
+        doc.node(*id)
+            .is_some_and(|n| n.appearance.stroke().is_none_or(|st| st.profile == profile && (profile.is_some() || st.profile_start_norm() == 0.0)))
+    }) {
         return ok();
     }
     s.edit("Width Profile", |d, _| {
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(st) = n.appearance.stroke_mut() {
+                let had_profile = st.profile.is_some();
                 st.profile = profile.clone();
+                if !had_profile || st.profile.is_none() {
+                    st.profile_start = 0.0;
+                }
             }
         }
         Ok(())
     })?;
     ok()
+}
+
+fn width_profile_set_start(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.setStart";
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let raw = f64_req(p, "start", C)?;
+    if !raw.is_finite() {
+        return Err(bad(C, "`start` must be a finite number"));
+    }
+    let start = normalize_profile_start(raw);
+    super::overprint::edit_counted(s, "Width Profile Start", |d| {
+        let owner = stroke_owner(d, id);
+        if !has_closed_subpath(d, owner) {
+            return Err(bad(C, "path must have a closed subpath"));
+        }
+        let st = weighted_stroke(d, id)?;
+        if st.profile.is_none() {
+            return Err(bad(C, "stroke has no width profile"));
+        }
+        if st.profile_start_norm() == start {
+            return Ok(0);
+        }
+        st.profile_start = start;
+        Ok(1)
+    })?;
+    Ok(json!({ "start": start }))
 }
 
 // ---------- liquify ----------
