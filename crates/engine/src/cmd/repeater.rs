@@ -229,6 +229,7 @@ fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
         || old.symbols.iter().zip(&doc.symbols).any(|(a, b)| a.name != b.name || !Arc::ptr_eq(&a.art, &b.art))
         || old.images != doc.images
         || old.unknown.get(vectorcraft_brush::DOC_KEY) != doc.unknown.get(vectorcraft_brush::DOC_KEY)
+        || old.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE) != doc.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE)
 }
 
 /// Refresh after an edit to a live Repeater boundary or an artwork definition it may use, in the

@@ -1138,7 +1138,7 @@ impl RepeatSpec {
             .iter()
             .map(|s| {
                 let mut n = (**s).clone();
-                n.transform(instance.transform, false);
+                place_art(&mut n, instance.transform, false);
                 if let Some(paint) = &paint {
                     color_repeat_copy(&mut n, paint);
                 }
@@ -1610,6 +1610,25 @@ mod tests {
             let outer = n.extras().mask.as_ref().unwrap();
             let nested = outer.art.extras().mask.as_ref().unwrap();
             assert_eq!(nested.art.geometric_bounds().unwrap().origin(), n.geometric_bounds().unwrap().origin());
+        }
+    }
+
+    #[test]
+    fn repeat_copies_carry_unlinked_masks_with_them() {
+        let mut art = (*sq(-5.0, -105.0, 10.0)).clone();
+        let mut mask = crate::node::OpacityMask::new((*sq(-2.5, -102.5, 5.0)).clone(), true);
+        mask.linked = false;
+        art.extras_mut().mask = Some(Box::new(mask));
+        let r = RepeatSpec::radial(vec![Arc::new(art)], 4, Some(100.0));
+        let copies = r.expand(None);
+        assert_eq!(copies.len(), 4);
+        for copy in &copies {
+            for n in copy.children().into_iter().flatten() {
+                let m = n.extras().mask.as_ref().unwrap();
+                let (art, mask) = (n.geometric_bounds().unwrap(), m.art.geometric_bounds().unwrap());
+                assert!((mask.center() - art.center()).hypot() < 1e-9, "the mask moves with its copy: {art:?} {mask:?}");
+                assert!(!m.linked, "the mask stays unlinked");
+            }
         }
     }
 
