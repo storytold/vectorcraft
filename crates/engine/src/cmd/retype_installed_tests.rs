@@ -47,6 +47,403 @@ fn unloaded(db: &FontDb, family: &str) -> bool {
     db.unloaded_installed_faces().iter().any(|f| f.family == family)
 }
 
+/// A face a search reads whose file is written again, and the folders scanned again, before the
+/// search loads it is neither found nor loaded. The next search reads the file as it is now and
+/// loads the new face.
+#[test]
+fn a_face_whose_file_is_written_again_before_it_loads_is_not_loaded() {
+    use std::sync::Arc;
+    use vectorcraft_text::test_fonts::named_copy;
+    let names = ("Retype Rewritten", "Regular", "Version 1.000", "RetypeRewritten-Regular");
+    let dir = vectorcraft_testkit::temp_dir("retype-installed-rewritten");
+    let path = dir.join("RetypeRewritten-Regular.ttf");
+    std::fs::write(&path, named_copy(false, names).unwrap()).unwrap();
+    let db = Arc::new(FontDb::with_font_dirs(vec![dir]));
+    assert_eq!(db.load_system_fonts(), 1);
+    // Between the read and the load: Inter's glyphs are written over the file under the same
+    // names, with a later modification time, and the folders are scanned again. Once.
+    let (hook_db, hook_path) = (db.clone(), path.clone());
+    let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_written = written.clone();
+    super::BEFORE_LOAD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_: &Arc<vectorcraft_text::FontFace>| {
+            if hook_written.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let modified = std::fs::metadata(&hook_path).unwrap().modified().unwrap();
+            std::fs::write(&hook_path, named_copy(true, names).unwrap()).unwrap();
+            std::fs::File::options().write(true).open(&hook_path).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+            assert_ne!(std::fs::metadata(&hook_path).unwrap().modified().unwrap(), modified, "the file's stamp changed");
+            hook_db.load_system_fonts();
+        }));
+    });
+    let source = glyphs(&db, "Rx");
+    let refs: Vec<&BezPath> = source.iter().collect();
+    let found = search(&db, &refs, false);
+    super::BEFORE_LOAD.with(|hook| *hook.borrow_mut() = None);
+    let found = found.unwrap();
+    assert!(written.load(std::sync::atomic::Ordering::Relaxed), "the search read the face and went to load it");
+    assert_eq!(found.read, 1);
+    assert_eq!(found.faces.len(), 0, "the face read before the file was written again is not found");
+    assert!(!db.loaded_faces().iter().any(|f| f.family == "Retype Rewritten"), "nor loaded");
+    assert!(unloaded(&db, "Retype Rewritten"));
+
+    // The next search reads Inter's glyphs from the file and loads them.
+    let inter = db.face("Inter", "Regular").unwrap();
+    let shapes: Vec<BezPath> = "Rx"
+        .chars()
+        .enumerate()
+        .map(|(i, c)| Affine::translate((40.0 + 30.0 * i as f64, 100.0)) * Affine::scale(0.03) * db.outline_uncached(&inter, inter.glyph_for(c)))
+        .collect();
+    let refs: Vec<&BezPath> = shapes.iter().collect();
+    let found = search(&db, &refs, false).unwrap();
+    assert_eq!(found.faces.len(), 1);
+    let face = &found.faces[0];
+    assert_eq!((face.family.as_str(), face.path()), ("Retype Rewritten", Some(path.as_path())));
+    assert_eq!(face.advance(face.glyph_for('R')), inter.advance(inter.glyph_for('R')), "the new bytes");
+    assert_eq!(db.loaded_faces().iter().filter(|f| f.family == "Retype Rewritten").map(|f| f.id()).collect::<Vec<_>>(), [face.id()]);
+}
+
+/// A face that completes a split shape only with faces read before it, one of whose files is
+/// written again before that face loads, is kept for the faces read after it, and so are the
+/// other faces read before: a later face holding the missing glyph completes the shape with them.
+#[test]
+fn a_face_whose_companion_was_written_again_completes_a_split_shape_with_a_later_face() {
+    use std::sync::Arc;
+    use vectorcraft_text::test_fonts::named_copy;
+    let (db, a, word, groups) = three_glyph_word("retype-installed-stale-companion", true);
+    // Just before A loads with B, Source Sans 3's glyphs are written over A's file.
+    let rewrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_rewrote = rewrote.clone();
+    super::BEFORE_LOAD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face: &Arc<vectorcraft_text::FontFace>| {
+            if face.family != "Retype Stale A" || hook_rewrote.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+            std::fs::write(&a, named_copy(false, ("Retype Stale A", "Regular", "Version 1.000", "RetypeStaleA-Regular")).unwrap()).unwrap();
+            std::fs::File::options().write(true).open(&a).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+            assert_ne!(std::fs::metadata(&a).unwrap().modified().unwrap(), modified, "the file's stamp changed");
+        }));
+    });
+    let found = super::search_for(&db, &[super::Sought::unpainted(&word, &groups)], 0.0, false);
+    super::BEFORE_LOAD.with(|hook| *hook.borrow_mut() = None);
+    let found = found.unwrap();
+    assert!(rewrote.load(std::sync::atomic::Ordering::Relaxed), "A was read and went to load with B");
+    assert_eq!(found.read, 4);
+    let mut families: Vec<&str> = found.faces.iter().map(|f| f.family.as_str()).collect();
+    families.sort_unstable();
+    assert_eq!(families, ["Retype Stale B", "Retype Stale C", "Retype Stale Serif"]);
+    assert!(!db.loaded_faces().iter().any(|f| f.family == "Retype Stale A"), "A's old bytes are not loaded");
+}
+
+/// A database whose installed files are read in this order: Retype Stale A (Inter's glyphs),
+/// Retype Stale Serif (Source Serif 4's), Retype Stale B (Source Sans 3's) and, with `c`, Retype
+/// Stale C (Inter's again), in a folder `tag` of their own. With it, A's file, and a word of
+/// Source Sans 3's W, Source Serif 4's R and Inter's k outlined as one compound path, split into its
+/// three glyphs.
+fn three_glyph_word(tag: &str, c: bool) -> (FontDb, PathBuf, BezPath, Vec<BezPath>) {
+    use vectorcraft_text::test_fonts::named_copy;
+    use write_fonts::{FontBuilder, types::Tag};
+    let dir = vectorcraft_testkit::temp_dir(tag);
+    let file = |family: &str, inter: bool, after: usize| {
+        let postscript = format!("{}-Regular", family.replace(' ', ""));
+        let data = named_copy(inter, (family, "Regular", "Version 1.000", &postscript)).unwrap();
+        padded_font(dir.join(format!("{postscript}.ttf")), data, after)
+    };
+    let (a, a_len) = file("Retype Stale A", true, 0);
+    let serif_bytes = include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf");
+    let serif = skrifa::FontRef::new(serif_bytes).unwrap();
+    let renamed = named_copy(false, ("Retype Stale Serif", "Regular", "Version 1.000", "RetypeStaleSerif-Regular")).unwrap();
+    let names = skrifa::FontRef::new(&renamed).unwrap();
+    let name = Tag::new(b"name");
+    let mut builder = FontBuilder::new();
+    builder.add_raw(name, names.table_data(skrifa::Tag::new(b"name")).unwrap().as_bytes());
+    for record in serif.table_directory.table_records() {
+        let tag = Tag::new(&record.tag().to_be_bytes());
+        if tag != name {
+            builder.add_raw(tag, serif.table_data(record.tag()).unwrap().as_bytes());
+        }
+    }
+    let (_, serif_len) = padded_font(dir.join("RetypeStaleSerif-Regular.ttf"), builder.build(), a_len);
+    let (_, b_len) = file("Retype Stale B", false, serif_len);
+    if c {
+        file("Retype Stale C", true, b_len);
+    }
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let mut word = glyphs(&db, "W").remove(0);
+    let serif = db.face("Source Serif 4", "Regular").unwrap();
+    let r = Affine::translate((70.0, 100.0)) * Affine::scale(0.03) * db.outline_uncached(&serif, serif.glyph_for('R'));
+    word.extend(r.iter());
+    let inter = db.face("Inter", "Regular").unwrap();
+    let k = Affine::translate((100.0, 100.0)) * Affine::scale(0.03) * db.outline_uncached(&inter, inter.glyph_for('k'));
+    word.extend(k.iter());
+    let mut budget = super::super::MAX_SPLIT_TOTAL_CONTOURS;
+    let groups = super::super::split_groups(&word, &mut budget);
+    assert_eq!(groups.len(), 3);
+    (db, a, word, groups)
+}
+
+/// When a face read before that a split shape needs is found written again as the face that
+/// completes the shape loads, and no other face holds its glyph, no face read before is loaded
+/// for the shape: Source Serif 4's copy, which holds the R, stays unloaded too.
+#[test]
+fn faces_read_before_are_not_loaded_for_a_match_a_changed_file_breaks() {
+    use std::sync::Arc;
+    use vectorcraft_text::test_fonts::named_copy;
+    let (db, a, word, groups) = three_glyph_word("retype-installed-stale-unloaded", false);
+    // As B loads, Source Sans 3's glyphs are written over A's file.
+    super::BEFORE_LOAD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face: &Arc<vectorcraft_text::FontFace>| {
+            if face.family != "Retype Stale B" {
+                return;
+            }
+            let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+            std::fs::write(&a, named_copy(false, ("Retype Stale A", "Regular", "Version 1.000", "RetypeStaleA-Regular")).unwrap()).unwrap();
+            std::fs::File::options().write(true).open(&a).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+            assert_ne!(std::fs::metadata(&a).unwrap().modified().unwrap(), modified, "the file's stamp changed");
+        }));
+    });
+    let found = super::search_for(&db, &[super::Sought::unpainted(&word, &groups)], 0.0, false);
+    super::BEFORE_LOAD.with(|hook| *hook.borrow_mut() = None);
+    let found = found.unwrap();
+    assert_eq!((found.read, found.faces.len()), (3, 0));
+    assert!(unloaded(&db, "Retype Stale A"));
+    assert!(unloaded(&db, "Retype Stale Serif"), "the face read before is not loaded for the broken match");
+}
+
+/// When the file of a face read before that a split shape needs is written again just as it loads,
+/// after the faces loaded with it were checked, neither the face that completes the shape nor any
+/// face read before is loaded: the match does not hold, and the loaded fonts stay as they were.
+#[test]
+fn a_companion_written_again_as_it_loads_leaves_no_face_of_the_match_loaded() {
+    use std::sync::Arc;
+    use vectorcraft_text::test_fonts::named_copy;
+    let (db, a, word, groups) = three_glyph_word("retype-installed-stale-at-load", false);
+    let before: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    let rewrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_rewrote = rewrote.clone();
+    super::BEFORE_LOAD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face: &Arc<vectorcraft_text::FontFace>| {
+            if face.family != "Retype Stale A" || hook_rewrote.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+            std::fs::write(&a, named_copy(false, ("Retype Stale A", "Regular", "Version 1.000", "RetypeStaleA-Regular")).unwrap()).unwrap();
+            std::fs::File::options().write(true).open(&a).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+            assert_ne!(std::fs::metadata(&a).unwrap().modified().unwrap(), modified, "the file's stamp changed");
+        }));
+    });
+    let found = super::search_for(&db, &[super::Sought::unpainted(&word, &groups)], 0.0, false);
+    super::BEFORE_LOAD.with(|hook| *hook.borrow_mut() = None);
+    let found = found.unwrap();
+    assert!(rewrote.load(std::sync::atomic::Ordering::Relaxed), "A went to load with B");
+    assert_eq!((found.read, found.faces.len()), (3, 0));
+    for family in ["Retype Stale A", "Retype Stale Serif", "Retype Stale B"] {
+        assert!(unloaded(&db, family), "{family} is not loaded");
+    }
+    assert_eq!(db.loaded_faces().iter().map(|f| f.id()).collect::<Vec<_>>(), before, "the loaded fonts are unchanged");
+}
+
+/// When another face of the family, style and version of a face read before that a split shape
+/// needs loads after the read, with other glyphs, the shape does not match, and neither the face
+/// that would complete it nor the other face read before it is loaded.
+#[test]
+fn a_companion_loaded_in_place_with_other_glyphs_leaves_no_face_of_the_match_loaded() {
+    use std::sync::Arc;
+    use vectorcraft_text::test_fonts::named_copy;
+    let (db, _, word, groups) = three_glyph_word("retype-installed-shadowed", false);
+    let db = Arc::new(db);
+    let before: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    // Once the search keeps A's face, Source Sans 3's glyphs load under its names (A has Inter's).
+    let shadow = Arc::new(std::sync::Mutex::new(vec![]));
+    let (hook_db, hook_shadow, hook_before) = (db.clone(), shadow.clone(), before.clone());
+    super::ON_KEEP_PARTIAL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face: &Arc<vectorcraft_text::FontFace>| {
+            let mut ids = hook_shadow.lock().unwrap();
+            if face.family == "Retype Stale A" && ids.is_empty() {
+                hook_db.add_font(named_copy(false, ("Retype Stale A", "Regular", "Version 1.000", "RetypeStaleA-Regular")).unwrap());
+                ids.extend(hook_db.loaded_faces().iter().map(|f| f.id()).filter(|id| !hook_before.contains(id)));
+            }
+        }));
+    });
+    let found = super::search_for(&db, &[super::Sought::unpainted(&word, &groups)], 0.0, false);
+    super::ON_KEEP_PARTIAL.with(|hook| *hook.borrow_mut() = None);
+    let found = found.unwrap();
+    let shadow = shadow.lock().unwrap().clone();
+    assert_eq!(shadow.len(), 1, "A's names loaded after A was read");
+    assert_eq!(found.faces.len(), 0);
+    for family in ["Retype Stale Serif", "Retype Stale B"] {
+        assert!(unloaded(&db, family), "{family} is not loaded");
+    }
+    let after: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).filter(|id| !shadow.contains(id)).collect();
+    assert_eq!(after, before, "no other face loaded");
+}
+
+/// When a loaded face stands in for the installed face that completes a split shape, the search
+/// rejects the match if the original file changes before the batch loads. The companions stay unloaded.
+#[test]
+fn a_substituted_face_whose_original_file_changes_leaves_its_companions_unloaded() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use vectorcraft_text::test_fonts::named_copy;
+
+    let names = ("Retype Stale B", "Regular", "Version 1.000", "RetypeStaleB-Regular");
+    let (db, a, word, groups) = three_glyph_word("retype-installed-substitute-stale", false);
+    let db = Arc::new(db);
+    let b = a.with_file_name("RetypeStaleB-Regular.ttf");
+    let before: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    let substitute = Rc::new(Cell::new(None));
+    let (hook_db, hook_substitute) = (db.clone(), substitute.clone());
+    super::ON_KEEP_PARTIAL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face: &Arc<vectorcraft_text::FontFace>| {
+            if face.family != "Retype Stale Serif" || hook_substitute.get().is_some() {
+                return;
+            }
+            assert_eq!(hook_db.add_font(named_copy(false, names).unwrap()), 1);
+            let added = hook_db.loaded_faces().into_iter().find(|f| f.family == names.0).unwrap();
+            hook_substitute.set(Some(added.id()));
+        }));
+    });
+    let rewrote = Rc::new(Cell::new(false));
+    let (hook_rewrote, hook_substitute) = (rewrote.clone(), substitute.clone());
+    super::BEFORE_LOAD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face: &Arc<vectorcraft_text::FontFace>| {
+            if face.family != names.0 || hook_rewrote.replace(true) {
+                return;
+            }
+            assert_eq!(Some(face.id()), hook_substitute.get(), "the batch uses the loaded copy of B");
+            let modified = std::fs::metadata(&b).unwrap().modified().unwrap();
+            std::fs::write(&b, named_copy(false, names).unwrap()).unwrap();
+            std::fs::File::options().write(true).open(&b).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+            assert_ne!(std::fs::metadata(&b).unwrap().modified().unwrap(), modified, "the file's stamp changed");
+        }));
+    });
+    let found = super::search_for(&db, &[super::Sought::unpainted(&word, &groups)], 0.0, false);
+    super::ON_KEEP_PARTIAL.with(|hook| *hook.borrow_mut() = None);
+    super::BEFORE_LOAD.with(|hook| *hook.borrow_mut() = None);
+    let found = found.unwrap();
+    let substitute = substitute.get().expect("B's copy loaded when the search kept Serif");
+    assert!(rewrote.get(), "B's installed file was rewritten when the copy went to load");
+    assert_eq!((found.read, found.faces.len()), (3, 0));
+    for family in ["Retype Stale A", "Retype Stale Serif"] {
+        assert!(unloaded(&db, family), "{family} is not loaded");
+    }
+    let after: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).filter(|&id| id != substitute).collect();
+    assert_eq!(after, before, "no other face loaded");
+}
+
+/// When a loaded face stands in for the face that completes a split shape and a companion's file
+/// is written again as the batch loads, the loaded face is not kept for a later face to complete
+/// the shape with, and no face of the match is loaded.
+#[test]
+fn a_substitute_is_discarded_when_a_stale_companion_breaks_its_match() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use vectorcraft_text::test_fonts::named_copy;
+
+    let names = ("Retype Stale B", "Regular", "Version 1.000", "RetypeStaleB-Regular");
+    let (db, a, word, groups) = three_glyph_word("retype-installed-substitute-stale-companion", true);
+    let db = Arc::new(db);
+    let substitute = Rc::new(Cell::new(None));
+    let kept_b = Rc::new(Cell::new(false));
+    let (hook_db, hook_substitute, hook_kept_b) = (db.clone(), substitute.clone(), kept_b.clone());
+    super::KEPT_PARTIAL.with(|n| n.set(0));
+    super::ON_KEEP_PARTIAL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face: &Arc<vectorcraft_text::FontFace>| {
+            if face.family == names.0 {
+                hook_kept_b.set(true);
+            }
+            if face.family == "Retype Stale Serif" && hook_substitute.get().is_none() {
+                assert_eq!(hook_db.add_font(named_copy(false, names).unwrap()), 1);
+                let added = hook_db.loaded_faces().into_iter().find(|f| f.family == names.0).unwrap();
+                hook_substitute.set(Some(added.id()));
+            }
+        }));
+    });
+    let rewrote = Rc::new(Cell::new(false));
+    let (hook_rewrote, hook_substitute) = (rewrote.clone(), substitute.clone());
+    super::BEFORE_LOAD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face: &Arc<vectorcraft_text::FontFace>| {
+            if face.family != names.0 || hook_rewrote.replace(true) {
+                return;
+            }
+            assert_eq!(Some(face.id()), hook_substitute.get(), "the batch uses the loaded copy of B");
+            let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+            std::fs::write(&a, named_copy(false, ("Retype Stale A", "Regular", "Version 1.000", "RetypeStaleA-Regular")).unwrap()).unwrap();
+            std::fs::File::options().write(true).open(&a).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+            assert_ne!(std::fs::metadata(&a).unwrap().modified().unwrap(), modified, "the file's stamp changed");
+        }));
+    });
+    let found = super::search_for(&db, &[super::Sought::unpainted(&word, &groups)], 0.0, false);
+    super::ON_KEEP_PARTIAL.with(|hook| *hook.borrow_mut() = None);
+    super::BEFORE_LOAD.with(|hook| *hook.borrow_mut() = None);
+    let found = found.unwrap();
+    assert!(rewrote.get(), "A's file changed when the copy of B went to load");
+    assert!(!kept_b.get(), "the search must discard the copy of B after the batch fails");
+    assert_eq!(super::KEPT_PARTIAL.with(Cell::get), 3, "the search keeps A, Serif, and C as partial matches");
+    assert_eq!((found.read, found.faces.len()), (4, 0));
+    for family in ["Retype Stale A", "Retype Stale Serif", "Retype Stale C"] {
+        assert!(unloaded(&db, family), "{family} is not loaded");
+    }
+}
+
+/// Writes the font `data` to `path`, with zeros after it to make the file longer than `after`
+/// bytes, so the search reads it after a file of that length. Returns the path and the length.
+fn padded_font(path: PathBuf, mut data: Vec<u8>, after: usize) -> (PathBuf, usize) {
+    data.resize(data.len().max(after + 1), 0);
+    std::fs::write(&path, &data).unwrap();
+    (path, data.len())
+}
+
+/// When two faces read before both hold the glyph a split shape needs and the file of the one
+/// chosen is written again before it loads, the other completes the shape in the same pass.
+#[test]
+fn a_split_shape_uses_another_earlier_companion_when_the_first_goes_stale() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use vectorcraft_text::test_fonts::named_copy;
+
+    let dir = vectorcraft_testkit::temp_dir("retype-installed-retry-companion");
+    let mut after = 0;
+    for (family, inter) in [("Retry Inter A", true), ("Retry Inter B", true), ("Retry Source", false)] {
+        let postscript = family.replace(' ', "");
+        let data = named_copy(inter, (family, "Regular", "Version 1.000", &postscript)).unwrap();
+        (_, after) = padded_font(dir.join(format!("{postscript}.ttf")), data, after);
+    }
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let mut word = glyphs(&db, "W").remove(0);
+    let inter = db.face("Inter", "Regular").unwrap();
+    let k = Affine::translate((70.0, 100.0)) * Affine::scale(0.03) * db.outline_uncached(&inter, inter.glyph_for('k'));
+    word.extend(k.iter());
+    let mut budget = super::super::MAX_SPLIT_TOTAL_CONTOURS;
+    let groups = super::super::split_groups(&word, &mut budget);
+    assert_eq!(groups.len(), 2);
+
+    let stale = Rc::new(RefCell::new(None));
+    let hook_stale = stale.clone();
+    super::BEFORE_LOAD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face| {
+            if face.family.starts_with("Retry Inter") && hook_stale.borrow().is_none() {
+                let file = std::fs::File::options().write(true).open(face.path().unwrap()).unwrap();
+                file.set_len(file.metadata().unwrap().len() + 1).unwrap();
+                *hook_stale.borrow_mut() = Some(face.family.clone());
+            }
+        }));
+    });
+    let found = super::search_for(&db, &[super::Sought::unpainted(&word, &groups)], 0.0, false);
+    super::BEFORE_LOAD.with(|hook| *hook.borrow_mut() = None);
+    let found = found.unwrap();
+    let stale = stale.borrow();
+    let stale = stale.as_deref().unwrap();
+    let other = if stale == "Retry Inter A" { "Retry Inter B" } else { "Retry Inter A" };
+    assert_eq!(found.read, 3);
+    assert_eq!(found.faces.iter().map(|f| f.family.as_str()).collect::<Vec<_>>(), [other, "Retry Source"]);
+    assert!(!db.loaded_faces().iter().any(|f| f.family == stale));
+}
+
 #[test]
 fn an_installed_face_whose_glyphs_match_is_found_and_loaded() {
     let (db, files) = installed("found", &["Retype Copy A"]);
@@ -107,7 +504,7 @@ fn a_loaded_face_of_the_same_names_counts_only_for_the_shapes_it_matches() {
     let shapes = glyphs(&db, "Rx");
     let refs: Vec<&BezPath> = shapes.iter().collect();
     let keys = keys(&shapes);
-    let loaded = super::load(&db, &read);
+    let loaded = db.read_face_as_loaded(&read).expect("the file is unchanged since the read");
     assert_ne!(loaded.id(), read.id(), "the face loaded first is kept");
     let fit = |ix: &super::super::RetypeIndex, k: usize| !ix.matches(refs[k]).is_empty();
     let index = || super::super::RetypeIndex::build_unloaded(&db, read.clone(), &keys);

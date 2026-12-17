@@ -1631,12 +1631,104 @@ pub(super) fn ask_to_replace_files(
     command: &str,
     params: &Value,
     asked: (ScopeHandle, bool),
-) -> Value {
+) -> Result<Value, String> {
+    replacement_window(app)?;
     let (scope, automated) = asked;
     scope.run(|| {
         file_asks::as_automated(app, automated, |app| dialogs::confirm::ask_replace_files(app, doc, files, allowed, command, params.clone()));
     });
-    json!({ "pending": dialogs::confirm::REPLACE_FILES })
+    Ok(json!({ "pending": dialogs::confirm::REPLACE_FILES }))
+}
+
+/// Pending replacement replies require a window that can retain their continuation.
+pub(super) fn replacement_window(app: &VectorcraftApp) -> Result<(), String> {
+    if app.dialogs().is_some() { Ok(()) } else { Err(tl!("The window is not ready to ask about replacing files. Try again.").to_string()) }
+}
+
+/// How an export of the active document asks before it replaces files that are there: the question
+/// a save or Export As asks, about every file it writes but the one a save panel asked about.
+pub(crate) struct ReplaceAsk {
+    /// Whether to ask about a file.
+    check: Option<fileio::ReplaceCheck>,
+    /// The files the save panel or an earlier OK allowed.
+    allowed: Vec<String>,
+    /// The document's uid and revert count.
+    doc: Option<(u64, u64)>,
+    /// The file-access scope of the request that started the export.
+    scope: ScopeHandle,
+    /// Automation started the export.
+    automated: bool,
+}
+
+impl ReplaceAsk {
+    /// `path` is the file whose replacement the save panel approved, or empty without that approval.
+    pub(crate) fn new(app: &mut VectorcraftApp, path: &str) -> Self {
+        let (exists, mut allowed) = checks_replaced(app);
+        if !path.is_empty() && !allowed.iter().any(|p| p == path) {
+            allowed.push(path.to_string());
+        }
+        let (path, known) = (path.to_string(), allowed.clone());
+        let check =
+            exists.map(|exists| -> fileio::ReplaceCheck { Arc::new(move |p: &str| !replaced_files(Some(&exists), &path, &known, [p]).is_empty()) });
+        let doc = app.session.active().map(|st| (st.uid, st.reverts));
+        Self { check, allowed, doc, scope: ScopeHandle::capture(), automated: app.automation_asked() }
+    }
+
+    /// Files the save panel or an earlier confirmation allowed this export to replace.
+    pub(crate) fn allowed(&self) -> &[String] {
+        &self.allowed
+    }
+
+    /// Whether to ask about a file, for an export that checks its files itself.
+    pub(crate) fn check(&self) -> Option<fileio::ReplaceCheck> {
+        self.check.clone()
+    }
+
+    /// The files among `paths` to ask about.
+    pub(crate) fn files(&self, paths: &[String]) -> Vec<String> {
+        fileio::replaced(self.check.as_ref(), paths.iter().map(String::as_str))
+    }
+
+    /// Runs `export` on the app with the engine's exports checking the files they write
+    /// ([`vectorcraft_engine::Session::replace_check`]).
+    pub(crate) fn checking<T>(&self, app: &mut VectorcraftApp, export: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+        let outer = std::mem::replace(&mut app.session.replace_check, self.check.clone());
+        let r = export(app);
+        app.session.replace_check = outer;
+        r
+    }
+
+    /// The files reply `r` of an engine export says it would replace.
+    pub(crate) fn replaces(r: &Value) -> Vec<String> {
+        r.get("replaces").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    }
+
+    /// Asks whether `files` may be replaced: OK runs `again` on the document, unless it has been
+    /// reverted since, and Cancel writes nothing → `{pending}`.
+    pub(crate) fn ask(self, app: &mut VectorcraftApp, files: &[String], again: dialogs::confirm::Then) -> Result<Value, String> {
+        self.ask_noting(app, files, "", again)
+    }
+
+    /// A replacement question that also explains output already committed by this export.
+    pub(crate) fn ask_noting(self, app: &mut VectorcraftApp, files: &[String], note: &str, again: dialogs::confirm::Then) -> Result<Value, String> {
+        replacement_window(app)?;
+        let Self { allowed, doc, scope, automated, .. } = self;
+        let (uid, reverts) = doc.unwrap_or_default();
+        let again: dialogs::confirm::Then = Box::new(move |app| {
+            if app.session.active().is_some_and(|st| st.reverts != reverts) {
+                app.saves.replace_files_ok.clear();
+                app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+                return Ok(Value::Null);
+            }
+            again(app)
+        });
+        scope.run(|| {
+            file_asks::as_automated(app, automated, |app| {
+                dialogs::confirm::ask_replace_files_noting(app, uid, files, &allowed, note, again);
+            });
+        });
+        Ok(json!({ "pending": dialogs::confirm::REPLACE_FILES }))
+    }
 }
 
 /// The UI command that runs a save in `mode`.
@@ -1819,10 +1911,15 @@ pub(crate) fn report_saved(app: &mut VectorcraftApp, path: &str, r: &Value) {
     show_with_notes(app, saved_status(path, r), notes_of(r));
 }
 
-/// The warnings of a reply `r`, in the reply's order (a save's notes start with what the format
-/// loses).
+/// The warnings of a reply `r`, in the reply's order.
 pub(crate) fn notes_of(r: &Value) -> Vec<String> {
     r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+pub(crate) fn prepend_save_note(reply: &mut Value, note: &str) {
+    let mut warnings = notes_of(reply);
+    warnings.insert(0, note.to_owned());
+    reply["warnings"] = json!(warnings);
 }
 
 /// Show `status`, which names the first of `notes`, in the status bar and keep `notes` for its
@@ -1891,8 +1988,8 @@ fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &Ha
 /// Write a planned save through the services and report it in the status bar.
 /// With Background Save on, the file is encoded and written from a snapshot off the UI thread
 /// ([`background`]): this returns `{path, background: true, status, format, warnings}` at once
-/// (`warnings`: what the format loses, then the save's notes on its params, such as an option the format
-/// doesn't read), and the document takes the file (and counts as saved, as of the snapshot) once it is written.
+/// (`warnings`: any omitted SVG Source draft, what the format loses, and notes on the save's params),
+/// and the document takes the file (and counts as saved, as of the snapshot) once it is written.
 /// A file it writes beside the one at its path that is there already, and that the document's last
 /// save did not write, is asked about before anything is written; `again` (a command and its params)
 /// runs the save again once the question's OK allows it ([`ask_to_replace_files`]).
@@ -1926,8 +2023,12 @@ fn write_plan(
         (Arc::clone(&stamp), stamp)
     };
     let refused = plan.path.clone().unwrap_or_else(|| plan.name.clone());
-    // Refused before writing (#4933): told as a failed write is, in the reason's own words.
-    let job = fileio::save_job(&mut app.session, plan).map_err(|e| {
+    // Refuse invalid requests before applying a draft or writing a snapshot.
+    let (job, draft_note) = (|| {
+        let draft_note = crate::panels::svg_source::flush_for_save(app, |session| plan.validate(session))?;
+        fileio::save_job(&mut app.session, plan).map(|job| (job, draft_note))
+    })()
+    .map_err(|e| {
         let reason = match &e {
             EngineError::BadParams { msg, .. } => msg.clone(),
             e => e.to_string(),
@@ -1936,7 +2037,8 @@ fn write_plan(
         e.to_string()
     })?;
     let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
-    let (format, warnings) = (job.plan().format.id, job.known_warnings());
+    let format = job.plan().format.id;
+    let warnings: Vec<_> = draft_note.into_iter().map(str::to_owned).chain(job.known_warnings()).collect();
     // Only writes to a file can be played again. Fixed destinations keep the resolved format and
     // options. An in-place Save plays with the active document's own file, format and options.
     let recorded = if let Some(path) = target.as_deref().filter(|_| !is_web(app)) {
@@ -2081,7 +2183,7 @@ fn write_plan(
             return r;
         }
         // Not written: the document keeps its file, format and modified state, and the user is told.
-        let r = r.inspect_err(|e| {
+        let mut r = r.inspect_err(|e| {
             if !by_control {
                 report_write_error(app, false, &failed, e);
             }
@@ -2102,10 +2204,13 @@ fn write_plan(
         // Nothing written either: asked first.
         if let Some(files) = r.get("replaces").and_then(Value::as_array) {
             let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            return Ok(ask_to_replace_files(app, uid, &files, &allowed, again.0, &again.1, (asked_scope, by_control)));
+            return ask_to_replace_files(app, uid, &files, &allowed, again.0, &again.1, (asked_scope, by_control));
         }
         // The document may have closed meanwhile: the file is written all the same.
         done.complete(&mut app.session, uid);
+        if let Some(note) = draft_note {
+            prepend_save_note(&mut r, note);
+        }
         let path = r["path"].as_str().unwrap_or_default().to_string();
         if retargets {
             note_recent(app, &path);

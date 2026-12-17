@@ -2,18 +2,21 @@ use crate::{
     VectorcraftApp,
     file_asks::{self, Owner},
 };
+use craft::behavior::{ColumnKey, ColumnWidth, keyed};
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Politeness, Show as _};
+use craft::ui::contract::{Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::layout_components::Stack;
+use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
+use craft::ui::table::Table;
 use craft::ui::text::TextField;
-#[cfg(test)]
-use vectorcraft_engine::font_export::Letters;
 use vectorcraft_engine::font_export::{
-    Features, GlyphMetrics, KEY, MAX_KERNING_PAIRS, Style, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards,
-    glyph_coverage, kerning_pairs,
+    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, GlyphMetrics, KEY, Letters, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, collect_for_metric_defaults,
+    collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv,
+    validate_png_sample,
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, specimen};
 
@@ -48,6 +51,8 @@ pub(crate) struct Studio {
     error: String,
     #[serde(skip)]
     preview: Option<Vec<std::sync::Arc<egui::ColorImage>>>,
+    #[serde(skip)]
+    spacing: Option<Vec<vectorcraft_engine::font_export::SpacingGlyph>>,
     #[serde(skip)]
     mapped: String,
     #[serde(skip)]
@@ -255,13 +260,30 @@ impl Studio {
         Ok(())
     }
 
+    fn perform_action(&mut self, app: &mut VectorcraftApp, action: &str) {
+        self.error.clear();
+        self.suggestion = None;
+        if action == "pdf" {
+            self.specimen_sizes = None;
+        }
+        if action == "import" {
+            app.ui.font_import_error = self.build(app, action).err();
+            return;
+        }
+        let result = if action == "settings" { self.store(&mut app.session) } else { self.build(app, action) };
+        if let Err(error) = result {
+            self.error = error;
+        }
+    }
+
     fn set_custom_metrics(&mut self, doc: &vectorcraft_doc::Document) -> Result<(), String> {
         let mut chars = self.metric_character.chars();
         let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
         if self.features.glyph_metrics.contains_key(&ch) {
             return Err("Metrics already set for this character. Edit or reset them below.".into());
         }
-        let glyphs = collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
+        let glyphs =
+            collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features, ch)?;
         let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
         if outline.is_empty() {
             return Err("Draw the glyph before setting custom metrics.".into());
@@ -278,6 +300,22 @@ impl Studio {
         if app.session.tool_editing() {
             return Err("Finish the current tool edit before working with the font.".into());
         }
+        if ext == "csv" && app.files_host().files().browser_saves() {
+            let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
+            app.ui.font_import_error = None;
+            // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
+            file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Document, |app, picked| {
+                let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
+                if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
+                    app.ui.font_import_error = Some(error.clone());
+                }
+                Err(error)
+            });
+            return Ok(());
+        }
+        if ext == "png" {
+            validate_png_sample(&self.sample)?;
+        }
         if ext == "import" {
             let characters = self.import_characters.clone();
             if characters.is_empty() || characters.chars().take(257).count() > 256 {
@@ -286,7 +324,7 @@ impl Studio {
             if !file_asks::can(app, PickKind::Open) {
                 return Err("No file picker is available.".into());
             }
-            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf"]);
+            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
             let pending = file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
                 let result = import_picked_font(app, &characters, picked);
                 if let Err(error) = &result
@@ -316,6 +354,7 @@ impl Studio {
             if pairs != self.pairs {
                 self.pairs = pairs.to_owned();
                 self.preview = None;
+                self.spacing = None;
                 self.checked_format = None;
             }
             return Ok(());
@@ -331,6 +370,7 @@ impl Studio {
             if pairs != self.pairs {
                 self.pairs = pairs.to_owned();
                 self.preview = None;
+                self.spacing = None;
                 self.checked_format = None;
             }
             return Ok(());
@@ -340,11 +380,14 @@ impl Studio {
         self.features.apply(&mut letters)?;
         vectorcraft_engine::font_export::validate(&letters, &self.family, &self.pairs)?;
         self.mapped = letters.keys().take(80).collect();
-        if ext.is_empty() {
+        if ext.is_empty() || ext == "spacing" {
             let bytes = export(&letters, &self.family, &self.pairs, "ttf")?;
             let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
             let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, &letters, &self.features)?;
             let width = image.width() as usize;
+            if ext == "spacing" {
+                self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, sample, &letters, &self.features)?);
+            }
             self.preview =
                 Some(image.data().chunks(width * 180 * 4).map(|row| egui::ColorImage::from_rgba_premultiplied([width, 180], row).into()).collect());
             return Ok(());
@@ -354,12 +397,17 @@ impl Studio {
             self.checked_format = Some("TTF");
             return Ok(());
         }
+        self.save_font(app, ext, &letters)
+    }
+
+    fn save_font(&self, app: &mut VectorcraftApp, ext: &str, letters: &Letters) -> Result<(), String> {
         letters.check_format(ext)?;
-        let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
         let request = if ext == "png" {
             PickRequest::save("font proof").file_name("font-proof.png").filter("PNG Image", &["png"])
         } else if ext == "pdf" {
             PickRequest::save("font specimen").file_name(format!("{}-specimen.pdf", self.family.trim())).filter("PDF", &["pdf"])
+        } else if ext == "csv" {
+            spacing_csv_request()
         } else {
             let style = self.features.style.label().replace(' ', "");
             PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
@@ -367,15 +415,16 @@ impl Studio {
         if app.files_host().files().browser_saves() {
             let mut specimen_sizes = None;
             let bytes = if ext == "png" {
-                let bytes = export(&letters, &self.family, &self.pairs, "ttf")?;
-                let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, &letters, &self.features)?;
+                let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
+                let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
+                let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
                 image.encode_png().map_err(|e| e.to_string())?
             } else if ext == "pdf" {
-                let pdf = specimen(&letters, &self.family, &self.pairs, &self.sample, &self.features, None)?;
+                let pdf = specimen(letters, &self.family, &self.pairs, &self.sample, &self.features, None)?;
                 specimen_sizes = Some(pdf.sizes);
                 pdf.bytes
             } else {
-                export(&letters, &self.family, &self.pairs, ext)?
+                export(letters, &self.family, &self.pairs, ext)?
             };
             let uid = self.uid;
             file_asks::save(app, request, bytes, Owner::Document, move |app, picked| {
@@ -391,8 +440,9 @@ impl Studio {
             params["autoSpace"] = self.auto_space.into();
             params["margin"] = self.margin.into();
             params["features"] = serde_json::to_value(&self.features).map_err(|e| e.to_string())?;
-            if matches!(ext, "png" | "pdf") {
-                params["sample"] = self.sample.clone().into();
+            if matches!(ext, "png" | "pdf" | "csv") {
+                let sample = if ext == "csv" && self.sample.is_empty() { &self.mapped } else { &self.sample };
+                params["sample"] = sample.clone().into();
             }
             let command = if ext == "pdf" {
                 params.as_object_mut().map(|params| params.remove("format"));
@@ -410,6 +460,9 @@ impl Studio {
                 |_| false,
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 move |app, path| {
+                    if app.session.tool_editing() {
+                        return Err("Finish the current tool edit before working with the font.".into());
+                    }
                     if app.session.active().map(|st| (st.uid, st.revision)) != document {
                         return Err("The document changed. Export the font again.".into());
                     }
@@ -451,6 +504,10 @@ fn specimen_size_notice(lang: crate::i18n::Lang, used: &[f64]) -> Option<String>
     let sizes = list(used)?;
     let skipped = list(&skipped)?;
     Some(tr("The specimen uses {sizes} pt. {skipped} pt did not fit the sample.").replace("{sizes}", &sizes).replace("{skipped}", &skipped))
+}
+
+fn spacing_csv_request() -> PickRequest {
+    PickRequest::save("font spacing proof").file_name("font-spacing.csv").suggested_extension("csv").filter("CSV", &["csv"])
 }
 
 fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked) -> Result<serde_json::Value, String> {
@@ -512,20 +569,23 @@ fn coverage_ui(
             }
         }
         if !missing.is_empty() {
-            let can_add = studio.sequence.is_empty();
-            if !can_add {
-                ui.label(tr("Add artboards from coverage when glyphs are mapped by artboard name."));
+            let by_name = studio.sequence.is_empty() && require_saved_artboard_name_mapping(doc).is_ok();
+            let at_capacity = glyphs.len() >= MAX_MAPPED_GLYPHS;
+            let unavailable = if !by_name {
+                Some(ARTBOARD_NAME_MAPPING_GUIDANCE)
+            } else if at_capacity {
+                Some("The font already has the maximum number of mapped glyphs.")
+            } else {
+                None
+            };
+            if let Some(reason) = unavailable {
+                Notice::new(Tone::Neutral, tr(reason)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
             ui.push_id("missing-glyphs", |ui| {
                 let page = glyph_page(ui, missing.len(), &mut studio.missing_page, ui_language);
                 ui.horizontal_wrapped(|ui| {
                     for &ch in &missing[page] {
-                        if ui
-                            .push_id(ch, |ui| ui.add_enabled(can_add, egui::Button::new(glyph_label(ch))))
-                            .inner
-                            .on_hover_text(tr("Add glyph artboard"))
-                            .clicked()
-                        {
+                        if glyph_button(ui, ch, tr("Add glyph artboard"), unavailable.is_none()).clicked() {
                             add = Some(ch);
                             coverage_input.request_focus();
                         }
@@ -543,8 +603,7 @@ fn coverage_ui(
             let page = glyph_page(ui, matching.len(), &mut studio.coverage_page, ui_language);
             ui.horizontal_wrapped(|ui| {
                 for &(ch, index) in &matching[page] {
-                    let label = glyph_label(ch);
-                    if ui.button(label).on_hover_text(tr("Go to glyph artboard")).clicked() {
+                    if glyph_button(ui, ch, tr("Go to glyph artboard"), true).clicked() {
                         jump = Some(index);
                     }
                 }
@@ -576,6 +635,26 @@ fn glyph_page(ui: &mut egui::Ui, count: usize, page: &mut usize, lang: crate::i1
 
 fn glyph_label(ch: char) -> String {
     format!("{ch}  U+{:04X}", u32::from(ch))
+}
+
+fn glyph_button(ui: &mut egui::Ui, ch: char, action: &str, enabled: bool) -> egui::Response {
+    let label = glyph_label(ch);
+    let id = ui.make_persistent_id(ch);
+    // Allocate directly in the wrapping row so the whole button moves to the next line.
+    let response = ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+        let style: egui::widget_style::ButtonStyle = ui.widget_style(id, &Default::default());
+        let button = egui::WidgetAtom::new(&label).id(id).sense(egui::Sense::click());
+        let response = style.atom_layout.apply(button).show(ui).response;
+        if let Some(cursor) = ui.visuals().interact_cursor
+            && response.hovered()
+        {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+        response
+    });
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(format!("{label} {action}")));
+    response.on_hover_text(action)
 }
 
 fn matches_glyph(ch: char, filter: &str) -> bool {
@@ -647,113 +726,6 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     changed
 }
 
-fn glyph_artboard_obstacles(doc: &vectorcraft_doc::Document) -> Vec<craft_geom::Rect> {
-    let mut obstacles: Vec<_> = doc.artboards.iter().map(|board| board.rect).collect();
-    let symbols = doc.symbol_boxes();
-    let mut nodes: Vec<_> = doc.layers.iter().collect();
-    while let Some(node) = nodes.pop() {
-        if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
-            continue;
-        }
-        if matches!(node.kind, vectorcraft_doc::NodeKind::Group { .. } | vectorcraft_doc::NodeKind::Layer { .. }) {
-            nodes.extend(node.drawn_children());
-        } else if let Some(bounds) = node.geometric_bounds_with(&symbols).filter(craft_geom::Rect::is_finite) {
-            // A line can have a zero-area geometric box and still supply artwork to the glyph.
-            let bounds = if bounds.is_zero_area() { bounds.inflate(0.01, 0.01) } else { bounds };
-            if !doc.artboards.iter().any(|board| board.rect.intersect(bounds) == bounds) {
-                obstacles.push(bounds);
-            }
-        }
-    }
-    obstacles
-}
-
-fn glyph_artboard_clear(rect: craft_geom::Rect, obstacles: &[craft_geom::Rect]) -> bool {
-    [rect.x0, rect.y0, rect.x1, rect.y1].into_iter().all(|edge| edge.abs() <= vectorcraft_doc::MAX_COORD)
-        && obstacles.iter().all(|obstacle| obstacle.intersect(rect).area() <= 0.)
-}
-
-fn glyph_artboard_room(doc: &vectorcraft_doc::Document, mut obstacles: Vec<craft_geom::Rect>, width: f64, height: f64) -> Option<craft_geom::Rect> {
-    use craft_geom::Rect;
-    use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, MAX_COORD};
-
-    let pasteboard = if doc.artboards.is_empty() { obstacles.iter().copied().reduce(|a, b| a.union(b)) } else { None };
-    let mut nearby = doc.artboards.iter().map(|board| board.rect).chain(pasteboard);
-    let beside = nearby.find_map(|r| {
-        ArtboardSide::ALL.into_iter().find_map(|side| {
-            let (x, y) = match side {
-                ArtboardSide::Bottom => (r.x0, r.y1 + ARTBOARD_GAP),
-                ArtboardSide::Left => (r.x0 - width - ARTBOARD_GAP, r.y0),
-                ArtboardSide::Top => (r.x0, r.y0 - height - ARTBOARD_GAP),
-                ArtboardSide::Right => (r.x1 + ARTBOARD_GAP, r.y0),
-            };
-            let rect = Rect::new(x, y, x + width, y + height);
-            glyph_artboard_clear(rect, &obstacles).then_some(rect)
-        })
-    });
-    if beside.is_some() {
-        return beside;
-    }
-
-    // A fitting rectangle can slide right to the canvas edge or the left edge of an obstacle.
-    // At each such x, find the first vertical gap between the horizontally overlapping obstacles.
-    let right = MAX_COORD - width;
-    obstacles.sort_unstable_by(|a, b| a.y0.total_cmp(&b.y0));
-    let edges = std::iter::once(right).chain(obstacles.iter().map(|obstacle| obstacle.x0 - width));
-    for x in edges.filter(|x| (-MAX_COORD..=right).contains(x)) {
-        let mut y = -MAX_COORD;
-        for obstacle in obstacles.iter().filter(|obstacle| x < obstacle.x1 && obstacle.x0 < x + width) {
-            if y + height <= obstacle.y0 {
-                break;
-            }
-            y = y.max(obstacle.y1);
-        }
-        let rect = Rect::new(x, y, x + width, y + height);
-        if glyph_artboard_clear(rect, &obstacles) {
-            return Some(rect);
-        }
-    }
-    None
-}
-
-fn glyph_artboard_parameters(doc: &vectorcraft_doc::Document, ch: char) -> Result<serde_json::Value, String> {
-    use craft_geom::Rect;
-    use vectorcraft_doc::ARTBOARD_GAP;
-
-    let name = format!("U+{:04X}", u32::from(ch));
-    let (proposed, width, height) = if let Some(right) = doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max) {
-        let index = glyph_artboards(doc, "").ok().and_then(|mapped| mapped.first().map(|&(_, index)| index)).unwrap_or(0);
-        let bounds = doc.artboards[index].rect;
-        let (width, height) = (bounds.width(), bounds.height());
-        let x = right + ARTBOARD_GAP;
-        (Rect::new(x, bounds.y0, x + width, bounds.y1), width, height)
-    } else {
-        let bounds = doc.default_new_artboard_rect();
-        (bounds, bounds.width(), bounds.height())
-    };
-    let obstacles = glyph_artboard_obstacles(doc);
-    let room = if glyph_artboard_clear(proposed, &obstacles) {
-        proposed
-    } else {
-        glyph_artboard_room(doc, obstacles, width, height).ok_or("No room on the canvas for this glyph artboard.")?
-    };
-    Ok(serde_json::json!({"name": name, "x": room.x0, "y": room.y0, "width": width, "height": height}))
-}
-
-fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char) -> Result<serde_json::Value, String> {
-    let uid = app.session.active().ok_or("Open a document first.")?.uid;
-    let document_changed = "The active document changed. Add the glyph artboard again.";
-    // Finish tool work and keep typing before reading the artwork bounds.
-    app.wait_for_tool_edit("artboard.new");
-    if app.session.active().is_none_or(|state| state.uid != uid) {
-        return Err(document_changed.into());
-    }
-    app.keep_typing()?;
-    let state = app.session.active().filter(|state| state.uid == uid).ok_or(document_changed)?;
-    let params = glyph_artboard_parameters(&state.doc, ch)?;
-    app.run("artboard.new", params)
-}
-
 pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
@@ -769,6 +741,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             && app.session.documents().iter().any(|doc| doc.uid == uid)
         {
             s.preview = None;
+            s.spacing = None;
             app.ui.font_drafts.insert(uid, s);
         }
         s = uid.and_then(|uid| app.ui.font_drafts.remove(&uid)).unwrap_or_default();
@@ -784,6 +757,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     {
         s.revision = st.revision;
         s.preview = None;
+        s.spacing = None;
         s.mapped.clear();
         s.checked_format = None;
         s.specimen_sizes = None;
@@ -808,7 +782,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let label = tr("Characters to import");
                 ui.label(label);
                 TextField::new(label, Bind::bound(&mut s.import_characters)).show(ui);
-                if Button::new(tr("Choose TTF or OTF")).show(ui).clicked() {
+                if Button::new(tr("Choose TTF, OTF, or WOFF")).show(ui).clicked() {
                     action = Some("import");
                 }
             });
@@ -817,6 +791,51 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
             let Some(st) = st else { return };
             let mut changed = false;
+            ui.collapsing(tr("Font metadata"), |ui| {
+                let metadata = &mut s.features.metadata;
+                for (caption, value) in [
+                    ("Version (for example 1.025)", &mut metadata.version),
+                    ("Designer", &mut metadata.designer),
+                    ("Designer website", &mut metadata.designer_url),
+                    ("Manufacturer", &mut metadata.manufacturer),
+                    ("Manufacturer website", &mut metadata.vendor_url),
+                    ("Trademark", &mut metadata.trademark),
+                    ("License website", &mut metadata.license_url),
+                ] {
+                    let label = ui.label(tr(caption));
+                    let response = ui.text_edit_singleline(value).labelled_by(label.id);
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    changed |= response.changed();
+                }
+                for (caption, value) in
+                    [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
+                {
+                    let label = ui.label(tr(caption));
+                    let response = ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id);
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    changed |= response.changed();
+                }
+            });
+            ui.collapsing(tr("Glyph components and anchors"), |ui| {
+                for (caption, value) in [
+                    ("Components (Á=A+´@300:720)", &mut s.features.components),
+                    ("Base anchors (A=top:300:700)", &mut s.features.base_anchors),
+                    ("Mark anchors (choose top or bottom)", &mut s.features.mark_anchors),
+                ] {
+                    let label = ui.label(tr(caption));
+                    let response = ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id);
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    changed |= response.changed();
+                }
+                ui.label(tr("Use @anchor to align a mark to the first component's matching base anchor."));
+                ui.label(tr("Composed glyphs use the first component's advance and metrics."));
+            });
             for (caption, field) in [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs)] {
                 ui.horizontal(|ui| {
                     let label = ui.label(tr(caption));
@@ -838,6 +857,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     s.features.style = style;
                     if matches!(style, Style::Regular | Style::Bold) {
                         s.features.italic_angle = 0;
+                    } else {
+                        s.features.slant_axis = false;
                     }
                     changed = true;
                 }
@@ -932,7 +953,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
             ui.collapsing(tr("Glyph metrics"), |ui| {
                 let label = ui.label(tr("Character for custom metrics"));
-                ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
+                let character = ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
                 if ui.button(tr("Set custom metrics")).clicked() {
                     match s.set_custom_metrics(&st.doc) {
                         Ok(()) => changed = true,
@@ -942,21 +963,40 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let mut remove = None;
                 egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
                     for (ch, metrics) in &mut s.features.glyph_metrics {
-                        ui.horizontal(|ui| {
-                            ui.label(ch.to_string());
-                            let advance = ui.label(format!("{} {ch}", tr("Advance")));
-                            changed |= ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id).changed();
-                            let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
-                            changed |=
-                                ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id).changed();
-                            if ui.button(format!("{} {ch}", tr("Reset metrics"))).clicked() {
-                                remove = Some(*ch);
-                            }
+                        ui.push_id(*ch, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(ch.to_string());
+                                let advance = ui.label(format!("{} {ch}", tr("Advance")));
+                                let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
+                                if advance.gained_focus() {
+                                    advance.scroll_to_me(None);
+                                }
+                                changed |= advance.changed();
+
+                                let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
+                                let bearing = ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id);
+                                if bearing.gained_focus() {
+                                    bearing.scroll_to_me(None);
+                                }
+                                changed |= bearing.changed();
+
+                                let reset = ui.button(format!("{} {ch}", tr("Reset metrics")));
+                                if reset.gained_focus() {
+                                    reset.scroll_to_me(None);
+                                }
+                                if reset.clicked() {
+                                    remove = Some((*ch, reset.has_focus()));
+                                }
+                            });
                         });
                     }
                 });
-                if let Some(ch) = remove {
+                if let Some((ch, had_focus)) = remove {
                     s.features.glyph_metrics.remove(&ch);
+                    if had_focus {
+                        character.request_focus();
+                        character.scroll_to_me(None);
+                    }
                     changed = true;
                 }
             });
@@ -1035,6 +1075,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             if changed {
                 s.suggestion = None;
                 s.preview = None;
+                s.spacing = None;
                 s.error.clear();
                 s.mapped.clear();
                 s.checked_format = None;
@@ -1046,6 +1087,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 }
                 if ui.button(tr("Preview")).clicked() {
                     action = Some("");
+                }
+                if ui.button(tr("Spacing proof")).clicked() {
+                    action = Some("spacing");
                 }
                 if ui.button(tr("Validate TTF")).clicked() {
                     action = Some("validate");
@@ -1085,6 +1129,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     ui.add(egui::Image::new((texture.id(), egui::vec2(420., 90.))).alt_text(alt));
                 }
             }
+            if let Some(rows) = &s.spacing {
+                Notice::new(Tone::Good, tr("Spacing proof ready.")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                show_spacing_table(ui, rows, lang);
+                if ui.button(tr("Save spacing CSV")).clicked() {
+                    action = Some("csv");
+                }
+            }
             if let Some((added, missing, full)) = &s.suggestion {
                 let status = if *full {
                     tr("The list contains the maximum of 10,920 kerning pairs.")
@@ -1113,10 +1164,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         s.error.clear();
     }
     if let Some(ch) = add {
-        match add_glyph_artboard(app, ch) {
-            Ok(value) => {
-                jump = value["index"].as_u64().and_then(|i| usize::try_from(i).ok());
-            }
+        match add_glyph_artboard(app, ch, s.auto_space) {
+            Ok(index) => jump = Some(index),
             Err(error) => s.error = error,
         }
     }
@@ -1130,17 +1179,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
     }
     if let Some(ext) = action {
-        s.error.clear();
-        s.suggestion = None;
-        if ext == "pdf" {
-            s.specimen_sizes = None;
-        }
-        if ext == "import" {
-            app.ui.font_import_error = s.build(app, ext).err();
-        } else if let Err(e) = if ext == "settings" { s.store(&mut app.session) } else { s.build(app, ext) } {
-            s.error = e;
-            s.preview = None;
-        }
+        s.perform_action(app, ext);
     }
     if !open {
         app.ui.font_import_error = None;
@@ -1149,37 +1188,485 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     app.ui.font_studio = Some(s);
 }
 
+fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char, auto_space: bool) -> Result<usize, String> {
+    let uid = app.session.active().ok_or("Open a document first.")?.uid;
+    let document_changed = "The active document changed. Add the glyph artboard again.";
+    // Finish tool work and keep typing before reading the artwork bounds.
+    app.wait_for_tool_edit("document.addGlyphArtboard");
+    if app.session.active().is_none_or(|state| state.uid != uid) {
+        return Err(document_changed.into());
+    }
+    app.keep_typing()?;
+    app.session.active().filter(|state| state.uid == uid).ok_or(document_changed)?;
+    let value = app.run("document.addGlyphArtboard", serde_json::json!({"character": ch, "autoSpace": auto_space}))?;
+    value["index"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| "Missing glyph artboard index.".into())
+}
+
+fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export::SpacingGlyph], lang: crate::i18n::Lang) {
+    let tr = |text| crate::i18n::tr(lang, text);
+    let headings = [
+        ("line", "Line", "Line"),
+        ("text", "Text", "Sample text"),
+        ("gid", "Glyph", "Glyph ID"),
+        ("origin", "Origin", "Draw origin"),
+        ("advance", "Advance", "Original advance"),
+        ("shaped", "Shaped", "Shaped advance"),
+        ("gap", "Before", "Gap before"),
+        ("left", "Left", "Left bearing"),
+        ("right", "Right", "Right bearing"),
+    ];
+    let columns = headings.map(|(key, label, tip)| ColumnSpec::new(ColumnKey::new(key), tr(label), ColumnWidth::fill(1.0)).tip(tr(tip)));
+    let keys: Vec<_> = (0..rows.len()).collect();
+    ui.label(tr("Monochrome bearings use TrueType metrics and can differ from visible margins. Color bearings use visible layer bounds."));
+    if rows.iter().any(|row| row.estimated_bearings) {
+        ui.label(tr("A tilde marks an estimated color bearing."));
+    }
+    ui.allocate_ui(egui::vec2(ui.available_width(), 180.), |ui| {
+        Stack::new().fill().scroll(Scroll::horizontal()).show(ui, |ui, _| {
+            ui.set_min_width(720.);
+            Table::<usize>::new(tr("Spacing in font units"), columns.to_vec())
+                .id(ui.scope_id().with("font-spacing-proof"))
+                .max_rows(7)
+                .select(SelectMode::Single)
+                .show_items(ui, &keyed(&keys, |key| *key), &mut |key, cells| {
+                    let row = &rows[*key];
+                    let estimate = if row.estimated_bearings { "~" } else { "" };
+                    let values = [
+                        row.line.to_string(),
+                        row.text.clone(),
+                        row.glyph_id.to_string(),
+                        row.origin.to_string(),
+                        row.advance.to_string(),
+                        row.shaped_advance.to_string(),
+                        row.gap_before.to_string(),
+                        format!("{estimate}{}", row.left_bearing),
+                        format!("{estimate}{}", row.right_bearing),
+                    ];
+                    let label = format!("{} {}", tr("Glyph"), row.glyph_id);
+                    let mut entry = ListRow::new(label).cells(cells.cells());
+                    for ((key, _, _), value) in headings.into_iter().zip(values) {
+                        let column = ColumnKey::new(key);
+                        entry = entry.cell(column.clone(), value.clone()).cell_tip(column, value);
+                    }
+                    entry
+                });
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
-    use vectorcraft_doc::{Appearance, Document, Node};
+    use vectorcraft_doc::{Appearance, Artboard, Document, Node};
     use vectorcraft_engine::font_export::collect;
+    fn app_with_artboards(rects: &[Rect]) -> VectorcraftApp {
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "A".into();
+        for (index, &rect) in rects.iter().enumerate() {
+            let mut board = doc.artboards[0].clone();
+            board.name = format!("Reference {}", index + 1);
+            board.id = doc.next_artboard_id();
+            board.rect = rect;
+            doc.artboards.push(board);
+        }
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        VectorcraftApp::new(session, Default::default())
+    }
 
     #[test]
-    fn glyph_artboard_uses_a_gap_narrower_than_regular_spacing() {
-        use vectorcraft_doc::{Artboard, MAX_COORD};
+    fn missing_glyph_artboard_fits_in_a_narrow_strip() -> Result<(), String> {
+        let limit = vectorcraft_doc::MAX_COORD;
+        let mut app = app_with_artboards(&[
+            Rect::new(-limit, -limit, -144., -144.),
+            Rect::new(144., -limit, limit, -144.),
+            Rect::new(-limit, 144., -144., limit),
+            Rect::new(144., 144., limit, limit),
+        ]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.artboards[0].rect = Rect::new(-900., -900., -625., -625.);
+        // The first fallback candidate starts at the left end of the horizontal strip.
+        let pasteboard_art = Rect::new(-limit + 80., -20., -limit + 120., 20.);
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(pasteboard_art), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let index = add_glyph_artboard(&mut app, 'B', false)?;
+        let doc = &app.session.active().ok_or("Missing document")?.doc;
+        let boards = &doc.artboards;
+        let board = &boards[index];
+        assert_eq!(board.name, "U+0042");
+        assert_eq!(board.rect.size(), boards[0].rect.size());
+        assert!(boards[..index].iter().all(|existing| existing.rect.intersect(board.rect).area() <= 0.));
+        assert!(collect(doc, "", 800)?[&'B'].0.is_empty(), "the new glyph captured pasteboard artwork");
+        assert!(!board.rect.contains(pasteboard_art.center()));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_glyph_artboard_prefers_the_existing_layout_gap() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        add_glyph_artboard(&mut app, 'B', false)?;
+        let boards = &app.session.active().ok_or("Missing document")?.doc.artboards;
+        assert_eq!(boards[1].rect.x0 - boards[0].rect.x1, vectorcraft_doc::ARTBOARD_GAP);
+
+        let limit = vectorcraft_doc::MAX_COORD;
+        let mut app = app_with_artboards(&[Rect::new(limit - 300., 0., limit, 300.)]);
+        let index = add_glyph_artboard(&mut app, 'B', false)?;
+        let boards = &app.session.active().ok_or("Missing document")?.doc.artboards;
+        let rect = boards[index].rect;
+        let source = boards[0].rect;
+        let gaps = [rect.x0 - source.x1, source.x0 - rect.x1, rect.y0 - source.y1, source.y0 - rect.y1];
+        assert!(gaps.contains(&vectorcraft_doc::ARTBOARD_GAP));
+        assert!(boards[..index].iter().all(|existing| existing.rect.intersect(rect).area() <= 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_glyph_artboard_reports_a_full_canvas() -> Result<(), String> {
+        let limit = vectorcraft_doc::MAX_COORD;
+        let mut app = app_with_artboards(&[
+            Rect::new(-limit, -limit, -144., -144.),
+            Rect::new(144., -limit, limit, -144.),
+            Rect::new(-limit, 144., -144., limit),
+            Rect::new(144., 144., limit, limit),
+        ]);
+        let before = {
+            let state = app.session.active_mut().ok_or("Missing document")?;
+            let doc = std::sync::Arc::make_mut(&mut state.doc);
+            doc.artboards[0].rect = Rect::new(-900., -900., -600., -600.);
+            doc.artboards.clone()
+        };
+        assert_eq!(
+            add_glyph_artboard(&mut app, 'B', false).as_ref().map_err(String::as_str),
+            Err("There is no room on the canvas for the glyph artboard.")
+        );
+        assert_eq!(app.session.active().ok_or("Missing document")?.doc.artboards, before);
+        Ok(())
+    }
+
+    #[test]
+    fn spacing_proof_survives_a_failed_export() -> Result<(), String> {
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.artboards[1].name = "B".into();
+        let layer = doc.layers[0].id;
+        for left in [20., 320.] {
+            let shape = shapes::rectangle(Rect::new(left, 50., left + 210., 200.));
+            let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+            doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        }
+        let mut studio = Studio {
+            family: "Proof".into(),
+            sample: "A".into(),
+            features: Features { weight_masters: "A=B".into(), ..Default::default() },
+            ..Default::default()
+        };
+        studio.perform_action(&mut app, "spacing");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
+        assert!(studio.preview.is_some());
+        studio.perform_action(&mut app, "otf");
+        assert_eq!(studio.error, "Choose TTF, WOFF or WOFF2 for variable fonts.");
+        assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
+        assert!(studio.preview.is_some());
+
+        studio.perform_action(&mut app, "validate");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert!(studio.spacing.is_some());
+        assert!(studio.preview.is_some());
+
+        studio.kern_left = "A".into();
+        studio.kern_right = "A".into();
+        studio.kern_delta = -20;
+        studio.perform_action(&mut app, "kern-group");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(studio.pairs, "AA -20");
+        assert!(studio.spacing.is_none() && studio.preview.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn png_proof_checks_the_sample_before_asking_for_a_file() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mut studio = Studio { family: "Proof".into(), sample: "A\n".repeat(21), ..Default::default() };
+        studio.perform_action(&mut app, "png");
+        assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
+        assert!(picker.requests().is_empty());
+
+        studio.sample = format!("A\n{}", "é".repeat(81));
+        studio.perform_action(&mut app, "png");
+        assert!(!studio.error.is_empty());
+        assert!(picker.requests().is_empty());
+
+        studio.sample = format!("{}{}", "A\r\n".repeat(19), "é".repeat(80));
+        studio.perform_action(&mut app, "png");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
+        picker.cancel();
+        file_asks::poll(&mut app);
+        assert!(picker.written().is_empty());
+
+        studio.sample = "A".repeat(81);
+        studio.perform_action(&mut app, "png");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn browser_csv_saves_the_displayed_rows() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        let shape = shapes::rectangle(Rect::new(20., 50., 230., 200.));
+        let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        let mut studio = Studio { family: "Proof".into(), sample: "A".into(), ..Default::default() };
+        studio.build(&mut app, "spacing")?;
+        let expected = vectorcraft_engine::font_export::spacing_csv(studio.spacing.as_deref().ok_or("Missing spacing rows")?);
+        // A different sample would produce different bytes if this action rebuilt the proof.
+        studio.sample = "AA".into();
+        studio.build(&mut app, "csv")?;
+        picker.answer_saved("spacing.csv", None);
+        file_asks::poll(&mut app);
+        assert_eq!(picker.file("spacing.csv"), Some(expected));
+
+        // With the status bar hidden, the open panel still shows the failure.
+        app.ui.status_bar = false;
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        studio.build(&mut app, "csv")?;
+        picker.fail("Could not save spacing.csv");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, "Could not save spacing.csv");
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save spacing.csv"));
+        assert!(studio.spacing.is_some());
+
+        studio.build(&mut app, "csv")?;
+        assert!(app.ui.font_import_error.is_none());
+        picker.answer_saved("spacing.csv", None);
+        file_asks::poll(&mut app);
+        assert!(app.ui.font_import_error.is_none());
+
+        studio.spacing = None;
+        assert!(studio.build(&mut app, "csv").is_err());
+        assert_eq!(picker.requests().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_font_export_rejects_a_tool_edit_started_during_the_picker() -> Result<(), String> {
+        use serde_json::json;
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+
+        let mut app = app_with_artboards(&[]);
+        for k in 0..40 {
+            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20}))?;
+        }
+        app.run("select.all", json!({}))?;
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mut studio = Studio { family: "Proof".into(), sample: "A".into(), ..Default::default() };
+        studio.build(&mut app, "csv")?;
+        let revision = app.session.active().map(|state| state.revision);
+
+        let view = app.view_info();
+        app.session.select_tool("shapeBuilder", view).map_err(|e| e.to_string())?;
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 15., 10.), view).map_err(|e| e.to_string())?;
+        app.session.tool_poll(view, true).map_err(|e| e.to_string())?;
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 15., 10.), view).map_err(|e| e.to_string())?;
+        }
+        assert!(app.session.tool_editing());
+        assert_eq!(app.session.active().map(|state| state.revision), revision);
+
+        let folder = crate::tests_folder::Folder::new("desktop-font-tool-edit");
+        let path = folder.join("spacing.csv");
+        picker.answer_saved(path.to_str().ok_or("Missing Unicode path")?, None);
+        file_asks::poll(&mut app);
+
+        assert_eq!(app.ui.status, "Finish the current tool edit before working with the font.");
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_csv_accepts_variable_and_color_fonts() -> Result<(), String> {
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.artboards[1].name = "B".into();
+        let layer = doc.layers[0].id;
+        for (left, width) in [(20., 210.), (320., 230.)] {
+            let shape = shapes::rectangle(Rect::new(left, 50., left + width, 200.));
+            let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+            doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        }
+        let folder = crate::tests_folder::Folder::new("desktop-spacing-csv");
+        let picker = crate::tests::picks::scripted(&mut app);
+        for (name, features) in [
+            ("variable.csv", Features { weight_masters: "A=B".into(), ..Default::default() }),
+            ("color.csv", Features { layers: "A=B#FF0000".into(), ..Default::default() }),
+        ] {
+            let mut studio = Studio { family: "Proof".into(), sample: "A".into(), features, ..Default::default() };
+            studio.build(&mut app, "spacing")?;
+            let expected = spacing_csv(studio.spacing.as_deref().ok_or("Missing spacing rows")?);
+            studio.build(&mut app, "csv")?;
+            let path = folder.join(name);
+            picker.answer_saved(path.to_str().ok_or("Missing Unicode path")?, None);
+            file_asks::poll(&mut app);
+            let actual = std::fs::read(path).map_err(|e| format!("{}: {e}", app.ui.status))?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_coverage_names_navigation_and_addition_in_the_tree() {
+        use egui::accesskit::Role;
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "A".into();
+        for disabled in [false, true] {
+            if disabled {
+                doc.unknown.insert(KEY.into(), serde_json::json!({"sequence": "A"}));
+            }
+            let mut studio = Studio { coverage: "AB".into(), ..Default::default() };
+            let mut harness = Harness::builder().build_ui(|ui| {
+                coverage_ui(ui, &mut studio, &doc, crate::i18n::Lang::EN);
+            });
+            harness.get_by_label("Glyph coverage").click();
+            harness.run();
+            for (label, is_disabled) in [("A  U+0041 Go to glyph artboard", false), ("B  U+0042 Add glyph artboard", disabled)] {
+                let button = harness.get_by_label(label);
+                assert_eq!(button.accesskit_node().role(), Role::Button);
+                assert_eq!(button.accesskit_node().is_disabled(), is_disabled);
+            }
+        }
+    }
+
+    #[test]
+    fn glyph_coverage_focus_follows_the_character_when_mappings_change() -> Result<(), String> {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let mut app = app_with_artboards(&[]);
+        let d = add_glyph_artboard(&mut app, 'D', false)?;
+        let mut studio = Studio { coverage: "ABCD".into(), ..Default::default() };
+        let action = std::cell::Cell::new((None, None));
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, app: &mut VectorcraftApp| {
+                let doc = &app.session.active().unwrap().doc;
+                let next = coverage_ui(ui, &mut studio, doc, crate::i18n::Lang::EN);
+                if next != (None, None) {
+                    action.set(next);
+                }
+            },
+            app,
+        );
+        harness.get_by_label("Glyph coverage").click();
+        harness.run();
+
+        let add_b = "B  U+0042 Add glyph artboard";
+        harness.get_by_label(add_b).focus();
+        harness.run();
+        assert!(harness.get_by_label(add_b).is_focused());
+        add_glyph_artboard(harness.state_mut(), 'B', false)?;
+        harness.run();
+        let c_inherited_focus = harness.get_by_label("C  U+0043 Add glyph artboard").is_focused();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        let after_addition = action.take();
+
+        let go_to_d = "D  U+0044 Go to glyph artboard";
+        harness.get_by_label(go_to_d).focus();
+        harness.run();
+        assert!(harness.get_by_label(go_to_d).is_focused());
+        add_glyph_artboard(harness.state_mut(), 'C', false)?;
+        harness.run();
+        let d_kept_focus = harness.get_by_label(go_to_d).is_focused();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(!c_inherited_focus, "C inherited focus from the removed Add B button");
+        assert_eq!(after_addition, (None, None));
+        assert!(d_kept_focus, "Go to D lost focus when C entered the list before it");
+        assert_eq!(action.get(), (Some(d), None));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_coverage_wraps_whole_buttons() {
+        let context = egui::Context::default();
+        let output = context.run_ui(egui::RawInput::default(), |ui| {
+            for (action, enabled) in [("Go to glyph artboard", true), ("Add glyph artboard", false)] {
+                ui.push_id(action, |ui| {
+                    let (first, second) =
+                        ui.horizontal_wrapped(|ui| (glyph_button(ui, 'A', action, enabled).rect, glyph_button(ui, 'B', action, enabled).rect)).inner;
+                    let narrow_width = first.width() + ui.spacing().item_spacing.x + second.width() * 0.65;
+                    ui.push_id("narrow", |ui| {
+                        ui.set_max_width(narrow_width);
+                        ui.horizontal_wrapped(|ui| {
+                            let first = glyph_button(ui, 'A', action, enabled).rect;
+                            let wrapped = glyph_button(ui, 'B', action, enabled).rect;
+                            assert!(wrapped.top() >= first.bottom(), "{action}: the second button should start a new row");
+                            assert!(wrapped.width() >= second.width() - 1.0, "{action}: the button should keep its full width");
+                            assert!(wrapped.height() <= second.height() + 1.0, "{action}: the label should stay on one line");
+                        });
+                    });
+                });
+            }
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn glyph_coverage_disables_addition_at_the_mapped_limit() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
 
         let mut doc = Document::new(275., 275.);
         let template = doc.artboards[0].clone();
-        let edges = [
-            Rect::new(-MAX_COORD, -MAX_COORD, -144., -144.),
-            Rect::new(144., -MAX_COORD, MAX_COORD, -144.),
-            Rect::new(-MAX_COORD, 144., -144., MAX_COORD),
-            Rect::new(144., 144., MAX_COORD, MAX_COORD),
-            Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 275., -MAX_COORD + 275.),
-        ];
-        doc.artboards = edges.into_iter().enumerate().map(|(index, rect)| Artboard { id: index as u32 + 1, rect, ..template.clone() }).collect();
-        let placed = glyph_artboard_room(&doc, glyph_artboard_obstacles(&doc), 275., 275.).expect("the 288 point strip fits this glyph artboard");
-        assert_eq!((placed.width(), placed.height()), (275., 275.));
-        assert!([placed.x0, placed.y0, placed.x1, placed.y1].into_iter().all(|edge| edge.abs() <= MAX_COORD));
-        assert!(doc.artboards.iter().all(|board| board.rect.intersect(placed).area() <= 0.));
-        assert_eq!(glyph_artboard_room(&doc, glyph_artboard_obstacles(&doc), 300., 300.), None);
-        doc.artboards[4].name = "A".into();
-        let expected = serde_json::json!({"name": "U+0042", "x": placed.x0, "y": placed.y0, "width": 275., "height": 275.});
-        assert_eq!(glyph_artboard_parameters(&doc, 'B').unwrap(), expected);
-        doc.artboards[4].rect = Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 300., -MAX_COORD + 300.);
-        assert_eq!(glyph_artboard_parameters(&doc, 'B').unwrap_err(), "No room on the canvas for this glyph artboard.");
+        let limit = 65_000;
+        for (i, ch) in ('A'..).filter(|ch| !ch.is_whitespace() && !ch.is_control() && !matches!(ch, '\u{fffe}' | '\u{ffff}')).take(limit).enumerate()
+        {
+            let mut board = template.clone();
+            board.id = (i + 2) as u32;
+            board.name = format!("U+{:04X}", u32::from(ch));
+            doc.artboards.push(board);
+        }
+        let last = doc.artboards.pop().unwrap();
+        for at_limit in [false, true] {
+            if at_limit {
+                doc.artboards.push(last.clone());
+            }
+            let mut studio = Studio { coverage: "!".into(), coverage_filter: "A".into(), ..Default::default() };
+            let mut harness = Harness::builder().build_ui(|ui| {
+                coverage_ui(ui, &mut studio, &doc, crate::i18n::Lang::EN);
+            });
+            harness.get_by_label("Glyph coverage").click();
+            harness.run();
+            let add = harness.get_by_label("!  U+0021 Add glyph artboard");
+            assert_eq!(add.accesskit_node().is_disabled(), at_limit);
+            assert!(!harness.get_by_label("A  U+0041 Go to glyph artboard").accesskit_node().is_disabled());
+            if at_limit {
+                harness.get_by_label("The font already has the maximum number of mapped glyphs.");
+            }
+        }
+    }
+
+    fn place_glyph_in_copy(doc: &Document) -> Result<Artboard, String> {
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc.clone(), None);
+        session.execute("document.addGlyphArtboard", &serde_json::json!({"character": "B"})).map_err(|error| error.to_string())?;
+        Ok(session.doc().map_err(|error| error.to_string())?.doc.artboards[doc.artboards.len()].clone())
     }
 
     #[test]
@@ -1190,11 +1677,9 @@ mod tests {
         let artwork = Rect::new(150., 30., 190., 70.);
         let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
         doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
-        let params = glyph_artboard_parameters(&doc, 'B')?;
-        let x = params["x"].as_f64().ok_or("Missing x coordinate")?;
-        let y = params["y"].as_f64().ok_or("Missing y coordinate")?;
-        let placed = Rect::new(x, y, x + 100., y + 100.);
-        assert_eq!(params["name"], "U+0042");
+        let board = place_glyph_in_copy(&doc)?;
+        assert_eq!(board.name, "U+0042");
+        let placed = board.rect;
         assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
         Ok(())
     }
@@ -1203,16 +1688,15 @@ mod tests {
     fn the_first_glyph_artboard_avoids_existing_pasteboard_artwork() -> Result<(), String> {
         let mut doc = Document::new(100., 100.);
         doc.artboards.clear();
-        let no_artwork = glyph_artboard_parameters(&doc, 'B')?;
-        assert_eq!(no_artwork, serde_json::json!({"name": "U+0042", "x": 632., "y": 0., "width": 612., "height": 792.}));
+        let no_artwork = place_glyph_in_copy(&doc)?;
+        assert_eq!(no_artwork.name, "U+0042");
+        assert_eq!(no_artwork.rect, Rect::new(632., 0., 1244., 792.));
         let artwork = Rect::new(700., 50., 730., 80.);
         let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
         doc.insert(Some(doc.layers[0].id), 0, node).map_err(|error| error.to_string())?;
-        let params = glyph_artboard_parameters(&doc, 'B')?;
-        let x = params["x"].as_f64().ok_or("Missing x coordinate")?;
-        let y = params["y"].as_f64().ok_or("Missing y coordinate")?;
-        let placed = Rect::new(x, y, x + 612., y + 792.);
-        assert_eq!(params["name"], "U+0042");
+        let board = place_glyph_in_copy(&doc)?;
+        assert_eq!(board.name, "U+0042");
+        let placed = board.rect;
         assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
         Ok(())
     }
@@ -1246,12 +1730,9 @@ mod tests {
         }
         assert!(!app.session.input_applied(before_drag, app.session.input_count()), "the drag is still held");
         let initial = app.session.active().unwrap();
-        let old = glyph_artboard_parameters(&initial.doc, 'B').unwrap();
-        let x = old["x"].as_f64().unwrap();
-        let y = old["y"].as_f64().unwrap();
-        let old_placement = Rect::new(x, y, x + 800., y + 200.);
+        let old_placement = place_glyph_in_copy(&initial.doc).unwrap().rect;
 
-        add_glyph_artboard(&mut app, 'B').unwrap();
+        add_glyph_artboard(&mut app, 'B', false).unwrap();
         let state = app.session.active().unwrap();
         let moved = state.doc.node(id).unwrap().geometric_bounds().unwrap();
         let board = state.doc.artboards.iter().find(|board| board.name == "U+0042").unwrap();
@@ -1272,8 +1753,8 @@ mod tests {
                 doc.artboards[0].name = "A".into();
             }
             let board_count = doc.artboards.len();
-            let empty_placement = glyph_artboard_parameters(&doc, 'B').unwrap();
-            let text_x = empty_placement["x"].as_f64().unwrap() - 40.;
+            let empty_placement = place_glyph_in_copy(&doc).unwrap().rect;
+            let text_x = empty_placement.x0 - 40.;
             let mut session = vectorcraft_engine::Session::new();
             session.add_document(doc, None);
             let mut app = VectorcraftApp::new(session, Default::default());
@@ -1290,14 +1771,12 @@ mod tests {
 
             let artwork = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
             let short = artwork(&app);
-            let params = glyph_artboard_parameters(&app.session.active().unwrap().doc, 'B').unwrap();
-            let [x, y, width, height] = ["x", "y", "width", "height"].map(|key| params[key].as_f64().unwrap());
-            let old_placement = Rect::new(x, y, x + width, y + height);
+            let old_placement = place_glyph_in_copy(&app.session.active().unwrap().doc).unwrap().rect;
             crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("W".repeat(48))]);
             assert_eq!(app.session.tool_options()["typing"], json!(true));
             assert_eq!(artwork(&app), short, "the text preview is still unapplied");
 
-            add_glyph_artboard(&mut app, 'B').unwrap();
+            add_glyph_artboard(&mut app, 'B', false).unwrap();
             let grown = artwork(&app);
             let board = &app.session.active().unwrap().doc.artboards[board_count];
             assert_eq!(board.name, "U+0042");
@@ -1310,6 +1789,75 @@ mod tests {
             app.run("edit.undo", json!({})).unwrap();
             assert_eq!(artwork(&app), short, "the typing is its own undo step");
         }
+    }
+
+    fn metrics_document(width: f64) -> Result<Document, String> {
+        let mut doc = Document::new(width, 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let outline = shapes::rectangle(Rect::new(20., 50., 260., 420.));
+        let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+        Ok(doc)
+    }
+
+    #[test]
+    fn custom_metrics_can_replace_an_out_of_range_default_advance() -> Result<(), String> {
+        let doc = metrics_document(16_001.)?;
+        let mut studio = Studio { family: "Metric Proof".into(), metric_character: "A".into(), ..Default::default() };
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 16_000, left_bearing: 20 });
+        studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 600;
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        studio.store(&mut session)?;
+        Ok(())
+    }
+
+    #[test]
+    fn custom_metrics_only_collect_the_target_and_its_bearing_master() -> Result<(), String> {
+        let mut doc = metrics_document(600.)?;
+        let layer = doc.layers[0].id;
+        let mut other = doc.artboards[0].clone();
+        other.id += 1;
+        other.name = "B".into();
+        other.rect = Rect::new(650., 0., 1250., 1000.);
+        doc.artboards.push(other);
+        let mut open = craft_geom::BezPath::new();
+        open.move_to((700., 50.));
+        open.line_to((820., 50.));
+        open.line_to((820., 330.));
+        let node = Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(&open), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+
+        let mut studio = Studio { metric_character: "A".into(), ..Default::default() };
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'A'].advance, 600);
+        studio.features.glyph_metrics.clear();
+
+        studio.features.weight_masters = "A=B".into();
+        let error = studio.set_custom_metrics(&doc).expect_err("The glyph needs a closed outline");
+        assert!(error.contains("Close all paths"), "{error}");
+        studio.metric_character = "B".into();
+        let error = studio.set_custom_metrics(&doc).expect_err("The glyph needs a closed outline");
+        assert!(error.contains("Close all paths"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_existing_custom_metrics_preserves_both_edited_values() -> Result<(), String> {
+        let doc = metrics_document(600.)?;
+        let mut studio = Studio { metric_character: "A".into(), ..Default::default() };
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 600, left_bearing: 20 });
+        let custom = GlyphMetrics { advance: 480, left_bearing: -20 };
+        studio.features.glyph_metrics.insert('A', custom);
+        studio.metric_character = "Z".into();
+        assert_eq!(studio.set_custom_metrics(&doc).err().as_deref(), Some("Enter one mapped character."));
+        studio.metric_character = "A".into();
+        assert_eq!(studio.set_custom_metrics(&doc).err().as_deref(), Some("Metrics already set for this character. Edit or reset them below."));
+        assert_eq!(studio.features.glyph_metrics[&'A'], custom);
+        Ok(())
     }
 
     #[test]
@@ -1392,7 +1940,7 @@ mod tests {
         let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
         panel.room(egui::vec2(800., 800.));
         panel.type_into("Characters to import", "A");
-        let choose = "Choose TTF or OTF";
+        let choose = "Choose TTF, OTF, or WOFF";
         panel.focus(choose);
         for picked in [
             Picked::Failed("Test font read failed.".into()),
@@ -1441,24 +1989,24 @@ mod tests {
         panel.room(egui::vec2(800., 800.));
         assert!(!panel.shows("Save Settings"));
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
-        panel.focus("Choose TTF or OTF");
-        assert!(panel.focused("Choose TTF or OTF"));
+        panel.focus("Choose TTF, OTF, or WOFF");
+        assert!(panel.focused("Choose TTF, OTF, or WOFF"));
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert!(picker.requests().is_empty());
         assert!(panel.shows_role("Enter 1 to 256 characters to import.", Role::ALERT));
 
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF or OTF");
+        panel.click("Choose TTF, OTF, or WOFF");
         picker.cancel();
         file_asks::poll(&mut panel.app());
         assert!(panel.app().session.documents().is_empty());
-        panel.click("Choose TTF or OTF");
+        panel.click("Choose TTF, OTF, or WOFF");
         picker.fail("Test font read failed.");
         file_asks::poll(&mut panel.app());
         assert!(panel.app().ui.status.contains("Test font read failed."));
         assert!(panel.app().session.documents().is_empty());
 
-        panel.click("Choose TTF or OTF");
+        panel.click("Choose TTF, OTF, or WOFF");
         picker.answer_contents(&[("proof.ttf", &font)]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -1468,7 +2016,7 @@ mod tests {
         panel.click("Import font outlines");
         panel.advance(1.);
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF or OTF");
+        panel.click("Choose TTF, OTF, or WOFF");
         assert!(panel.app().session.close_document(0));
         panel.frame();
         assert!(panel.shows("Import font outlines"));
@@ -1637,5 +2185,73 @@ mod tests {
         record_specimen_sizes(&mut panel.app(), uid, vec![72., 36., 24., 18.]);
         panel.frame();
         assert!(panel.announces("The specimen uses 72, 36, 24 and 18 pt. 48 and 12 pt did not fit the sample."));
+    }
+
+    /// Tabbing to a font metadata field scrolls the whole field into view.
+    #[test]
+    fn tab_scrolls_font_metadata_fields_into_view() {
+        use craft::ui::contract::Role;
+        use vectorcraft_engine::font_export::FontMetadata;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let license_url = "https://license.example/terms";
+        let license = "License body text";
+        let features = Features {
+            metadata: FontMetadata { license_url: license_url.into(), license: license.into(), ..Default::default() },
+            ..Default::default()
+        };
+        app.ui.font_studio = Some(Studio { open: true, uid, features, ..Default::default() });
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let bottom_edge = "Resize window bottom edge";
+        let fields = [("License website", Role::TEXT_INPUT, license_url), ("License text", Role::MULTILINE_TEXT_INPUT, license)];
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        let edge = panel.rect(bottom_edge);
+        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        panel.click("Font metadata");
+        panel.frame();
+        let window_bottom = panel.rect(bottom_edge).center().y;
+        for (name, role, value) in fields {
+            let rect = panel.rect_role_with_value(role, value);
+            assert!(rect.bottom() <= window_bottom, "opening Font metadata shows {name} at {rect:?} above the window edge at {window_bottom}");
+        }
+
+        let edge = panel.rect(bottom_edge);
+        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 240.), egui::Modifiers::NONE);
+        let room = egui::vec2(800., 600.);
+        panel.room(room).frame();
+        panel.frame();
+        let room_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, room);
+        let window_bottom = panel.rect(bottom_edge).center().y;
+        assert!(window_bottom < room_rect.bottom(), "the resized window ends inside the room at {window_bottom}");
+
+        for (name, role, value) in fields {
+            let rect = panel.rect_role_with_value(role, value);
+            assert!(rect.top() >= window_bottom, "{name} at {rect:?} starts below the window edge at {window_bottom}");
+        }
+        for (name, role, value) in fields {
+            for _ in 0..64 {
+                panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+                if panel.focused_role_with_value(role, value) {
+                    break;
+                }
+            }
+            panel.frame();
+            assert!(panel.focused_role_with_value(role, value), "Tab reaches {name}");
+            let rect = panel.rect_role_with_value(role, value);
+            let window_bottom = panel.rect(bottom_edge).center().y;
+            assert!(
+                room_rect.contains_rect(rect) && rect.bottom() <= window_bottom,
+                "focused {name} at {rect:?} scrolls inside the room and above the window edge at {window_bottom}"
+            );
+        }
     }
 }

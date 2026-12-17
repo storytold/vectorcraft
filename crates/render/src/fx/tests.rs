@@ -1943,7 +1943,7 @@ fn art_measured_again_takes_the_place_of_the_held() {
     let art = r.measured_fx_art(&d.symbol_boxes(), &n);
     let bytes = r.measured_bytes;
     // As if it had read something else then.
-    r.measured.insert(key, (n.clone(), art, Some(7)));
+    r.measured.insert(key, (n.clone(), art, Some(7), false));
     r.measured_fx_art(&d.symbol_boxes(), &n);
     assert_eq!((r.measured_bytes, r.measured.len()), (bytes, 1));
 }

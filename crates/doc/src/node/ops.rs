@@ -527,56 +527,58 @@ impl Node {
     }
 
     /// A box round a group or layer without a clipping path, from boxes round its
-    /// [`Node::editing_children`], grown by the farthest its own strokes can reach from any path
+    /// [`Node::editing_children`], grown by the farthest its own paint can reach from any path
     /// ([`Appearance::outset`]): for boxes measured where the members' shapes are not at hand.
-    /// [`Node::visual_of_measured_members`] measures the strokes along the members.
+    /// [`Node::visual_of_measured_members`] measures the paint along the members.
     pub fn visual_of_members(&self, members: impl Iterator<Item = Option<Rect>>) -> Option<Rect> {
-        // The container's own strokes paint around its members.
+        // The container's own paints draw around its members.
         let o = self.appearance.outset();
         members.fold(None, craft_geom::union_opt).map(|b| b.inflate(o, o))
     }
 
     /// The visual box of a group or layer without a clipping path, from its
     /// [`Node::editing_children`] paired with their visual boxes: for a walk that measures the
-    /// members as well. The container's own strokes are measured along the shape of each member
-    /// path and compound path, at any depth in its groups; they paint nothing round images, symbol
-    /// instances, guides and hidden members, and grow the box of any other member by the farthest
-    /// they can reach ([`Appearance::outset`]), measured with `symbols` as in
+    /// members as well. The container's own paint is measured along the shape of each member
+    /// path and compound path, at any depth in its groups. It paints nothing around images, symbol
+    /// instances, guides and hidden members. Other members' boxes grow by the farthest the paint
+    /// can reach ([`Appearance::outset`]), measured with `symbols` as in
     /// [`Node::visual_bounds_with`].
     pub fn visual_of_measured_members<'a>(
         &self,
         members: impl Iterator<Item = (&'a Node, Option<Rect>)>,
         symbols: Option<&SymbolBoxes>,
     ) -> Option<Rect> {
-        let stroked = self.appearance.painted_strokes().next().is_some();
+        let draws = self.appearance.fill_outset() > 0.0 || self.appearance.painted_strokes().next().is_some();
         members.fold(None, |acc, (c, b)| {
-            let own = if stroked { c.strokes_of_container(&self.appearance, Some(b), symbols) } else { None };
+            let own = if draws { c.paints_of_container(&self.appearance, Some(b), symbols) } else { None };
             craft_geom::union_opt(craft_geom::union_opt(acc, b), own)
         })
     }
 
-    /// The box the strokes of `appearance`, the appearance of a group or layer that holds this
+    /// The box the paints of `appearance`, the appearance of a group or layer that holds this
     /// object, paint along it, measured with `symbols` as in [`Node::visual_bounds_with`]: the box
     /// [`Node::visual_of_measured_members`] takes in for this member besides its own visual box.
     pub fn painted_by_container(&self, appearance: &Appearance, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-        appearance.painted_strokes().next()?;
-        self.strokes_of_container(appearance, None, symbols)
+        if appearance.fill_outset() == 0.0 {
+            appearance.painted_strokes().next()?;
+        }
+        self.paints_of_container(appearance, None, symbols)
     }
 
-    /// The box the strokes of `appearance`, a container's, paint along this member, whose visual
+    /// The box the paints of `appearance`, a container's, paint along this member, whose visual
     /// box is `measured` when known: along the shape of a path or compound path, as it measures its
-    /// own strokes ([`Appearance::stroked_bounds`]); along the members of a group or layer without
+    /// own paint ([`Appearance::stroked_bounds`]); along the members of a group or layer without
     /// a clipping path that is not a compound shape; nothing for a hidden member, a guide, an image
-    /// or a symbol instance, which the strokes do not paint; and the member's visual box grown by
-    /// the farthest the strokes can reach ([`Appearance::outset`]) for anything else.
-    fn strokes_of_container(&self, appearance: &Appearance, measured: Option<Option<Rect>>, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    /// or a symbol instance, which the container paint does not cover; and the member's visual box grown by
+    /// the farthest the paint can reach ([`Appearance::outset`]) for anything else.
+    fn paints_of_container(&self, appearance: &Appearance, measured: Option<Option<Rect>>, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         if !self.visible || self.is_guide() {
             return None;
         }
         match &self.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(appearance, symbols),
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => {
-                self.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.strokes_of_container(appearance, None, symbols)))
+                self.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.paints_of_container(appearance, None, symbols)))
             }
             NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
             _ => {
@@ -586,7 +588,7 @@ impl Node {
         }
     }
 
-    /// The visual box of this path or compound path painted with the strokes of `appearance`,
+    /// The visual box of this path or compound path painted with `appearance`,
     /// measured along its shape ([`Appearance::stroked_bounds`]).
     fn stroked_by(&self, appearance: &Appearance, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         // A lone anchor is drawn only as the dot of a round or projecting cap on a closed subpath.
@@ -616,17 +618,13 @@ impl Node {
         })
     }
 
-    /// Returns the horizontal and vertical character stroke margins, or zero for objects other
-    /// than type. Projected type uses the largest of the two axis margins and the uniform text
-    /// stroke outset on both axes.
+    /// Returns the character stroke margins by axis, or zero for objects other than type.
+    /// Projected type uses the margins of its strokes as drawn through the projection.
     pub fn char_stroke_outsets(&self) -> Vec2 {
         let NodeKind::Text(t) = &self.kind else { return Vec2::ZERO };
-        let chars = t.char_stroke_outsets();
-        if self.projection().is_some() {
-            let margin = chars.x.max(chars.y).max(t.char_stroke_outset());
-            Vec2::new(margin, margin)
-        } else {
-            chars
+        match self.projection() {
+            Some(h) => t.projected_char_stroke_outsets(&h),
+            None => t.char_stroke_outsets(),
         }
     }
 
@@ -700,9 +698,12 @@ impl Node {
                 self.projected(Some(b)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
-                // The characters' strokes paint around the glyphs, and the type path's around it.
+                // Character paint can extend past the glyphs. The type path has its own paint.
+                // Projected type draws as outlines in document space, where contour distances
+                // keep their length instead of scaling with the type.
                 let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
-                let object_outset = self.appearance.outset().max(path_outset);
+                let char_outset = if self.projection().is_some() { t.outlined_char_paint_outset() } else { t.char_fill_paint_outset() };
+                let object_outset = self.appearance.outset().max(path_outset).max(char_outset);
                 let chars = self.char_stroke_outsets();
                 self.geometric(symbols).map(|b| b.inflate(object_outset.max(chars.x), object_outset.max(chars.y)))
             }

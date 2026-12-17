@@ -1,7 +1,7 @@
 use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, Justify, Node, NodeId,
-    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
+    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
     font_descriptor, xml_escape,
 };
 
@@ -55,6 +55,9 @@ impl Writer<'_> {
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
+            if vectorcraft_effects::stroke::trims_inner_lobes() {
+                self.warn("Strokes on type kept as text are written without trimming their inner lobes. Outlining the type keeps the trimmed look.");
+            }
             // Weight, cap, join, miter limit and dashes as for object strokes; a gradient spans
             // the text grown by half the weight, as on the canvas.
             let layer = st.stroke_layer();
@@ -98,11 +101,17 @@ impl Writer<'_> {
                 || r.style.diacritic_vertical != 0.0
                 || vectorcraft_doc::CompositeFont::named(&doc.composite_fonts, &r.style.font_family).is_some()
         }) || std::iter::once(&t.para).chain(&t.paras).any(|p| p.tabs.iter().any(|tab| !tab.leader.is_empty()));
+        let contour_text =
+            t.runs.iter().any(|r| [&r.style.fill, &r.style.stroke].iter().any(|p| matches!(p, Paint::Gradient(g) if g.contour().is_some())));
+        if contour_text && !self.opts.outline_text {
+            self.warn("type with contour gradient character paint is exported as outlines and images");
+        }
         let outlined = self.opts.outline_text
             || t.vertical
             || !t.ruby.is_empty()
             || t.stacks_warichu()
             || (inline && matches!(t.kind, TextKind::OnPath { .. }))
+            || contour_text
             || unwritable;
         // Every writer below draws this one layout of the type.
         let db = vectorcraft_text::FontDb::global();
@@ -463,9 +472,12 @@ impl Writer<'_> {
     fn glyphs_path(&mut self, path: &BezPath, appearance: vectorcraft_doc::Appearance, bounds: Rect, scale: Option<StrokeScale>) {
         // The text group, rather than any individual piece, owns the object identity.
         let suppressed = std::mem::replace(&mut self.suppress_identity, true);
+        // Character strokes are outlined in text space before the instance transforms them.
+        let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
         let path = PathData::from_bezpath(path);
         let glyphs = Node::path(NodeId(u64::MAX), path.clone(), appearance);
         self.glyph_shape(&glyphs, &path, bounds, scale.and_then(|s| s.outline_scale));
+        self.stroke_space = saved_stroke_space;
         self.suppress_identity = suppressed;
     }
 

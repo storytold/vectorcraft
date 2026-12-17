@@ -201,7 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Target",
             [],
             None,
-            "{id, add?: bool} or {range: [id…], add?: bool} target a layer, group or object as clicking its target circle in the Layers panel does: a layer gets its visible, unlocked art (its sublayers' too) selected and becomes the current layer, and appearance.*, effect.*, transparency.* and the opacity-mask commands without `ids` then act on the layer itself; anything else is selected. `add` (Ctrl/Cmd-click): the item joins the selection, or leaves it when all selected; nothing is targeted. `range` (Shift-click, the rows from the last circle clicked to this one): the art of every listed row that is visible, unlocked and inside the isolated group is selected, or added to the selection with `add` (Shift+Ctrl/Cmd-click); nothing is targeted. Any other selection change ends the targeting (`document.inspect` → target) → {id, selected: [..]} (with `range`: {range, selected})",
+            "{id, add?: bool, preserveSelection?: bool} or {range: [id…], add?: bool} target a layer, group or object as clicking its target circle in the Layers panel does: a layer gets its visible, unlocked art (its sublayers' too) selected and becomes the current layer, and appearance.*, effect.*, transparency.* and the opacity-mask commands without `ids` then act on the layer itself; anything else is selected. `add` (Ctrl/Cmd-click): the item joins the selection, or leaves it when all selected; nothing is targeted. `range` (Shift-click, the rows from the last circle clicked to this one): the art of every listed row that is visible, unlocked and inside the isolated group is selected, or added to the selection with `add` (Shift+Ctrl/Cmd-click); nothing is targeted. With `preserveSelection: true`, target a single layer, keep the selection's objects and points, and end editing of any selected symbol part, Objects on Path member or type path. Cannot be combined with a range or `add: true`. Any other selection change ends the targeting (`document.inspect` → target) → {id, selected: [..]} (with `range`: {range, selected})",
             has_doc,
             target
         ),
@@ -455,7 +455,11 @@ fn paste_remembers_layers(s: &mut Session, p: &Value) -> Result<Value> {
 /// The Layers panel's target circle.
 fn target(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.target";
+    let preserve = switch_or(p, "preserveSelection", false, C)?;
     if let Some(ids) = ids_param(p, "range", C)? {
+        if preserve {
+            return Err(bad(C, "`preserveSelection` needs a single layer id"));
+        }
         return target_range(s, p, ids);
     }
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -469,15 +473,27 @@ fn target(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let layer = n.is_layer();
     let rows = st.layer_rows.clone();
-    if switch_or(p, "add", false, C)? {
+    let add = switch_or(p, "add", false, C)?;
+    if preserve {
+        if !layer || add {
+            return Err(bad(C, "`preserveSelection` needs a layer id with `add` off"));
+        }
+        s.select(|_, sel| {
+            sel.symbol_part = None;
+            sel.on_path_member = None;
+            sel.type_paths.clear();
+            sel.target = Some(id);
+        })?;
+    } else if add {
         s.select(|d, sel| sel.toggle_target(d, id))?;
     } else {
         s.select(|d, sel| sel.set_target(d, id))?;
     }
+    let make_current = layer && !s.restoring_selection;
     let st = s.doc_mut()?;
     // Targeting doesn't change which rows are highlighted.
     st.layer_rows = rows;
-    if layer {
+    if make_current {
         st.active_layer = Some(id);
     }
     Ok(json!({ "id": id.0, "selected": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
@@ -787,7 +803,7 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether `id` lies inside the isolated group or layer (always, outside isolation mode).
-fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
+pub(super) fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
     isolation.is_none_or(|iso| iso != id && doc.ancestry(id).is_some_and(|a| a.contains(&iso)))
 }
 
@@ -1171,7 +1187,7 @@ fn video_pixel_aspect(p: &Value, cmd: &str) -> Result<Option<f64>> {
     }
 }
 
-fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
     let d0 = &s.doc()?.doc;
     let def = d0.default_new_artboard_rect();
     let color = artboard_color(p, "artboard.new")?.flatten();

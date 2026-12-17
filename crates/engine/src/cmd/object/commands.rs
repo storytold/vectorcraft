@@ -1,13 +1,20 @@
 use super::align::{align, can_distribute, distribute, distribute_spacing};
 use super::arrange::{Arrange, arrange, exit_isolation, group, hide, isolate, lock, new_group, send_to_current_layer, show_all, ungroup, unlock_all};
 use super::bounds::set_bounds;
-use super::compound::{clip_edit, clip_make, clip_release, compound_make, compound_release};
+use super::compound::{can_edit_clip, can_make_clip, clip_edit, clip_make, clip_release, compound_make, compound_release};
 use super::pixelgrid::set_pixel_aligned;
 use super::props::set_props;
 use super::shape::{expand_shape, set_live_shape};
 use super::transform::{move_cmd, nudge, reflect, rotate, scale, shear, transform, transform_again};
-use super::{CommandSpec, cmd, has_doc, has_multi, has_selection, has_selection_or_guides};
+use super::{CommandSpec, cmd, has_doc, has_selection, has_selection_or_guides};
+use crate::Session;
+use crate::cmd::edit::no_symbol_part;
 use crate::cmd::has_selected_member_or_guide;
+
+fn has_object_selection(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    no_symbol_part(s)
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -89,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+Shift+]"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Front)
         ),
         cmd!(
@@ -98,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+]"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Forward)
         ),
         cmd!(
@@ -107,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+["),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Backward)
         ),
         cmd!(
@@ -116,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+Shift+["),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Back)
         ),
         cmd!(
@@ -125,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             None,
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             send_to_current_layer
         ),
         cmd!(
@@ -134,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object"],
             Some("Cmd+G"),
             "{ids?: [id…] (selected first; default: the selection)} → {id}",
-            has_selection,
+            has_object_selection,
             group
         ),
         cmd!(
@@ -152,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object"],
             Some("Cmd+Shift+G"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             ungroup
         ),
         cmd!(
@@ -215,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Clipping Mask"],
             Some("Cmd+7"),
             "{ids?: [id…] (selected first; default: the selection)} the topmost selected object (a path, compound path, text, or plain group of those; paths, compound paths and text lose their paint, and a group keeps its own appearance while its members lose their paint) clips the others: compound holes, even-odd fills and glyph outlines clip as drawn, and a group clips where all of its visible members overlap. Paint given to a path, compound path or text clipping path later (paint commands with its id) shows: its fill behind the clipped art, its stroke over it → {id} of the clip group",
-            has_multi,
+            can_make_clip,
             clip_make
         ),
         cmd!(
@@ -232,8 +239,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Contents",
             ["Object", "Clipping Mask"],
             None,
-            "{} select the clipped art of the selected clip groups → {count}",
-            has_selection,
+            "{} select the clipped art of each selected clip group, or of the nearest clip group holding a selected object; art the selection filters leave out, such as locked guides, is skipped, and an error is returned when nothing is left to select → {count}",
+            |s| can_edit_clip(s, false),
             |s, _| clip_edit(s, false)
         ),
         cmd!(
@@ -241,8 +248,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Clipping Path",
             ["Object", "Clipping Mask"],
             None,
-            "{} select the clipping paths of the selected clip groups → {count}",
-            has_selection,
+            "{} select the clipping path of each selected clip group, or of the nearest clip group holding a selected object; a path the selection filters leave out, such as a locked guide, is skipped, and an error is returned when nothing is left to select → {count}",
+            |s| can_edit_clip(s, true),
             |s, _| clip_edit(s, true)
         ),
         cmd!(
@@ -277,7 +284,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Align",
             ["Window", "Align"],
             None,
-            "{horizontal?: \"left\"|\"center\"|\"right\", vertical?: \"top\"|\"center\"|\"bottom\", to?: \"selection\"|\"artboard\"|\"key\"|\"auto\" (\"auto\": resolve at each call from the current selection: the key object, key anchor or key guide while set, else the artboard for exactly one selected object without selected anchors, else the selection; default: the key object when the selection has one, select.key, else the selection; a key guide, select.key {guide}, stays put and the objects line up on its line: a vertical guide sets where left, center and right go and vertical alignment leaves them, a horizontal one the other way round; aligning to the key, the other selected ruler guides move too: a vertical guide to the key's left edge, center or right edge, a horizontal one to its top, center or bottom; aligning to the artboard moves selected guides to its edges too (#3463), and with only guides selected aligning to the selection moves them to their collective bounds), artboard?: index (0-based; with to: \"artboard\", or \"auto\" choosing the artboard, the artboard to align to; the app passes the active one; default: the artboard under the center of the selection, else the first), bounds?: \"preview\"|\"geometric\" (default: the Use Preview Bounds preference; preview bounds take in strokes, geometry effects and projected 3D art), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles)} With anchor points selected (Direct Selection), the points align instead: to their own bounds, to the artboard (#1180), or, aligning to the key, to the key object's edges or center, or to the key anchor (select.key {id, anchor}); the key object or key anchor stays put, the key object with all its points; pixel snapping can move a key anchor when alignment makes its segment horizontal or vertical",
+            "{horizontal?: \"left\"|\"center\"|\"right\", vertical?: \"top\"|\"center\"|\"bottom\", to?: \"selection\"|\"artboard\"|\"key\"|\"auto\" (\"auto\": resolve at each call from the current selection: the key object, key anchor or key guide while set, else the artboard for exactly one selected object without selected anchors, else the selection; default: the key object when the selection has one, select.key, else the selection; a key guide, select.key {guide}, stays put and the objects line up on its line: a vertical guide sets where left, center and right go and vertical alignment leaves them, a horizontal one the other way round; aligning to the key, the other selected ruler guides move too: a vertical guide to the key's left edge, center or right edge, a horizontal one to its top, center or bottom; aligning to the artboard moves selected guides to its edges too (#3463), and with only guides selected aligning to the selection moves them to their collective bounds), artboard?: index (0-based; with to: \"artboard\", or \"auto\" choosing the artboard, the artboard to align to; the app passes the active one; default: the artboard under the center of the selection, else the first), bounds?: \"preview\"|\"geometric\" (default: the Use Preview Bounds preference; preview bounds take in strokes, geometry effects and projected 3D art), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles)} With anchor points selected (Direct Selection), the points align instead: to their own bounds, to the artboard (#1180), or, aligning to the key, to the key object's edges or center, or to the key anchor (select.key {id, anchor}); the key object or key anchor stays put, the key object with all its points; pixel snapping can move a key anchor when alignment makes its segment horizontal or vertical. Align by Optical Center (prefs alignOpticalCenters) uses painted outlines and glyphs for object centers, with bounds centers as fallback. A closed stroke-only shape with a brush uses its enclosed area when the stroke draws and falls back to its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint. A scatter brush contributes no paint when its artwork has no geometric bounds. The placement check uses the path length only when the object, the brushed stroke, and every enclosing group or layer have no visible effects. In that case, the brush also contributes no paint when the first copy falls past the end of the path. For Random size or spacing, the placement check uses the smallest value in the corresponding range. In preview mode, geometry-changing and projected 3D effects fall back to the preview bounds center. When Align to Glyph Bounds is enabled for the selected point or area text, the fallback uses its original glyph ink bounds if the text has ink, including the character stroke outset in preview mode. Align to Selection weights the centers by outline or bounds area when any outline is usable. If every object falls back, Align to Selection uses the center of the collective bounds. Align to Artboard and Align to Key Object use the center of their target",
             has_selection_or_guides,
             align
         ),
@@ -286,7 +293,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Distribute",
             ["Window", "Align"],
             None,
-            "{horizontal?: \"left\"|\"center\"|\"right\", vertical?: \"top\"|\"center\"|\"bottom\", spacing?: pt (used with a key, select.key: the key object, or the key guide, select.key {guide}, stays put and the lines are placed this far apart, outward from its line, in their order on that line; 0 puts them all on its line; a key guide along the axis leaves everything where it is; not used without a key, or with anchor points selected and no key object or key anchor), to?: \"selection\"|\"artboard\"|\"key\" (default: the key while there is one, else the selection; \"key\" without spacing distributes as \"selection\" does, except that with anchor points selected a key object's own points stay put; with anchor points selected, with \"selection\" or \"artboard\" the key anchor is not the key and all the points are spaced as without one; not used with spacing and a key object; with a key guide, \"selection\" or \"artboard\" distributes without it as the key), artboard?: index (0-based; with to: \"artboard\", the artboard to distribute across; the app passes the active one; default: as object.align's), bounds?: \"preview\"|\"geometric\" (default: the Use Preview Bounds preference; preview bounds take in strokes, geometry effects and projected 3D art), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles)} space the selected objects' left edges, centers or right edges (top edges, centers or bottom edges) in their order on that line, with the selected ruler guides across the axis (vertical ones for horizontal; #1597): a guide has no size, so its edges and center are its line, and guides along the axis stay. Without spacing and a key they are spaced evenly, the first and last stay put, and fewer than three don't move; with spacing and a key, see spacing (two are enough); with to: \"artboard\", the first one's left (top) edge goes to the artboard's left (top) edge, the last one's right (bottom) edge goes to the artboard's right (bottom) edge, and two are enough. With anchor points selected (Direct Selection), the points are spaced evenly between the first and the last along the axis instead (#1636); with spacing and a key object or a key anchor (select.key {id, anchor}), the key stays put and the other points are placed spacing apart, outward from its line, in their order along the axis; with a key object, no spacing and to omitted or set to key, its own points stay put and the others are spaced among themselves. Negative spacing reverses the steps and can move points across the reference line or bounds. Pixel snapping can move a key anchor on a newly horizontal or vertical segment",
+            "{horizontal?: \"left\"|\"center\"|\"right\", vertical?: \"top\"|\"center\"|\"bottom\", spacing?: pt (used with a key, select.key: the key object, or the key guide, select.key {guide}, stays put and the lines are placed this far apart, outward from its line, in their order on that line; 0 puts them all on its line; a key guide along the axis leaves everything where it is; not used without a key, or with anchor points selected and no key object or key anchor), to?: \"selection\"|\"artboard\"|\"key\" (default: the key while there is one, else the selection; \"key\" without spacing distributes as \"selection\" does, except that with anchor points selected a key object's own points stay put; with anchor points selected, with \"selection\" or \"artboard\" the key anchor is not the key and all the points are spaced as without one; not used with spacing and a key object; with a key guide, \"selection\" or \"artboard\" distributes without it as the key), artboard?: index (0-based; with to: \"artboard\", the artboard to distribute across; the app passes the active one; default: as object.align's), bounds?: \"preview\"|\"geometric\" (default: the Use Preview Bounds preference; preview bounds take in strokes, geometry effects and projected 3D art), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles)} space the selected objects' left edges, centers or right edges (top edges, centers or bottom edges) in their order on that line, with the selected ruler guides across the axis (vertical ones for horizontal; #1597): a guide has no size, so its edges and center are its line, and guides along the axis stay. Without spacing and a key they are spaced evenly, the first and last stay put, and fewer than three don't move; with spacing and a key, see spacing (two are enough); with to: \"artboard\", the first one's left (top) edge goes to the artboard's left (top) edge, the last one's right (bottom) edge goes to the artboard's right (bottom) edge, and two are enough. With anchor points selected (Direct Selection), the points are spaced evenly between the first and the last along the axis instead (#1636); with spacing and a key object or a key anchor (select.key {id, anchor}), the key stays put and the other points are placed spacing apart, outward from its line, in their order along the axis; with a key object, no spacing and to omitted or set to key, its own points stay put and the others are spaced among themselves. Negative spacing reverses the steps and can move points across the reference line or bounds. Pixel snapping can move a key anchor on a newly horizontal or vertical segment. Align by Optical Center (prefs alignOpticalCenters) uses painted outlines and glyphs for center distribution, with bounds centers as fallback. A closed stroke-only shape with a brush uses its enclosed area when the stroke draws and falls back to its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint. A scatter brush contributes no paint when its artwork has no geometric bounds. The placement check uses the path length only when the object, the brushed stroke, and every enclosing group or layer have no visible effects. In that case, the brush also contributes no paint when the first copy falls past the end of the path. For Random size or spacing, the placement check uses the smallest value in the corresponding range. In preview mode, geometry-changing and projected 3D effects fall back to the preview bounds center. When Align to Glyph Bounds is enabled for the selected point or area text, the fallback uses its original glyph ink bounds if the text has ink, including the character stroke outset in preview mode",
             can_distribute,
             distribute
         ),
@@ -304,7 +311,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Bounds",
             [],
             None,
-            "{x?, y?, width?, height?, reference?: whole number >= 0 (9-point grid 0..8; 0.0 equals 0; a whole number past 8 is read as 8; omitted: center, 4), proportional?, basis?: \"box\"|\"page\" (default: \"box\"; \"page\": width, height and the reference point are those of the bounds square to the page, as the Transform panel's fields set them, and a size scales along the page's axes, which slants art turned by an angle that is not a multiple of 90 unless the scale is proportional), origin?: [x, y] (a page point to keep in place before pixel snapping; omitted or null: use the reference point; an error with x or y, or with anchor points selected that move on their own), strokes?, corners?, copy?: bool, patterns?: bool (Transform Patterns), clampPreview?: bool (default true when previewing whole-object sizing: apply a minimum scale of 1e-4 on resizable axes; page basis also clamps the magnitude of mirrored scales and can refit the unclamped side of an unlinked preview; box basis clamps nonnegative scales; false disables the minimum scale; with Use Preview Bounds, a negative size adds twice any fixed margin that increases the measured size to the requested magnitude), typeAreas?: bool (area type: the frame is reshaped and the text reflows at its size; an explicit origin that moves the reshaped frame past its coordinate limit rejects the edit), objects?: bool (Transform Objects, as object.move), interpolate?: bool (with anchor points selected and only x or y changed: as path.moveAnchors's; default: prefs interpolateControlPoints), guideBox?: bool (as object.rotate's), guideLines?: bool (as object.rotate's)} (Transform panel; with basis \"box\", whole-object width/height and the reference point follow the bounding box, rotated with rotated objects; x, y are page coordinates; with Use Preview Bounds the values measure the visual bounds; with the typeGlyphBounds preference, each point type object selected as an object (not inside a selected group) is measured by its glyphs' ink (underline and strikethrough included), which the scale gives the size asked for; strokes/corners as object.scale; when the pixel-grid snap would leave a width or height given more than half a point off its fitted target, a pixel-aligned selection is sized again for the nearest whole-point size (Page sizing accounts for fixed preview margins when rounding the geometric size and keeps the reflection), kept only when its snapped size is nearer after Global Edit propagation, linked dimension rebuilds, path placement, and connector routing, with copies measured at their own path stops and with their bindings released; whole-object Box sizing compares the placed box axes, and Page sizing compares the page axes; sizing requires exact bounds within the work limit for transformed art and preview effects; position edits can use estimated bounds; page-based edits and edits with an explicit origin report a warning when pixel alignment takes precedence; with anchor points selected (Direct Selection) during an object edit without copy, the values are the combined bounds of those points and whole objects, square to the page regardless of basis, and only that selected art moves or scales, as with object.move (#1824))",
+            "{x?, y?, width?, height?, reference?: whole number >= 0 (9-point grid 0..8; 0.0 equals 0; a whole number past 8 is read as 8; omitted: center, 4), proportional?, basis?: \"box\"|\"page\" (default: \"box\"; \"page\": width, height and the reference point are those of the bounds square to the page, as the Transform panel's fields set them, and a size scales along the page's axes, which slants art turned by an angle that is not a multiple of 90 unless the scale is proportional), origin?: [x, y] (a page point to keep in place before pixel snapping; omitted or null: use the reference point; an error with x or y, or with anchor points selected that move on their own), strokes?, corners?, copy?: bool, patterns?: bool (Transform Patterns), clampPreview?: bool (default true when previewing whole-object sizing: apply a minimum scale of 1e-4 on resizable axes; page basis also clamps the magnitude of mirrored scales and can refit the unclamped side of an unlinked preview; box basis clamps nonnegative scales; false disables the minimum scale; with Use Preview Bounds, a negative size adds twice any fixed margin that increases the measured size to the requested magnitude), typeAreas?: bool (area type: the frame is reshaped and the text reflows at its size; an explicit origin that moves the reshaped frame past its coordinate limit rejects the edit), objects?: bool (Transform Objects, as object.move), interpolate?: bool (with anchor points selected and only x or y changed: as path.moveAnchors's; default: prefs interpolateControlPoints), guideBox?: bool (as object.rotate's), guideLines?: bool (as object.rotate's)} (Transform panel; with basis \"box\", whole-object width/height and the reference point follow the bounding box, rotated with rotated objects; hidden group members transform with the group; visible members set its box when any are present; x, y are page coordinates; with Use Preview Bounds the values measure the visual bounds; with the typeGlyphBounds preference, each point type object selected as an object (not inside a selected group) is measured by its glyphs' ink (underline and strikethrough included), which the scale gives the size asked for; strokes/corners as object.scale; when the pixel-grid snap would leave a width or height given more than half a point off its fitted target, a pixel-aligned selection is sized again for the nearest whole-point size (Page sizing accounts for fixed preview margins when rounding the geometric size and keeps the reflection), kept only when its snapped size is nearer after Global Edit propagation, linked dimension rebuilds, path placement, and connector routing, with copies measured at their own path stops and with their bindings released; whole-object Box sizing compares the placed box axes, and Page sizing compares the page axes; sizing requires exact bounds within the work limit for transformed art and preview effects; position edits can use estimated bounds; page-based edits and edits with an explicit origin report a warning when pixel alignment takes precedence; with anchor points selected (Direct Selection) during an object edit without copy, the values are the combined bounds of those points and whole objects, square to the page regardless of basis, and only that selected art moves or scales, as with object.move (#1824))",
             has_selection,
             set_bounds
         ),

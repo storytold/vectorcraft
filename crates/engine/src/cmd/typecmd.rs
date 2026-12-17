@@ -10,7 +10,7 @@ use vectorcraft_doc::{
 };
 
 use super::edit::selected_roots;
-use super::pathops::{length_given, number_given, shape_node};
+use super::pathops::{length_given, number_given, shape_node, with_trim_param};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, cmd, color_value, f64_req, has_doc, has_selection, index, index_opt, number_or,
     object_param, ok, switch_or, targets, text_param,
@@ -41,8 +41,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids}",
-            has_selection,
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            create_outlines_enabled,
             create_outlines
         ),
         cmd!(
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine → {ids, changed}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -589,16 +589,30 @@ fn overflow_note(ids: &[NodeId], left_out: &str) -> Option<String> {
     }
 }
 
-/// Whether Create Outlines has a text object to convert in the selected roots.
+/// Whether Create Outlines can convert the text in the selected roots.
 pub fn can_create_outlines(s: &Session) -> bool {
-    use std::ops::ControlFlow::{Break, Continue};
+    create_outlines_enabled(s).is_ok()
+}
 
-    let Ok(roots) = selected_roots(s) else { return false };
-    let Some(st) = s.active() else { return false };
-    roots
-        .iter()
-        .filter_map(|id| st.doc.node(*id))
-        .any(|node| node.try_walk(&mut |child| if matches!(child.kind, NodeKind::Text(_)) { Break(()) } else { Continue(()) }).is_break())
+fn create_outlines_enabled(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let roots = selected_roots(s).map_err(|err| err.to_string())?;
+    let st = s.doc().map_err(|err| err.to_string())?;
+    outline_texts(&st.doc, &roots).map(drop).map_err(|err| err.to_string())
+}
+
+/// The text Create Outlines can convert. One incompatible frame blocks the whole selection.
+fn outline_texts(d: &Document, roots: &[NodeId]) -> Result<Vec<NodeId>> {
+    let texts = text_ids(d, roots);
+    if texts.is_empty() {
+        return Err(EngineError::Other("Create Outlines: select text objects".into()));
+    }
+    if texts.iter().any(|id| {
+        d.node(*id).is_some_and(|n| n.extras().perspective.is_some() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some()))
+    }) {
+        return Err(bad("type.createOutlines", "detach text with stored frame paint from perspective before creating outlines"));
+    }
+    Ok(texts)
 }
 
 /// Text objects among `ids` and their descendants.
@@ -646,21 +660,36 @@ fn scale_text_attributes_enabled(s: &Session) -> std::result::Result<(), String>
 fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.scaleTextAttributes";
     let ids = text_targets(s, p, C)?;
-    let changed = s.edit("Scale Text Attributes", |d, _| {
+    let (changed, skipped) = s.edit("Scale Text Attributes", |d, _| {
         let mut n = 0usize;
+        let mut skipped = Vec::new();
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|node| &mut node.kind) else { continue };
-            if t.scale_text_attributes() {
-                refresh_bounds(t);
-                n += 1;
+            match t.try_scale_text_attributes() {
+                Ok(true) => {
+                    refresh_bounds(t);
+                    n += 1;
+                }
+                Ok(false) => {}
+                Err(reason) => skipped.push((id.0, reason)),
             }
         }
         if n == 0 {
-            return Err(EngineError::Other("Scale Text Attributes: selected type has no scale to bake".into()));
+            let reason = skipped.first().map_or("Scale Text Attributes: selected type has no scale to bake", |(_, reason)| *reason);
+            return Err(EngineError::Other(reason.into()));
         }
-        Ok(n)
+        Ok((n, skipped))
     })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed }))
+    Ok(with_contour_scale_warning(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed }), &skipped))
+}
+
+/// Report the text whose character contour prevented a scale bake during a partial edit.
+pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'static str)]) -> Value {
+    if !skipped.is_empty() {
+        result["warning"] = json!("Some text was skipped because scaling could not preserve its character contour.");
+        result["skipped"] = json!(skipped.iter().map(|(id, reason)| json!({ "id": id, "reason": reason })).collect::<Vec<_>>());
+    }
+    result
 }
 
 /// A path (or compound path) of `outline`, a piece of type `t`'s outline in text space, painted as
@@ -687,18 +716,15 @@ fn type_piece(d: &mut Document, t: &TextObject, bounds: kurbo::Rect, run: usize,
     out
 }
 
-fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
+fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, "type.createOutlines", create_text_outlines)
+}
+
+/// Outline the selected type and any glyph strokes that require filled paths.
+fn create_text_outlines(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
     let ids = s.edit("Create Outlines", |d, sel| {
-        let texts = text_ids(d, &roots);
-        if texts.is_empty() {
-            return Err(EngineError::Other("Create Outlines: select text objects".into()));
-        }
-        if texts.iter().any(|id| {
-            d.node(*id).is_some_and(|n| n.extras().perspective.is_some() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some()))
-        }) {
-            return Err(bad("type.createOutlines", "detach text with stored frame paint from perspective before creating outlines"));
-        }
+        let texts = outline_texts(d, &roots)?;
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
         let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());

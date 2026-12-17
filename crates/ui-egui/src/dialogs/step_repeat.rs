@@ -5,7 +5,8 @@
 //! Fields: `rows`, `columns`, `gapX`, `gapY` (pt), `margin` (pt), `fill` (as many as fit the
 //! artboard), `rotate` (`none`, `columns` or `rows`), `cutId` (an object of the selection, or
 //! empty for the selection itself), `spacing` (bounds or actual cut contour), `cutLayer` (optional
-//! destination) and `cutStroke` (an optional solid swatch for cuts sent to that layer).
+//! destination) and `cutStroke` (an optional solid swatch for cuts sent to that layer), and optional
+//! measured cut bridges.
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
@@ -128,6 +129,35 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>, strokes: Vec<(String, 
                 Some("none".into()),
             ),
         ),
+        Param::new(
+            "bridges",
+            tl!("Bridges"),
+            ParamKind::choice(
+                vec![
+                    ("none".into(), Label::from(tl!("None"))),
+                    ("count".into(), Label::from(tl!("By Count"))),
+                    ("spacing".into(), Label::from(tl!("By Spacing"))),
+                ],
+                Some("none".into()),
+            ),
+        ),
+        Param::new("bridgeCount", tl!("Bridge Count"), ParamKind::int(Some(1), Some(512), 4))
+            .enabled_when("bridges", FieldValue::Text("count".into())),
+        Param::number("bridgeSpacing", tl!("Maximum Bridge Spacing"), 36.0, 1.0, 2)
+            .length(lengths)
+            .enabled_when("bridges", FieldValue::Text("spacing".into())),
+        Param::number("bridgeWidth", tl!("Bridge Width"), 2.25, 0.1, 3)
+            .length(lengths)
+            .enabled_when_in("bridges", [FieldValue::Text("count".into()), FieldValue::Text("spacing".into())]),
+        Param::new(
+            "bridgePlacement",
+            tl!("Bridge Placement"),
+            ParamKind::choice(
+                vec![("even".into(), Label::from(tl!("Evenly Along the Path"))), ("extremes".into(), Label::from(tl!("Top, Bottom and Sides")))],
+                Some("even".into()),
+            ),
+        )
+        .enabled_when_in("bridges", [FieldValue::Text("count".into()), FieldValue::Text("spacing".into())]),
     ]
 }
 
@@ -145,6 +175,11 @@ pub fn fields() -> DialogFields {
         ("__hasCutLayer", FieldValue::Bool(false)),
         ("cutStroke", FieldValue::Text(String::new())),
         ("rotate", FieldValue::Text("none".into())),
+        ("bridges", FieldValue::Text("none".into())),
+        ("bridgeCount", FieldValue::Int(4)),
+        ("bridgeSpacing", FieldValue::Number(36.0)),
+        ("bridgeWidth", FieldValue::Number(2.25)),
+        ("bridgePlacement", FieldValue::Text("even".into())),
     ])
 }
 
@@ -172,6 +207,11 @@ fn params(f: &DialogFields) -> Value {
         if let Some(swatch) = f.text("cutStroke").filter(|text| !text.is_empty()) {
             p.insert("cutStroke".into(), json!({"swatch": swatch}));
         }
+    }
+    if let Some(mode @ ("count" | "spacing")) = f.text("bridges") {
+        let mut bridges = json!({"width": f.number("bridgeWidth").unwrap_or(2.25), "placement": f.text("bridgePlacement").unwrap_or("even")});
+        bridges[mode] = if mode == "count" { json!(count(f, "bridgeCount")) } else { json!(f.number("bridgeSpacing").unwrap_or(36.0)) };
+        p.insert("bridges".into(), bridges);
     }
     Value::Object(p)
 }
@@ -343,6 +383,33 @@ mod tests {
 
     fn objects(h: &Harness) -> usize {
         h.state().session.doc().unwrap().doc.layers[0].children().unwrap().len()
+    }
+
+    #[test]
+    fn bridge_modes_preview_and_an_invalid_request_keeps_the_dialog_open() {
+        let mut h = start(two_documents());
+        open(h.state_mut());
+        h.run_steps(2);
+        let cut_spans = |h: &Harness| {
+            let doc = &h.state().session.doc().unwrap().doc;
+            let path = doc.layers[0].children().unwrap()[0].path_data().unwrap();
+            path.subpaths.iter().filter(|span| !span.closed).count()
+        };
+        assert_eq!(cut_spans(&h), 0);
+        set(&mut h, "bridges", json!("count"));
+        set(&mut h, "bridgeCount", json!(3));
+        assert_eq!(cut_spans(&h), 3);
+        set(&mut h, "bridges", json!("spacing"));
+        set(&mut h, "bridgeSpacing", json!(40.0));
+        assert_eq!(cut_spans(&h), 5);
+        set(&mut h, "bridgeWidth", json!(40.0));
+        confirm(&mut h);
+        assert_eq!(cut_spans(&h), 0);
+        assert!(h.state().object_dialogs.step.is_some());
+        set(&mut h, "bridgeWidth", json!(2.25));
+        confirm(&mut h);
+        assert_eq!(cut_spans(&h), 5);
+        assert!(h.state().object_dialogs.step.is_none());
     }
 
     #[test]

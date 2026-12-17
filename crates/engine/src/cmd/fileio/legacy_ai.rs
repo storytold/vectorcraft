@@ -121,9 +121,11 @@ const FLATTENED: &str = "transparent images (see-through pixels, an enabled opac
 const OMITTED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are left out";
 const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is saved to a file of its own";
 
-/// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
-/// `range`; default all).
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+pub(super) fn check_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
+    save_options(cmd, f, doc, p).map(drop)
+}
+
+fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(SeeThrough, vectorcraft_eps::HiddenObjects, bool, Vec<usize>)> {
     let n = doc.artboards.len();
     if n == 0 {
         return Err(bad(cmd, "the document has no artboard"));
@@ -132,6 +134,13 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     let (hidden, outline_text) = (hidden_objects(cmd, p)?, outline_text(cmd, p)?);
     let picked: ArtboardPick = super::encode::options(&named(f), p)?;
     let boards = picked.resolve(n).map_err(|e| bad(cmd, e))?.unwrap_or_else(|| (0..n).collect());
+    Ok((mode, hidden, outline_text, boards))
+}
+
+/// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
+/// `range`; default all).
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+    let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
     let mut enc = Encoded { warnings: vec![FIDELITY.to_string()], ..Encoded::default() };
     if boards.len() > 1 {
         enc.warnings.push(SEPARATE.to_string());
@@ -143,8 +152,18 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
         let _reads = full.use_prepared_placed_reads();
         let mut d = full.into_owned();
-        if expand_appearances(&mut d) {
+        let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
+        if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
+        }
+        if raster.strokes_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::STROKES_LEFT);
+        }
+        if raster.patterns_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
+        }
+        if fallback {
+            note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
         }
         if mode == SeeThrough::Flatten {
             expand_image_patterns(&mut d)?;
@@ -178,9 +197,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     Ok(enc)
 }
 
-/// Expand Appearance of every layer's art whose appearance the format can't hold. Returns whether
-/// objects kept raster effects whose images would go past Expand Appearance's limits.
-fn expand_appearances(d: &mut Document) -> bool {
+/// Expand Appearance of every layer's art whose appearance the format can't hold.
+/// The budget counts objects left as they are.
+fn expand_appearances(d: &mut Document) -> super::super::effectcmd::RasterBudget {
     let brushes = vectorcraft_brush::library(d);
     let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
     let mut out = vec![];
@@ -188,7 +207,7 @@ fn expand_appearances(d: &mut Document) -> bool {
     for id in layers {
         super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
     }
-    raster.left > 0
+    raster
 }
 
 /// Expand every layer's pattern fills that paint an image with see-through pixels, a colorize paint,

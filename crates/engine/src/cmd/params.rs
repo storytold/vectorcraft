@@ -376,7 +376,10 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|k| !keys.contains(&k.as_str())) {
+    match given.keys().find(|key| {
+        let key = key.as_str();
+        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
+    }) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
     }
@@ -1121,8 +1124,7 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
-/// [`check_params`] for a step of a batch when `in_batch`: batches can't nest, so the steps of a
-/// `command.batch` or `action.batch` step aren't checked (running it reports that), however deep they go.
+/// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else { return Ok(()) };
     if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
@@ -1148,17 +1150,19 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             _ => {}
         }
     }
-    if matches!(id, "command.batch" | "action.batch") && !in_batch {
-        let empty = Value::Object(Default::default());
-        for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
-            if let Some(step_id) = step.get("command").and_then(Value::as_str) {
-                let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
-                let checked = check_params_in(step_id, step_params, true);
-                // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
-                match checked {
-                    Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
-                    checked => checked?,
-                }
+    let steps = match id {
+        "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
+        "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
+        _ => None,
+    };
+    let empty = Value::Object(Default::default());
+    for (i, step) in steps.into_iter().flatten().enumerate() {
+        if let Some(step_id) = step.get("command").and_then(Value::as_str) {
+            let checked = check_params_in(step_id, step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty), true);
+            // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
+            match checked {
+                Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
+                checked => checked?,
             }
         }
     }

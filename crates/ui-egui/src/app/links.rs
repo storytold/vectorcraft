@@ -145,15 +145,22 @@ impl VectorcraftApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn report_link_scan_warnings(&mut self, result: &serde_json::Value) {
-        use crate::io::save::{notes_of, show_with_notes};
-        let mut notes = notes_of(result);
+        self.show_background_warnings(crate::io::save::notes_of(result));
+    }
+
+    /// Shows `notes`, warnings that background work found, in the status bar: the first, with
+    /// " (+N)" for the others, and every one in its hover. They replace the earlier notes, except
+    /// the print failures that pending print batches still track, which follow them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_background_warnings(&mut self, mut notes: Vec<String>) {
+        use crate::io::save::show_with_notes;
         if let Some(first) = notes.first() {
             let status = match notes.len() - 1 {
                 0 => first.clone(),
                 more => format!("{first} (+{more})"),
             };
-            // A scan replaces earlier scan warnings, but pending print batches still need the
-            // tracked failures and their submission counts. Rebuild indexes after the warnings.
+            // Pending print batches need the tracked failures and their submission counts.
+            // Rebuild indexes after the warnings.
             let previous = self.ui.status_notes.take().map(|(_, notes)| notes).unwrap_or_default();
             let tracked = std::mem::take(&mut self.ui.script_print_failure_notes);
             let kept: std::collections::BTreeMap<_, _> =

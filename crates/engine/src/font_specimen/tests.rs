@@ -186,7 +186,7 @@ fn wrapped_samples_keep_bidi_embeddings_and_isolates() -> Result<(), String> {
 #[test]
 fn a_large_glyph_set_continues_on_new_pages() -> Result<(), String> {
     let glyphs: Vec<(char, (BezPath, u16))> = ('A'..='Z').chain('a'..='z').chain('À'..='ÿ').map(|ch| (ch, (block(300.), 500))).collect();
-    let letters = Letters { baseline: 800, glyphs: glyphs.into_iter().collect(), plan: Default::default() };
+    let letters = Letters { baseline: 800, glyphs: glyphs.into_iter().collect(), plan: Default::default(), fitted_offsets: Default::default() };
     let (doc, ..) = specimen_document(&letters, "Proof", "", "", &Features::default(), Some(&DEFAULT_SIZES))?;
     assert!(doc.artboards.len() > 2, "{} glyphs fill more than two pages: {}", letters.len(), doc.artboards.len());
     assert_eq!(page_groups(&doc).count(), doc.artboards.len());

@@ -32,6 +32,10 @@ pub struct Interaction {
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// A direct command changed the drawing preview's selection.
+    pub(crate) preview_selection_changed: bool,
+    /// The drawing preview has explicit new-art paints that automatic reselection should keep.
+    pub(crate) preview_defaults_only: bool,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
@@ -107,6 +111,12 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    pub(crate) fn clear_preview_commands(&mut self) {
+        self.preview_commands.clear();
+        self.preview_selection_changed = false;
+        self.preview_defaults_only = false;
+    }
+
     /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
     pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
         (tool_paints
@@ -145,6 +155,8 @@ pub(crate) struct HeldInteraction {
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// Stamps for objects set aside with the preview, restored only with that preview.
+    pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
     /// isolation when the command began; a cancel puts back the ones it changed as it left them.
     pub(crate) state: ViewState,
@@ -238,8 +250,12 @@ pub struct UndoGroup {
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
-    /// The document before the group's first edit, as the undo step that edit recorded keeps it.
+    /// The document snapshot in the group's current undo step, while that step is on Undo.
     pub(crate) first: Option<Arc<Document>>,
+    /// The redo steps cleared by the group's latest undo step, which a joined scope can restore.
+    pub(crate) redo: Vec<crate::HistoryEntry>,
+    /// The earlier cleared redo steps that remain valid if the group is canceled.
+    pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.
@@ -256,10 +272,15 @@ pub struct UndoGroup {
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
 }
 
-/// A `command.batch` journal entry's number and the steps of it that belong to an undo group, each
-/// with the index of the document it left active when it changed the active document
+/// A `command.batch` journal entry's number and the steps of it that belong to an undo group
 /// ([`UndoGroup::steps`]).
-pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
+pub(crate) type BatchSteps = (usize, Vec<(usize, BatchUndoStep)>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BatchUndoStep {
+    Command(Option<usize>),
+    Selection,
+}
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
 #[derive(Clone, Debug)]
