@@ -510,6 +510,13 @@ pub(crate) fn sync_text_layout(
             && old_text != text
         {
             let mut text = text.clone();
+            // The editing layer's paint is in editor space. An unchanged paint keeps the definition's;
+            // a changed one maps back by `inv` as [`sync`] maps the layer's art (`Node::transform`).
+            if old_text.type_path_paint == text.type_path_paint {
+                text.type_path_paint.clone_from(&stored_text.type_path_paint);
+            } else {
+                text.transform_type_path_paint(inv, &false.into());
+            }
             text.xf = stored_text.xf;
             if text.wrap != stored_text.wrap {
                 text.wrap.clone_from(&stored_text.wrap);
@@ -807,5 +814,62 @@ mod tests {
         assert!(plain(&stored[0]).is_empty(), "the definition's first frame is fully wrapped");
         assert_eq!(plain(&stored[1]), story, "the second frame receives the entire story");
         assert!(!plain(doc.node(first).unwrap()).is_empty(), "the editing layer keeps its own split");
+    }
+
+    #[test]
+    fn symbol_writeback_keeps_type_path_paint_in_symbol_space() {
+        use vectorcraft_color::{Color, Gradient, GradientGeom, GradientPaint, Paint};
+        let ramp = GradientPaint {
+            geom: Some(GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(100.0, 0.0), aspect: 1.0, focal: None }),
+            ..GradientPaint::new(Gradient::default())
+        };
+        let gradient = |ap: &Appearance| match ap.fill().map(|f| &f.paint) {
+            Some(Paint::Gradient(g)) => (**g).clone(),
+            _ => panic!("gradient fill"),
+        };
+        // An area text frame with a placed gradient on its type path, edited in a turned and moved
+        // editor. `recolor` changes the paint on the editing layer as well as the text.
+        let run = |recolor: bool| {
+            let mut doc = Document::new(300.0, 200.0);
+            let layer = doc.add_layer(Some("Editing"));
+            let id = doc.alloc_id();
+            let mut t = TextObject::point(Point::ZERO, "word", Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::Gradient(Box::new(ramp.clone())), Paint::None, 0.0)));
+            let frame = Node::new(id, NodeKind::Text(Box::new(t)));
+            doc.symbols.push(Symbol { name: "Painted".into(), dynamic: false, art: Arc::new(frame.clone()) });
+            let xf = Affine::translate((40.0, 10.0)) * Affine::rotate(0.35);
+            let mut part = frame;
+            part.transform(xf, false);
+            doc.insert(Some(layer), usize::MAX, part).unwrap();
+            doc.symbol_edit = Some(SymbolEdit {
+                symbol: "Painted".into(),
+                layer,
+                instance: None,
+                xf,
+                group: false,
+                changed: false,
+                back_isolation: None,
+                back_layer: None,
+            });
+            let before = doc.clone();
+            let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("frame") };
+            t.runs = TextObject::point(Point::ZERO, "word word word", Default::default()).runs;
+            if recolor {
+                let Some(Paint::Gradient(g)) = t.type_path_paint.as_deref_mut().and_then(|ap| ap.fill_mut()).map(|f| &mut f.paint) else {
+                    panic!("editor gradient")
+                };
+                g.gradient.stops[0].color = Color::rgb8(255, 0, 0);
+            }
+            assert!(sync_text_layout(&before, &before, &mut doc, &mut crate::cmd::textwrap::WrapRefreshBudget::new()).unwrap());
+            let NodeKind::Text(stored) = &doc.symbols[0].art.kind else { panic!("definition text") };
+            gradient(stored.type_path_paint.as_deref().expect("definition paint"))
+        };
+        assert_eq!(run(false), ramp, "an unchanged paint keeps the definition's gradient");
+        let recolored = run(true);
+        assert_eq!(recolored.gradient.stops[0].color, Color::rgb8(255, 0, 0), "the edited color reaches the definition");
+        let geom = recolored.geom.expect("placed gradient");
+        let near = |a: Point, b: Point| (a - b).hypot() < 1e-9;
+        assert!(near(geom.start, Point::new(0.0, 0.0)) && near(geom.end, Point::new(100.0, 0.0)), "the gradient stays in symbol space: {geom:?}");
     }
 }
