@@ -628,10 +628,7 @@ fn selection_keeps_the_box_and_outline_without_a_groups_passive_anchors() {
     let mut app = blank();
     let mut ids = Vec::new();
     for i in 0..24 {
-        let shape = app.run(
-            "shape.rectangle",
-            json!({"x": 20 + (i % 8) * 40, "y": 20 + (i / 8) * 40, "width": 20, "height": 20}),
-        ).unwrap();
+        let shape = app.run("shape.rectangle", json!({"x": 20 + (i % 8) * 40, "y": 20 + (i / 8) * 40, "width": 20, "height": 20})).unwrap();
         ids.push(id_of(&shape).0);
     }
     app.run("select.set", json!({"ids": ids})).unwrap();
