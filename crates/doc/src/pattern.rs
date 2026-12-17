@@ -1337,7 +1337,18 @@ impl RepeatSpec {
         let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance)).collect();
         Some(match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
-                let mut clip = (**b).clone();
+                let mut clip = match (&b.kind, crate::blend::node_path(b)) {
+                    // A compound boundary clips as one path with the member paths and fill rule
+                    // the layout reads, so no member paint or effect changes the clipped region.
+                    // It keeps the boundary's name and other attributes.
+                    (NodeKind::Compound { .. }, Some((path, rule, _))) => {
+                        let mut clip = (**b).clone();
+                        clip.kind = NodeKind::Path { path, rule, live: None, clipping: true, guide: false };
+                        clip
+                    }
+                    // A path keeps its live shape, so the expanded clip stays editable.
+                    _ => (**b).clone(),
+                };
                 zero_ids(&mut clip);
                 clip.appearance = crate::Appearance::basic(Paint::None, Paint::None, 0.0).into();
                 if let NodeKind::Path { clipping, .. } = &mut clip.kind {
@@ -2507,6 +2518,40 @@ mod tests {
         assert!(r.instances(None) > 1);
         let b = r.bounds(None).unwrap();
         assert_eq!(b, Rect::new(0.0, 0.0, 100.0, 100.0), "clipped to the boundary");
+    }
+
+    #[test]
+    fn a_compound_boundary_clips_with_the_geometry_the_layout_reads() {
+        let mut r = repeater(true);
+        let boundary = Arc::make_mut(r.source.last_mut().unwrap());
+        let mut member = sq(0.0, 0.0, 100.0);
+        Arc::make_mut(&mut member).appearance = Appearance::basic(Paint::None, pattern_paint("Member"), 4.0).into();
+        boundary.kind = NodeKind::Compound { children: vec![member], rule: craft_geom::FillRule::EvenOdd };
+        boundary.name = Some("Frame".into());
+        let (path, rule, _) = crate::blend::node_path(r.boundary().unwrap()).unwrap();
+        let out = r.expand(None);
+        let [g] = out.as_slice() else { panic!("one clip group: {}", out.len()) };
+        let NodeKind::Group { children, clip: true } = &g.kind else { panic!("a clip group") };
+        let NodeKind::Path { path: clip, rule: clip_rule, clipping: true, .. } = &children[0].kind else {
+            panic!("the compound boundary clips as one unpainted path")
+        };
+        assert_eq!(clip, &path, "the clip uses the member paths the layout reads");
+        assert_eq!(*clip_rule, rule);
+        assert_eq!(children[0].name.as_deref(), Some("Frame"), "the clip keeps the boundary's name");
+        assert_eq!(children[0].appearance.fill_paint(), Paint::None);
+        assert_eq!(children[0].appearance.stroke_paint(), Paint::None, "no member paint or effect reaches the clip");
+
+        // A single path boundary keeps its live shape on the clip.
+        let mut r = repeater(true);
+        let live = Box::new(crate::LiveShape::Line { a: Point::ZERO, b: Point::new(100.0, 100.0) });
+        if let NodeKind::Path { live: l, .. } = &mut Arc::make_mut(r.source.last_mut().unwrap()).kind {
+            *l = Some(live.clone());
+        }
+        let out = r.expand(None);
+        let [g] = out.as_slice() else { panic!("one clip group") };
+        let NodeKind::Group { children, clip: true } = &g.kind else { panic!("a clip group") };
+        let NodeKind::Path { live: kept, clipping: true, .. } = &children[0].kind else { panic!("the boundary clips") };
+        assert_eq!(kept.as_ref(), Some(&live), "the expanded clip stays a live shape");
     }
 
     #[test]
