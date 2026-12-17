@@ -1438,8 +1438,18 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
-The Gradient tool's vector and freeform annotators read the selected type path's gradient. Freeform point and line
-edits also use that paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
+The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
+When generated and editable artwork are selected together, the Gradient tool's proxies and mark selection follow
+the editable gradient shown on the canvas. The Gradient tool looks for a gradient across the selection and matches
+the active Appearance row in each editable object's stack. When both a group and its child are selected, the active
+row edit uses the group's stack.
+When a targeted layer's own row is active, the proxies and annotator show that row, which the edits change.
+Without an active row, a selected compound member shows the gradient that draws it, and a selected plain
+group, layer or Live Paint group shows no handles of its own gradient.
+
+The vector and freeform annotators read the selected type path's gradient. The Gradient tool's freeform point and
+line edits use the paint shown by the annotator. A frame edit requires a freeform gradient on the frame and leaves
+the characters unchanged.
 Point selection with `index: null` clears the mark even after the frame paint ceases to be freeform; the named
 frame and row must still be valid. Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
 frame independently of other selected frames. An unselected id is refused. An edit without `index` follows the
@@ -2877,6 +2887,11 @@ the last color beyond the chosen distance. An outward gradient uses the first co
 the shape and grades out to the last color at the edge of its painted extent. A contour stroke
 uses the stroke's outline, including its two sides, caps, and joins. Selection spanning
 requires a linear, radial, conic, or diamond gradient.
+
+When the Gradient tool displays a vector annotator, `gradient.selectStop` and
+`gradient.selectMidpoint` use the displayed gradient even if a contour gradient is
+selected first. The Gradient panel can show a contour gradient when the selection
+has no editable gradient with an annotator.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"showContourGradient","value":true}}}
@@ -6638,8 +6653,8 @@ inside a hidden or locked group or layer, on a template layer, or outside the is
 selection holds no other type, they return the error "select a text object".
 
 `select.same.fillColor`, `strokeColor`, `fillAndStroke`, `strokeWeight`, `opacity`, `blendingMode`, `appearance`,
-`shapeType`, `graphicStyle`, `appearanceAttribute` and `symbolInstance` compare the other objects with the first
-selected object, in selection order, that can be selected. That object can be of any kind: a group, a member of a
+`shapeType`, `appearanceAttribute` and `symbolInstance` compare the other objects with the first selected object,
+in selection order, that can be selected. That object can be of any kind: a group, a member of a
 group selected on its own, or, for `symbolInstance`, an object that is not a symbol instance, which matches nothing and
 leaves the selection empty. A selected object that is hidden or locked, inside a hidden or locked group or layer, on a
 template layer, on a locked artboard while nothing is isolated, or outside the isolated group is passed over. New art,
@@ -6669,9 +6684,20 @@ with no active row, so `appearanceAttribute` matches that object's first effect,
 effect, rather than the original row. A call that gave `item` uses that index on the new
 reference. If art is already selected or targeted, Reselect repeats the command using that current selection.
 
+`select.same.graphicStyle` uses the targeted layer's linked style, even for an empty layer. Otherwise it uses the
+linked style of the first selected object that can be selected. When that object is a member of a compound path or
+compound shape, the command uses the linked style of the outermost compound that draws it, unless the member is the
+targeted object or the command runs in isolation mode inside a compound path. After Deselect, Reselect restores the layer reference
+and repeats the query. If Undo removes the layer and Redo brings it back, Reselect can use that layer again. A new
+undo step recorded while the layer is absent discards the saved layer reference. If the layer was deleted,
+surviving reference objects supply the style. A replay that fails leaves nothing selected and keeps the current
+layer and the highlighted Layers panel rows.
+Canceling an undo group keeps a layer reference from a query run in that group if the layer
+exists after cancellation. Redo cannot attach a discarded reference to a layer with the same ID.
+
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
 ([help](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165)). It selects the
-objects like the first selected object by `by` and returns `{count, by}`. `by` is `fillColor`, `fillAndStroke`,
+objects matching the reference used by `by` and returns `{count, by}`. `by` is `fillColor`, `fillAndStroke`,
 `strokeColor`, `strokeWeight`, `opacity`, `blendingMode`, `appearance`, `graphicStyle`, `shapeType` or
 `symbolInstance`, which runs the `select.same.*` command of that name, or `all`, which selects the objects whose fill
 and stroke colors, stroke weight, opacity and blending mode all match (tints, compound paths and Live Paint faces as
@@ -6679,10 +6705,10 @@ and stroke colors, stroke weight, opacity and blending mode all match (tints, co
 compares are VectorCraft's own. A `by` given is kept for the session once the selection is made, and the menu checks
 it; without `by` the command uses the kept one, `all` until one is given. Any other `by` is an error that keeps the
 selection and the kept attribute, and an error of the `select.same.*` command it runs (for example "the selection has
-no graphic style") keeps the kept attribute too. It needs a selection and records no undo step; the journal records the
-attribute used, so a recorded action repeats it, and a script run that fails puts the kept attribute back. The button
-and the menu show while something is selected and the
-Object Options group is on, at the right end of the bar after the X, Y, W and H fields. They take only the room the
+no graphic style") keeps the kept attribute too. It needs an object selection or a targeted layer when `by` is
+`graphicStyle`. It records no undo step. The journal records the attribute used so a recorded action repeats it, and
+a script run that fails puts the kept attribute back. The button and the menu show while something is selected and
+the Object Options group is on, at the right end of the bar after the X, Y, W and H fields. They take only the room the
 other controls leave, so the bar leaves them out, together, before any other control.
 
 `select.object.allOnSameLayers` selects the objects on the layers and sublayers of the selected objects that can be
@@ -8718,9 +8744,10 @@ without Alt the style moves (`graphicStyle.move`). The art of a column or marker
 linked:
 `graphicStyle.new` can make a style from it, and `graphicStyle.redefine` leaves its look as it was and unlinks it,
 whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and the
-style the Appearance panel's object is linked to. `select.same.graphicStyle` selects objects that use the same style.
-Compound members match by the style that draws them, including in isolation within a compound shape.
-In isolation within a compound path, member paths match by their own graphic style links.
+linked style of the object shown in the Appearance panel. `select.same.graphicStyle` selects objects that share the
+targeted layer's linked style. Without a targeted layer, it uses the first eligible selected object. Compound
+members match by the style that draws them, including in isolation within a compound shape. In isolation within
+a compound path, member paths match by their own graphic style links.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
 
@@ -10646,6 +10673,11 @@ clear the selection to edit the drawing defaults.
 Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
 freeform art. A freeform default recolors its points along the edited stops.
+Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient,
+and the edit changes the other targets as usual. The command still
+checks the params against the freeform gradients it leaves out, and returns only the objects it
+edits. The Gradient tool sends it with the stops of the vector gradient bar it shows, so a stop edit
+there does not recolor selected freeform points.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
