@@ -522,7 +522,7 @@ fn rows(ty: &str, object: bool, doc: Option<Arc<Document>>, unit: UnitKind) -> V
         "bristle" => rows.extend(bristle_rows(doc, unit)),
         "calligraphic" => rows.extend(calligraphic_rows(doc)),
         _ => {
-            rows.extend(brush_art_options::rows(ty, object));
+            rows.extend(brush_art_options::rows(ty, object, doc.clone()));
             rows.push(preview_row(doc, ty));
         }
     }

@@ -1194,6 +1194,59 @@ fn pattern_options_preserve_bare_swatch_names_with_or_without_selected_art() {
 }
 
 #[test]
+fn pattern_options_preview_and_reopen_selected_nested_symbol_in_optional_tiles() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Symbol};
+
+    let mut app = app();
+    let mut instance = NodeId(0);
+    app.session
+        .edit("Symbols", |doc, _| {
+            let inner = Node::path(
+                doc.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 12.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(inner), dynamic: false });
+            let outer = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+            doc.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+            instance = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, Node::new(instance, NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY }))?;
+            Ok(())
+        })
+        .unwrap();
+    app.run("select.set", json!({"ids": [instance.0]})).unwrap();
+    let art = app.run("brush.selectionArt", json!({})).unwrap()["art"].clone();
+    open(&mut app, "Chain");
+    let selected = brush_art_options::selection_choice(&fields_of(&app)).unwrap();
+    set(&mut app, json!({"outerCornerTile": selected, "innerCornerTile": selected, "startTile": selected, "endTile": selected}));
+    let preview = brush_art_options::edited_def(&fields_of(&app));
+    for slot in ["outer_corner", "inner_corner", "start", "end"] {
+        assert_eq!(preview[slot], art);
+    }
+    let node: Node = serde_json::from_value(art.clone()).unwrap();
+    let snapshot = app.session.active().unwrap().doc.clone();
+    let preview_doc = brush_art_options::tile_doc(&node, Some(&snapshot), 152.0, 88.0).unwrap();
+    assert_eq!(preview_doc.symbols.len(), 2);
+    let image = crate::graphics::doc_image([152, 88], |_, _| Some(preview_doc)).unwrap();
+    let empty = crate::graphics::doc_image([152, 88], |w, h| Some(Document::new(w, h))).unwrap();
+    assert_ne!(image.pixels, empty.pixels, "nested symbol art must paint in the tile preview");
+    confirm(&mut app).unwrap();
+    let saved = app.run("brush.get", json!({"name": "Chain"})).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    let reopened: Document = serde_json::from_value(serde_json::to_value(doc).unwrap()).unwrap();
+    let reopened_brush = vectorcraft_brush::find(&reopened, "Chain").unwrap();
+    let reopened_def = serde_json::to_value(reopened_brush).unwrap();
+    for slot in ["outer_corner", "inner_corner", "start", "end"] {
+        assert_eq!(saved[slot], art);
+        assert_eq!(reopened_def[slot], art);
+        assert!(brush_art_options::tile_doc(&node, Some(&reopened), 152.0, 88.0).is_some());
+    }
+}
+
+#[test]
 fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
     use craft_geom::Rect;
     use std::sync::Arc;

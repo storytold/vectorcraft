@@ -516,11 +516,11 @@ pub(super) fn edited_def(f: &DialogFields) -> Value {
 /// The rows of Brush Options for brush type `ty` (`scatter`, `art` or `pattern`): the brush's own
 /// values, then Colorization. `object` is Options of Selected Object, which has no tiles and no
 /// scale or direction of the art.
-pub(super) fn rows(ty: &str, object: bool) -> Vec<Param> {
+pub(super) fn rows(ty: &str, object: bool, doc: Option<Arc<Document>>) -> Vec<Param> {
     let mut rows = match ty {
         "scatter" => scatter_rows(),
         "art" => art_rows(object),
-        _ => pattern_rows(object),
+        _ => pattern_rows(object, doc),
     };
     rows.extend(colorization_rows());
     rows
@@ -646,7 +646,7 @@ fn direction_row() -> Param {
     })
 }
 
-fn pattern_rows(object: bool) -> Vec<Param> {
+fn pattern_rows(object: bool, doc: Option<Arc<Document>>) -> Vec<Param> {
     // Scale, then the second scale (only when the scale follows the pen) and how it varies.
     let mut rows = vec![pen_size_row(PenSize {
         key: "scale",
@@ -662,7 +662,7 @@ fn pattern_rows(object: bool) -> Vec<Param> {
     rows.push(Param::number("spacing", tl!("Spacing"), 0.0, 1.0, 0).bounds(Some(lo), Some(hi)).unit(UnitKind::Percent));
     // The tiles belong to the brush; a path sets its own scale, spacing, flips, fit and colorization.
     if !object {
-        rows.push(tiles_row());
+        rows.push(tiles_row(doc));
     }
     rows.extend([check("flipAlong", tl!("Flip Along")), check("flipAcross", tl!("Flip Across"))]);
     let fits = vec![
@@ -699,10 +699,13 @@ pub(super) fn tile_choices(f: &DialogFields, corner: bool) -> Vec<(String, Strin
 /// The pattern's five tiles, each with its art (or None when the brush has no such tile). A menu
 /// below each preview selects retained art, no art, or a document pattern; corners also offer
 /// generated choices. The row's own key is the outer corner's; the other four are companions.
-fn tiles_row() -> Param {
+fn tiles_row(doc: Option<Arc<Document>>) -> Param {
     let names = [tl!("Outer Corner Tile"), tl!("Side Tile"), tl!("Inner Corner Tile"), tl!("Start Tile"), tl!("End Tile")];
     let keys = TILES.map(|(field, _)| tile_key(field));
     let (own, companions) = (keys[0].clone(), keys[1..].to_vec());
+    // Symbol definitions can change while the instance's own serialized art stays
+    // the same. Include the captured definitions in the thumbnail cache key.
+    let symbols_hash = doc.as_ref().and_then(|doc| serde_json::to_value(&doc.symbols).ok()).map_or(0, |v| art_hash(&v));
     Param::custom(own, tl!("Tiles"), move |ui, f, _| {
         let revision = Revision::new(vectorcraft_render::effects::stroke::trim_key());
         let preview_def = edited_def(f);
@@ -733,11 +736,14 @@ fn tiles_row() -> Param {
                         .filter(|_| shown.is_none())
                         .and_then(|v| serde_json::from_value::<Node>(v.clone()).ok());
                     let label = shown.and_then(|c| choices.iter().find(|(id, _)| id == c)).map_or(tl!("None"), |(_, l)| l.as_str()).to_string();
-                    let key_hash = drawn.and_then(|d| preview_def.get(d)).map_or(0, art_hash);
+                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    symbols_hash.hash(&mut hash);
+                    drawn.and_then(|d| preview_def.get(d)).map_or(0, art_hash).hash(&mut hash);
+                    let key_hash = hash.finish();
                     Stack::new().show(ui, |ui, _| {
                         match &art {
                             Some(art) => {
-                                let image = || blank_if_none([152, 88], |w, h| tile_doc(art, w, h));
+                                let image = || blank_if_none([152, 88], |w, h| tile_doc(art, doc.as_deref(), w, h));
                                 Picture::new(name, key_hash, &image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
                             }
                             None => {
@@ -883,17 +889,29 @@ pub(super) fn tip_doc(def: &Value, ty: &str, method: Colorization, w: f64, h: f6
     bp.move_to((0.0, 20.0));
     bp.curve_to((35.0, 6.0), (65.0, 34.0), (100.0, 20.0));
     let pieces = vectorcraft_brush::stroke_pieces(&Document::new(w, h), &brush, &bp, ap.stroke()?);
-    tile_doc(&Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()), w, h)
+    tile_doc(&Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()), None, w, h)
 }
 
 /// A document of `w` × `h` showing `art` scaled to fit, centred.
-fn tile_doc(art: &Node, w: f64, h: f64) -> Option<Document> {
-    let b = art.visual_bounds().or_else(|| art.geometric_bounds())?;
+pub(super) fn tile_doc(art: &Node, source: Option<&Document>, w: f64, h: f64) -> Option<Document> {
+    let b = if let Some(source) = source {
+        let symbols = source.symbol_boxes();
+        art.visual_bounds_with(&symbols).or_else(|| art.geometric_bounds_with(&symbols))?
+    } else {
+        art.visual_bounds().or_else(|| art.geometric_bounds())?
+    };
     let k = ((w - 8.0) / b.width().max(1e-6)).min((h - 8.0) / b.height().max(1e-6));
     if !k.is_finite() || k <= 0.0 {
         return None;
     }
-    let mut doc = Document::new(w, h);
+    // Keep the captured document's symbol, pattern and image resources, while
+    // rendering only the tile on a fresh layer. The snapshot remains untouched.
+    let mut doc = source.cloned().unwrap_or_else(|| Document::new(w, h));
+    if source.is_some() {
+        doc.layers.clear();
+        let layer = doc.alloc_id();
+        doc.layers.push(Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0))));
+    }
     let mut n = doc.reid(art);
     let xf = craft_geom::Affine::translate((w / 2.0, h / 2.0)) * craft_geom::Affine::scale(k) * craft_geom::Affine::translate(-b.center().to_vec2());
     n.transform(xf, true);
