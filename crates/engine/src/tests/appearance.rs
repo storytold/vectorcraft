@@ -2887,3 +2887,42 @@ fn an_aligned_edit_that_finds_every_effect_already_as_asked_warns_of_nothing() {
         assert_eq!(all.map(|id| node(&s, id)), before, "{context}");
     }
 }
+
+/// Soft Mix's check for a `mixingRate` its effects already have is of the whole call. With one object at the rate given, in
+/// another number form, and one at another rate, the call is an edit of both: the rate is written to both in the form
+/// given, and the warning counts both.
+#[test]
+fn an_aligned_soft_mix_rate_one_effect_has_already_is_written_to_it_when_another_differs() {
+    let mut s = session();
+    let [a, b, c] = [rect(&mut s, 0.0), rect(&mut s, 100.0), rect(&mut s, 200.0)];
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "pathfinder.softMix", "item": null, "params": {"mixingRate": 50.0}}));
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "pathfinder.softMix", "item": null, "params": {"mixingRate": 60.0}}));
+    run(&mut s, "effect.apply", json!({"ids": [c.0], "effect": "stylize.feather", "item": null}));
+    let rate = |s: &Session, id: NodeId| node(s, id).appearance.effects[0].params["mixingRate"].clone();
+    let stored = rate(&s, a);
+    let edit = json!({"ids": [a.0, b.0, c.0], "index": 0, "item": null, "aligned": true, "params": {"mixingRate": 50}});
+    let reply = run(&mut s, "effect.setParams", edit);
+    assert_eq!(reply["ids"], json!([a.0, b.0]), "{reply}");
+    assert_lists_left_out(&reply, &[c], "c has a feather");
+    assert_eq!((rate(&s, a).as_f64(), rate(&s, b).as_f64()), (stored.as_f64(), stored.as_f64()));
+    assert_ne!(rate(&s, a).is_f64(), stored.is_f64(), "a's rate is stored in the form given");
+}
+
+/// An aligned `effect.setParams` that changes no object still gives a rendered 3D effect's warning, alone: no object is
+/// listed as left out and the reply has no sentence about the edit.
+#[test]
+fn an_aligned_edit_that_changes_nothing_still_gives_the_rendered_3d_warning_alone() {
+    let mut s = session();
+    let [a, b] = [rect(&mut s, 50.0), rect(&mut s, 250.0)];
+    let stops = json!([{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]);
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+    let rendered = json!({"render": {"mode": "rendered"}});
+    let applied = run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "threeD.extrude", "item": null, "params": rendered}));
+    assert!(applied["warning"].is_string(), "a rendered 3D effect over a gradient warns: {applied}");
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    let before = [node(&s, a), node(&s, b)];
+    let reply = run(&mut s, "effect.setParams", json!({"ids": [a.0, b.0], "index": 0, "item": null, "aligned": true, "params": rendered}));
+    assert_eq!([node(&s, a), node(&s, b)], before);
+    assert_eq!(reply, json!({"ids": [], "warning": applied["warning"]}));
+}

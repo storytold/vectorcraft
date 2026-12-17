@@ -1027,7 +1027,10 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     // The reply's `ids` hold every object the effect was found in, also one that stores it as asked already. The
     // warning counts the objects whose stored effect the edit changed (its ID, parameters or visibility), whatever the
     // edit set. The comparison is of what is stored: a value the effect only drew with (a default it did not store) or
-    // held in another number form (5.0 for 5) is written to it, and that object counts as changed.
+    // held in another number form (5.0 for 5) is written to it, and that object counts as changed. A call
+    // `set_params_on` finds to be no edit (only `params` every effect has already, compared by value and with defaults,
+    // where all take Pathfinder Options or all are 3D, or only the 3D type every effect already is) writes nothing, so
+    // it changes no object and answers `{ids: []}`.
     let before = target_effects(s, &targets)?;
     let out = set_params_on(s, p, index, &targets)?;
     let d = &s.doc()?.doc;

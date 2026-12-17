@@ -1730,10 +1730,17 @@ but an aligned effect edit skips a target whose row is missing or whose list lac
 When an aligned `effect.setParams`, `effect.remove` or `effect.duplicate` changes an object and skips other targets,
 its answer also has `skipped`, the ids of the skipped targets, each once however often it was given or reached, and a
 `warning` that counts the objects whose stored effect it changed among all of them. An `effect.setParams` target
-whose matching effect is stored as asked already is in `ids` and is neither counted as changed nor skipped; the warning
-then also says how many such targets there are and how many were skipped. The comparison is of the stored effect: a
+whose matching effect is stored as asked already is in `ids` (not in the no-edit calls below) and is neither counted
+as changed nor skipped; the warning then also says how many such targets there are and how many were skipped. The
+comparison is of the stored effect: a
 value equal to one the effect only draws with (a default it does not store) or stores in another number form (5.0 for
-5) is written to it, and that target counts as changed. A graph design's art is not a target and is not listed, given
+5) is written to it, and that target counts as changed. Some `effect.setParams` calls are no edit: when
+every matching effect takes Pathfinder Options (the Pathfinder effects but Trap), or every one is a 3D effect, a valid
+call that gives `params` they already have and nothing else, numbers compared by value and their defaults counted (a
+Soft Mix `mixingRate` of 50 over a stored 50.0), writes nothing and answers `{"ids": []}`, without `skipped`. So does one
+that gives the `threeDType` every one already is and nothing else. The warning `effect.setParams` gives for a rendered 3D
+effect is apart from the partial-edit warning: a call that changes no object still has it, and where both apply it
+follows the partial-edit warning after `; `. A graph design's art is not a target and is not listed, given
 as the reference or elsewhere in `ids`, and neither is an id inside another given one. A call that skips no target,
 changes no object or has no `aligned: true` answers without `skipped`. An aligned `effect.apply` does not list the
 targets it skips.
