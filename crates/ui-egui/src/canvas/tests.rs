@@ -830,13 +830,27 @@ fn a_release_ends_the_image_trace_hold_without_the_panel() {
     frame(&mut app, &ctx, vec![press(true)]);
     assert_eq!(app.ui.trace_hold_source, None, "a later press does not show the source image");
     frame(&mut app, &ctx, vec![press(false)]);
-    // A secondary button still down does not keep the hold past the primary button's release.
-    let secondary = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
-    frame(&mut app, &ctx, vec![press(true), secondary(true)]);
-    app.ui.trace_hold_source = Some(std::sync::Arc::new(vec![id]));
-    frame(&mut app, &ctx, vec![press(false)]);
+}
+
+/// A secondary button still down does not keep the eye-button hold past the primary button's
+/// release. The passes run only the hold's release check: a secondary press on the canvas opens
+/// its menu, which takes the pointer.
+#[test]
+fn a_secondary_button_down_does_not_keep_the_image_trace_hold() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = egui::Context::default();
+    let at = pos2(400.0, 300.0);
+    let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+    let pass = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| end_released_trace_hold(app, ui.ctx())).drop_without_applying_deltas();
+    };
+    pass(&mut app, vec![egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, true), button(egui::PointerButton::Secondary, true)]);
+    app.ui.trace_hold_source = Some(std::sync::Arc::new(vec![vectorcraft_doc::NodeId(1)]));
+    pass(&mut app, vec![]);
+    assert!(app.ui.trace_hold_source.is_some(), "held while the primary button is down");
+    pass(&mut app, vec![button(egui::PointerButton::Primary, false)]);
     assert_eq!(app.ui.trace_hold_source, None, "the primary release ends the hold while the secondary button is down");
-    frame(&mut app, &ctx, vec![secondary(false)]);
 }
 
 /// The canvas decides which tool's marks and widgets to show for the pointer where it is in the same frame: once a

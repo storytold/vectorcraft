@@ -1133,7 +1133,7 @@ pub struct UiState {
     #[serde(skip)]
     pub trace_hold_source: Option<std::sync::Arc<Vec<vectorcraft_doc::NodeId>>>,
     /// The window whose pointer holds the eye button down: the main window, or the floating
-    /// window of the Image Trace panel. The hold ends when that window's pointer is released.
+    /// window of the Image Trace panel. The canvas ends the hold when that window's primary button is up.
     #[serde(skip)]
     pub trace_hold_viewport: egui::ViewportId,
     /// Ignore Color's one-shot canvas sampler; independent of the eye button's press lifetime.

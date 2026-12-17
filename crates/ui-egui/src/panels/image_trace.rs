@@ -353,7 +353,7 @@ fn run_reporting(app: &mut VectorcraftApp, id: &str, params: Value) {
 /// view the source image
 /// (<https://web.archive.org/web/20250831090623/https://helpx.adobe.com/illustrator/using/image-trace.html>).
 /// `ctx` is the pass of the window the panel is drawn in, the main window or the panel's floating
-/// window: the canvas ends the hold when that window's pointer is released.
+/// window: the canvas ends the hold when that window's primary button is up.
 fn hold_source(app: &mut VectorcraftApp, ctx: &egui::Context, down: bool) {
     let ids = app
         .session
