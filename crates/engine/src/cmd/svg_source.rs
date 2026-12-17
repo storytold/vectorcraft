@@ -1222,12 +1222,28 @@ mod tests {
 
     #[test]
     fn recorded_svg_edit_rejects_a_replay_after_a_matching_group_loses_a_path() {
+        rejects_a_replay_after_a_matching_group_loses_a_path(false);
+    }
+
+    #[test]
+    fn recorded_svg_edit_rejects_a_replay_after_a_matching_group_loses_its_first_path() {
+        rejects_a_replay_after_a_matching_group_loses_a_path(true);
+    }
+
+    /// `line_first` draws each group's line before its frame, which puts the line on the other side
+    /// of the frame in the group's children.
+    fn rejects_a_replay_after_a_matching_group_loses_a_path(line_first: bool) {
         let mut session = editing_session();
         // Each group holds a frame and a line inside it, so removing the line keeps the group's bounds.
         let mut add_group = |y: i32| {
             let (bottom, middle) = (y + 20, y + 10);
+            let line_d = format!("M20 {middle} L30 {middle}");
+            let earlier = if line_first { Some(session.execute("path.create", &json!({"d":line_d})).unwrap()) } else { None };
             let frame = session.execute("path.create", &json!({"d":format!("M10 {y} L50 {y} L50 {bottom} L10 {bottom} Z")})).unwrap();
-            let line = session.execute("path.create", &json!({"d":format!("M20 {middle} L30 {middle}")})).unwrap();
+            let line = match earlier {
+                Some(line) => line,
+                None => session.execute("path.create", &json!({"d":line_d})).unwrap(),
+            };
             session.execute("select.set", &json!({"ids":[frame["id"], line["id"]]})).unwrap();
             (session.execute("object.group", &json!({})).unwrap(), line)
         };
@@ -1246,7 +1262,9 @@ mod tests {
         session.execute("edit.undo", &json!({})).unwrap();
 
         // The model group loses its line while Global Edit stays on. Replay must neither delete the
-        // matching group's line nor leave its frame different from the recording.
+        // matching group's line nor leave its frame different from the recording. With the line on
+        // either side of the frame, the matching group's children differ from the model's, so it
+        // keeps its frame and its line, and the replay is rejected.
         session.execute("select.none", &json!({})).unwrap();
         session.execute("edit.clear", &json!({"ids":[line["id"]]})).unwrap();
         assert!(session.doc().unwrap().global_edit.is_some());
