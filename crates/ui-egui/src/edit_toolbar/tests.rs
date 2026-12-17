@@ -629,26 +629,47 @@ fn basic_or_advanced_takes_the_drawer_to_the_tools_panel() {
     assert_eq!(crate::custom_toolbars::find(&app.ui, "Mine").unwrap().slots, [["pen"]], "Mine as it was");
 }
 
-/// The drawer's menu names its layout rows Basic and Advanced, and checks the one the Tools panel
-/// has, in either layout; picking the other moves the check.
+/// The drawer's menu names its layout rows Basic and Advanced and checks the one the Tools panel
+/// has, also while the drawer edits a toolbar made with New Toolbar; picking the other row switches
+/// the Tools panel and moves the check.
 #[test]
 fn the_drawer_menu_names_basic_and_advanced_and_checks_the_layout_shown() {
     use crate::tests::panel_harness::Panel;
     use craft::behavior::Mixed;
-    const MENU: &str = "Drawer Menu"; // PLAN: assumed `RailWords::drawer_menu` in English
+    const MENU: &str = "Drawer Menu";
     let mut app = app();
-    app.run("window.editToolbar", json!({"open": true})).unwrap();
+    app.session.prefs.interface_language = "en".into();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    app.run("window.editToolbar", json!({"toolbar": "Mine", "open": true})).unwrap();
     let mut window = Panel::new(app, |app, ui| app.ui(ui));
-    for advanced in [false, true, false] {
-        crate::menus::invoke(&mut window.app(), "window.toolbarAdvanced", json!({ "advanced": advanced }));
-        window.frame();
+    for (shown, pick) in [(false, "Advanced"), (true, "Basic"), (false, "Advanced")] {
         window.click(MENU);
-        assert_eq!((window.count_named("Basic"), window.count_named("Advanced")), (1, 1), "one row for each layout, with advanced {advanced}");
+        assert_eq!((window.count_named("Basic"), window.count_named("Advanced")), (1, 1), "one row for each layout, with Advanced {shown}");
         let checks = (window.toggled("Basic"), window.toggled("Advanced"));
-        assert_eq!(checks, (Some(Mixed::Same(!advanced)), Some(Mixed::Same(advanced))), "only the layout shown is checked");
-        window.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(checks, (Some(Mixed::Same(!shown)), Some(Mixed::Same(shown))), "only the layout shown is checked");
+        window.click(pick);
+        assert_eq!(window.app().ui.toolbar_advanced, !shown, "{pick} switches the Tools panel");
+        window.frame();
     }
-    assert!(!window.app().ui.toolbar_advanced);
+    assert_eq!(crate::custom_toolbars::drawer_target(&window.app().ui), None, "the drawer went to the Tools panel");
+}
+
+/// `window.toolbarAdvanced` is checked by its `advanced` param against the Tools panel's layout, by
+/// the layout alone without one (Window › Toolbars › Advanced), and never with a param the command
+/// rejects.
+#[test]
+fn the_advanced_item_is_checked_by_its_layout_param() {
+    let mut app = app();
+    for advanced in [false, true] {
+        app.run("window.toolbarAdvanced", json!({ "advanced": advanced })).unwrap();
+        let checked = |p: Value| crate::menus::checked(&app, "window.toolbarAdvanced", &p);
+        assert_eq!(checked(json!({})), Some(advanced), "no param follows the layout");
+        assert_eq!(checked(json!({ "advanced": null })), Some(advanced), "null is no param");
+        assert_eq!(checked(json!({ "advanced": advanced })), Some(true), "the layout shown");
+        assert_eq!(checked(json!({ "advanced": !advanced })), Some(false), "the other layout");
+        assert_eq!(checked(json!({ "advanced": "true" })), Some(false), "a param the command rejects");
+        assert!(app.run("window.toolbarAdvanced", json!({ "advanced": "true" })).is_err());
+    }
 }
 
 /// A toolbar edited and saved before the Trim at Crossings Tool joined the Scissors group keeps

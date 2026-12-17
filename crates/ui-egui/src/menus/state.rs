@@ -1,4 +1,4 @@
-use super::run::{normalize_panel, toolbar_double, toolbar_panel};
+use super::run::{normalize_panel, opt_bool, toolbar_double, toolbar_panel};
 use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
@@ -83,10 +83,13 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .is_some_and(|g| crate::chrome::CONTROL_BAR_GROUPS.contains(&g) && !app.ui.control_bar_hidden_groups.contains(g)),
         "window.toolbar" => crate::toolbar::shown(&app.ui),
         // With an `advanced` param the item picks that layout (the Edit Toolbar drawer's Basic and Advanced rows), and
-        // is checked while the Tools panel has it; without one it turns Advanced on and off.
-        "window.toolbarAdvanced" => {
-            p.get("advanced").and_then(Value::as_bool).map_or(app.ui.toolbar_advanced, |advanced| advanced == app.ui.toolbar_advanced)
-        }
+        // is checked while the Tools panel has it; without one it turns Advanced on and off. An `advanced` that is not
+        // true or false, which the command rejects, is never checked.
+        "window.toolbarAdvanced" => match opt_bool(p, "advanced") {
+            Ok(None) => app.ui.toolbar_advanced,
+            Ok(Some(advanced)) => advanced == app.ui.toolbar_advanced,
+            Err(_) => false,
+        },
         "window.toolbarCompact" => app.ui.toolbar_compact,
         "window.toolbarColumns" => toolbar_panel(&app.ui, p).is_ok_and(|panel| toolbar_double(&app.ui, &panel)),
         "window.editToolbar" => {
