@@ -388,6 +388,58 @@ mod tests {
     }
 
     #[test]
+    fn pattern_raster_ends_paint_from_document_resources() {
+        use vectorcraft_brush::{Brush, BrushKind, Colorization, PatternBrush};
+        use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+        let mut d = doc_with_line(Some("Image ends"), 1.0);
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("red-tile".into(), ImageBlob::png(png));
+        let tile = Node::new(
+            d.alloc_id(),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "red-tile".into(),
+                width: 4,
+                height: 4,
+                xf: Affine::translate((0.0, -4.0)) * Affine::scale_non_uniform(5.0, 2.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        let side = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, -2.0, 10.0, 2.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        vectorcraft_brush::store(
+            &mut d,
+            &[Brush {
+                name: "Image ends".into(),
+                kind: BrushKind::Pattern(PatternBrush {
+                    side,
+                    start: Some(tile.clone()),
+                    end: Some(tile),
+                    colorization: Colorization::None,
+                    ..Default::default()
+                }),
+            }],
+        );
+        let mut renderer = Renderer::new();
+        let painted = render(&mut renderer, &d);
+        for x in [30, 170] {
+            let p = painted.pixel(x, 50);
+            assert!(p[0] > 200 && p[1] < 50 && p[2] < 50, "image end at {x}: {p:?}");
+            assert_eq!(painted.pixel(x, 56), [255, 255, 255, 255]);
+        }
+        assert!(dark(painted.pixel(100, 50)), "side remains black");
+        assert_eq!(render(&mut renderer, &d).pixels, painted.pixels, "cached rendering retains the image ends");
+    }
+
+    #[test]
     fn calligraphic_brush_paints_wider_than_the_stroke() {
         let mut r = Renderer::new();
         let plain = render(&mut r, &doc_with_line(None, 1.0));
