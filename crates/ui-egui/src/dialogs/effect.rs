@@ -1108,6 +1108,41 @@ mod tests {
         }
     }
 
+    /// A 3D effect has a dialog of its own, which is handed the same target: Edit from the Effect menu changes the
+    /// Extrude the dialog shows and the same Extrude of another object, wherever it is in that object's list, and not
+    /// another effect that an object has at the index of the one shown.
+    #[test]
+    fn edit_of_a_3d_effect_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
+        use craft::ui::dialog::StackDialog as _;
+
+        let extrude = vectorcraft_effects::EXTRUDE;
+        let angle = |app: &VectorcraftApp, node: u64, index: usize| effects_of(app, node, None)[index].params["rotationX"].as_f64();
+        let mut app = app();
+        let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
+        // The Extrude is first in the back object's list and second in the front object's.
+        for (node, effect, params) in [
+            (back, extrude, json!({"rotationX": 12})),
+            (middle, "distort.zigZag", json!({"size": 7})),
+            (front, "distort.zigZag", json!({"size": 9})),
+            (front, extrude, json!({"rotationX": 12})),
+        ] {
+            app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": params})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
+        let (zig_zags, was) = ([middle, front].map(|node| effects_of(&app, node, None)[0].clone()), angle(&app, front, 1));
+        edit_from_the_menu(&mut app, extrude);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let turned = super::super::three_d::with_fields(&mut app, |d| (d.id(), d.set_json_field(&ctx, "rotationX", json!(25))));
+        let (dialog, Ok(())) = turned.expect("Edit opens the 3D dialog") else { panic!("the 3D dialog refused the angle") };
+        // The 3D dialog holds its OK until the next frame, which runs it.
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
+        effect_frame(&mut app);
+        assert!(app.three_d_dialog.is_none(), "OK was not refused");
+        assert_ne!(angle(&app, front, 1), was, "the other object's Extrude is edited");
+        assert_eq!(angle(&app, front, 1), angle(&app, back, 0), "to the angle of the Extrude the dialog showed");
+        assert_eq!([middle, front].map(|node| effects_of(&app, node, None)[0].clone()), zig_zags, "a Zig Zag is not that Extrude");
+    }
+
     /// Zig Zag's Ridges per segment is a plain count and Roughen's Detail a count per inch: neither row shows a
     /// percent sign, while Size with Relative, a share of the object's size, shows one.
     #[test]
