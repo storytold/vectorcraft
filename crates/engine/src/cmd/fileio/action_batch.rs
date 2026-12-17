@@ -418,6 +418,8 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], stem: &str, defa
 
     let params = json!({"label": run.label, "commands": run.steps, "requireSavePath": true});
     let mut assigned: Option<PathBuf> = None;
+    // The file the steps play on, which keeps its name after a Save As step moves the document.
+    let input = s.active().and_then(|st| st.path.clone().or_else(|| st.links_from.clone()));
     let result = s.execute_with("command.batch", &params, |s, _, p| {
         batch_with(s, p, |step| match step {
             Step::Prepare(s, step) => {
@@ -425,8 +427,9 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], stem: &str, defa
                     return;
                 }
                 assigned = s.active().and_then(|st| {
-                    let source = st.path.as_deref().or(st.links_from.as_deref()).map(Path::new);
-                    rewrite_paths(run, &st.doc, stem, output_extension(default_ext), step, written, source)
+                    let current = st.path.as_deref().or(st.links_from.as_deref());
+                    let sources: Vec<&Path> = current.into_iter().chain(input.as_deref()).map(Path::new).collect();
+                    rewrite_paths(run, &st.doc, stem, output_extension(default_ext), step, written, &sources)
                 });
             }
             Step::Completed(result) => {
@@ -879,7 +882,8 @@ fn open_font_source(step: &Value, source: Option<&Path>, folder: &str) -> Option
 }
 
 /// Number a redirected export against current artboard names, reserved saves, prior writes, and existing files.
-/// A font or specimen export also skips the name of the open source file when it is in the destination folder.
+/// A font or specimen export also skips the names of `sources` (the open document's file and the
+/// file the steps play on) that are in the destination folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn rewrite_paths(
     run: &Run<'_>,
@@ -888,7 +892,7 @@ fn rewrite_paths(
     ext: &str,
     step: &mut Value,
     written: &HashSet<String>,
-    source: Option<&Path>,
+    sources: &[&Path],
 ) -> Option<PathBuf> {
     let folder = run.dest_folder?;
     let mut output = redirected_output(run, step, doc, ext)?;
@@ -897,9 +901,10 @@ fn rewrite_paths(
         let reserved: Vec<_> = destination_output(run, ext).into_iter().chain(saves).collect();
         let parts = if output.artboards || reserved.iter().any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
         let reserved: HashSet<_> = reserved.iter().flat_map(|output| output.file_names(stem, &parts)).collect();
-        let open = open_font_source(step, source, folder);
-        let _ = output
-            .number_export(stem, &parts, Some(folder), |name| reserved.contains(name) || written.contains(name) || open.as_deref() == Some(name));
+        let open: Vec<String> = sources.iter().filter_map(|&source| open_font_source(step, Some(source), folder)).collect();
+        let _ = output.number_export(stem, &parts, Some(folder), |name| {
+            reserved.contains(name) || written.contains(name) || open.iter().any(|open| open == name)
+        });
     }
     set_output_path(step, folder, stem, &output)
 }
@@ -1111,6 +1116,37 @@ mod tests {
             .unwrap();
         assert_eq!(result["failed"], 0, "{result}");
         assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dir.join("A-2.svg"))), "{result}");
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    /// A Save As step that moves the document elsewhere does not free its input file's name.
+    #[test]
+    fn batch_numbers_a_font_export_over_its_input_after_a_save_as() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-font-over-input-after-save-as");
+        let source = write_svg(&dir, "A.svg", "#f00");
+        let before = std::fs::read(&source).unwrap();
+        let other = vectorcraft_testkit::TempDir::new("batch-font-save-as-elsewhere");
+        let moved = other.join("Moved.vectorcraft");
+
+        let result = Session::new()
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": (dir.to_string_lossy()),
+                    "destination": "none",
+                    "destinationFolder": (dir.to_string_lossy()),
+                    "overrideSave": false,
+                    "overrideExport": true,
+                    "commands": [
+                        {"command": "file.saveAs", "params": {"path": (moved.to_string_lossy())}},
+                        {"command": "document.exportFont", "params": {"format": "svg", "family": "Proof", "sequence": "A"}},
+                    ],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert!(moved.exists(), "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][1]["path"], json!((dir.join("A-2.svg"))), "{result}");
         assert_eq!(std::fs::read(&source).unwrap(), before);
     }
 

@@ -569,7 +569,10 @@ fn a_near_page_height_sample_moves_past_a_heading_that_cannot_fit_with_it() -> R
 #[test]
 fn wide_and_tall_glyphs_fit_their_grid_cells() -> Result<(), String> {
     let tall = Rect::new(20., -1500., 320., 2500.).to_path(0.1);
-    let letters = Letters::from([('A', (block(2400.), 2500)), ('B', (block(300.), 400)), ('C', (tall, 400))]);
+    // D reaches only below the baseline and E only above it, so each needs its own side's limit.
+    let deep = Rect::new(20., -1500., 320., -100.).to_path(0.1);
+    let high = Rect::new(20., 0., 320., 2500.).to_path(0.1);
+    let letters = Letters::from([('A', (block(2400.), 2500)), ('B', (block(300.), 400)), ('C', (tall, 400)), ('D', (deep, 400)), ('E', (high, 400))]);
     let features = Features::default();
     let (specimen, ..) = specimen_document(&letters, "Proof", "", "A", &features, Some(&[12.]))?;
     let mut bytes = export(&letters, "Proof", "", "ttf")?;
@@ -593,14 +596,16 @@ fn wide_and_tall_glyphs_fit_their_grid_cells() -> Result<(), String> {
         for pair in art.windows(2) {
             let (NodeKind::Path { .. }, NodeKind::Group { .. }) = (&pair[0].kind, &pair[1].kind) else { continue };
             let (cell, glyph) = (pair[0].geometric_bounds().ok_or("no cell")?, pair[1].geometric_bounds().ok_or("no glyph")?);
-            assert!(glyph.y0 >= cell.y0 - 1e-6 && glyph.y1 <= cell.y1 + 1e-6, "the glyph at {glyph:?} crosses its row edges {cell:?}");
+            let label_top = cell.y1 - LABEL_SIZE * 2.4;
+            assert!(glyph.y0 >= cell.y0 - 1e-6, "the glyph at {glyph:?} crosses the top of its cell {cell:?}");
+            assert!(glyph.y1 <= label_top + 1e-6, "the glyph at {glyph:?} reaches into the code label below {label_top}");
             assert!(cell.inset(1e-6).contains_rect(glyph), "the glyph at {glyph:?} spills out of its cell {cell:?}");
             assert!((glyph.center().x - cell.center().x).abs() < 1e-6, "the glyph at {glyph:?} is centered in its cell {cell:?}");
             let content = page_content(doc, cell).ok_or("the cell is off every page")?;
             assert!(content.inset(1e-6).contains_rect(glyph), "the glyph at {glyph:?} crosses the page margins {content:?}");
             cells += 1;
         }
-        assert_eq!(cells, 3, "each glyph has a cell");
+        assert_eq!(cells, 5, "each glyph has a cell");
     }
     Ok(())
 }
