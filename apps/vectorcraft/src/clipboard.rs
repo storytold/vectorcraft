@@ -441,8 +441,9 @@ mod win {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
     use clipboard_win::{formats, options::NoClear, raw};
-    use craft::platform::clipboard::{ClipboardSession, EMF, EPS, PDF, SVG, SystemClipboard};
+    use craft::platform::clipboard::{CRAFT_OBJECTS, ClipboardSession, EMF, EPS, PDF, SVG, SystemClipboard};
     use eframe::{WindowsClipboardOutput, WindowsClipboardPublication};
+    use vectorcraft_ui_egui::sysclip::VECTORCRAFT_CLIP;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{
@@ -709,6 +710,8 @@ mod win {
             PDF => &["Portable Document Format", "application/pdf"],
             EPS => &["Encapsulated PostScript", "application/postscript"],
             PNG => &["PNG"],
+            mime if mime == VECTORCRAFT_CLIP.mime => &[VECTORCRAFT_CLIP.windows],
+            mime if mime == CRAFT_OBJECTS.mime => &[CRAFT_OBJECTS.windows],
             _ => &[],
         };
         names.iter().filter_map(|n| raw::register_format(n)).map(NonZeroU32::get)

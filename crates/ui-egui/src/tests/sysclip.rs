@@ -4,7 +4,7 @@
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, RGBA8};
+use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, CopyPart, EventClipboard, Flavor, RGBA8};
 use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
@@ -13,7 +13,7 @@ use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, EPS, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::sysclip::engine_flavour;
+use crate::sysclip::{SystemPaste, UNREADABLE, engine_flavour};
 use crate::{Services, VectorcraftApp, background};
 
 /// The fake clipboard's contents: what the app wrote, or what "another app" copied.
@@ -449,7 +449,7 @@ fn a_copy_offers_vectorcraft_and_craft_objects_first_and_pastes_its_snapshot_wit
     background::wait_all(&mut app);
     assert_eq!(written(&board)[..3], [PRIVATE, OBJECTS, SVG]);
     let copied = app.session.clipboard.clone();
-    // A Copy that published nothing replaced the internal clipboard since.
+    // Another app's copy, pasted, replaced the internal clipboard since.
     app.session.clipboard = InternalClipboard::default();
     board.lock().unwrap().reads.clear();
     app.adopt_system_clipboard().unwrap();
@@ -466,9 +466,54 @@ fn a_copy_from_another_vectorcraft_process_pastes_from_its_private_flavour() {
     // The same formats, written by another process: the snapshot is not this one's.
     let formats = board.lock().unwrap().flavours.iter().map(|f| (f.mime, f.data.clone())).collect();
     copy_elsewhere(&board, formats);
-    app.session.clipboard = InternalClipboard::default();
-    app.adopt_system_clipboard().unwrap();
+    // Read off the UI thread, as a Paste the user gives reads it.
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("read off the UI thread");
+    let (Ok(Some(SystemPaste::Copy(clip, report))), _) = make() else { panic!("not a copy") };
+    assert_eq!(*clip, copied);
+    assert!(report.is_empty(), "{:?}", report.dropped());
+}
+
+#[test]
+fn a_copy_on_offer_that_doesnt_decode_with_nothing_else_fails_the_paste() {
+    let (mut app, board) = app();
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    let copied = app.session.clipboard.clone();
+    copy_elsewhere(&board, vec![(OBJECTS, b"not a bundle".to_vec())]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("read off the UI thread");
+    assert_eq!(make().0.err().as_deref(), Some(UNREADABLE), "off the UI thread");
+    assert_eq!(app.adopt_system_clipboard().err().map(|e| e.ends_with(UNREADABLE)), Some(true), "at once");
     assert_eq!(app.session.clipboard, copied);
+}
+
+#[test]
+fn a_craft_objects_paste_names_what_it_dropped_in_the_status_bar() {
+    let (mut app, board) = app();
+    let id = run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [id]}));
+    run(&mut app, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 5}}));
+    run(&mut app, "edit.copy", json!({}));
+    background::wait_all(&mut app);
+    let objects = app.session.clipboard.to_objects_bundle().unwrap();
+    copy_elsewhere(&board, vec![(OBJECTS, objects)]);
+    run(&mut app, "edit.paste", json!({}));
+    assert!(app.ui.status.starts_with("Pasted without 1 feature: "), "{}", app.ui.status);
+}
+
+#[test]
+fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_rest() {
+    let (mut app, _) = app();
+    copy_rect(&mut app);
+    let clip = Arc::new(app.session.clipboard.clone());
+    let parts = crate::sysclip::copy_parts(&clip, true, false, false, 64, &Arc::default());
+    let made: Vec<_> = parts
+        .into_iter()
+        .filter_map(|part| match part {
+            CopyPart::Now(f) => Some(f.mime),
+            CopyPart::Later { mime, render } => render().map(|_| mime),
+        })
+        .collect();
+    assert_eq!(made, [SVG, PNG, TEXT]);
 }
 
 #[test]

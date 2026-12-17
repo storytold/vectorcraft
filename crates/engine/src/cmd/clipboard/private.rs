@@ -29,6 +29,10 @@ const VERSION: u32 = 1;
 const HEADER: usize = MAGIC.len() + 4 + 8 + 8;
 /// The largest side record read (the copied type and the Symbol Set densities are its large parts).
 const MAX_SIDE: u64 = 64 << 20;
+/// The most the document's JSON, and the images and profiles after it, each unpack to: the Craft clipboard's
+/// limit on an app type's flavour (`ClipboardLimits::app_bytes`), as the bytes come from another
+/// process.
+const MAX_DOCUMENT: u64 = 128 << 20;
 const CMD: &str = "clipboard.private";
 
 /// Tells this process's copies from another's: document ids ([`Clipboard::source_doc`]) are only
@@ -62,6 +66,11 @@ struct Side {
 impl Clipboard {
     /// The clipboard as the private flavour's bytes ([`PRIVATE`]).
     pub fn to_private(&self) -> Vec<u8> {
+        self.private_from(*PROCESS)
+    }
+
+    /// [`Self::to_private`] as the process tagged `process` ([`PROCESS`]) writes it.
+    fn private_from(&self, process: u64) -> Vec<u8> {
         let mut d = self.own_document();
         d.images = self.images.clone();
         for (name, options) in &self.symbol_options {
@@ -71,7 +80,7 @@ impl Clipboard {
             symbol_options: self.symbol_options.keys().cloned().collect(),
             source_artboard: self.source_artboard,
             source_layers: self.source_layers.iter().map(|l| l.as_ref().map(|l| (l.ids.clone(), l.names.clone()))).collect(),
-            process: *PROCESS,
+            process,
             source_doc: self.source_doc,
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
@@ -95,7 +104,7 @@ impl Clipboard {
     }
 
     /// The clipboard the private flavour's `bytes` hold. Refused when they are not one, come from
-    /// a newer version, or go over the native format's read limits. A copy from another process
+    /// a newer version, or unpack to more than the clipboard carries. A copy from another process
     /// has no source document here.
     pub fn from_private(bytes: &[u8]) -> Result<Self> {
         let rest = bytes.strip_prefix(MAGIC).ok_or_else(|| bad(CMD, "not a VectorCraft copy"))?;
@@ -115,7 +124,7 @@ impl Clipboard {
         let doc_len = usize::try_from(doc_len).map_err(|_| bad(CMD, "the copy is cut short"))?;
         let doc = rest.get(..doc_len).ok_or_else(|| bad(CMD, "the copy is cut short"))?;
         let side: Side = serde_json::from_slice(side).map_err(|e| bad(CMD, e.to_string()))?;
-        let file = vectorcraft_format::load_file(doc).map_err(|e| bad(CMD, e.to_string()))?;
+        let file = vectorcraft_format::load_file_capped(doc, MAX_DOCUMENT).map_err(|e| bad(CMD, e.to_string()))?;
         let d = file.doc;
         let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
         let here = Clipboard {
@@ -204,6 +213,13 @@ mod tests {
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    #[test]
+    fn a_copy_from_another_process_has_no_source_document() {
+        let clip = copy();
+        let back = Clipboard::from_private(&clip.private_from(!*PROCESS)).unwrap();
+        assert_eq!(back, Clipboard { source_doc: None, ..clip });
     }
 
     #[test]

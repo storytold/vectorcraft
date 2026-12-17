@@ -455,6 +455,12 @@ impl Session {
         self.clipboard_copied = filled;
     }
 
+    /// How many times Copy or Cut has put something on the clipboard: a host that published a copy
+    /// tells by it whether the clipboard has had a newer copy since.
+    pub fn copies(&self) -> u64 {
+        self.copies
+    }
+
     /// Replace the clipboard with `clip` as it is: a copy pasted from the system clipboard (this
     /// process's own, another VectorCraft process's or another Craft app's), which pastes as a
     /// copy made here does.

@@ -499,10 +499,10 @@ fn an_earlier_copy_the_clipboard_holds_again_pastes_exactly_after_another_apps_c
 }
 
 /// A Copy or Cut run through the engine alone, of the same path after an edit, replaces the internal
-/// clipboard without writing formats: Paste then takes the copy the system clipboard holds, the
-/// earlier one, as it was copied.
+/// clipboard without writing formats: the system clipboard still holds the earlier copy, but Paste
+/// takes the newer one.
 #[test]
-fn an_engine_copy_or_cut_without_formats_leaves_paste_to_the_copy_the_clipboard_holds() {
+fn an_engine_copy_or_cut_without_formats_pastes_over_the_copy_the_clipboard_holds() {
     for command in ["edit.copy", "edit.cut"] {
         let (mut app, _) = board_app();
         let (source, stroke) = copy_stroked_path(&mut app, false);
@@ -512,7 +512,8 @@ fn an_engine_copy_or_cut_without_formats_leaves_paste_to_the_copy_the_clipboard_
         let copied = &app.session.clipboard.nodes[0];
         assert_eq!(copied.id, source);
         assert_ne!(copied.appearance.stroke_at(None), Some(&stroke));
-        assert_eq!(paste_one(&mut app).appearance.stroke_at(None), Some(&stroke), "{command}: the earlier copy");
+        let newer = copied.appearance.stroke_at(None).cloned();
+        assert_eq!(paste_one(&mut app).appearance.stroke_at(None), newer.as_ref(), "{command}: the newer copy");
     }
 }
 
