@@ -591,6 +591,79 @@ fn typed_library_group_and_item_names_reach_the_library_commands() {
     assert!(open_dialogs(&panel.app()).is_empty());
 }
 
+/// Editing a library color keeps its group, name, ink model and unrelated entries. The
+/// picker only saves on OK; renaming the label keeps the group reference in step.
+#[test]
+fn library_color_picker_and_label_edit_the_stored_entry() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Blue", "color": "#0044aa"})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Ink", "color": {"c": 80, "m": 0, "y": 40, "k": 10}})).unwrap();
+    app.run("library.createGroup", json!({"name": "Cool", "items": [{"kind": "fillColor", "item": "Blue"}]})).unwrap();
+    app.ui.libraries_list_view = true;
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel.secondary_click("Blue");
+    assert!(panel.shows("Edit…") && panel.shows("Rename…"));
+    panel.click("Edit…");
+    let id = panel.app().color_dialogs.pickers.last().unwrap().id;
+    let ctx = panel.ctx().clone();
+    let dialogs = panel.app().dialogs().unwrap();
+    assert!(dialogs.with(|h| h.cancel_by_id(&ctx, id)));
+    crate::dialogs::color_picker::pump(&mut panel.app(), &ctx);
+    assert_eq!(panel.app().session.libraries.get("Brand").unwrap().colors[0].color.to_hex(), "#0044aa");
+
+    let row = panel.rect("Blue");
+    panel.double_click_at(pos2(row.left() + 8.0, row.center().y));
+    let id = panel.app().color_dialogs.pickers.last().unwrap().id;
+    assert!(dialogs.with(|h| h.cancel_by_id(&ctx, id)));
+    crate::dialogs::color_picker::pump(&mut panel.app(), &ctx);
+
+    panel.secondary_click("Blue");
+    panel.click("Edit…");
+    let id = panel.app().color_dialogs.pickers.last().unwrap().id;
+    assert!(dialogs.with(|h| h.set_json_field(&ctx, id, "color", json!("#2266aa"))).is_ok());
+    assert!(dialogs.with(|h| h.confirm_by_id(&ctx, id)));
+    crate::dialogs::color_picker::pump(&mut panel.app(), &ctx);
+    panel.frame();
+    let lib = panel.app().session.libraries.get("Brand").unwrap().clone();
+    assert_eq!(lib.colors[0].color.to_hex(), "#2266aa");
+    assert_eq!(lib.colors[1].name, "Ink");
+    assert!(matches!(lib.colors[1].color, Color::Cmyk { .. }));
+    panel.double_click("Blue");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Ocean");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(group_names(&mut panel.app()), [("Cool".to_string(), vec!["Ocean".to_string()])]);
+}
+
+/// Editing and renaming save the library itself, including spot metadata and group order.
+#[test]
+fn edited_library_colors_survive_reload_without_changing_other_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app();
+    app.session.libraries.set_dir(Some(dir.path().to_string_lossy().into_owned()));
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("swatch.new", json!({"name": "Spot", "color": "#cc0044", "spot": true})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "color": "#cc0044", "swatch": "Spot", "tint": 0.5})).unwrap();
+    let name = app.session.libraries.get("Brand").unwrap().colors[0].name.clone();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Other", "color": "#ffffff"})).unwrap();
+    app.run("library.createGroup", json!({"name": "Cool", "items": [{"kind": "fillColor", "item": name}]})).unwrap();
+    let before = app.session.libraries.get("Brand").unwrap().colors[0].clone();
+    assert_eq!((before.spot.as_deref(), before.tint), (Some("Spot"), 0.5));
+    app.run("library.editColor", json!({"item": name, "color": {"c": 20, "m": 40, "y": 60, "k": 10}})).unwrap();
+    app.run("library.renameItem", json!({"kind": "fillColor", "item": name, "name": "New Spot"})).unwrap();
+    assert!(app.run("library.editColor", json!({"item": "Other", "color": "invalid"})).is_err());
+    app.session.libraries.set_dir(Some(dir.path().to_string_lossy().into_owned()));
+    let lib = app.session.libraries.get("Brand").unwrap();
+    assert_eq!(lib.colors[0].name, "New Spot");
+    assert!(matches!(lib.colors[0].color, Color::Cmyk { .. }));
+    assert_eq!((lib.colors[0].spot.as_ref(), lib.colors[0].tint), (before.spot.as_ref(), before.tint));
+    assert_eq!(lib.colors[1].color.to_hex(), "#ffffff");
+    assert_eq!(group_names(&mut app), [("Cool".to_string(), vec!["New Spot".to_string()])]);
+}
+
 fn group_dialogs_run_with_their_library_and_group() {
     let mut app = app();
     let lib = app.run("library.create", json!({"name": "Brand"})).unwrap()["id"].as_str().unwrap().to_string();

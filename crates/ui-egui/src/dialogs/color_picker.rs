@@ -44,6 +44,8 @@ use crate::{VectorcraftApp, screen_color};
 /// What a picker's OK writes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Target {
+    /// A library color, independent of the active drawing.
+    Library { library: String, item: String, color: Color },
     /// The fill proxy of the document it opened in (`None` with no document open).
     Fill { document: Option<u64>, reverts: u64 },
     /// The stroke proxy of the document it opened in (`None` with no document open).
@@ -76,7 +78,7 @@ impl Target {
             | Self::FreeformPoint { document, reverts, .. } => (*document, *reverts),
             Self::Artboard { document, reverts, .. } => (Some(*document), *reverts),
             // A script's picker answers the run whichever document is active.
-            Self::Answer { .. } | Self::Script { .. } => return None,
+            Self::Answer { .. } | Self::Script { .. } | Self::Library { .. } => return None,
         };
         match (app.session.active(), document) {
             (None, None) => None,
@@ -524,6 +526,30 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     Ok(Value::Null)
 }
 
+/// Open a picker for a library entry. Its color is committed only on OK.
+pub(crate) fn open_library(app: &mut VectorcraftApp, library: &str, item: &str) {
+    let Some(color) = app.session.libraries.get(library).and_then(|l| l.colors.iter().find(|c| c.name == item)).map(|c| c.color) else { return };
+    let Some(dialogs) = app.dialogs() else { return };
+    // Length-prefix the library ID so colons in either name cannot alias another entry.
+    let key = format!("library:{}:{library}{item}", library.len());
+    let dialog = picker(app, &key, &color, matches!(color, Color::Cmyk { .. }), None);
+    let start = opened_on(&dialog, &color);
+    let id = dialogs.with(|h| h.open(dialog));
+    app.color_dialogs.pickers.retain(|o| o.id != id);
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target: Target::Library { library: library.to_string(), item: item.to_string(), color },
+        start,
+        unchanged: Unchanged::Keep(color),
+        swatch_deleted: None,
+        start_model: None,
+        preview: LivePreview::default(),
+        view: Vec::new(),
+        row: None,
+        canvas: None,
+    });
+}
+
 /// The Color Picker with `key` on `color`, with the eyedropper, the gamut warning, the document's
 /// swatches and libraries, and with `cmyk` (a CMYK document) the CMYK inks. `inks`: the profiles of the
 /// document the picker edits when that is not the front document; it shows a CMYK color, tests the
@@ -847,6 +873,20 @@ fn finish(
         return;
     }
     match (result, &open.target) {
+        (Some(DialogResult::Ok(r)), Target::Library { library, item, color }) => {
+            if open.keeps(&r.picked) {
+                return;
+            }
+            let current = app.session.libraries.get(library).and_then(|l| l.colors.iter().find(|c| c.name == *item));
+            if !current.is_some_and(|c| c.color == *color) {
+                app.status(tl!("The library color changed while the Color Picker was open"));
+                return;
+            }
+            let picked = picked_color(&r.picked);
+            if let Err(e) = app.run("library.editColor", json!({ "library": library, "item": item, "color": color_json(&picked) })) {
+                app.status(e);
+            }
+        }
         (Some(DialogResult::Ok(r)), Target::Answer { parent, key }) => {
             // A row that the dialog's rows changed under (`ui.dialog.set`) takes no answer.
             if open.row.is_some() && super::recolor::row_identity(dialogs, *parent, key) != open.row {
@@ -924,7 +964,9 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
     match target {
         Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
-        Target::Fill { .. } | Target::Answer { .. } | Target::Script { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
+        Target::Fill { .. } | Target::Answer { .. } | Target::Script { .. } | Target::Library { .. } => {
+            ("paint.setFill", json!({ "color": color_json(&c) }))
+        }
         Target::GradientStop { stroke, owner, defaults_only, index, .. } => {
             let mut updated = current_gradient_stops(app, *stroke, *owner).unwrap_or_default();
             if let Some(s) = updated.get_mut(*index) {
@@ -966,8 +1008,10 @@ fn in_model(cmyk: bool, c: Color) -> Color {
 fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     // A picker over a command dialog only fills a row; the dialog previews it. A script's picker
     // only answers the script.
-    if matches!(open.target, Target::Answer { .. } | Target::Script { .. } | Target::GradientStop { defaults_only: true, .. })
-        || !open.target.in_active_document(app)
+    if matches!(
+        open.target,
+        Target::Answer { .. } | Target::Script { .. } | Target::Library { .. } | Target::GradientStop { defaults_only: true, .. }
+    ) || !open.target.in_active_document(app)
         || open.target.paint_row_problem(app).is_some()
     {
         return;

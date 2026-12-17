@@ -745,6 +745,15 @@ pub fn specs() -> Vec<CommandSpec> {
             rename_item
         ),
         cmd!(
+            "library.editColor",
+            "Edit Library Color",
+            [],
+            None,
+            "{library?, item: color name, color: color values} change a library color without moving it or changing its name → {library, item}",
+            always,
+            edit_color
+        ),
+        cmd!(
             "library.addToCharacterStyles",
             "Add to Character Styles",
             [],
@@ -1427,6 +1436,23 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+fn edit_color(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.editColor";
+    let id = library_id(s, p, C)?;
+    let item = str_param(p, "item").ok_or_else(|| bad(C, "missing `item`"))?;
+    let color = p.get("color").and_then(color_value).ok_or_else(|| bad(C, "bad colour"))?;
+    let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
+    let old = lib.colors.iter().find(|c| c.name == item).ok_or_else(|| bad(C, "no such library color"))?;
+    if old.color != color {
+        s.libraries.change(&id, |lib| {
+            let entry = lib.colors.iter_mut().find(|c| c.name == item).ok_or_else(|| bad(C, "no such library color"))?;
+            entry.color = color;
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "library": id, "item": item }))
 }
 
 fn rename_item(s: &mut Session, p: &Value) -> Result<Value> {

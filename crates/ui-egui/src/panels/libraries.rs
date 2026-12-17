@@ -14,14 +14,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft::behavior::{EditEvent, EditPolicy, IconId, keyed};
+use craft::behavior::{EditEvent, EditPolicy, IconId, SelectionChange, keyed};
 use craft::host::PickRequest;
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, Scroll, SelectMode, Show as _,
-    ShowCollection as _, ShowContainer as _, Sizing, Trigger,
+    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, LeadSource, ListDrag, Props as _, ReorderRule, Scroll, SelectMode,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
@@ -151,6 +151,7 @@ enum Act {
     RenameGroup(String),
     /// The Rename dialog for an item (its kind and key).
     RenameItem(ItemKind, String),
+    EditColor(String),
 }
 
 /// What a drag in the panel holds for the library shown: one of its items, or something to add to it. A group's header
@@ -525,18 +526,21 @@ impl<'a> View<'a> {
             DropPlace::Between,
             move |drag: &PanelDrag, _: &DropAt<String>| matches!(self.membership.grabbed(drag), Some(Grab::Item(k, _) | Grab::New(k, _)) if k == kind),
         );
-        // A graphic is placed by a double click; every other item is used by a click.
-        let activate = if kind == ItemKind::Graphic { ActivateOn::DoubleClick } else { ActivateOn::Click };
+        // Colors use a double click to edit; a single click still applies the color.
+        let activate = if matches!(kind, ItemKind::Graphic | ItemKind::Color) { ActivateOn::DoubleClick } else { ActivateOn::Click };
+        let select = if kind == ItemKind::Color { SelectMode::Single } else { SelectMode::None };
         let label = heading(kind);
         let salt = ("library-items", kind_param(kind), group);
         let name_at = |at: usize, key: &str| shown.get(at).map_or_else(|| key.to_string(), |item| item.name.to_string());
         let opener = if self.list || matches!(kind, ItemKind::CharStyle | ItemKind::ParaStyle) {
             let out = List::<String>::new(label)
                 .id_salt(salt)
-                .select(SelectMode::None)
+                .select(select)
                 .natural_height(true)
                 .reorder(ReorderRule::new())
                 .activate(activate)
+                .rename(kind == ItemKind::Color)
+                .label_double_click_rename(kind == ItemKind::Color)
                 .drag_payload(self.payload(kind))
                 .takes_drop(takes)
                 .show_items(ui, &source, &mut |key, item| self.row(kind, key, &name_at(item.at, key)));
@@ -546,11 +550,13 @@ impl<'a> View<'a> {
             let size = if kind == ItemKind::Graphic { ThumbSize::Large } else { ThumbSize::Small };
             let out = TileGrid::<String>::new(label)
                 .id_salt(salt)
-                .select(SelectMode::None)
+                .select(select)
                 .natural_height(true)
                 .reorder(ReorderRule::new())
                 .activate(activate)
-                .caption(CaptionPlace::None)
+                .rename(kind == ItemKind::Color)
+                .label_double_click_rename(kind == ItemKind::Color)
+                .caption(if kind == ItemKind::Color { CaptionPlace::BelowInline } else { CaptionPlace::None })
                 .thumb_size(size)
                 .drag_payload(self.payload(kind))
                 .takes_drop(takes)
@@ -585,7 +591,20 @@ impl<'a> View<'a> {
                 CollectionEvent::Dropped { at: DropAt::Gap { insert, .. }, payload, .. } => {
                     payload.get::<PanelDrag>().and_then(|drag| self.dropped(drag, kind, beside(keys, insert), group))
                 }
+                CollectionEvent::Activate(key) if kind == ItemKind::Color => Some(Act::EditColor(key)),
                 CollectionEvent::Activate(key) => Some(Act::Run("library.use", self.use_params(kind, &key))),
+                CollectionEvent::Selection { change: SelectionChange::Set(keys), by: LeadSource::Pointer, .. } if kind == ItemKind::Color => {
+                    keys.last().map(|key| Act::Run("library.use", self.use_params(kind, key)))
+                }
+                CollectionEvent::Picked { key, .. } if kind == ItemKind::Color => Some(Act::Run("library.use", self.use_params(kind, &key))),
+                CollectionEvent::Rename(edit) if kind == ItemKind::Color => {
+                    let ended = matches!(edit.phase(), Some(craft::behavior::GesturePhase::Commit) | None);
+                    edit.value().filter(|_| ended).map(|r| {
+                        let mut p = self.use_params(kind, &r.key);
+                        p["name"] = json!(r.name.trim());
+                        Act::Run("library.renameItem", p)
+                    })
+                }
                 CollectionEvent::ContextMenu(request) => {
                     cx.memory::<ItemMenu>().0 = Some((kind, request.key));
                     None
@@ -755,7 +774,10 @@ impl<'a> View<'a> {
                     act = Some(Act::NewGroup(json!([this.clone()])));
                 }
             });
-            if kind == ItemKind::CharStyle && MenuItem::new(tl!("Rename…")).show(ui).ran {
+            if kind == ItemKind::Color && MenuItem::new(tl!("Edit…")).show(ui).ran {
+                act = Some(Act::EditColor(key.to_string()));
+            }
+            if matches!(kind, ItemKind::CharStyle | ItemKind::Color) && MenuItem::new(tl!("Rename…")).show(ui).ran {
                 act = Some(Act::RenameItem(kind, key.to_string()));
             }
             if MenuItem::new(tl!("Delete")).show(ui).ran {
@@ -931,6 +953,7 @@ fn apply(app: &mut VectorcraftApp, library: &str, act: Act) {
         Act::NewGroup(items) => ask_group_name(app, library, None, items),
         Act::RenameGroup(g) => ask_group_name(app, library, Some(&g), Value::Null),
         Act::RenameItem(kind, item) => ask_item_name(app, library, kind, &item),
+        Act::EditColor(item) => crate::dialogs::color_picker::open_library(app, library, &item),
     }
 }
 
