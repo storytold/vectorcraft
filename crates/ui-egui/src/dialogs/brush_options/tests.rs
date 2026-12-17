@@ -1381,7 +1381,7 @@ fn select(app: &mut VectorcraftApp, ids: &[u64]) {
 
 /// The keys of the rows Options of Selected Object shows for brush type `ty`.
 fn object_keys(ty: &str) -> Vec<String> {
-    brush_art_options::rows(ty, true).into_iter().map(|row| row.key).collect()
+    brush_art_options::rows(ty, true, None).into_iter().map(|row| row.key).collect()
 }
 
 #[test]
