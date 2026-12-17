@@ -704,7 +704,7 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                 drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
             })
         }
-        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true } if !fx::has_object_fx(n) && !n.shows_art() => None,
+        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } if !fx::has_object_fx(n) && !n.shows_art() => None,
         _ => match (without_undrawn(n), held, renderer) {
             // A new object, measured once a pass by the one it was made from.
             (Some(kept), Some(a), Some(r)) => {
