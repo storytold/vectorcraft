@@ -1302,7 +1302,13 @@ mod tests {
         let hide = Action::Exec("perspective.grid.show".into(), json!({"visible": false}));
         // A window too narrow for the button's click area has no button: nothing draws it and a
         // press where part of it would be does not hide the grid.
-        let narrow = crate::ScreenFrame { origin: Point::new(0.0, 0.0), right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (68.0, 640.0), bars: (0.0, 0.0) };
+        let narrow = crate::ScreenFrame {
+            origin: Point::new(0.0, 0.0),
+            right: Vec2::new(1.0, 0.0),
+            down: Vec2::new(0.0, 1.0),
+            size: (68.0, 640.0),
+            bars: (0.0, 0.0),
+        };
         for corner in widget::WidgetCorner::ALL {
             let mut c = cx(&d, &s, &p);
             c.screen = Some(narrow);
@@ -1323,7 +1329,8 @@ mod tests {
         // one doesn't, and neither does a 100-pixel one whose vertical scroll bar takes 13.
         let fits = crate::ScreenFrame { size: (89.0, 640.0), ..narrow };
         let short = crate::ScreenFrame { size: (100.0, 640.0), bars: (13.0, 0.0), ..narrow };
-        assert_eq!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&crate::ScreenFrame { size: (87.0, 640.0), ..narrow }), corner: widget::WidgetCorner::TopLeft }), None);
+        let shorter = crate::ScreenFrame { size: (87.0, 640.0), ..narrow };
+        assert_eq!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&shorter), corner: widget::WidgetCorner::TopLeft }), None);
         for corner in [widget::WidgetCorner::TopLeft, widget::WidgetCorner::BottomLeft] {
             assert!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&fits), corner }).is_some(), "{corner:?}");
             assert_eq!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&short), corner }), None, "{corner:?}");

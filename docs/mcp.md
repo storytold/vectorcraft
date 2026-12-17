@@ -20551,7 +20551,7 @@ of the document window, inside its scroll bars (headless: the first artboard's t
 while the grid shows (choosing a perspective tool shows it, and `perspective.grid.show` hides it again with the tool
 still chosen), and the keys 1–4 (`key` with `"1"`…`"4"`) pick the left, horizontal, right and no plane. The dot
 beside the cube picks no plane and leaves the grid showing; the Hide Grid button (an X in a square, beside the cube
-past the dot) hides the grid as `perspective.grid.show {visible: false}` does, without an undo step, whatever the tool.
+past the dot) hides the grid as `perspective.grid.show {visible: false}` does, without an undo step, with any tool but Hand, Zoom and Rotate View.
 A press anywhere in the 24-pixel square around the X counts as a press on the button, and a document window too
 narrow or too short to hold that square inside its scroll bars shows no button
 ([the help page](https://helpx.adobe.com/illustrator/using/perspective-drawing.html) lists a Hide Grid widget separate
