@@ -1635,7 +1635,7 @@ fn type_path_review_thumbnail_refuses_character_appearance_drag() {
 }
 
 #[test]
-fn review_aligned_eye_requires_the_displayed_anchor_to_be_editable() {
+fn aligned_eye_edits_the_displayed_group_without_changing_its_selected_child() {
     let mut app = app_with_a_selected_rectangle();
     let child = node(&app).id.0;
     let sibling = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
@@ -1651,13 +1651,18 @@ fn review_aligned_eye_requires_the_displayed_anchor_to_be_editable() {
         rows.toggle_enabled(fill, &EYE)
     };
     app.run("select.set", json!({"ids": [child, group]})).unwrap();
-    assert!(app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).is_err());
-    assert!(!eye_enabled(&app));
+    let child_appearance = app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance.clone();
+    assert_eq!(node(&app).id.0, group.as_u64().unwrap(), "the displayed stack belongs to the effective group");
+    assert!(eye_enabled(&app));
     assert!(node(&app).appearance.items[0].visible());
+    app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).unwrap();
+    assert!(!node(&app).appearance.items[0].visible());
+    assert_eq!(app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance, child_appearance);
     app.run("select.set", json!({"ids": [group, child]})).unwrap();
     assert!(eye_enabled(&app));
-    toggle_eye(&mut app, RowKey::Item(0), false);
-    assert!(!node(&app).appearance.items[0].visible());
+    toggle_eye(&mut app, RowKey::Item(0), true);
+    assert!(node(&app).appearance.items[0].visible());
+    assert_eq!(app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance, child_appearance);
 }
 
 #[test]
