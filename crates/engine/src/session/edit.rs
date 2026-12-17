@@ -1719,7 +1719,9 @@ impl Session {
             return Ok(());
         };
         if it.preview_commands.iter().any(|(id, params)| match id.as_str() {
-            "select.set" | "select.storedPath" | "select.none" | "select.all" | "select.allOnArtboard" => true,
+            "select.set" | "select.storedPath" | "select.none" | "select.allOnArtboard" => true,
+            // Select All of the text being edited, `editing: true`, leaves the art selection as it is.
+            "select.all" => params["editing"] != true,
             "select.typePath" | "select.anchors" | "select.segments" => params["mode"].is_null() || params["mode"] == "set",
             "select.anchorsMany" => {
                 params["mode"] == "set"

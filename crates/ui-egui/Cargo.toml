@@ -115,6 +115,10 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "process"] }
 
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+# Scoped jobs for the persistent monitor-profile pool. Already in Cargo.lock.
+rayon-core = "1.13"
+
 [dev-dependencies]
 # DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }

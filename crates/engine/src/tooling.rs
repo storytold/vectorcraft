@@ -754,6 +754,7 @@ impl Session {
             type_path_only: self.prefs.type_selection_by_path_only,
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
+            paintbrush_click_dot: self.prefs.paintbrush_click_draws_dot,
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
@@ -872,7 +873,10 @@ impl Session {
     /// Objects on Path selected, or with multiple objects selected, since a preview can change other
     /// paths or their eligibility for joins. Every preview is also applied with New Art Has Basic
     /// Appearance off when the interaction began with a selection, since previews then carry the
-    /// inherited new-art paints forward. The decision is made again after each event that is not a drag.
+    /// inherited new-art paints forward. None of these apply while the selection tool moves or copies
+    /// the selection ([`Self::tool_moves_selection`]): only the last preview of the run is applied.
+    /// The drag that opens the move or copy is recognized as soon as it is fed, so later drags
+    /// in the batch hold their previews. The decision is made again after each event that is not a drag.
     /// Feeding stops after a sample that fails, that asks the frontend for more than a status
     /// message, or that leaves the tool computing an edit on another thread, so the frontend acts
     /// on it before the samples after it.
@@ -882,7 +886,7 @@ impl Session {
         let mut ui = vec![];
         let mut failed = None;
         let mut fed = 0;
-        let mut holds = self.holds_previews || !self.preview_affects_later_samples();
+        let mut holds = self.holds_previews || self.sampled_previews_held();
         let outer = std::mem::replace(&mut self.holds_previews, holds);
         for ev in evs {
             fed += 1;
@@ -898,8 +902,11 @@ impl Session {
             }
             let result = self.pointer(ev, view);
             if ev.kind != PointerKind::Drag {
-                holds = outer || !self.preview_affects_later_samples();
+                holds = outer || self.sampled_previews_held();
                 self.holds_previews = holds;
+            } else if !holds && self.tool_moves_selection() {
+                holds = true;
+                self.holds_previews = true;
             }
             match result {
                 Ok(asks) => {
@@ -925,6 +932,20 @@ impl Session {
             }
         };
         (fed, r)
+    }
+
+    /// Whether [`Self::pointer_samples`] applies only the last of a run of previews.
+    fn sampled_previews_held(&self) -> bool {
+        self.tool_moves_selection() || !self.preview_affects_later_samples()
+    }
+
+    /// Whether the selection tool's Move or Copy drag is open, its own or lent by Cmd. Each of its
+    /// previews comes from the pointer and the snap targets gathered when the move began, not from
+    /// the document the preview before it left, so the samples of one frame need only the last
+    /// preview applied, however many objects are selected.
+    pub fn tool_moves_selection(&self) -> bool {
+        self.tool.id() == "selection"
+            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_joined && matches!(it.label.as_str(), "Move" | "Copy"))
     }
 
     /// Whether each preview must run because it can change other paths, their eligibility for joins,
@@ -1741,6 +1762,15 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
+    /// The perspective grid's overlays: the grid, and the Plane Switching Widget with its Hide Grid
+    /// button while the widget shows (the start of [`Self::overlays`]).
+    pub fn grid_overlays(&self, view: ViewInfo) -> Vec<Overlay> {
+        let Some(d) = self.active() else { return vec![] };
+        let w = self.prefs.perspective_widget;
+        let place = w.show.then_some(WidgetPlace { screen: view.screen.as_ref(), corner: w.position });
+        vectorcraft_tools::distort::perspective::grid_overlays_in(&d.doc, 1.0 / view.zoom.max(1e-9), place)
+    }
+
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();
@@ -1759,11 +1789,7 @@ impl Session {
             v.extend(d.overlays());
         }
         let deferred_preview = self.unapplied_interaction_preview();
-        if let Some(d) = self.active() {
-            let w = self.prefs.perspective_widget;
-            let place = w.show.then_some(WidgetPlace { screen: view.screen.as_ref(), corner: w.position });
-            v.splice(0..0, vectorcraft_tools::distort::perspective::grid_overlays_in(&d.doc, 1.0 / view.zoom.max(1e-9), place));
-        }
+        v.splice(0..0, self.grid_overlays(view));
         // Global Edit: the objects edited with the selected one are highlighted; before it starts,
         // with the Selection tool, the objects it would take (none with Highlight Similar Objects off).
         let ge_on = self.active().is_some_and(|d| d.global_edit.is_some());

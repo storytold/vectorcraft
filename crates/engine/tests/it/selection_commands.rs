@@ -48,27 +48,25 @@ fn selection_commands_require_an_id_array() {
 }
 
 #[test]
-fn aligned_active_row_effect_edits_require_the_listed_object_to_anchor_the_edit() {
+fn a_child_selected_before_its_group_lists_the_group_rows_that_edits_reach() {
     let (mut s, other, child) = session();
     s.execute("select.set", &json!({"ids": [child.0]})).unwrap();
     let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("effect.apply", &json!({"ids": [other.0, child.0], "effect": "distort.twist", "item": 0})).unwrap();
     s.execute("select.set", &json!({"ids": [child.0, group, other.0]})).unwrap();
-    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
-    assert_eq!(s.appearance_item(), Some(0));
+    assert_eq!(s.first_appearance_subject().map(|n| n.id), Some(NodeId(group)));
+    let listed: Vec<_> = s.appearance_selection().map(|n| n.id).collect();
+    assert_eq!(listed, [NodeId(group), other]);
+    // The group has no rows of its own, so the child's row 0 cannot become the active row.
     let before = s.doc().unwrap().doc.clone();
     let revision = s.doc().unwrap().revision;
     let journal = s.journal.clone();
-    for (command, params) in
-        [("effect.remove", json!({"index": 0, "aligned": true})), ("effect.apply", json!({"effect": "stylize.feather", "aligned": true}))]
-    {
-        let err = s.execute(command, &params).unwrap_err();
-        assert!(err.to_string().contains("first selected appearance object"), "{command}: {err}");
-        assert_eq!(s.doc().unwrap().doc, before);
-        assert_eq!(s.doc().unwrap().revision, revision);
-        assert_eq!(s.journal, journal);
-    }
-    assert!(s.appearance_effect_target(&json!({"aligned": true})).is_none());
+    let err = s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap_err();
+    assert!(err.to_string().contains("no appearance item 0"), "{err}");
+    assert_eq!(s.appearance_item(), None);
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().revision, revision);
+    assert_eq!(s.journal, journal);
 }
 
 #[test]

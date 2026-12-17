@@ -17,7 +17,7 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_tools::distort::perspective::Plane;
 use vectorcraft_tools::distort::perspective::define::{BUILTINS, LETTER, first_artboard, is_builtin};
 use vectorcraft_tools::distort::perspective::infer::{HIT_PX, InferSource};
-use vectorcraft_tools::distort::perspective::widget::{WidgetCorner, WidgetPlace};
+use vectorcraft_tools::distort::perspective::widget::{WidgetCorner, WidgetHit, WidgetPlace};
 use vectorcraft_tools::distort::perspective::{GridDefinition, MAX_DEPTH, PerspectiveGrid};
 use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
@@ -588,8 +588,9 @@ pub(crate) fn plane_positioning_used(s: &mut Session, plane: Plane) -> Result<()
 }
 
 impl Session {
-    /// The Plane Switching Widget's part of a pointer event: a press on it picks the plane (its
-    /// drag and release go nowhere); None when the event isn't the widget's.
+    /// The Plane Switching Widget's part of a pointer event: a press on it picks the plane, and a
+    /// press on its Hide Grid button hides the grid (the drag and release go nowhere); None when
+    /// the event isn't the widget's.
     pub(crate) fn plane_widget_pointer(&mut self, ev: &PointerEvent, view: crate::ViewInfo) -> Option<Result<Vec<crate::UiRequest>>> {
         match ev.kind {
             PointerKind::Down => {
@@ -600,9 +601,13 @@ impl Session {
                     return None;
                 }
                 let place = WidgetPlace { screen: view.screen.as_ref(), corner: w.position };
-                let plane = g.widget_hit_at(&st.doc, 1.0 / view.zoom.max(1e-9), place, ev.pos)?;
+                let hit = g.widget_hit_at(&st.doc, 1.0 / view.zoom.max(1e-9), place, ev.pos)?;
                 self.plane_widget_press = true;
-                Some(self.execute("perspective.plane.set", &json!({ "plane": plane.id() })).map(|_| vec![]))
+                let r = match hit {
+                    WidgetHit::Plane(plane) => self.execute("perspective.plane.set", &json!({ "plane": plane.id() })),
+                    WidgetHit::HideGrid => self.execute("perspective.grid.show", &json!({ "visible": false })),
+                };
+                Some(r.map(|_| vec![]))
             }
             PointerKind::Drag if self.plane_widget_press => Some(Ok(vec![])),
             PointerKind::Up if std::mem::take(&mut self.plane_widget_press) => Some(Ok(vec![])),
