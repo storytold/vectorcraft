@@ -227,6 +227,69 @@ fn several_paths_offer_group_clipping_mask_and_unite() {
     assert!(panel.shows("Group") && !panel.shows("Unite"), "path and type");
 }
 
+/// #6333: the Unite Quick Action is the Pathfinder panel's Shape Mode. A click unites the paths;
+/// Alt-click makes a compound shape; the Compound Shapes setting swaps the two; selected members of
+/// a compound shape take Add.
+#[test]
+fn the_unite_quick_action_makes_a_compound_shape_on_alt_click() {
+    let two_squares = || {
+        let mut app = new_app();
+        let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0));
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        Panel::new(app, quick_action_buttons)
+    };
+    let top = |panel: &Panel| {
+        let app = panel.app();
+        let top = app.session.active().unwrap().doc.layers[0].children().unwrap();
+        (top.len(), top.iter().filter(|n| n.is_compound_shape()).count())
+    };
+    let mut panel = two_squares();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 0), "a click unites into one path");
+
+    let mut panel = two_squares();
+    panel.click_with("Unite", Modifiers::ALT);
+    assert_eq!(top(&panel), (1, 1), "Alt-click makes a compound shape");
+
+    // Both members selected and set to Minus Front: Unite gives them Add, keeping the shape.
+    let members: Vec<_> = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().children().unwrap().iter().map(|n| n.id.0).collect()
+    };
+    panel.app().run("select.set", json!({"ids": members})).unwrap();
+    panel.app().run("object.compoundShape.setMode", json!({"mode": vectorcraft_doc::ShapeMode::Subtract.name()})).unwrap();
+    panel.frame();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 1), "the compound shape is kept");
+    assert_eq!(
+        vectorcraft_engine::cmd::selected_member_modes(&panel.app().session),
+        [vectorcraft_doc::ShapeMode::Add, vectorcraft_doc::ShapeMode::Add],
+        "the members take Add"
+    );
+
+    // With the Compound Shapes setting on, click and Alt-click swap.
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 1), "with the setting on, a click makes a compound shape");
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.click_with("Unite", Modifiers::ALT);
+    assert_eq!(top(&panel), (1, 0), "with the setting on, Alt-click is permanent");
+
+    // Removed from the row, Unite in the More Quick Actions menu follows the setting too.
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.app().run("ui.quickActions.remove", json!({"command": "object.pathfinder.unite"})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Unite"));
+    panel.click("More Quick Actions");
+    panel.click_menu_item("Unite");
+    panel.frame();
+    assert_eq!(top(&panel), (1, 1), "with the setting on, the menu's Unite makes a compound shape");
+}
+
 /// One selected clip group has Edit Clipping Path and Edit Contents at the top of the panel,
 /// above the Transform section and before every other section, and they select its clipping path
 /// or its clipped art; one that clips nothing has Edit Clipping Path alone. A plain group, or a

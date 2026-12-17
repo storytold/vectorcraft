@@ -505,7 +505,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 - the Shape Builder's edge-source grid is bounded in memory and files a segment once per cell (`planar.rs` test `rect_index_holds_a_bounded_number_of_references`);
 
 - live compound shapes (Make, Alt-click, member Shape Modes, Release, Expand, saved and exported) regression-tested (#4522);
-- the Properties panel's Pathfinder buttons and the Contextual Task Bar's Unite take Alt-click, the Compound Shapes setting and selected members as the Pathfinder panel's Shape Mode buttons do (#6333);
+- the Properties panel's Pathfinder buttons and Unite Quick Action and the Contextual Task Bar's Unite take Alt-click, the Compound Shapes setting and selected members as the Pathfinder panel's Shape Mode buttons do (#6333);
 
 - Live Paint Bucket face drags, including narrow faces and one Undo, regression-tested (#6373)
 

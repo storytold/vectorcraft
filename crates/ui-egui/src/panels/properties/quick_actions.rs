@@ -518,22 +518,34 @@ fn probe_acting<'a>(app: &mut VectorcraftApp, ids: HashSet<&'a str>) -> HashSet<
 }
 
 /// One Quick Actions button, the `place.0`th of `place.1`, with its context menu: Move Left, Move Right and Remove
-/// from Quick Actions.
-pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
+/// from Quick Actions. Unite is the Pathfinder panel's Shape Mode, which the caller runs: it returns whether Alt was
+/// held when Unite was clicked, and `None` for any other button or no click.
+pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) -> Option<bool> {
     let mut response = None;
+    let mut unite = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right click
     // on the button opens it while the command is off.
     let row = Row::new()
         .show(ui, |ui, _| {
-            response = Some(Button::command(action.run.clone()).label(action.label.clone()).enabled(action.enabled).show(ui).response);
+            if action.id == UNITE {
+                let out = Button::new(action.label.clone()).enabled(action.enabled).show(ui);
+                unite = out.clicked().then_some(out.mods.alt);
+                response = Some(out.response);
+            } else {
+                response = Some(Button::command(action.run.clone()).label(action.label.clone()).enabled(action.enabled).show(ui).response);
+            }
         })
         .output;
     if craft::ui::runtime::measure::active(ui.ctx()) {
-        return;
+        return None;
     }
-    let Some(response) = response else { return };
+    let response = response?;
     Menu::context(action.label.clone(), &row).opened_by(&response, Trigger::Context).show(ui, |ui, _| edit_items(ui, action, place, rtl));
+    unite
 }
+
+/// The Unite Quick Action's command.
+pub(super) const UNITE: &str = "object.pathfinder.unite";
 
 /// Move Left, Move Right and Remove from Quick Actions for the Quick Action `action`, the `place.0`th of `place.1`.
 fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
@@ -551,18 +563,20 @@ fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
 /// The More Quick Actions button after the Quick Actions, and its menu: the rows of [`more_rows`], where a click on
 /// a command runs it, then Add to Quick Actions with the same rows, where a click adds the command (dimmed: it can't
 /// be added), and Edit Quick Actions, with a submenu for each Quick Action that holds the items of its context menu,
-/// so the keyboard reaches them also for a dimmed button.
-pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]) {
+/// so the keyboard reaches them also for a dimmed button. As [`button`], it returns whether Alt was held when the
+/// menu's Unite was clicked, which the caller runs.
+pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]) -> Option<bool> {
     let rtl = app.ui_direction().is_rtl();
     let opener = IconButton::new(IconId::new("ellipsis")).label(tl!("More Quick Actions")).popup(PopupKind::Menu).show(ui).response;
     if craft::ui::runtime::measure::active(ui.ctx()) {
-        return;
+        return None;
     }
+    let mut unite = None;
     Menu::new(tl!("More Quick Actions")).opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
         let rows = more_rows(app, shown);
-        more_menu_rows(ui, &rows, false);
+        more_menu_rows(ui, &rows, false, &mut unite);
         Divider::horizontal().show(ui);
-        Menu::submenu_row(ui, tl!("Add to Quick Actions"), |ui, _| more_menu_rows(ui, &rows, true));
+        Menu::submenu_row(ui, tl!("Add to Quick Actions"), |ui, _| more_menu_rows(ui, &rows, true, &mut unite));
         if !shown.is_empty() {
             Menu::submenu_row(ui, tl!("Edit Quick Actions"), |ui, _| {
                 for (i, action) in shown.iter().enumerate() {
@@ -571,19 +585,25 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
             });
         }
     });
+    unite
 }
 
 /// Draws `rows` of the More Quick Actions menu: a click on a command runs it, or with `adding` adds it to the Quick
-/// Actions.
-fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool) {
+/// Actions. A click on Unite sets `unite` to whether Alt was held, for the caller to run.
+fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite: &mut Option<bool>) {
     for row in rows {
         match row {
             MoreRow::Menu(title, inner) => {
-                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding));
+                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding, unite));
             }
             MoreRow::Item(entry, offer) if adding => {
                 let add = CommandRef::with_params(ADD, json!({ "command": entry.id }));
                 MenuItem::command(add).label(entry.label.clone()).enabled(*offer == Offer::Addable).show(ui);
+            }
+            MoreRow::Item(entry, _) if entry.id == UNITE => {
+                if MenuItem::new(entry.label.clone()).show(ui).ran {
+                    *unite = Some(ui.input(|i| i.modifiers.alt));
+                }
             }
             MoreRow::Item(entry, _) => {
                 MenuItem::command(entry.run.clone()).label(entry.label.clone()).show(ui);
