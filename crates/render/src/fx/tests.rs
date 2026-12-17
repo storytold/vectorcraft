@@ -2570,6 +2570,53 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
     });
 }
 
+/// Nested groups exceed the offscreen budget in a Rasterize band. Rasterize draws the image at
+/// frame resolution and leaves the retry out of the cache.
+#[test]
+fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_frame() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use vectorcraft_doc::NodeId;
+    use vectorcraft_doc::color::BlendMode;
+
+    with_small_banded_rasterize(|f, effect| {
+        let rect = f.visible;
+        let strip = Rect::new(0.0, 0.0, rect.x1, 4.0);
+        let filled = |id, bounds, color| Node::path(NodeId(id), shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let mut leaf = filled(10, strip, Color::rgb(0.8, 0.3, 0.5));
+        leaf.blend = BlendMode::Multiply;
+        let mut inner = Node::group(NodeId(11), vec![Arc::new(leaf)]);
+        inner.blend = BlendMode::Multiply;
+        let backdrop = filled(12, strip, Color::rgb(0.2, 0.6, 0.8));
+        let mut middle = Node::group(NodeId(13), vec![Arc::new(backdrop), Arc::new(inner)]);
+        middle.opacity = 0.5;
+        let background = filled(14, rect, Color::WHITE);
+        let mut art = Node::group(NodeId(15), vec![Arc::new(background), Arc::new(middle)]);
+        art.isolate = true;
+        let art = Arc::new(art);
+        let content = Content { node: &art, owner: None, cache: Some(0), reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let chain = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
+        let before = crate::rasterize_band_fallbacks();
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        // The isolated group covers the band. The two backdrop-copy groups together exceed the
+        // remaining budget in the first band because their padded bounds cover over half of it.
+        let budget = RASTERIZE_BUDGET.replace(384.0);
+        let mut r = Renderer::new();
+        let mut bands_attempted = 0;
+        r.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &chain, &mut |r, ctx, f| {
+            bands_attempted += usize::from(r.rasterize_band.is_some());
+            r.draw_arc(ctx, f, &art);
+        });
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(crate::rasterize_band_fallbacks() - before, 1);
+        assert_eq!(bands_attempted, 1, "the first band reaches the nested groups");
+        assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1);
+        assert!(r.pixel_fx.is_empty(), "the frame-resolution retry stays out of the cache");
+    });
+}
+
 /// A whole-object pixel effect reduced below full resolution samples the same grid in every band,
 /// so the image keeps its bands.
 #[test]

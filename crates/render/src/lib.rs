@@ -110,8 +110,8 @@ enum RasterizeBand {
     Drawing,
     /// A band met an incomplete opacity mask or could not be drawn: the content draws at the frame's resolution.
     Rejected,
-    /// A band exceeds a symbol, image-stack, or filter budget. The content draws at the frame's
-    /// resolution and its raster stays out of caches for later frames.
+    /// A band exceeds a rendering budget. The content draws at the frame's resolution and its
+    /// raster stays out of caches for later frames.
     WorkDenied,
 }
 
