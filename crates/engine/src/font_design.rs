@@ -327,8 +327,8 @@ pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) ->
     Ok(())
 }
 
-pub(crate) fn compile(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
-    sfnt(letters, family, pairs, Flavor::TrueType)
+pub(crate) fn compile(letters: &Letters, family: &str, pairs: &str, timestamp: Option<i64>) -> Result<Vec<u8>, String> {
+    sfnt(letters, family, pairs, Flavor::TrueType, timestamp)
 }
 
 enum Flavor {
@@ -337,15 +337,15 @@ enum Flavor {
     Cff,
 }
 
-pub(crate) fn compile_otf(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
-    sfnt(letters, family, pairs, Flavor::Cff)
+pub(crate) fn compile_otf(letters: &Letters, family: &str, pairs: &str, timestamp: Option<i64>) -> Result<Vec<u8>, String> {
+    sfnt(letters, family, pairs, Flavor::Cff, timestamp)
 }
 
-pub(crate) fn compile_woff2(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
-    woff2(&sfnt(letters, family, pairs, Flavor::Web)?, letters.plan.metadata.version_parts()?)
+pub(crate) fn compile_woff2(letters: &Letters, family: &str, pairs: &str, timestamp: Option<i64>) -> Result<Vec<u8>, String> {
+    woff2(&sfnt(letters, family, pairs, Flavor::Web, timestamp)?, letters.plan.metadata.version_parts()?)
 }
 
-fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
+fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor, timestamp: Option<i64>) -> Result<Vec<u8>, String> {
     let web = matches!(flavor, Flavor::Web);
     let cff = matches!(flavor, Flavor::Cff);
     validate_settings(letters, family, "")?;
@@ -425,8 +425,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
             return Err("Use fewer separate Unicode ranges for this font.".into());
         }
     }
-    let timestamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
-    let date = write_fonts::types::LongDateTime::new(timestamp as i64 + 2_082_844_800);
+    // OpenType dates count seconds from 1904. Use the Unix epoch when the host has no clock.
+    let date = write_fonts::types::LongDateTime::new(timestamp.unwrap_or_default().saturating_add(2_082_844_800));
     let mut flags = Flags::empty();
     if web {
         flags |= Flags::LOSSLESS_TRANSFORMED_FONT_DATA;
@@ -790,7 +790,7 @@ mod tests {
     #[test]
     fn web_font_preserves_the_true_type_table_stream() -> Result<(), String> {
         let path = Rect::new(0., 0., 500., 700.).to_path(0.1);
-        let ttf = sfnt(&Letters::from([('A', (path, 550))]), "Sample", "AA -20", Flavor::Web)?;
+        let ttf = sfnt(&Letters::from([('A', (path, 550))]), "Sample", "AA -20", Flavor::Web, None)?;
         let web = woff2(&ttf, (1, 0))?;
         assert_eq!(&web[..4], b"wOF2");
         assert_eq!(u32::from_be_bytes(web[8..12].try_into().map_err(|_| "size")?) as usize, web.len());
@@ -823,7 +823,7 @@ mod tests {
     fn exported_font_maps_unicode_and_preserves_metrics_and_pairs() -> Result<(), String> {
         let path = Rect::new(40., 0., 540., 700.).to_path(0.1);
         let letters = Letters::from([('A', (path.clone(), 620)), ('🦀', (path, 800))]);
-        let bytes = compile(&letters, "Test Face", "A🦀 -45")?;
+        let bytes = compile(&letters, "Test Face", "A🦀 -45", None)?;
         let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
         let a = face.glyph_index('A').ok_or("Missing A")?;
         let crab = face.glyph_index('🦀').ok_or("Missing crab")?;
@@ -831,9 +831,9 @@ mod tests {
         assert!(face.tables().gpos.is_some());
         assert_eq!(face.glyph_bounding_box(crab).map(|b| (b.x_min, b.y_max)), Some((40, 700)));
         assert_eq!(face.tables().kern.and_then(|k| k.subtables.into_iter().next()).and_then(|t| t.glyphs_kerning(a, crab)), Some(-45));
-        assert!(compile(&letters, "Test Face", "AZ -10").is_err());
-        assert!(compile(&letters, "Test Face", "AA 2,AA 3").is_err());
-        assert!(compile(&letters, "", "").is_err());
+        assert!(compile(&letters, "Test Face", "AZ -10", None).is_err());
+        assert!(compile(&letters, "Test Face", "AA 2,AA 3", None).is_err());
+        assert!(compile(&letters, "", "", None).is_err());
         Ok(())
     }
 }
