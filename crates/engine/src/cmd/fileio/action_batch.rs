@@ -422,7 +422,13 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], stem: &str, defa
         batch_with(s, p, |step| match step {
             Step::Prepare(s, step) => {
                 let Some(folder) = run.dest_folder else { return };
-                assigned = s.active().and_then(|st| rewrite_paths(run, &st.doc, folder, stem, output_extension(default_ext), step, written));
+                assigned = s.active().and_then(|st| {
+                    let mut taken = None;
+                    if let Some(name) = open_font_source(step, st.path.as_deref().map(Path::new), folder) {
+                        taken.insert(written.clone()).insert(name);
+                    }
+                    rewrite_paths(run, &st.doc, folder, stem, output_extension(default_ext), step, taken.as_ref().unwrap_or(&*written))
+                });
             }
             Step::Completed(result) => {
                 if let Some(path) = assigned.take() {
@@ -857,6 +863,18 @@ fn written_names(assigned: &Path, result: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The file name, in lower case, of `source`, the open document's file, when `step` is a font or
+/// specimen export and `source` is in `folder`: those exports refuse to write over an open drawing.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_font_source(step: &Value, source: Option<&Path>, folder: &str) -> Option<String> {
+    if !matches!(step["command"].as_str(), Some("document.exportFont" | crate::font_specimen::COMMAND)) {
+        return None;
+    }
+    let folder = normalized_absolute_path(Path::new(folder))?;
+    let source = normalized_absolute_path(source?)?;
+    (source.parent() == Some(folder.as_path())).then(|| source.file_name().map(|name| name.to_string_lossy().to_lowercase())).flatten()
+}
+
 /// Number a redirected export against current artboard names, reserved saves, prior writes, and existing files.
 #[cfg(not(target_arch = "wasm32"))]
 fn rewrite_paths(
@@ -1064,6 +1082,29 @@ mod tests {
         assert_eq!(r["failed"], 0);
         assert!(dest.join("a.svg").is_file(), "a.svg written");
         assert!(dest.join("b.svg").is_file(), "b.svg written");
+    }
+
+    #[test]
+    fn batch_numbers_a_font_export_that_would_replace_its_open_source() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-font-over-source");
+        let source = write_svg(&dir, "A.svg", "#f00");
+        let before = std::fs::read(&source).unwrap();
+
+        let result = Session::new()
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": (dir.to_string_lossy()),
+                    "destination": "none",
+                    "destinationFolder": (dir.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [{"command": "document.exportFont", "params": {"format": "svg", "family": "Proof", "sequence": "A"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dir.join("A-2.svg"))), "{result}");
+        assert_eq!(std::fs::read(&source).unwrap(), before);
     }
 
     #[test]

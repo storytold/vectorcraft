@@ -12972,7 +12972,8 @@ steps and the Folder destination's final output reserve the unnumbered name for 
 order. Before each redirected export runs, Batch tries the unnumbered name, then `-2`, `-3`, and so on before the
 extension. It uses the current artboard names and compares file names without case. It skips names reserved for saves
 or the Folder destination and names already written earlier in the batch, including per-artboard files. For numbered
-names, Batch also skips candidates whose files already exist in the destination folder. Batch estimates output names
+names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
+skips the name of the source file it plays on. Batch estimates output names
 up front when choosing stems for later sources and data sets, and moves a later source file or data set whose stem
 would write a name already written in the batch to the next free `-2`, `-3` suffix. An empty data
 set name under Data Set Name falls back to the document stem plus its three-digit ordinal. Batch writes `/`, `\`,

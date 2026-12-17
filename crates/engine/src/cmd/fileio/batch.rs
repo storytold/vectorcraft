@@ -48,7 +48,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     batch_impl(s, p, false, |_| {})
 }
 
-/// A point in a batch step that [`batch_with`] reports to its caller.
+/// A point in a batch step that `batch_with` reports to its caller.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) enum Step<'a> {
     /// The step is about to run; its command may still be changed.
     Prepare(&'a Session, &'a mut Value),
@@ -57,6 +58,7 @@ pub(super) enum Step<'a> {
 }
 
 /// Prepare each step with the current session and report its result as soon as it runs.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn batch_with(s: &mut Session, p: &Value, hook: impl FnMut(Step<'_>)) -> Result<Value> {
     batch_impl(s, p, false, hook)
 }
