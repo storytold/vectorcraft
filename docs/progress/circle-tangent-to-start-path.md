@@ -1,0 +1,1 @@
+Circle Tool Options includes Tangent to Start Path, off by default. With it on, a circle started on an editable path follows the normal at the first point, touching the path there. Starts away from a path and From Center retain their usual behavior, and Alt still rounds the diameter.

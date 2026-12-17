@@ -40,6 +40,11 @@
 //! pointer shows its position from the rulers' zero point. With `roundSizes` on, the diameter
 //! steps to the rulers' ticks without Alt, except where the second point snaps to something.
 //!
+//! With Tangent to Start Path on, a press on an editable path starts the circle at the nearest
+//! point on that path. The other end of the diameter follows the normal there, on either side.
+//! A start away from a path behaves normally. From Center still places a center rather than an
+//! outline point, so it retains its usual behavior. Alt continues to round the diameter.
+//!
 //! The tool's options (Circle Tool Options, `tool.setOption`; kept with the preferences):
 //! `center`, `radii` and `diameter` show or hide the center cross, the radius lines and the
 //! diameter (its label, and the value box while nothing is typed); `color` is the color of the
@@ -48,9 +53,10 @@
 //! at 0°, 90°, 180° and 270° (`anchors: "points"`); `dragThird` off places the second point with
 //! a click and draws the circle through three points with a third click, and a click on the second
 //! point again (as a double-click there does) draws the circle on the two points. Every option is
-//! on by default except `fromCenter` and `roundSizes`, which are off, `color` is blue and
+//! on by default except `fromCenter`, `roundSizes` and `tangentToStartPath`, which are off, `color` is blue and
 //! `centerSize` is `"radius"`.
 
+use craft_geom::kurbo::{ParamCurve, ParamCurveDeriv};
 use craft_geom::{Point, Rect, Vec2, shapes};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::MAX_COORD;
@@ -82,7 +88,7 @@ pub const COLORS: &[(&str, [u8; 3])] = &[
 ];
 
 /// The option keys that are true or false.
-const SWITCHES: &[&str] = &["center", "radii", "diameter", "standardAnchors", "dragThird", "fromCenter", "roundSizes"];
+const SWITCHES: &[&str] = &["center", "radii", "diameter", "standardAnchors", "dragThird", "fromCenter", "roundSizes", "tangentToStartPath"];
 
 /// The values of `centerSize`: the size the value box shows for a circle drawn from its center.
 pub const CENTER_SIZES: [&str; 2] = ["radius", "diameter"];
@@ -107,6 +113,8 @@ struct Options {
     center_radius: bool,
     /// Round Sizes: the diameter steps to the rulers' ticks without Alt.
     round_sizes: bool,
+    /// Constrain a diameter started on a path to its normal at the starting point.
+    tangent_to_start_path: bool,
 }
 
 impl Default for Options {
@@ -121,6 +129,7 @@ impl Default for Options {
             from_center: false,
             center_radius: true,
             round_sizes: false,
+            tangent_to_start_path: false,
         }
     }
 }
@@ -135,6 +144,7 @@ impl Options {
             "dragThird" => &mut self.drag_third,
             "fromCenter" => &mut self.from_center,
             "roundSizes" => &mut self.round_sizes,
+            "tangentToStartPath" => &mut self.tangent_to_start_path,
             _ => return None,
         })
     }
@@ -219,6 +229,8 @@ pub struct CircleTool {
     /// Round Sizes changed, or a change of `centerSize` emptied the typed size, since the pointer
     /// last moved: the circle shown comes from `aim` again.
     reaim: bool,
+    /// Normal at the first point, when it lies on an editable path.
+    start_normal: Option<Vec2>,
 }
 
 impl Default for CircleTool {
@@ -234,6 +246,7 @@ impl Default for CircleTool {
             aim: None,
             values: ValueBox::new(&[("Diameter", ValueKind::Length), ("Angle", ValueKind::Angle)]),
             reaim: false,
+            start_normal: None,
         }
     }
 }
@@ -314,6 +327,29 @@ fn too_large(points: &[Point], centered: bool, standard_anchors: bool) -> bool {
     points.len() >= 2 && distinct && drawn_circle(points, centered, standard_anchors).is_none()
 }
 
+/// The closest editable path at the start, and its normal in document space. The same
+/// pickable paths and tolerance as the drawing tools keep hidden and locked art out.
+fn start_path_normal(cx: &ToolContext, p: Point) -> Option<(Point, Vec2)> {
+    let tol = cx.pick_tol();
+    let mut best: Option<(Point, Vec2, f64)> = None;
+    for id in crate::draw2::candidate_paths(cx) {
+        let Some(path) = cx.doc.node(id).filter(|n| !n.is_guide()).and_then(|n| n.path_data()) else { continue };
+        let Some((sub, seg, t, at, distance)) = path.nearest(p) else { continue };
+        if distance > tol || best.is_some_and(|(_, _, d)| distance >= d) {
+            continue;
+        }
+        let segment = path.subpaths[sub].segment(seg);
+        let derivative = segment.deriv().eval(t).to_vec2();
+        let nearby = segment.eval((t + 0.01).min(1.0)) - segment.eval((t - 0.01).max(0.0));
+        if derivative.hypot() <= 1e-12 && nearby.hypot() <= 1e-12 {
+            continue;
+        }
+        let tangent = crate::distort::pathutil::tangent(&segment, t);
+        best = Some((at, crate::distort::pathutil::left_normal(tangent), distance));
+    }
+    best.map(|(at, normal, _)| (at, normal))
+}
+
 impl CircleTool {
     fn clear(&mut self) {
         self.first = None;
@@ -324,6 +360,7 @@ impl CircleTool {
         self.aim = None;
         self.values.reset();
         self.reaim = false;
+        self.start_normal = None;
         self.snap.clear();
     }
 
@@ -350,7 +387,16 @@ impl CircleTool {
     /// The second point `aim` gives a circle from `first`: at the typed diameter or angle, else at
     /// `aim` with the diameter rounded where Alt or Round Sizes rounds it. Typed text that gives no
     /// size or angle gives `first` itself, through which no circle is drawn.
-    fn second_at(&self, cx: &ToolContext, first: Point, aim: Aim) -> Point {
+    fn second_at(&self, cx: &ToolContext, first: Point, mut aim: Aim) -> Point {
+        if let Some(normal) = self.start_normal {
+            aim.at = first + normal * (aim.at - first).dot(normal);
+            let p = self.unconstrained_second_at(cx, first, aim);
+            return first + normal * (p - first).dot(normal);
+        }
+        self.unconstrained_second_at(cx, first, aim)
+    }
+
+    fn unconstrained_second_at(&self, cx: &ToolContext, first: Point, aim: Aim) -> Point {
         let toward = aim.at - first;
         let distance = toward.hypot();
         let (size, angle) = (self.values.typed(cx, SIZE), self.values.typed(cx, ANGLE));
@@ -403,7 +449,7 @@ impl CircleTool {
     /// Is the circle drawn on two points whatever the press does: from its center, or with a size or
     /// an angle typed? The second point then follows the pointer, and there is no third.
     fn on_two_points(&self) -> bool {
-        self.centered || self.values.is_typed()
+        self.centered || self.start_normal.is_some() || self.values.is_typed()
     }
 
     /// Does a drag place the third point? A circle drawn on two points in every case has none, so
@@ -632,7 +678,14 @@ impl Tool for CircleTool {
                 }
                 match self.first {
                     None => {
-                        let at = self.snap.press(cx, ev.pos, &[], None);
+                        let mut at = self.snap.press(cx, ev.pos, &[], None);
+                        // From Center uses the first point as a center, not a point on the outline.
+                        if self.options.tangent_to_start_path && !self.options.from_center {
+                            if let Some((point, normal)) = start_path_normal(cx, at) {
+                                at = point;
+                                self.start_normal = Some(normal);
+                            }
+                        }
                         self.first = Some(at);
                         self.centered = self.options.from_center;
                         self.press = Some(Press::First { at, from: ev.pos, dragged: false });
@@ -751,7 +804,7 @@ impl Tool for CircleTool {
                 (Some(Press::Second { on_first: true, dragged: true, .. }), Some(a), Some(c)) => self.draw(&[a, c]),
                 // From a center: the outline passes through the point the tool shows it on, where
                 // the drag ends or, within DRAG_PX of the press, the pressed point.
-                (Some(Press::Second { .. }), Some(a), Some(c)) if self.centered => self.draw(&[a, c]),
+                (Some(Press::Second { .. }), Some(a), Some(c)) if self.centered || self.start_normal.is_some() => self.draw(&[a, c]),
                 (Some(Press::Second { at, dragged: false, .. }), Some(a), _) => self.draw(&[a, at]),
                 // Three points: Alt's rounding of the diameter does not apply.
                 (Some(Press::Second { snapped, dragged: true, .. }), Some(a), Some(c)) => self.draw(&[a, snapped, c]),
@@ -922,6 +975,7 @@ impl Tool for CircleTool {
             "fromCenter": o.from_center,
             "centerSize": if o.center_radius { "radius" } else { "diameter" },
             "roundSizes": o.round_sizes,
+            "tangentToStartPath": o.tangent_to_start_path,
         })
     }
 

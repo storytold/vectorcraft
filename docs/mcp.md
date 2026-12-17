@@ -11869,7 +11869,7 @@ counts in the document's unit.
 
 Circle Tool Options (`tool.options {tool: "circle"}`, or a double-click on the tool, dialog `circleOptions`) sets the
 tool's options, which `tool.setOption {tool: "circle", values}` also sets and the preferences keep. All are on by
-default except `fromCenter` and `roundSizes`, which are off, `color` is `"blue"` and `centerSize` is `"radius"`:
+default except `fromCenter`, `roundSizes` and `tangentToStartPath`, which are off, `color` is `"blue"` and `centerSize` is `"radius"`:
 
 - `center`, `radii` and `diameter` (Show Center, Show Radii, Show Diameter) show or hide the cross at the center, the
   lines from the center to the points, and the diameter: its label and the box on the canvas, which then shows only once
@@ -11893,6 +11893,10 @@ default except `fromCenter` and `roundSizes`, which are off, `color` is `"blue"`
   Alt rounds the diameter (twice the distance from the center) to the nearest ruler tick. The tool shows one radius, to
   the pointer. A second click on the center places nothing. The setting in force when the first point is placed applies
   to that circle, and `dragThird` does not apply to it: switching `dragThird` keeps a placed center.
+- `tangentToStartPath` (Tangent to Start Path) on places the first point on the nearest editable path within picking
+  tolerance and constrains the diameter to the normal there. The circle touches the path at that point, on either side.
+  A start away from a path uses the usual Circle behavior. From Center retains its usual behavior because its first
+  point is the center. Alt still rounds the diameter. The setting is taken when the first point is placed.
 - `centerSize` (Size, in the Control bar while From Center is on) is the size the box shows and takes for a circle drawn
   from its center: `"radius"` or `"diameter"`. Changing it while a size is typed empties the size cell and keeps the angle.
 - `roundSizes` (Round Sizes, a checkbox in the Control bar) on steps the diameter to the rulers' ticks at the current
