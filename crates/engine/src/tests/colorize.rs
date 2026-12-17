@@ -841,6 +841,531 @@ fn flattening_without_preserve_overprints_clears_an_uncolored_images_overprint()
     assert_eq!(found, [false]);
 }
 
+/// The colorized images of `flat`: each one's id, whether its color overprints and whether it is
+/// opaque.
+fn colorized_images(flat: &vectorcraft_doc::Document) -> Vec<(NodeId, bool, bool)> {
+    let mut found = vec![];
+    flat.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some() {
+            found.push((n.id, n.colorize_overprints(), n.colorize_opaque()));
+        }
+    });
+    found
+}
+
+/// A flattening for a file without transparency (PDF 1.3, PDF/X-1a) with Preserve Overprints keeps
+/// an image whose color overprints in its ink, made opaque so its white pixels need no soft mask.
+/// Without Preserve Overprints, without the overprint, or under translucent art, it is rasterized.
+#[test]
+fn flattening_with_preserve_overprints_keeps_an_overprinting_colorized_image_in_its_ink() {
+    let mut s = session();
+    let id = image(&mut s, "gray", gray(false));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    let flatten = |s: &Session, preserve: bool| {
+        let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
+        options.no_transparency = Some(Default::default());
+        (options.clip_complex_regions, options.preserve_overprints) = (true, preserve);
+        let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+        colorized_images(&flat)
+    };
+    assert_eq!(flatten(&s, true), [], "a color that knocks out is rasterized");
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    assert_eq!(flatten(&s, true), [(id, true, true)]);
+    assert_eq!(flatten(&s, false), [], "without Preserve Overprints it is rasterized");
+    assert!(!s.doc().unwrap().doc.node(id).unwrap().colorize_opaque(), "the document is unchanged");
+    // Translucent art over it makes it part of the transparency.
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1, "height": 1})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [square], "opacity": 50})).unwrap();
+    assert_eq!(flatten(&s, true), []);
+}
+
+/// Object › Flatten Transparency with Preserve Overprints keeps an overprinting colorized image in
+/// its ink and makes it opaque, as one undo step.
+#[test]
+fn flatten_transparency_keeps_an_overprinting_colorized_image_opaque() {
+    let mut s = session();
+    let id = image(&mut s, "gray", gray(false));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    let out = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(out["rasterized"], 0, "{out}");
+    assert_eq!(colorized_images(&s.doc().unwrap().doc), [(id, true, true)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(colorized_images(&s.doc().unwrap().doc), [(id, true, false)]);
+}
+
+/// An overprinting colorized image with see-through pixels is flattened: made opaque, those
+/// pixels would stay see-through.
+#[test]
+fn flatten_transparency_flattens_an_overprinting_colorized_image_with_pixel_alpha() {
+    let mut s = session();
+    let id = image(&mut s, "gray", gray(true));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0], "preserveAlpha": false})).unwrap();
+    assert!(colorized_images(&s.doc().unwrap().doc).iter().all(|(_, _, opaque)| !opaque), "not made opaque");
+}
+
+/// Flattening only an overprinting colorized image leaves it transparency when transparent art
+/// outside the flattening reaches it: made opaque, it would change what that art composites with.
+#[test]
+fn flatten_transparency_leaves_an_overprinting_colorized_image_under_unselected_transparency() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [square], "opacity": 50})).unwrap();
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    assert!(colorized_images(&s.doc().unwrap().doc).iter().all(|(_, _, opaque)| !opaque), "not made opaque");
+}
+
+/// Preserve Overprints keeps only an image whose color really overprints: a white color that
+/// Discard White Overprint knocks out is rasterized, and the image is not made opaque.
+#[test]
+fn flattening_rasterizes_a_white_colorized_image_that_discard_white_overprint_knocks_out() {
+    let mut s = session();
+    let id = image(&mut s, "gray", gray(false));
+    s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().colorize_overprints(), "the flag is set");
+    let flatten = |s: &Session| {
+        let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
+        options.no_transparency = Some(Default::default());
+        options.clip_complex_regions = true;
+        let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+        colorized_images(&flat)
+    };
+    s.execute("document.setup", &json!({"discardWhiteOverprint": true})).unwrap();
+    assert_eq!(flatten(&s), [], "a white that knocks out is rasterized");
+    s.execute("document.setup", &json!({"discardWhiteOverprint": false})).unwrap();
+    assert_eq!(flatten(&s), [(id, true, true)], "a white that overprints is kept");
+}
+
+/// Flatten Transparency leaves a hidden overprinting colorized image inside a group as it is: the
+/// group has no transparency, so the command changes nothing.
+#[test]
+fn flatten_transparency_leaves_a_hidden_overprinting_colorized_image_alone() {
+    let mut s = session();
+    let id = image(&mut s, "gray", gray(false));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    let square = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, square]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.hide", &json!({"ids": [id.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let out = s.execute("object.flattenTransparency", &json!({"ids": [group]})).unwrap();
+    assert_eq!((out["rasterized"].as_u64(), out["vector"].as_u64()), (Some(0), Some(0)), "{out}");
+    assert_eq!(colorized_images(&s.doc().unwrap().doc), [(id, true, false)]);
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "no edit was made");
+}
+
+/// The flattening of the document with the low preset, as PDF 1.3 export flattens it.
+fn flattened(s: &Session) -> vectorcraft_doc::Document {
+    let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
+    options.no_transparency = Some(Default::default());
+    options.clip_complex_regions = true;
+    crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap()
+}
+
+/// A selected grayscale image colorized with the Ink swatch, overprinting.
+fn overprinting_image(s: &mut Session) -> NodeId {
+    let id = image(s, "gray", gray(false));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    id
+}
+
+/// Inside a knockout group an overprinting colorized image stays transparency: the group's
+/// knockout is flattened with it instead of being dropped.
+#[test]
+fn flattening_rasterizes_an_overprinting_colorized_image_in_a_knockout_group() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1, "height": 1})).unwrap()["id"].as_u64().unwrap();
+    // Not in the image's ink, which new art takes from the image's color.
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [(id, true, true)], "kept outside a knockout group");
+    s.execute("select.set", &json!({"ids": [id.0, square]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [], "rasterized inside one");
+}
+
+/// Preserve Overprints keeps an overprinting colorized image in its ink over art that prints on
+/// other plates, and rasterizes it when art reaching it prints on one of its plates: made opaque,
+/// its white pixels would hide that ink.
+#[test]
+fn flattening_rasterizes_an_overprinting_colorized_image_over_art_on_its_plates() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [(id, true, true)], "kept over cyan");
+    s.execute("paint.setFill", &json!({"ids": [square], "swatch": "Ink"})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [], "rasterized over its own ink");
+    // A process color: black art reaches the black plate of an image colorized in black.
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [(id, true, true)], "cyan kept over black");
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [], "black rasterized over black");
+}
+
+/// A box much wider than the other art, starting far left of an overprinting colorized image,
+/// still counts where it reaches the image.
+#[test]
+fn flattening_rasterizes_an_overprinting_colorized_image_under_a_wide_box_in_its_ink() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    for x in [40, 60, 80, 100, 120] {
+        let small = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 5, "height": 5})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [small], "none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [small], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    }
+    let wide = s.execute("shape.rectangle", &json!({"x": -400, "y": 0, "width": 405, "height": 5})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [wide], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [wide], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [(id, true, true)], "kept under cyan");
+    s.execute("paint.setFill", &json!({"ids": [wide], "swatch": "Ink"})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [], "rasterized under its own ink");
+}
+
+/// Art in an overprinting colorized image's ink inside a clip group counts only where the
+/// clipping path shows it.
+#[test]
+fn flattening_keeps_an_overprinting_colorized_image_under_art_its_clip_hides() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let ink = |s: &mut Session, clip_at: f64| {
+        let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [square], "none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [square], "swatch": "Ink"})).unwrap();
+        let clip = s.execute("shape.rectangle", &json!({"x": clip_at, "y": clip_at, "width": 5, "height": 5})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.clippingMask.make", &json!({"ids": [square, clip]})).unwrap();
+    };
+    ink(&mut s, 50.0);
+    assert_eq!(colorized_images(&flattened(&s)), [(id, true, true)], "kept where the clip hides the ink");
+    ink(&mut s, 0.0);
+    assert_eq!(colorized_images(&flattened(&s)), [], "rasterized where the clip shows it");
+}
+
+/// A symbol instance counts as reaching every plate where its art draws, which can be far from
+/// the instance's origin.
+#[test]
+fn flattening_rasterizes_an_overprinting_colorized_image_under_a_symbols_art() {
+    let beside = |size: f64| {
+        let mut s = session();
+        let id = overprinting_image(&mut s);
+        s.execute("object.move", &json!({"ids": [id.0], "dx": 180, "dy": 180})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": size, "height": size})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Big"})).unwrap();
+        (id, colorized_images(&flattened(&s)))
+    };
+    let (id, kept) = beside(100.0);
+    assert_eq!(kept, [(id, true, true)], "kept beside the art");
+    assert_eq!(beside(195.0).1, [], "rasterized under it");
+}
+
+/// Art that a Transform effect moves under an overprinting colorized image reaches it there.
+#[test]
+fn flattening_rasterizes_an_overprinting_colorized_image_under_art_a_transform_effect_moves() {
+    let moved = |dx: f64| {
+        let mut s = session();
+        let id = overprinting_image(&mut s);
+        let square = s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [square], "swatch": "Ink"})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": dx}, "ids": [square], "item": null})).unwrap();
+        (id, colorized_images(&flattened(&s)))
+    };
+    let (id, kept) = moved(20.0);
+    assert_eq!(kept, [(id, true, true)], "kept when the art stays away");
+    assert_eq!(moved(-100.0).1, [], "rasterized when the art is moved over it");
+}
+
+/// With Preserve Alpha an overprinting colorized image stays transparency: made opaque, its white
+/// pixels would draw.
+#[test]
+fn flattening_with_preserve_alpha_keeps_an_overprinting_colorized_image_transparent() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
+    options.no_transparency = Some(Default::default());
+    let flat =
+        |o: &crate::cmd::flatten::FlattenOptions, s: &Session| crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, o).unwrap().unwrap();
+    assert_eq!(colorized_images(&flat(&options, &s)), [(id, true, true)], "kept without Preserve Alpha");
+    options.preserve_alpha = true;
+    assert!(colorized_images(&flat(&options, &s)).iter().all(|(_, _, opaque)| !opaque), "not made opaque with it");
+}
+
+/// When the file converts process colors to another CMYK space, a process color can print on
+/// every process plate: an image in a process color is rasterized under other process art.
+#[test]
+fn flattening_for_a_color_conversion_rasterizes_a_process_colorized_image_under_other_art() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
+    options.no_transparency = Some(Default::default());
+    options.clip_complex_regions = true;
+    let flat =
+        |o: &crate::cmd::flatten::FlattenOptions, s: &Session| crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, o).unwrap().unwrap();
+    assert_eq!(colorized_images(&flat(&options, &s)), [(id, true, true)], "cyan kept over black");
+    options.converts_process = true;
+    assert_eq!(colorized_images(&flat(&options, &s)), [], "rasterized when the colors are converted");
+    // A spot ink keeps its own plate through the conversion.
+    s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Ink"})).unwrap();
+    assert_eq!(colorized_images(&flat(&options, &s)), [(id, true, true)], "a spot ink kept");
+}
+
+/// Composite printing with a flattener preset counts a process color as printing on every process
+/// plate when an RGB printer profile converts the PDF it prints. PostScript prints the document's
+/// colors without the profile.
+#[test]
+fn printing_to_an_rgb_profile_rasterizes_a_process_colorized_image_under_other_art() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    let print = |s: &Session, profile: &str, postscript: bool| {
+        let set: vectorcraft_pdf::PrintSettings =
+            serde_json::from_value(json!({"advanced": {"flattenerPreset": "low"}, "color": {"profile": profile}})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let saved = s.prefs.flattener_presets.clone();
+        let flat = crate::cmd::printadvanced::prepare_noting("file.print", doc, &set, &saved, false, postscript, &mut vec![]).unwrap().unwrap();
+        colorized_images(&flat)
+    };
+    assert_eq!(print(&s, "", false), [(id, true, true)], "cyan kept over black without a printer profile");
+    assert_eq!(print(&s, vectorcraft_color::cms::SRGB, false), [], "rasterized for an RGB printer profile");
+    assert_eq!(print(&s, vectorcraft_color::cms::SRGB, true), [(id, true, true)], "kept when PostScript prints the document's colors");
+}
+
+/// Separations that convert a spot ink to process count an image colorized with that ink as
+/// printing on the process plates too.
+#[test]
+fn separations_converting_spots_rasterize_a_spot_colorized_image_over_process_art() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Other", "color": {"c": 0, "m": 0, "y": 100, "k": 0}, "spot": true})).unwrap();
+    let id = overprinting_image(&mut s);
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    let print = |s: &Session, output: serde_json::Value| {
+        let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"advanced": {"flattenerPreset": "low"}, "output": output})).unwrap();
+        let saved = s.prefs.flattener_presets.clone();
+        let flat =
+            crate::cmd::printadvanced::prepare_noting("file.print", &s.doc().unwrap().doc, &set, &saved, false, false, &mut vec![]).unwrap().unwrap();
+        colorized_images(&flat)
+    };
+    assert_eq!(print(&s, json!({"mode": "separations"})), [(id, true, true)], "the spot ink kept over cyan");
+    let other = json!({"mode": "separations", "inks": [{"name": "Other", "convertToProcess": true}]});
+    assert_eq!(print(&s, other), [(id, true, true)], "kept when only another spot ink converts");
+    let ink = json!({"mode": "separations", "inks": [{"name": "Ink", "convertToProcess": true}]});
+    assert_eq!(print(&s, ink), [], "rasterized when its spot ink prints on the process plates");
+    assert_eq!(print(&s, json!({"mode": "separations", "spotsToProcess": true})), [], "rasterized when every spot ink converts");
+}
+
+/// A brushed stroke can paint inks of the brush's own art, so it counts as reaching every plate of
+/// an overprinting colorized image it overlaps.
+#[test]
+fn flattening_rasterizes_an_overprinting_colorized_image_under_a_brushed_stroke() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 0, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [square], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [(id, true, true)], "kept under a cyan stroke");
+    s.execute("select.set", &json!({"ids": [square]})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [], "rasterized under a brushed stroke");
+}
+
+/// A brushed stroke near an overprinting colorized image counts as far as its brush art can paint
+/// past the path.
+#[test]
+fn flattening_rasterizes_an_overprinting_colorized_image_beside_a_brushed_stroke() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let square = s.execute("shape.rectangle", &json!({"x": 12, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [square], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [(id, true, true)], "kept beside a plain stroke");
+    s.execute("select.set", &json!({"ids": [square]})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [], "rasterized beside a brushed stroke");
+}
+
+/// A linked image whose shown pixels don't take its color draws them as they are, on any plate.
+#[test]
+fn flattening_rasterizes_an_overprinting_colorized_image_over_an_image_whose_pixels_refuse_its_color() {
+    let mut s = session();
+    let rgb = png(image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(2, 1, vec![0, 128, 255, 255, 0, 0]).unwrap()));
+    let under = image(&mut s, "rgb", rgb);
+    s.edit("Colorize", |d, _| {
+        d.node_mut(under).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 })));
+        Ok(())
+    })
+    .unwrap();
+    let id = overprinting_image(&mut s);
+    assert_eq!(colorized_images(&flattened(&s)).iter().find(|c| c.0 == id), None, "rasterized over pixels on every plate");
+}
+
+/// Art in an overprinting colorized image's ink on a template layer, which does not print, leaves
+/// the image in its ink.
+#[test]
+fn flattening_keeps_an_overprinting_colorized_image_under_template_art_in_its_ink() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let template = s.execute("layer.new", &json!({"name": "Trace"})).unwrap()["id"].as_u64().unwrap();
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "swatch": "Ink"})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [], "rasterized under printing art in its ink");
+    s.execute("layer.setProps", &json!({"id": template, "template": true})).unwrap();
+    assert_eq!(colorized_images(&flattened(&s)), [(id, true, true)], "kept under a template layer");
+}
+
+/// Two overlapping overprinting images colorized with the same spot ink stay transparency: the
+/// upper one's white pixels would hide the lower one's ink on that plate.
+#[test]
+fn flattening_rasterizes_overlapping_overprinting_colorized_images_in_one_ink() {
+    let mut s = session();
+    let a = overprinting_image(&mut s);
+    let b = overprinting_image(&mut s);
+    let images = colorized_images(&flattened(&s));
+    assert!(!images.contains(&(a, true, true)) && !images.contains(&(b, true, true)), "{images:?}");
+}
+
+/// An overprinting colorized image that its clipping path hides entirely is removed, as other
+/// transparent art is.
+#[test]
+fn flatten_transparency_removes_an_overprinting_colorized_image_its_clip_hides() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let clip = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 5, "height": 5})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.clippingMask.make", &json!({"ids": [id.0, clip]})).unwrap();
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(colorized_images(&s.doc().unwrap().doc), []);
+}
+
+/// An overprinting colorized image that a flattened group is composited over, as the backdrop of
+/// art inside a painted clipping path, is not kept in its ink: the image would show differently
+/// in the raster and outside it.
+#[test]
+fn flattening_keeps_no_overprinting_colorized_image_a_raster_is_composited_over() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [art], "opacity": 50})).unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 1, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [clip], "color": {"c": 0, "m": 0, "y": 0, "k": 50}})).unwrap();
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0, art], "preserveAlpha": false})).unwrap();
+    let images = colorized_images(&s.doc().unwrap().doc);
+    assert!(!images.contains(&(id, true, true)), "{images:?}");
+}
+
+/// An overprinting colorized image in a group a flattened group is composited over stays in its
+/// ink when it is outside the area the flattened group covers.
+#[test]
+fn flattening_keeps_an_overprinting_colorized_image_away_from_a_raster_over_its_group() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let square = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 5, "height": 5})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, square]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [art], "opacity": 50})).unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 101, "y": 100, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [clip], "color": {"c": 0, "m": 0, "y": 0, "k": 50}})).unwrap();
+    s.execute("object.flattenTransparency", &json!({"ids": [group, art], "preserveAlpha": false})).unwrap();
+    assert_eq!(colorized_images(&s.doc().unwrap().doc), [(id, true, true)]);
+}
+
+/// The Flattener Preview counts an overprinting colorized image that flattening keeps in its ink
+/// among the transparent objects.
+#[test]
+fn flattener_preview_counts_an_overprinting_colorized_image_as_transparent() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let v = s.execute("flattener.preview", &json!({"ids": [id.0], "highlight": "transparentObjects"})).unwrap();
+    assert_eq!(v["counts"]["transparentObjects"], 1, "{v}");
+}
+
+/// A placed document whose colorized image has the id of an overprinting colorized image in the
+/// document is still transparency: the flattening keeps the document's image in its ink and
+/// flattens the placed document, whose image knocks out.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn flattening_tells_a_placed_documents_image_from_one_with_the_same_id() {
+    let mut s = session();
+    let id = image(&mut s, "gray", gray(false));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    // The placed file: one black colorized image, not overprinting, with the same id.
+    let mut source = vectorcraft_doc::Document::new(20.0, 20.0);
+    source.images.insert("gray".into(), gray(false));
+    let same = loop {
+        let next = source.alloc_id();
+        if next.0 >= id.0 {
+            break next;
+        }
+    };
+    assert_eq!(same, id, "the placed image has the same id");
+    let im = vectorcraft_doc::ImageObject {
+        key: "gray".into(),
+        width: 2,
+        height: 1,
+        xf: Default::default(),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut placed_image = Node::new(same, NodeKind::Image(Box::new(im)));
+    placed_image.extras_mut().colorize = Some(Box::new(Paint::solid(Color::BLACK)));
+    let layer = source.default_layer();
+    source.insert(layer, 0, placed_image).unwrap();
+    let dir = crate::tests_links::Folder::new("colorize-placed-same-id");
+    let path = dir.file("placed.vectorcraft");
+    crate::tests_links::write(&path, &vectorcraft_format::save_file(&source));
+    let r = s.execute("file.place", &json!({"path": path, "at": [150, 150]})).unwrap();
+    assert_eq!(r["linked"], true, "{r}");
+    let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
+    options.no_transparency = Some(Default::default());
+    options.clip_complex_regions = true;
+    let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+    let mut placed = 0;
+    flat.walk(|n| placed += usize::from(matches!(n.kind, NodeKind::PlacedDocument(_))));
+    assert_eq!(placed, 0, "the placed document is flattened");
+    assert!(colorized_images(&flat).contains(&(id, true, true)), "the document's image stays in its ink");
+}
+
+/// A PDF/X-1a file writes an overprinting colorized image in its spot ink, overprinting, without a
+/// soft mask.
+#[test]
+fn pdf_x_1a_writes_an_overprinting_colorized_image_in_its_ink() {
+    let mut s = session();
+    image(&mut s, "gray", gray(false));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    let out = s.execute("document.exportPdf", &json!({"standard": "pdfX1a"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("/SMask"), "PDF/X-1a has no soft mask");
+    assert!(text.contains("/Separation/Ink"), "the image is in its ink");
+    assert!(text.contains("/OP true/op true"), "it overprints");
+}
+
 #[test]
 fn colorized_images_save_and_open_with_their_color() {
     let mut s = session();

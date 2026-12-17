@@ -90,7 +90,7 @@ pub use import_scan::form_content_limit;
 #[cfg(any(test, feature = "read-count"))]
 pub use import_shading::function_evaluation_limit;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
-pub use output::ActiveProfiles;
+pub use output::{ActiveProfiles, keeps_process_numbers};
 pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,

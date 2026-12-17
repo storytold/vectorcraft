@@ -260,6 +260,16 @@ fn destination(set: &PdfSettings, mode: ColorMode, source: &Cms) -> Result<Optio
     Ok(Some((info.name, model)))
 }
 
+/// Whether `set` writes the CMYK colours of `doc` with their own numbers as DeviceCMYK, so each
+/// one prints only on the process plates it uses: no conversion, or a CMYK destination whose
+/// numbers are kept, with colours untagged or CMYK written as DeviceCMYK in the output intent's
+/// profile ([`ColorOut::device_cmyk`]). False when they are converted (to another CMYK profile or
+/// to RGB), when CMYK colours are tagged with an ICC profile (a RIP can convert them to the output
+/// intent), or when the destination can't be used.
+pub fn keeps_process_numbers(doc: &Document, set: &PdfSettings) -> bool {
+    ColorOut::new(doc, set).is_ok_and(|o| (!o.tagged || o.device_cmyk()) && o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk && d.keep))
+}
+
 /// The colour profiles the settings checks ask about: the app's colour settings in effect and the
 /// profiles it knows by name.
 pub struct ActiveProfiles(Arc<Cms>);

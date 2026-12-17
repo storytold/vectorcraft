@@ -120,6 +120,49 @@ fn preserve_numbers_keeps_cmyk_values_that_destination_converts() {
 }
 
 #[test]
+fn keeps_process_numbers_tells_which_settings_write_cmyk_as_it_is() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let keeps = |settings: Value| keeps_process_numbers(&d, &serde_json::from_value(settings).unwrap());
+    assert!(keeps(json!({})), "no conversion");
+    assert!(keeps(json!({"output": {"conversion": "preserveNumbers", "destination": DEVICE_CMYK}})), "Preserve Numbers to CMYK");
+    assert!(keeps(json!({"output": {"conversion": "destination", "destination": &cms::active_settings().cmyk}})), "the document's own CMYK profile");
+    assert!(!keeps(json!({"output": {"conversion": "preserveNumbers", "destination": SRGB}})), "Preserve Numbers to RGB converts CMYK");
+    assert!(!keeps(json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}})), "another CMYK profile");
+    assert!(!keeps(json!({"output": {"conversion": "destination", "destination": "No Such Profile"}})), "an unusable destination");
+    assert!(!keeps(json!({"output": {"profiles": "all"}})), "colours tagged with ICC profiles");
+    let mut x3: PdfSettings = serde_json::from_value(json!({"standard": "pdfX3"})).unwrap();
+    x3.compatibility = x3.standard.version();
+    assert!(keeps_process_numbers(&d, &x3), "DeviceCMYK in the output intent's profile");
+}
+
+#[test]
+fn printing_tells_which_jobs_keep_process_numbers_and_spot_plates() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let mut set = PrintSettings::default();
+    assert!(prints_process_numbers(&d, &set, false), "no printer profile");
+    set.color.profile = SRGB.into();
+    assert!(!prints_process_numbers(&d, &set, false), "an RGB printer profile converts CMYK");
+    assert!(prints_process_numbers(&d, &set, true), "PostScript prints the document's colours");
+    set.output.mode = OutputMode::Separations;
+    assert!(prints_process_numbers(&d, &set, false), "separations with Preserve CMYK Numbers");
+    set.color.preserve_numbers = false;
+    assert!(!prints_process_numbers(&d, &set, true), "separations that separate CMYK again");
+    let mut d = d;
+    // Names no default swatch has.
+    for name in ["Ink A", "Ink B"] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+    }
+    let converted = |set: &PrintSettings| spots_printed_as_process(&d, set).into_iter().filter(|n| n.starts_with("Ink ")).collect::<Vec<_>>();
+    assert!(converted(&set).is_empty(), "spot inks on their own plates");
+    set.output.inks = vec![InkSettings { name: "Ink A".into(), convert_to_process: true, ..Default::default() }];
+    assert_eq!(converted(&set), ["Ink A"], "one ink set to convert");
+    set.output.spots_to_process = true;
+    assert_eq!(converted(&set), ["Ink A", "Ink B"], "Convert All Spot Colors to Process");
+    set.output.mode = OutputMode::Composite;
+    assert!(converted(&set).is_empty(), "composite output");
+}
+
+#[test]
 fn cmyk_inks_grey_and_spot_tints_are_written_as_the_document_holds_them() {
     let fills = [Color::cmyk(0.75, 0.0, 1.0, 0.0), Color::cmyk(0.04, 0.04, 0.04, 0.04), Color::Gray { k: 0.04 }];
     let mut d = doc(ColorMode::Cmyk, &fills);

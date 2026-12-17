@@ -10192,7 +10192,24 @@ the group holds only the art inside the clipping layer, drawn over the fill and 
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
-override it, at the top level or in `options`. An image that would be larger than 64 million pixels or longer than
+override it, at the top level or in `options`. With `preserveOverprints`, a grayscale or 1-bit image colorized with a
+solid color that overprints (not a white that Discard White Overprint knocks out), that is visible, that is not
+inside a knockout group, clip group or clipping layer, that no other transparency reaches or draws over as a
+backdrop, and that no other art outside template layers reaches with a paint that can print on one of its plates (its spot
+ink, or a process ink its color uses; gradients, patterns, brushes, type, effects, other images, symbols and blends count as
+every plate), is
+not rasterized: it keeps its color and its
+overprint and becomes opaque, so its white pixels put down no ink and leave the inks below on the other plates
+(PDF 1.3 export, PDF/X-1a and PDF/X-3 included, and printing with a flattener preset flatten it the same way when
+they preserve overprints; when the output converts CMYK colors, to another CMYK profile or to an RGB destination or
+printer profile, tags CMYK colors with an ICC profile instead of writing them as DeviceCMYK, or prints separations
+without Preserve CMYK Numbers, a process color counts as printing on every process plate, and in separations a spot
+ink converted to process counts as printing on every process plate too). Art inside a clip group or clipping
+layer counts only within the bounds of its clipping path. A symbol instance counts where its art draws, art with effects counts where the effects draw it, a brushed stroke counts as far as its brush art can paint,
+and an image whose shown pixels do not take its color counts as every plate. Transparency outside the objects being
+flattened that reaches such an image counts too. An image with see-through pixels, or flattened with
+`preserveAlpha`, is flattened as transparency. The
+Flattener Preview counts such an image among the transparent objects. An image that would be larger than 64 million pixels or longer than
 32,768 pixels a side at `lineArtPpi` or `gradientPpi` is made at the highest resolution that fits, so a long area is
 rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
 that split into many regions. For art it flattens and art it keeps as an object with `strokesToOutlines` on,

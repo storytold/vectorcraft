@@ -34,7 +34,7 @@ mod settings;
 mod tiling;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{Affine, Rect, Vec2};
@@ -732,6 +732,30 @@ fn composite_pdf(set: &PrintSettings) -> (OutputSettings, AdvancedSettings) {
     };
     let overprint = if set.advanced.overprints == PrintOverprints::Preserve { Overprint::Preserve } else { Overprint::Discard };
     (output, AdvancedSettings { overprint, ..Default::default() })
+}
+
+/// Whether printing `doc` with `set` puts its CMYK colours on the plates of their own numbers:
+/// separations with Preserve CMYK Numbers, composite PostScript (`postscript`), which prints the
+/// document's colours, and composite PDF as [`crate::keeps_process_numbers`] says for the printer
+/// profile.
+pub fn prints_process_numbers(doc: &Document, set: &PrintSettings, postscript: bool) -> bool {
+    if set.output.mode == OutputMode::Separations {
+        return set.color.preserve_numbers;
+    }
+    if postscript {
+        return true;
+    }
+    let (output, advanced) = composite_pdf(set);
+    crate::keeps_process_numbers(doc, &PdfSettings { output, advanced, ..Default::default() })
+}
+
+/// The spot inks of `doc` that printing with `set` puts on the process plates: those separations
+/// convert to process. Composite output keeps them as spot inks.
+pub fn spots_printed_as_process(doc: &Document, set: &PrintSettings) -> BTreeSet<String> {
+    if set.output.mode != OutputMode::Separations {
+        return BTreeSet::new();
+    }
+    plates::converted_spots(doc, set)
 }
 
 /// What of `doc` prints on pages of its own: each artboard printed (its rect), or all the art

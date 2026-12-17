@@ -688,8 +688,15 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         postscript && !bitmap && flattener.is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), &o));
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
     let mut bitmap_notes = vec![];
-    let prepared =
-        super::printadvanced::prepare_noting(PRINT, doc, &set, &s.prefs.flattener_presets, s.prefs.black_output == "rich", &mut bitmap_notes)?;
+    let prepared = super::printadvanced::prepare_noting(
+        PRINT,
+        doc,
+        &set,
+        &s.prefs.flattener_presets,
+        s.prefs.black_output == "rich",
+        postscript,
+        &mut bitmap_notes,
+    )?;
     let path = str_param(p, "path");
     // The type is read before raster effects and Print as Bitmap turn it into images.
     let which = set.print_layers;

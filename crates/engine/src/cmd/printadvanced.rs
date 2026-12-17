@@ -44,17 +44,19 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, &mut vec![])
+    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut vec![])
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
-/// added to `notes`.
+/// added to `notes`. `postscript`: the job prints PostScript, which prints the document's colors
+/// without the printer profile.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
     set: &PrintSettings,
     saved: &[FlattenerPreset],
     rich_black: bool,
+    postscript: bool,
     notes: &mut Vec<String>,
 ) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
@@ -75,6 +77,8 @@ pub(crate) fn prepare_noting(
     }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
+    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, postscript);
+    o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set);
     Ok(Some(flatten_document(&printed, &o)?.unwrap_or_else(|| printed.into_owned())))
 }
 
