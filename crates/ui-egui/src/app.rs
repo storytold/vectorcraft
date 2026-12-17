@@ -815,6 +815,8 @@ impl VectorcraftApp {
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
                 app.canvas.panes.drops = floats.then(Vec::new);
+                // Tiled panes and a floating document do not draw through `canvas::show`.
+                canvas::end_released_trace_hold(app, ui.ctx());
                 if !canvas::tiled_area(app, ui) {
                     if floats {
                         let rect = ui.available_rect_before_wrap();
@@ -906,10 +908,10 @@ impl VectorcraftApp {
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
-            .title_bar_if(true, |_| None, chrome::app_bar)
+            .title_bar_if(true, |app| chrome::title_version(app, &ctx), chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
-                |_| None,
+                |app| chrome::control_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::control_bar(app, ui);
                 },
@@ -917,14 +919,14 @@ impl VectorcraftApp {
             .options_place(Bind::bound(&mut control_bar_place))
             .status(
                 self.ui.status_bar,
-                |_| None,
+                |app| chrome::status_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::status_bar(app, ui);
                 },
             )
             .bottom(
                 Slot::new(chrome::HINT_SLOT).visible(self.ui.help_bar),
-                |_| None,
+                |app| chrome::hint_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::hint_bar(app, ui);
                 },

@@ -223,6 +223,18 @@ impl Renderer {
     pub(super) fn draw_text_geom(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &Arc<TextGeom>, kept: bool) {
         let xf = f.view * t.xf;
         if f.opts.outline {
+            // Area type's frame and type on a path's path draw as hairlines, as other paths do. A
+            // frame or path with fills or strokes of its own is drawn by `draw_type_path`, and the
+            // flat frame of type in perspective is left out, as is a path the rasterizer can't take.
+            if t.type_path_appearance().is_none()
+                && n.extras().perspective.is_none()
+                && let Some(path) = t.type_path_outline()
+            {
+                let bp = path.to_bezpath();
+                if crate::node_checks::device_bounds(f.view.transform_rect_bbox(bp.control_box())) {
+                    self.hairline(ctx, f, &bp, [0, 0, 0, 255]);
+                }
+            }
             // Live type draws its characters filled black, edged with the hairline so small type
             // still shows; type converted to outlines draws as hollow paths.
             let mut p = g.all.clone();

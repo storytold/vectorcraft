@@ -587,11 +587,14 @@ impl Session {
     }
 
     /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
+    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now, and without the
+    /// preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
             .iter()
+            // An action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+            .filter(|(id, p)| !(id == "command.batch" && p.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
