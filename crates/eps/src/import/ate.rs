@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Rect};
-use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveArclen};
+use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveArclen, PathEl, QuadBez};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
@@ -1472,26 +1472,113 @@ fn has_glyph_positions(f: &Val) -> bool {
     found.iter().any(|g| g.get("21").is_some())
 }
 
+/// The most points [`turn_under`] measures a path on, counted as the path is flattened. Type on a
+/// path in the files read so far runs along a few curves, which flatten within
+/// [`TURN_TOLERANCE`] into a few hundred points (a circle 10,000 pt across takes about 530), so
+/// 16,384 leaves room for paths far longer and more detailed than those, while a path made to
+/// flatten into millions of points (a huge number of segments, or a curve whose points lie very far
+/// apart) costs no more work than this.
+const MAX_TURN_POINTS: usize = 16_384;
+
+/// How far [`turn_under`]'s flattened outline of a path may stray from it, in points.
+const TURN_TOLERANCE: f64 = 0.1;
+
+/// `path`'s first subpath as points, and whether it is closed, for [`turn_under`]: flattened within
+/// [`TURN_TOLERANCE`], each curve in even steps of its parameter, checking before each curve that
+/// its steps fit in what is left of [`MAX_TURN_POINTS`]. Where they don't, the outline is the
+/// subpath's control polygon instead ([`control_polygon`]), so that a path too detailed to flatten
+/// still turns to the side it bends and its type is still spaced.
+fn turn_outline(path: &BezPath) -> (Vec<Point>, bool) {
+    let (elements, closed) = first_subpath(path);
+    let mut points: Vec<Point> = vec![];
+    for el in elements {
+        let Some(from) = points.last().copied() else {
+            // The subpath's first element is its move.
+            points.extend(el.end_point());
+            continue;
+        };
+        let Some(steps) = curve_steps(from, el, MAX_TURN_POINTS.saturating_sub(points.len())) else {
+            return (control_polygon(elements), closed);
+        };
+        let at = |i: usize| i as f64 / steps as f64;
+        match *el {
+            PathEl::LineTo(p) => points.push(p),
+            PathEl::QuadTo(c, p) => {
+                let q = QuadBez::new(from, c, p);
+                points.extend((1..=steps).map(|i| q.eval(at(i))));
+            }
+            PathEl::CurveTo(a, b, p) => {
+                let c = CubicBez::new(from, a, b, p);
+                points.extend((1..=steps).map(|i| c.eval(at(i))));
+            }
+            PathEl::MoveTo(_) | PathEl::ClosePath => {}
+        }
+    }
+    (points, closed)
+}
+
+/// The elements of `path`'s first subpath, from its first move up to its close or the next move,
+/// and whether it is closed. Type on a path runs along that subpath only.
+fn first_subpath(path: &BezPath) -> (&[PathEl], bool) {
+    let all = path.elements();
+    let start = all.iter().position(|e| matches!(e, PathEl::MoveTo(_))).unwrap_or(all.len());
+    let rest = all.get(start..).unwrap_or_default();
+    let end = rest.iter().skip(1).position(|e| matches!(e, PathEl::MoveTo(_) | PathEl::ClosePath)).map_or(rest.len(), |i| i + 1);
+    (rest.get(..end).unwrap_or_default(), matches!(rest.get(end), Some(PathEl::ClosePath)))
+}
+
+/// How many even steps of its parameter the segment `el` from `from` takes to stay within
+/// [`TURN_TOLERANCE`]: a step strays from a curve by at most an eighth of the step squared times the
+/// largest length of the curve's second derivative. `None` where that is more than `room` (or isn't
+/// a number), found from the curve's points without making any.
+fn curve_steps(from: Point, el: &PathEl, room: usize) -> Option<usize> {
+    let bend = match *el {
+        PathEl::LineTo(_) => return (room >= 1).then_some(1),
+        PathEl::MoveTo(_) | PathEl::ClosePath => return Some(0),
+        // The second derivative is 2 (p0 - 2 p1 + p2) throughout.
+        PathEl::QuadTo(c, p) => 2.0 * (from.to_vec2() - 2.0 * c.to_vec2() + p.to_vec2()).hypot(),
+        // It runs straight from 6 (p0 - 2 p1 + p2) to 6 (p1 - 2 p2 + p3).
+        PathEl::CurveTo(a, b, p) => {
+            let (f, a, b, p) = (from.to_vec2(), a.to_vec2(), b.to_vec2(), p.to_vec2());
+            6.0 * (f - 2.0 * a + b).hypot().max((a - 2.0 * b + p).hypot())
+        }
+    };
+    let steps = (bend / (8.0 * TURN_TOLERANCE)).sqrt().ceil().max(1.0);
+    // Compared as floats, so steps too many for a `usize` (or not a number) don't fit.
+    (steps <= room as f64).then_some(steps as usize)
+}
+
+/// The control polygon of a subpath's `elements` (each segment's control points and its end, in
+/// order), for a path too detailed to flatten within [`MAX_TURN_POINTS`]: every so many of its
+/// points, few enough to fit, and its last. A curve's control polygon leaves and reaches it along
+/// its tangents, so where the curve bends one way the polygon turns as far, to the same side. It
+/// runs a little longer than the curve, which moves where the stretch between the brackets falls a
+/// little; thinned out, it is a coarser outline of the path, as a polygon through every so many
+/// of a long path's points is.
+fn control_polygon(elements: &[PathEl]) -> Vec<Point> {
+    let points_of = |el: &PathEl| match *el {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => [Some(p), None, None],
+        PathEl::QuadTo(c, p) => [Some(c), Some(p), None],
+        PathEl::CurveTo(a, b, p) => [Some(a), Some(b), Some(p)],
+        PathEl::ClosePath => [None; 3],
+    };
+    let all = || elements.iter().flat_map(points_of).flatten();
+    let count = all().count();
+    // At most MAX_TURN_POINTS - 1 points every `every`, then the last.
+    let every = count.div_ceil(MAX_TURN_POINTS - 1).max(1);
+    let mut points: Vec<Point> = all().step_by(every).collect();
+    if count > 0 && (count - 1) % every != 0 {
+        points.extend(elements.iter().rev().find_map(PathEl::end_point));
+    }
+    points
+}
+
 /// How far `path` turns between `from` and `to` (fractions of its length, `to` up to 2 round a
 /// closed path, as [`TextKind::path_span`] gives them), in radians: positive where it turns from x
 /// towards y, as the text engine measures a turn away from the glyphs' tops. Only its first subpath
 /// is measured, the one type on a path runs along.
 fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
-    let mut points: Vec<Point> = vec![];
-    // Whether the first subpath is closed, and whether it has ended (closed, or another began).
-    let (mut closed, mut ended) = (false, false);
-    kurbo::flatten(path.iter(), 0.1, |el| match el {
-        _ if ended => {}
-        kurbo::PathEl::MoveTo(p) => {
-            ended = !points.is_empty();
-            if !ended {
-                points.push(p);
-            }
-        }
-        kurbo::PathEl::LineTo(p) => points.push(p),
-        kurbo::PathEl::ClosePath => (closed, ended) = (true, true),
-        _ => {}
-    });
+    let (mut points, mut closed) = turn_outline(path);
     // A subpath that ends where it starts runs round as a closed one does.
     let span: f64 = points.windows(2).map(|w| (w[1] - w[0]).hypot()).sum();
     if let (Some(first), Some(last)) = (points.first().copied(), points.last().copied()) {
@@ -3133,6 +3220,42 @@ mod tests {
         let after = -(0.6_f64.atan2(0.8));
         assert!((turn_under(&bent, 1.0 / 3.0, 1.0) - after).abs() < 1e-9, "{}", turn_under(&bent, 1.0 / 3.0, 1.0));
         assert!((turn_under(&bent, 0.0, 1.0) - (PI / 2.0 + after)).abs() < 1e-9);
+    }
+
+    /// A path whose outline would take more than [`MAX_TURN_POINTS`] points is measured on at most
+    /// that many, and still turns as it bends, by about as much as the same shape drawn plainly: a
+    /// circle drawn in 200,000 straight steps, and a half circle drawn as one curve two billion
+    /// points across. A tenth of a point from either would take over 100,000 points.
+    #[test]
+    fn a_path_too_detailed_to_flatten_turns_within_the_point_budget() {
+        use std::f64::consts::{PI, TAU};
+        let polygon = |steps: usize| {
+            let mut p = BezPath::new();
+            for i in 0..=steps {
+                let a = TAU * i as f64 / steps as f64;
+                let at = (50.0 * a.cos(), 50.0 * a.sin());
+                if i == 0 { p.move_to(at) } else { p.line_to(at) }
+            }
+            p.close_path();
+            p
+        };
+        let half_circle = |radius: f64| {
+            let mut p = BezPath::new();
+            p.move_to((-radius, 0.0));
+            p.curve_to((-radius, -radius * 4.0 / 3.0), (radius, -radius * 4.0 / 3.0), (radius, 0.0));
+            p
+        };
+        for (hostile, plain, from, to) in [
+            (polygon(200_000), polygon(64), 0.0, 1.0),
+            (polygon(200_000), polygon(64), 0.25, 0.5),
+            (half_circle(1e9), half_circle(50.0), 0.0, 1.0),
+        ] {
+            let made = turn_outline(&hostile).0.len();
+            assert!(made <= MAX_TURN_POINTS, "{made} points");
+            let (turn, expected) = (turn_under(&hostile, from, to), turn_under(&plain, from, to));
+            assert!(expected.abs() > PI / 4.0, "{expected}");
+            assert!(turn.signum() == expected.signum() && (turn - expected).abs() < PI / 8.0, "{from}..{to}: {turn} against {expected}");
+        }
     }
 
     /// Key 11's codes for the effect and the alignment, each read on its own. The defaults are the
