@@ -153,6 +153,18 @@ pub(crate) fn ask_with_picker_failures(
     start(app, owner, |files| files.pick(request), PickReply::OpenWithPickerFailures, None, then)
 }
 
+/// Like [`ask_with_picker_failures`], but a browser picker that reads the chosen file checks its size
+/// against `limit` bytes before reading it, and answers `Picked::Failed` for a larger file.
+pub(crate) fn ask_reading_at_most(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    limit: usize,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
+) -> Value {
+    start(app, owner, |files| files.pick_with_read_limit(request, limit), PickReply::OpenWithPickerFailures, None, then)
+}
+
 /// Like [`ask`], but drops a reply if its requester is gone, before choosing a document or reporting a picker error.
 pub(crate) fn ask_while(
     app: &mut VectorcraftApp,

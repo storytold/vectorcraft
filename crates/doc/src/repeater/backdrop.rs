@@ -109,13 +109,19 @@ impl BackdropSample {
         self.valid()
     }
 
-    /// Read sRGB at a document point. Outside the sampled rectangle the backdrop is white.
+    /// Read sRGB at a document point. A point on an edge, within a millionth of a pixel of
+    /// rounding, reads the outermost pixel there. Outside the sampled rectangle the backdrop is
+    /// white.
     pub(super) fn color(&self, point: Point) -> [u8; 3] {
+        const EDGE_SLACK: f64 = 1e-6;
         let pixel = self.to_document.inverse() * point;
-        if !(pixel.x >= 0.0 && pixel.y >= 0.0 && pixel.x < self.width as f64 && pixel.y < self.height as f64) {
+        let (w, h) = (self.width as f64 + EDGE_SLACK, self.height as f64 + EDGE_SLACK);
+        if !(pixel.x >= -EDGE_SLACK && pixel.y >= -EDGE_SLACK && pixel.x <= w && pixel.y <= h) {
             return [255; 3];
         }
-        self.pixels.get(pixel.y as usize * self.width + pixel.x as usize).copied().unwrap_or([255; 3])
+        let x = (pixel.x as usize).min(self.width.saturating_sub(1));
+        let y = (pixel.y as usize).min(self.height.saturating_sub(1));
+        self.pixels.get(y * self.width + x).copied().unwrap_or([255; 3])
     }
 }
 
@@ -186,5 +192,30 @@ mod tests {
         let input = format!(r#"{{"type":"repeater","backdrop":{{"sample":{{"width":256,"height":256,"toDocument":[1,0,0,1,0,0],"pixels":[{pixels}?"#);
         let err = serde_json::from_str::<crate::RepeatKind>(&input).unwrap_err();
         assert!(err.to_string().contains("backdrop sample is too large"), "{err}");
+    }
+
+    #[test]
+    fn the_right_and_bottom_edges_read_the_last_pixels() {
+        let sample = BackdropSample::new(2, 2, Affine::IDENTITY, vec![[0; 3], [10; 3], [20; 3], [30; 3]]).unwrap();
+        assert_eq!(sample.color(Point::new(2.0, 0.5)), [10; 3], "the right edge");
+        assert_eq!(sample.color(Point::new(0.5, 2.0)), [20; 3], "the bottom edge");
+        assert_eq!(sample.color(Point::new(2.0, 2.0)), [30; 3], "the corner");
+        assert_eq!(sample.color(Point::new(2.001, 0.5)), [255; 3], "outside the sample");
+        assert_eq!(sample.color(Point::new(-0.001, 0.5)), [255; 3], "outside the sample");
+    }
+
+    #[test]
+    fn edges_read_the_last_pixels_through_a_rounding_mapping() {
+        // A 1 by 19 pt rectangle sampled as 14 by 256 pixels: the right edge maps back a hair past
+        // column 14.
+        let (w, h) = (14, 256);
+        let mut pixels = vec![[0; 3]; w * h];
+        pixels[(h / 2) * w + w - 1] = [10; 3];
+        pixels[(h - 1) * w + w / 2] = [20; 3];
+        let sample = BackdropSample::new(w, h, Affine::scale_non_uniform(1.0 / 14.0, 19.0 / 256.0), pixels).unwrap();
+        assert!((sample.to_document.inverse() * Point::new(1.0, 9.5)).x > 14.0, "the mapping rounds past the edge");
+        assert_eq!(sample.color(Point::new(1.0, 9.5)), [10; 3], "the right edge");
+        assert_eq!(sample.color(Point::new(0.5, 19.0)), [20; 3], "the bottom edge");
+        assert_eq!(sample.color(Point::new(1.01, 9.5)), [255; 3], "outside the sample");
     }
 }
