@@ -91,7 +91,8 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
             // The mesh helper retains image resources, color masks and profile
             // information. It does not itself charge the shared generation budget.
             const CELLS: usize = 10;
-            if !vectorcraft_doc::live::charge_generated(vectorcraft_doc::live::mesh_warp_cost(CELLS).saturating_add(1)) {
+            // Include the mesh root, mapped edge and outer clipping group.
+            if !vectorcraft_doc::live::charge_generated(vectorcraft_doc::live::mesh_warp_cost(CELLS).saturating_add(3)) {
                 return None;
             }
             let pixelated = n.extras().pixelated;
