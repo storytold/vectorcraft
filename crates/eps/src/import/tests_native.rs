@@ -7791,6 +7791,61 @@ fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
     assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
 }
 
+/// Assets holding the type of two envelopes in a `.ai` whose layers would open alone, where the
+/// page holds the first against the layers: the asset whose envelope keeps its drawn art holds the
+/// hidden type put back, and the other the type in the live envelope (#9231).
+#[test]
+fn an_asset_follows_its_type_into_a_live_envelope_and_back() {
+    let Some(family) = installed_family() else { return };
+    let stories = [
+        ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
+        ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
+        ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0),
+    ];
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let drawn = |story| drawn_envelope(&arc_envelope(&made_envelope_type_of(&doc, story), 30.0)).0;
+    let id = |n: u32| asset_art_id(n).replace("%_", "");
+    let art = format!(
+        "u\n{}U\n{}{}",
+        text_object(2),
+        type_envelope_of(0, &arc_keys(0.3), &drawn(0), &id(2)),
+        type_envelope_of(1, &arc_keys(0.3), &drawn(1), &id(3))
+    );
+    let record = assets_record(&[("Flux", &[2]), ("Hill", &[3])]);
+    let file = private(&native_with_text(&(record + &layer("Art", true, &art)), &doc));
+    let names = crate::NameEncoding::default();
+    let open = |page: Document| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+    };
+    // The page draws nothing where the first envelope is.
+    let (mut page, notes, _) = open(pdf_part(80.0, 80.0));
+    let top = page.layers[0].clone();
+    let first = top
+        .children()
+        .into_iter()
+        .flatten()
+        .filter(|n| matches!(n.kind, NodeKind::Group { .. }))
+        .min_by(|a, b| a.visual_bounds().map_or(f64::MAX, |r| r.y0).total_cmp(&b.visual_bounds().map_or(f64::MAX, |r| r.y0)))
+        .map(|n| n.id)
+        .unwrap_or_else(|| panic!("no drawn art: {notes:?}"));
+    page.remove(first).unwrap();
+    let (d, notes, read) = open(page);
+    assert!(read, "{notes:?}");
+    assert_eq!(envelopes_and_type(&d).0, [vec!["HILL".to_string()]], "{notes:?}");
+    let (mut hidden, mut live) = (vec![], vec![]);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) if t.plain_text() == "FLUX" && !n.visible => hidden.push(n.id),
+        NodeKind::Envelope { content, .. } => live.extend(content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id)),
+        _ => {}
+    });
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = d.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Flux", hidden), ("Hill", live)], "{notes:?}");
+}
+
 /// An envelope of type whose type a visibility variable binds keeps its drawn art: the binding stays
 /// the hidden type's, since in a live envelope it would show and hide only the type, not the
 /// envelope (#3179).

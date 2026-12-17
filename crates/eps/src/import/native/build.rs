@@ -724,14 +724,17 @@ fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<No
 }
 
 /// The Asset Export assets holding a text object a live envelope's type took the place of
-/// ([`settle_warped_type`]) hold that type instead.
+/// ([`settle_warped_type`]) hold that type instead, while it is in the document: an envelope given
+/// its drawn art back holds the text object again.
 fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId, NodeId>) {
+    let live: std::collections::HashMap<NodeId, NodeId> =
+        retyped.iter().filter(|(_, new)| doc.node(**new).is_some()).map(|(old, new)| (*old, *new)).collect();
     for a in &mut doc.assets {
-        if !a.nodes.iter().any(|id| retyped.contains_key(id)) {
+        if !a.nodes.iter().any(|id| live.contains_key(id)) {
             continue;
         }
         let mut seen = std::collections::HashSet::new();
-        let nodes = a.nodes.iter().map(|id| retyped.get(id).copied().unwrap_or(*id));
+        let nodes = a.nodes.iter().map(|id| live.get(id).copied().unwrap_or(*id));
         a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
     }
 }
