@@ -17508,6 +17508,40 @@ fn an_asset_object_in_an_envelope_written_as_its_art_is_left_out_with_a_warning(
     assert!(!String::from_utf8_lossy(&p.data).contains("ExportableAssetsKey"));
 }
 
+/// An object of an asset inside a live envelope of type is still the asset's when the file opens:
+/// the envelope's contents wait for its type while the assets are read, and go back into the
+/// envelope with it. Opened without the page, where the envelope stays its drawn art, the asset
+/// names no object that isn't there.
+#[test]
+fn an_asset_object_in_an_envelope_of_type_stays_the_assets_when_it_opens_live() {
+    let mut doc = Document::new(200.0, 100.0);
+    let envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), false);
+    let member = match &envelope.kind {
+        NodeKind::Envelope { content, .. } => content[0].id,
+        k => panic!("{k:?}"),
+    };
+    let mut doc = alone(envelope);
+    let id = doc.alloc_id().0;
+    doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Inside".into(), nodes: vec![member], format_3d: None });
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut page = doc.clone();
+    let ids: Vec<vectorcraft_doc::NodeId> = page.layers[0].children().into_iter().flatten().map(|n| n.id).collect();
+    for id in ids {
+        if let Some(n) = page.node_mut(id) {
+            *n = vectorcraft_effects::expand_live_deep(Some(&doc), n);
+        }
+    }
+    let (read, notes, _) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
+    let [back] = read.layers[0].children().unwrap().as_slice() else { panic!("{notes:?}") };
+    let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
+    let [asset] = read.assets.as_slice() else { panic!("{:?}", read.assets) };
+    assert_eq!(asset.name, "Inside");
+    assert!(!asset.nodes.is_empty() && asset.nodes.iter().all(|id| content.iter().any(|c| c.id == *id)), "{:?}", asset.nodes);
+    let (drawn, _) = crate::ai_alone(&p.data).unwrap();
+    assert!(drawn.assets.iter().flat_map(|a| &a.nodes).all(|id| drawn.node(*id).is_some()), "{:?}", drawn.assets);
+}
+
 /// The collection is written within what the reader keeps, with a warning past it: assets past
 /// its count, and an asset's objects past its count, open with nothing more left out.
 #[test]

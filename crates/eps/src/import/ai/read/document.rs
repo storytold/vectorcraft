@@ -1458,7 +1458,13 @@ impl<'a> Reader<'a> {
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         super::on_path::apply(&mut self.doc, &self.on_path);
-        if super::assets::apply(&mut self.doc, &self.assets) {
+        let mut held = std::collections::HashSet::new();
+        fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
+            held.insert(n.id);
+            n.children().into_iter().flatten().for_each(|c| hold(c, held));
+        }
+        self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        if super::assets::apply(&mut self.doc, &self.assets, &held) {
             self.warn(super::assets::CUT);
         }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));

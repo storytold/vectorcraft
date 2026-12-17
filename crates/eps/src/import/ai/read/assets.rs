@@ -98,13 +98,16 @@ impl Reader<'_> {
 }
 
 /// Give `doc` the assets of `found`, in the order of their keys (numbers first, smallest first),
-/// each holding the objects still in the document that its ids name.
-pub(super) fn apply(doc: &mut Document, found: &Assets) -> bool {
-    apply_within(doc, found, MAX_MEMBERS)
+/// each holding the objects still in the document that its ids name, or in `held`: the contents
+/// of envelopes of type that wait for their type, which go back into the document when the
+/// envelope opens live (objects of those left as drawn art are taken out of the assets once the
+/// document is built, [`Document::prune_assets`]).
+pub(super) fn apply(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>) -> bool {
+    apply_within(doc, found, held, MAX_MEMBERS)
 }
 
 /// [`apply`], resolving at most `limit` object ids in all. → whether that cut the assets short.
-fn apply_within(doc: &mut Document, found: &Assets, limit: usize) -> bool {
+fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limit: usize) -> bool {
     let mut records: Vec<&Record> = found.records.iter().collect();
     records.sort_by_key(|r| r.key.trim().parse::<u64>().map_or((1, 0), |n| (0, n)));
     let (mut left, mut cut) = (limit, false);
@@ -117,7 +120,7 @@ fn apply_within(doc: &mut Document, found: &Assets, limit: usize) -> bool {
                 break;
             }
             left -= 1;
-            if doc.node(*id).is_some() && seen.insert(*id) {
+            if (doc.node(*id).is_some() || held.contains(id)) && seen.insert(*id) {
                 nodes.push(*id);
             }
         }
@@ -161,10 +164,10 @@ mod tests {
             Assets { records: vec![record("1", "A"), record("2", "B")], ids: HashMap::from([(7, objects.clone())]), tagged: 3, present: true };
         let members = |doc: &Document| doc.assets.iter().map(|a| (a.name.clone(), a.nodes.clone())).collect::<Vec<_>>();
         let mut whole = doc.clone();
-        assert!(!apply_within(&mut whole, &found, 6));
+        assert!(!apply_within(&mut whole, &found, &HashSet::new(), 6));
         assert_eq!(members(&whole), [("A".to_string(), objects.clone()), ("B".to_string(), objects.clone())]);
         let mut cut = doc.clone();
-        assert!(apply_within(&mut cut, &found, 4));
+        assert!(apply_within(&mut cut, &found, &HashSet::new(), 4));
         assert_eq!(members(&cut), [("A".to_string(), objects.clone()), ("B".to_string(), vec![objects[0]])]);
     }
 }
