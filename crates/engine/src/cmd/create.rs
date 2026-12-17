@@ -434,6 +434,7 @@ fn draw_mode(s: &mut Session, p: &Value) -> Result<Value> {
         s.draw_inside = None;
     }
     s.draw_mode = mode;
+    s.draw_mode_picks = s.draw_mode_picks.wrapping_add(1);
     Ok(json!({ "mode": mode }))
 }
 

@@ -664,6 +664,47 @@ mod tests {
         assert_eq!((uids, front_uid(&app)), (vec![a, c], Some(a)));
     }
 
+    /// Showing the question about a background tab switches to it, which ends Draw Inside. Once the
+    /// tab closes, after Don't Save or Save, the document in front before comes back with Draw
+    /// Inside drawing into the same object, and new art goes inside it. Draw Inside stays off when
+    /// the object was deleted meanwhile.
+    #[test]
+    fn closing_a_modified_background_tab_keeps_draw_inside_in_the_front_document() {
+        use vectorcraft_doc::NodeId;
+        use vectorcraft_engine::DrawMode;
+        for (name, answer_with, delete) in
+            [("don't save", CloseAnswer::DontSave, false), ("save", CloseAnswer::Save, false), ("object deleted", CloseAnswer::DontSave, true)]
+        {
+            let mut app = app();
+            let [a, ..] = front_and_modified_background_tab(&mut app);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            let target =
+                app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            app.session.execute("select.set", &json!({"ids": [target]})).unwrap();
+            app.session.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+            if delete {
+                // The object goes from the document while Draw Inside still names it.
+                app.session.execute("edit.clear", &json!({})).unwrap();
+                assert_eq!(app.session.draw_inside, Some(NodeId(target)));
+            }
+            close(&mut app, 1).unwrap();
+            assert_eq!((app.session.draw_mode, app.session.draw_inside), (DrawMode::Normal, None), "{name}: the question's tab draws normally");
+            answer(&mut app, &ctx, answer_with);
+            if answer_with == CloseAnswer::Save {
+                save_as_out(&mut app, &ctx, &picker);
+            }
+            assert_eq!(front_uid(&app), Some(a), "{name}");
+            if delete {
+                assert_eq!((app.session.draw_mode, app.session.draw_inside), (DrawMode::Normal, None), "{name}");
+                continue;
+            }
+            assert_eq!((app.session.draw_mode, app.session.draw_inside), (DrawMode::Inside, Some(NodeId(target))), "{name}");
+            let e = app.session.execute("shape.ellipse", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            let d = &app.session.doc().unwrap().doc;
+            assert_eq!(d.parent_of(NodeId(e)), d.parent_of(NodeId(target)), "{name}: the new art is inside the object");
+        }
+    }
+
     #[test]
     fn cancel_keeps_the_asked_background_tab_in_front() {
         let mut app = app();
