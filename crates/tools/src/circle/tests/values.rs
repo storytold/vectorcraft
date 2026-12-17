@@ -1032,3 +1032,32 @@ fn tangent_diameter_keeps_its_size_with_a_conflicting_angle() {
     assert!(keys(&mut t, &cx, &["Escape", "Escape"]).is_empty());
     assert!(!t.busy());
 }
+
+/// Pixel snaps survive only when the tangent projection leaves the endpoint in place.
+#[test]
+fn tangent_round_sizes_only_keeps_a_retained_pixel_snap() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M100 100 L200 200").unwrap());
+    d.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { unit: Unit::Points, snap_to_pixel: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let first = Point::new(150.0, 150.0);
+    for (pointer, rounded, alt, expected) in [
+        ((181.0, 148.0), false, false, 33.0 / 2.0_f64.sqrt()),
+        ((181.0, 148.0), true, false, 25.0),
+        ((175.0, 125.0), true, false, 1250.0_f64.sqrt()),
+        ((175.0, 125.0), true, true, cx.unit.snap_to_ruler_tick(1250.0_f64.sqrt(), cx.zoom)),
+    ] {
+        let mut t = CircleTool::default();
+        t.set_option("tangentToStartPath", &json!(true));
+        t.set_option("roundSizes", &json!(rounded));
+        click(&mut t, &cx, (first.x, first.y));
+        t.pointer(&cx, &ev(PointerKind::Move, pointer, Mods { alt, ..Mods::default() }));
+        assert!(t.aim.unwrap().snapped);
+        let (from, to) = ends(&keys(&mut t, &cx, &["Enter"]));
+        assert!(close(from, first) && (from.distance(to) - expected).abs() < 1e-6, "{pointer:?}: {from:?} {to:?}, expected {expected}");
+    }
+}

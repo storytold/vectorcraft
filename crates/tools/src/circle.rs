@@ -409,7 +409,8 @@ impl CircleTool {
                 Typed::Value(_) | Typed::Unreadable => first,
                 Typed::Nothing => {
                     let p = first + normal * (sign * along.abs());
-                    if aim.alt || (self.options.round_sizes && !aim.snapped) { round_diameter(cx, first, p, false) } else { p }
+                    let keeps_snap = aim.snapped && p.distance(aim.at) <= 16.0 * f64::EPSILON * first.distance(aim.at).max(1.0);
+                    if aim.alt || (self.options.round_sizes && !keeps_snap) { round_diameter(cx, first, p, false) } else { p }
                 }
             };
         }
