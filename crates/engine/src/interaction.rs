@@ -256,6 +256,9 @@ pub struct UndoGroup {
     pub(crate) redo: Vec<crate::HistoryEntry>,
     /// The earlier cleared redo steps that remain valid if the group is canceled.
     pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
+    /// The saved Reselect layer target cleared by an edit in this group.
+    pub(crate) undone_target: Option<NodeId>,
+    pub(crate) reselect_changed: bool,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.

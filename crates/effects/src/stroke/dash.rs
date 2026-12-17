@@ -33,6 +33,8 @@ pub struct Dot {
     pub dir: Vec2,
     /// Fraction of its subpath's length at the dot (where a width profile is read).
     pub t: f64,
+    /// Whether the source subpath was closed.
+    pub closed: bool,
 }
 
 /// A dashed path: the dashes (open subpaths to stroke without a dash pattern) and the dots.
@@ -42,7 +44,12 @@ pub struct Dashed {
     /// For each dash (subpath of `path`, in order), the fractions of its subpath's length where it
     /// starts and ends. The end passes 1 for a dash running on through the start of a closed path.
     pub spans: Vec<(f64, f64)>,
+    /// Whether each dash in `spans` came from a closed source subpath.
+    pub span_closed: Vec<bool>,
     pub dots: Vec<Dot>,
+    /// Source subpath index for each dash in [`Self::spans`] and each dot in [`Self::dots`].
+    pub(crate) span_sub: Vec<usize>,
+    pub(crate) dot_sub: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -108,10 +115,12 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     // The estimates above trust the fitted scales; this counts the pattern entries actually walked,
     // so entries that fit down to nothing can't keep a subpath looping.
     let mut budget = MAX_STEPS as usize;
-    for plan in &plans {
+    for (sub_ix, plan) in plans.iter().enumerate() {
         if !dash_subpath(&mut out, plan, &pat, phase, keep, &mut budget) {
             return None;
         }
+        out.span_sub.resize(out.spans.len(), sub_ix);
+        out.dot_sub.resize(out.dots.len(), sub_ix);
     }
     Some(out)
 }
@@ -267,7 +276,7 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
                     }
                 } else {
                     let t = param(seg, len, end);
-                    push_dot(out, first_dot, Dot { at: seg.eval(t), dir: tangent(seg, t), t: frac(acc + end) });
+                    push_dot(out, first_dot, Dot { at: seg.eval(t), dir: tangent(seg, t), t: frac(acc + end), closed: plan.closed });
                 }
             }
             let Some(rest) = budget.checked_sub(1) else { return false };
@@ -282,12 +291,12 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
     }
     // A fitted open path whose pattern starts with a dot ends on one, whatever the rounding.
     if !plan.closed
-        && plan.restart[0]
+        && plan.restart.first().copied().unwrap_or(false)
         && pat[0] <= 0.0
         && let Some(seg) = plan.segs.last()
         && keep(seg)
     {
-        push_dot(out, first_dot, Dot { at: seg.end(), dir: tangent(seg, 1.0), t: 1.0 });
+        push_dot(out, first_dot, Dot { at: seg.end(), dir: tangent(seg, 1.0), t: 1.0, closed: false });
     }
     let ends_on = !cur.segs.is_empty();
     if ends_on {
@@ -301,6 +310,7 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
             write(&mut out.path, &d.segs);
             out.path.close_path();
             out.spans.push((frac(0.0), frac(0.0) + 1.0));
+            out.span_closed.push(true);
             return true;
         }
         if starts_on && ends_on && dashes.len() > 1 {
@@ -318,6 +328,7 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
         write(&mut out.path, &d.segs);
         let t0 = frac(d.start);
         out.spans.push((t0, if total > 0.0 { t0 + (d.end - d.start) / total } else { t0 }));
+        out.span_closed.push(plan.closed);
     }
     true
 }

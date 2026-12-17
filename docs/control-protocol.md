@@ -538,7 +538,8 @@ group), from the toolbar into it to remove it, or within the toolbar to move it.
 place?}`, `toolbar.removeTool {tool, group?}` and `toolbar.reset` do the same for the current Basic or Advanced
 toolbar and return its slots; the edits (`ui.toolbar_edits`) are saved with the preferences. The drawer lists
 the tools one per row (icon, name, shortcut), each flyout group framed together under its heading; its ☰ menu
-has Reset and the Basic and Advanced toolbars. Its Show section (`toolbar.show {control?, on?}`, `control` one
+has the Basic and Advanced toolbars, the one the Tools panel shows checked (`window.toolbarAdvanced {advanced}`),
+then New Toolbar and Manage Toolbars, and its footer has Restore Defaults. Its Show section (`toolbar.show {control?, on?}`, `control` one
 of `fillStroke`, `coloring`, `drawMode`, `screenMode`) shows or hides the controls under the toolbar's tools,
 saved with the preferences (`ui.toolbar_show`). The toolbar names its groups only with Preferences › User
 Interface › Show Tool Group Labels, off as it ships (#1736).

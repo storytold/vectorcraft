@@ -105,7 +105,16 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
         super::super::edit::settle_interaction(s)?;
         s.plugin_events_batch_settled(open);
     }
-    let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
+    let saved = (
+        s.paint.clone(),
+        s.fill_active,
+        s.draw_mode,
+        s.draw_inside,
+        s.draw_mode_picks,
+        s.clipboard.clone(),
+        s.untitled_counter,
+        s.explicit_undo_group.clone(),
+    );
     let (clipboard_copied, copies) = (s.clipboard_copied, s.copies);
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
@@ -149,7 +158,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
             s.notify_text_tool("batch.rollBack");
             s.active = active;
             s.sync_front_profiles();
-            (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
+            (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;

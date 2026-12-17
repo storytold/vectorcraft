@@ -889,6 +889,10 @@ struct Meta {
     /// inheritance from the current application preference. Older copies did not record a choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     native_pdf_compatible: Option<bool>,
+    /// A document's own native preview choice before the recovery copy omits its preview, kept as
+    /// [`Meta::native_pdf_compatible`] is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_preview: Option<bool>,
     /// When the copy was written (Unix seconds; none without a clock).
     saved: Option<i64>,
     /// The file it was read from when that import left things out of the document, and what
@@ -1225,7 +1229,8 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             path: st.path.clone(),
             path_given: false,
             format: native,
-            options: serde_json::Map::from_iter([("pdfCompatible".into(), json!(false))]),
+            // A recovery copy is never shown by a file browser: it carries no preview.
+            options: serde_json::Map::from_iter([("pdfCompatible".into(), json!(false)), ("preview".into(), json!(false))]),
             use_remembered_options: true,
             remember_compression: true,
             name: format!("{file}{DOC_EXT}"),
@@ -1242,6 +1247,11 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             format: st.format.to_string(),
             native_pdf_compatible: if matches!(st.format, "vectorcraft" | "template") {
                 st.save_options.get("pdfCompatible").and_then(Value::as_bool)
+            } else {
+                None
+            },
+            native_preview: if matches!(st.format, "vectorcraft" | "template") {
+                st.save_options.get("preview").and_then(Value::as_bool)
             } else {
                 None
             },
@@ -1617,6 +1627,9 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     }
     if let Some(pdf) = meta.native_pdf_compatible {
         st.save_options.insert("pdfCompatible".into(), json!(pdf));
+    }
+    if let Some(preview) = meta.native_preview {
+        st.save_options.insert("preview".into(), json!(preview));
     }
     st.mark_unsaved();
     // The copy stays until the document is saved or closed.
