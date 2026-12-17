@@ -7854,7 +7854,7 @@ fn an_asset_follows_its_type_into_a_live_envelope_and_back() {
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names).unwrap()
     };
     // The page draws nothing where the first envelope is.
     let (mut page, notes, _) = open(pdf_part(80.0, 80.0));
