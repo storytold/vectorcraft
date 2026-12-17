@@ -312,6 +312,58 @@ Use absolute HTTP or HTTPS URLs without credentials for website fields.
 Percent-encode unsupported characters, such as literal brackets in query
 strings, and use two hexadecimal digits after each percent sign.
 
+### Glyph components and accent anchors
+
+Draw reusable shapes on mapped artboards. Leave the mapped artboard for a
+composed character empty and enter a recipe under **Glyph components and
+anchors**. For example, `Á=A+´@300:720` places A at the origin and adds the
+acute accent with X and Y offsets of 300 and 720 font units. The composed
+glyph uses the first component's advance and horizontal placement, including
+custom metrics and automatic margins. Set glyph metrics on the first component
+instead of the composed glyph. If a glyph or one of its weight masters uses a
+custom TrueType bearing, draw the glyph and all its weight masters. Edits to
+either source artboard appear in the next preview and export.
+
+Use `A=top:300:700` as a base anchor and assign a matching `top` or
+`bottom` mark anchor to the accent artboard. For example, with `´=top:0:0`
+in **Mark anchors**, `Á=A+´@anchor` aligns the acute to A's top anchor.
+To position marks in text without a composed character, map the nonspacing
+combining mark itself, such as U+0301, and assign it a mark anchor. Export the
+positioning with TTF, OTF, WOFF, or WOFF2. A positioned combining mark has
+a zero advance, so custom metrics for it must use an advance of 0. Mark
+positioning cannot be combined with the width or slant axis.
+Spacing accent glyphs keep their artboard advances when used as components.
+Anchors move horizontally with their source outlines when automatic margins
+or a custom left bearing move the outline.
+An anchor on a composed glyph follows the first component's shift.
+A spacing glyph must start with a component with a nonzero advance. Save
+Settings checks custom advances inherited through nested component recipes.
+If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
+When the font positions marks, custom metrics for any combining mark, including
+a mark without an anchor, must use an advance of 0. When a glyph or its weight
+master, or the first component it is composed from, has a custom left bearing, Save Settings skips the horizontal anchor
+comparison, and preview and export compare the anchors after applying the
+bearings.
+Mark-positioning anchors stay fixed as weight changes. When both a glyph
+and one of its weight masters supply active positioning anchors, their roles,
+classes, and coordinates must match after margins have been fitted.
+**Save Settings** stores recipes before the artwork is finished. Preview
+and export require empty target artboards and drawn component sources.
+TrueType kerning suggestions include sources of composed weight masters when
+custom metrics require TrueType outline measurement. CFF kerning suggestions
+allow unfinished weight rules such as `B=`.
+
+Automation accepts `components`, `baseAnchors`, and `markAnchors` in
+`features`. Separate recipes or anchors with commas. Each field accepts
+up to 4,096 bytes. Each component recipe can use up to eight parts and
+eight levels of nesting. Use a Unicode escape such as `\u{002B}` for a
+plus glyph. Kerning suggestions calculate component placements for the sample
+and its component sources. Use Validate TTF to check all placements. When the font positions marks,
+suggestions skip mapped nonspacing marks that are not bases. Manual
+kerning pairs require glyphs outside that mark class.
+SVG and UFOZ can export the combined outlines
+when the font uses no mark positioning.
+
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
@@ -3259,6 +3311,16 @@ A row's own keys (`scale`, `suffix`…), `includeArtboardFill`, `richBlack`, `pa
 warning, and neither do the options of an `exportPreset` or, for `assets.export`, the settings the document keeps.
 `document.exportPresets.save` checks its `settings`, with the rows and settings in it, the same way, and `assets.export`
 and `assets.settings.set` check the rows and settings they are given.
+
+In the desktop app, `file.exportForScreens` and the Asset Export panel's Export ask before they replace files that are in
+the folder, and `file.saveForWeb` before it replaces output files other than the file confirmed by the save panel.
+The reply is `{"pending": "replaceFiles"}`. A collision found before writing leaves every output untouched; a collision during the final writes preserves the colliding file and explains that Cancel skips only the remaining files (`replaceFiles` in
+[control-protocol.md](control-protocol.md)). The engine's `document.exportForScreens`, `assets.export`,
+`assets.export3D` and `document.exportForWeb` replace them without asking.
+Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
+Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
+Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
+CSS export rejects a stylesheet and companion image that resolve to the same destination.
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of
@@ -6871,8 +6933,9 @@ The status bar reports when the command closes a tool strip.
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
-`classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon. Other tools
-keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+`classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon, and the
+Enclosing Lasso and Slice Selection tools have Classic icons of their own instead of sharing the Lasso's and the
+Slice's. Other tools keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
 The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
@@ -16782,7 +16845,8 @@ writes the `.css` file with the PNGs of rasterized art next to it (no path: `dat
 nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but a malformed one is still
 an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,
 type written in the fallback font…). In the app, `css.copy` copies the CSS and `css.exportFile` writes it through a save panel (the web
-downloads it) and shows the first note in the status bar, with how many there are; resting the pointer on the
+downloads it; it asks before replacing existing output files except the stylesheet confirmed by the save panel, with the reply
+`{"pending": "replaceFiles"}`) and shows the first note in the status bar, with how many there are; resting the pointer on the
 message lists up to 30 of them, fewer when the list would not fit in the window, with how many were left out.
 
 ```json
