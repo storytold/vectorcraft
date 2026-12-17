@@ -15,7 +15,7 @@ use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{AnchorRef, Appearance, Document, Effect, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::edit::{selected_roots, selection_roots};
+use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
@@ -1221,13 +1221,65 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     with_trim_param(s, p, &format!("object.pathfinder.{name}"), |s| s.edit_effect(&format!("pathfinder.{name}"), |s| apply_pf(s, p, op)))
 }
 
+/// Whether `id` is the boundary of the Repeater that holds it.
+fn is_repeater_boundary(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some_and(|b| b.id == id)))
+}
+
+/// For a Shape Mode (`shape_mode`), give the leaves of `id`, a member of a Repeater boundary
+/// compound, the compound's fill rule, which is the rule the boundary draws them with.
+fn use_boundary_rule(d: &Document, id: NodeId, shape_mode: bool, leaves: &mut [ClippedLeaf]) {
+    if !shape_mode {
+        return;
+    }
+    let Some(parent) = d.parent_of(id).filter(|parent| is_repeater_boundary(d, *parent)) else { return };
+    let Some(NodeKind::Compound { rule, .. }) = d.node(parent).map(|n| &n.kind) else { return };
+    for (leaf, _) in leaves {
+        if let NodeKind::Path { rule: leaf_rule, .. } = &mut leaf.kind {
+            *leaf_rule = *rule;
+        }
+    }
+}
+
+/// Keep Repeater boundary operations inside one compound, and keep a partial NonZero
+/// replacement from changing the contribution of an untouched member.
+fn check_compound_members(d: &Document, roots: &[NodeId], destination: Option<NodeId>, label: &str) -> Result<()> {
+    let selected: BTreeSet<_> = roots.iter().copied().collect();
+    let parents: BTreeSet<_> = roots.iter().map(|id| d.parent_of(*id)).collect();
+    for id in parents.iter().flatten().copied() {
+        let Some(NodeKind::Compound { children, rule }) = d.node(id).map(|n| &n.kind) else { continue };
+        if parents.len() > 1 && is_repeater_boundary(d, id) {
+            return Err(EngineError::Other(format!("{label}: select only members of the same Repeater boundary")));
+        }
+        if *rule == FillRule::NonZero && Some(id) == destination && children.iter().any(|c| c.path_data().is_some() && !selected.contains(&c.id)) {
+            return Err(EngineError::Other(format!("{label}: select all paths in the compound boundary")));
+        }
+    }
+    Ok(())
+}
+
+fn shape_mode_node(d: &mut Document, path: PathData, into_compound: bool) -> Node {
+    if into_compound {
+        // A compound reads the path data of its direct members, so keep all contours in one path.
+        Node::path(d.alloc_id(), path, Appearance::default())
+    } else {
+        shape_node(d, path, None)
+    }
+}
+
+fn shape_mode_into_compound(d: &Document, roots: &[NodeId], label: &str) -> Result<bool> {
+    let parent = roots.last().and_then(|id| d.parent_of(*id));
+    check_compound_members(d, roots, parent, label)?;
+    Ok(parent.and_then(|id| d.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })))
+}
+
 fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
-    let roots = selected_roots(s)?;
+    let shape_mode =
+        matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
+    let roots = if shape_mode { selected_roots_for_pathfinder(s)? } else { selected_roots(s)? };
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
-    let shape_mode =
-        matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
     // Keep empty operands where their position changes the result. Intersect gives nothing,
     // Minus Front loses its back object, Minus Back its front one, and Crop its cropping shape.
     let keeps_empty_operands = matches!(op, PathfinderOp::Intersect | PathfinderOp::MinusFront | PathfinderOp::MinusBack | PathfinderOp::Crop);
@@ -1236,11 +1288,13 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     // Preserve thin pieces through clipping and group unions so they can join before Unite's final refit.
     let operand_precision = if op == PathfinderOp::Unite { UNITE_RUN_PRECISION } else { options.precision };
     let (ids, no_area) = s.edit(label, |d, sel| {
+        let into_compound = shape_mode && shape_mode_into_compound(d, &roots, label)?;
         let mut prepared = Vec::new();
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
             let mut leaves = Vec::new();
             clipped_pf_leaves(d, n, None, operand_precision, &mut leaves)?;
+            use_boundary_rule(d, *id, shape_mode, &mut leaves);
             prepared.push((n, leaves));
         }
         if op == PathfinderOp::Unite {
@@ -1447,7 +1501,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 .and_then(|source| source.name)
                 .map(str::to_owned);
             let style = unite_sources.iter().rev().find_map(contributes).transpose()?.map(|source| style_of(source.node));
-            let mut n = shape_node(d, r.path, None);
+            let mut n = shape_mode_node(d, r.path, into_compound);
             if let Some(style) = style {
                 style.apply(&mut n);
             }
@@ -1457,7 +1511,8 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let r =
                 results.into_iter().find(|r| !r.path.is_empty()).ok_or_else(|| EngineError::Other(format!("{label} produced an empty result")))?;
             let style = styles.get(r.key as usize).ok_or_else(|| EngineError::Other(format!("{label}: lost track of a shape's style")))?;
-            let mut n = shape_node_styled(d, r.path, style);
+            let mut n = shape_mode_node(d, r.path, into_compound);
+            style.apply(&mut n);
             n.name = match op {
                 // A subtraction keeps its surviving source's identity, even when unnamed.
                 PathfinderOp::MinusFront => names.into_iter().next().flatten(),

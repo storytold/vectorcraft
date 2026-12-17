@@ -193,6 +193,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
+                scroll_bar_strips: (0.0, 0.0),
                 committed_preview: false,
                 value_keys: vec![],
                 value_said: None,
@@ -814,6 +815,8 @@ impl VectorcraftApp {
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
                 app.canvas.panes.drops = floats.then(Vec::new);
+                // Tiled panes and a floating document do not draw through `canvas::show`.
+                canvas::end_released_trace_hold(app, ui.ctx());
                 if !canvas::tiled_area(app, ui) {
                     if floats {
                         let rect = ui.available_rect_before_wrap();
