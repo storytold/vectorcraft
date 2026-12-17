@@ -5825,6 +5825,207 @@ fn area_type_keeps_its_area_type_options() {
     assert_eq!(texts[2].area, vectorcraft_doc::AreaOptions::default());
 }
 
+/// Area type threaded through two frames takes the page's type in both: the story is made whole in
+/// its first frame's text object, and the second frame, empty until the thread is added, shows the
+/// rest of it, so the page's type there has its story's words. Nothing is noted as left out.
+#[test]
+fn threaded_area_type_takes_the_pages_type_in_its_later_frames() {
+    // Two frames side by side, 20 points tall: one line of 14 point type each, so the story's second
+    // paragraph flows into the second frame. Source Sans 3 is bundled, so the lines don't hang on
+    // the fonts installed.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    // The page draws each paragraph on the first line of its frame.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).len(), 2, "{:?}", r.warnings);
+    assert_eq!(r.document.text_threads.len(), 1, "{:?}", r.warnings);
+    // Each frame shows the paragraph the page draws in it once the story flows through the thread.
+    let shown = threaded_frames_text(&r.document, 0);
+    assert!(shown[0].contains("ONE") && !shown[0].contains("TWO"), "{shown:?}");
+    assert!(shown[1].contains("TWO") && !shown[1].contains("ONE"), "{shown:?}");
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// A word of the page's type in a later frame of a thread is that frame's type only when the frame
+/// shows it: a word the story has in another frame, or in its overflow that no frame shows, doesn't
+/// make the page's type there its type, and the page's type is noted as left out.
+#[test]
+fn a_word_a_later_frame_doesnt_show_isnt_its_type() {
+    // The frames of `threaded_area_type_takes_the_pages_type_in_its_later_frames`, one line of 14
+    // point type each: the second frame shows "TWO". In the second story "THREE" doesn't fit.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    // The page draws "ONE" in the first frame and, in the second, a word of the first frame's share
+    // ("ONE") or of the overflow ("THREE").
+    for (text, second) in [("ONE\\rTWO\\r", "ONE"), ("ONE\\rTWO\\rTHREE\\r", "THREE")] {
+        let doc = document_of(&frames, &[story(text, &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+        let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+        let page =
+            format!("0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto ({second}) show");
+        let r = import(&eps(&page, &art)).unwrap();
+        assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{second}: {:?}", r.warnings);
+    }
+}
+
+/// A word a later frame of a thread shows once takes one of the page's text objects that draw it
+/// there, not both: the page's second "TWO" in the frame, a text object of its own, is type with no
+/// text object in the layers, and is noted as left out, a loss.
+#[test]
+fn a_word_a_later_frame_shows_once_takes_one_of_the_pages_copies() {
+    // The frames and story of `threaded_area_type_takes_the_pages_type_in_its_later_frames`: the
+    // second frame shows "TWO" once.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    // The page draws "TWO" where the frame shows it, and again, small, under it in the frame: two
+    // text objects, on lines apart.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (TWO) show \
+                /SourceSans3-Regular findfont 4 scalefont setfont 60 61 moveto (TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    // The layers are read: the note is from matching the page's type, not from coming in as the page.
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
+}
+
+/// The page painting a word a later frame of a thread shows once twice where it starts, once for its
+/// fill and once for its stroke, is that frame's type: copies at one place count once, whichever
+/// text objects they are in, so nothing is noted as left out.
+#[test]
+fn a_word_a_later_frame_shows_once_is_its_type_with_its_fill_and_stroke() {
+    // The frames and story of `threaded_area_type_takes_the_pages_type_in_its_later_frames`: the
+    // second frame shows "TWO" once.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    // The page paints "TWO" twice in place where the frame shows it, as it paints type's fill and
+    // then its stroke: two copies at one place.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (TWO) show \
+                1 0 0 0 setcmykcolor 55 66 moveto (TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// A small "TWO" that starts where a later frame's "TWO" starts is another copy of it, not the
+/// frame's type painted again: the frame shows it once, so it is noted as left out.
+#[test]
+fn a_smaller_copy_of_a_word_where_a_later_frame_s_starts_is_another_copy() {
+    // The frames and story of `threaded_area_type_takes_the_pages_type_in_its_later_frames`.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (TWO) show \
+                /SourceSans3-Regular findfont 4 scalefont setfont 55 66 moveto (TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
+}
+
+/// A later frame's line that the page paints for its fill in one piece of type and for its stroke
+/// in two ("TWO", then " SIX" where it ends) is the frame's type: each word's copies start to draw
+/// at one place, so nothing is noted as left out.
+#[test]
+fn a_later_frame_s_line_painted_in_pieces_cut_differently_is_its_type() {
+    // The frames of `threaded_area_type_takes_the_pages_type_in_its_later_frames`, the second wide
+    // enough for "TWO SIX" on one line.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 200.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO SIX\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show \
+                55 66 moveto (TWO SIX) show 1 0 0 0 setcmykcolor 55 66 moveto (TWO) show ( SIX) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(threaded_frames_text(&r.document, 0), ["ONE\n", "TWO SIX"]);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// "TWO" after other words in two pieces of type that start where a later frame's line does ("A
+/// TWO", "LONG TWO") draws at two places: the frame shows it once, so one is noted as left out.
+#[test]
+fn a_word_after_others_in_pieces_that_start_together_is_two_copies_in_a_later_frame() {
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 200.0, 80.0))];
+    let doc = document_of(&frames, &[story("ONE\\rA LONG TWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen(
+        "/0 (Helvetica)",
+        "/0 (SourceSans3-Regular)",
+        1,
+    );
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show \
+                55 66 moveto (A TWO) show 55 66 moveto (LONG TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
+}
+
+/// A later frame of a thread showing two lines that the page paints in two passes, every line for
+/// the fill and then every line for the stroke, is the page's type: each line's copies take its
+/// words once, and nothing is noted as left out.
+#[test]
+fn a_later_frame_s_lines_painted_in_two_passes_are_its_type() {
+    // The frames of `threaded_area_type_takes_the_pages_type_in_its_later_frames`, the second two
+    // lines tall: it shows "TWO" and "SIX".
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 40.0, 90.0, 80.0))];
+    let doc = document_of(&frames, &[story("ONE\\rTWO\\rSIX\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen(
+        "/0 (Helvetica)",
+        "/0 (SourceSans3-Regular)",
+        1,
+    );
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show \
+                55 66 moveto (TWO) show 55 49 moveto (SIX) show 1 0 0 0 setcmykcolor 55 66 moveto (TWO) show 55 49 moveto (SIX) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(threaded_frames_text(&r.document, 0), ["ONE\n", "TWO\nSIX"]);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// The text each frame of `doc`'s thread `k` shows, in thread order, once the story flows through
+/// them as the opened document flows it.
+fn threaded_frames_text(doc: &Document, k: usize) -> Vec<String> {
+    let frames: Vec<&vectorcraft_doc::TextObject> = doc.text_threads[k]
+        .iter()
+        .filter_map(|id| match &doc.node(*id)?.kind {
+            NodeKind::Text(t) => Some(&**t),
+            _ => None,
+        })
+        .collect();
+    let runs = vectorcraft_text::thread::story(&frames);
+    let paras = vectorcraft_text::thread::story_paras(&frames, &[]);
+    let slices = vectorcraft_text::thread::distribute(vectorcraft_text::FontDb::global(), &frames, &runs, &paras);
+    slices.iter().map(|s| s.runs.iter().map(|r| r.text.as_str()).collect()).collect()
+}
+
 /// A blank story in an area frame, hidden or shown, comes in as a text object that keeps its frame
 /// and draws nothing (its spaces kept), as VectorCraft's Type tool keeps an empty frame (#85, #154).
 /// As point type, hidden or shown, it draws nothing and has nothing to keep: it is left out, without

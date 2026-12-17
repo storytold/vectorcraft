@@ -754,6 +754,27 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
             let Some(st) = st else { return };
             let mut changed = false;
+            ui.collapsing(tr("Font metadata"), |ui| {
+                let metadata = &mut s.features.metadata;
+                for (caption, value) in [
+                    ("Version (for example 1.025)", &mut metadata.version),
+                    ("Designer", &mut metadata.designer),
+                    ("Designer website", &mut metadata.designer_url),
+                    ("Manufacturer", &mut metadata.manufacturer),
+                    ("Manufacturer website", &mut metadata.vendor_url),
+                    ("Trademark", &mut metadata.trademark),
+                    ("License website", &mut metadata.license_url),
+                ] {
+                    let label = ui.label(tr(caption));
+                    changed |= ui.text_edit_singleline(value).labelled_by(label.id).changed();
+                }
+                for (caption, value) in
+                    [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
+                {
+                    let label = ui.label(tr(caption));
+                    changed |= ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id).changed();
+                }
+            });
             for (caption, field) in [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs)] {
                 ui.horizontal(|ui| {
                     let label = ui.label(tr(caption));
@@ -775,6 +796,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     s.features.style = style;
                     if matches!(style, Style::Regular | Style::Bold) {
                         s.features.italic_angle = 0;
+                    } else {
+                        s.features.slant_axis = false;
                     }
                     changed = true;
                 }
