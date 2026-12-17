@@ -223,7 +223,8 @@ pub struct CanvasCache {
     /// new selection in that same document the active one (`tool_adapter::released_with`, #10842).
     pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
     /// The identity of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
-    /// the menus' state key leaves such a press out (`menus::model::last_press`).
+    /// the menus' state key leaves such a release out, unless its press came away from the canvas or the tool edits
+    /// text (`menus::model::last_press`).
     pub(crate) pressed_at: Option<InputPass>,
     /// The identity and button mask of the last pass with presses on an unobstructed canvas. The menus use the mask
     /// to track presses away from the canvas and count canvas presses during text editing (`menus::model::last_press`).

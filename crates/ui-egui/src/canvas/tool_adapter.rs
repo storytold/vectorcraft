@@ -951,7 +951,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     }
     // A press on the canvas, and a key while the canvas or nothing has the focus, change what the menus show only through
     // the document, the tool or a command, which the menus' state key reads, so the key leaves them out
-    // (`menus::model::last_press`). While the tool edits text, a press on the canvas moves the caret, so the key counts it.
+    // (`menus::model::last_press`). While the tool edits text, a press on the canvas can move the caret, so the key counts it.
     let input_pass = crate::menus::model::input_pass(ui.ctx());
     let presses = ui.input(|i| {
         i.events
