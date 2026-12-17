@@ -265,6 +265,7 @@ pub struct Prefs {
     pub measurement_labels: bool,
     pub spacing_guides: bool,
     pub distance_guides: bool,
+    pub rotation_angle_ticks: bool,
     pub snap_to_last_location: bool,
     pub force_snap_to_grid: bool,
     pub snapping_tolerance: f64,
@@ -284,6 +285,7 @@ pub struct Prefs {
     pub fonts_folder: String,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
@@ -796,6 +798,7 @@ impl Default for Prefs {
             measurement_labels: true,
             spacing_guides: true,
             distance_guides: true,
+            rotation_angle_ticks: false,
             snap_to_last_location: false,
             force_snap_to_grid: true,
             snapping_tolerance: 4.0,
@@ -807,6 +810,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             plugins_folder: String::new(),
+            show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
             scratch_secondary: s("None"),

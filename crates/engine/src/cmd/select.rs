@@ -242,8 +242,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Graphic Style",
             ["Select", "Same"],
             None,
-            "{} select objects that share the first selected object's graphic style. Compound members match by the style that draws them, except that paths in an isolated compound path match by their own links.",
-            has_selection,
+            "{} select objects that share the graphic style of the targeted layer or, when no layer is targeted, the first eligible selected object. Compound members match by the style that draws them, except that paths in an isolated compound path match by their own links.",
+            has_style_reference,
             same_graphic_style
         ),
         cmd!(
@@ -260,8 +260,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Similar Objects",
             [],
             None,
-            "{by?: \"all\"|\"fillColor\"|\"fillAndStroke\"|\"strokeColor\"|\"strokeWeight\"|\"opacity\"|\"blendingMode\"|\"appearance\"|\"graphicStyle\"|\"shapeType\"|\"symbolInstance\"} the Control bar's Select Similar Objects button and its menu: selects the objects like the first selected object by `by`, running the select.same command of that name; `all` selects the objects with its fill and stroke colours, stroke weight, opacity and blending mode (tints, compound paths and Live Paint faces as select.same.fillColor). A `by` given is kept for the session once the selection is made; without it, the kept one (`all` until one is given). Any other `by` is an error that keeps the selection and the kept attribute → {count, by}",
-            has_selection,
+            "{by?: \"all\"|\"fillColor\"|\"fillAndStroke\"|\"strokeColor\"|\"strokeWeight\"|\"opacity\"|\"blendingMode\"|\"appearance\"|\"graphicStyle\"|\"shapeType\"|\"symbolInstance\"} the Control bar's Select Similar Objects button and its menu: runs the select.same command named by `by`. `all` selects the objects matching the first selected object by fill and stroke colors, stroke weight, opacity and blending mode (tints, compound paths and Live Paint faces as select.same.fillColor). A `by` given is kept for the session once the selection is made. An omitted `by` uses the kept one (`all` until one is given). Any other `by` is an error that keeps the selection and the kept attribute → {count, by}",
+            has_style_reference,
             similar
         ),
     ]
@@ -532,12 +532,18 @@ fn none(s: &mut Session, _: &Value) -> Result<Value> {
 fn reselect(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let Some(last) = st.last_selection_cmd.clone() else { return ok() };
+    // A failed replay also puts back the current layer and the highlighted rows that the restored
+    // reference changed.
+    let (active_layer, rows) = (st.active_layer, st.layer_rows.clone());
     // After Deselect, a Same command takes its reference again from the objects that were selected
     // when it ran, those still there (#903), with their target and Appearance context.
     let restore = st.selection.objects.is_empty() && st.selection.target.is_none() && restore_reselect_source(s, &last)?;
     let r = s.execute(&last.command, &last.params);
     if restore && r.is_err() {
         s.select(|_, sel| sel.clear())?;
+        let st = s.doc_mut()?;
+        st.active_layer = active_layer;
+        st.layer_rows = rows;
     }
     r
 }
@@ -1667,6 +1673,7 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
         params: selection_params(p),
         objects: sel.objects.clone(),
         target: sel.target,
+        undone_target: None,
         type_paths: sel.is_type_paths(),
         reference: refn.map(|n| n.id),
         // Save the active row's index with the object whose stack it indexes and the whole stack.
@@ -1675,7 +1682,12 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
             .and_then(|i| refn.and(indexed_rows(s)).filter(|(_, rows)| i < rows.len()).map(|(owner, rows)| (i, owner, rows.to_vec()))),
     };
     s.select(|_, sel| sel.set(ids))?;
-    s.doc_mut()?.last_selection_cmd = Some(last);
+    let st = s.doc_mut()?;
+    if let Some(group) = &mut st.undo_group {
+        group.undone_target = None;
+        group.reselect_changed = true;
+    }
+    st.last_selection_cmd = Some(last);
     Ok(())
 }
 
@@ -1707,16 +1719,31 @@ fn matching(d: &Document, iso: Option<NodeId>, f: impl Fn(&Node, Option<&Node>) 
     ids
 }
 
+fn targeted_style_layer(st: &DocState) -> Option<&Node> {
+    st.selection.target.and_then(|id| st.doc.node(id)).filter(|n| n.is_layer())
+}
+
+fn has_style_reference(s: &Session) -> std::result::Result<(), String> {
+    if s.active().and_then(targeted_style_layer).is_some() { Ok(()) } else { has_selection(s) }
+}
+
 fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "select.same.graphicStyle";
     let st = s.doc()?;
-    let (refn, members) = same_reference(st, cmd)?;
-    // Graphic styles follow the drawing owner even when a member's type path is selected.
-    let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
+    let (owner, own_links) = if let Some(layer) = targeted_style_layer(st) {
+        if !(st.editable_in_isolation())(layer.id) {
+            return Err(bad(cmd, "the targeted layer is unavailable"));
+        }
+        (layer, false)
+    } else {
+        let (refn, members) = same_reference(st, cmd)?;
+        let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
+        (owner, members)
+    };
     let id = super::style::linked_style(&st.doc, owner).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
     let target = st.selection.target;
     select_where(s, cmd, &json!({}), |d, n, _| {
-        let n = if members || target == Some(n.id) { n } else { d.appearance_owner(n) };
+        let n = if own_links || target == Some(n.id) { n } else { d.appearance_owner(n) };
         n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some()
     })
 }

@@ -437,6 +437,15 @@ Stop opacity on translated artboards remains outside this regression coverage.
 
 - [x] Place from bytes or unlinked paths, and PDF clipboard paste, keep the selected page's live text. Synthetic two-page regressions in `crates/engine/src/cmd/fileio/tests_pdffidelity.rs` cover both sources, page selection and explicit outlines. The single-page importer honors the same text choice as Open; existing PDF fallback rules are unchanged.
 
+## PDF editable exports
+
+When the export includes every artboard in document order, Preserve Editing saves the
+VectorCraft document. If artwork extends outside the artboards, it also saves an editing copy
+for compatible editors that includes the pasteboard artwork. The PDF pages retain the artboard
+crop, bleed and printer's marks chosen for the export. The copy uses the PDF editing
+streams in the page-piece dictionary. [#3558](https://github.com/storytold/vectorcraft/issues/3558)
+· [ISO 32000-1 §14.5](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=559)
+
 ## Corpus download integrity
 
 - [x] PngSuite opt-in downloads are pinned, SHA-256 verified and bounded before publication (#1729); no archive extraction. This secures fixture acquisition and does not raise format-fidelity scores.
