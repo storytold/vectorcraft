@@ -32,6 +32,7 @@ mod drops;
 mod fill;
 mod grid;
 mod guides;
+mod hide_grid;
 mod home;
 pub(crate) mod marks;
 mod outline;
@@ -562,6 +563,7 @@ fn show_body(
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
             if let Some(view_info) = overlays_at {
                 tool_adapter::show_overlays(app, ui, space, view_info);
+                hide_grid::show(app, ui, space, win, view_info);
             }
             out.reply = Some(reply);
             if let Some(editor) = editor {
