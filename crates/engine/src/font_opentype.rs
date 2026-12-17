@@ -685,6 +685,9 @@ impl Features {
                 if sources.len() > 1 {
                     break;
                 }
+                // In most runs salt applies before frac in lookup order. Shapers that split GSUB into
+                // stages, such as the Arabic and Indic shapers, apply frac in an earlier stage than
+                // salt, so salt can then replace the fraction output. Both orders count here.
                 // An output path through salt leaves no alternate step for the inputs. When the
                 // output also reaches the caret glyph without salt, the expanded inputs cover both paths.
                 let allow_input_alternates = matches_output(target);

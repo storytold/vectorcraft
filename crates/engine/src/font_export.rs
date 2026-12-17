@@ -4536,6 +4536,32 @@ mod tests {
         assert!(proof(&bytes, "ABA", &letters, &settings)? == proof(&bytes, "ACA", &letters, &settings)?);
         Ok(())
     }
+
+    #[test]
+    fn stylistic_alternates_and_fractions_apply_in_the_order_of_the_shaper() -> Result<(), String> {
+        let mut letters = Letters::from(['A', '1', '/', '2', '3', '½', 'क'].map(|ch| {
+            let x = 100. + f64::from(u32::from(ch) % 1000);
+            (ch, (Rect::new(20., 0., x, 600.).to_path(0.1), 500))
+        }));
+        let settings =
+            Features { fractions: "1/2=½".into(), alternates: "3=1,½=A".into(), preview_features: vec!["frac".into()], ..Default::default() };
+        settings.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let plain = |sample| proof(&bytes, sample, &letters, &settings);
+        let mut alternate = settings.clone();
+        alternate.preview_alternate = 1;
+        let draw = |sample| proof(&bytes, sample, &letters, &alternate);
+        // In a Latin run, salt applies before frac: a typed 3 becomes 1 and forms the fraction, and the fraction stays ½.
+        assert!(draw("3/2")? == plain("½")?);
+        assert!(draw("1/2")? == plain("½")?);
+        assert!(draw("½")? == plain("A")?);
+        assert!(plain("½")? != plain("A")?);
+        // The Indic shaper applies frac in an earlier stage than salt, so salt replaces the fraction output.
+        assert!(draw("क1/2")? == draw("क½")?);
+        assert!(draw("क½")? != plain("क½")?);
+        assert!(draw("क3/2")? != draw("क½")?);
+        Ok(())
+    }
     use craft_geom::{Point, Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
     #[test]
