@@ -11478,9 +11478,9 @@ there too and a `brush.freehand` call does not change the path's brush or the se
 `path.freehand` with `dot: true` draws a dot: its one point becomes a new open path of one zero-length segment (two
 corner anchors at the point), with the current stroke. So that the dot shows, a butt cap becomes round, and the dot
 takes none of the dashes, width profile, arrowheads or named brush of the new-art appearance; it is one undo step. With
-New Art Has Basic Appearance off, new art does not take the appearance of the dot that was just drawn, so the next
-stroke keeps what the dot dropped. A dot selected later, by a selection tool or by Undo and Redo restoring the
-selection, gives new art its appearance, as any selected object does. A Paintbrush click that does not drag sends it while the `paintbrushClickDrawsDot` preference is on. A
+New Art Has Basic Appearance off, new art does not take its appearance from a selected dot (a path of one open
+zero-length segment without handles), however the dot came to be selected, so the next stroke keeps what the dot
+dropped. A Paintbrush click that does not drag sends it while the `paintbrushClickDrawsDot` preference is on. A
 `dot` with more than one point, without `style: "brush"`, with `closed`, `preview`, `extend` or `redraw`, or from
 `brush.freehand` with a `brush` is refused with `dot needs one point and style "brush", without a named brush, closed,
 preview, extend or redraw`, and the document does not change.
@@ -13321,8 +13321,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   way. Off, each end leaves along its base axis.
 - `paintbrushClickDrawsDot` (General › Paintbrush Click Draws a Dot, off by default): on, a Paintbrush click that does
   not drag draws a dot at the press (`path.freehand` with `dot: true`) with the current stroke, as one undo step, while
-  no named brush is applied; with a named brush the click still draws nothing. Drags, and Pencil clicks, draw as
-  before. Off, a Paintbrush click draws nothing.
+  no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
+  one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
 - `hideCornerWidgetAbove` (177° by default): corners wider than this show no Live Corners widget (a rectangle's right
   angles hide below 90°).
 - `transformPatternTiles` (off by default): the default of the transforms' `patterns` param (`object.transform`,
@@ -13885,7 +13885,8 @@ the link to the style; `add: true` stacks it) set that template instead of editi
 Appearance on (the default), a `select.*` command or `layer.target` that changes the selection loads the proxies and
 the weight from it: only a paint or weight the selected objects share, and art without paint (a placed image that isn't
 colorized) changes nothing. With the option off (`appearance.setNewArtBasic {on: false}`, the preference `newArtBasic`) new art takes the
-whole appearance of the last selected object. `appearance.newArt` reports what the next object gets; `paint.default`
+whole appearance of the last selected object, except a dot (a path of one open zero-length segment without handles,
+as `path.freehand` with `dot: true` draws), which leaves it as it was. `appearance.newArt` reports what the next object gets; `paint.default`
 resets it.
 New type (`text.create`) takes the template's fills, strokes and effects when the template is more than one plain fill
 and stroke or comes from a graphic style; otherwise it has no fills or strokes of its own and its characters keep their

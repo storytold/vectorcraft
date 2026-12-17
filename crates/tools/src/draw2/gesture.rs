@@ -1740,8 +1740,9 @@ impl GestureTool {
             "pencil" | "paintbrush" => {
                 if !self.began {
                     // General › Paintbrush Click Draws a Dot: a Paintbrush click that did not drag
-                    // draws a dot where it pressed, as a new path. A release away from the press
-                    // without a drag step draws nothing, as before.
+                    // draws a dot where it pressed, as a new path. A move of less than a screen
+                    // pixel adds no sample, so a pen's jitter during a tap still counts as a
+                    // click; a release farther away without a drag step draws nothing, as before.
                     if self.id == "paintbrush"
                         && cx.paintbrush_click_dot
                         && let [first] = pts.as_slice()

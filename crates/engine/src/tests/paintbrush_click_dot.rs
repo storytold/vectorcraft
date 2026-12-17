@@ -5,7 +5,7 @@
 use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::LineCap;
-use vectorcraft_tools::{PointerEvent, PointerKind};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use super::history;
 use crate::*;
@@ -115,6 +115,17 @@ fn a_release_away_from_the_press_without_a_drag_draws_nothing() {
 }
 
 #[test]
+fn a_tap_that_moves_less_than_a_pixel_is_a_click() {
+    let mut s = session();
+    set_dot(&mut s, true);
+    s.select_tool("paintbrush", view()).unwrap();
+    gesture(&mut s, &[(Down, 200.0, 200.0), (Drag, 200.25, 200.0), (Up, 200.25, 200.0)]);
+    assert_eq!(objects(&s), 1, "a pen's jitter during a tap still draws the dot");
+    let at: Vec<Point> = s.doc().unwrap().doc.node(newest(&s)).unwrap().path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect();
+    assert_eq!(at, vec![Point::new(200.0, 200.0); 2], "at the press");
+}
+
+#[test]
 fn a_dot_from_a_dashed_new_art_stroke_is_solid() {
     let mut s = session();
     set_dot(&mut s, true);
@@ -172,10 +183,37 @@ fn the_next_stroke_does_not_take_the_selected_dots_look() {
     let dot = newest(&s);
     assert!(!dashed(&s, dot), "the dot is solid");
     assert_eq!(s.doc().unwrap().selection.objects, vec![dot], "the dot is selected");
+    // A query in between leaves the defaults as they were.
+    s.execute("prefs.get", &json!({"key": "paintbrushClickDrawsDot"})).unwrap();
     gesture(&mut s, &[(Down, 50.0, 250.0), (Drag, 100.0, 290.0), (Drag, 150.0, 250.0), (Up, 150.0, 250.0)]);
     let stroke = newest(&s);
     assert_ne!(stroke, dot);
     assert!(dashed(&s, stroke), "the next stroke keeps the dashes");
+}
+
+#[test]
+fn a_dot_selected_again_by_redo_or_after_a_preview_does_not_give_new_art_its_look() {
+    let mut s = session();
+    set_dot(&mut s, true);
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4, "dash": [4, 4], "cap": "butt"})).unwrap();
+    let dashed = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().dash.is_some();
+    click(&mut s, "paintbrush", Point::new(120.0, 80.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    let dot = newest(&s);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![dot], "Redo selects the dot again");
+    // A stroke canceled with Escape selects the dot again as well.
+    gesture(&mut s, &[(Down, 50.0, 150.0), (Drag, 100.0, 190.0), (Drag, 150.0, 150.0)]);
+    s.tool_key(ToolKey::Escape, Mods { shift: false, alt: false, cmd: false, ctrl: false, space: false }, view()).unwrap();
+    assert_eq!((objects(&s), s.doc().unwrap().selection.objects.clone()), (1, vec![dot]), "the canceled stroke is gone");
+    // Turning New Art Has Basic Appearance on and off with the dot selected changes nothing either.
+    s.execute("appearance.setNewArtBasic", &json!({"on": true})).unwrap();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    gesture(&mut s, &[(Down, 50.0, 250.0), (Drag, 100.0, 290.0), (Drag, 150.0, 250.0), (Up, 150.0, 250.0)]);
+    let stroke = newest(&s);
+    assert_ne!(stroke, dot);
+    assert!(dashed(&s, stroke), "the next stroke keeps the dashes the dot dropped");
 }
 
 #[test]

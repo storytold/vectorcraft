@@ -241,6 +241,18 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "changed": changed }))
 }
 
+/// Whether `n` is a dot as a Paintbrush click draws it (`path.freehand` with `dot: true`): a path
+/// of one open subpath of one zero-length segment without handles.
+fn is_dot(n: &Node) -> bool {
+    n.path_data().is_some_and(|pd| match pd.subpaths.as_slice() {
+        [sp] if !sp.closed && sp.anchors.len() == 2 => {
+            let at = sp.anchors[0].p;
+            sp.anchors.iter().all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| *q == at))
+        }
+        _ => false,
+    })
+}
+
 /// `t` reduced to a basic appearance: an empty fill under its top stroke (options kept, without
 /// its own transparency or effects).
 fn basic_of(t: &Appearance) -> Appearance {
@@ -497,6 +509,11 @@ impl Session {
         }
         let Some(source) = self.new_art_source() else { return };
         if matches!(&self.defaults_only_ran, Some(Some(ran)) if *ran == source) {
+            return;
+        }
+        // A selected dot (a Paintbrush click's) does not give new art its look: its stroke drops
+        // the dashes, profile and arrowheads that a zero-length segment cannot paint.
+        if self.active().and_then(|st| st.doc.node(source.id)).is_some_and(is_dot) {
             return;
         }
         if self.previewing

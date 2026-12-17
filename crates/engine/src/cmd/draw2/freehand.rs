@@ -885,12 +885,6 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
         // by dropping the earlier selection, it does not keep it (#5752).
         s.select(|_, sel| sel.clear())?;
     }
-    if dot {
-        // New art does not take the look of the dot just drawn (New Art Has Basic Appearance
-        // off): the next stroke keeps the dashes, profile and arrowheads the dot drops. A dot
-        // selected later, Redo included, gives new art its look as any selected object does.
-        s.note_defaults_only();
-    }
     Ok(out)
 }
 
