@@ -122,7 +122,7 @@ text-frame fixture.
   pass CI. Run locally with `AFFINITY_CORPUS_REQUIRED=1` for the same strict gate.
 * Synthetic engine regressions cover nested, rotated and curved artboards, negative origins,
   multiple spreads and resolution conversion, alongside text recovery and native save/export.
-* `engine/tests/import_fuzz.rs` mutates a synthetic native document's stream and archive, and
+* `engine/tests/it/import_fuzz.rs` mutates a synthetic native document's stream and archive, and
   documents with layer effects, colour overlays (also over tables), line styles, paragraph and
   character formats, tables, master pages, CMYK pixel layers and embedded documents (the embedding
   and the embedded stream), and checks that whatever opens also renders and exports.

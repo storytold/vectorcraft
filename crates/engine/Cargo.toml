@@ -130,14 +130,14 @@ craft-dwg = { workspace = true }
 # JPEG XL files for the `.jxl` open and place tests.
 zune-jpegxl = { workspace = true }
 zune-core = { workspace = true }
-# JPEG XL files for the import fuzz tests (tests/import_fuzz.rs).
+# JPEG XL files for the import fuzz tests (tests/it/import_fuzz.rs).
 craft-jxl = { workspace = true }
 # vectorcraft-doc's Group 3 TIFF reader before craft-stream-codecs, the reference
 # tests/it/group3_reference.rs compares it with.
 hayro-ccitt = { workspace = true }
 craft-stream-codecs = { workspace = true }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
-# The embedded preview's bounded reader, fuzzed with the native files (tests/import_fuzz.rs).
+# The embedded preview's bounded reader, fuzzed with the native files (tests/it/import_fuzz.rs).
 vectorcraft-quicklook = { workspace = true }
 craft-cdr = { workspace = true, features = ["synth"] }
 crc32fast = { workspace = true }
