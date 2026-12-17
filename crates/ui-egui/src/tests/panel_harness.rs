@@ -65,11 +65,23 @@ impl Panel {
     }
 
     /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
-    pub(crate) fn showing(app: VectorcraftApp, mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
+    pub(crate) fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
+        Self::with_paint(app, draw, false)
+    }
+
+    /// A panel whose frames, including its initial texture uploads, are kept for a renderer.
+    pub(crate) fn recording(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::with_paint(app, draw, true)
+    }
+
+    fn with_paint(app: VectorcraftApp, mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static, record: bool) -> Self {
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
         let mut fixture = Fixture::new(move |ui| draw(&mut shown.borrow_mut(), ui));
         fixture.room(ROOM);
+        if record {
+            fixture.record_paint();
+        }
         // A host the test installed on the app's window (a scripted file service) goes with it to the fixture's.
         if let Some(host) = app.borrow().ui_ctx.as_ref().and_then(craft::host::Host::try_of_ctx) {
             craft::host::Host::clone(&host).install(fixture.ctx());
@@ -90,6 +102,11 @@ impl Panel {
     /// The egui context of the fixture.
     pub(crate) fn ctx(&self) -> &egui::Context {
         self.fixture.ctx()
+    }
+
+    /// Whether the completed frame or later work asked to draw another frame.
+    pub(crate) fn next_frame_asked(&self) -> bool {
+        self.fixture.next_frame_asked() || self.fixture.repaint_requested()
     }
 
     /// One frame with no input.
@@ -539,6 +556,12 @@ impl Panel {
         })
     }
 
+    /// Whether a drawn node named `name` is a live region of any politeness in the latest accessibility tree. The
+    /// frame's status node has no bounds, so it does not count; a notice of role status that is drawn does.
+    pub(crate) fn is_live(&self, name: &str) -> bool {
+        self.fixture.tree().update().nodes.iter().any(|(_, node)| node.bounds().is_some() && node.label() == Some(name) && node.live().is_some())
+    }
+
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the
     /// window.
     pub(crate) fn in_view(&self, name: &str) -> bool {
@@ -595,6 +618,11 @@ impl Panel {
     pub(crate) fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
         self.take_input();
         self.fixture.frame_clipped_shapes()
+    }
+
+    /// The recorded frames' latest shapes and accumulated texture uploads, including partial atlas updates.
+    pub(crate) fn take_paint(&mut self) -> egui::FullOutput {
+        self.fixture.take_paint().expect("the panel was constructed with paint recording")
     }
 
     /// The runs of text the latest frame painted, with their rects.

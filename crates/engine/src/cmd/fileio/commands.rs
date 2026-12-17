@@ -27,9 +27,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Font Coverage",
             [],
             None,
-            "{characters, sequence?} returns mapped glyphs with zero-based artboard indices, missing characters and unsupported characters. Omit sequence to use the saved mapping or the artboard names.",
+            "{characters|characterSet, sequence?} returns mapped glyphs with zero-based artboard indices, missing characters and unsupported characters. characterSet names a built-in set (Basic Latin, Western European, Central European, Greek, Cyrillic or Digits) or a custom set saved with document.setFontSettings. Omit sequence to use the saved mapping or the artboard names.",
             has_doc,
             crate::font_export::coverage
+        ),
+        cmd!(
+            query "document.fontCharacterSetCoverage",
+            "Character Set Coverage",
+            [],
+            None,
+            "{sequence?} returns {sets: [{name, custom, total, mapped, missing}]} for each built-in character set and then each saved custom set. total counts the set's distinct characters. Omit sequence to use the saved mapping or the artboard names.",
+            has_doc,
+            crate::font_export::set_coverage
+        ),
+        cmd!(
+            "document.addGlyphArtboards",
+            "Add Glyph Artboards",
+            [],
+            None,
+            "{characters|characterSet, autoSpace?} adds an artboard named by its U+ code for every supported character that no artboard maps, in one undo step, and returns {indices, unsupported}. Glyphs must be mapped by artboard name. Each artboard is sized and placed as document.addGlyphArtboard places one, clear of the others. Add at most 1,000 at a time. When no character is missing, indices is empty and the document does not change.",
+            has_doc,
+            crate::font_export::add_glyph_artboards
         ),
         cmd!(
             "document.addGlyphArtboard",
@@ -45,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Font Settings",
             [],
             None,
-            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts metadata for font names and credits, components, baseAnchors, markAnchors, ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. Omitting features or glyphMetrics clears the saved glyph metrics. Copy both glyphMetrics and trueTypeBearings to keep imported advances and placement. Component recipes and anchors accept Unicode escapes such as \\u{002B} for plus. A spacing glyph's first component must have a nonzero advance, including when it inherits a custom advance through nested recipes. When both a glyph and a weight master have positioning anchors, the roles, classes, and coordinates must match. Automatic spacing, or a custom left bearing on either glyph or on the first component it is composed from, defers the horizontal check until preview or export. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit advances for glyphs without custom metrics to their outlines plus a margin on each side (0 to 500 units, default 50).",
+            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, characterSets?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts metadata for font names and credits, components, baseAnchors, markAnchors, ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics, trueTypeBearings and ligatureCarets. Omitting features or glyphMetrics clears the saved glyph metrics. Copy both glyphMetrics and trueTypeBearings to keep imported advances and placement. Component recipes and anchors accept Unicode escapes such as \\u{002B} for plus. A spacing glyph's first component must have a nonzero advance, including when it inherits a custom advance through nested recipes. When both a glyph and a weight master have positioning anchors, the roles, classes, and coordinates must match. Automatic spacing, or a custom left bearing on either glyph or on the first component it is composed from, defers the horizontal check until preview or export. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit advances for glyphs without custom metrics to their outlines plus a margin on each side (0 to 500 units, default 50). characterSets maps up to 32 custom set names (1 to 64 characters, not a built-in set name) to 1 to 4,096 characters that can each have a glyph artboard (no spaces, line breaks or control characters); omitting it clears the saved sets.",
             has_doc,
             crate::font_export::save_settings
         ),
@@ -63,9 +81,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Font",
             [],
             None,
-            "{format: ttf|otf|woff|woff2|svg|ufoz|png|csv, family?, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, path?, acknowledgeLoss?} exports character artboards or a PNG preview or CSV spacing proof with up to 20 sample lines of up to 80 characters per line. A single-line PNG preview uses the first 80 characters. The CSV Estimated bearings column is true when a color glyph's bearings use unresolved outline bounds. Omitted settings use saved values. The family is required unless saved. The features object accepts metadata for font names and credits, components, baseAnchors, markAnchors, ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. The baseline defaults to 800 of 1,000 units. For glyphs without custom metrics, set autoSpace to false for artboard widths or true for margins fitted to visible outlines (margin from 0 to 500 units, default 50). If you assign a weight master to a spacing glyph, the master must have a nonzero advance. Mark positioning requires TTF, OTF, WOFF or WOFF2 and no width or slant axis. Choose a path other than an open drawing or omit path for dataBase64.",
+            "{format: ttf|otf|woff|woff2|svg|ufoz|png|csv, family?, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, path?, acknowledgeLoss?} exports character artboards or a PNG preview or CSV spacing proof with up to 20 sample lines of up to 80 characters per line. A single-line PNG preview uses the first 80 characters. The CSV Estimated bearings column is true when a color glyph's bearings use unresolved outline bounds. Omitted settings use saved values. The family is required unless saved. The features object accepts metadata for font names and credits, components, baseAnchors, markAnchors, ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics, trueTypeBearings and ligatureCarets. The baseline defaults to 800 of 1,000 units. For glyphs without custom metrics, set autoSpace to false for artboard widths or true for margins fitted to visible outlines (margin from 0 to 500 units, default 50). If you assign a weight master to a spacing glyph, the master must have a nonzero advance. Mark positioning requires TTF, OTF, WOFF or WOFF2 and no width or slant axis. Choose a path other than an open drawing or omit path for dataBase64.",
             has_doc,
             crate::font_export::command
+        ),
+        cmd!(
+            query "document.exportFontCollection",
+            "Export Font Collection",
+            [],
+            None,
+            "{format: ttc|otc, documents?: [index…], path?, acknowledgeLoss?} exports two to four open drawings of one family as a TrueType (ttc) or CFF (otc) font collection, each drawing with its saved font settings. Each drawing needs saved font settings with the same family name and a different family style. documents lists zero-based open drawing indices in face order; by default the collection holds every open drawing whose saved family matches the active drawing's, ordered Regular, Italic, Bold and Bold Italic. Faces share identical tables. The collection is at most 128 MiB. Choose a path other than an open drawing or omit path for dataBase64. Returns {format, documents, styles}.",
+            has_doc,
+            crate::font_collection::command
         ),
         cmd!(
             "document.open",

@@ -88,6 +88,119 @@ fn canvas_accessibility_exposes_an_angled_ruler_guide() {
 }
 
 #[test]
+fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let visible =
+        |app: &VectorcraftApp| vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&app.session.active().unwrap().doc).visible;
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes
+    };
+    let button = |nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>| {
+        nodes.into_iter().find(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Hide Grid"))
+    };
+    let request = |action, target_node| {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action,
+            target_node,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, vec![]);
+    let (id, node) = button(frame(&mut app, vec![])).expect("the Hide Grid button is in the accessibility tree");
+    assert!(node.supports_action(egui::accesskit::Action::Click) && node.supports_action(egui::accesskit::Action::Focus));
+    // A screen reader's click hides the grid, and the hidden grid has no button.
+    frame(&mut app, vec![request(egui::accesskit::Action::Click, id)]);
+    assert!(!visible(&app));
+    assert!(button(frame(&mut app, vec![])).is_none());
+    // With the keyboard: the button takes the focus and Enter hides the grid.
+    app.run("perspective.grid.show", json!({"visible": true})).unwrap();
+    let (id, _) = button(frame(&mut app, vec![])).expect("the button is back with the grid");
+    frame(&mut app, vec![request(egui::accesskit::Action::Focus, id)]);
+    assert!(ctx.memory(|m| m.has_focus(super::hide_grid::button_id(crate::doc_windows::current(&app).unwrap()))));
+    assert!(visible(&app), "focusing the button does not press it");
+    let nodes = frame(&mut app, vec![enter(true)]);
+    assert!(nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Status
+        && node.live() == Some(egui::accesskit::Live::Polite)
+        && node.label().is_some_and(|label| label.contains("Perspective grid hidden."))));
+    frame(&mut app, vec![enter(false)]);
+    assert!(!visible(&app));
+    // The button goes with the grid, and the canvas has the focus again.
+    assert!(ctx.memory(|m| m.has_focus(super::canvas_id(crate::doc_windows::current(&app).unwrap()))));
+    // Without the widget there is no button.
+    app.run("perspective.grid.show", json!({"visible": true})).unwrap();
+    app.run("perspective.widget.options", json!({"show": false})).unwrap();
+    frame(&mut app, vec![]);
+    assert!(button(frame(&mut app, vec![])).is_none());
+}
+
+#[test]
+fn the_perspective_hide_grid_button_takes_no_press_under_a_modal_window() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let visible =
+        |app: &VectorcraftApp| vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&app.session.active().unwrap().doc).visible;
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default()
+    };
+    let button = |nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>| {
+        nodes.into_iter().find(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Hide Grid"))
+    };
+    frame(&mut app, vec![]);
+    let (id, _) = button(frame(&mut app, vec![])).expect("the Hide Grid button is in the accessibility tree");
+    let click = || {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_node: id,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    // Under the Command Palette.
+    app.ui.palette_open = true;
+    let (_, node) = button(frame(&mut app, vec![])).expect("the button stays in the tree under the palette");
+    assert!(node.is_disabled() && !node.supports_action(egui::accesskit::Action::Click));
+    frame(&mut app, vec![click()]);
+    assert!(visible(&app), "a screen reader's click under the Command Palette leaves the grid shown");
+    app.ui.palette_open = false;
+    // Under Preferences.
+    crate::prefs_dialog::open(&mut app, None);
+    frame(&mut app, vec![]);
+    assert!(crate::panel_docking::modal_window_up(&app));
+    frame(&mut app, vec![click()]);
+    assert!(visible(&app), "a screen reader's click under Preferences leaves the grid shown");
+}
+
+#[test]
+fn hide_gradient_annotator_keeps_the_perspective_widget_and_its_hide_grid_button() {
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    app.select_tool("gradient");
+    app.ui.view.gradient_annotator = false;
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), ..Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    let view = app.view_info();
+    assert!(view.screen.is_some());
+    // The canvas draws the widget and the button whose presses the session still takes with the Gradient tool.
+    let shown = super::tool_adapter::session_overlays(&mut app, view);
+    let is_button = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { color: [0xff, 0xff, 0xff, 200], .. });
+    assert!(shown.iter().any(is_button), "{shown:?}");
+    assert_eq!(shown, app.session.grid_overlays(view));
+}
+
+#[test]
 fn canvas_accessibility_describes_selection_and_announces_committed_changes() {
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
@@ -830,6 +943,27 @@ fn a_release_ends_the_image_trace_hold_without_the_panel() {
     frame(&mut app, &ctx, vec![press(true)]);
     assert_eq!(app.ui.trace_hold_source, None, "a later press does not show the source image");
     frame(&mut app, &ctx, vec![press(false)]);
+}
+
+/// A secondary button still down does not keep the eye-button hold past the primary button's
+/// release. The passes run only the hold's release check: a secondary press on the canvas opens
+/// its menu, which takes the pointer.
+#[test]
+fn a_secondary_button_down_does_not_keep_the_image_trace_hold() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = egui::Context::default();
+    let at = pos2(400.0, 300.0);
+    let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+    let pass = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| end_released_trace_hold(app, ui.ctx())).drop_without_applying_deltas();
+    };
+    pass(&mut app, vec![egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, true), button(egui::PointerButton::Secondary, true)]);
+    app.ui.trace_hold_source = Some(std::sync::Arc::new(vec![vectorcraft_doc::NodeId(1)]));
+    pass(&mut app, vec![]);
+    assert!(app.ui.trace_hold_source.is_some(), "held while the primary button is down");
+    pass(&mut app, vec![button(egui::PointerButton::Primary, false)]);
+    assert_eq!(app.ui.trace_hold_source, None, "the primary release ends the hold while the secondary button is down");
 }
 
 /// The canvas decides which tool's marks and widgets to show for the pointer where it is in the same frame: once a

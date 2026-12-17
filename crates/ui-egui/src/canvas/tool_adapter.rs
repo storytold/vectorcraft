@@ -1201,13 +1201,24 @@ fn cmd_released_during_press(ui: &Ui, pass: &ToolPass) -> bool {
     })
 }
 
+/// The session's overlays the canvas shows: none while the revolve gizmo shows. View → Hide Gradient Annotator hides the
+/// Gradient tool's annotator and keeps the perspective grid with its widget, whose presses the session takes with any
+/// tool.
+pub(super) fn session_overlays(app: &mut VectorcraftApp, view_info: ViewInfo) -> Vec<vectorcraft_tools::Overlay> {
+    if crate::dialogs::three_d::gizmo_shown(app) {
+        vec![]
+    } else if app.session.tool_id() != "gradient" || app.ui.view.gradient_annotator {
+        app.session.overlays(view_info)
+    } else {
+        app.session.grid_overlays(view_info)
+    }
+}
+
 /// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
 /// loaded place cursor's file over them.
 pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super::CanvasSpace, view_info: ViewInfo) {
     let revolve = crate::dialogs::three_d::gizmo_shown(app);
-    // View → Hide Gradient Annotator hides the Gradient tool's annotator.
-    let list =
-        if !revolve && (app.session.tool_id() != "gradient" || app.ui.view.gradient_annotator) { app.session.overlays(view_info) } else { vec![] };
+    let list = session_overlays(app, view_info);
     if app.session.tool_overlays_pending() {
         ui.ctx().request_repaint();
     }
