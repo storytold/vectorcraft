@@ -670,9 +670,11 @@ impl Session {
     }
 
     /// A top-level command turns a panic into [`EngineError::Internal`]. It restores the art,
-    /// selection, interaction and undo history of each document that is still open. It also
-    /// restores the active document, drawing mode and Draw Inside target if that document is
-    /// still open. If it stayed closed, the surviving active document can resume Draw Inside.
+    /// selection and interaction of each document that is still open. The guard restores undo
+    /// history outside script runs. During a script run, the run's own rollback restores it.
+    /// The guard also restores the active document, drawing mode and Draw Inside target if that
+    /// document is still open. If it stayed closed, the surviving active document can resume
+    /// Draw Inside.
     pub(crate) fn run_guarded(&mut self, id: &str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         // In a script's run a panic ends the run, and the run's rollback puts the histories back.
         let in_run = self.script_in_run;

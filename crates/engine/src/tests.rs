@@ -5192,6 +5192,37 @@ fn a_panic_resumes_draw_inside_on_the_fallback_document() {
     assert_eq!(s.doc().unwrap().draw_inside_left, None);
 }
 
+/// When a command closes the document in Draw Inside and then panics, the closed document stays
+/// closed and Draw Inside ends: the object with the same id in the document left in front is not
+/// drawn into.
+#[test]
+fn a_panic_discards_draw_inside_when_its_document_stays_closed() {
+    let mut s = session();
+    let first_uid = s.doc().unwrap().uid;
+    let first = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let target = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    assert_eq!(first, target);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.close", &json!({}))?;
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None));
+    let shape = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.parent_of(shape).and_then(|p| d.node(p)).is_some_and(|p| p.is_layer()));
+    assert!(matches!(d.node(first).unwrap().kind, NodeKind::Path { clipping: false, .. }));
+}
+
 /// New layers and sublayers share one "Layer N" numbering, whatever art the document holds, and
 /// never repeat a name.
 #[test]

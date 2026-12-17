@@ -670,13 +670,13 @@ mod tests {
     /// the object was deleted meanwhile.
     #[test]
     fn closing_a_modified_background_tab_keeps_draw_inside_in_the_front_document() {
-        use vectorcraft_doc::NodeId;
+        use vectorcraft_doc::{NodeId, NodeKind};
         use vectorcraft_engine::DrawMode;
         for (name, answer_with, delete) in
             [("don't save", CloseAnswer::DontSave, false), ("save", CloseAnswer::Save, false), ("object deleted", CloseAnswer::DontSave, true)]
         {
             let mut app = app();
-            let [a, ..] = front_and_modified_background_tab(&mut app);
+            let [a, _, c] = front_and_modified_background_tab(&mut app);
             let (ctx, picker) = ready_with_picks(&mut app);
             let target =
                 app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
@@ -693,7 +693,8 @@ mod tests {
             if answer_with == CloseAnswer::Save {
                 save_as_out(&mut app, &ctx, &picker);
             }
-            assert_eq!(front_uid(&app), Some(a), "{name}");
+            let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+            assert_eq!((uids, front_uid(&app)), (vec![a, c], Some(a)), "{name}");
             if delete {
                 assert_eq!((app.session.draw_mode, app.session.draw_inside), (DrawMode::Normal, None), "{name}");
                 continue;
@@ -701,7 +702,9 @@ mod tests {
             assert_eq!((app.session.draw_mode, app.session.draw_inside), (DrawMode::Inside, Some(NodeId(target))), "{name}");
             let e = app.session.execute("shape.ellipse", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
             let d = &app.session.doc().unwrap().doc;
-            assert_eq!(d.parent_of(NodeId(e)), d.parent_of(NodeId(target)), "{name}: the new art is inside the object");
+            let parent = d.parent_of(NodeId(e)).unwrap();
+            assert_eq!(d.parent_of(NodeId(target)), Some(parent), "{name}: the new art and target share a parent");
+            assert!(matches!(d.node(parent).unwrap().kind, NodeKind::Group { clip: true, .. }), "{name}: the parent is a clip group");
         }
     }
 

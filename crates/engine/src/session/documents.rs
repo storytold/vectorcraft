@@ -295,7 +295,7 @@ impl Session {
 
     /// Draw Inside comes back on the object the current document drew into when another document
     /// became current ([`DocState::draw_inside_left`]), unless a drawing mode was picked meanwhile,
-    /// Draw Inside is on already, or the object is no longer in the document.
+    /// Draw Inside or Draw Behind is on, or the object is no longer in the document.
     pub(super) fn resume_draw_inside(&mut self) {
         let picks = self.draw_mode_picks;
         let idle = self.draw_mode == crate::DrawMode::Normal && self.draw_inside.is_none();
@@ -596,6 +596,7 @@ impl Session {
 
     /// Replace the document in tab `index` (File → Revert): new content, cleared history and
     /// selection, saved state. The tab keeps its place, path, format and view.
+    /// Replacing the current document ends Draw Inside.
     pub fn replace_document(&mut self, index: usize, mut doc: Document) -> bool {
         if index >= self.docs.len() {
             return false;
