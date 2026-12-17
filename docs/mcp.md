@@ -17392,10 +17392,13 @@ point type in the font the file names (embedded Type 1 and Type 42 fonts' charac
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`
 (else `%%BoundingBox`; a letter page without one). A program the interpreter can't run (an operator it doesn't know,
 an error, a runaway loop) or that draws nothing comes in as its TIFF preview (palette previews with an alpha channel
-too) with a warning; without a preview, the art drawn up to the error is kept with a warning, and a file with none is
-refused with a message saying why. A PostScript error is named as PostScript spells it, followed by what it means:
-``a PostScript error (typecheck in `add`; a value has the wrong type for the operator)``. The status bar shows
-the meaning in the interface language, and the name stays as it is.
+too; a preview with several image directories shows its first full-size page, turned upright by that page's
+orientation; when the image decoder can't read that page for a reason other than its size, an uncompressed 8-bit
+palette image without a predictor on that page is read and turned the same way, else one in the first directory as
+stored, each only within the decoder's size limits) with a warning; without a preview, the art drawn up to the error
+is kept with a warning, and a file with none is refused with a message saying why. A PostScript error is named as
+PostScript spells it, followed by what it means: ``a PostScript error (typecheck in `add`; a value has the wrong
+type for the operator)``. The status bar shows the meaning in the interface language, and the name stays as it is.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/logo.eps"}}}
