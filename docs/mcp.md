@@ -466,13 +466,18 @@ For color layers, align the artboards and keep automatic margins off to
 preserve offsets. For variable weights, match contour order, winding, point
 order and curve types across the two drawings. The converted TrueType
 outlines must have matching point counts and types. When every drawing in a
-weight family is one nonzero path and the drawn contours match, export and
-kerning suggestions keep those contours, with or without custom metrics, and
-automatic margins measure the visible fill. When the drawn contours differ in
-count or curve types, or a contour collapses in conversion, they use the
-combined fill of each drawing if those fills match. When the drawn contours
-differ only in winding, export does not switch the family to its combined
-fills, and it rejects the contours it writes if their winding still differs.
+weight family is one nonzero path and the drawn contours match, export keeps
+those contours, with or without custom metrics, and automatic margins measure
+the visible fill. Kerning suggestions also keep those contours when
+`trueTypeBearings` is false or a mapped character has custom metrics.
+Otherwise they measure the visible fill of each drawing. When the drawn
+contours differ in count or curve types, or a contour collapses in
+conversion, export and kerning suggestions use the combined fill of each
+drawing if those fills match. When the drawn contours differ only in winding,
+export does not switch the family to its combined fills, and it rejects the
+contours it writes if their winding still differs. With automatic margins on
+and no custom metrics in the family, each of those drawings exports its own
+combined fill instead of its drawn contours.
 Initial metrics for a glyph in such a family measure the contours export uses
 once those metrics are saved. Unpaired glyphs stay
 fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
