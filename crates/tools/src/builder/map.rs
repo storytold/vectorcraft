@@ -32,6 +32,17 @@ pub struct BuilderMap {
     pub edges: Vec<(po::Shape, Rect)>,
 }
 
+/// Does the gap search that [`po::shape_builder_with_gap`] runs over `shapes` with `gap` pass its
+/// work limit ([`po::try_find_gaps`])? The map then closes only some of the gaps up to `gap`.
+/// This runs the search again, so the commands call it and the tools' hover maps do not.
+pub fn gap_search_limited(shapes: &[po::Shape], gap: f64) -> bool {
+    let segments: usize = shapes.iter().flat_map(|s| &s.path.subpaths).map(|sp| sp.segment_count()).sum();
+    gap.is_finite()
+        && gap > 0.0
+        && segments <= po::SHAPE_BUILDER_MAX_SEGMENTS
+        && po::try_find_gaps(shapes, gap.min(po::SHAPE_BUILDER_MAX_GAP)).is_err()
+}
+
 /// What a Shape Builder gesture touches at a point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {

@@ -1,7 +1,7 @@
 use super::{
     Arc, Beside, BuilderMap, EngineError, FillRule, Node, NodeId, PathData, Point, Rect, Result, Session, Touched, Value, b, bad, check_numbers,
     f64_or, fill_param, finite, gap_param, ids_json, json, marquee_param, named_ids, number_or, outermost, paint_param, po, point_param,
-    points_param, remnant, replace_leaves, replace_with_pieces, root_ids, shape_node, switch_or,
+    points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node, switch_or,
 };
 
 pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
@@ -58,6 +58,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         let leaves: Vec<Node> = leaves.into_iter().cloned().collect();
         if map.shapes.is_empty() {
             return Err(EngineError::Other("Shape Builder: select paths or compound paths".into()));
+        }
+        if b::gap_search_limited(&map.shapes, gap) {
+            return Err(sb_gaps_too_many());
         }
         if let Some(tol) = split_tol
             && let Some(&q) = pts.first()
@@ -214,8 +217,16 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
         };
         // In isolation mode only the isolated layer or group's paths bound areas, and the new path
         // goes inside it.
-        b::fill_area_roots(d, st.isolation, named.as_deref())
-            .and_then(|(roots, scope)| b::AreaFinder::new(d, &roots, scope, gap, open_filled_as_closed).find(pt))
+        let found = b::fill_area_roots(d, st.isolation, named.as_deref()).map(|(roots, scope)| {
+            let mut finder = b::AreaFinder::new(d, &roots, scope, gap, open_filled_as_closed);
+            let area = finder.find(pt);
+            (area, finder.gaps_limited())
+        });
+        // Past the gap search's work limit the area found, or missed, may run past a gap.
+        if found.as_ref().is_some_and(|(_, limited)| *limited) {
+            return Err(sb_gaps_too_many());
+        }
+        found.and_then(|(area, _)| area)
     };
     let Some(area) = area else { return Err(EngineError::Other("Fill Area: no enclosed area under the pointer".into())) };
     let id = s.edit("Fill Area", |d, sel| {
@@ -237,6 +248,9 @@ pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = root_ids(s, p)?;
     let d = &s.doc()?.doc;
     let (map, leaves) = BuilderMap::with_gap(d, &roots, true, open_filled_as_closed, gap_param(p));
+    if b::gap_search_limited(&map.shapes, gap_param(p)) {
+        return Err(sb_gaps_too_many());
+    }
     let id_of = |i: usize| leaves.get(i).map(|n| n.id.0);
     let regions: Vec<Value> = map
         .regions

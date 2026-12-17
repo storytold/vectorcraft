@@ -1632,6 +1632,72 @@ fn live_paint_gap_detection_closes_hairlines_between_circles() {
     assert!((filled_area - ring_pocket_area()).abs() < 0.01 * ring_pocket_area(), "one pocket is filled: {filled_area}");
 }
 
+/// Close Gaps With Paths over the ring of circles adds a path across each hairline once: a second
+/// Close finds no gap left, adds no path and makes no undo step.
+#[test]
+fn close_gaps_with_paths_twice_adds_no_more_paths() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let g = live_group_only(&mut s);
+    let sources = |s: &Session| vectorcraft_tools::builder::sources(&node(s, g)).unwrap().children().unwrap().len();
+    let before = sources(&s);
+    let first = s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})).unwrap();
+    let closed = first["closed"].as_u64().unwrap() as usize;
+    assert!(closed > 0, "the hairlines are closed: {first}");
+    assert_eq!(sources(&s), before + closed);
+    assert!(gaps_of(&first).is_empty(), "no gap is left: {first}");
+    let depth = history_state(&s).0;
+    let second = s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})).unwrap();
+    assert_eq!((&second["closed"], gaps_of(&second).len()), (&json!(0), 0), "{second}");
+    assert_eq!(sources(&s), before + closed, "no path is added again");
+    assert_eq!(history_state(&s).0, depth, "no undo step");
+}
+
+/// Eighty unfilled circles 0.0001 pt apart about one center, and a line from just outside them,
+/// selected: the closed paths nearly touch so often that the gap search passes its work limit at
+/// a gap of 0.05 pt.
+fn crowded_circles(s: &mut Session) -> Vec<NodeId> {
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let mut ids: Vec<NodeId> = (0..80)
+        .map(|i| {
+            let r = 10.0 + f64::from(i) * 0.0001;
+            let made = s.execute("shape.ellipse", &json!({"x": 100.0 - r, "y": 100.0 - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap();
+            NodeId(made["id"].as_u64().unwrap())
+        })
+        .collect();
+    ids.push(line(s, (100.0 + 10.0 + 79.0 * 0.0001 + 0.04, 100.0), (120.0, 100.0)));
+    s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    ids
+}
+
+/// When the gap search passes its work limit, Shape Builder, Fill Area and Live Paint's Gap Options
+/// and Info stop with the work-limit status instead of closing only some of the gaps.
+#[test]
+fn gap_search_past_its_work_limit_is_an_error() {
+    let limit = |r: std::result::Result<Value, crate::EngineError>| r.expect_err("the gap search passes its work limit").to_string();
+    let mut s = session();
+    let ids = crowded_circles(&mut s);
+    let before = snapshot(&s);
+    let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let msg = limit(s.execute("shapeBuilder.regions", &json!({"ids": all, "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    let msg = limit(s.execute("shapeBuilder.merge", &json!({"ids": all, "points": [[100.0, 100.0]], "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    let msg = limit(s.execute("shapeBuilder.copyRegion", &json!({"point": [100.0, 100.0], "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    assert!(*s.doc().unwrap().doc == before.0, "Shape Builder and Fill Area change nothing");
+    assert_eq!(history_state(&s).0, before.1.0);
+    s.execute("select.set", &json!({"ids": all})).unwrap();
+    let g = live_group_only(&mut s);
+    let depth = history_state(&s).0;
+    let lp = "Live Paint: the paths have too many segments or pieces to paint";
+    let msg = limit(s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})));
+    assert!(msg.contains(lp), "{msg}");
+    assert_eq!(history_state(&s).0, depth, "Close Gaps With Paths adds no path");
+    let msg = limit(s.execute("livePaint.info", &json!({"group": g.0})));
+    assert!(msg.contains(lp), "{msg}");
+}
+
 #[test]
 fn shape_builder_closes_filled_open_paths() {
     let mut s = session();

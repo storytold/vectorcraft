@@ -1,8 +1,8 @@
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Document, EDGE_NAME, EngineError, FACE_NAME, GapOptions, GapSize, LIVE_PAINT_NAME, Node, NodeId,
     PathData, Point, Rect, Result, SOURCES_NAME, Selection, Session, SubPath, Value, b, bad, build_children, edge_near, face_at, finite,
-    fit_to_old_edge, ids_json, is_live_paint, json, number_or, object_param, paint_from, po, point_param, repaint_from, replace_roots, root_ids,
-    source_nodes, source_shapes, switch_or,
+    fit_to_old_edge, ids_json, is_live_paint, json, lp_too_many, number_or, object_param, paint_from, po, point_param, repaint_from, replace_roots,
+    root_ids, source_nodes, source_shapes, switch_or,
 };
 
 /// `options` as stored on a Live Paint group: none for the defaults.
@@ -606,15 +606,18 @@ fn gap_options_json(o: GapOptions) -> Value {
     json!({ "detect": o.detect, "size": size, "points": o.size.points(), "color": format!("#{r:02x}{g:02x}{b:02x}") })
 }
 
-/// The gaps up to `options`' size wide among a Live Paint group's sources.
-fn open_gaps(group: &Node, options: GapOptions) -> Vec<[Point; 2]> {
-    po::find_gaps(&source_shapes(&source_nodes(group)).0, options.size.points())
+/// The gaps up to `options`' size wide among a Live Paint group's sources, or the work-limit
+/// status when the gap search passes its work limit.
+fn open_gaps(group: &Node, options: GapOptions) -> Result<Vec<[Point; 2]>> {
+    po::try_find_gaps(&source_shapes(&source_nodes(group)).0, options.size.points()).map_err(lp_too_many)
 }
 
 /// The gaps View › Show Live Paint Gaps shows on `group`: those up to its Gap Options' size wide,
-/// as `livePaint.info` lists them. None when `group` is not a Live Paint group.
+/// as `livePaint.info` lists them. None when `group` is not a Live Paint group. When the gap search
+/// passes its work limit, the view still shows the gaps the search found before it stopped, and
+/// `livePaint.info` and Gap Options report the limit.
 pub fn live_paint_gaps(group: &Node) -> Vec<[Point; 2]> {
-    if is_live_paint(group) { open_gaps(group, group.gap_options()) } else { vec![] }
+    if is_live_paint(group) { po::find_gaps(&source_shapes(&source_nodes(group)).0, group.gap_options().size.points()) } else { vec![] }
 }
 
 pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -654,7 +657,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
                 same = false;
                 break;
             }
-            let open = open_gaps(old, options);
+            let open = open_gaps(old, options)?;
             if close && !open.is_empty() {
                 same = false;
                 break;
@@ -678,7 +681,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             let mut added = 0;
             if close {
                 // Close Gaps With Paths adds an unpainted line across each gap to the group's paths.
-                for gap in po::find_gaps(&source_shapes(&sources).0, options.size.points()) {
+                for gap in po::try_find_gaps(&source_shapes(&sources).0, options.size.points()).map_err(lp_too_many)? {
                     let line = PathData::single(SubPath::polyline(&gap, false));
                     sources.push(Arc::new(Node::path(d.alloc_id(), line, Appearance::default())));
                     added += 1;
@@ -694,7 +697,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             }
             n.extras_mut().live_paint_gaps = stored_gap_options(options);
             faces += b::faces(&n).len();
-            gaps.extend(open_gaps(&n, options));
+            gaps.extend(open_gaps(&n, options)?);
             changed.put(d, *g, vec![n])?;
         }
         changed.finish(d)?;
@@ -1121,6 +1124,6 @@ pub(super) fn lp_info(s: &mut Session, p: &Value) -> Result<Value> {
         "edges": edges,
         "sources": sources,
         "gapOptions": gap_options_json(options),
-        "gaps": gaps_json(&open_gaps(n, options)),
+        "gaps": gaps_json(&open_gaps(n, options)?),
     }))
 }
