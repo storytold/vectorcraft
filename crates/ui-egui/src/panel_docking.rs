@@ -31,7 +31,7 @@ use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, PaneEdge, ShellCx};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::shell::chrome_state;
 use craft::ui::tabs::PanelTabLook;
@@ -77,6 +77,8 @@ pub(crate) struct Runtime {
     /// Whether the shell allowed floating windows last pass, and the screen mode it read.
     /// Absent before the first draw.
     floating_visible: Option<(u8, bool)>,
+    /// The shell visibility the current dock pass uses, also read by the floating document canvases.
+    shell: Option<ShellCx>,
     /// A queued chrome toggle must reach the shell before a capture reads its visibility.
     visibility_pending: bool,
     /// What the dock reads of the panels, kept up to date by [`refresh_specs`].
@@ -85,6 +87,8 @@ pub(crate) struct Runtime {
     rails: Tracked<BTreeSet<PanelKey>>,
     /// What each tool rail of the layout reads across passes, by its panel.
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
+    /// Automatic tool strip closures requested during the dock pass.
+    pub(crate) pending_strip_closures: Vec<String>,
     /// A panel just floated out of a tool rail, whose window takes over the held press on the next
     /// pass, with the pointer at this point inside it ([`continue_move`]).
     hand_over: Option<(String, egui::Vec2)>,
@@ -413,6 +417,29 @@ pub(crate) fn showing(ui: &UiState, panel: &str) -> bool {
 /// check marks follow this.
 pub(crate) fn visible(app: &VectorcraftApp, panel: &str) -> bool {
     panels_shown(app) && showing(&app.ui, panel)
+}
+
+/// Whether the dock draws the body of a panel, including during a temporary edge reveal.
+pub(crate) fn panel_body_shown(app: &VectorcraftApp, panel: &str) -> bool {
+    let layout = layout_of(&app.ui);
+    if app.ui.screen_mode >= 3 || !showing(&app.ui, panel) || group_minimized(layout, panel) {
+        return false;
+    }
+    let Some(shell) = app.dock_rt.shell.as_ref() else { return panels_shown(app) };
+    // Shift+Tab closes flyouts from icon columns, even on a revealed edge.
+    if shell.panels_hidden() && layout.opens_in_flyout(&panel.to_owned()) {
+        return false;
+    }
+    let Some(place) = layout.place(&panel.to_owned()) else { return false };
+    match place {
+        PanelPlace::Dock { path, .. } => match layout.root.as_ref().and_then(|root| node_at(root, &path)) {
+            Some(Node::Dock { side: DockEdge::Start, .. }) => shell.dock_visible(PaneEdge::Start),
+            Some(Node::Dock { side: DockEdge::End, .. }) => shell.dock_visible(PaneEdge::End),
+            _ => false,
+        },
+        PanelPlace::Floating { .. } => shell.floating_visible(),
+        _ => shell.dock_visible(PaneEdge::Top),
+    }
 }
 
 /// Where a panel with no other destination goes: a panel of the first expanded dock column,
@@ -1470,8 +1497,9 @@ pub(crate) fn continue_move(app: &mut VectorcraftApp, panel: &str, grab: egui::V
 /// them. Tab and Shift+Tab hide the panels through the window's shell; Shift+Tab keeps the rails.
 /// Presentation Mode hides every panel and rail; the canvas stays. `shell` gives the visibility of this pass;
 /// [`chrome_state`] is for code outside its pass.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&craft::ui::runtime::env::ShellCx>) {
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&ShellCx>) {
     let keeps_tools = shell.is_some_and(|shell| shell.panels_hidden());
+    app.dock_rt.shell = shell.cloned();
     app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
     app.dock_rt.visibility_pending = false;
     let ctx = ui.ctx().clone();
@@ -1541,10 +1569,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&c
         Arc::make_mut(&mut app.ui.dock_workspace).replace(default_workspace(&[]));
         app.status(tl!("Invalid panel layout; restored the default dock").to_string());
     }
-    if !output.requested.is_empty()
-        && let Err(error) = apply(app, None, output.requested)
-    {
-        app.status(error);
+    let pending_strip_closures = std::mem::take(&mut app.dock_rt.pending_strip_closures);
+    if !output.requested.is_empty() {
+        match apply(app, None, output.requested) {
+            Ok(closed) => {
+                let count = closed.iter().filter(|panel| pending_strip_closures.contains(panel)).count();
+                crate::toolbar::announce_closed_strips(app, count);
+            }
+            Err(error) => app.status(error),
+        }
     }
     for event in &output.events {
         if matches!(event, DockEvent::ToggleAutoCollapse) {

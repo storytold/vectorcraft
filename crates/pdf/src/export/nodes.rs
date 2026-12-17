@@ -1,12 +1,43 @@
 use std::collections::HashMap;
 
 use craft_geom::Vec2;
+use krilla::geom::Transform;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
 };
+
+#[derive(Clone, Copy)]
+pub(super) enum PaintOverprint {
+    Object(bool),
+    Character(bool),
+}
+
+impl PaintOverprint {
+    pub(super) fn draw<'a>(self, ex: &mut Exporter<'a>, s: &mut Surface, paint: &Paint, draw: impl FnOnce(&mut Exporter<'a>, &mut Surface)) {
+        match self {
+            Self::Object(on) => ex.overprinting(s, on, paint, draw),
+            Self::Character(on) => ex.char_overprinting(s, on, paint, draw),
+        }
+    }
+
+    /// The contour writer selects overprint after it knows which paint it will emit.
+    pub(super) fn draw_non_contour<'a>(
+        self,
+        ex: &mut Exporter<'a>,
+        s: &mut Surface,
+        paint: &Paint,
+        draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
+    ) {
+        if matches!(paint, Paint::Gradient(g) if g.contour().is_some()) {
+            draw(ex, s);
+        } else {
+            self.draw(ex, s, paint, draw);
+        }
+    }
+}
 
 /// An object's visual box for leaving out what is off the page. A plain group or layer also holds
 /// the boxes of the members it is measured through ([`Node::editing_children`], in order), so that
@@ -503,11 +534,14 @@ impl Exporter<'_> {
                 // Placing through 9-slice guides needs room for the most objects it can make
                 // (`NineSliceMap::most_placed`), and the objects it makes count.
                 // A dynamic symbol's instance shows its own appearance changes, and the instance's
-                // fill stains its art, as on the canvas.
+                // fill stains its art. Generated Repeater colors also replace its paints, as on the canvas.
                 let doc = self.doc;
                 if let Some(sym) = self.symbols.symbol(symbol) {
                     let changed;
-                    let art: &Node = if n.extras().symbol_overrides.is_empty() && vectorcraft_doc::symbol_overrides::stain(n).is_none() {
+                    let art: &Node = if n.extras().symbol_overrides.is_empty()
+                        && n.extras().repeater_color.is_none()
+                        && vectorcraft_doc::symbol_overrides::stain(n).is_none()
+                    {
                         &sym.art
                     } else {
                         changed = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
@@ -727,8 +761,9 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&fl.effects, || "fills".into());
-                    self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
-                        if ex.area(s, &path, rule(r), &fl.paint, (fl.opacity, fl.blend), bounds, bounds, true) {
+                    let overprint = PaintOverprint::Object(fl.overprint);
+                    overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
+                        if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true) {
                             ex.warn_mesh_ink_loss(n);
                             return;
                         }
@@ -751,7 +786,8 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&st.effects, || "strokes".into());
-                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, (bp, source), &path, r, st, page, bounds));
+                    let overprint = PaintOverprint::Object(st.overprint);
+                    self.stroke(s, (bp, source), &path, r, st, page, bounds, overprint, None);
                 }
             }
         }
@@ -825,8 +861,8 @@ impl Exporter<'_> {
         }
     }
 
-    /// Paint the area `clip` (filled by `rule`; bounds `area`) with `p` at `transparency` (opacity,
-    /// blend mode) when it is an [area paint](Self::area_paint) of a fill (`fill`) or a stroke: a
+    /// Paint the area `clip` (filled by `rule`; bounds `area`) with `p` at the given opacity and
+    /// blend mode when it is an [area paint](Self::area_paint) of a fill (`fill`) or a stroke: a
     /// pattern's [tiling pattern](Self::tiling) (else its tile instances covering it), a diamond
     /// gradient's four linear gradients, a repeating or reflecting linear or radial gradient's
     /// stops repeated over `area`, or an image of a gradient drawn as pixels, placed on
@@ -836,10 +872,10 @@ impl Exporter<'_> {
     pub(super) fn area(
         &mut self,
         s: &mut Surface,
-        clip: &Path,
+        (clip, geometry): (&Path, &BezPath),
         rule: krilla::paint::FillRule,
         p: &Paint,
-        transparency: (f32, BlendMode),
+        style: (f32, BlendMode, PaintOverprint),
         bounds: Rect,
         area: Rect,
         fill: bool,
@@ -847,7 +883,13 @@ impl Exporter<'_> {
         if !self.area_paint(p, fill) {
             return false;
         }
-        let (opacity, mode) = transparency;
+        if let Paint::Gradient(g) = p
+            && g.contour().is_some()
+        {
+            self.contour_image(s, p, (clip, geometry), rule, fill, style);
+            return true;
+        }
+        let (opacity, mode, _) = style;
         let tiling = match p {
             Paint::Pattern { pattern, xf } => self.tiling(s, pattern, *xf),
             _ => None,
@@ -908,23 +950,94 @@ impl Exporter<'_> {
         st: &StrokeLayer,
         page: Rect,
         bounds: Rect,
+        overprint: PaintOverprint,
+        transform: Option<&Transform>,
     ) {
-        if !stroke::is_plain(st) && self.brush_art(s, bp, st, page, source) {
+        if !stroke::is_plain(st) && self.brush_art(s, (bp, source), st, page, overprint, transform) {
             return;
         }
-        if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
-            // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
-            // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
-            // gradient along or across the stroke is written as slices below).
-            let region = stroke::outline_region(&craft_geom::PathData::from_bezpath(bp), r, st).to_bezpath();
-            if let Some(clip) = to_path(s, &region) {
-                let area = region.bounding_box();
-                self.area(s, &clip, krilla::paint::FillRule::NonZero, &st.paint, (st.opacity, st.blend), st.paint_bounds(bounds), area, false);
+        overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+            if let Some(transform) = transform {
+                s.push_transform(transform);
             }
+            ex.stroke_path(s, (bp, path), r, st, bounds, overprint);
+            if transform.is_some() {
+                s.pop();
+            }
+        });
+    }
+
+    fn contour_stroke_left_out(&mut self) {
+        if let Some(incomplete) = &mut self.image_left_out {
+            *incomplete = true;
+            self.warn("a contour stroke outline could not be written in an opacity mask");
+        } else {
+            self.warn("a contour stroke outline could not be written and was left out");
+        }
+    }
+
+    fn stroke_area(&mut self, s: &mut Surface, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect, overprint: PaintOverprint) {
+        // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
+        // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
+        // gradient along or across the stroke is written as slices below).
+        let geometry = craft_geom::PathData::from_bezpath(bp);
+        let contour = if let Paint::Gradient(g) = &st.paint
+            && g.contour().is_some()
+        {
+            if super::paint::clear_contour(g, st.opacity) {
+                return;
+            }
+            true
+        } else {
+            false
+        };
+        let region = if contour {
+            match stroke::contour_region(&geometry, rule, st, 0.0) {
+                Ok(region) => region,
+                Err(_) => {
+                    self.contour_stroke_left_out();
+                    return;
+                }
+            }
+        } else {
+            stroke::outline_region(&geometry, rule, st)
+        };
+        if region.is_empty() {
+            return;
+        }
+        let region = region.to_bezpath();
+        if let Some(clip) = to_path(s, &region) {
+            let area = region.bounding_box();
+            self.area(
+                s,
+                (&clip, &region),
+                krilla::paint::FillRule::NonZero,
+                &st.paint,
+                (st.opacity, st.blend, overprint),
+                st.paint_bounds(bounds),
+                area,
+                false,
+            );
+        } else if contour {
+            self.contour_stroke_left_out();
+        }
+    }
+
+    fn stroke_path(
+        &mut self,
+        s: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        r: FillRule,
+        st: &StrokeLayer,
+        bounds: Rect,
+        overprint: PaintOverprint,
+    ) {
+        if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
+            self.stroke_area(s, bp, r, st, bounds, overprint);
             return;
         }
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
-        let w = stroke::for_writer(bp, st);
+        let w = stroke::for_writer(bp, r, st);
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
@@ -1034,34 +1147,48 @@ impl Exporter<'_> {
 
     /// Paint stroke `st` of the shape `bp` with its brush art (the stroke's opacity and blend mode
     /// over all of it). False when it has no known brush.
-    fn brush_art(&mut self, s: &mut Surface, bp: &BezPath, st: &StrokeLayer, page: Rect, source: Option<&BezPath>) -> bool {
+    fn brush_art(
+        &mut self,
+        s: &mut Surface,
+        (bp, source): (&BezPath, Option<&BezPath>),
+        st: &StrokeLayer,
+        page: Rect,
+        overprint: PaintOverprint,
+        transform: Option<&Transform>,
+    ) -> bool {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
         let (art, blend_mode) =
             vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, self.brush_plate, (self.mounted_origin, source), &mut budget);
         self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
-        let mut pushes = 0;
-        if blend_mode != BlendMode::Normal {
-            s.push_blend_mode(blend(blend_mode));
-            pushes += 1;
-        }
-        if st.opacity < 1.0 {
-            if self.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal {
-                // The individual brush paints blend against the plate below the stroke.
-                let alpha = constant_mask(s, page, st.opacity);
-                s.push_mask(alpha);
-            } else {
-                s.push_opacity(norm(st.opacity));
+        overprint.draw(self, s, &st.paint, |ex, s| {
+            let mut pushes = 0;
+            if let Some(transform) = transform {
+                s.push_transform(transform);
+                pushes += 1;
             }
-            pushes += 1;
-        }
-        for piece in &art {
-            self.node(s, piece, page, false);
-        }
-        for _ in 0..pushes {
-            s.pop();
-        }
+            if blend_mode != BlendMode::Normal {
+                s.push_blend_mode(blend(blend_mode));
+                pushes += 1;
+            }
+            if st.opacity < 1.0 {
+                if ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal {
+                    // The individual brush paints blend against the plate below the stroke.
+                    let alpha = constant_mask(s, page, st.opacity);
+                    s.push_mask(alpha);
+                } else {
+                    s.push_opacity(norm(st.opacity));
+                }
+                pushes += 1;
+            }
+            for piece in &art {
+                ex.node(s, piece, page, false);
+            }
+            for _ in 0..pushes {
+                s.pop();
+            }
+        });
         true
     }
 }
@@ -1159,6 +1286,7 @@ enum SharedArt {
     Symbol,
     Pattern,
     Dynamic,
+    SampledSolid,
 }
 
 /// A search for the brushed strokes drawing an object draws, whose brush art can hold many more
@@ -1243,13 +1371,18 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                // A dynamic symbol's instance draws its art with its own appearance changes: the
-                // art is copied once for each set of changes, counted before it is copied.
+                // Instances can replace pattern paints through overrides or a sampled color.
+                // Count the art before copying it, once for each set of changes.
                 match self.symbols.symbol(symbol) {
-                    Some(s) if !n.extras().symbol_overrides.is_empty() => {
-                        let key = format!("{symbol}\u{0}{:?}", n.extras().symbol_overrides);
-                        self.shared(SharedArt::Dynamic, &key, |search| {
-                            !search.spend_tree(&s.art) || search.node(&vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n), true, depth)
+                    Some(s) if !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() => {
+                        let e = n.extras();
+                        let (kind, key) = match e.repeater_color.as_deref() {
+                            // A solid sample replaces the same paints at every shade.
+                            Some(Paint::Solid { .. }) => (SharedArt::SampledSolid, format!("{symbol}\u{0}{:?}", e.symbol_overrides)),
+                            paint => (SharedArt::Dynamic, format!("{symbol}\u{0}{:?}\u{0}{paint:?}", e.symbol_overrides)),
+                        };
+                        self.shared(kind, &key, |search| {
+                            !search.spend_tree(&s.art) || search.node(&vectorcraft_doc::symbol_overrides::instance_art(&s.art, n), true, depth)
                         })
                     }
                     _ => self.symbol(symbol, depth),
@@ -1466,6 +1599,38 @@ mod tests {
         assert!(!search.exhausted);
         // The group, the 1,000 instances, and one copy of the art counted and looked through.
         assert_eq!(MAX_KNOCKOUT_MASK_OBJECTS - search.left, 1 + 1000 + 101 + 101);
+    }
+
+    #[test]
+    fn sampled_shades_share_knockout_brush_search_work() {
+        let (mut d, brushed, _) = brushed_art();
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Brushed Tile", vec![Arc::new(brushed)]));
+        let mut square = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default_art());
+        square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Brushed Tile"));
+        let square = Arc::new(square);
+        d.symbols.push(Symbol { dynamic: true, name: "Dots".into(), art: Arc::new(Node::group(NodeId(0), vec![square; 256])) });
+        let instance = || {
+            let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Dots".into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() }];
+            n
+        };
+        let copies = (0..256)
+            .map(|i| {
+                let mut n = instance();
+                n.extras_mut().repeater_color = Some(Box::new(Paint::solid(vectorcraft_color::Color::Gray { k: i as f32 / 255.0 })));
+                Arc::new(n)
+            })
+            .collect();
+        let mut group = Node::group(NodeId(0), copies);
+        let symbols = d.symbol_boxes();
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let below = &d.symbols[0].art.children().unwrap()[0];
+        let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
+        let masks = |group: &Node| knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())]);
+        assert_eq!(masks(&group), Ok(vec![vec![1], vec![]]), "the solid samples replace the brushed paint and fit the knockout budget");
+
+        group.children_mut().unwrap().push(Arc::new(instance()));
+        assert_eq!(masks(&group), Err(KNOCKOUT_BRUSHES), "an otherwise identical unsampled copy still draws the brushed paint");
     }
 
     /// A placed file read as one square with a 3 pt brushed stroke.

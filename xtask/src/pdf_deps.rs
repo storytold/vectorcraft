@@ -5,7 +5,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const REV: &str = "968526f30a85a794aad28a5df482b6cb67897e23";
+/// The craft-libs repository and commit the workspace pins (Cargo.toml).
+const REPO: &str = "https://github.com/aiongg/craft-libs";
+const REV: &str = "7e403618fc151bbade6760e9c97867096e1caf17";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),
@@ -18,7 +20,7 @@ const PACKAGES: &[(&str, &str, &str)] = &[
 
 /// The resolved source of a craft-libs package at `rev`.
 fn source(rev: &str) -> String {
-    format!("git+https://github.com/storytold/craft-libs?rev={rev}#{rev}")
+    format!("git+{REPO}?rev={rev}#{rev}")
 }
 
 pub fn run(root: &Path) -> Result<(), String> {

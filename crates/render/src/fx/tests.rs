@@ -1235,17 +1235,35 @@ fn thirty_stacked_glows_draw_thirty_silhouettes_cached_or_not() {
 }
 
 #[test]
-fn hidden_effects_are_ignored_and_outline_mode_uses_effected_geometry() {
+fn hidden_effects_are_ignored_and_outline_mode_draws_the_original_path() {
     let r = Rect::new(30.0, 30.0, 70.0, 70.0);
     let mut d = doc_with(r, Color::BLACK, vec![("distort.transform", json!({"moveH": -25}))]);
     let id = d.layers[0].children().unwrap()[0].id;
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
     let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
-    assert!(lum(img.pixel(5, 50)) < 400, "outline follows the moved path");
+    // Outline view draws the path where it is, not where its Transform effect moves it.
+    assert!(lum(img.pixel(30, 50)) < 400, "the original path's left edge is drawn");
+    assert_eq!(lum(img.pixel(5, 50)), WHITE, "the moved path's left edge is not drawn");
     d.node_mut(id).unwrap().appearance.effects[0].visible = false;
     let img = render(&d);
     assert_eq!(lum(img.pixel(50, 50)), 0);
     assert_eq!(lum(img.pixel(10, 50)), WHITE);
+}
+
+/// In Outline view a path with a Transform effect is drawn where a click picks it: on its own
+/// edge, not where the effect moves it.
+#[test]
+fn outline_view_draws_a_path_with_effects_where_a_click_picks_it() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+    let d = doc_with(Rect::new(30.0, 30.0, 70.0, 70.0), Color::BLACK, vec![("distort.transform", json!({"moveH": -25}))]);
+    let outline = HitOptions { outline: true, ..HitOptions::default() };
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
+    let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    for (x, picked) in [(30.0, true), (5.0, false)] {
+        assert_eq!(hit_test(&d, Point::new(x, 50.0), outline).is_some(), picked, "picked at x {x}");
+        let px = img.pixel(x as u32, 50);
+        assert_eq!(lum(px) < 400, picked, "drawn at x {x}: {px:?}");
+    }
 }
 
 #[test]
@@ -1943,7 +1961,7 @@ fn art_measured_again_takes_the_place_of_the_held() {
     let art = r.measured_fx_art(&d.symbol_boxes(), &n);
     let bytes = r.measured_bytes;
     // As if it had read something else then.
-    r.measured.insert(key, (n.clone(), art, Some(7)));
+    r.measured.insert(key, (n.clone(), art, Some(7), false));
     r.measured_fx_art(&d.symbol_boxes(), &n);
     assert_eq!((r.measured_bytes, r.measured.len()), (bytes, 1));
 }

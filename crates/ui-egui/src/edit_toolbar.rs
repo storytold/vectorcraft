@@ -30,7 +30,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::primitives::IconSpec;
 use craft::ui::rails::{DrawerGroup, DropAt, LastUsed, SlotId, ToolRailOutput, ToolSlot, ToolbarDrawer, ToolbarEdit};
-use craft::ui::runtime::commands::CommandRef;
+use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_tools::{TOOL_GROUPS, ToolInfo, tool_info};
@@ -281,14 +281,20 @@ pub(crate) fn sanitize(edits: &mut ToolbarEdits) -> [bool; 2] {
 }
 
 /// Change the current toolbar with `f`: an edit that gives back the toolbar as it ships forgets
-/// the edits. Returns the toolbar's slots.
+/// the edits. An edit that changes the toolbar closes the strips torn off the Tools panel whose
+/// group it took away ([`crate::toolbar::close_gone_strips`]). Returns the toolbar's slots.
 fn edit(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vec<ToolbarCategory>) -> Result<(), String>) -> Result<Value, String> {
     let advanced = app.ui.toolbar_advanced;
     let slot = current(&mut app.ui.toolbar_edits, advanced);
-    let mut cats = slot.clone().unwrap_or_else(|| shipped(advanced));
+    let before = slot.clone().unwrap_or_else(|| shipped(advanced));
+    let mut cats = before.clone();
     f(&mut cats)?;
     prune(&mut cats);
+    let changed = cats != before;
     *slot = (cats != shipped(advanced)).then_some(cats);
+    if changed {
+        crate::toolbar::close_gone_strips(app, &crate::toolbar::Owner::Tools);
+    }
     Ok(slots_json(app))
 }
 
@@ -452,8 +458,11 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                     Ok(())
                 });
             }
-            *current(&mut app.ui.toolbar_edits, app.ui.toolbar_advanced) = None;
-            Ok(slots_json(app))
+            let advanced = app.ui.toolbar_advanced;
+            edit(app, |cats| {
+                *cats = shipped(advanced);
+                Ok(())
+            })
         })(),
         _ => return None,
     })
@@ -554,6 +563,25 @@ fn run(app: &mut VectorcraftApp, id: &str, p: Value) {
     }
 }
 
+/// The layouts the drawer's menu offers for the Tools panel, each with its English label and the
+/// `advanced` param of the `window.toolbarAdvanced` row that picks it.
+const LAYOUTS: [(&str, bool); 2] = [("Basic", false), ("Advanced", true)];
+
+/// The drawer menu row that switches the Tools panel to the Advanced layout, or to Basic.
+fn layout_command(advanced: bool) -> CommandRef {
+    CommandRef::with_params("window.toolbarAdvanced", json!({ "advanced": advanced }))
+}
+
+/// Publishes the states of the drawer menu's Basic and Advanced rows: each is named by its layout,
+/// shown in the UI language, and checked while the Tools panel has that layout.
+pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
+    for (label, advanced) in LAYOUTS {
+        let command = layout_command(advanced);
+        let on = crate::menus::checked(app, &command.id, &command.params).unwrap_or(false);
+        states.set(command, CommandState::new().title(crate::i18n::t(label)).checked(on));
+    }
+}
+
 /// Whether the All Tools drawer lists `tool`.
 fn listed_tool(tool: &str) -> bool {
     groups().iter().any(|(_, gs)| gs.iter().any(|g| g.iter().any(|t| t.id == tool)))
@@ -581,13 +609,8 @@ pub(crate) fn drawer(app: &mut VectorcraftApp, ui: &mut Ui, rail_out: &ToolRailO
         .collect();
     // Basic and Advanced show which layout the Tools panel has; Reset is the footer's Restore Defaults.
     let command = |id: &str, p: Value| PanelRow::Command(CommandRef::with_params(id, p));
-    let rows = vec![
-        command("window.toolbarAdvanced", json!({ "advanced": false })),
-        command("window.toolbarAdvanced", json!({ "advanced": true })),
-        PanelRow::Separator,
-        command("window.toolbar.new", json!({})),
-        command("window.toolbar.manage", json!({})),
-    ];
+    let mut rows: Vec<PanelRow> = LAYOUTS.iter().map(|&(_, advanced)| PanelRow::Command(layout_command(advanced))).collect();
+    rows.extend([PanelRow::Separator, command("window.toolbar.new", json!({})), command("window.toolbar.manage", json!({}))]);
     // A Learn link's tool that no shown toolbar holds: its row wears the mark, scrolled into view once.
     let located = locate::wanted(&app.ui, &Home::Drawer);
     let reveal = locate::take_reveal(&mut app.ui, &Home::Drawer, listed_tool);
@@ -662,8 +685,15 @@ pub(crate) fn pick_layout(app: &mut VectorcraftApp, advanced: bool) -> Result<()
     if crate::custom_toolbars::drawer_target(&app.ui).is_some() {
         app.run("window.editToolbar", json!({ "open": true }))?;
     }
-    app.ui.toolbar_advanced = advanced;
+    set_layout(app, advanced);
     Ok(())
+}
+
+/// The Tools panel takes the Advanced (`advanced`) or Basic toolbar; an open strip torn off it whose group that
+/// toolbar does not have closes ([`crate::toolbar::close_gone_strips`]).
+pub(crate) fn set_layout(app: &mut VectorcraftApp, advanced: bool) {
+    app.ui.toolbar_advanced = advanced;
+    crate::toolbar::close_gone_strips(app, &crate::toolbar::Owner::Tools);
 }
 
 #[cfg(test)]

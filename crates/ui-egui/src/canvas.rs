@@ -32,6 +32,7 @@ mod drops;
 mod fill;
 mod grid;
 mod guides;
+mod hide_grid;
 mod home;
 pub(crate) mod marks;
 mod outline;
@@ -62,7 +63,7 @@ pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
-pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, in_gesture, pose_on_page, tool_enter};
+pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, canvas_has_keys, in_gesture, pose_on_page, tool_enter, view_tool_held};
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
 /// Which body a document's canvas runs: the current window's interactive one, or a display-only
@@ -109,11 +110,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // passes the tool host gives it in.
     let ended = crate::panels::image_trace::refresh_ignore_sampler(app);
     app.ui.trace_pick_stale = (ended || app.ui.trace_pick_stale) && ui.input(|i| i.pointer.primary_pressed());
-    // A release ends the Image Trace panel's eye-button hold, also when the panel is no longer
-    // drawn, so a later press elsewhere does not show the source image.
-    if app.ui.trace_hold_source.is_some() && !ui.input(|i| i.pointer.any_down()) {
-        app.ui.trace_hold_source = None;
-    }
+    end_released_trace_hold(app, ui.ctx());
     // A document that opened, closed or became active since Home was chosen replaces it.
     if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
         app.ui.home = None;
@@ -141,6 +138,17 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     show_document(app, ui, win, BodyKind::Live);
+}
+
+/// End the Image Trace panel's eye-button hold once the primary button is up, also when the panel
+/// is no longer drawn, so a later press elsewhere does not show the source image. The button is
+/// read in the window the hold started in ([`crate::state::UiState::trace_hold_viewport`]): a
+/// floating panel's window has a pointer of its own, which the main window does not see. The
+/// document area calls it every frame, tiled and floating documents included.
+pub(crate) fn end_released_trace_hold(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.ui.trace_hold_source.is_some() && !ctx.input_for(app.ui.trace_hold_viewport, |i| i.pointer.primary_down()) {
+        app.ui.trace_hold_source = None;
+    }
 }
 
 /// What the body of one pass hands back to the host.
@@ -222,6 +230,10 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let host_caps_lock = craft::ui::runtime::lock_keys::caps_lock(ui.ctx());
     app.follow_caps_lock(host_caps_lock);
     app.canvas.theme_handle_side = Some(Env::of(ui).tokens.tokens().size.handle.md);
+    // Measured on a rect larger than any strip, so that a small pane does not shorten them.
+    let roomy = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0e4, 1.0e4));
+    let clear = clear_of_scroll_bars(app, ui, roomy);
+    app.canvas.scroll_bar_strips = (roomy.right() - clear.right(), roomy.bottom() - clear.bottom());
     // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
@@ -551,23 +563,24 @@ fn show_body(
         if was_visible && !task_bar_visible && app.session.tool_id() == "place" {
             ui.ctx().request_discard("canvas task bar hidden");
         }
-        let editing = app.session.tool_wants_text();
+        let view = app.view_info();
+        let edited = app.session.tool_ime_target(view);
         let editor = crate::type_editing::show(app, ui);
         if let Some(BodyTool { pass, advanced }) = tool {
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
             if let Some(view_info) = overlays_at {
                 tool_adapter::show_overlays(app, ui, space, view_info);
+                hide_grid::show(app, ui, space, win, view_info);
             }
             out.reply = Some(reply);
-            if let Some(editor) = editor
-                && matches!(pass.press.phase, PressPhase::Release { .. } | PressPhase::Cancel { .. })
-            {
-                crate::type_editing::keep_keys(app, ui.ctx(), editor);
+            if let Some(editor) = editor {
+                crate::type_editing::keep_keys(app, ui.ctx(), pass.id, editor, pass.press.phase);
             }
         }
-        // An edit the tool host started (a double-click on type) shows its editor in the same pass, so the keys of the
-        // next frame are the edit's.
-        if !editing {
+        // An edit the tool host started (a double-click on type, a press in other type during an edit) shows its editor in
+        // the same pass, so the keys of the next frame are the edit's.
+        let view = app.view_info();
+        if app.session.tool_ime_target(view) != edited {
             crate::type_editing::show(app, ui);
         }
     }

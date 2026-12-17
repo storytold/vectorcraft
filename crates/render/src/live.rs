@@ -26,6 +26,7 @@ use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
+use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::DocInputs;
 use crate::lru::{self, FrameCache};
 use crate::{Frame, Renderer};
@@ -43,12 +44,13 @@ type MeshEntry = (Arc<Node>, Quads, Arc<DocInputs>);
 /// the symbols and patterns of.
 type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 
-/// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`]), a
+/// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`], whether a
+/// trimmed stroke fell back to keeping its lobes), a
 /// [`MeshEntry`] per mesh node and subdivision level, and a [`Walk`] per node whose key
 /// [`Renderer::live_found`] found without finding a placed file or an image whose own fills or
 /// strokes follow its pixels.
 pub(crate) struct LiveCache {
-    pub(crate) expanded: FrameCache<usize, (Arc<Node>, Expanded, Found)>,
+    pub(crate) expanded: FrameCache<usize, (Arc<Node>, Expanded, Found, bool)>,
     meshes: FrameCache<(usize, usize), MeshEntry>,
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
@@ -78,6 +80,14 @@ impl Default for LiveCache {
 }
 
 impl LiveCache {
+    /// Drop all kept evaluations.
+    pub(crate) fn clear(&mut self) {
+        self.expanded.clear();
+        self.meshes.clear();
+        self.walks.clear();
+        self.distorted.clear();
+    }
+
     /// End of frame `stamp` (see [`FrameCache::sweep`]).
     pub(crate) fn sweep(&mut self, stamp: u64) {
         self.expanded.sweep(stamp);
@@ -511,6 +521,7 @@ impl Renderer {
     pub(crate) fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
         let doc = symbols.document();
         let key = Arc::as_ptr(a) as usize;
+        let cache = cache && !crate::effects::requires_complete_outlines();
         // An evaluation the cache does not keep is made without the key, so the copy that
         // `draw_live_node` makes is not walked.
         let resources = cache.then(|| self.live_found(symbols, a));
@@ -519,6 +530,9 @@ impl Renderer {
             && Arc::ptr_eq(&e.0, a)
             && e.2.0 == resources.0
         {
+            if e.3 {
+                note_lobe_fallback();
+            }
             return e.1.clone();
         }
         #[cfg(test)]
@@ -526,13 +540,13 @@ impl Renderer {
             self.live.evaluated += 1;
         }
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
-        let v: Expanded = match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
+        let (v, fallback) = with_lobe_fallback(|| match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
             Some(children) => Arc::new(children),
-            None => Arc::new(crate::effects::expand_live(Some(doc), a).into_iter().map(Arc::new).collect()),
-        };
+            None => Arc::new(crate::effects::expand_live_for_drawing(Some(doc), a).into_iter().map(Arc::new).collect()),
+        });
         if let Some(resources) = resources {
             let bytes = size_of::<Expanded>() + v.iter().map(|n| lru::node_bytes(n)).sum::<usize>();
-            self.live.expanded.insert(key, (a.clone(), v.clone(), resources), bytes, self.stamp);
+            self.live.expanded.insert(key, (a.clone(), v.clone(), resources, fallback), bytes, self.stamp);
         }
         v
     }
@@ -624,6 +638,9 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                // Outline view evaluates the object from sources without their effects.
+                let plain = self.sources_plain_in(self.outline_for(f, a), a);
+                let a = plain.as_ref().unwrap_or(a);
                 let type_outer = self.outline_type_ids.len();
                 // In Outline view, a copy whose converted type is marked as such is made, and
                 // evaluated, again each frame.

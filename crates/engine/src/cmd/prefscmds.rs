@@ -153,20 +153,24 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("deleteKeepsPathsJoined", "General", "Options", "Delete Removes Anchor Points and Keeps Paths Joined", bool),
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
+    p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
     p!("showExternalScriptWarning", "General", "Options", "Show External Script Warning", bool),
     p!("runStartupScripts", "General", "Options", "Run Startup Scripts", bool),
     p!("antiAliasedArtwork", "General", "Options", "Anti-Aliased Artwork", bool),
+    p!("showContourGradient", "General", "Gradients", "Show Contour Gradient Type", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
+    p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
     p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
     p!("transformPatternTiles", "General", "Options", "Transform Pattern Tiles", bool),
     p!("scaleCorners", "General", "Options", "Scale Corners", bool),
     p!("scaleStrokes", "General", "Options", "Scale Strokes & Effects", bool),
+    p!("trimInnerStrokeLobes", "General", "Options", "Trim Inner Stroke Lobes on Tight Curves", bool),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
@@ -189,6 +193,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     ),
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
+    p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
@@ -292,10 +297,12 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
         ])
     ),
+    p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
+    p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
@@ -356,6 +363,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
     // Plug-ins & Scratch Disks
     p!("pluginsFolder", "Plug-ins & Scratch Disks", "Plug-ins", "Additional Plug-ins Folder", text),
+    p!("showCenterlineCommand", "Plug-ins & Scratch Disks", "Plug-ins", "Show Centerline Command", bool),
     // The instructions each object filter run gets: Large gives at least 250 M besides those for each byte of input.
     p!(
         "pluginInstructionBudget",
@@ -704,7 +712,9 @@ impl Prefs {
     /// in force refuse: automation may only point them inside its roots ([`crate::file_access`]).
     /// → why each was refused. Nothing is refused without roots, nor a folder cleared or kept.
     fn keep_folders(&self, next: &mut Prefs) -> Vec<String> {
-        let Some(roots) = crate::file_access::current() else { return vec![] };
+        let Some(roots) = crate::file_access::current() else {
+            return vec![];
+        };
         let mut before = self.clone();
         let mut refused = vec![];
         for ((old, _), (new, access)) in before.folders_mut().into_iter().zip(next.folders_mut()) {
@@ -729,7 +739,9 @@ impl Prefs {
         }
         let saved = self.to_json();
         for (key, v) in values {
-            let (Some(check), Some(path)) = (folder_check(key), v.as_str()) else { continue };
+            let (Some(check), Some(path)) = (folder_check(key), v.as_str()) else {
+                continue;
+            };
             let path = path.trim();
             if path.is_empty() || saved[key.as_str()].as_str().is_some_and(|s| s.trim() == path) {
                 continue;
@@ -763,6 +775,11 @@ impl Prefs {
 }
 
 impl Session {
+    /// Refresh the session's copy of the process-wide stroke trimming setting.
+    fn refresh_stroke_trimming(&mut self) {
+        self.prefs.trim_inner_stroke_lobes = vectorcraft_render::effects::stroke::trims_inner_lobes_globally();
+    }
+
     /// Take the categories `prefs.reset` reset since the last call, each once, with `None` for a
     /// reset of every category. A frontend resets the settings it keeps itself in them.
     pub fn take_prefs_resets(&mut self) -> Vec<Option<&'static str>> {
@@ -771,7 +788,12 @@ impl Session {
 
     /// Replace the preferences and push the ones with engine-side consumers into open documents
     /// and the renderer (grid, history depth, render threads).
-    pub fn apply_prefs(&mut self, mut p: Prefs) {
+    pub fn apply_prefs(&mut self, p: Prefs) {
+        self.apply_prefs_with_trimming(p, true);
+    }
+
+    /// Apply preferences, publishing stroke trimming only when the request includes it.
+    fn apply_prefs_with_trimming(&mut self, mut p: Prefs, publish: bool) {
         // However they are set (a dialog driven by automation too), the folders stay inside the
         // automation roots in force: a refused one keeps its value.
         for e in self.prefs.keep_folders(&mut p) {
@@ -799,10 +821,16 @@ impl Session {
         let hyphen_exceptions_changed = p.hyphenation_exceptions != self.prefs.hyphenation_exceptions;
         let corner_radius_changed = p.corner_radius != self.prefs.corner_radius;
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
+        if publish {
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes(p.trim_inner_stroke_lobes);
+        } else {
+            p.trim_inner_stroke_lobes = vectorcraft_render::effects::stroke::trims_inner_lobes_globally();
+        }
         let similar_turned_off = self.prefs.highlight_similar_objects && !p.highlight_similar_objects;
         if p.trace_presets != self.prefs.trace_presets {
             self.trace_preset_changes.replaced();
         }
+        self.note_export_presets(&p);
         self.prefs = p;
         // A shape a drag previews with Real-time Drawing off can depend on preferences its params
         // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
@@ -902,7 +930,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face.",
             always,
             import
         ),
@@ -942,6 +970,7 @@ fn exported(prefs: &crate::Prefs) -> Map<String, Value> {
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    s.refresh_stroke_trimming();
     const C: &str = "prefs.export";
     let path = text_param(p, "path", C)?;
     let prefs = exported(&s.prefs);
@@ -965,18 +994,24 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// one this version reads.
 fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not a preferences file: {e}"))?;
-    let Some(file) = v.as_object() else { return Err("not a preferences file: no JSON object".into()) };
+    let Some(file) = v.as_object() else {
+        return Err("not a preferences file: no JSON object".into());
+    };
     match file.get("format").and_then(Value::as_str) {
         Some(PREFS_FORMAT) => {}
         Some(format) => return Err(format!("not a preferences file (format `{format}`)")),
         None => return Err("not a preferences file: no `format`".into()),
     }
     match file.get("version").and_then(Value::as_u64) {
-        Some(v) if v > PREFS_VERSION => return Err(format!("the file was saved by a newer version of VectorCraft (version {v})")),
+        Some(v) if v > PREFS_VERSION => {
+            return Err(format!("the file was saved by a newer version of VectorCraft (version {v})"));
+        }
         Some(1..) => {}
         _ => return Err("not a preferences file: no `version`".into()),
     }
-    let Some(prefs) = file.get("prefs").and_then(Value::as_object) else { return Err("not a preferences file: no `prefs`".into()) };
+    let Some(prefs) = file.get("prefs").and_then(Value::as_object) else {
+        return Err("not a preferences file: no `prefs`".into());
+    };
     if prefs.is_empty() {
         return Err("the file holds no preferences".into());
     }
@@ -1007,7 +1042,7 @@ pub(crate) fn import_with_tab_title_face(s: &mut Session, p: &Value, face_embedd
     let values = read_prefs_file(&bytes).map_err(|e| bad(C, e))?;
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad(C, e))?;
-    s.apply_prefs(next);
+    s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
     let key = "regularWidthTabTitles";
     let mut out = json!({ "imported": values.len() });
     if values.contains_key(key)
@@ -1032,7 +1067,9 @@ fn shown_prefs(prefs: &Prefs) -> Value {
     // The app trims a folder before it uses it.
     let hidden = |path: &str| !path.trim().is_empty() && crate::file_access::check_read(path.trim()).is_err();
     for key in FOLDER_PREFS {
-        let Some(path) = all[key].as_str() else { continue };
+        let Some(path) = all[key].as_str() else {
+            continue;
+        };
         if hidden(path) && !(key.starts_with("scratch") && SCRATCH_CHOICES.contains(&path.trim())) {
             all[key] = Value::Null;
         }
@@ -1048,6 +1085,7 @@ fn shown_prefs(prefs: &Prefs) -> Value {
 }
 
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
+    s.refresh_stroke_trimming();
     let all = shown_prefs(&s.prefs);
     match str_param(p, "key") {
         Some(k) if spec(k).is_some() || PREF_GROUPS.contains(&k) => Ok(all[k].clone()),
@@ -1084,7 +1122,7 @@ pub(crate) fn set_with_tab_title_face(s: &mut Session, p: &Value, face_embedded:
         return Err(EngineError::Other(e));
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
-    s.apply_prefs(next);
+    s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
     // Units ▸ General is also the open document's units (as Document Setup sets them).
     if document_units && values.contains_key("unitsGeneral") && s.active().is_some() {
         s.set_document_units(s.default_units())?;
@@ -1106,8 +1144,8 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let category = cat.map(known).transpose()?;
     let mut next = s.prefs.clone();
-    next.reset(cat);
-    s.apply_prefs(next);
+    next.reset(category);
+    s.apply_prefs_with_trimming(next, category.is_none_or(|c| c == "General"));
     if !s.prefs_resets.contains(&category) {
         s.prefs_resets.push(category);
     }
@@ -1119,6 +1157,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn list_with_tab_title_face(s: &mut Session, _: &Value, face_embedded: bool) -> Result<Value> {
+    s.refresh_stroke_trimming();
     let all = shown_prefs(&s.prefs);
     Ok(Value::Array(
         PREF_SPECS

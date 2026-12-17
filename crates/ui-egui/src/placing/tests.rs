@@ -3120,11 +3120,12 @@ fn reselect_and_replay(app: &mut VectorcraftApp, back: &Reselect, other: NodeId)
 fn a_restored_segment_selection_replays_as_segments() {
     let mut app = app(false);
     let (mine, other) = two_rectangles(&mut app);
-    app.run("select.segments", json!({"id": mine.0, "segments": [[0, 1]]})).unwrap();
+    app.run("select.segments", json!({"id": mine.0, "segments": [[0, 1], [0, 3]]})).unwrap();
     assert!(!app.session.doc().unwrap().selection.segments.is_empty());
     let back = swapped_out(&mut app, other);
     reselect_and_replay(&mut app, &back, other);
-    assert!(app.session.doc().unwrap().selection.segments.contains_key(&mine), "the segment is selected again");
+    let segments = &app.session.doc().unwrap().selection.segments[&mine];
+    assert_eq!(segments.iter().copied().collect::<Vec<_>>(), [(0, 1), (0, 3)]);
 }
 
 #[test]

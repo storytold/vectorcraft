@@ -209,6 +209,23 @@ fn an_effect_pastes_as_its_fallback() {
     assert!((b.x0 - 5.0).abs() < 0.5 && (b.y1 - 45.0).abs() < 0.5, "{b:?}");
 }
 
+/// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
+/// report names it.
+#[test]
+fn a_contour_gradient_pastes_as_its_fallback() {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(1.0, 1.0, 1.0))];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let n = path(1, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)), vec![fill(paint)]);
+    let (back, report) = round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+    assert!(report.dropped().contains(&Feature::Other("vectorcraft_contour_gradient".into())), "{:?}", report.dropped());
+    assert_eq!(back.nodes.len(), 1);
+    let mut contours = 0;
+    back.nodes[0].walk(&mut |c| {
+        contours += c.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Contour)).count()
+    });
+    assert_eq!(contours, 0);
+}
+
 /// craft-libs' version 1.0 sample pastes its paths, gradients, image and type, its tables as
 /// editable objects (the one in a story's text flow below the paragraph it followed), and reports
 /// what it draws as a fallback or drops.

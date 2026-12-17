@@ -394,6 +394,71 @@ fn overcut_order_keeps_a_fitting_direction() {
 }
 
 #[test]
+fn overcut_order_keeps_a_direction_that_fits_the_device_width() {
+    // The nearer endpoint sends the blade to 100.018 mm at the corner, or 100.025 mm in HP-GL.
+    let corner = poly(1, &[(0.0, 0.0), (pt(99.018), 0.0), (pt(99.018), pt(10.0))], false);
+    let mut options =
+        Options { language: Language::Hpgl, overcut_mm: 1.0, layout: Layout { position_mm: (0.0, 2.0), ..Layout::default() }, ..Options::default() };
+    let roomy = plan(&[&corner], &options).unwrap();
+    assert!(near(roomy.toolpaths[0][0], (0.0, 2.0)));
+
+    // Both directions fit in continuous coordinates, but the reversed cut fits once rounded.
+    options.limits.media_width_mm = Some(100.02);
+    let fitted = plan(&[&corner], &options).unwrap();
+    let written = String::from_utf8(encode(&fitted).unwrap().0).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (99.018, 12.0)));
+    assert!(written.contains("PU3961,0;"), "{written}");
+
+    options.limits.media_width_mm = Some(99.02);
+    assert!(matches!(plan(&[&corner], &options).and_then(|p| program(&p)), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_order_keeps_a_direction_that_fits_the_device_feed() {
+    let corner = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0), (pt(10.0), pt(10.0))], false);
+    let mut options = Options {
+        language: Language::Hpgl,
+        overcut_mm: 1.0,
+        layout: Layout { position_mm: (0.0, 1.005), ..Layout::default() },
+        limits: Limits { media_length_mm: Some(100.0), ..Limits::default() },
+        ..Options::default()
+    };
+    let fitted = plan(&[&corner], &options).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (10.0, 11.005)));
+    assert!(program(&fitted).is_ok());
+
+    // The nearer end overcuts up to y=0.005 mm, which rounds above the top of the longer sheet.
+    options.limits.media_length_mm = Some(100.02);
+    let fitted = plan(&[&corner], &options).unwrap();
+    let written = String::from_utf8(encode(&fitted).unwrap().0).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (0.0, 1.005)));
+    assert!(written.contains("PU0,3961;"), "{written}");
+
+    options.limits.media_width_mm = Some(10.0);
+    assert!(matches!(plan(&[&corner], &options).and_then(|p| program(&p)), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_feed_order_accounts_for_other_paths_at_a_half_step() {
+    let top = poly(1, &[(pt(30.0), 0.0), (pt(40.0), 0.0)], false);
+    let corner = poly(2, &[(0.0, pt(21.01)), (0.0, pt(31.01)), (pt(10.0), pt(31.01))], false);
+    let options = Options {
+        language: Language::Hpgl,
+        overcut_mm: 1.0,
+        layout: Layout { position_mm: (2.0, 0.0075), ..Layout::default() },
+        limits: Limits { media_length_mm: Some(100.02), ..Limits::default() },
+        ..Options::default()
+    };
+    // Reversing the nearer cut takes the job's bottom 1 mm farther down. That changes how the
+    // encoder rounds the separate top line at a half-device-step boundary.
+    let fitted = plan(&[&top, &corner], &options).unwrap();
+    let written = String::from_utf8(encode(&fitted).unwrap().0).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (2.0, 21.0175)));
+    assert!((fitted.bounds_mm[3] - 32.0175).abs() < 1e-9);
+    assert!(written.contains(",4000;"), "{written}");
+}
+
+#[test]
 fn overcut_order_checks_mark_boundaries_in_page_coordinates() {
     let options = Options { overcut_mm: 1.0, ..page_at(100.0, 200.0, MarkSystem::Silhouette) };
     let marks = options.print_and_cut.unwrap().marks;
@@ -920,6 +985,33 @@ fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
     assert!(matches!(plan(&[&sq], &wide), Err(Error::PastLimits(_))));
     let narrow = Options { limits: Limits { media_width_mm: Some(200.0), ..Limits::default() }, ..wide };
     assert_eq!(plan(&[&sq], &narrow).unwrap().media_width_mm, Some(200.0));
+}
+
+#[test]
+fn summa_s2_cut_files_distinguish_loaded_media_and_cutting_widths() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    for (id, cut_width, load_width) in
+        [("summa-s2-75", 742.0, 840.0), ("summa-s2-120", 1200.0, 1300.0), ("summa-s2-140", 1350.0, 1450.0), ("summa-s2-160", 1580.0, 1680.0)]
+    {
+        let profile = machine(id).expect("the Summa model is available for DMPL file export");
+        assert_eq!(profile.default_language(), Language::Dmpl);
+        assert_eq!(profile.file_extension, Some("dmp"));
+        assert_eq!((profile.usb, profile.verified), (None, false));
+        let options = Options {
+            language: profile.default_language(),
+            machine: Some(profile),
+            limits: Limits { media_width_mm: Some(load_width), ..Limits::default() },
+            ..Options::default()
+        };
+        let laid = plan(&[&line], &options).unwrap();
+        assert_eq!((laid.media_width_mm, laid.cut_width_mm, laid.media_length_mm), (Some(load_width), Some(cut_width), None));
+        assert_eq!(encoded(&laid, Language::Dmpl).0, b";:\nEC1\nA\nU0,0\nD1000,0\nU0,0\n@\n".to_vec());
+
+        let too_wide = poly(2, &[(0.0, 0.0), ((cut_width + 1.0) / MM_PER_PT, 0.0)], false);
+        assert!(matches!(plan(&[&too_wide], &options), Err(Error::PastLimits(message)) if message.contains("the machine cuts across")));
+        let oversized_roll = Options { limits: Limits { media_width_mm: Some(load_width + 1.0), ..Limits::default() }, ..options };
+        assert!(matches!(plan(&[&line], &oversized_roll), Err(Error::PastLimits(message)) if message.contains("takes")));
+    }
 }
 
 #[test]

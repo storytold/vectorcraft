@@ -37,6 +37,9 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
     Box::new(Clipboard::new(SystemClipboard::new().decoder(decode_png).with_wayland_display(window)))
 }
 
+/// The macOS general pasteboard's change count (`Services::clipboard_changes`).
+#[cfg(target_os = "macos")]
+pub(crate) use mac::change_count;
 #[cfg(windows)]
 pub use win::prepare_paste;
 #[cfg(windows)]
@@ -276,23 +279,48 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&str], limit: usize) -> Opti
         };
         // A paste sent by automation reads only what its roots allow.
         match path.to_str() {
-            Some(p) => vectorcraft_engine::file_access::check_read(p).ok()?,
+            Some(p) => {
+                if vectorcraft_engine::file_access::check_read(p).is_err() {
+                    log::debug!("clipboard: reading a copied file failed: refused by the file access rules");
+                    return None;
+                }
+            }
             // A lossy name would check another file than the one opened.
             None if vectorcraft_engine::file_access::current().is_none() => {}
             None => return None,
         }
         // A device or pipe may never end: only a regular file is read whole.
-        if !std::fs::metadata(&path).ok()?.is_file() {
-            return None;
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return None,
+            Err(e) => {
+                log::debug!("clipboard: looking up a copied file failed: {:?}", e.kind());
+                return None;
+            }
         }
-        let mut file = std::fs::File::open(&path).ok()?;
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                log::debug!("clipboard: opening a copied file failed: {:?}", e.kind());
+                return None;
+            }
+        };
         // The file opened may not be the one looked at: its size is checked before any read.
-        let meta = file.metadata().ok()?;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                log::debug!("clipboard: reading a copied file's size failed: {:?}", e.kind());
+                return None;
+            }
+        };
         if !meta.is_file() || meta.len() > limit as u64 {
             return None;
         }
         let mut head = Vec::with_capacity(FILE_HEAD);
-        (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head).ok()?;
+        if let Err(e) = (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head) {
+            log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+            return None;
+        }
         let mime = file_flavour(&path.to_string_lossy(), &head, mimes)?;
         let data = read_rest(file, head, limit)?;
         (!data.is_empty()).then_some(Flavour { mime, data })
@@ -304,7 +332,10 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&str], limit: usize) -> Opti
 /// past `limit` is read.
 fn read_rest(file: impl Read, mut data: Vec<u8>, limit: usize) -> Option<Vec<u8>> {
     let more = (limit + 1).saturating_sub(data.len());
-    file.take(more as u64).read_to_end(&mut data).ok()?;
+    if let Err(e) = file.take(more as u64).read_to_end(&mut data) {
+        log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+        return None;
+    }
     (data.len() <= limit).then_some(data)
 }
 
@@ -737,6 +768,19 @@ mod win {
             let _held = CLIPBOARD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(matches!(shortcut_text(None), Err(ClipboardError::Busy)));
         }
+    }
+}
+
+/// The macOS pasteboard's change count, which `Services::clipboard_changes` samples around a paste
+/// of a picture beside its address.
+#[cfg(target_os = "macos")]
+mod mac {
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSPasteboard;
+
+    /// The general pasteboard's change count.
+    pub(crate) fn change_count() -> Option<u64> {
+        autoreleasepool(|_| u64::try_from(NSPasteboard::generalPasteboard().changeCount()).ok())
     }
 }
 

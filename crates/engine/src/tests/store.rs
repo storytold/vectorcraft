@@ -30,6 +30,10 @@ fn saved_presets_come_back_in_the_next_session_and_renames_and_deletes_follow() 
 
     let mut b = Session::new();
     b.attach_pdf_preset_store(dir.clone());
+    let read = b.export_presets_revision();
+    assert_eq!(read, 1, "presets read from the store count as a change");
+    b.attach_pdf_preset_store(dir.clone());
+    assert_eq!(b.export_presets_revision(), read, "the same presets read again do not");
     assert_eq!(saved_names(&mut b), ["Press", "Screen"]);
     let press = b.prefs.pdf_presets.iter().find(|p| p.name == "Press").unwrap();
     assert_eq!(press.description, "for the printer");

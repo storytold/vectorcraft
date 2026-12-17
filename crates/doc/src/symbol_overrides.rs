@@ -272,8 +272,15 @@ pub fn stain(inst: &Node) -> Option<(Color, f32)> {
     Some((f.paint.color()?, f.opacity))
 }
 
+/// Whether an instance can change any of its definition's paints.
+pub fn repaints(inst: &Node) -> bool {
+    matches!(inst.kind, NodeKind::SymbolInstance { .. })
+        && (inst.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) || stain(inst).is_some())
+}
+
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
-/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]).
+/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). Generated
+/// Repeater colors then replace visible paints, including gradients, as direct copies do.
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
     if let Some((stain, amount)) = stain(inst)
@@ -281,6 +288,11 @@ pub fn instance_art(art: &Node, inst: &Node) -> Node {
     {
         let source_stain = inst.extras().plate_stain.as_deref().and_then(Paint::color).unwrap_or(stain);
         tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain));
+    }
+    if let Some(color) = inst.extras().repeater_color.as_deref() {
+        // On a print plate, brushed strokes keep the sampled paint from before the plate separated it.
+        let plate = inst.extras().plate_repeater_color.as_deref().unwrap_or(color);
+        crate::pattern::color_repeat_copy_for_plate(&mut a, color, plate);
     }
     a
 }

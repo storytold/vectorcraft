@@ -693,7 +693,7 @@ fn transform_each_absolute_shows_the_size_the_objects_share() {
     assert_eq!((num(&app, "absH"), num(&app, "absV")), (60.0, 20.0), "not the 170 pt the two together span");
 }
 
-/// Each object is measured by its own box, as the Transform panel and the Control bar show it: rotated circles of one size
+/// Each object is measured by its own box, rotated with it: rotated circles of one size
 /// read as that size, though their axis-aligned bounds differ by a hair (a rotated Bezier circle's bounding box runs
 /// slightly larger than the circle).
 #[test]

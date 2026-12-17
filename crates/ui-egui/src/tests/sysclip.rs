@@ -4,13 +4,15 @@
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, CopyPart, EventClipboard, Flavor, RGBA8};
+use craft::platform::clipboard::{
+    ClipboardBackend, ClipboardError, ClipboardImage, CopyPart, EventClipboard, Flavor, FlavorWithText, RGBA8, TryLaterRead, TryLaterReadWithText,
+};
 use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
-use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, EPS, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, EPS, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::{SystemPaste, UNREADABLE, engine_flavour};
@@ -44,6 +46,35 @@ pub(super) struct Board {
     has_calls: usize,
     /// The types of each read, in order.
     reads: Vec<Vec<String>>,
+    /// How many times the text alone was read.
+    text_reads: usize,
+    /// The clipboard's change counter: every copy and every write moves it.
+    changes: u64,
+    /// Another app copies this right after the app's next read of the paste order.
+    copy_after_first_read: Option<Vec<Flavour>>,
+    /// Another app copies this right before the app's next read of a bitmap alone.
+    copy_before_bitmap_read: Option<Vec<Flavour>>,
+    /// A read of a bitmap alone moves the change counter and leaves what the clipboard holds as it
+    /// is, as when the app that copied supplies the bitmap only once it is asked for (delayed
+    /// rendering).
+    render_on_bitmap_read: bool,
+    /// Start the bitmap transfer only when the returned work runs.
+    defer_bitmap_read: bool,
+    /// The file-list transfer started by the deferred paste still occupies the text reader.
+    busy_text_probe: bool,
+    /// Text observation made after a deferred bitmap transfer fails.
+    fail_bitmap_observation: bool,
+    /// The backend returns a bitmap without observing its accompanying text.
+    omit_bitmap_observation: bool,
+}
+
+impl Board {
+    /// Another app copies `flavours`.
+    fn copy_elsewhere(&mut self, flavours: Vec<Flavour>) {
+        self.flavours = flavours;
+        self.ours = false;
+        self.changes += 1;
+    }
 }
 
 /// A [`ClipboardBackend`] over a shared [`Board`]. It is `Send`, so the board is shared through a
@@ -87,19 +118,46 @@ impl ClipboardBackend for Fake {
                 b.flavours.extend(ours.into_iter().filter(|f| f.mime != TEXT));
             }
             b.ours = false;
+            b.changes += 1;
             return Err(ClipboardError::Other("another app has the clipboard open".into()));
         }
         if b.partial {
             b.flavours = if b.partial_keeps_others { ours.into_iter().filter(|f| f.mime != TEXT).collect() } else { vec![] };
+            b.changes += 1;
             return Err(ClipboardError::Other("a format could not be written".into()));
         }
-        *b = Board { flavours: ours, ours: true, writes: b.writes + 1, ..std::mem::take(&mut *b) };
+        *b = Board { flavours: ours, ours: true, writes: b.writes + 1, changes: b.changes + 1, ..std::mem::take(&mut *b) };
         Ok(0)
     }
 
     fn read(&mut self, mimes: &[&str], _limit: u64) -> Result<Option<Flavor>, ClipboardError> {
         self.board().reads.push(mimes.iter().map(|m| m.to_string()).collect());
-        Ok(self.find(mimes).map(|f| {
+        if mimes == [TEXT] {
+            let mut b = self.board();
+            b.text_reads += 1;
+            if b.busy_text_probe {
+                return Err(ClipboardError::Busy);
+            }
+        }
+        if mimes == [BITMAP] {
+            let mut b = self.board();
+            if let Some(copied) = b.copy_before_bitmap_read.take() {
+                b.copy_elsewhere(copied);
+            }
+            if b.render_on_bitmap_read {
+                b.changes += 1;
+            }
+        }
+        let found = self.find(mimes);
+        // The first read of the paste order: all of it, or the other apps' formats a deferred paste
+        // reads after the copies.
+        if mimes == PASTE_ORDER || mimes == PUBLIC_ORDER {
+            let mut b = self.board();
+            if let Some(copied) = b.copy_after_first_read.take() {
+                b.copy_elsewhere(copied);
+            }
+        }
+        Ok(found.map(|f| {
             // A bitmap found as "any bitmap" comes back raw, as a backend reads one.
             let any_bitmap = f.mime.starts_with("image/") && f.mime != SVG && mimes.contains(&BITMAP) && !mimes.contains(&f.mime);
             match any_bitmap.then(|| raw_bitmap(&f.data)).flatten() {
@@ -107,6 +165,28 @@ impl ClipboardBackend for Fake {
                 None => Flavor::new(f.mime, f.data),
             }
         }))
+    }
+
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        if mimes == [BITMAP] && self.board().defer_bitmap_read {
+            let mut backend = Fake(Arc::clone(&self.0));
+            return Ok(Some(Box::new(move || backend.read(&[BITMAP], limit))));
+        }
+        Ok(self.read(mimes, limit)?.map(|f| -> TryLaterRead { Box::new(move || Ok(Some(f))) }))
+    }
+
+    fn try_read_later_with_text(&mut self, mimes: &[&str], limit: u64, _text_limit: u64) -> Result<Option<TryLaterReadWithText>, ClipboardError> {
+        let Some(read) = self.try_read_later(mimes, limit)? else { return Ok(None) };
+        let shared = Arc::clone(&self.0);
+        Ok(Some(Box::new(move || {
+            let Some(flavor) = read()? else { return Ok(None) };
+            let b = shared.lock().unwrap();
+            if b.fail_bitmap_observation || b.omit_bitmap_observation {
+                return Ok(Some(FlavorWithText { flavor, text: None }));
+            }
+            let text = b.flavours.iter().find(|f| f.mime == TEXT).ok_or_else(|| crate::sysclip::ClipboardReadError::OfferChanged.into_platform())?;
+            Ok(Some(FlavorWithText { flavor, text: Some(text.data.clone()) }))
+        })))
     }
 
     fn read_image(&mut self, _limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
@@ -156,7 +236,12 @@ pub(crate) fn write_refusing_clipboard(held: &str) -> impl ClipboardBackend {
 /// byte would differ when the clock moves between two copies.
 pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     let (fake, board) = fake();
-    let services = Services { clipboard: Some(Box::new(fake)), ..Default::default() };
+    let changes = Arc::clone(&board);
+    let services = Services {
+        clipboard: Some(Box::new(fake)),
+        clipboard_changes: Some(Box::new(move || Some(changes.lock().unwrap().changes))),
+        ..Default::default()
+    };
     let mut session = Session::new();
     session.prefs.copy_as_pdf = false;
     let mut app = VectorcraftApp::new(session, services);
@@ -169,8 +254,7 @@ pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
 /// Another app copies `flavours`.
 pub(super) fn copy_elsewhere(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
     let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
-    let mut b = board.lock().unwrap();
-    *b = Board { flavours, ours: false, ..std::mem::take(&mut *b) };
+    board.lock().unwrap().copy_elsewhere(flavours);
 }
 
 /// How many times the app asked the fake clipboard's `has`.
@@ -1268,6 +1352,201 @@ fn an_image_copied_in_a_browser_pastes_as_the_picture_not_its_address() {
     run(&mut app, "edit.paste", json!({}));
     let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("not type") };
     assert_eq!(t.plain_text(), "https://example.com/images/cat.png");
+}
+
+/// The flavour Paste reads from the system clipboard, at once or (`defer`) through the work that
+/// finishes the read off the UI thread.
+fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
+    match app.adopt_system_clipboard_or_defer(defer)? {
+        Some(make) => make().0.map(|f| f.map(SystemPaste::into_flavour)),
+        None => Ok(None),
+    }
+}
+
+/// When the clipboard changes between the original address and a usable bitmap, Paste rejects
+/// the substitution. If the later copy has no bitmap, Paste keeps the captured address.
+#[test]
+fn a_copy_between_a_pictures_address_and_its_bitmap_pastes_nothing() {
+    let url = b"https://example.com/images/cat.png".to_vec();
+    let screenshot = vec![Flavour { mime: PNG, data: blue_png() }];
+    let words_and_picture = vec![Flavour { mime: TEXT, data: b"New words".to_vec() }, Flavour { mime: PNG, data: blue_png() }];
+    let other_address = vec![Flavour { mime: TEXT, data: b"https://example.com/dog.png".to_vec() }, Flavour { mime: PNG, data: blue_png() }];
+    for counter in [true, false] {
+        for (copied, text_names_picture) in [(&screenshot, false), (&words_and_picture, false), (&other_address, true)] {
+            for (before_bitmap, defer) in [(true, false), (true, true), (false, false), (false, true)] {
+                let (mut app, board) = app();
+                if !counter {
+                    app.services.clipboard_changes = None;
+                }
+                copy_elsewhere(&board, vec![(TEXT, url.clone()), (PNG, blue_png())]);
+                {
+                    let mut b = board.lock().unwrap();
+                    if before_bitmap {
+                        b.copy_before_bitmap_read = Some((*copied).clone());
+                    } else {
+                        b.copy_after_first_read = Some((*copied).clone());
+                    }
+                }
+                let at = format!("counter {counter}, defer {defer}, before the bitmap {before_bitmap}, {} formats", copied.len());
+                let result = system_read(&mut app, defer);
+                if defer && !before_bitmap && !text_names_picture {
+                    // The follow-up probe sees the new offer and schedules no bitmap read.
+                    let address = result.expect(&at).expect("the original address");
+                    assert_eq!((address.mime, address.data), (TEXT, url.clone()), "{at}");
+                    continue;
+                }
+                let err = result.expect_err(&at);
+                assert!(err.ends_with("the system clipboard changed. Try pasting again."), "{at}: {err}");
+                assert!(app.session.clipboard.is_empty(), "{at}");
+            }
+        }
+    }
+    // With a counter, a copy of the same address made before the picture is asked for is a copy too.
+    for defer in [false, true] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, url.clone()), (PNG, blue_png())]);
+        board.lock().unwrap().copy_after_first_read = Some(vec![Flavour { mime: TEXT, data: url.clone() }, Flavour { mime: PNG, data: blue_png() }]);
+        let err = system_read(&mut app, defer).expect_err("the copy of the same address");
+        assert!(err.ends_with("Try pasting again."), "defer {defer}: {err}");
+        assert!(app.session.clipboard.is_empty(), "defer {defer}");
+    }
+    for defer in [false, true] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, url.clone()), (PNG, blue_png())]);
+        board.lock().unwrap().copy_before_bitmap_read = Some(vec![Flavour { mime: TEXT, data: b"New words".to_vec() }]);
+        if let Some(flavour) = system_read(&mut app, defer).unwrap() {
+            app.adopt_flavour(&flavour, None).unwrap();
+        }
+        app.session.execute("edit.paste", &json!({})).unwrap();
+        let NodeKind::Text(text) = &pasted(&app)[0].kind else { panic!("the address should paste as text") };
+        assert_eq!(text.plain_text().as_bytes(), url);
+    }
+    // The Paste command reports it in the status bar and pastes nothing.
+    for counter in [true, false] {
+        let (mut app, board) = app();
+        if !counter {
+            app.services.clipboard_changes = None;
+        }
+        copy_elsewhere(&board, vec![(TEXT, url.clone()), (PNG, blue_png())]);
+        board.lock().unwrap().copy_before_bitmap_read = Some(words_and_picture.clone());
+        assert!(app.run("edit.paste", json!({})).is_err(), "counter {counter}");
+        assert!(app.ui.status.ends_with("Try pasting again."), "counter {counter}: {}", app.ui.status);
+        assert_eq!(count(&app), 0, "counter {counter}");
+    }
+}
+
+/// An earlier deferred transfer can occupy the text reader. A completed paste that only offers
+/// a picture address still uses that text when no bitmap can replace it.
+#[test]
+fn an_address_without_a_usable_bitmap_survives_a_busy_text_probe() {
+    let address = "https://example.com/cat.png";
+    let mut cut_short = [3u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
+    cut_short.extend_from_slice(&[255; 20]);
+    for defer in [false, true] {
+        for bitmap in [None, Some(cut_short.clone())] {
+            let (mut app, board) = app();
+            app.services.clipboard_changes = None;
+            let mut formats = vec![(TEXT, address.as_bytes().to_vec())];
+            if let Some(bitmap) = bitmap {
+                formats.push((RGBA8, bitmap));
+            }
+            copy_elsewhere(&board, formats);
+            {
+                let mut b = board.lock().unwrap();
+                b.busy_text_probe = true;
+                b.omit_bitmap_observation = true;
+            }
+            if let Some(flavour) = system_read(&mut app, defer).unwrap() {
+                app.adopt_flavour(&flavour, None).unwrap();
+            }
+            app.session.execute("edit.paste", &json!({})).unwrap();
+            let NodeKind::Text(text) = &pasted(&app)[0].kind else { panic!("the address should paste as text") };
+            assert_eq!(text.plain_text(), address);
+        }
+    }
+}
+
+/// A paste read off the UI thread reads a picture address once when the clipboard has no bitmap
+/// to take its place, and pastes the address.
+#[test]
+fn an_address_without_a_bitmap_is_read_once() {
+    let address = b"https://example.com/cat.png";
+    let (mut app, board) = app();
+    app.services.clipboard_changes = None;
+    copy_elsewhere(&board, vec![(TEXT, address.to_vec())]);
+    let pasted = system_read(&mut app, true).unwrap().expect("the address");
+    assert_eq!((pasted.mime, pasted.data), (TEXT, address.to_vec()));
+    assert_eq!(board.lock().unwrap().text_reads, 1);
+}
+
+/// A queued bitmap transfer can start after a subsequent copy. Check the text only after
+/// the worker returns the bitmap, and stop if that check cannot establish a match.
+#[test]
+fn a_queued_bitmap_checks_the_text_after_the_transfer() {
+    let address = b"https://example.com/cat.png";
+    for (name, copied, fail) in [
+        ("unchanged", None, false),
+        ("same address", Some(address.as_slice()), false),
+        ("changed address", Some(b"https://example.com/dog.png".as_slice()), false),
+        ("missing text", Some(b"".as_slice()), false),
+        ("failed reread", None, true),
+        ("missing observation", None, false),
+    ] {
+        let (mut app, board) = app();
+        app.services.clipboard_changes = None;
+        {
+            let mut b = board.lock().unwrap();
+            b.defer_bitmap_read = true;
+            b.fail_bitmap_observation = fail;
+            b.omit_bitmap_observation = name == "missing observation";
+        }
+        copy_elsewhere(&board, vec![(TEXT, address.to_vec()), (PNG, blue_png())]);
+        let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("queued paste");
+        if let Some(text) = copied {
+            let mut formats = vec![(PNG, blue_png())];
+            if !text.is_empty() {
+                formats.push((TEXT, text.to_vec()));
+            }
+            copy_elsewhere(&board, formats);
+        }
+        let result = work().0.map(|f| f.map(SystemPaste::into_flavour));
+        match name {
+            "changed address" | "missing text" => {
+                assert_eq!(result.unwrap_err(), crate::sysclip::ClipboardReadError::OfferChanged.to_string(), "{name}");
+                assert!(app.session.clipboard.is_empty());
+            }
+            "failed reread" | "missing observation" => {
+                assert_eq!(result.unwrap_err(), crate::sysclip::UNREADABLE);
+                assert!(app.session.clipboard.is_empty());
+            }
+            _ => {
+                assert_eq!(result.unwrap().expect("matching picture").mime, RGBA8, "{name}");
+            }
+        }
+    }
+}
+
+/// An app that supplies the picture only when Paste asks for it moves the change counter without
+/// copying anything new, so the picture still pastes.
+#[test]
+fn a_picture_supplied_when_asked_for_still_pastes() {
+    for defer in [false, true] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"https://example.com/cat.png".to_vec()), (PNG, blue_png())]);
+        board.lock().unwrap().render_on_bitmap_read = true;
+        if let Some(f) = system_read(&mut app, defer).unwrap_or_else(|e| panic!("defer {defer}: {e}")) {
+            let (mime, read) = crate::sysclip::read_bitmap(f);
+            app.adopt_image_read(mime, None, read).unwrap();
+        }
+        app.session.execute("edit.paste", &json!({})).unwrap();
+        assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)), "defer {defer}: {:?}", pasted(&app)[0].kind);
+    }
+    // Through the Paste command too.
+    let (mut app, board) = app();
+    copy_elsewhere(&board, vec![(TEXT, b"https://example.com/cat.png".to_vec()), (PNG, blue_png())]);
+    board.lock().unwrap().render_on_bitmap_read = true;
+    run(&mut app, "edit.paste", json!({}));
+    assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)), "{:?}", pasted(&app)[0].kind);
 }
 
 /// A paste whose bitmap is read off the UI thread takes the pixels the clipboard gives as they are:

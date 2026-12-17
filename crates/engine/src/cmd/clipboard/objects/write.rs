@@ -35,6 +35,7 @@ pub(super) mod needs {
     pub const CONTAINER_PAINT: &str = "vectorcraft_container_paint";
     pub const PATTERN: &str = "vectorcraft_pattern";
     pub const FREEFORM_GRADIENT: &str = "vectorcraft_freeform_gradient";
+    pub const CONTOUR_GRADIENT: &str = "vectorcraft_contour_gradient";
     pub const CONIC_GRADIENT: &str = "vectorcraft_conic_gradient";
     pub const DIAMOND_GRADIENT: &str = "vectorcraft_diamond_gradient";
     pub const GRADIENT_SPREAD: &str = "vectorcraft_gradient_spread";
@@ -417,6 +418,12 @@ impl<'a> Writer<'a> {
             GradientKind::Radial => GradientShape::Radial,
             GradientKind::Freeform => {
                 own.push(needs::FREEFORM_GRADIENT);
+                return CoPaint::None;
+            }
+            // Its colours follow the distance from the outline, which no gradient shape of the
+            // format draws: the fallback carries it.
+            GradientKind::Contour => {
+                own.push(needs::CONTOUR_GRADIENT);
                 return CoPaint::None;
             }
             GradientKind::Conic => {

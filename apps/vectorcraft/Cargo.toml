@@ -74,7 +74,9 @@ vectorcraft-render = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCursor", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSButton", "NSColor", "NSColorSpace", "NSControl", "NSEvent", "NSPopUpButton", "NSResponder", "NSSavePanel", "NSScreen", "NSTextField", "NSView", "NSWindow"] }
+# NSPasteboard: the pasteboard's change count, checked around a paste of a picture beside its
+# address (src/clipboard.rs).
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCursor", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSButton", "NSColor", "NSColorSpace", "NSControl", "NSEvent", "NSPasteboard", "NSPopUpButton", "NSResponder", "NSSavePanel", "NSScreen", "NSTextField", "NSView", "NSWindow"] }
 # Files opened from Finder and the Dock (src/open_documents.rs); it already comes with winit.
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
 block2 = "0.6"
@@ -128,11 +130,31 @@ winresource = "0.1"
 
 [dev-dependencies]
 vectorcraft-format = { workspace = true }
-vectorcraft-pdf = { workspace = true }
 tempfile = "3"
-# The framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
-craft = { workspace = true, features = ["ui-testing"] }
+# `ui-testing` has the framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
+# vectorcraft-ui-egui's tests turn on `screen-testing`; it is here for the reason given below.
+craft = { workspace = true, features = ["ui-testing", "screen-testing"] }
 # wgpu's noop backend, for the device-lost test without graphics hardware (src/app.rs). MIT OR
 # Apache-2.0, already in the build through eframe.
 wgpu = { version = "30", default-features = false, features = ["noop"] }
 pollster = "1"
+# The features that other crates' dev-dependencies turn on in the packages this crate builds on.
+# Cargo resolves features over the packages a command selects, so when a pull request's test
+# selection leaves those crates out, the packages would lose them, and CI would compile each package
+# and every crate above it again instead of taking them from its cached build of the whole workspace.
+# Every selection that holds this crate, as one for a change to the engine or the panels does, keeps
+# them. `cargo xtask shards` names a missing feature. `cargo build` leaves dev-dependencies out, so
+# the app ships without them.
+craft-cdr = { workspace = true, features = ["synth"] }
+craft-svg = { workspace = true, features = ["tree-text"] }
+getrandom = { version = "0.4", features = ["std", "sys_rng"] }
+krilla = { workspace = true, features = ["simple-text"] }
+vectorcraft-affinity = { workspace = true, features = ["synth"] }
+vectorcraft-doc = { workspace = true, features = ["locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count"] }
+# `default` is the feature Cargo turns on for a crate that is itself selected.
+vectorcraft-engine = { workspace = true, features = ["default"] }
+vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-pdf = { workspace = true, features = ["read-count"] }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
+vectorcraft-tools = { workspace = true, features = ["testing"] }

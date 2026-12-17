@@ -64,6 +64,32 @@ fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
     PointerEvent::new(kind, x, y)
 }
 
+#[test]
+fn nearby_anchor_labels_follow_isolation_at_the_same_document_revision() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let first = d.alloc_id();
+    let second = d.alloc_id();
+    let anchor = Point::new(40.0, 40.0);
+    for (id, at) in [(first, anchor), (second, Point::new(80.0, 80.0))] {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[at], false));
+        d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    }
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    let label = Some((anchor, "anchor"));
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+    let measured = memo.measurements();
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label, "repeated hover with the same scope");
+    assert_eq!(memo.measurements(), measured, "the second hover reuses the source boxes");
+    for (id, expected) in [(second, None), (first, label), (NodeId(u64::MAX), None)] {
+        let isolated = ToolContext { isolation: Some(id), ..c };
+        assert_eq!(SelectionTool::nearby_guide_anchor(&isolated, p), expected, "isolation scope {id:?}");
+    }
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+}
+
 /// A Selection tool press on a clip group's mask edge, where the art it clips lies over it,
 /// selects the clip group, as a press on the art inside does.
 #[test]
@@ -2470,6 +2496,77 @@ fn escape_cancels_a_scale_or_a_rotation() {
     }
 }
 
+/// The Selection tool turning a 100 pt square about its center by a drag from just outside its
+/// bottom-right corner to `deg` degrees further on (clockwise on the canvas) with `mods` held
+/// during the drag: the preview's turn, tick count, and measure label.
+fn box_turn(c: &ToolContext, deg: f64, mods: Mods) -> (f64, usize, Option<String>) {
+    let center = Point::new(150.0, 150.0);
+    let press = Point::new(210.0, 210.0);
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(c, &ev(PointerKind::Down, press.x, press.y)), vec![Action::Begin("Rotate".into())]);
+    let to = center + Vec2::from_angle((45.0 + deg).to_radians()) * (press - center).hypot();
+    let a = t.pointer(c, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
+    let Some(Action::Preview(_, v)) = a.iter().find(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.transform")) else {
+        panic!("a rotate preview: {a:?}")
+    };
+    let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let m = Affine::new([m[0], m[1], m[2], m[3], m[4], m[5]]);
+    assert!((m * center).distance(center) < 1e-9);
+    let overlays = t.overlays(c);
+    let is_tick = |o: &Overlay| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color);
+    let ticks = overlays.iter().filter(|o| is_tick(o)).count();
+    let label = overlays.into_iter().find_map(|o| if let Overlay::Measure { text, .. } = o { Some(text) } else { None });
+    assert_eq!(t.pointer(c, &ev(PointerKind::Up, to.x, to.y).with_mods(mods)), vec![Action::Commit]);
+    assert!(!t.overlays(c).iter().any(is_tick));
+    let [a, b, ..] = m.as_coeffs();
+    (b.atan2(a).to_degrees(), ticks, label)
+}
+
+/// #12272: with Smart Guides › Angle Ticks While Rotating on, a bounding-box rotation shows a tick
+/// every 5° around its pivot and a turn near one takes its angle; off, or with Smart Guides off, the
+/// turn follows the pointer and no tick shows.
+#[test]
+fn a_bounding_box_rotation_snaps_to_angle_ticks_with_the_preference_on() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+    let mods = Mods::default();
+    let (turn, ticks, _) = box_turn(&on, 31.0, mods);
+    assert!((turn - 30.0).abs() < 1e-9, "{turn}");
+    assert_eq!(ticks, 72);
+    // A turn 1° either way snaps to the 0° tick, which the readout shows as 0.0°, not -0.0°.
+    for deg in [1.0, -1.0] {
+        let (turn, _, label) = box_turn(&on, deg, mods);
+        assert!(turn.abs() < 1e-9, "{deg}: {turn}");
+        assert_eq!(label.as_deref(), Some("0.0°"), "{deg}");
+    }
+    // 2° from a tick lies 2.96 pt away at 84.9 pt: within a 4 px Snapping Tolerance at 100%, beyond
+    // a 2 px one.
+    assert!((box_turn(&on, 32.0, mods).0 - 30.0).abs() < 1e-9);
+    assert!((box_turn(&ToolContext { snapping_tolerance: 2.0, ..on }, 32.0, mods).0 - 32.0).abs() < 1e-9);
+    let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+    for off in [ToolContext { rotation_angle_ticks: false, ..cx(&d, &s, &p) }, ToolContext { smart_guides: false, ..on }] {
+        let (turn, ticks, _) = box_turn(&off, 31.0, mods);
+        assert!((turn - 31.0).abs() < 1e-9, "{turn}");
+        assert_eq!(ticks, 0);
+    }
+}
+
+/// Cmd/Ctrl pressed during a bounding-box rotation suspends snapping to the angle ticks.
+#[test]
+fn cmd_pressed_during_a_bounding_box_rotation_suspends_angle_snapping() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let (turn, _, _) = box_turn(&on, 31.0, cmd);
+    assert!((turn - 31.0).abs() < 1e-9, "{turn}");
+}
+
 #[test]
 fn handle_drag_snaps_to_the_other_objects_with_smart_guides() {
     use vectorcraft_doc::{Appearance, Node};
@@ -3937,6 +4034,40 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
         hidden.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true });
         assert!(raster_coverage(&c, &hidden, Point::ORIGIN, &mut 100, &mut |_| None), "failed evaluation keeps a conservative hit");
     }
+}
+
+/// A hard shadow follows the remaining stroke band when trimming removes an inner lobe.
+#[test]
+fn hard_shadow_coverage_follows_trimmed_stroke_lobes() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::{
+        curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, with_trim_inner_lobes,
+    };
+
+    vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
+    let center = Point::new(200.0, 150.0);
+    let mut path = BezPath::new();
+    path.move_to(center + (30.0, 0.0));
+    let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    stroke.cap = LineCap::Butt;
+    let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let mut d = Document::new(800.0, 400.0);
+    let mut n = Node::path(d.alloc_id(), PathData::from_bezpath(&path), appearance);
+    let offset = Vec2::new(300.0, 0.0);
+    n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": offset.x, "y": offset.y, "blur": 0}), visible: true });
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let covers = |p| raster_coverage(&c, &n, p, &mut 100, &mut |_| None);
+    let lobe = center + offset + (14.0, -14.0);
+    assert!(with_trim_inner_lobes(false, || covers(lobe)));
+    with_trim_inner_lobes(true, || {
+        assert!(!covers(lobe));
+        assert!(covers(center + offset + (-42.0, 42.0)));
+    });
 }
 
 #[test]
