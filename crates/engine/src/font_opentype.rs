@@ -2602,6 +2602,65 @@ mod tests {
     }
 
     #[test]
+    fn exported_ligature_caret_variations_leave_out_slant_regions() -> Result<(), String> {
+        use skrifa::raw::TableProvider;
+
+        let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
+        let mut glyphs =
+            Letters::from([('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(341., 1000)), ('M', rect(170., 500))]);
+        Features {
+            ligatures: "fi=ﬁ".into(),
+            ligature_carets: "ﬁ=150".into(),
+            weight_masters: "ﬁ=W".into(),
+            intermediate_masters: BTreeMap::from([(775, "ﬁ=M".into())]),
+            slant_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "ttf")?;
+        let font = skrifa::FontRef::new(&bytes).map_err(|e| e.to_string())?;
+        let gdef = font.gdef().map_err(|e| e.to_string())?;
+        let store = gdef.item_var_store().ok_or("Missing caret variation store")?.map_err(|e| e.to_string())?;
+        let regions = store.variation_region_list().map_err(|e| e.to_string())?;
+        let mut count = 0;
+        for region in regions.variation_regions().iter() {
+            let region = region.map_err(|e| e.to_string())?;
+            let slant = region.region_axes().get(1).ok_or("Missing slant axis in a caret region")?;
+            assert_eq!(slant.peak_coord().to_f32(), 0., "slant leaves the advance unchanged, so no caret region peaks on it");
+            count += 1;
+        }
+        assert!(count > 0, "the caret variation store contains at least one region");
+
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ﬁ")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        let caret_at = |weight, slant| {
+            let face = db.instance(&regular, &BTreeMap::from([("wght".into(), weight), ("slnt".into(), slant)]));
+            assert_eq!(face.axis_value(*b"slnt"), Some(slant as f32), "the instance applies the requested slant");
+            assert_eq!(face.axis_value(*b"wght"), Some(weight as f32), "the instance applies the requested weight");
+            let caret = face
+                .ligature_carets(gid, 1)
+                .and_then(|carets| carets.first().copied())
+                .ok_or_else(|| format!("Missing caret at weight {weight} and slant {slant}"))?;
+            let target = 150. * face.advance(gid) / 600.;
+            assert!((caret - target).abs() <= 1., "caret {caret}, target {target} at weight {weight} and slant {slant}");
+            Ok::<_, String>(caret)
+        };
+        let check_slant = |weight| {
+            let upright = caret_at(weight, 0.)?;
+            let slanted = caret_at(weight, -12.)?;
+            assert_eq!(upright, slanted, "slant leaves the caret unchanged at weight {weight}");
+            Ok::<_, String>(upright)
+        };
+        let regular_caret = check_slant(400.)?;
+        check_slant(775.)?;
+        let heavy_caret = check_slant(900.)?;
+        assert!(heavy_caret > regular_caret, "the caret moves with the wider advance at weight 900");
+        Ok(())
+    }
+
+    #[test]
     fn exported_ligature_carets_stay_inside_the_glyph_with_slant() -> Result<(), String> {
         let rect = |w, advance| (Rect::new(20., 0., w, 650.).to_path(0.1), advance);
         let mut glyphs =
