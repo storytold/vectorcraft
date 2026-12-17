@@ -835,6 +835,19 @@ fn an_opacity_close_to_the_current_one_is_set() {
     assert_eq!(out, vec![json!(50.0001)]);
 }
 
+#[test]
+fn assigning_an_automatic_layer_name_makes_it_authored() {
+    let (mut s, _, _) = doc();
+    let state = s.active_mut().unwrap();
+    assert_eq!(state.doc.layers[0].name.as_deref(), Some("Layer 1"));
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut state.doc).layers[0]).extras_mut().auto_layer_name = Some(1);
+    log(&mut s, "app.activeDocument.layers[0].name = 'Layer 1';");
+    assert!(s.active().unwrap().doc.layers[0].extras().auto_layer_name.is_none());
+    let before = undo_steps(&s);
+    log(&mut s, "app.activeDocument.layers[0].name = 'Layer 1';");
+    assert_eq!(undo_steps(&s), before);
+}
+
 /// A layer opacity near the one the layer has, but not the one it reports, is set.
 #[test]
 fn a_layer_opacity_close_to_the_current_one_is_set() {

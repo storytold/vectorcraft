@@ -1622,24 +1622,6 @@ fn artboard_fit_sel(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn explicit_layer_names_clear_automatic_names_even_when_equal() {
-        let mut layer = Node::layer(NodeId(1), "Layer 1", vectorcraft_doc::LayerColor::Preset(0));
-        layer.extras_mut().auto_layer_name = Some(1);
-        let rename = serde_json::json!({"name": "Layer 1"});
-        let visibility = serde_json::json!({"visible": false, "preview": false});
-        assert!(changes_options(&layer, &rename, false));
-        apply_options(&mut layer, &visibility, false);
-        assert_eq!(layer.extras().auto_layer_name, Some(1));
-        apply_options(&mut layer, &rename, false);
-        assert!(layer.extras().auto_layer_name.is_none());
-        assert!(!changes_options(&layer, &rename, false));
-    }
-
-    use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeLayer, SymbolBoxes};
-
-    use super::*;
 
     /// Does art lie on `rect`, measuring every object's visual bounds: the rule of
     /// [`Document::artboard_has_art`] with no quick box in front of it.
