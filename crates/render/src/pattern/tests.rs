@@ -147,6 +147,27 @@ fn pattern_tiles_inside_a_rasterize_band_draw_large_images_on_their_own_grid() {
     assert_eq!(pixel, [0; 4], "the tile applies the Bitmap cutoff on its own grid");
 }
 
+/// A pattern tile whose Rasterize image follows the document resolution is drawn again when that
+/// resolution changes.
+#[test]
+fn pattern_tiles_redraw_when_document_raster_effects_ppi_changes() {
+    let mut d = doc_with_rasterized_pattern();
+    let art = Arc::make_mut(&mut d.patterns[0].art[0]);
+    art.appearance.effects[0].params["useDocumentResolution"] = serde_json::json!(true);
+    d.raster_effects_ppi = 72.0;
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    let drawn = DRAWN.get();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert_eq!(DRAWN.get(), drawn, "the tile is reused at the same document resolution");
+
+    d.raster_effects_ppi = 144.0;
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert!(DRAWN.get() > drawn, "the document resolution change redraws the tile");
+}
+
 /// The first band draws the tile, and later bands reuse it. Each use reports the tile's Rasterize
 /// fallbacks. The next render draws the tile again.
 #[test]

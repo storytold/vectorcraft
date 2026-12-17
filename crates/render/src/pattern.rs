@@ -37,9 +37,9 @@ const MAX_TILE_PX: f64 = 2048.0;
 
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, Low-quality 3D
-/// ([`RenderOptions::three_d_draft`]) and effective Rasterize banding settings, plate tables,
-/// neutral mark reference and visibility probe.
-type TileKey = (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool, bool), Option<u64>, (bool, u8), Option<(u8, bool)>);
+/// ([`RenderOptions::three_d_draft`]), effective Rasterize banding settings, document raster
+/// effects PPI, plate tables, neutral mark reference and visibility probe.
+type TileKey = (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool, bool, u64), Option<u64>, (bool, u8), Option<(u8, bool)>);
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
 /// fallback counts, and whether its Rasterize images depended on the frame's band work. Its flags indicate whether
@@ -511,7 +511,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             scale.to_bits(),
             ink,
             std::mem::discriminant(&doc.color_mode),
-            (f.opts.mark_undecoded_images, f.opts.smooth_images, draft, rasterize_bands),
+            (f.opts.mark_undecoded_images, f.opts.smooth_images, draft, rasterize_bands, doc.raster_effects_ppi.to_bits()),
             plate_generation,
             (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),
