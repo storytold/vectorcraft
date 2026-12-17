@@ -143,14 +143,14 @@ impl std::fmt::Display for ClipboardReadError {
 /// Returns `None` if the clipboard holds that copy or has none of the formats.
 pub type PrepareClipboardRead = Box<dyn Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead>>;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 type ShortcutOffer = std::sync::Arc<dyn Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead> + Send + Sync>;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 type ShortcutOffers = Vec<(u64, ShortcutOffer)>;
 
 /// Saves a shortcut's clipboard offer under the input time the runtime reports in `Fired::time`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn remember_shortcut_offer(
     ctx: &egui::Context,
     time: f64,
@@ -163,19 +163,25 @@ pub fn remember_shortcut_offer(
 }
 
 /// Clears offers after the app has dispatched the runtime's frame output.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn clear_shortcut_offers(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers")));
 }
 
 /// Returns the captured offer for a paste key.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn shortcut_offer(ctx: &egui::Context, time: f64) -> Option<PrepareClipboardRead> {
     let offer = ctx.data_mut(|data| {
         let offers = data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"));
         offers.iter().find(|(at, _)| *at == time.to_bits()).map(|(_, offer)| std::sync::Arc::clone(offer))
     })?;
     Some(Box::new(move |mimes, ours| offer(mimes, ours)))
+}
+
+/// Prepares a text-only read from the offer captured for a keyboard paste.
+#[cfg(any(windows, test))]
+pub(crate) fn shortcut_paste_text(ctx: &egui::Context, arrival: f64) -> Option<Option<DeferredClipboardRead>> {
+    shortcut_offer(ctx, arrival).map(|offer| offer(&[TEXT], None))
 }
 
 /// Makes a flavor off the UI thread and reports whether the text saved after a failed write changed.
@@ -1166,18 +1172,24 @@ impl VectorcraftApp {
 
     /// Paste `f`, which the host read from the system clipboard itself (a web page's paste carries
     /// pictures and files, egui's Paste event text only), as the paste chord `held` pastes:
-    /// unless a field or the Type tool has the keyboard, as with the paste keys.
+    /// unless a field or the Type tool has the keyboard, as with the paste keys. While a drawing tool's open value box
+    /// has the keyboard, Paste and Paste Without Formatting take no art, as with their keys; Paste in Place still pastes.
     pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers) {
         if self.pastes_into_text(ctx) {
             return;
         }
-        self.clipboard_in = Some(f);
         // The paste command the V chord held belongs to (Paste in Place for Cmd+Shift+V by default), else Paste.
         let command = crate::keymap::chord_of_press(egui::Key::V, held, crate::keymap::platform())
             .and_then(|chord| craft::ui::runtime::commands::holder(ctx, &chord))
             .map(|c| c.id)
             .filter(|id| id.starts_with("edit.paste"));
-        crate::menus::invoke(self, command.as_deref().unwrap_or("edit.paste"), json!({}));
+        let command = command.as_deref().unwrap_or("edit.paste");
+        if crate::canvas::value_box::takes_paste(command) && crate::canvas::value_box::has_keys(self, ctx) {
+            self.status(tl!("The clipboard holds no text to paste"));
+            return;
+        }
+        self.clipboard_in = Some(f);
+        crate::menus::invoke(self, command, json!({}));
     }
 
     /// Before a paste: what another app put on the system clipboard replaces the internal

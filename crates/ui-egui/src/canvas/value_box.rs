@@ -2,9 +2,11 @@
 //! shown.
 //!
 //! The canvas keeps the focus while the box is open, so the tool's other keys, the view keys and the pointer work as
-//! without it. [`note_keys`] reads the window's text, Backspace and Tab before the framework routes them, in the order
-//! they came. [`feed`] gives keys up to the first barrier to the open box when the pass starts. After each delivered
-//! Enter, Escape or primary button event, its barrier is removed and keys up to the next barrier reach the open box.
+//! without it. [`note_keys`] reads the window's text, Backspace, Tab and pastes before the framework routes them, in the
+//! order they came. [`feed`] gives keys up to the first barrier to the open box when the pass starts. After each
+//! delivered Enter, Escape or primary button event, its barrier is removed and keys up to the next barrier reach the
+//! open box. The Paste command a paste key fires then runs nothing more ([`paste_command`]); a menu's Paste types in
+//! the box there.
 //! A screen reader hears the box when it opens, after each typed change and when Tab moves to another value
 //! ([`announce`]), not while the pointer moves; the box is also a group in the access tree, with a text input for each
 //! value, the one typing goes to marked current.
@@ -14,6 +16,7 @@ use craft::ui::canvas::canvas_space;
 use craft::ui::contract::{Access, Common, Component, Cx, Input, MeasureCx, Name, PaintUi, Props as _, Role, Show as _};
 use craft::ui::primitives::{PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::access::Politeness;
+use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
 use craft::ui::runtime::env::{Env, Units};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::style::{ComponentStyle, Metrics, StyleColor, StyleCx, SurfaceKind, TypeRole, UiTokens};
@@ -29,7 +32,6 @@ use super::overlays::BADGE_OFFSET;
 const CELL: PartKey = PartKey::new("value");
 
 /// One key typed while the box is open or after an event the tool host handles.
-#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ValueKey {
     Text(String),
     /// Backspace or Delete.
@@ -44,26 +46,85 @@ pub(crate) enum ValueKey {
     },
     /// Enter or Escape: the keys after it wait for the tool host's key delivery.
     Host(Key),
+    /// A paste: the input time it arrived at, the paste command its key is bound to and the text it brings.
+    Paste {
+        arrival: f64,
+        command: String,
+        input: PasteInput,
+    },
+}
+
+/// Matches only the input events delivered by the tool host.
+impl ValueKey {
+    /// Whether this barrier matches the event delivered by the tool host.
+    pub(super) fn matches_barrier(&self, event: &Self) -> bool {
+        match (self, event) {
+            (Self::Host(a), Self::Host(b)) => a == b,
+            (Self::Pointer { pressed: a }, Self::Pointer { pressed: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Where a paste in the value box takes its text from.
+pub(crate) enum PasteInput {
+    /// A paste key that brought no paste event: the clipboard's text.
+    Clipboard,
+    /// The text a paste event brought; `None` for a picture or no text.
+    Delivered(Option<String>),
+    /// The deferred text read from the offer Windows captured at the key press.
+    #[cfg(any(windows, test))]
+    Read(crate::sysclip::DeferredClipboardRead),
+}
+
+/// Whether command `id` is Paste or Paste Without Formatting, which the open box takes as a text field does.
+pub(crate) fn takes_paste(id: &str) -> bool {
+    matches!(id, "edit.paste" | "edit.pasteWithoutFormatting")
+}
+
+/// The paste command a press of `key` with `modifiers` is bound to, if it is Paste or Paste Without Formatting.
+fn paste_chord(ctx: &egui::Context, key: Key, modifiers: egui::Modifiers) -> Option<String> {
+    let chord = crate::keymap::chord_of_press(key, modifiers, crate::keymap::platform())?;
+    let command = craft::ui::runtime::commands::holder(ctx, &chord)?;
+    takes_paste(&command.id).then_some(command.id)
+}
+
+/// What a paste event brings: its text, or no text for a picture.
+fn delivered_paste(event: &Event) -> Option<PasteInput> {
+    match event {
+        Event::Paste(text) => Some(PasteInput::Delivered(Some(text.clone()))),
+        Event::PasteImage(_) => Some(PasteInput::Delivered(None)),
+        _ => None,
+    }
 }
 
 /// Keeps the keys of `raw` in order. Keys before any Enter, Escape or primary button event are kept only if the box
 /// is open; keys after one wait for its delivery by the tool host. Keys left while the host holds a press lead the
 /// next frame's keys while the box stays open. Otherwise, keys left at the end of the pass are dropped.
-pub(crate) fn note_keys(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egui::RawInput) {
+pub(crate) fn note_keys(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egui::RawInput, mut modifiers: egui::Modifiers) {
     let host = WindowHost::of(ctx);
-    if raw.viewport_id != host.key_window() {
+    if raw.viewport_id != host.key_window() || host.typing() || app.dialog_has_keys() {
+        #[cfg(any(windows, test))]
+        app.canvas.value_reads.pending.clear();
         app.canvas.value_keys.clear();
         return;
     }
-    if host.typing() || app.dialog_has_keys() {
-        app.canvas.value_keys.clear();
-        return;
+    if !raw.focused {
+        #[cfg(any(windows, test))]
+        app.canvas.value_reads.pending.clear();
     }
     if !app.session.tool_value_box_open() {
+        #[cfg(any(windows, test))]
+        app.canvas.value_reads.pending.clear();
         app.canvas.value_keys.clear();
     }
     let mut keep = app.session.tool_value_box_open();
-    for event in &raw.events {
+    let arrival = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |i| i.time + f64::from(raw.predicted_dt)));
+    let mut events = raw.events.iter().peekable();
+    while let Some(event) = events.next() {
+        if let Event::ModifiersChanged(held) = event {
+            modifiers = *held;
+        }
         if let Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } = event {
             app.canvas.value_keys.push(ValueKey::Pointer { pressed: *pressed });
             keep = true;
@@ -81,11 +142,30 @@ pub(crate) fn note_keys(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egu
         }
         match event {
             Event::Text(text) => app.canvas.value_keys.push(ValueKey::Text(text.clone())),
-            Event::Key { key, pressed: true, modifiers, .. } if !(modifiers.command || modifiers.ctrl) => match key {
-                Key::Backspace | Key::Delete => app.canvas.value_keys.push(ValueKey::Erase),
-                Key::Tab if !modifiers.alt => app.canvas.value_keys.push(ValueKey::Next { back: modifiers.shift }),
-                _ => {}
-            },
+            Event::Paste(_) | Event::PasteImage(_) => {
+                let chord = egui::Modifiers { command: true, ..modifiers };
+                if let Some(command) = paste_chord(ctx, Key::V, chord)
+                    && let Some(input) = delivered_paste(event)
+                {
+                    app.canvas.value_keys.push(ValueKey::Paste { arrival, command, input });
+                }
+            }
+            // The box's own editing keys come before a paste binding on the same key.
+            Event::Key { key: Key::Backspace | Key::Delete, pressed: true, modifiers, .. } if !(modifiers.command || modifiers.ctrl) => {
+                app.canvas.value_keys.push(ValueKey::Erase);
+            }
+            Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if !(modifiers.command || modifiers.ctrl || modifiers.alt) => {
+                app.canvas.value_keys.push(ValueKey::Next { back: modifiers.shift });
+            }
+            Event::Key { key, pressed: true, modifiers, .. } if let Some(command) = paste_chord(ctx, *key, *modifiers) => {
+                let input = if let Some(input) = events.peek().and_then(|next| delivered_paste(next)) {
+                    events.next();
+                    input
+                } else {
+                    PasteInput::Clipboard
+                };
+                app.canvas.value_keys.push(ValueKey::Paste { arrival, command, input });
+            }
             _ => {}
         }
     }
@@ -97,18 +177,47 @@ pub(crate) fn note_keys(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egu
 pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, has_keys: bool, view: ViewInfo) -> String {
     let mut taken = String::new();
     if !has_keys {
+        #[cfg(any(windows, test))]
+        app.canvas.value_reads.pending.clear();
         return taken;
+    }
+    let decimal = decimal_sign(&Env::of(ui).units());
+    #[cfg(any(windows, test))]
+    if !app.canvas.value_reads.pending.is_empty() {
+        let editing = app.canvas.value_keys.iter().any(|key| !matches!(key, ValueKey::Paste { .. }));
+        let open = app.session.tool_value_box_open();
+        let (completed, dropped) = app.canvas.value_reads.finish(open, editing);
+        for result in completed {
+            finish_paste(app, result, decimal, view);
+        }
+        if dropped > 0 {
+            app.status(tl!("The paste was canceled before the clipboard could be read"));
+        }
+    }
+    // Keep the offer even when a host event holds the paste until a later pass.
+    #[cfg(any(windows, test))]
+    for key in &mut app.canvas.value_keys {
+        if let ValueKey::Paste { arrival, input, .. } = key
+            && matches!(input, PasteInput::Clipboard)
+            && let Some(read) = crate::sysclip::shortcut_paste_text(ui.ctx(), *arrival)
+        {
+            *input = read.map_or(PasteInput::Delivered(None), PasteInput::Read);
+        }
     }
     let host = app.canvas.value_keys.iter().position(|k| matches!(k, ValueKey::Host(_) | ValueKey::Pointer { .. }));
     let later = host.map(|i| app.canvas.value_keys.split_off(i)).unwrap_or_default();
     let keys = std::mem::replace(&mut app.canvas.value_keys, later);
-    let decimal = decimal_sign(&Env::of(ui).units());
     let focused = ui.ctx().memory(|m| m.focused()) == Some(canvas);
     for key in keys {
         if !app.session.tool_value_box_open() {
             break;
         }
         let r = match key {
+            ValueKey::Paste { arrival, command, input } => {
+                app.canvas.value_pastes.push((arrival, command));
+                paste(app, input, decimal, view);
+                continue;
+            }
             ValueKey::Text(text) => {
                 let text = swap_marks(&text, decimal);
                 if !app.session.tool_value_box_takes(&text) {
@@ -124,6 +233,136 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
         super::apply_requests(app, r);
     }
     taken
+}
+
+/// Whether the active tool's value box is open and has the keys: no text field, dialog or Type tool edit has them.
+pub(crate) fn has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    !WindowHost::of(ctx).typing() && !app.dialog_has_keys() && !app.session.tool_wants_text() && app.session.tool_value_box_open()
+}
+
+/// Paste and Paste Without Formatting for the open value box: they type in its active value as in a text field, and
+/// the document does not change. A Paste its key fired, which [`feed`] already ran in the order of the keys, runs
+/// nothing more. Another, from a menu, runs here while the box has the keys ([`has_keys`]). Returns whether the command
+/// went to the box; a text field, a dialog or the Type tool with the keys keeps it.
+pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
+    if !takes_paste(&fired.command.id) || fired.phase == FirePhase::Release {
+        return false;
+    }
+    if fired.source == FireSource::Key {
+        // A deferred shortcut keeps the time its input arrived, even if the box has since closed.
+        app.canvas.value_pastes.retain(|(arrival, _)| *arrival >= fired.time);
+        if let Some(at) = app.canvas.value_pastes.iter().position(|(arrival, id)| *arrival == fired.time && *id == fired.command.id) {
+            app.canvas.value_pastes.remove(at);
+            return true;
+        }
+    }
+    if !has_keys(app, ctx) {
+        return false;
+    }
+    let input = if let Some(content) = &fired.pasted {
+        PasteInput::Delivered(content.text.as_deref().map(str::to_owned))
+    } else {
+        #[cfg(any(windows, test))]
+        if fired.source == FireSource::Key
+            && let Some(read) = crate::sysclip::shortcut_paste_text(ctx, fired.time)
+        {
+            paste(app, read.map_or(PasteInput::Delivered(None), PasteInput::Read), decimal_sign(&Env::of_root(ctx).units()), app.view_info());
+            return true;
+        }
+        PasteInput::Clipboard
+    };
+    paste(app, input, decimal_sign(&Env::of_root(ctx).units()), app.view_info());
+    true
+}
+
+/// Types the first line of `input`'s text, trimmed, in the open box's active value, as typed characters: those the
+/// value does not take are left out. With no text to paste the status bar says so.
+fn paste(app: &mut VectorcraftApp, input: PasteInput, decimal: char, view: ViewInfo) {
+    let text = match input {
+        PasteInput::Clipboard => app.field_paste_text(),
+        PasteInput::Delivered(text) => text,
+        #[cfg(any(windows, test))]
+        PasteInput::Read(read) => {
+            if let Some(ctx) = app.ui_ctx.clone() {
+                let jobs = app.jobs();
+                app.canvas.value_reads.start(&ctx, &*jobs, read);
+            }
+            return;
+        }
+    };
+    finish_paste(app, Ok(text), decimal, view);
+}
+
+/// Types the completed read or reports why the clipboard could not be read.
+fn finish_paste(app: &mut VectorcraftApp, text: Result<Option<String>, String>, decimal: char, view: ViewInfo) {
+    let text = match text {
+        Ok(text) => text,
+        Err(error) => {
+            app.status(format!("Couldn't paste from the clipboard: {error}"));
+            return;
+        }
+    };
+    let Some(text) = text.filter(|text| !text.is_empty()) else {
+        app.status(tl!("The clipboard holds no text to paste"));
+        return;
+    };
+    let line = swap_marks(text.lines().next().unwrap_or_default().trim(), decimal);
+    let r = app.session.tool_text(&line, view);
+    super::apply_requests(app, r);
+}
+
+/// A text read in flight for the current box.
+#[cfg(any(windows, test))]
+type TextRead = std::sync::mpsc::Receiver<Result<Option<String>, String>>;
+
+/// Pending Windows text reads, served in shortcut order.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct ValueReads {
+    lane: crate::background::Lane,
+    pending: std::collections::VecDeque<TextRead>,
+}
+
+#[cfg(any(windows, test))]
+impl ValueReads {
+    /// Runs the captured offer's read on a worker and wakes the input viewport.
+    fn start(&mut self, ctx: &egui::Context, jobs: &dyn craft::host::Jobs, mut read: crate::sysclip::DeferredClipboardRead) {
+        use craft::platform::clipboard::TEXT;
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let viewport = ctx.viewport_id();
+        self.lane.push(
+            jobs,
+            "clipboard-value-text",
+            Box::new(move |_| {
+                let result = read(&[TEXT]).map(|text| text.and_then(|f| String::from_utf8(f.data).ok())).map_err(|error| error.to_string());
+                let _ = send.send(result);
+                ctx.request_repaint_of(viewport);
+            }),
+        );
+        self.pending.push_back(receive);
+    }
+
+    /// Takes completed reads before the next edit. An edit cancels unfinished reads as in a text editor.
+    /// Returns the completed reads and how many unfinished ones were dropped.
+    fn finish(&mut self, open: bool, editing: bool) -> (Vec<Result<Option<String>, String>>, usize) {
+        use std::sync::mpsc::TryRecvError;
+
+        let mut completed = Vec::new();
+        if open {
+            while let Some(first) = self.pending.front() {
+                completed.push(match first.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => Err("Clipboard text read stopped".into()),
+                });
+                self.pending.pop_front();
+            }
+        }
+        let dropped = if editing || !open { self.pending.drain(..).count() } else { 0 };
+        (completed, dropped)
+    }
 }
 
 /// The decimal sign the length fields write.

@@ -195,6 +195,9 @@ impl VectorcraftApp {
                 theme_handle_side: None,
                 committed_preview: false,
                 value_keys: vec![],
+                value_pastes: vec![],
+                #[cfg(any(windows, test))]
+                value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
                 panes: Default::default(),
@@ -528,9 +531,11 @@ impl VectorcraftApp {
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.raw_input_with_removed_keys(ctx, raw, |_| {});
+        let modifiers = ctx.input_for(raw.viewport_id, |i| i.modifiers);
+        crate::canvas::value_box::note_keys(self, ctx, raw, modifiers);
     }
 
-    /// Reports the original indices of key events removed from this input.
+    /// Prepares input before Windows clipboard routing and reports the indices of removed keys.
     pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
@@ -538,7 +543,15 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
-        crate::canvas::value_box::note_keys(self, ctx, raw);
+    }
+
+    /// Saves the input that reached the Windows router's output, before the runtime filters it.
+    #[cfg(any(windows, test))]
+    pub fn remember_routed_value_input(ctx: &egui::Context, raw: &egui::RawInput) {
+        let mut raw = raw.clone();
+        let (time, modifiers) = ctx.input_for(raw.viewport_id, |input| (input.time, input.modifiers));
+        raw.time.get_or_insert_with(|| time + f64::from(raw.predicted_dt));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.value-box.routed"), (raw, modifiers)));
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last

@@ -1,4 +1,5 @@
 use super::*;
+use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, TEXT};
 use craft_geom::Point;
 use egui::{Modifiers, PointerButton, pos2, vec2};
 use serde_json::json;
@@ -78,8 +79,13 @@ fn key(key: Key, text: &str) -> Vec<Event> {
 
 /// The Circle tool in the whole app before the first point.
 fn circle_tool() -> (VectorcraftApp, egui::Context) {
+    circle_tool_with(Default::default())
+}
+
+/// [`circle_tool`] with `services`.
+fn circle_tool_with(services: crate::Services) -> (VectorcraftApp, egui::Context) {
     crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut app = VectorcraftApp::new(Session::new(), services);
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     app.ui.view.smart_guides = false;
     app.ui.view.snap_to_point = false;
@@ -94,14 +100,19 @@ fn circle_tool() -> (VectorcraftApp, egui::Context) {
 /// The Circle tool in the whole app with its first point at (100, 100) and the pointer 40 pt to its right.
 fn first_point() -> (VectorcraftApp, egui::Context) {
     let (mut app, ctx) = circle_tool();
+    place_first_point(&mut app, &ctx);
+    (app, ctx)
+}
+
+/// Clicks the Circle tool's first point at (100, 100) and moves the pointer 40 pt to its right.
+fn place_first_point(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let view = app.canvas_view().unwrap();
     let at = view.to_screen(Point::new(100.0, 100.0));
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    step(&mut app, &ctx, vec![Event::PointerMoved(at)]);
-    step(&mut app, &ctx, vec![button(true)]);
-    step(&mut app, &ctx, vec![button(false)]);
-    step(&mut app, &ctx, vec![Event::PointerMoved(view.to_screen(Point::new(140.0, 100.0)))]);
-    (app, ctx)
+    step(app, ctx, vec![Event::PointerMoved(at)]);
+    step(app, ctx, vec![button(true)]);
+    step(app, ctx, vec![button(false)]);
+    step(app, ctx, vec![Event::PointerMoved(view.to_screen(Point::new(140.0, 100.0)))]);
 }
 
 fn shown(app: &mut VectorcraftApp) -> Option<Vec<ValueCell>> {
@@ -250,6 +261,368 @@ fn other_keys_stay_out_of_the_box() {
     step(&mut app, &ctx, key(Key::V, "v"));
     assert!(shown(&mut app).unwrap().iter().all(|c| !c.typed));
     assert_eq!(app.session.tool_id(), "circle");
+}
+
+/// A system clipboard holding the text of another app's copy, none when it is empty.
+struct Board(String);
+
+impl ClipboardBackend for Board {
+    fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(flavors.len())
+    }
+
+    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        Ok((mimes.contains(&TEXT) && !self.0.is_empty()).then(|| Flavor::text(self.0.as_str())))
+    }
+
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&TEXT) && !self.0.is_empty()
+    }
+
+    fn readable_any_time(&self) -> bool {
+        true
+    }
+}
+
+/// The Circle tool before its first point in a document with one rectangle, a copy of it on the app's clipboard and
+/// `text` on the system clipboard.
+fn with_clipboard(text: &str) -> (VectorcraftApp, egui::Context) {
+    let services = crate::Services { clipboard: Some(Box::new(Board(text.to_owned()))), ..Default::default() };
+    let (mut app, ctx) = circle_tool_with(services);
+    let id = app.session.execute("shape.rectangle", &json!({"x": 250, "y": 200, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("edit.copy", &json!({})).unwrap();
+    app.session.execute("select.set", &json!({"ids": []})).unwrap();
+    step(&mut app, &ctx, vec![]);
+    (app, ctx)
+}
+
+fn objects(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().doc.layers[0].children().unwrap().iter().filter(|c| !c.is_ruler_guide()).count()
+}
+
+fn chord(key: Key) -> Vec<Event> {
+    let press = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+    vec![press(true), press(false)]
+}
+
+/// Paste with the box open types the first line of the clipboard's text in the active value, leaving out what a value
+/// does not take, and pastes no objects; Enter then draws that circle. With the box closed, Paste pastes objects.
+#[test]
+fn paste_with_the_box_open_types_the_value_and_pastes_no_objects() {
+    let (mut app, ctx) = with_clipboard("  50 mm\n7");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    step(&mut app, &ctx, vec![Event::Paste("  50 mm\n7".into())]);
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "50mm");
+    assert_eq!(objects(&app), before, "nothing is pasted on the artboard");
+    step(&mut app, &ctx, key(Key::Enter, ""));
+    let r = circle(&app).expect("a circle is drawn");
+    assert!((r.width() - Unit::Millimeters.to_pt(50.0)).abs() < 1e-6, "{r:?}");
+    // The box is closed: Paste pastes the copied rectangle.
+    let drawn = objects(&app);
+    step(&mut app, &ctx, vec![Event::Paste("  50 mm\n7".into())]);
+    step(&mut app, &ctx, vec![]);
+    assert!(objects(&app) > drawn, "the box closed, Paste pastes objects");
+}
+
+/// Paste keeps its place among the keys of one frame: a digit typed before it stays in front of the pasted text, and
+/// Enter after it draws the pasted size, with no objects pasted.
+#[test]
+fn paste_keeps_its_order_in_one_frame() {
+    let (mut app, ctx) = with_clipboard("mm");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    step(&mut app, &ctx, [key(Key::Num4, "4"), vec![Event::Paste("mm".into())], key(Key::Enter, "")].concat());
+    step(&mut app, &ctx, vec![]);
+    let r = circle(&app).expect("a circle is drawn");
+    assert!((r.width() - Unit::Millimeters.to_pt(4.0)).abs() < 1e-6, "{r:?}");
+    assert_eq!(objects(&app), before + 1, "the circle and no pasted objects");
+}
+
+/// A paste chord that brings no paste event, with Enter in the same frame, pastes the clipboard's text before Enter
+/// draws the circle, and pastes no objects.
+#[test]
+fn a_paste_chord_without_a_paste_event_pastes_before_enter() {
+    let (mut app, ctx) = with_clipboard("12mm");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    step(&mut app, &ctx, [chord(Key::V), key(Key::Enter, "")].concat());
+    step(&mut app, &ctx, vec![]);
+    let r = circle(&app).expect("a circle is drawn");
+    assert!((r.width() - Unit::Millimeters.to_pt(12.0)).abs() < 1e-6, "{r:?}");
+    assert_eq!(objects(&app), before + 1, "the circle and no pasted objects");
+}
+
+/// A paste that waits behind the first point's click types once; with Enter after it, the circle takes the pasted size
+/// and no objects are pasted, and a later paste with the box closed pastes objects.
+#[test]
+fn a_deferred_paste_runs_once_even_if_enter_closes_the_box() {
+    for submit in [false, true] {
+        let (mut app, ctx) = with_clipboard("30");
+        let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let before = objects(&app);
+        step(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+        // The first press defers the release and the keys that follow it.
+        let mut events = vec![button(true), button(false), Event::Paste("30".into())];
+        if submit {
+            events.extend(key(Key::Enter, ""));
+        }
+        step(&mut app, &ctx, events);
+        step(&mut app, &ctx, vec![]);
+        if submit {
+            let r = circle(&app).expect("a circle is drawn");
+            assert!((r.width() - 30.0).abs() < 1e-6, "{r:?}");
+            assert_eq!(objects(&app), before + 1);
+            assert!(shown(&mut app).is_none());
+            step(&mut app, &ctx, vec![Event::Paste("30".into())]);
+            assert_eq!(objects(&app), before + 2, "a new paste reaches the artboard");
+        } else {
+            assert_eq!(shown(&mut app).unwrap()[0].text, "30");
+            assert_eq!(objects(&app), before);
+        }
+    }
+}
+
+/// A Paste Without Formatting press with no paste event and a Paste press with its event each type at their own place
+/// among the keys.
+#[test]
+fn each_paste_stays_with_its_own_press() {
+    let (mut app, ctx) = with_clipboard("1");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    let plain = Modifiers { alt: true, ..Modifiers::COMMAND };
+    let press = |modifiers, pressed| Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers };
+    step(
+        &mut app,
+        &ctx,
+        [
+            vec![Event::ModifiersChanged(plain), press(plain, true), press(plain, false), Event::ModifiersChanged(Modifiers::NONE)],
+            key(Key::Num2, "2"),
+            vec![
+                Event::ModifiersChanged(Modifiers::COMMAND),
+                press(Modifiers::COMMAND, true),
+                Event::Paste("3".into()),
+                press(Modifiers::COMMAND, false),
+                Event::ModifiersChanged(Modifiers::NONE),
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(shown(&mut app).unwrap()[0].text, "123");
+    assert_eq!(objects(&app), before);
+}
+
+/// A picture or empty text pasted in the open box leaves its value, says so and pastes no objects, even with Enter in
+/// the same frame.
+#[test]
+fn image_and_empty_text_pastes_leave_the_value_alone() {
+    let image = || Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::BLACK)));
+    for event in [image(), Event::Paste(String::new())] {
+        let (mut app, ctx) = with_clipboard("99");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        let before = objects(&app);
+        step(&mut app, &ctx, vec![event]);
+        assert_eq!(shown(&mut app).unwrap()[0].text, "3");
+        assert_eq!(app.ui.status, "The clipboard holds no text to paste");
+        assert_eq!(objects(&app), before);
+    }
+
+    let (mut app, ctx) = with_clipboard("99");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    let before = objects(&app);
+    step(&mut app, &ctx, [vec![image()], key(Key::Enter, "")].concat());
+    let r = circle(&app).expect("a circle is drawn");
+    assert!((r.width() - 3.0).abs() < 1e-6, "{r:?}");
+    assert_eq!(objects(&app), before + 1);
+}
+
+/// The value box sees a Windows paste only when the router delivers the key after the preceding digit.
+#[test]
+fn a_split_windows_paste_types_once_after_the_digit() {
+    use craft::ui::shell::embed;
+
+    let (mut app, ctx) = with_clipboard("2");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    let mut input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+        time: Some(10.0),
+        events: [key(Key::Num1, "1"), chord(Key::V)].concat(),
+        ..Default::default()
+    };
+    app.raw_input_with_removed_keys(&ctx, &mut input, |_| {});
+    let paste = input.events.split_off(3);
+    let mut draw = |raw: egui::RawInput| {
+        embed::before_input(&ctx, |out| app.frame_input(out));
+        VectorcraftApp::remember_routed_value_input(&ctx, &raw);
+        ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
+        crate::testing::run_fired(&mut app, &ctx);
+        shown(&mut app).unwrap()[0].text.clone()
+    };
+
+    assert_eq!(draw(input.clone()), "1");
+    input.time = Some(11.0);
+    input.events = paste;
+    assert_eq!(draw(input), "12");
+    assert_eq!(objects(&app), before);
+}
+
+/// The captured offer is read only by the worker, and its result types once in the open box.
+#[test]
+fn keyboard_paste_reads_the_captured_windows_offer_on_a_worker() {
+    let (mut app, ctx) = with_clipboard("99");
+    place_first_point(&mut app, &ctx);
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    craft::host::Host::builder(craft::host::AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") })
+        .jobs(jobs.clone())
+        .install(&ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    let before = objects(&app);
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+        time: Some(10.0),
+        events: chord(Key::V),
+        ..Default::default()
+    };
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| {
+        Some(Box::new(|mimes| {
+            assert_eq!(mimes, &[TEXT]);
+            Ok(Some(Flavor::text("25")))
+        }))
+    });
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    crate::sysclip::clear_shortcut_offers(&ctx);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1");
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "125");
+    assert_eq!(objects(&app), before);
+}
+
+/// Enter before the clipboard read finishes cancels the paste and says so; the late read types nothing.
+#[test]
+fn enter_before_a_windows_paste_is_read_says_it_was_canceled() {
+    let (mut app, ctx) = with_clipboard("99");
+    place_first_point(&mut app, &ctx);
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    craft::host::Host::builder(craft::host::AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") })
+        .jobs(jobs.clone())
+        .install(&ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    let before = objects(&app);
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+        time: Some(10.0),
+        events: chord(Key::V),
+        ..Default::default()
+    };
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("25"))))));
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    crate::sysclip::clear_shortcut_offers(&ctx);
+    step(&mut app, &ctx, key(Key::Enter, ""));
+    assert_eq!(app.ui.status, "The paste was canceled before the clipboard could be read");
+    let r = circle(&app).expect("a circle is drawn");
+    assert!((r.width() - 3.0).abs() < 1e-6, "the typed 3 pt: {r:?}");
+    assert!(jobs.run_all() > 0);
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(objects(&app), before + 1, "the circle and no pasted objects");
+}
+
+/// A pending read cannot type into a new box after Escape ends its original gesture.
+#[test]
+fn closing_the_box_drops_an_unfinished_windows_paste() {
+    let (mut app, ctx) = with_clipboard("99");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    craft::host::Host::builder(craft::host::AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") })
+        .jobs(jobs.clone())
+        .install(&ctx);
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+        time: Some(10.0),
+        events: chord(Key::V),
+        ..Default::default()
+    };
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("25"))))));
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    crate::sysclip::clear_shortcut_offers(&ctx);
+    step(&mut app, &ctx, key(Key::Escape, ""));
+    assert!(!app.session.tool_value_box_open());
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    assert!(jobs.run_all() > 0);
+
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1");
+    assert_eq!(objects(&app), before);
+}
+
+/// A Paste with no text on the clipboard types nothing, pastes no objects and says so.
+#[test]
+fn a_paste_with_no_text_says_so() {
+    let (mut app, ctx) = with_clipboard("");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    let before = objects(&app);
+    step(&mut app, &ctx, chord(Key::V));
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "3");
+    assert_eq!(app.ui.status, "The clipboard holds no text to paste");
+    assert_eq!(objects(&app), before);
+}
+
+/// Edit › Paste and Paste Without Formatting from the menu type in the open box and paste no objects.
+#[test]
+fn the_edit_menu_s_paste_types_in_the_open_box() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    let (mut app, ctx) = with_clipboard("25");
+    place_first_point(&mut app, &ctx);
+    let menu = |id: &str| Fired::new(craft::keymap::CommandRef::new(id), FireSource::Menu, FirePhase::Press, 0.0);
+    let before = objects(&app);
+    crate::shortcuts::run_fired(&mut app, &ctx, &menu("edit.paste"));
+    assert_eq!(shown(&mut app).unwrap()[0].text, "25");
+    crate::shortcuts::run_fired(&mut app, &ctx, &menu("edit.pasteWithoutFormatting"));
+    assert_eq!(shown(&mut app).unwrap()[0].text, "2525");
+    assert_eq!(objects(&app), before);
+}
+
+/// A picture or file the host read from a paste pastes nothing while the box is open, as a text field takes none;
+/// Paste in Place still pastes it.
+#[test]
+fn a_host_paste_of_art_pastes_nothing_while_the_box_is_open() {
+    let (mut app, ctx) = with_clipboard("");
+    let svg = vectorcraft_engine::cmd::clipboard::Flavour {
+        mime: vectorcraft_engine::cmd::clipboard::SVG,
+        data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#.to_vec(),
+    };
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND);
+    assert_eq!(objects(&app), before);
+    assert_eq!(app.ui.status, "The clipboard holds no text to paste");
+    // Paste in Place is not a text paste: it pastes the art with the box open, as its key does.
+    app.paste_from_host(&ctx, svg.clone(), Modifiers { shift: true, ..Modifiers::COMMAND });
+    assert!(objects(&app) > before, "Paste in Place pastes the art");
+    let before = objects(&app);
+    step(&mut app, &ctx, key(Key::Escape, ""));
+    step(&mut app, &ctx, key(Key::Escape, ""));
+    app.paste_from_host(&ctx, svg, Modifiers::COMMAND);
+    assert!(objects(&app) > before, "the box closed, the art is pasted");
 }
 
 /// The access tree has the box as a group named with its values, and a typed change is announced; a move of the

@@ -240,6 +240,11 @@ pub struct CanvasCache {
     pub committed_preview: bool,
     /// The keys of this frame for the tool's on-canvas value box, in their order, until the tool pass takes them.
     pub(crate) value_keys: Vec<canvas::value_box::ValueKey>,
+    /// The arrivals and command IDs of pastes already typed by the box.
+    pub(crate) value_pastes: Vec<(f64, String)>,
+    /// The clipboard text reads still waiting for the open value box.
+    #[cfg(any(windows, test))]
+    pub(crate) value_reads: canvas::value_box::ValueReads,
     /// What a screen reader was last told of the value box.
     pub(crate) value_said: Option<canvas::value_box::Said>,
     /// What the Contour bar's Distance edit in progress began with; `None` outside one.

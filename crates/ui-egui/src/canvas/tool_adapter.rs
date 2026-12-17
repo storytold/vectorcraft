@@ -205,7 +205,7 @@ impl<'a> SessionTool<'a> {
     fn value_delivered(&mut self, barrier: super::value_box::ValueKey) {
         let typed = {
             let mut app = self.app();
-            let Some(at) = app.canvas.value_keys.iter().position(|key| key == &barrier) else { return };
+            let Some(at) = app.canvas.value_keys.iter().position(|key| key.matches_barrier(&barrier)) else { return };
             app.canvas.value_keys.remove(at);
             if at != 0 {
                 return;
