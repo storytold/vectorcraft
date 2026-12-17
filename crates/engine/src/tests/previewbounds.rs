@@ -678,6 +678,58 @@ fn rasterize_with_a_mask_clips_earlier_shadows_before_later_shadows() {
     assert_eq!(s.transform_bounds(&[id]).unwrap(), art.union(art + craft_geom::Vec2::new(-10.0, 0.0)));
 }
 
+/// A line from (100, 100) to (`x2`, `y2`) with a 20 pt stroke and no fill.
+fn stroked_line(s: &mut Session, x2: f64, y2: f64) -> NodeId {
+    let id = NodeId(run(s, "shape.line", json!({"x1": 100, "y1": 100, "x2": x2, "y2": y2}))["id"].as_u64().unwrap());
+    run(s, "paint.setFill", json!({"none": true}));
+    run(s, "paint.setStroke", json!({"color": "#000000"}));
+    run(s, "stroke.set", json!({"weight": 20}));
+    id
+}
+
+fn rasterize(s: &mut Session, id: NodeId, params: Value) {
+    run(s, "effect.apply", json!({"effect": "rasterize", "params": params, "ids": [id.0]}));
+}
+
+#[test]
+fn a_rasterize_mask_to_an_outline_that_fills_nothing_leaves_later_shadows_nothing_to_cast() {
+    for (x2, y2) in [(300.0, 100.0), (200.0, 200.0)] {
+        let mut s = session();
+        let id = stroked_line(&mut s, x2, y2);
+        preview(&mut s, true);
+        let stroked = s.transform_bounds(&[id]).unwrap();
+        rasterize(&mut s, id, json!({"clippingMask": true}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(0.0, 40.0, 0.0), "ids": [id.0]}));
+        // A straight line fills nothing, so the mask clears the image and the shadow casts nothing.
+        assert_eq!(s.transform_bounds(&[id]).unwrap(), stroked, "line to ({x2}, {y2})");
+    }
+}
+
+#[test]
+fn a_rasterize_mask_after_a_white_rasterize_clips_to_its_image() {
+    let mut s = session();
+    let id = stroked_line(&mut s, 300.0, 100.0);
+    rasterize(&mut s, id, json!({"addAround": 20, "useDocumentResolution": false, "resolution": 72, "background": "white"}));
+    rasterize(&mut s, id, json!({"clippingMask": true}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(0.0, 40.0, 0.0), "ids": [id.0]}));
+    preview(&mut s, true);
+    // The white image, 20 pt round the stroke, is what the mask keeps, and its shadow falls 40 pt below.
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(80.0, 70.0, 320.0, 170.0));
+}
+
+#[test]
+fn a_white_rasterize_after_an_emptied_image_covers_every_image_before_it() {
+    let mut s = session();
+    let id = stroked_line(&mut s, 300.0, 100.0);
+    rasterize(&mut s, id, json!({"clippingMask": true, "useDocumentResolution": false, "resolution": 72}));
+    rasterize(&mut s, id, json!({"addAround": 20, "useDocumentResolution": false, "resolution": 72}));
+    rasterize(&mut s, id, json!({"addAround": 10, "useDocumentResolution": false, "resolution": 72, "background": "white"}));
+    preview(&mut s, true);
+    // The transparent image adds 20 pt round the line's ends though it is empty; the white one adds 10 pt more.
+    let v = s.transform_bounds(&[id]).unwrap();
+    assert_eq!((v.x0, v.x1), (70.0, 330.0), "{v:?}");
+}
+
 #[test]
 fn a_rasterized_fill_does_not_turn_the_other_fills_page_box() {
     let mut s = session();

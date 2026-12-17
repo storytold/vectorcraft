@@ -13008,7 +13008,8 @@ fill or stroke paints, on the members of its groups that do not clip, and on a c
 Shadow adds a copy of the art moved by its X and Y Offset and grown by its Blur, an Outer Glow grows the art by its
 Blur and a Gaussian Blur by its Radius, a pixel filter by how far it paints, and Effect › Rasterize adds its image
 with Add Around Object. Create Clipping Mask clips the image and any earlier effects it contains to the art's
-outline. A later Transform effect that moves the image also moves that outline. Each Transform copy is measured
+outline, or after an earlier Rasterize with a white background, to that image. When the outline fills nothing, as a
+straight open path does, the image is empty and later shadows and glows add no reach. A later Transform effect that moves the image also moves that outline. Each Transform copy is measured
 with the effects it carries. A clipping group or layer clips the effects of its own fills and strokes as well as
 those of its members. Objects at 0% opacity retain their editing bounds, and a fill at 0% opacity adds no reach
 unless it has a pixel filter or a Rasterize with a white background. Inner Glow and Feather paint inside the

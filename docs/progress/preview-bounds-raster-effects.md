@@ -3,7 +3,9 @@ With Use Preview Bounds on, the bounding box, the Transform panel, Align, Distri
 do not clip, and on a clipping path's strokes. A Drop Shadow adds a copy of the art moved by its X and Y Offset and
 grown by its Blur, Outer Glow and Gaussian Blur grow the art by their Blur and Radius, a pixel filter grows it by how
 far it paints, and Effect › Rasterize adds its image. Create Clipping Mask clips the image and the earlier
-effects baked into it. A later Transform effect that moves the image also moves its clipping outline. Each
+effects baked into it, to the art's outline or, after an earlier Rasterize with a white background, to that image.
+When the outline fills nothing, as a straight open path does, the image is empty and later
+shadows and glows add no reach. A later Transform effect that moves the image also moves its clipping outline. Each
 Transform copy is measured with the effects it carries. A clipping group or layer clips the effects of its own
 fills and strokes, and objects at 0% opacity retain their editing bounds. A fill at 0% opacity adds no reach
 unless it has a pixel filter or a Rasterize with a white background. Inner Glow, Feather and shadows and

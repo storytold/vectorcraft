@@ -27,7 +27,8 @@
 //! and stroke, the members of unclipped groups, and the strokes of clipping paths. The measurement
 //! evaluates container appearance rows and Transform copies before measuring their effects. Rasterize with Create
 //! Clipping Mask clips the effects before it to the outline, which moves with any later Transform
-//! placement. Objects at zero opacity keep their editing bounds ([`Drawn::raster_reach`],
+//! placement, or to the image of an earlier Rasterize on white; an outline that fills nothing
+//! leaves no paint for later effects. Objects at zero opacity keep their editing bounds ([`Drawn::raster_reach`],
 //! [`spread_stack`]). [`visual_bounds`] and [`bounds_in`] measure the art without raster effects.
 //! In one object, the art of at most 4,096 symbol instances is measured with its geometry and 3D
 //! effects and trimmed strokes, and the other instances in it are measured without them.
@@ -39,7 +40,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, PathData, Rect, Shape, Vec2, union_opt};
+use craft_geom::{Affine, BezPath, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
@@ -433,41 +434,102 @@ fn needs_raster_page(fx: &[RasterFx], a: Affine, clipped: bool) -> bool {
 fn outline_bounds(g: &BezPath, a: Affine, with_page: bool) -> RasterBounds {
     let mut outline = g.clone();
     outline.apply_affine(a);
-    RasterBounds { frame: outline.bounding_box(), page: with_page.then(|| g.bounding_box()) }
+    RasterBounds { frame: outline.bounding_box(), page: with_page.then(|| g.bounding_box()), empty: !encloses_area(g) }
+}
+
+/// Whether filling `g` covers any area: some subpath has a point off the line through the others.
+/// A straight open path fills nothing.
+fn encloses_area(g: &BezPath) -> bool {
+    let mut subpath: Vec<Point> = Vec::new();
+    for el in g.elements().iter().chain([&PathEl::MoveTo(Point::ZERO)]) {
+        match *el {
+            PathEl::MoveTo(p) => {
+                if !collinear(&subpath) {
+                    return true;
+                }
+                subpath.clear();
+                subpath.push(p);
+            }
+            PathEl::LineTo(p) => subpath.push(p),
+            PathEl::QuadTo(p, q) => subpath.extend([p, q]),
+            PathEl::CurveTo(p, q, r) => subpath.extend([p, q, r]),
+            PathEl::ClosePath => {}
+        }
+    }
+    false
+}
+
+/// Whether `points` lie on one line.
+fn collinear(points: &[Point]) -> bool {
+    let Some(&o) = points.first() else { return true };
+    let far = points.iter().map(|p| *p - o).fold(Vec2::ZERO, |f, d| if d.hypot2() > f.hypot2() { d } else { f });
+    let len = far.hypot();
+    !len.is_normal() || points.iter().all(|p| far.cross(*p - o).abs() <= 1e-9 * len * len)
 }
 
 /// The paint in the measurement frame and, when Rasterize needs it, on the document's pixel grid.
+/// `empty` when nothing is painted: a Rasterize with Create Clipping Mask cut the paint to an
+/// outline that fills nothing. The boxes of empty paint still give the area a later Rasterize
+/// makes its image over.
 #[derive(Clone, Copy)]
 struct RasterBounds {
     frame: Rect,
     page: Option<Rect>,
+    empty: bool,
 }
 
 impl RasterBounds {
-    /// Both boxes together. The grid box is kept only when both have one.
+    /// Boxes of paint, not yet cut by a Rasterize.
+    fn painted(frame: Rect, page: Option<Rect>) -> Self {
+        Self { frame, page, empty: false }
+    }
+
+    /// The box of the paint in the measurement frame, `None` when nothing is painted.
+    fn reach(self) -> Option<Rect> {
+        (!self.empty).then_some(self.frame)
+    }
+
+    /// Both boxes together, or the painted one when only one paints. The grid box is kept only
+    /// when both have one.
     fn union(self, other: Self) -> Self {
-        Self { frame: self.frame.union(other.frame), page: self.page.zip(other.page).map(|(a, b)| a.union(b)) }
+        match (self.empty, other.empty) {
+            (false, true) => self,
+            (true, false) => other,
+            _ => Self { frame: self.frame.union(other.frame), page: self.page.zip(other.page).map(|(a, b)| a.union(b)), empty: self.empty },
+        }
     }
 
     /// These boxes grown by what `fx` paints past them. A Rasterize with Create Clipping Mask cuts
-    /// them to `clip`; any other Rasterize makes its image on the document's grid at `ppi`.
+    /// them to `clip`; any other Rasterize makes its image on the document's grid at `ppi`. Empty
+    /// paint stays empty through an effect that paints only where its input has pixels.
     fn spread(self, fx: &RasterFx, clip: Option<Self>, a: Affine, ppi: f64) -> Self {
+        let empty = self.empty && needs_paint(fx);
         if let RasterFx::Rasterize(z) = fx {
             if z.clipping_mask
                 && let Some(clip) = clip
             {
-                return Self { frame: self.frame.intersect(clip.frame), page: self.page.zip(clip.page).map(|(r, g)| r.intersect(g)) };
+                return Self {
+                    frame: self.frame.intersect(clip.frame),
+                    page: self.page.zip(clip.page).map(|(r, g)| r.intersect(g)),
+                    empty: self.empty || clip.empty,
+                };
             }
             let image = |r| z.at_document_ppi(ppi).image(r, 72.0 / ppi);
             let page = self.page.map(image);
-            return Self { frame: page.map_or_else(|| image(self.frame), |p| a.transform_rect_bbox(p)), page };
+            return Self { frame: page.map_or_else(|| image(self.frame), |p| a.transform_rect_bbox(p)), page, empty };
         }
-        Self { frame: spread_in(fx, self.frame, a), page: self.page.map(|p| spread_in(fx, p, Affine::IDENTITY)) }
+        Self { frame: spread_in(fx, self.frame, a), page: self.page.map(|p| spread_in(fx, p, Affine::IDENTITY)), empty }
     }
 }
 
 /// The paint of one raster stack. Rasterize can clip the incoming paint to the original outline.
 fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> RasterBounds {
+    spread_stack_and_clip(fx, r, clip, a, ppi).0
+}
+
+/// [`spread_stack`], and the outline a later Create Clipping Mask clips to: after a Rasterize on
+/// white without one, its image.
+fn spread_stack_and_clip(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> (RasterBounds, Option<RasterBounds>) {
     let fx = &*drawn_rasterize(fx);
     let changes_content =
         |fx: &RasterFx| matches!(fx, RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } | RasterFx::Pixel(_) | RasterFx::Rasterize(_));
@@ -475,12 +537,17 @@ fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a:
         let paints_around = fx.get(at + 1..).is_some_and(|rest| rest.iter().any(|fx| !changes_content(fx)));
         let split = if paints_around { Some(at + 1) } else { (at > 0).then_some(at) };
         if let Some((before, after)) = split.and_then(|split| Some((fx.get(..split)?, fx.get(split..)?))) {
-            return spread_stack(after, spread_stack(before, r, clip, a, ppi), clip, a, ppi);
+            let (inner, clip) = spread_stack_and_clip(before, r, clip, a, ppi);
+            return spread_stack_and_clip(after, inner, clip, a, ppi);
         }
     }
     let below = fx.iter().filter(|fx| fx.is_below() && reaches(fx));
-    let content = fx.iter().filter(|fx| changes_content(fx)).fold(r, |s, fx| s.spread(fx, clip, a, ppi));
-    below.fold(None, |s, fx| Some(s.unwrap_or(r).spread(fx, clip, a, ppi))).map_or(content, |b| b.union(content))
+    let (content, later_clip) = fx.iter().filter(|fx| changes_content(fx)).fold((r, clip), |(s, clip), fx| {
+        let next = s.spread(fx, clip, a, ppi);
+        let image_clips = matches!(fx, RasterFx::Rasterize(z) if z.white && !z.clipping_mask);
+        (next, if image_clips { Some(next) } else { clip })
+    });
+    (below.fold(None, |s, fx| Some(s.unwrap_or(r).spread(fx, clip, a, ppi))).map_or(content, |b| b.union(content)), later_clip)
 }
 
 /// The reach of a raster effect in the measurement frame. Rasterize is handled by
@@ -614,8 +681,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             .then(|| self.raster_content(n, Affine::IDENTITY, &mut || self.visual_bounds(n), &|c| self.visual_bounds(c), &own).flatten())
             .flatten();
         let clip = clip.map(|g| outline_bounds(&g, a, page.is_some()));
-        let painted = RasterBounds { frame, page };
-        Some(Some(spread_stack(&own.object, painted, clip, a, doc.raster_ppi()).frame))
+        let painted = RasterBounds::painted(frame, page);
+        Some(spread_stack(&own.object, painted, clip, a, doc.raster_ppi()).reach())
     }
 
     /// The paint reaching past the editing box before the object's own raster stack.
@@ -660,9 +727,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let clip = self.raster_clip(n, Some(item), fx);
             let clipped_stroke = !item.is_fill() && has_raster_clip(fx);
             let page = needs_raster_page(fx, a, clip.is_some() || clipped_stroke).then(|| self.visual_bounds(&alone)).flatten();
-            let base = RasterBounds { frame, page };
+            let base = RasterBounds::painted(frame, page);
             let clip = clip.map(|g| outline_bounds(&g, a, page.is_some())).or_else(|| clipped_stroke.then_some(base));
-            Some(spread_stack(fx, base, clip, a, ppi).frame)
+            spread_stack(fx, base, clip, a, ppi).reach()
         });
         Some(Some(items.fold(r, |acc, b| acc.union(b))))
     }
