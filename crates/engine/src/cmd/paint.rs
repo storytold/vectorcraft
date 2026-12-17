@@ -7,6 +7,7 @@ use vectorcraft_color::{BlendMode, Color, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{FillLayer, StrokeLayer};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, GraySource, Node, NodeId, NodeKind, TextRun};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
+use vectorcraft_tools::xform::{annotatable_gradient_source, gradient_source};
 
 use super::appearance::{ItemTarget, aligned_row, edit_items, edit_items_then, item_target, row_targets};
 use super::gradient::{item_paint_bounds, place_paint, place_run_paint, run_paint_mut, run_stroke_weight, unplaced};
@@ -213,7 +214,8 @@ impl Session {
     /// Selected characters take precedence when each has a solid color or None for that proxy.
     /// When the object whose fill the proxy shows is a gradient mesh with points picked
     /// ([`Session::fill_mesh_points`]), the fill is its first picked point's paint, including its
-    /// swatch link and tint.
+    /// swatch link and tint. The Gradient tool uses the same editable gradient for the proxy and
+    /// the annotator.
     pub fn proxy_paints(&self) -> (Paint, Paint) {
         let characters = self.selected_character_colors();
         let points = self.fill_mesh_points();
@@ -277,24 +279,53 @@ impl Session {
     /// stroke), or another tool works for it ([`Session::tool_paints`]): the proxy shows the color
     /// it paints with.
     /// Selected type paths read their active row of the requested kind when it applies to every target.
+    /// In the Gradient tool the proxies follow the displayed editable gradient.
     pub(crate) fn proxy_source(&self, stroke: bool) -> Option<(Cow<'_, Node>, Option<usize>)> {
         if self.tool_paints(stroke) {
             return None;
         }
         let st = self.active()?;
+        let gradient_tool = self.tool_id() == "gradient";
+        if gradient_tool && st.selection.symbol_part.as_ref().is_some_and(|part| st.doc.is_graph_design_art(part.instance)) {
+            return None;
+        }
         if let Some(part) = st.selected_symbol_part() {
             return Some((Cow::Owned(part), None));
         }
-        // Type paths selected with Direct Selection: the first one's own fill and stroke.
-        if st.selection.is_type_paths() {
-            let n = st.doc.node(*st.selection.objects.first()?)?;
-            let item = super::typepath::item(self, &json!({}), &st.selection.objects, !stroke, "paint").ok()?;
-            return super::typepath::shape_of(n).map(|n| (Cow::Owned(n), item));
+        let frames = st.selection.is_type_paths();
+        let params = json!({});
+        let frame_ids = if frames && gradient_tool { super::typepath::gradient_targets(self, &params).ok()? } else { Vec::new() };
+        let item = if frames {
+            let ids = if gradient_tool { &frame_ids } else { &st.selection.objects };
+            super::typepath::item(self, &params, ids, !stroke, "paint").ok()?
+        } else {
+            self.appearance_item()
+        };
+        if gradient_tool
+            && let Some((n, row)) = annotatable_gradient_source(&st.doc, &st.selection, stroke, item)
+                .or_else(|| gradient_source(&st.doc, &st.selection, stroke, item, false))
+        {
+            let row = n.appearance.item_of_kind(row, !stroke);
+            return Some((n, row));
+        }
+        if frames {
+            let ids = if gradient_tool { &frame_ids } else { &st.selection.objects };
+            return super::typepath::shape_of(st.doc.node(*ids.first()?)?).map(|n| (Cow::Owned(n), item));
         }
         let first = self.first_appearance_subject()?;
-        let item = self.appearance_item();
+        Self::object_proxy_source(st, first, stroke, item, gradient_tool)
+    }
+
+    fn object_proxy_source<'a>(
+        st: &'a crate::DocState,
+        first: &'a Node,
+        stroke: bool,
+        item: Option<usize>,
+        gradient_tool: bool,
+    ) -> Option<(Cow<'a, Node>, Option<usize>)> {
         // Only an active Appearance row is shown here: it is a row of the first selected object.
-        if first.appearance.item_of_kind(item, !stroke).is_some() {
+        let generated = || st.doc.is_graph_design_art(first.id) || st.selection.subjects().first().is_some_and(|id| st.doc.is_graph_design_art(*id));
+        if first.appearance.item_of_kind(item, !stroke).is_some() && (!gradient_tool || !generated()) {
             return Some((Cow::Borrowed(first), item));
         }
         // A Live Paint group without faces (or edges) shows the next selected object's paint; any other
@@ -304,11 +335,21 @@ impl Session {
         // (ItemTarget::targets), not for a locked or hidden object in it.
         let covered = st.selection_live_paint_covered(&st.selection.objects);
         for id in st.selection.objects.iter().filter(|id| !covered.contains(*id)) {
+            if gradient_tool && st.doc.is_graph_design_art(*id) {
+                continue;
+            }
             let Some(n) = st.doc.node(*id).map(|n| appearance_owner(&st.doc, n)) else { continue };
+            if gradient_tool && st.doc.is_graph_design_art(n.id) {
+                continue;
+            }
             let mut nodes = vec![];
             painted(n, true, stroke, &mut nodes);
-            if let Some(n) = nodes.first() {
-                return Some((Cow::Borrowed(*n), None));
+            let has_painted_nodes = !nodes.is_empty();
+            if let Some(n) = nodes.into_iter().find(|n| !gradient_tool || !st.doc.is_graph_design_art(n.id)) {
+                return Some((Cow::Borrowed(n), None));
+            }
+            if gradient_tool && has_painted_nodes {
+                continue;
             }
             if !is_live_paint(n) {
                 return None;
@@ -373,7 +414,6 @@ impl Session {
             }
             if stroke { n.appearance.stroke_at(item).map(|s| s.opacity) } else { n.appearance.fill_at(item).map(|f| f.opacity) }
         };
-        let subjects = st.selection.subjects();
         // The command leaves out the art of a graph design in a series, which the graph draws again
         // from the design, and a series group stands for the paths directly in it
         // (graph::paint_targets).
@@ -383,7 +423,7 @@ impl Session {
         // else the topmost one of the painted leaves of the selected objects (a group's
         // contents; for a targeted layer, its editable art, ItemTarget::targets). A row of a
         // graph design's art selected first stands for nothing (item_target_at).
-        let first = subjects.first().filter(editable).and_then(|id| self.appearance_subject(*id));
+        let first = self.first_appearance_subject().filter(|node| !super::graph::is_design_art(&st.doc, node.id));
         let active = item.filter(|i| first.and_then(|n| n.appearance.items.get(*i)).is_some_and(|it| it.is_fill() == !stroke));
         if let Some(index) = active {
             // The objects whose own stacks the command edits (appearance_targets: a selected
@@ -796,12 +836,12 @@ impl DocState {
             };
             return (differ(false), differ(true));
         }
-        // Looking the first object up builds the id cache when there is none.
-        let first =
-            self.selection.subjects().first().and_then(|id| self.doc.node(*id)).map(|node| super::appearance::selected_appearance_owner(self, node));
+        let mut subjects = item.into_iter().flat_map(|_| self.appearance_selection());
+        let first = subjects.next();
         let active = |stroke: bool| first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
         let (active_fill, active_stroke) = (active(false), active(true));
         let targeted = self.selection.target.is_some();
+        let owners: std::collections::HashSet<_> = first.into_iter().chain(subjects).map(|node| node.id).collect();
         let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
         // The faces and edges of the selected Live Paint groups (or of those inside selected groups): selected as well,
         // they count with their group's.
@@ -812,7 +852,10 @@ impl DocState {
             #[cfg(test)]
             tests::note_gathered();
             if !targeted && (active_fill.is_some() || active_stroke.is_some()) {
-                selected.push(n);
+                let owner = super::appearance::selected_appearance_owner(self, n);
+                if owners.contains(&owner.id) {
+                    selected.push(owner);
+                }
             }
             if covered.contains(&n.id) {
                 continue;

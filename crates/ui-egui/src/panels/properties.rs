@@ -272,20 +272,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
         });
     });
     if n_sel > 1 {
-        section(tl!("Pathfinder")).show(ui, |ui, _| {
-            Row::new().show(ui, |ui, _| {
-                for (icon, op) in [
-                    ("squares-unite", "unite"),
-                    ("squares-subtract", "minusFront"),
-                    ("squares-intersect", "intersect"),
-                    ("squares-exclude", "exclude"),
-                ] {
-                    let name = super::pathfinder::operation_name(op).unwrap_or(op);
-                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(name).show(ui);
-                }
-                more_options(ui, "pathfinder", tl!("More Pathfinder options"));
-            });
-        });
+        pathfinder_section(app, ui);
     }
     if anchors != crate::chrome::AnchorControls::None {
         section(tl!("Anchor Point")).show(ui, |ui, _| crate::chrome::anchor_buttons(app, ui, anchors));
@@ -299,11 +286,24 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     });
 }
 
+/// The Pathfinder section, shown for two or more selected objects. Its Shape Mode buttons are the
+/// Pathfinder panel's: Alt read from the click, the Compound Shapes setting and selected
+/// compound-shape members work here too, and the buttons show the selected members' mode (#6333).
+pub(crate) fn pathfinder_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    section(tl!("Pathfinder")).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            super::pathfinder::shape_mode_buttons(app, ui, ["squares-unite", "squares-subtract", "squares-intersect", "squares-exclude"]);
+            more_options(ui, "pathfinder", tl!("More Pathfinder options"));
+        });
+    });
+}
+
 fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
     let rtl = app.ui_direction().is_rtl();
+    let mut unite = None;
     Row::new().wrap(true).show(ui, |ui, _| {
         if let Some(images) = &images {
             for action in images.shown(app) {
@@ -313,10 +313,16 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         for (i, action) in actions.iter().enumerate() {
-            quick_actions::button(ui, action, (i, actions.len()), rtl);
+            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl));
         }
-        quick_actions::more_button(app, ui, &actions);
+        unite = unite.or(quick_actions::more_button(app, ui, &actions));
     });
+    // Unite is the Pathfinder panel's Shape Mode: Alt, read from the click, and the Compound Shapes setting make a
+    // compound shape, and selected compound-shape members take the mode (#6333).
+    if let Some(alt) = unite {
+        let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+        super::pathfinder::shape_mode(app, "unite", vectorcraft_doc::ShapeMode::Add, members, alt);
+    }
 }
 
 /// What the Quick Actions are listed from: the menus' state ([`crate::menus::model::state_key`]), which
@@ -393,7 +399,7 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     let mut add = |on: bool, label: &'static str, command: &'static str| actions.push((QuickAction { label, command }, on));
     add(n_sel > 1, tl!("Group"), "object.group");
     add(n_sel > 1, tl!("Make Clipping Mask"), "object.clippingMask.make");
-    add(n_sel > 1 && all_vector, tl!("Unite"), "object.pathfinder.unite");
+    add(n_sel > 1 && all_vector, tl!("Unite"), quick_actions::UNITE);
     add(merge_live_paint, tl!("Merge Live Paint"), "livePaint.merge");
     add(blend_options, tl!("Blend Options"), "ui.blendOptions");
     add(repeat_options, tl!("Repeat Options"), "object.repeat.options");
