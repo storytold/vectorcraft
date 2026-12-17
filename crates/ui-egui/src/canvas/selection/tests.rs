@@ -259,7 +259,7 @@ fn a_clip_group_over_a_huge_path_shows_its_clipping_path() {
     let square = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap());
     app.run("select.set", json!({"ids": [huge.0, square.0]})).unwrap();
     let group = id_of(&app.run("object.clippingMask.make", json!({})).unwrap());
-    app.select_tool("selection");
+    app.select_tool("directSelection");
     app.run("select.set", json!({"ids": [group.0]})).unwrap();
     assert_eq!(seen(&app)[0].1, vec![craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)], "the square's outline, not the bounds of the huge art");
     assert_eq!(shown_paths(&marks(&app)).iter().map(|p| p.anchor_count()).sum::<usize>(), 4, "and its four anchors");
@@ -281,6 +281,7 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(200))})).unwrap();
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
+    app.select_tool("directSelection");
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
 }
 
@@ -435,6 +436,7 @@ fn the_overlay_limit_counts_crossing_lines_only_where_they_are_drawn() {
 fn a_selected_group_leaves_its_hidden_members_unmarked() {
     let png = red_png("selection-hidden");
     let mut app = blank();
+    app.select_tool("directSelection");
     let left = id_of(&app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
     let right = id_of(&app.run("shape.rectangle", json!({"x": 330, "y": 230, "width": 20, "height": 20})).unwrap());
     let hidden = id_of(&app.run("shape.rectangle", json!({"x": 120, "y": 100, "width": 40, "height": 40})).unwrap());
@@ -470,6 +472,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
 #[test]
 fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
     let mut app = blank();
+    app.select_tool("directSelection");
     let path = id_of(&app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
     let guide = id_of(&app.run("shape.rectangle", json!({"x": 200, "y": 150, "width": 40, "height": 40})).unwrap());
     app.run("select.set", json!({"ids": [guide.0]})).unwrap();
@@ -620,10 +623,45 @@ fn the_anchors_of_a_container_selected_whole_draw_selected() {
     assert!(shown.paths.is_empty() && all_selected(&shown.selection) == 0, "no member's handles show");
 }
 
-/// The Selection tool shows a path selected whole with every anchor selected and no direction handles; Direct
-/// Selection shows the same path's handles, and a partial selection's anchors keep theirs under either tool.
 #[test]
-fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
+fn selection_keeps_the_box_and_outline_without_a_groups_passive_anchors() {
+    let mut app = blank();
+    let mut ids = Vec::new();
+    for i in 0..24 {
+        let shape = app.run(
+            "shape.rectangle",
+            json!({"x": 20 + (i % 8) * 40, "y": 20 + (i / 8) * 40, "width": 20, "height": 20}),
+        ).unwrap();
+        ids.push(id_of(&shape).0);
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let group = id_of(&app.run("object.group", json!({})).unwrap());
+    app.run("select.set", json!({"ids": [group.0]})).unwrap();
+    app.select_tool("selection");
+    let outlined = seen(&app);
+    assert!(!outlined.is_empty(), "the group is outlined");
+    assert!(super::super::widgets::bounding_box(&mut app, "selection").is_some(), "the box remains visible");
+    assert!(shown_paths(&marks(&app)).is_empty(), "no passive squares on the group members");
+
+    app.select_tool("directSelection");
+    assert_eq!(seen(&app), outlined, "both tools outline the same group");
+    assert_eq!(all_selected(&marks(&app).plain_selection), 96, "Direct Selection retains the members' anchors");
+
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    app.canvas.selection_marks = None;
+    app.ui.view.edges = false;
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert!(app.canvas.selection_marks.is_none(), "Hide Edges suppresses the selection marks");
+    app.ui.view.edges = true;
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert!(app.canvas.selection_marks.is_some(), "the selection marks return with edges");
+}
+
+/// Selection omits passive anchors on a whole path. Direct Selection shows its anchors and handles,
+/// and an explicit partial selection keeps its handles under either tool.
+#[test]
+fn selection_omits_whole_path_anchors_but_keeps_explicit_anchors() {
     let (mut app, curve) = scene();
     let count = {
         let NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(curve).unwrap().kind else { panic!("a path") };
@@ -633,8 +671,8 @@ fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     let shown = marks(&app);
     assert!(shown.paths.is_empty(), "no path of the Selection tool's marks shows handles");
-    assert_eq!(shown.plain.iter().map(|p| p.key).collect::<Vec<_>>(), vec![curve.0]);
-    assert_eq!(all_selected(&shown.plain_selection), count, "every anchor draws selected");
+    assert!(shown.plain.is_empty(), "the whole path has no passive anchor squares");
+    assert_eq!(all_selected(&shown.plain_selection), 0);
 
     app.select_tool("directSelection");
     let direct = marks(&app);
@@ -648,8 +686,7 @@ fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
     assert_eq!(partial.selection.anchors, vec![KnotRef::new(0, 2)]);
 }
 
-/// A lone anchor selected whole under the Selection tool is drawn with its handles retracted, since the overlay shows
-/// handles while one anchor is selected.
+/// Other object-moving tools retain the existing lone-anchor rendering behavior.
 #[test]
 fn a_lone_anchor_selected_whole_shows_no_handles() {
     let mut app = blank();
@@ -657,7 +694,7 @@ fn a_lone_anchor_selected_whole_shows_no_handles() {
     app.run("path.setHandle", json!({"id": point.0, "anchor": 0, "which": "out", "x": 60, "y": 10, "independent": true})).unwrap();
     let NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(point).unwrap().kind else { panic!("a path") };
     assert_eq!((path.anchor_count(), path.subpaths[0].anchors[0].h_out), (1, Point::new(60.0, 10.0)), "one anchor with a handle");
-    app.select_tool("selection");
+    app.select_tool("groupSelection");
     app.run("select.set", json!({"ids": [point.0]})).unwrap();
     let shown = marks(&app);
     assert_eq!(all_selected(&shown.plain_selection), 1);
@@ -1343,7 +1380,7 @@ fn anchors_are_smaller_under_the_selection_tool_than_under_the_tools_that_edit_t
     let (mut app, _) = scene();
     let mut size_under = |tool: &str| {
         app.select_tool(tool);
-        assert!(!shown_paths(&marks(&app)).is_empty(), "{tool} shows the selection's anchors");
+        assert_eq!(shown_paths(&marks(&app)).is_empty(), tool == "selection", "{tool}'s passive anchors");
         marks(&app).options.anchor_size.unwrap()
     };
     let (selection, group, direct, pen) = (size_under("selection"), size_under("groupSelection"), size_under("directSelection"), size_under("pen"));
@@ -1376,6 +1413,7 @@ fn the_outline_revision_follows_what_is_drawn() {
 #[test]
 fn an_empty_selection_has_no_marks() {
     let (mut app, _) = scene();
+    app.select_tool("directSelection");
     assert!(!seen(&app).is_empty() && !shown_paths(&marks(&app)).is_empty());
     app.run("select.none", json!({})).unwrap();
     assert!(seen(&app).is_empty() && shown_paths(&marks(&app)).is_empty());
@@ -1527,7 +1565,7 @@ fn canvas_app() -> (VectorcraftApp, NodeId) {
 }
 
 // Apart from halos measured from each mark's outer edge, anchor marks paint the shapes `BezierOverlay` paints:
-// under Selection, Direct Selection with a partial selection, a selected segment and Curvature, with handles shown
+// under Group Selection, Direct Selection with a partial selection, a selected segment and Curvature, with handles shown
 // for one or every selected anchor, and the Path Options color and thickness on paths without a color.
 #[test]
 fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
@@ -1591,8 +1629,8 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
         assert_eq!(remaining.len(), extra_marks, "{case}: unexpected extra selection marks");
     };
     let same = |_: &mut Anchors| {};
-    app.select_tool("selection");
-    compare(&mut app, "the Selection tool", 0, &same);
+    app.select_tool("groupSelection");
+    compare(&mut app, "the Group Selection tool", 0, &same);
     // The overlay at the pinned craft-libs draws every handle end at the theme's small handle end and fills it white
     // under every handle style, where the marks size the ends with the anchors and fill Solid and Large ends with the
     // path's color (`handle_ends_follow_the_anchor_size_and_the_handle_style`). So the two are compared with Hollow
@@ -2080,7 +2118,7 @@ fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
 #[test]
 fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it() {
     let (mut app, curve) = canvas_app();
-    app.select_tool("selection");
+    app.select_tool("groupSelection");
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     let ctx = crate::testing::ui_context();
     let frames = |app: &mut VectorcraftApp, n: usize| {
@@ -2150,7 +2188,7 @@ fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it()
 #[test]
 fn a_drag_at_an_uneven_zoom_moves_the_anchor_marks_mesh_without_tessellating_it() {
     let (mut app, curve) = canvas_app();
-    app.select_tool("selection");
+    app.select_tool("groupSelection");
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     let ctx = crate::testing::ui_context();
     let frames = |app: &mut VectorcraftApp, n: usize| {

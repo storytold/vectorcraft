@@ -281,8 +281,9 @@ fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> E
 /// the chosen anchors are, and a selected segment hollows the others. Direction handles show for a partial selection's
 /// anchors, for a selected segment, and for a path selected whole when `tool` drags handles
 /// ([`vectorcraft_tools::catalog::edits_anchors`]); every other path goes to [`Anchors::plain`], whose anchors show
-/// without handles. `tool_points` is whether the tool draws its own points (the Curvature tool while it draws), which
-/// leaves nothing here. `tool` is the tool whose marks show ([`super::shown_tool`]). Nothing when the selection has
+/// without handles. Selection omits passive anchors on whole paths. `tool_points` is whether the tool draws its own points
+/// (the Curvature tool while it draws), which leaves nothing here. `tool` is the tool whose marks show
+/// ([`super::shown_tool`]). Nothing when the selection has
 /// too many points to mark ([`too_many_to_mark`]), and nothing during Halftone Preview.
 pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> Anchors {
     let curvature = tool == "curvature";
@@ -328,6 +329,11 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             // The handles the tools drag ([`vectorcraft_tools::direct`]'s `handle_anchors`): a partial selection's, a
             // selected segment's, and those of a path selected itself under a tool that edits anchors.
             if partial.is_none() && segments.is_none() && !(drags_handles && c.id == *id) {
+                // Selection moves whole objects. Their outlines and bounding box remain visible
+                // without the passive anchor squares, including paths inside selected groups.
+                if tool == "selection" {
+                    return;
+                }
                 out.plain.push(edit_path(c.id.0, path, color));
                 plain.push((c.id.0, path.anchors().map(|(si, ai, _)| KnotRef::new(si, ai)).collect()));
                 return;
