@@ -5873,8 +5873,8 @@ fn plain(app: &VectorcraftApp, id: u64) -> String {
     }
 }
 
-/// While the Type tool edits text, a click in the text and an arrow key, which move the caret without an edit, build
-/// the menus' states again: the type rows read the caret's range.
+/// While the Type tool edits text, a click in the text, its press alone and an arrow key, which move the caret without
+/// an edit, build the menus' states again: the type rows read the caret's range.
 #[test]
 fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
     use egui::Event;
@@ -5900,6 +5900,9 @@ fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
     let revision = app.session.active().map(|d| d.revision);
     assert!(rebuilds(&mut app, click()) > 0, "a click in the text");
     assert_eq!(app.session.active().map(|d| d.revision), revision, "the click changes no revision");
+    // The press moves the caret before the release comes.
+    assert!(rebuilds(&mut app, vec![vec![Event::PointerMoved(at), button(true)]]) > 0, "a press in the text");
+    rebuilds(&mut app, vec![vec![button(false)]]);
     assert!(rebuilds(&mut app, vec![vec![left(true)], vec![left(false)]]) > 0, "an arrow key in the text");
     assert_eq!(plain(&app, id), "abc", "neither edits the text");
     assert!(app.session.tool_wants_text(), "editing goes on");

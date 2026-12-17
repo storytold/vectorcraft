@@ -938,14 +938,28 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     }
     // A press on the canvas, and a key while the canvas or nothing has the focus, change what the menus show only through
     // the document, the tool or a command, which the menus' state key reads, so the key leaves them out
-    // (`menus::model::last_press`).
-    let presses: Vec<egui::Pos2> =
-        ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerButton { pos, .. } = e { Some(*pos) } else { None }).collect());
-    if !presses.is_empty() && presses.iter().all(|&at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())) {
-        app.canvas.pressed_at = Some(ui.input(|i| i.time));
+    // (`menus::model::last_press`). While the tool edits text, a press on the canvas moves the caret, so the key counts it.
+    let input_pass = crate::menus::model::input_pass(ui.ctx());
+    let presses = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::PointerButton { pos, button, pressed, .. } => Some((*pos, *button, *pressed)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    let on_canvas = |at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+    if !presses.is_empty() && presses.iter().all(|&(at, _, _)| on_canvas(at)) {
+        app.canvas.pressed_at = Some(input_pass);
+    }
+    let canvas_presses =
+        presses.iter().filter(|&&(at, _, pressed)| pressed && on_canvas(at)).fold(0_u8, |mask, &(_, button, _)| mask | (1_u8 << (button as usize)));
+    if canvas_presses != 0 {
+        app.canvas.pointer_presses_at = Some((input_pass, canvas_presses));
     }
     if ui.ctx().memory(|m| m.focused()).is_none_or(|id| id == pass.id) {
-        app.canvas.keys_at = Some(ui.input(|i| i.time));
+        app.canvas.keys_at = Some(input_pass);
     }
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();

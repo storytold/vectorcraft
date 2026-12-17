@@ -9,6 +9,7 @@ use serde_json::Value;
 use vectorcraft_doc::NodeId;
 
 use super::{canvas, render_worker};
+use crate::menus::model::InputPass;
 
 /// What the active tool last heard of the pointer resting or moving over the canvas.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -222,12 +223,15 @@ pub struct CanvasCache {
     /// The open document uid and selection when a selection tool's press landed: its release makes the artboard of a
     /// new selection in that same document the active one (`tool_adapter::released_with`, #10842).
     pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
-    /// The input time of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
+    /// The identity of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
     /// the menus' state key leaves such a press out (`menus::model::last_press`).
-    pub pressed_at: Option<f64>,
-    /// The input time of the last pass in which the canvas or nothing had the focus, so that the canvas or the app's
+    pub(crate) pressed_at: Option<InputPass>,
+    /// The identity and button mask of the last pass with presses on an unobstructed canvas. The menus use the mask
+    /// to track presses away from the canvas and count canvas presses during text editing (`menus::model::last_press`).
+    pub(crate) pointer_presses_at: Option<(InputPass, u8)>,
+    /// The identity of the last pass in which the canvas or nothing had the focus, so that the canvas or the app's
     /// shortcuts took its keys: the menus' state key leaves those keys out (`menus::model::last_press`).
-    pub keys_at: Option<f64>,
+    pub(crate) keys_at: Option<InputPass>,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
     /// next reading; `None` before the first pass.
     pub host_caps_lock: Option<bool>,
