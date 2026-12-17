@@ -912,13 +912,11 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
         return false;
     }
     let raster = raster_fx(n);
-    if !matches!(n.kind, NodeKind::Path { .. })
-        || effects::needs_bake(n)
-        || splits_items(n)
-        || !matches!(&raster[..], [fx] if !matches!(fx, RasterFx::Rasterize(_)))
-    {
+    if !matches!(n.kind, NodeKind::Path { .. }) || effects::needs_bake(n) || splits_items(n) || raster.len() != 1 || n.extras().mask.is_some() {
         return true;
     }
+    // The artwork bounds already cover Rasterize on its own grid. The fallback image
+    // also includes padding from Document Raster Effects Settings.
     let art = effect_art(n, below_only(n), false);
     effect_region(doc, &art, image_scale(doc, n)).is_none_or(|(region, _)| over(region))
 }

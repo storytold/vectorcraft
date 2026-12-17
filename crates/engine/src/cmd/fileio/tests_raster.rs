@@ -546,6 +546,70 @@ fn eps_save_and_export_report_a_rasterize_band_fallback_once() {
     }
 }
 
+/// SVG export reports a Rasterize band fallback only on the artboard that contains the image.
+#[test]
+fn svg_export_reports_a_rasterize_band_fallback_only_on_its_artboard() {
+    let mut s = session(1100.0, 80.0, 2);
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": second.x0 + 30.0, "y": second.y0 + 30.0, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    for (board, expected) in [(0, 0), (1, 1)] {
+        let out = s.execute("document.export", &json!({"format": "svg", "artboard": board})).unwrap();
+        let fallbacks = out["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it")))
+            .count();
+        assert_eq!(fallbacks, expected, "artboard {board} returned warnings {}", out["warnings"]);
+    }
+}
+
+/// SVG export reports a Rasterize band fallback when the image's raster-effects padding reaches
+/// the artboard from art outside it.
+#[test]
+fn svg_export_reports_a_rasterize_band_fallback_when_padding_reaches_the_artboard() {
+    let mut s = session(100.0, 80.0, 1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    s.execute("document.rasterEffectsSettings", &json!({"background": "white", "clippingMask": false, "addAround": 4})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": board.x1 + 3.0, "y": board.y0 + 30.0, "width": 1000, "height": 1})).unwrap();
+    // The 2400 ppi image exceeds the band width limit, and the fallback image's white padding reaches the artboard.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let out = s.execute("document.export", &json!({"format": "svg", "artboard": 0})).unwrap();
+    let svg = String::from_utf8(b64(&out)).unwrap();
+    assert!(svg.contains("<image"), "the SVG includes the padded raster image");
+    assert!(
+        out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))),
+        "warnings: {}",
+        out["warnings"]
+    );
+}
+
+/// SVG Tiny export reports a Rasterize band fallback in a group it bakes with an opacity mask.
+#[test]
+fn svg_tiny_export_reports_a_rasterize_band_fallback_in_a_baked_group_with_a_mask() {
+    let mut s = rasterize_with_incomplete_mask();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 0.1}})).unwrap();
+
+    let out = s.execute("document.export", &json!({"format": "svg", "profile": "tiny12", "artboard": 0})).unwrap();
+    let svg = String::from_utf8(b64(&out)).unwrap();
+    assert!(svg.contains("<image"), "the SVG includes the baked group image");
+    assert!(
+        out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))),
+        "warnings: {}",
+        out["warnings"]
+    );
+}
+
 /// A legacy `.ai` save flattens an image masked by a large transparent Bitmap Rasterize on the
 /// effect's own pixels: the 40% black art shows nothing and the opaque art stays black.
 #[test]

@@ -95,7 +95,7 @@ fn holds(outer: Rect, inner: Rect) -> bool {
 impl Renderer {
     /// Marks a band for rejection when an effect's reduced grid can vary between bands.
     /// The frame-resolution retry stays out of caches because a smaller crop can fit the budget.
-    fn rejects_reduced_band_effect(&mut self, scale: f64) -> bool {
+    pub(super) fn rejects_reduced_band_effect(&mut self, scale: f64) -> bool {
         if scale < 1.0 && self.rasterize_band.is_some() && !self.rasterize_band_fixed_grid {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::WorkDenied);

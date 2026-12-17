@@ -222,6 +222,21 @@ pub(super) fn art_over(doc: &Document, rect: craft_geom::Rect, renderer: &mut ve
     art_over_regions(doc, &[rect], renderer, ArtboardCrop::Artwork)
 }
 
+/// The source artwork over any of the selected SVG artboards.
+pub(super) fn art_over_any(doc: &Document, regions: &[craft_geom::Rect]) -> Document {
+    art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Artwork)
+}
+
+/// The source artwork whose prepared raster effects can reach any selected region.
+/// An empty region list includes the whole document.
+pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
+    if regions.is_empty() {
+        return Cow::Borrowed(doc);
+    }
+    let crop = ArtboardCrop::BeforeRasterEffects { raster_symbols: crate::cmd::rasterfx::has_raster_symbols(doc) };
+    Cow::Owned(art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop))
+}
+
 /// The source for a cropped export's preparation. When trimming can report a fallback, avoid
 /// preparing objects outside its output regions. An empty region list means the whole document.
 pub(super) fn trim_export_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
@@ -244,12 +259,7 @@ fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_rast
     if regions.is_empty() || !trims_inner_lobes() {
         return Cow::Borrowed(doc);
     }
-    let crop = if prepare_raster_effects {
-        ArtboardCrop::BeforeRasterEffects { raster_symbols: crate::cmd::rasterfx::has_raster_symbols(doc) }
-    } else {
-        ArtboardCrop::Artwork
-    };
-    Cow::Owned(art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop))
+    if prepare_raster_effects { raster_art_over_any(doc, regions) } else { Cow::Owned(art_over_any(doc, regions)) }
 }
 
 /// Keep artwork that reaches any requested export region.

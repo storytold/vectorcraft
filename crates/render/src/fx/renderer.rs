@@ -14,6 +14,11 @@ use super::{
     blend_mode, effects, fill_rule, peniko,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SHADOW_PIXEL_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
+}
+
 /// The cache slots of placement `k` of a path's Rasterize image ([`Renderer::draw_staged`]) start
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
 const PLACEMENT_SLOT_SHIFT: u32 = 20;
@@ -149,7 +154,11 @@ impl Renderer {
                 };
                 // A glow too large for the budget is made coarser, where its blur hides the coarser grid: the filter
                 // layer the caller falls back to can't make its silhouette solid.
-                let full = region(whole, matches!(fx, RasterFx::OuterGlow { .. }), 4.0e6).filter(|_| over.is_none());
+                #[cfg(test)]
+                let budget = SHADOW_PIXEL_BUDGET.get();
+                #[cfg(not(test))]
+                let budget = PIXEL_BUDGET;
+                let full = region(whole, matches!(fx, RasterFx::OuterGlow { .. }), 4.0e6_f64.min(budget)).filter(|_| over.is_none());
                 // Else it is cropped to what can show in the view, within the budget of the filter
                 // layer it would otherwise be drawn through, and made coarser in the same way. Made
                 // again at this zoom and rotation (after a pan), it covers a margin around the view
@@ -159,13 +168,18 @@ impl Renderer {
                     None => {
                         let m = spread + around / f.px;
                         let again = self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
-                        let e = if again { pan_margin((screen.width(), screen.height()), m, PIXEL_BUDGET, 8192.0) } else { 0.0 };
+                        let e = if again { pan_margin((screen.width(), screen.height()), m, budget, 8192.0) } else { 0.0 };
                         let room = over.map_or(screen.inflate(e, e), |o| screen.inflate(e, e).intersect(o));
                         let r = whole.intersect(room.inflate(m, m));
                         if r.width() <= 0.0 || r.height() <= 0.0 {
                             return None;
                         }
-                        (region(r, true, PIXEL_BUDGET)?, Some(room))
+                        let (x0, y0, w, h, scale) = region(r, true, budget)?;
+                        // The padded crop can fit at a different scale in another band.
+                        if self.rejects_reduced_band_effect(1.0 / scale) {
+                            return None;
+                        }
+                        ((x0, y0, w, h, scale), Some(room))
                     }
                 };
                 // During a drag, a larger shadow on a multithreaded context is filtered within the
@@ -1195,6 +1209,9 @@ impl Renderer {
                 let view = (screen, around, over);
                 content.cache.and_then(|slot| self.shadow_raster(f, content.node, slot + i, fx, stacked, owner.as_ref(), view, &mut art))
             };
+            if matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected | crate::RasterizeBand::WorkDenied)) {
+                return;
+            }
             stacked = match fx {
                 RasterFx::DropShadow { dx, dy, blur, .. } => stacked.union((stacked + Vec2::new(*dx, *dy)).inflate(blur * 1.5, blur * 1.5)),
                 _ => stacked.inflate(fx.outset(stacked), fx.outset(stacked)),

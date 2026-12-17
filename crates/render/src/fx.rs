@@ -85,7 +85,6 @@ pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
 pub(crate) use pixels::paint_names;
 pub(crate) use predicates::{has_fx, has_object_fx};
-pub use raster::rasterize_band_fallbacks;
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 pub(crate) use raster::{
@@ -94,6 +93,7 @@ pub(crate) use raster::{
 };
 #[cfg(test)]
 pub(crate) use raster::{RASTERIZE_BUDGET, RASTERIZED};
+pub use raster::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::silhouettes;

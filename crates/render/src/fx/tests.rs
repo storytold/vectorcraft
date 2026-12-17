@@ -2537,6 +2537,39 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
     });
 }
 
+/// The full band's padded shadow needs a reduced grid. The shorter band fits the shadow's crop
+/// at full resolution, so Rasterize draws the image at frame resolution.
+#[test]
+fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    use vectorcraft_doc::color::BlendMode;
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let child = Content { cache: Some(0), ..content };
+        let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
+        let shadow =
+            [RasterFx::DropShadow { mode: BlendMode::Normal, opacity: 1.0, dx: 0.0, dy: 0.0, blur: 4.0, color: Color::BLACK, darkness: None }];
+        let before = crate::rasterize_band_fallbacks();
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let budget = RASTERIZE_BUDGET.replace(480.0);
+        let shadow_budget = SHADOW_PIXEL_BUDGET.replace(2000.0);
+        Renderer::new().pixel_content(&mut f.offscreen_context(12, 12), f, &content, &outer, &mut |r, ctx, f| {
+            r.raster_fx(ctx, f, &child, &shadow, false, &mut |_, _, _| {});
+        });
+        SHADOW_PIXEL_BUDGET.set(shadow_budget);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(crate::rasterize_band_fallbacks() - before, 1);
+        assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1);
+    });
+}
+
 /// A whole-object pixel effect reduced below full resolution samples the same grid in every band,
 /// so the image keeps its bands.
 #[test]
@@ -3212,11 +3245,11 @@ fn cmyk_black_coverage_starts_with_the_same_rasterize_band_allowance_as_the_ink_
     assert_eq!(r.band_extra_symbol_nodes, MAX_SYMBOL_NODES, "the repeated symbol draw spends the last node of the coverage pass's extra allowance");
 }
 
-/// A symbol confined to the first band uses the allowance before a symbol spanning both bands,
-/// just as it does when Rasterize draws the whole image at once.
+/// A top symbol uses the last node in the frame's allowance. When the spanning symbol is denied
+/// during banding, the frame-resolution retry admits the same top symbol.
 #[test]
-fn a_rasterize_image_drawn_in_bands_admits_the_same_symbols_as_the_whole_image() {
-    use super::raster::RASTERIZED;
+fn a_rasterize_image_with_denied_bands_admits_the_same_symbols_as_the_whole_image() {
+    use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
     use crate::renderer::SYMBOL_START;
     use vectorcraft_doc::{MAX_SYMBOL_NODES, NodeKind, Symbol};
 
@@ -3237,13 +3270,16 @@ fn a_rasterize_image_drawn_in_bands_admits_the_same_symbols_as_the_whole_image()
 
         let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
         let before = RASTERIZED.get();
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let band_fallbacks = crate::rasterize_band_fallbacks();
         let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
         let got = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
         SYMBOL_START.set(start);
 
-        let draws = RASTERIZED.get() - before;
-        assert!(draws > 0, "Rasterize draws on its own grid at {resolution} ppi");
-        assert_eq!(draws > 1, banded, "{draws} image draws at {resolution} ppi");
+        let retries = u64::from(banded);
+        assert_eq!(RASTERIZED.get() - before, 1 + retries, "one image draw and any retry at {resolution} ppi");
+        assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, retries, "frame-resolution draws at {resolution} ppi");
+        assert_eq!(crate::rasterize_band_fallbacks() - band_fallbacks, retries, "band fallbacks at {resolution} ppi");
         assert_eq!(got.pixel(10, 10), [0, 0, 0, 255], "the top symbol draws at {resolution} ppi");
         for y in [10, 90] {
             assert_eq!(got.pixel(50, y), [0; 4], "the spanning symbol is absent at row {y} at {resolution} ppi");

@@ -239,22 +239,50 @@ fn encode_flattening(
     let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let overflow = crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, regions.as_deref());
-    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback, without_lobe_fallback};
+    use crate::cmd::rasterfx::rasterize_band_warning;
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
+    use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 
     // Render effects SVG cannot represent faithfully, including source-model Darkness shadows.
     let filters = opts.profile != vectorcraft_svg::Profile::Tiny12;
     let flatten = |source: &Document| {
         if links { crate::cmd::rasterfx::flatten_svg_link_effects(source, filters) } else { (flatten(source, filters), None) }
     };
-    // Preparation attaches fallbacks to the artwork or image pixels it produced.
-    // Check any remaining preparation warning against the selected source art.
-    let ((flat, previews), fallback) = without_lobe_fallback(|| with_lobe_fallback(|| flatten(doc)));
+    // Preparation can report a fallback anywhere in the document. Keep its counts local
+    // and check its warnings against the source art that the SVG writes.
+    let prepare = |source: &Document| {
+        without_rasterize_band_fallbacks(|| {
+            let before = rasterize_band_fallbacks();
+            let (prepared, outline) = with_lobe_fallback(|| flatten(source));
+            (prepared, outline, rasterize_band_warning(before))
+        })
+    };
+    let ((flat, previews), outline, band) = without_lobe_fallback(|| prepare(doc));
     let mut enc = Encoded { warnings, ..Encoded::default() };
-    if fallback {
-        let artwork = without_lobe_fallback(|| warning_art(doc, regions.as_deref().unwrap_or_default(), &opts));
-        if with_lobe_fallback(|| flatten(&artwork)).1 {
+    if outline {
+        let (_, written_outline, _) = without_lobe_fallback(|| {
+            let artwork = warning_art(doc, regions.as_deref().unwrap_or_default(), &opts);
+            prepare(&artwork)
+        });
+        if written_outline {
+            note_lobe_fallback();
             enc.warnings.push(STROKE_OUTLINE_LOBES.into());
         }
+    }
+    if band.is_some() {
+        let regions = regions.as_deref().unwrap_or_default();
+        let written_band = if regions.is_empty() {
+            band
+        } else {
+            // Raster preparation uses sources whose image padding reaches the artboard and keeps
+            // the opacity masks and other inputs that contribute to the baked pixels.
+            let (_, _, written_band) = without_lobe_fallback(|| {
+                let artwork = super::export::raster_art_over_any(doc, regions);
+                prepare(&artwork)
+            });
+            written_band
+        };
+        enc.warnings.extend(written_band.map(str::to_owned));
     }
     let doc = flat.as_ref().unwrap_or(doc);
     // One renderer measures the art over every artboard: each 3D solid is built once.
@@ -438,8 +466,8 @@ fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
 fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Document {
     use std::sync::Arc;
 
-    let over = super::export::trim_export_source(doc, regions);
-    let mut artwork = over.with_placed_art().into_owned();
+    let over = (!regions.is_empty()).then(|| super::export::art_over_any(doc, regions));
+    let mut artwork = over.as_ref().unwrap_or(doc).with_placed_art().into_owned();
     let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
     let written = crate::cmd::links::svg_written_art(&artwork, opts.hidden_layers, tiny);
     artwork.layers = written.nodes.into_iter().map(Arc::new).collect();

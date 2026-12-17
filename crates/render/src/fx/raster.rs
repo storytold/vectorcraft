@@ -90,6 +90,18 @@ pub fn rasterize_band_fallbacks() -> u64 {
     RASTERIZE_BAND_FALLBACKS.get()
 }
 
+/// Lets `draw` read its fallback count without contributing to the enclosing draw's count.
+pub fn without_rasterize_band_fallbacks<R>(draw: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore_rasterize_band_fallbacks(self.0);
+        }
+    }
+    let _restore = Restore(rasterize_band_fallbacks());
+    draw()
+}
+
 pub(crate) fn add_rasterize_band_fallbacks(count: u64) {
     RASTERIZE_BAND_FALLBACKS.set(rasterize_band_fallbacks().wrapping_add(count));
 }
