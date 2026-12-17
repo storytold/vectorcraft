@@ -538,6 +538,7 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_center(id, effect, params)?;
     check_effect_halftone_style(id, effect, params)?;
     check_effect_halftone_screening(id, effect, params)?;
+    check_effect_halftone_inks(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
 }
 
@@ -561,6 +562,16 @@ pub(crate) fn check_effect_halftone_screening(id: &str, effect: &str, params: &V
         return Ok(());
     }
     super::halftone::screening_param(id, params).map(|_| ())
+}
+
+/// Validates Vector Halftone's ink angles and visibility ([`super::halftone::inks_param`]).
+/// CMYK screens require at least one visible ink. `effect.setParams` also checks each edited
+/// effect's resulting mode and ink visibility.
+pub(crate) fn check_effect_halftone_inks(id: &str, effect: &str, params: &Value) -> Result<()> {
+    if effect != vectorcraft_render::effects::addons::halftone::HALFTONE {
+        return Ok(());
+    }
+    super::halftone::inks_param(id, params).map(|_| ())
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given

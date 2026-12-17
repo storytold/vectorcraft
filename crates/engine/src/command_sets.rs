@@ -151,6 +151,7 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
     "document.exportFontSpecimen",
+    "document.exportFontCollection",
     "script.run",
     "command.batch",
     "document.find",
