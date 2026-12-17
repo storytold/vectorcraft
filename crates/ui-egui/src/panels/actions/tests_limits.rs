@@ -774,6 +774,47 @@ fn a_set_renamed_while_it_records_is_measured_again() {
     assert!(files::read_set(&set_file(&app, 0), "Test").is_ok());
 }
 
+/// Escape on an Alt press of an action's include cell puts its exclusions back, and the next
+/// recorded command measures the set's file with them: a step that fit only while the press
+/// included every step does not run.
+#[test]
+fn a_canceled_alt_include_is_measured_again_while_recording() {
+    use egui::{Key, Modifiers};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut app, x) = app_with_three_moves();
+    let moved = recorded_move(&mut app);
+    let added = files::step_bytes("object.move", &moved);
+    edit_set(&mut app, 0, |actions| actions[0].disabled = BTreeSet::from([0, 1, 2]));
+    pad_set_to(&mut app, 0, 2 * added - 1);
+    let into = set_actions(&app, 0).len() - 1;
+    app.run(START_RECORDING, json!({"set": 0, "action": into})).unwrap();
+
+    let app = Rc::new(RefCell::new(app));
+    let drawn = Rc::clone(&app);
+    let mut fixture = craft::ui::testing::Fixture::new(move |ui| show(&mut drawn.borrow_mut(), ui));
+    fixture.room(egui::vec2(520.0, 520.0));
+    app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
+    fixture.settle();
+    let cell =
+        |row: &str| fixture.by_label(&format!("Include in playback: {row}")).unwrap_or_else(|| panic!("missing include cell for {row}")).center();
+    let (from, to) = (cell("Three Moves"), cell("Pad"));
+
+    fixture.hold(Modifiers::ALT).drag_hold_at(from, to - from);
+    assert!(set_actions(&app.borrow(), 0)[0].disabled.is_empty(), "the Alt press includes every step of the action");
+    app.borrow_mut().run("object.move", moved.clone()).unwrap();
+    fixture.key(Key::Escape, Modifiers::ALT).idle(2);
+    fixture.release_at(to);
+    assert_eq!(set_actions(&app.borrow(), 0)[0].disabled, BTreeSet::from([0, 1, 2]), "Escape puts the exclusions back");
+
+    let mut app = app.borrow_mut();
+    assert_eq!(app.run("object.move", moved).unwrap_err(), "the action set would be larger than 8 MiB");
+    assert_eq!(x(&app), 1.0, "only the first move ran");
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(set_file(&app, 0).len() <= files::MAX_SET_FILE);
+}
+
 /// Steps recorded into an action are included in playback, also when the action holds an
 /// exclusion past its last step, as saved preferences can; the set's file stays within 8 MiB.
 #[test]
@@ -909,4 +950,147 @@ fn load_actions_refuses_a_set_that_would_save_larger_than_8_mib() {
     assert!(text.len() <= files::MAX_SET_FILE);
     assert_eq!(app.run(LOAD_SET, json!({ "data": text })).unwrap_err(), size);
     assert_eq!(set_names(&app), ["Default Actions", "Mine", "Other", "Your"]);
+}
+
+/// Both export commands must fit before either output is committed.
+#[test]
+fn joint_exports_validate_combined_recording_step_capacity() {
+    joint_export_capacity(false);
+}
+
+/// Individually fitting export steps can together overflow the serialized set.
+#[test]
+fn joint_exports_validate_combined_recording_byte_capacity() {
+    joint_export_capacity(true);
+}
+
+fn joint_export_capacity(bytes: bool) {
+    for outcome in ["refuse", "fits", "changed", "stopped", "failure"] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-action-capacity");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _) = app_with_three_moves();
+        let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let b = app.run("shape.rectangle", json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+        let assets = app.run("assets.list", json!({})).unwrap();
+        let list = assets["assets"].as_array().unwrap();
+        let mesh = list.iter().find(|a| a["name"] == "Box").unwrap()["id"].clone();
+        let picture = list.iter().find(|a| a["name"] == "Flat").unwrap()["id"].clone();
+        let meshes = json!({"assets": [mesh], "folder": folder});
+        let pictures = json!({"assets": [picture], "folder": folder, "subfolders": false});
+        let enough = matches!(outcome, "fits" | "failure");
+        let recorded = app.run(START_RECORDING, json!({"set": 0})).unwrap()["name"].as_str().unwrap().to_string();
+        if bytes {
+            let m = files::step_bytes("assets.export3D", &meshes);
+            let p = files::step_bytes("assets.export", &pictures);
+            let room = if enough { m + p } else { m.max(p) } + files::FIRST_STEP_BYTES;
+            pad_set_to(&mut app, 0, room);
+        }
+        if !bytes {
+            for _ in 0..files::MAX_ACTION_STEPS - if enough { 2 } else { 1 } {
+                app.session.journal.push(("object.group".into(), json!({})));
+            }
+        }
+        let staged = crate::io::export::stage_joint_assets(&mut app, meshes, pictures).unwrap();
+        if outcome == "changed" {
+            app.session.journal.push(("object.group".into(), json!({})));
+        }
+        if outcome == "stopped" {
+            app.run(STOP_RECORDING, json!({})).unwrap();
+        }
+        let before = app.session.journal.len();
+        if outcome == "failure" {
+            std::fs::create_dir(dir.join("Box.usda")).unwrap();
+        }
+        let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+        let result = staged.write(&mut app, asking);
+        let exports: Vec<_> = app.session.journal.since(before).iter().map(|(id, _)| id.as_str()).collect();
+        if outcome == "refuse" {
+            let error = result.unwrap_err();
+            assert!(error.contains(if bytes { "8 MiB" } else { "10,000 steps" }), "{error}");
+            assert!(std::fs::read_dir(&*dir).unwrap().next().is_none(), "refusal writes neither output");
+        } else if outcome == "failure" {
+            assert!(result.is_err());
+            assert!(!dir.join("Flat.png").exists(), "mesh failure stops the pictures");
+        } else {
+            result.unwrap();
+            assert!(std::fs::read(dir.join("Box.usda")).unwrap().starts_with(b"#usda"));
+            assert!(std::fs::read(dir.join("Flat.png")).unwrap().starts_with(b"\x89PNG"));
+        }
+        if outcome == "fits" {
+            assert_eq!(exports, ["assets.export3D", "assets.export"]);
+            app.run(STOP_RECORDING, json!({})).unwrap();
+            let saved = set_file(&app, 0);
+            let actions = files::read_set(&saved, "Test").unwrap().1;
+            assert!(
+                actions
+                    .iter()
+                    .find(|a| a.name == recorded)
+                    .unwrap()
+                    .steps
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .map(|s| s.command.as_str())
+                    .eq(["assets.export", "assets.export3D"])
+            );
+        } else {
+            assert!(exports.is_empty(), "{outcome} adds no export steps");
+        }
+    }
+}
+
+/// A joint export still writes its snapshot after an edit, but must explain its omission from playback.
+#[test]
+fn joint_exports_preserve_recording_warning_after_replacement() {
+    for changed in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-recording-warning");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _) = app_with_three_moves();
+        let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let b = app.run("shape.rectangle", json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+        let assets = app.run("assets.list", json!({})).unwrap();
+        let list = assets["assets"].as_array().unwrap();
+        let mesh = list.iter().find(|a| a["name"] == "Box").unwrap()["id"].clone();
+        let picture = list.iter().find(|a| a["name"] == "Flat").unwrap()["id"].clone();
+        std::fs::write(dir.join("Flat.png"), b"existing picture").unwrap();
+        std::fs::write(dir.join("Box.usda"), b"existing mesh").unwrap();
+        app.services.exists = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+        app.run(START_RECORDING, json!({"set": 0})).unwrap();
+        let staged = crate::io::export::stage_joint_assets(
+            &mut app,
+            json!({"assets": [mesh], "folder": folder}),
+            json!({"assets": [picture], "folder": folder, "subfolders": false}),
+        )
+        .unwrap();
+        let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+        staged.write(&mut app, asking).unwrap();
+        assert!(crate::dialogs::confirm::open_replace_files(&app).is_some());
+        assert_eq!(std::fs::read(dir.join("Flat.png")).unwrap(), b"existing picture");
+        assert_eq!(std::fs::read(dir.join("Box.usda")).unwrap(), b"existing mesh");
+        if changed {
+            app.run("object.move", json!({"dx": 1, "dy": 0})).unwrap();
+        }
+        let before = app.session.journal.len();
+        crate::tests::picks::answer_replace(&mut app, true);
+        assert!(std::fs::read(dir.join("Box.usda")).unwrap().starts_with(b"#usda"));
+        assert!(std::fs::read(dir.join("Flat.png")).unwrap().starts_with(b"\x89PNG"));
+        let exports: Vec<_> = app.session.journal.since(before).iter().map(|(id, _)| id.as_str()).collect();
+        if changed {
+            assert!(exports.is_empty(), "stale exports are omitted from playback");
+            assert_eq!(app.ui.status, recording::CHANGED_NOT_RECORDED);
+        } else {
+            assert_eq!(exports, ["assets.export3D", "assets.export"]);
+            assert_ne!(app.ui.status, recording::CHANGED_NOT_RECORDED);
+        }
+    }
 }

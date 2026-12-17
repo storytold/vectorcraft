@@ -109,6 +109,52 @@ fn outline_view_fills_live_type_in_groups_clip_groups_and_with_effects() {
     }
 }
 
+/// Outline view draws no effects: type whose Transform effect moves it 30 pt right draws its
+/// characters filled where the type is, and nothing where the effect moves them.
+#[test]
+fn outline_view_draws_type_with_effects_where_it_is() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let glyph = outlined_h();
+    let interior = deep_inside(&glyph);
+    let mut moved = glyph.clone();
+    moved.apply_affine(Affine::translate((30.0, 0.0)));
+    // Inside the moved H and well away from the H where it is.
+    let only_moved: Vec<_> = deep_inside(&moved)
+        .into_iter()
+        .filter(|p| !interior.contains(p))
+        .filter(|&(x, y)| {
+            let c = kurbo::Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+            [(0.0, 0.0), (3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)].iter().all(|(dx, dy)| glyph.winding(c + kurbo::Vec2::new(*dx, *dy)) == 0)
+        })
+        .collect();
+    assert!(interior.len() > 50 && only_moved.len() > 50, "{} and {} pixels", interior.len(), only_moved.len());
+    let img = outline_view(|d| {
+        let mut t = text(d);
+        let mut appearance = (*t.appearance).clone();
+        appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30}), visible: true });
+        t.appearance = appearance.into();
+        t
+    });
+    assert!(interior.iter().all(|&(x, y)| dark(img.pixel(x, y))), "the type is filled where it is");
+    assert!(only_moved.iter().all(|&(x, y)| white(img.pixel(x, y))), "nothing is drawn where the effect moves it");
+}
+
+/// Outline view draws no effects on the paint of an area-type frame: a frame at x 20 to 60 whose
+/// Transform effect moves it 80 points right is drawn where it is.
+#[test]
+fn outline_view_draws_an_area_type_frame_with_effects_where_it_is() {
+    let img = outline_view(|d| {
+        let mut t = TextObject::point(Point::new(0.0, 0.0), "", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(kurbo::Rect::new(20.0, 20.0, 60.0, 140.0)) };
+        let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        paint.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 80}), visible: true });
+        t.type_path_paint = Some(Box::new(paint));
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+    });
+    assert!((19..=21).any(|x| img.pixel(x, 80)[0] < 128), "the frame's left edge is drawn at x 20");
+    assert!((98..=102).all(|x| white(img.pixel(x, 80))), "nothing is drawn where the effect moves the frame");
+}
+
 /// Pixels at least 4 px inside `r`.
 fn deep_inside_rect(r: Rect) -> Vec<(u32, u32)> {
     let r = r.inset(-4.0);

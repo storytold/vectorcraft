@@ -471,6 +471,36 @@ fn design_art() -> (Session, NodeId, NodeId, NodeId, NodeId) {
     (s, id, copy.id, art[0], mark.id)
 }
 
+#[test]
+fn aligned_overprint_keeps_a_graph_designs_row_as_the_explicit_anchor() {
+    let (mut s, _, _, art, _) = design_art();
+    let original = s.doc().unwrap().doc.node(art).unwrap().appearance.clone();
+    let mut different = original.clone();
+    let blue = Paint::solid(vectorcraft_color::Color::rgb8(1, 2, 200));
+    assert_ne!(different.fill_at(Some(0)).unwrap().paint, blue, "the fixture's two rows must differ");
+    different.fill_at_mut(Some(0)).unwrap().paint = blue;
+    let make = |s: &mut Session, x| {
+        NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap())
+    };
+    let (a, b) = (make(&mut s, 600), make(&mut s, 620));
+    s.edit("Arrange appearance rows", |doc, _| {
+        doc.node_mut(a).unwrap().appearance = different.clone();
+        let mut both = original.clone();
+        both.items.insert(1, different.items[0].clone());
+        doc.node_mut(b).unwrap().appearance = both;
+        Ok(())
+    })
+    .unwrap();
+    let params = json!({"ids": [art.0, a.0, b.0], "item": 0, "aligned": true, "fill": true});
+    s.execute("object.setOverprint", &params).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(art).unwrap().appearance, original, "the graph design remains protected");
+    assert_eq!(doc.node(a).unwrap().appearance, different, "an unmatched row must remain unchanged");
+    let result = &doc.node(b).unwrap().appearance;
+    assert!(result.fill_at(Some(0)).unwrap().overprint, "the row matching the original anchor changes");
+    assert!(!result.fill_at(Some(1)).unwrap().overprint, "filtering graph art must not replace the row anchor");
+}
+
 /// `cmd` with `p` is refused as an edit of graph design art, and the document keeps its undo history.
 fn refused_on_design_art(s: &mut Session, cmd: &str, p: serde_json::Value) {
     let steps = s.doc().unwrap().history.undo.len();
@@ -786,6 +816,27 @@ fn an_active_row_of_a_graph_designs_art_is_not_applied_to_other_objects() {
     assert_eq!(n.appearance.effects.len(), 1);
     assert!(n.appearance.items.iter().all(|it| it.effects().is_empty()));
     assert!(s.doc().unwrap().doc.node(art).unwrap().appearance.effects.is_empty());
+}
+
+#[test]
+fn an_enclosing_groups_active_row_accepts_an_effect_when_a_selected_child_is_graph_art() {
+    let (mut s, graph, _, art, _) = design_art();
+    s.execute("select.set", &json!({"ids": [graph.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addFill", &json!({"id": group.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    s.execute("select.add", &json!({"ids": [group.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[art, group]);
+    assert_eq!(s.first_appearance_subject().map(|node| node.id), Some(group));
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let art_was = look(&s, art);
+
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+
+    let owner = s.doc().unwrap().doc.node(group).unwrap();
+    assert_eq!(owner.appearance.items[0].effects().len(), 1);
+    assert!(owner.appearance.effects.is_empty());
+    assert_eq!(look(&s, art), art_was);
 }
 
 /// Expand Appearance leaves the art of a graph design in a series as the design draws it.

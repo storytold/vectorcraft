@@ -772,6 +772,7 @@ impl Session {
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
             distance_guides: self.prefs.distance_guides,
+            rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             snap_to_last_location: self.prefs.snap_to_last_location,
             force_snap_to_grid: self.prefs.force_snap_to_grid,
             snapping_tolerance: self.prefs.snapping_tolerance,
@@ -780,6 +781,7 @@ impl Session {
             } else {
                 &[]
             },
+            type_path_angle_ticks: self.prefs.type_path_angle_ticks,
             screen: view.screen,
             plane_widget: self.prefs.perspective_widget.show.then_some(self.prefs.perspective_widget.position),
             plane_targets: self.prefs.perspective_widget.targets(),

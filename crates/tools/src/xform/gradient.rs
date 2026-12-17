@@ -45,13 +45,12 @@ use std::collections::HashSet;
 use craft_geom::{Affine, Point, Shape, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{duplicate_stop, insert_stop, midpoint_from_pos, midpoint_pos, move_stop, remove_stop, set_midpoint};
-use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop};
+use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::hit::hit_test;
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::freeform::{self, Annotator as FreeformAnnotator};
-use super::paint_owner;
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -115,13 +114,12 @@ pub enum Part {
 }
 
 impl Annotator {
-    /// The first selected gradient, reading the frame paint when only type paths are selected.
+    /// The first selected vector gradient, reading the frame paint when only type paths are selected.
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        first_paint(cx, |n, item| {
-            let (g, geom) = n.proxy_gradient(!cx.fill_active, item)?;
-            (!matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour)).then(|| Self { geom, gradient: g.gradient.clone() })
-        })
-        .map(|(_, _, annotator)| annotator)
+        let stroke = !cx.fill_active;
+        let (n, item) = vector_gradient_source(cx.doc, cx.selection, stroke, paint_item(cx))?;
+        let (g, geom) = n.proxy_gradient(stroke, item)?;
+        Some(Self { geom, gradient: g.gradient.clone() })
     }
     /// An annotator showing `stops` on `geom` (the state a drag started from).
     fn with(geom: GradientGeom, stops: &[GradientStop]) -> Self {
@@ -360,21 +358,78 @@ fn along_bar(geom: &GradientGeom, p: Point, min: f64) -> Option<Point> {
     Some(geom.start + u * (p - geom.start).dot(u).max(min.min(len)))
 }
 
+/// Finds the requested gradient for the Gradient tool's annotator and paint proxies.
+/// Returns the paint owner and the resolved Appearance row. `None` means the topmost paint.
+pub fn gradient_source<'a>(
+    doc: &'a Document,
+    sel: &Selection,
+    stroke: bool,
+    item: Option<usize>,
+    freeform: bool,
+) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    gradient_source_matching(doc, sel, stroke, item, |kind| (kind == GradientKind::Freeform) == freeform)
+}
+
+/// Finds the paint owner and appearance row for the Gradient tool's vector annotator.
+pub fn vector_gradient_source<'a>(doc: &'a Document, sel: &Selection, stroke: bool, item: Option<usize>) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    gradient_source_matching(doc, sel, stroke, item, |kind| !matches!(kind, GradientKind::Freeform | GradientKind::Contour))
+}
+
+/// Finds the first editable vector or freeform gradient in selection order and returns its owner and appearance row.
+pub fn annotatable_gradient_source<'a>(
+    doc: &'a Document,
+    sel: &Selection,
+    stroke: bool,
+    item: Option<usize>,
+) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    gradient_source_matching(doc, sel, stroke, item, |kind| kind != GradientKind::Contour)
+}
+
+fn gradient_source_matching<'a>(
+    doc: &'a Document,
+    sel: &Selection,
+    stroke: bool,
+    item: Option<usize>,
+    matches_kind: impl Fn(GradientKind) -> bool,
+) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    first_paint(doc, sel, stroke, item, |n, row| matches!(n.proxy_paint_only(stroke, row), Some(Paint::Gradient(g)) if matches_kind(g.gradient.kind)))
+}
+
+/// The editable paint owner under a Gradient tool gesture.
+fn editable_hit_owner(cx: &ToolContext, p: Point) -> Option<NodeId> {
+    let h = hit_test(cx.doc, p, cx.hit_options())?;
+    Some(editable_paint_owner(cx.doc, cx.selection, h.leaf)?.id)
+}
+
+fn editable_paint_owner<'a>(doc: &'a Document, sel: &Selection, id: NodeId) -> Option<&'a Node> {
+    if doc.is_graph_design_art(id) {
+        return None;
+    }
+    let n = doc.node(id)?;
+    let owner = if sel.target == Some(id) || sel.is_type_paths() { n } else { doc.appearance_owner(n) };
+    (owner.id == id || !doc.is_graph_design_art(owner.id)).then_some(owner)
+}
+
 /// The selected object's appearance owner. A targeted object keeps its own appearance.
 /// While only type paths are selected, use their frame paint and document-space geometry,
 /// including frames that have no paint yet.
 pub(super) fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a, Node>> {
-    let n = cx.doc.node(id)?;
+    let n = editable_paint_owner(cx.doc, cx.selection, id)?;
     if cx.selection.is_type_paths() {
+        if let Some(frame) = n.type_path_shape() {
+            return Some(Cow::Owned(frame));
+        }
         let NodeKind::Text(t) = &n.kind else { return None };
         return Some(Cow::Owned(Node::path(id, t.type_path_outline()?, t.type_path_paint.as_deref().cloned().unwrap_or_default())));
     }
-    Some(Cow::Borrowed(if cx.selection.target == Some(id) { n } else { cx.doc.appearance_owner(n) }))
+    Some(Cow::Borrowed(n))
 }
 
 /// The targeted object or layer while one of its own rows of the active kind is the active Appearance row.
 fn active_target<'a>(cx: &ToolContext<'a>) -> Option<&'a NodeId> {
-    let own_row = |id: &NodeId| cx.doc.node(*id).is_some_and(|n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active).is_some());
+    let own_row = |id: &NodeId| {
+        !cx.doc.is_graph_design_art(*id) && cx.doc.node(*id).is_some_and(|n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active).is_some())
+    };
     cx.selection.target.as_ref().filter(|id| own_row(id))
 }
 
@@ -386,30 +441,36 @@ pub(super) fn selected_paint_at<'a>(cx: &ToolContext<'a>, p: Point) -> Option<Co
     let tol = options.tol;
     let hit = hit_test(cx.doc, p, options)?;
     let objects = &cx.selection.objects;
-    let n = cx.doc.node(hit.leaf)?;
     let target = active_target(cx);
-    // A selected type path has a paint of its own, also in a compound.
-    let owner = if cx.selection.target == Some(n.id) || cx.selection.is_type_paths() { n } else { cx.doc.appearance_owner(n) };
+    let owner = editable_paint_owner(cx.doc, cx.selection, hit.leaf)?;
     let selected = objects.contains(&owner.id)
-        || (vectorcraft_doc::owns_members_appearance(owner) && objects.iter().any(|id| paint_node(cx, *id).is_some_and(|o| o.id == owner.id)))
+        || (vectorcraft_doc::owns_members_appearance(owner)
+            && objects.iter().any(|id| editable_paint_owner(cx.doc, cx.selection, *id).is_some_and(|o| o.id == owner.id)))
         || target
             .is_some_and(|&id| vectorcraft_doc::owns_members_appearance(owner) && vectorcraft_doc::hit::compound_part_at(owner, p, tol) == Some(id))
-        || (target.is_some() && cx.doc.ancestry(n.id)?.iter().any(|id| objects.contains(id)));
+        || (target.is_some() && cx.doc.ancestry(hit.leaf)?.iter().any(|id| objects.contains(id)));
     if !selected {
         return None;
     }
     paint_node(cx, target.copied().unwrap_or(owner.id))
 }
 
-/// Match the engine's selection-wide implicit row fallback for frame annotators and drags.
+/// Match the engine's implicit row fallback for frame annotators and graph design art.
 pub(super) fn paint_item(cx: &ToolContext) -> Option<usize> {
+    paint_item_for(cx, &cx.selection.objects)
+}
+
+fn paint_item_for(cx: &ToolContext, objects: &[NodeId]) -> Option<usize> {
     cx.appearance_item.filter(|index| {
-        !cx.selection.is_type_paths()
-            || cx
-                .selection
-                .objects
-                .iter()
-                .all(|id| paint_node(cx, *id).is_some_and(|n| n.appearance.items.get(*index).is_some_and(|it| it.is_fill() == cx.fill_active)))
+        let generated = cx.selection.subjects().first().is_some_and(|id| cx.doc.is_graph_design_art(*id));
+        !generated
+            && (!cx.selection.is_type_paths()
+                || objects.iter().filter(|id| !cx.doc.is_graph_design_art(**id)).all(|id| {
+                    cx.doc.node(*id).is_some_and(|n| {
+                        matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_ref().and_then(|ap| ap.items.get(*index))
+                            .is_some_and(|it| it.is_fill() == cx.fill_active))
+                    })
+                }))
     })
 }
 
@@ -431,54 +492,63 @@ fn match_row(first: Option<&Node>, item: Option<usize>, n: &Node) -> Option<usiz
 /// Match the clicked object's row against the first selected stack. A type path uses its own index.
 fn click_row(cx: &ToolContext, n: &Node) -> Option<usize> {
     if cx.selection.is_type_paths() {
-        return cx.appearance_item;
+        return paint_item_for(cx, &[n.id]);
     }
     let first = first_selected_paint(cx);
-    let item = first.as_ref().map_or(cx.appearance_item, |n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active));
+    let item = first.as_ref().and_then(|n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active));
     match_row(first.as_deref(), item, n)
 }
 
 /// The first matching paint in selection order, with its owner and active Appearance row. If the first
-/// selected object is excluded from the active-row edit, match rows against the first eligible owner in
-/// paint order. Type paths share one index ([`paint_item`]).
-pub(super) fn first_paint<T>(cx: &ToolContext, get: impl Fn(&Node, Option<usize>) -> Option<T>) -> Option<(NodeId, Option<usize>, T)> {
-    let objects = &cx.selection.objects;
-    let annotate = |n: &Node, row| Some((n.id, row, get(n, row)?));
-    let find = |ids: &[NodeId], row| {
+/// selected owner is covered by a selected ancestor or is a layer, use the first eligible owner in
+/// paint order as the row reference. Type paths share an index resolved for the editable frames.
+fn first_paint<'a>(
+    doc: &'a Document,
+    sel: &Selection,
+    stroke: bool,
+    item: Option<usize>,
+    matches: impl Fn(&Node, Option<usize>) -> bool,
+) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    let objects = &sel.objects;
+    let matching = |n: &'a Node, row| {
+        let row = n.appearance.item_of_kind(row, !stroke);
+        matches(n, row).then_some((Cow::Borrowed(n), row))
+    };
+    if sel.is_type_paths() {
+        return objects.iter().find_map(|&id| {
+            let frame = editable_paint_owner(doc, sel, id)?.type_path_shape()?;
+            matches(&frame, item).then_some((Cow::Owned(frame), item))
+        });
+    }
+    let first = item.and_then(|_| editable_paint_owner(doc, sel, *sel.subjects().first()?));
+    let Some((first, row)) = first.and_then(|n| n.appearance.item_of_kind(item, !stroke).map(|row| (n, row))) else {
         let mut seen = HashSet::new();
-        ids.iter().find_map(|&id| {
-            let n = paint_node(cx, id)?;
-            if !seen.insert(n.id) {
+        return objects.iter().find_map(|&id| {
+            let n = editable_paint_owner(doc, sel, id)?;
+            let stands_for_contents = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape();
+            if stands_for_contents || crate::builder::is_live_paint(n) || !seen.insert(n.id) {
                 return None;
             }
-            annotate(&n, row)
-        })
+            matching(n, None)
+        });
     };
-    if cx.selection.is_type_paths() {
-        return find(active_target(cx).map_or(objects.as_slice(), std::slice::from_ref), paint_item(cx));
-    }
-    let first = cx.appearance_item.and_then(|_| first_selected_paint(cx));
-    let Some((first, item)) = first.as_deref().and_then(|n| Some((n, n.appearance.item_of_kind(cx.appearance_item, cx.fill_active)?))) else {
-        return find(objects, None);
-    };
-    let item = Some(item);
-    if cx.selection.target.is_some() {
-        return annotate(first, item);
+    let item = Some(row);
+    if sel.target.is_some() {
+        return matching(first, item);
     }
 
     let mut selected = None;
     let mut eligible = |id| {
         objects.len() == 1
-            || cx.doc.ancestry(id).is_some_and(|up| {
+            || doc.ancestry(id).is_some_and(|up| {
                 // A proper ancestor of the outermost paint owner is its own owner.
                 let selected = selected.get_or_insert_with(|| objects.iter().copied().collect::<HashSet<_>>());
                 up.iter().all(|a| *a == id || !selected.contains(a))
             })
     };
-    let mut candidates =
-        objects.iter().skip(1).filter_map(|&id| cx.doc.node(id)).map(|n| cx.doc.appearance_owner(n)).filter(|n| n.id != first.id && !n.is_layer());
+    let mut candidates = objects.iter().skip(1).filter_map(|&id| editable_paint_owner(doc, sel, id)).filter(|n| n.id != first.id && !n.is_layer());
     let reference = if !first.is_layer() && eligible(first.id) {
-        if let Some(found) = annotate(first, item) {
+        if let Some(found) = matching(first, item) {
             return Some(found);
         }
         // The first owner can supply the row reference even when its paint does not match.
@@ -487,7 +557,7 @@ pub(super) fn first_paint<T>(cx: &ToolContext, get: impl Fn(&Node, Option<usize>
         candidates
             .clone()
             .filter(|n| eligible(n.id))
-            .filter_map(|n| Some((cx.doc.index_path(n.id)?, n)))
+            .filter_map(|n| Some((doc.index_path(n.id)?, n)))
             .min_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, n)| n)?
     };
@@ -496,7 +566,7 @@ pub(super) fn first_paint<T>(cx: &ToolContext, get: impl Fn(&Node, Option<usize>
         if !seen.insert(n.id) || !eligible(n.id) {
             return None;
         }
-        annotate(n, match_row(Some(reference), item, n))
+        matching(n, match_row(Some(reference), item, n))
     })
 }
 
@@ -520,9 +590,10 @@ impl GradientTool {
         json!({ "start": [start.x, start.y], "end": [end.x, end.y], "stroke": !cx.fill_active })
     }
     /// The stops the tool sends carry the gradient's own colors or samples of it, so they keep
-    /// their models (`keepModel`), in a CMYK document too.
+    /// their models (`keepModel`), in a CMYK document too. The bar shows a vector gradient, so the
+    /// edit leaves selected freeform art and its points unchanged (`skipFreeform`).
     fn stops_params(cx: &ToolContext, stops: &[GradientStop]) -> Value {
-        json!({ "stops": crate::params::stops_json(stops), "stroke": !cx.fill_active, "keepModel": true })
+        json!({ "stops": crate::params::stops_json(stops), "stroke": !cx.fill_active, "keepModel": true, "skipFreeform": true })
     }
     fn select_stop(i: usize) -> Action {
         Action::Exec("gradient.selectStop".into(), json!({ "index": i }))
@@ -547,11 +618,13 @@ impl GradientTool {
             Some((a, Part::Aspect)) => Grab::Aspect(GradientGeom { aspect: a.geom.aspect.abs(), ..a.geom }),
             None => {
                 if cx.selection.is_empty() {
-                    let Some(h) = hit_test(cx.doc, p, cx.hit_options()) else {
+                    let Some(id) = editable_hit_owner(cx, p) else {
                         self.snap.clear();
                         return out;
                     };
-                    out.push(Action::Exec("select.set".into(), json!({ "ids": [paint_owner(cx.doc, h.leaf).0] })));
+                    out.push(Action::Exec("select.set".into(), json!({ "ids": [id.0] })));
+                } else if cx.selection.objects.iter().all(|id| cx.doc.is_graph_design_art(*id)) {
+                    return out;
                 }
                 Grab::Art
             }
@@ -573,7 +646,7 @@ impl GradientTool {
     /// annotator, elsewhere with nothing selected, or during a press.
     fn hover(&mut self, cx: &ToolContext, p: Point) {
         let on_annotator = || Annotator::of(cx).is_some_and(|a| a.hit(cx, p).is_some());
-        let off_art = || cx.selection.is_empty() && hit_test(cx.doc, p, cx.hit_options()).is_none();
+        let off_art = || cx.selection.is_empty() && editable_hit_owner(cx, p).is_none();
         if self.gesture.is_some() || self.free.is_some() || FreeformAnnotator::of(cx).is_some() || on_annotator() || off_art() {
             self.snap.clear();
         } else {
@@ -708,6 +781,7 @@ impl GradientTool {
                 }
                 if cx.selection.is_type_paths() {
                     params["typePath"] = json!(n.id.0);
+                    params["item"] = json!(row);
                     return vec![Action::Exec("paint.setGradientGeom".into(), params)];
                 }
                 params["ids"] = json!([n.id.0]);
