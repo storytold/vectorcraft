@@ -22382,7 +22382,8 @@ The current and resulting SVG projections must each fit within 1 MiB during repl
 the draft does not count toward that limit. Replay reapplies the submitted path geometry even if pixel alignment
 restored the original outline of the edited object while Global Edit moved a matching object. Replay returns an
 error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs
-from the recorded result at SVG Source's seven-decimal precision.
+from the recorded result at SVG Source's seven-decimal precision, or if Global Edit was on in the recording
+and changes a path that it left unchanged there, such as the route of a connector bound to a matching object.
 During Global Edit, path changes can propagate to matching objects before pixel alignment.
 The command refuses a draft or Action if propagation would overwrite an explicit path edit. It allows coordinate
 differences of up to half a unit in the seventh decimal place. The command checks drafts before pixel alignment.

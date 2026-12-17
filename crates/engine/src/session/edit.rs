@@ -19,7 +19,6 @@ pub(crate) enum EditValidation<'a> {
     BeforeCommit {
         before: &'a Document,
         doc: &'a Document,
-        global_edit_peers: &'a [NodeId],
         refresh_explicit: &'a dyn Fn(Arc<Document>, Selection) -> Result<Arc<Document>>,
         commit: &'a mut bool,
     },
@@ -567,7 +566,6 @@ impl Session {
             validate(EditValidation::BeforeCommit {
                 before: &before,
                 doc: &st.doc,
-                global_edit_peers: &spread.edited,
                 refresh_explicit: &|mut doc, mut selection| {
                     refresh_after_edit(&before, &before_sel, &mut doc, &mut selection, st.inline_resolved.as_ref())?;
                     Ok(doc)
