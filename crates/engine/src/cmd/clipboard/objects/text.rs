@@ -396,7 +396,7 @@ fn para_style_id(w: &mut Writer<'_>, name: &str) -> Option<co::ParaStyleId> {
     let clip = w.clip;
     let def = clip.para_styles.iter().find(|d| d.name == name)?;
     let style: ParaStyle = resolved(&clip.para_styles, NORMAL_PARA, def)?;
-    w.payload.para_styles.push(co::ParaStyle { name: name.to_string(), attrs: para_attrs(&style, "") });
+    w.payload.para_styles.push(co::ParaStyle::new(name, para_attrs(&style, "")));
     Some(co::ParaStyleId(table_id(w.payload.para_styles.len() - 1)))
 }
 

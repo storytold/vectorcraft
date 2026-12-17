@@ -209,8 +209,8 @@ fn an_effect_pastes_as_its_fallback() {
     assert!((b.x0 - 5.0).abs() < 0.5 && (b.y1 - 45.0).abs() < 0.5, "{b:?}");
 }
 
-/// craft-libs' version 1.0 sample pastes its paths, gradients and image, and reports the text and
-/// the node it draws as a fallback.
+/// craft-libs' version 1.0 sample pastes its paths, gradients, image and type, its table as
+/// editable objects, and reports what it draws as a fallback or drops.
 #[test]
 fn the_sample_payload_pastes() {
     let decoded: Decoded = bundle::decode(fixtures::VECTOR_V1_0, &Limits::DEFAULT).unwrap();
@@ -230,21 +230,56 @@ fn the_sample_payload_pastes() {
     assert_eq!(clip.images.len(), 1);
     assert_eq!(clip.source_artboard, Some(Rect::new(0.0, 0.0, 612.0, 792.0)));
     let dropped = report.dropped();
-    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile] {
+    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table] {
         assert!(dropped.contains(&f), "{f:?} not in {dropped:?}");
     }
     // Its point, threaded and on-path text pastes as type.
     assert!(!dropped.contains(&Feature::Text), "{dropped:?}");
     let mut texts = vec![];
+    let mut table = None;
     for n in &clip.nodes {
         n.walk(&mut |c| {
             if let NodeKind::Text(t) = &c.kind {
                 texts.push(t.plain_text());
             }
+            if c.name.as_deref() == Some("Price table") {
+                table = Some(c.clone());
+            }
         });
     }
-    assert_eq!(texts.len(), 4, "{texts:?}");
+    assert_eq!(texts.len(), 8, "{texts:?}");
     assert!(texts.contains(&"Point text".to_string()) && texts.contains(&"Along a curve".to_string()), "{texts:?}");
+
+    // The 3 × 3 table: a group of filled cell rectangles, border paths and area type per cell
+    // with text.
+    let table = table.expect("the table pastes as a group named after it");
+    assert!(matches!(table.kind, NodeKind::Group { .. }), "{:?}", table.kind);
+    let (mut filled, mut stroked, mut cells) = (0, 0, vec![]);
+    table.walk(&mut |c| match &c.kind {
+        NodeKind::Path { .. } => {
+            filled += usize::from(c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_))));
+            stroked += usize::from(c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(_))));
+        }
+        NodeKind::Text(t) => {
+            assert!(matches!(t.kind, TextKind::Area { .. }), "{:?}", t.kind);
+            cells.push(t.clone());
+        }
+        _ => {}
+    });
+    assert_eq!(filled, 2, "the two header cells have fills");
+    assert!(stroked >= 4, "{stroked} border paths");
+    let mut cell_texts: Vec<String> = cells.iter().map(|t| t.plain_text()).collect();
+    cell_texts.sort();
+    assert_eq!(cell_texts, ["2.50", "Item", "Price", "Tea"]);
+    let b = table.geometric_bounds().unwrap();
+    assert!((b.width() - 210.0).abs() < 1.5 && (b.height() - 56.0).abs() < 1.5, "{b:?}");
+
+    // The header cells keep the `Table Head` paragraph style's link and the look it gives.
+    assert!(clip.para_styles.iter().any(|s| s.name == "Table Head"), "{:?}", clip.para_styles);
+    let item = cells.iter().find(|t| t.plain_text() == "Item").unwrap();
+    assert_eq!(item.para_at(0).style_name.as_deref(), Some("Table Head"));
+    assert_eq!(item.para_at(0).justify, Justify::Center);
+    assert_eq!((item.runs[0].style.size, item.runs[0].style.fill.clone()), (10.0, Paint::solid(Color::rgb(1.0, 1.0, 1.0))));
 }
 
 fn styled(size: f64, color: Color) -> CharStyle {

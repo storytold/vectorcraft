@@ -17,7 +17,8 @@ use super::text;
 use super::write::ARROWHEAD_WIDTHS;
 
 pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
-    let Decoded { mut payload, report } = decoded;
+    let Decoded { mut payload, mut report } = decoded;
+    payload.explode_tables(&mut report);
     let roots = std::mem::take(&mut payload.nodes);
     let mut r = Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0, texts: HashMap::new() };
     r.doc.swatches = Default::default();
