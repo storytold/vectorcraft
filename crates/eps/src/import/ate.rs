@@ -25,8 +25,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
-use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveArclen, PathEl, QuadBez};
+use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, PathEl, PathSeg, QuadBez};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
@@ -1478,51 +1479,117 @@ fn has_glyph_positions(f: &Val) -> bool {
 /// [`TURN_TOLERANCE`] into a few hundred points (a circle 10,000 pt across takes about 530), so
 /// 16,384 leaves room for paths far longer and more detailed than those, while a path made to
 /// flatten into millions of points (a huge number of segments, or a curve whose points lie very far
-/// apart) costs no more work than this.
+/// apart) makes no more points than this. Each segment's length is still measured once
+/// ([`segment_length`]), as the text engine measures it to lay the type out.
 const MAX_TURN_POINTS: usize = 16_384;
 
 /// How far [`turn_under`]'s flattened outline of a path may stray from it, in points.
 const TURN_TOLERANCE: f64 = 0.1;
 
-/// `path`'s first subpath as points, and whether it is closed, for [`turn_under`]: each curve in
-/// even steps of its parameter, as many as keep within [`TURN_TOLERANCE`] of it ([`curve_steps`]),
-/// counted against what is left of [`MAX_TURN_POINTS`] before any is made. Each segment still to
-/// come keeps one point of that, so a curve whose steps don't fit takes only what is left: a coarser
-/// outline of that curve, which still bends as the curve does, under any stretch of it. A subpath
-/// with more segments than that is outlined by its control polygon, thinned to fit
-/// ([`control_polygon`]). Empty where a curve's points aren't numbers.
-fn turn_outline(path: &BezPath) -> (Vec<Point>, bool) {
+/// How closely [`segment_length`] measures a segment, in points: as the text engine measures the
+/// path it places type on (`craft_geom::ArcPath`).
+const ARC_ACCURACY: f64 = 1e-4;
+
+/// The points [`turn_under`] measures a path's first subpath on, each with its distance along the
+/// path: the length of the segments before it, as the text engine measures them
+/// ([`segment_length`]), and its share of its own segment's length. The brackets are placed by
+/// those lengths, so a corner between segments lies where a bracket put on it does, however much
+/// shorter the flattened segments run.
+#[derive(Default)]
+struct Outline {
+    points: Vec<Point>,
+    along: Vec<f64>,
+    closed: bool,
+}
+
+impl Outline {
+    /// Gives the points from `first` on, made along a segment from `from` that is `length` long and
+    /// starts `start` along the path, their distances: the segment's length shared out by the
+    /// lengths of the steps between them, so the last is at its end.
+    fn spread(&mut self, first: usize, from: Point, start: f64, length: f64) {
+        let made = self.points.get(first..).unwrap_or_default();
+        let mut walked = Vec::with_capacity(made.len());
+        let mut prev = from;
+        let mut sum = 0.0;
+        for p in made {
+            sum += (*p - prev).hypot();
+            prev = *p;
+            walked.push(sum);
+        }
+        let n = walked.len() as f64;
+        for (k, w) in walked.iter().enumerate() {
+            let share = if sum > 0.0 && sum.is_finite() { w / sum } else { (k + 1) as f64 / n };
+            self.along.push(start + length * share);
+        }
+    }
+}
+
+/// How long the segment `el` from `from` is, as the text engine measures it
+/// (`craft_geom::path::measured_arclen`, 0 for one too far out to measure), to [`ARC_ACCURACY`] or
+/// a billionth of its control polygon's length, whichever is looser: a huge segment then takes no
+/// more work to measure than a small one. 0 for a move or a close.
+fn segment_length(from: Point, el: &PathEl) -> f64 {
+    let seg = match *el {
+        PathEl::LineTo(p) => PathSeg::Line(Line::new(from, p)),
+        PathEl::QuadTo(c, p) => PathSeg::Quad(QuadBez::new(from, c, p)),
+        PathEl::CurveTo(a, b, p) => PathSeg::Cubic(CubicBez::new(from, a, b, p)),
+        PathEl::MoveTo(_) | PathEl::ClosePath => return 0.0,
+    };
+    let polygon: f64 = match seg {
+        PathSeg::Line(l) => (l.p1 - l.p0).hypot(),
+        PathSeg::Quad(q) => (q.p1 - q.p0).hypot() + (q.p2 - q.p1).hypot(),
+        PathSeg::Cubic(c) => (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot(),
+    };
+    measured_arclen(&seg, ARC_ACCURACY.max(polygon * 1e-9))
+}
+
+/// `path`'s first subpath as an [`Outline`] for [`turn_under`]: each curve in even steps of its
+/// parameter, as many as keep within [`TURN_TOLERANCE`] of it ([`curve_steps`]), counted against
+/// what is left of [`MAX_TURN_POINTS`] before any is made. Each segment still to come keeps one
+/// point of that, so a curve whose steps don't fit takes only what is left: a coarser outline of
+/// that curve, which still bends as the curve does, under any stretch of it. A subpath with more
+/// segments than that is outlined by its control polygon, thinned to fit ([`control_polygon`]).
+/// Empty where a curve's points aren't numbers.
+fn turn_outline(path: &BezPath) -> Outline {
     let (elements, closed) = first_subpath(path);
     // The segments after the subpath's move: each takes at least one point.
     let segments = elements.len().saturating_sub(1);
     if segments >= MAX_TURN_POINTS {
-        return (control_polygon(elements), closed);
+        return Outline { closed, ..control_polygon(elements) };
     }
-    let mut points: Vec<Point> = vec![];
+    let mut out = Outline { closed, ..Outline::default() };
+    let mut start = 0.0;
     for (i, el) in elements.iter().enumerate() {
-        let Some(from) = points.last().copied() else {
+        let Some(from) = out.points.last().copied() else {
             // The subpath's first element is its move.
-            points.extend(el.end_point());
+            if let Some(p) = el.end_point() {
+                out.points.push(p);
+                out.along.push(0.0);
+            }
             continue;
         };
         // What is left, less a point for each segment after this one: at least 1.
-        let room = MAX_TURN_POINTS.saturating_sub(points.len() + segments.saturating_sub(i));
-        let Some(steps) = curve_steps(from, el, room) else { return (vec![], closed) };
+        let room = MAX_TURN_POINTS.saturating_sub(out.points.len() + segments.saturating_sub(i));
+        let Some(steps) = curve_steps(from, el, room) else { return Outline { closed, ..Outline::default() } };
+        let first = out.points.len();
         let at = |i: usize| i as f64 / steps as f64;
         match *el {
-            PathEl::LineTo(p) => points.push(p),
+            PathEl::LineTo(p) => out.points.push(p),
             PathEl::QuadTo(c, p) => {
                 let q = QuadBez::new(from, c, p);
-                points.extend((1..=steps).map(|i| q.eval(at(i))));
+                out.points.extend((1..=steps).map(|i| q.eval(at(i))));
             }
             PathEl::CurveTo(a, b, p) => {
                 let c = CubicBez::new(from, a, b, p);
-                points.extend((1..=steps).map(|i| c.eval(at(i))));
+                out.points.extend((1..=steps).map(|i| c.eval(at(i))));
             }
             PathEl::MoveTo(_) | PathEl::ClosePath => {}
         }
+        let length = segment_length(from, el);
+        out.spread(first, from, start, length);
+        start += length;
     }
-    (points, closed)
+    out
 }
 
 /// The elements of `path`'s first subpath, from its first move up to its close or the next move,
@@ -1564,27 +1631,43 @@ fn curve_steps(from: Point, el: &PathEl, room: usize) -> Option<usize> {
 
 /// The control polygon of a subpath's `elements` (each segment's control points and its end, in
 /// order), for a subpath with more segments than [`MAX_TURN_POINTS`]: every so many of its points,
-/// few enough to fit, and its last. Thinned out like this it is a coarser outline of the path, as a
-/// polygon through every so many of a long path's points is. A curve's control polygon leaves and
-/// reaches it along its tangents, so where the curve bends one way the polygon turns as far, to the
-/// same side; it runs a little longer than the curve, which moves where the stretch between the
-/// brackets falls a little.
-fn control_polygon(elements: &[PathEl]) -> Vec<Point> {
+/// few enough to fit, and its last, each with its distance along the path (its segment's length
+/// shared out along the segment's control polygon). Thinned out like this it is a coarser outline of
+/// the path, as a polygon through every so many of a long path's points is. A curve's control
+/// polygon leaves and reaches it along its tangents, so where the curve bends one way the polygon
+/// turns as far, to the same side.
+fn control_polygon(elements: &[PathEl]) -> Outline {
     let points_of = |el: &PathEl| match *el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => [Some(p), None, None],
         PathEl::QuadTo(c, p) => [Some(c), Some(p), None],
         PathEl::CurveTo(a, b, p) => [Some(a), Some(b), Some(p)],
         PathEl::ClosePath => [None; 3],
     };
-    let all = || elements.iter().flat_map(points_of).flatten();
-    let count = all().count();
+    let count = elements.iter().flat_map(points_of).flatten().count();
     // At most MAX_TURN_POINTS - 1 points every `every`, then the last.
     let every = count.div_ceil(MAX_TURN_POINTS - 1).max(1);
-    let mut points: Vec<Point> = all().step_by(every).collect();
-    if count > 0 && (count - 1) % every != 0 {
-        points.extend(elements.iter().rev().find_map(PathEl::end_point));
+    let mut out = Outline::default();
+    let (mut index, mut start, mut from) = (0usize, 0.0, None::<Point>);
+    for el in elements {
+        let corners = points_of(el);
+        let length = from.map_or(0.0, |f| segment_length(f, el));
+        let mut prev = from.unwrap_or_default();
+        let polygon: f64 = corners.iter().flatten().fold((0.0, prev), |(sum, q), p| (sum + (*p - q).hypot(), *p)).0;
+        let mut walked = 0.0;
+        for p in corners.into_iter().flatten() {
+            walked += (p - prev).hypot();
+            prev = p;
+            if index % every == 0 || index + 1 == count {
+                let share = if polygon > 0.0 && polygon.is_finite() { walked / polygon } else { 1.0 };
+                out.points.push(p);
+                out.along.push(start + length * share);
+            }
+            index += 1;
+        }
+        start += length;
+        from = el.end_point().or(from);
     }
-    points
+    out
 }
 
 /// How far `path` turns between `from` and `to` (fractions of its length, `to` up to 2 round a
@@ -1592,32 +1675,36 @@ fn control_polygon(elements: &[PathEl]) -> Vec<Point> {
 /// towards y, as the text engine measures a turn away from the glyphs' tops. Only its first subpath
 /// is measured, the one type on a path runs along.
 fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
-    let (mut points, mut closed) = turn_outline(path);
+    let Outline { mut points, mut along, mut closed } = turn_outline(path);
     // A subpath that ends where it starts runs round as a closed one does.
     let span: f64 = points.windows(2).map(|w| (w[1] - w[0]).hypot()).sum();
-    if let (Some(first), Some(last)) = (points.first().copied(), points.last().copied()) {
+    if let (Some(first), Some(last), Some(&end)) = (points.first().copied(), points.last().copied(), along.last()) {
         closed |= points.len() > 2 && (last - first).hypot() <= span * 1e-7;
         if closed {
             points.push(first);
+            along.push(end + (first - last).hypot());
         }
     }
-    // Each step of the outline. Steps too short to have a direction (a closed path's end drawn back
-    // onto its start, then closed) are left out.
-    let steps: Vec<kurbo::Vec2> = points.windows(2).map(|w| w[1] - w[0]).filter(|d| d.hypot() > 1e-9_f64.max(span * 1e-7)).collect();
-    let length: f64 = steps.iter().map(|d| d.hypot()).sum();
+    // Each step of the outline, and how far along the path it starts. Steps too short to have a
+    // direction (a closed path's end drawn back onto its start, then closed) are left out.
+    let steps: Vec<(kurbo::Vec2, f64)> =
+        points.windows(2).zip(&along).map(|(w, at)| (w[1] - w[0], *at)).filter(|(d, _)| d.hypot() > 1e-9_f64.max(span * 1e-7)).collect();
+    let length = along.last().copied().unwrap_or(0.0);
     if !(length.is_finite() && length > 1e-9) {
         return 0.0;
     }
     let (from, to) = (from * length, to * length);
     // A corner where the stretch starts or ends is one the type doesn't run round, except where a
     // closed path's whole length is the stretch: it starts and ends at that corner, and counts it once.
-    let near = length * 1e-9;
+    // The brackets are placed by segments' lengths measured to 0.01 pt (`length_fraction`), so a
+    // corner that close to one is at it.
+    let near = (length * 1e-9).max(0.01);
     let whole = closed && to - from >= length - near;
     let laps = if closed { 2 } else { 1 };
     let mut total = 0.0;
-    let mut at = 0.0;
-    for _ in 0..laps {
-        for (i, d) in steps.iter().enumerate() {
+    for lap in 0..laps {
+        for (i, (d, start)) in steps.iter().enumerate() {
+            let at = start + if lap > 0 { length } else { 0.0 };
             // The turn into step `i`, where it starts; round a closed path, from the last step.
             let before = if i > 0 {
                 steps.get(i - 1)
@@ -1626,13 +1713,12 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
             } else {
                 None
             };
-            if let Some(b) = before
+            if let Some((b, _)) = before
                 && (at > from + near || (whole && at >= from - near))
                 && at < to - near
             {
                 total += b.cross(*d).atan2(b.dot(*d));
             }
-            at += d.hypot();
         }
     }
     if total.is_finite() { total } else { 0.0 }
@@ -3243,9 +3329,10 @@ mod tests {
     /// A path whose outline would take more than [`MAX_TURN_POINTS`] points is measured on at most
     /// that many, and still turns as it bends, by about as much as the same shape drawn plainly,
     /// under the whole of it and under a stretch of it: a circle drawn in 200,000 straight steps
-    /// (outlined by its corners, thinned), and a half circle drawn as one curve two billion points
-    /// across (flattened more coarsely). Flattened within a tenth of a point, the first takes
-    /// 200,001 points and the second over 100,000.
+    /// (outlined by its corners, thinned), and a half circle drawn as one curve a billion points
+    /// across (flattened more coarsely; its control points stay inside the coordinates the text
+    /// engine measures). Flattened within a tenth of a point, the first takes 200,001 points and the
+    /// second tens of thousands.
     #[test]
     fn a_path_too_detailed_to_flatten_turns_within_the_point_budget() {
         use std::f64::consts::{PI, TAU};
@@ -3268,16 +3355,44 @@ mod tests {
         for (hostile, plain, from, to) in [
             (polygon(200_000), polygon(64), 0.0, 1.0),
             (polygon(200_000), polygon(64), 0.25, 0.5),
-            (half_circle(1e9), half_circle(50.0), 0.0, 1.0),
-            (half_circle(1e9), half_circle(50.0), 0.0, 0.25),
-            (half_circle(1e9), half_circle(50.0), 0.25, 0.5),
+            (half_circle(5e8), half_circle(50.0), 0.0, 1.0),
+            (half_circle(5e8), half_circle(50.0), 0.0, 0.25),
+            (half_circle(5e8), half_circle(50.0), 0.25, 0.5),
         ] {
-            let made = turn_outline(&hostile).0.len();
+            let made = turn_outline(&hostile).points.len();
             assert!(made <= MAX_TURN_POINTS, "{made} points");
             let (turn, expected) = (turn_under(&hostile, from, to), turn_under(&plain, from, to));
             assert!(expected.abs() > PI / 8.0, "{expected}");
             assert!(turn.signum() == expected.signum() && (turn - expected).abs() < PI / 8.0, "{from}..{to}: {turn} against {expected}");
         }
+    }
+
+    /// Type on the second of three curves (the frame's range 1 to 2): a straight first segment, a
+    /// curve that turns one way under the type, and a short hook. The brackets sit on the corners
+    /// between them, and only the curve's own turn counts, though the outline's flattened curve runs
+    /// a little shorter than the lengths the brackets are placed by: not the corner at the start
+    /// bracket, which the type doesn't run round. The first segment alone doesn't turn either.
+    #[test]
+    fn the_corners_at_a_stretch_s_brackets_stay_out_of_its_turn() {
+        let segments = [
+            [0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 100.0, 0.0],
+            [100.0, 0.0, 100.0, 33.508036, 108.418879, 66.479039, 124.483488, 95.885108],
+            [124.483488, 95.885108, 124.748267, 96.369783, 124.570006, 96.977336, 124.085331, 97.242116],
+        ];
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        for s in &segments {
+            path.curve_to((s[2], s[3]), (s[4], s[5]), (s[6], s[7]));
+        }
+        let [_, s1, _] = segments;
+        let mut curve = BezPath::new();
+        curve.move_to((s1[0], s1[1]));
+        curve.curve_to((s1[2], s1[3]), (s1[4], s1[5]), (s1[6], s1[7]));
+        let alone = turn_under(&curve, 0.0, 1.0);
+        let (one, two) = (length_fraction(&segments, 1.0), length_fraction(&segments, 2.0));
+        let turn = turn_under(&path, one, two);
+        assert!(alone < -0.1 && (turn - alone).abs() < 0.01, "{turn} against {alone}");
+        assert!(turn_under(&path, 0.0, one).abs() < 1e-9, "{}", turn_under(&path, 0.0, one));
     }
 
     /// Key 11's codes for the effect and the alignment, each read on its own. The defaults are the
