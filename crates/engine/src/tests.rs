@@ -6100,44 +6100,53 @@ fn a_canceled_undo_group_drops_a_discarding_batch_with_a_batch_preview_whole() {
     assert!(left.is_empty(), "the group's discarding batch is dropped whole: {left:?}");
 }
 
-/// A dropped Document Color Mode preview replays with the new-art paints the live preview left: the
-/// preview puts back the paints it started from, so the steps after it draw with those paints.
+/// A dropped Document Color Mode preview, on its own or as a step of a batch preview, replays with the
+/// new-art paints the live preview left: the preview puts back the paints it started from, so the
+/// steps after it draw with those paints.
 #[test]
 fn a_dropped_color_mode_preview_replays_with_the_live_new_art_paints() {
-    let mut s = session();
-    s.prefs.new_art_basic = false;
-    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
-    s.begin_interaction("Document Color Mode").unwrap();
-    s.preview("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
-    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
-    s.execute("edit.copy", &json!({})).unwrap();
-    s.cancel_interaction().unwrap();
-    s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
-    let mut replay = Session::new();
-    replay.prefs.new_art_basic = false;
-    for (id, p) in s.journal.since(0) {
-        replay.replay(id, p).unwrap_or_else(|e| panic!("{id} fails on replay: {e}"));
+    let mode = json!({"command": "file.documentColorMode", "params": {"mode": "cmyk"}});
+    for (command, params) in [("file.documentColorMode", mode["params"].clone()), ("command.batch", json!({"commands": [mode.clone()]}))] {
+        let mut s = session();
+        s.prefs.new_art_basic = false;
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.begin_interaction("Document Color Mode").unwrap();
+        s.preview(command, &params).unwrap();
+        rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        replay.prefs.new_art_basic = false;
+        for (id, p) in s.journal.since(0) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{command}: {id} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{command}: replay pastes the shape with the paints it was drawn with live");
+        assert_eq!(replay.paint, s.paint, "{command}: replay keeps the same new-art paints");
     }
-    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replay pastes the shape with the paints it was drawn with live");
-    assert_eq!(replay.paint, s.paint, "replay keeps the same new-art paints");
 }
 
 /// A batch with `discard: true` whose preview has an unknown key, in the preview, in its params or in
-/// a step of a batch preview, fails before it ends a preview that is open: that preview stays open
-/// and can still be canceled.
+/// a step of a batch preview, or that names an unknown command, as its preview, as a step of a batch
+/// preview or as a step, fails before it ends a preview that is open: that preview stays open and can
+/// still be canceled.
 #[test]
 fn a_discarding_batch_checks_its_preview_before_it_ends_an_open_preview() {
-    for preview in [
-        json!({"command": "object.move", "param": {"dx": 5}}),
-        json!({"command": "object.move", "params": {"dx": 5, "dz": 1}}),
-        json!({"command": "command.batch", "params": {"commands": [{"command": "object.move", "params": {"dx": 5, "dz": 1}}]}}),
+    let copy = json!([{"command": "edit.copy"}]);
+    for (preview, commands) in [
+        (json!({"command": "object.move", "param": {"dx": 5}}), copy.clone()),
+        (json!({"command": "object.move", "params": {"dx": 5, "dz": 1}}), copy.clone()),
+        (json!({"command": "command.batch", "params": {"commands": [{"command": "object.move", "params": {"dx": 5, "dz": 1}}]}}), copy.clone()),
+        (json!({"command": "object.mvoe", "params": {}}), copy.clone()),
+        (json!({"command": "command.batch", "params": {"commands": [{"command": "object.mvoe", "params": {"dx": 5}}]}}), copy.clone()),
+        (json!({"command": "object.move", "params": {"dx": 5}}), json!([{"command": "edit.copy"}, {"command": "edit.cpoy"}])),
     ] {
         let mut s = session();
         rect(&mut s, 10.0, 10.0, 40.0, 40.0);
         let before = s.doc().unwrap().doc.clone();
         s.begin_interaction("Move").unwrap();
         s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
-        let batch = json!({"discard": true, "preview": preview, "commands": [{"command": "edit.copy"}]});
+        let batch = json!({"discard": true, "preview": preview, "commands": commands});
         let e = s.execute("command.batch", &batch).unwrap_err().to_string();
         assert!(e.contains("unknown"), "{preview}: {e}");
         assert!(s.doc().unwrap().interaction.is_some(), "{preview}: the open preview stays open");

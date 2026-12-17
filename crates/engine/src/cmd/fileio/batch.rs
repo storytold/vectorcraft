@@ -290,6 +290,16 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     // journal never records one as dropped; they are refused before they run.
     let unpreviewed = |id: &str| id == "prefs.import" || id.starts_with("edit.undoGroup.");
     let refused = |id: &str| matches!(id, "command.batch" | "shape.drawTrail" | "plugin.panelEvent") || unpreviewed(id);
+    // An unknown command fails before the batch ends a preview that is open, unless a `plugin.*`
+    // command runs before it, which may add a plug-in's commands.
+    let mut plugins_change = false;
+    let mut check_known = |id: &str| {
+        if !plugins_change && super::super::find_command(id).is_none() {
+            return Err(super::super::params::unknown_command(id));
+        }
+        plugins_change |= id.starts_with("plugin.");
+        Ok(())
+    };
     let preview = match p.get("preview") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -298,9 +308,12 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad("command.batch", format!("unknown key `{key}` in `preview`; it takes: command, params")));
             }
             let batched = v["params"]["commands"].as_array().filter(|_| command == "command.batch").into_iter().flatten();
-            let mut previewed = batched.filter_map(|step| step.get("command").and_then(Value::as_str)).chain([command]);
-            if let Some(id) = previewed.find(|id| unpreviewed(id)) {
-                return Err(bad("command.batch", format!("`{id}` is not the preview of a batch with `discard: true`")));
+            let previewed = batched.filter_map(|step| step.get("command").and_then(Value::as_str)).chain([command]);
+            for id in previewed {
+                check_known(id)?;
+                if unpreviewed(id) {
+                    return Err(bad("command.batch", format!("`{id}` is not the preview of a batch with `discard: true`")));
+                }
             }
             Some((command, v.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}))))
         }
@@ -311,6 +324,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         if refused(id) {
             return Err(bad("command.batch", format!("`{id}` is not a step of a batch with `discard: true`")));
         }
+        check_known(id)?;
         parsed.push((id, step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}))));
     }
     if p.get("artboard").is_some_and(|v| !v.is_null()) {
@@ -346,7 +360,12 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     // The steps run as they ran in the live preview, not as the steps of a batch (`batch_stash` stays
     // unset): Document Color Mode, for one, leaves the new-art paints to the preview's end.
     s.notify_text_tool("batch.begin");
-    s.begin_interaction(label)?;
+    // A refused interaction (a running script, an open plug-in call) changes nothing; the Type tool
+    // drops the state it kept for the batch.
+    if let Err(e) = s.begin_interaction(label) {
+        s.notify_text_tool("batch.rollBack");
+        return Err(e);
+    }
     let interaction = s.active().and_then(|d| d.interaction.as_ref()).map_or(0, |it| it.id);
     let r = crate::file_access::confine(no_files.as_ref(), || run_discarded(s, (uid, interaction), preview, &parsed, steps, require_save_path));
     let r = r.and_then(|results| {
@@ -427,8 +446,10 @@ fn run_discarded(
             return Err(bad("command.batch", format!("the preview `{command}` ended the preview it ran in")));
         }
         // A color-mode preview puts back the new-art paints it started from after its run took them
-        // from the selection ([`Session::preview`]), and the live preview left them so.
-        if !matches!(command, "file.documentColorMode" | "object.convertDocumentColorMode") {
+        // from the selection ([`Session::preview`]), and the live preview left them so. A batch preview
+        // with a color-mode step puts them back too, and keeps its own final paints for a commit.
+        let kept_paints = s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.preview_paint.is_some());
+        if !matches!(command, "file.documentColorMode" | "object.convertDocumentColorMode") && !kept_paints {
             s.inherit_new_art();
         }
         if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
