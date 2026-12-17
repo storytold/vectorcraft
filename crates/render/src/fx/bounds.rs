@@ -1306,9 +1306,11 @@ fn path_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// How far the effects in the art of symbol instance `n` (and in the art of the symbols the
 /// instances in it show) paint past that art's visual bounds, on its farthest side, measured on the
 /// art as the instance places it before its effects run: 0 when the art has no visible effects, and
-/// for any other kind of object. The reach is the same wherever the art is moved to, so the art is
-/// placed by the linear part of the instance's transform alone, and `symbols` keeps the reach for
-/// each symbol and linear part, up to a limit ([`SymbolBoxes::effects_reach`]).
+/// for any other kind of object. In Outline view it is also how far the members of a clip group or
+/// clipping layer in the art draw past the clip. The reach is the same wherever the art is moved
+/// to, so the art is placed by the linear part of the instance's transform alone, and `symbols`
+/// keeps the reach for each symbol and linear part, up to a limit ([`SymbolBoxes::effects_reach`],
+/// [`SymbolBoxes::outline_reach`]).
 fn art_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
     art_effects_reach_in(symbols, n, false)
 }
@@ -1317,24 +1319,26 @@ fn art_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// with Distort Appearance, which bakes the art's effects into its paths in Outline view too.
 fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return 0.0 };
-    if !symbols.has_effects(symbol) {
-        return 0.0;
-    }
     let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
     // Outline view draws no effects in a symbol's art, so they reach nowhere there, except in a
     // template layer in the art or in the art of a symbol an instance in it shows, which stays in
-    // Preview. That art is measured in Outline view, where the effects of the groups that hold a
-    // template layer are not drawn, once for each symbol and linear part. These reaches are kept
-    // apart from the ones [`SymbolBoxes::effects_reach`] keeps, which are measured in Preview, the
-    // mode an instance in a template layer is drawn in.
+    // Preview. Outline view also draws the members of a clip group or clipping layer in that art
+    // whole, past the clip that the instance's visual box stops at, with or without effects. Such
+    // art is measured in Outline view, where the effects of the groups that hold a template layer
+    // are not drawn, once for each symbol and linear part up to the limit of
+    // [`SymbolBoxes::outline_reach`], which keeps these reaches apart from the ones measured in
+    // Preview, the mode an instance in a template layer is drawn in.
     if crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) && !baked {
-        if !art_holds_template(symbols, symbol) {
+        if !(art_holds(symbols, "clip", symbol, Node::clips)
+            || symbols.has_effects(symbol) && art_holds(symbols, "template layer", symbol, Node::is_template))
+        {
             return 0.0;
         }
-        let key = [m0, m1, m2, m3].map(f64::to_bits);
-        let key = format!("{symbol}\u{0}{:x}:{:x}:{:x}:{:x}", key[0], key[1], key[2], key[3]);
-        let placed = || symbols.measure_art(symbol, |art| art_reach_past(symbols, art, [m0, m1, m2, m3]));
-        return symbols.measured_width("outline effects reach", &key, placed).unwrap_or(0.0);
+        let measure = |linear: [f64; 4]| symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear)).unwrap_or(0.0);
+        return symbols.outline_reach(symbol, [m0, m1, m2, m3], &measure);
+    }
+    if !symbols.has_effects(symbol) {
+        return 0.0;
     }
     let measure = |linear: [f64; 4]| {
         let _preview =
@@ -1356,16 +1360,17 @@ fn art_reach_past(symbols: &SymbolBoxes, art: &Arc<Node>, [m0, m1, m2, m3]: [f64
 }
 
 /// Whether the art of the symbol named `name`, or the art of a symbol an instance in it shows, at
-/// any depth, holds a template layer. Checked once for each symbol for these boxes. False for a
-/// symbol whose art [`SymbolBoxes::measure_art`] does not measure (a symbol that holds itself).
-fn art_holds_template(symbols: &SymbolBoxes, name: &str) -> bool {
-    fn holds(symbols: &SymbolBoxes, n: &Node) -> bool {
-        n.is_template()
-            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if art_holds_template(symbols, symbol))
-            || n.children().is_some_and(|c| c.iter().any(|c| holds(symbols, c)))
+/// any depth, holds an object that `test` accepts, such as a template layer. `kind` names what
+/// `test` looks for. Checked once for each symbol and `kind` for these boxes. False for a symbol
+/// whose art [`SymbolBoxes::measure_art`] does not measure (a symbol that holds itself).
+fn art_holds(symbols: &SymbolBoxes, kind: &'static str, name: &str, test: fn(&Node) -> bool) -> bool {
+    fn holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
+        test(n)
+            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if art_holds(symbols, kind, symbol, test))
+            || n.children().is_some_and(|c| c.iter().any(|c| holds(symbols, kind, c, test)))
     }
-    let found = || symbols.measure_art(name, |art| holds(symbols, art)).map(|t| if t { 1.0 } else { 0.0 });
-    symbols.measured_width("template layer", name, found).is_some_and(|t| t > 0.0)
+    let found = || symbols.measure_art(name, |art| holds(symbols, kind, art, test)).map(|t| if t { 1.0 } else { 0.0 });
+    symbols.measured_width(kind, name, found).is_some_and(|t| t > 0.0)
 }
 
 /// How far the effects in the art of symbol instance `n` paint past `r`, that art as `n`'s own

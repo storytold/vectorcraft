@@ -2424,6 +2424,40 @@ fn an_outline_view_draws_a_template_layers_moved_art_in_a_scaled_symbol_instance
     assert!((5..=10).any(|x| view.pixel(x, 2)[3] > 0), "the moved rectangle draws at x 500 to 505");
 }
 
+/// Outline view draws the members of a clip group in a symbol's art whole, past the clip that the
+/// instance's visual bounds stop at, so a view that holds only a member past the clip draws it.
+#[test]
+fn a_narrow_outline_view_draws_a_symbol_clip_groups_member_past_the_clip() {
+    let mut d = Document::new(600.0, 100.0);
+    let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let far = Node::path(d.alloc_id(), rect(Rect::new(500.0, 0.0, 600.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(far)], clip: true });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
+    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the far rectangle's outline draws at x 500");
+}
+
+/// The same for a clipping layer with a Pathfinder effect in a symbol's art: Outline view draws
+/// its members without the effect, whole, past the clip.
+#[test]
+fn a_narrow_outline_view_draws_a_symbol_clipping_layers_member_past_the_clip() {
+    let mut d = clipping_layer_with("pathfinder.divide");
+    let art = Node::group(d.alloc_id(), vec![d.layers[0].clone()]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(art) });
+    let mut host = Node::layer(d.alloc_id(), "Host", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, .. } = &mut host.kind {
+        children.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY })));
+    }
+    d.layers = vec![Arc::new(host)];
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
+    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the far rectangle's outline draws at x 500");
+}
+
 /// The same when the template layer is in the art of a symbol whose instance is in the art of the
 /// symbol the outlined instance shows.
 #[test]
