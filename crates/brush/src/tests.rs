@@ -1004,6 +1004,47 @@ fn pattern_symbol_tiles_are_resolved_before_straight_and_bent_strokes() {
 }
 
 #[test]
+fn unused_pattern_tiles_do_not_spend_the_next_strokes_symbol_budget() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(100.0, 100.0);
+    doc.symbols.push(Symbol { name: "Tile".into(), art: std::sync::Arc::new(rect_art(20.0, 8.0)), dynamic: false });
+    doc.symbols.push(Symbol { name: "TooWide".into(), art: std::sync::Arc::new(rect_art(200.0, 8.0)), dynamic: false });
+    let instance = |name: &str| Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let mut first = pattern_brush(PatternFit::Stretch, false);
+    let BrushKind::Pattern(p) = &mut first.kind else { unreachable!() };
+    p.start = Some(instance("Tile"));
+    p.end = Some(instance("Tile"));
+    let mut second = first.clone();
+    let BrushKind::Pattern(p) = &mut second.kind else { unreachable!() };
+    p.end = None;
+    let closed = shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)).to_bezpath();
+    let open = line(0.0, 0.0, 100.0, 0.0);
+    vectorcraft_doc::live::with_generation_budget(1, || {
+        let mut used = 0;
+        let mut budget = BrushSymbolBudget::new(&mut used, 1);
+        let draw = |brush: &Brush, path: &BezPath, budget: &mut BrushSymbolBudget<'_>| {
+            drawing_pieces_with_budget(&doc, brush, path, &stroke(1.0), None, (Vec2::ZERO, None), budget).0
+        };
+        assert!(!draw(&first, &closed, &mut budget).is_empty());
+        assert_eq!(*budget.used, 0, "closed strokes do not place start or end tiles");
+        assert!(!draw(&second, &open, &mut budget).is_empty());
+        assert_eq!(*budget.used, 1, "the following visible symbol still fits both budgets");
+        assert!(!budget.left_out);
+    });
+
+    let BrushKind::Pattern(p) = &mut first.kind else { unreachable!() };
+    p.start = Some(instance("TooWide"));
+    p.end = None;
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, 2);
+    drawing_pieces_with_budget(&doc, &first, &open, &stroke(1.0), None, (Vec2::ZERO, None), &mut budget);
+    assert_eq!(*budget.used, 0, "a tile too long for the run is not placed");
+    drawing_pieces_with_budget(&doc, &second, &open, &stroke(1.0), None, (Vec2::ZERO, None), &mut budget);
+    assert_eq!(*budget.used, 1);
+}
+
+#[test]
 fn pattern_symbols_use_mounted_brush_resources() {
     use vectorcraft_doc::placed_document::{PageBox, prime};
     use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, Symbol};

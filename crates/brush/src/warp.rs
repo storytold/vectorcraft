@@ -351,38 +351,6 @@ fn oriented_pattern_corner(pb: &PatternBrush, outer: bool) -> Option<(Node, Rect
     oriented_tile(art.as_ref()?, frame, pb.flip_along, pb.flip_across)
 }
 
-/// Resolve a pattern's linked artwork in its owning document before measuring
-/// or bending it. The stored brush keeps its symbol references. A missing,
-/// cyclic or over-budget instance makes this tile unavailable as a whole.
-pub(crate) fn resolve_pattern<'a>(pb: &'a PatternBrush, doc: &Document, budget: &mut BrushSymbolBudget<'_>) -> std::borrow::Cow<'a, PatternBrush> {
-    let has_symbol = |art: &Node| {
-        let mut linked = false;
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| linked |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
-        linked
-    };
-    if ![&pb.outer_corner, &pb.inner_corner, &pb.start, &pb.end].into_iter().flatten().any(has_symbol) {
-        return std::borrow::Cow::Borrowed(pb);
-    }
-    let mut tile = |art: &Node, bend: bool| {
-        if !has_symbol(art) {
-            return Some(art.clone());
-        }
-        if !art.visible || art.opacity <= 0.0 {
-            return None;
-        }
-        let art = resolve_tile(art, doc, budget, &mut Vec::new())?;
-        // Start and end tiles bend. A tile with no bendable paths must not
-        // reserve space. Corners are stamped and may contain other art.
-        if bend && prepared(&art, 1.0).is_none() { None } else { Some(art) }
-    };
-    let mut resolved = pb.clone();
-    resolved.outer_corner = pb.outer_corner.as_ref().and_then(|n| tile(n, false));
-    resolved.inner_corner = pb.inner_corner.as_ref().and_then(|n| tile(n, false));
-    resolved.start = pb.start.as_ref().and_then(|n| tile(n, true));
-    resolved.end = pb.end.as_ref().and_then(|n| tile(n, true));
-    std::borrow::Cow::Owned(resolved)
-}
-
 /// Expand instances with the same overrides, slice placement and accounting
 /// used for brush art elsewhere. Keep each instance's group appearance and
 /// linked mask around the placed definition.
@@ -454,6 +422,84 @@ fn resolve_tile(n: &Node, doc: &Document, budget: &mut BrushSymbolBudget<'_>, st
         map_mask(&mut out, |_| Some(art));
     }
     Some(out)
+}
+
+/// Optional tiles are prepared only when a track asks for them. Their writer
+/// charge is committed only when a tile is placed, and only once per prepared
+/// tile. Generation work itself is still charged while resolving instances.
+struct PatternTiles<'a, 'b, 'c> {
+    brush: &'a PatternBrush,
+    doc: &'a Document,
+    budget: &'b mut BrushSymbolBudget<'c>,
+    slots: [Option<((Node, Rect), u64, bool)>; 4],
+    tried: [bool; 4],
+}
+
+impl<'a, 'b, 'c> PatternTiles<'a, 'b, 'c> {
+    const OUTER: usize = 0;
+    const INNER: usize = 1;
+    const START: usize = 2;
+    const END: usize = 3;
+
+    fn new(brush: &'a PatternBrush, doc: &'a Document, budget: &'b mut BrushSymbolBudget<'c>) -> Self {
+        Self { brush, doc, budget, slots: std::array::from_fn(|_| None), tried: [false; 4] }
+    }
+
+    fn prepare(&mut self, index: usize) -> bool {
+        if self.tried[index] {
+            return self.slots[index].is_some();
+        }
+        self.tried[index] = true;
+        let (art, frame) = match index {
+            Self::OUTER => (&self.brush.outer_corner, self.brush.outer_corner_frame),
+            Self::INNER => (&self.brush.inner_corner, self.brush.inner_corner_frame),
+            Self::START => (&self.brush.start, self.brush.start_frame),
+            Self::END => (&self.brush.end, self.brush.end_frame),
+            _ => unreachable!(),
+        };
+        let Some(art) = art else { return false };
+        let mut linked = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| linked |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        let mut used = *self.budget.used;
+        let before = used;
+        let art = if linked {
+            if !art.visible || art.opacity <= 0.0 {
+                return false;
+            }
+            let mut scratch = BrushSymbolBudget { used: &mut used, limit: self.budget.limit, depth_limit: self.budget.depth_limit, left_out: false };
+            let art = resolve_tile(art, self.doc, &mut scratch, &mut Vec::new());
+            self.budget.left_out |= scratch.left_out;
+            let Some(art) = art else { return false };
+            if index >= Self::START && prepared(&art, 1.0).is_none() {
+                return false;
+            }
+            art
+        } else {
+            art.clone()
+        };
+        let Some((art, bounds)) = oriented_tile(&art, frame, self.brush.flip_along, self.brush.flip_across) else { return false };
+        self.slots[index] = Some(((art, bounds), used - before, false));
+        true
+    }
+
+    fn place(&mut self, index: usize) -> bool {
+        let Some((_, cost, charged)) = self.slots[index].as_ref() else { return false };
+        let (cost, charged) = (*cost, *charged);
+        if !charged {
+            if self.budget.used.saturating_add(cost) > self.budget.limit {
+                self.budget.left_out = true;
+                self.slots[index] = None;
+                return false;
+            }
+            *self.budget.used += cost;
+            self.slots[index].as_mut().unwrap().2 = true;
+        }
+        true
+    }
+
+    fn get(&self, index: usize) -> Option<&(Node, Rect)> {
+        self.slots[index].as_ref().map(|(tile, _, _)| tile)
+    }
 }
 
 /// Returns whether the renderer can orient the artwork in the brush's direction.
@@ -1385,20 +1431,22 @@ fn masked(n: Node, quad: &[Point], p: Point, towards: Vec2) -> Option<Node> {
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
 /// middle, and each corner tile at the scale at its corner.
-pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2) -> Vec<Node> {
+pub(crate) fn pattern(
+    pb: &PatternBrush,
+    doc: &Document,
+    budget: &mut BrushSymbolBudget<'_>,
+    bp: &BezPath,
+    weight: f64,
+    stroke: &StrokeLayer,
+    origin: Vec2,
+) -> Vec<Node> {
     let orient = |n: &Node, frame| oriented_tile(n, frame, pb.flip_along, pb.flip_across);
     let Some(side) = orient(&pb.side, pb.side_frame) else { return vec![] };
     let scale_at = |p: f64| pattern_scale_at(pb, weight, p);
     let (k, varies) = pattern_scale(pb, weight, stroke);
-    let outer = oriented_pattern_corner(pb, true);
-    let inner = oriented_pattern_corner(pb, false);
-    let start = pb.start.as_ref().and_then(|n| orient(n, pb.start_frame));
-    let end = pb.end.as_ref().and_then(|n| orient(n, pb.end_frame));
+    let mut tiles = PatternTiles::new(pb, doc, budget);
     let tw = side.1.width() * k;
     let gap = tw * pb.spacing.max(0.0) / 100.0;
-    // Each kind of corner takes its own art, else its source, else the other kind's art.
-    let outer_tile = outer.as_ref().map(Corner::Art).or(pb.outer_source.map(Corner::Source));
-    let inner_tile = inner.as_ref().map(Corner::Art).or(pb.inner_source.map(Corner::Source));
     let mut out = Budget::default();
     for t in tracks_at(bp, TRACK_TOL, origin) {
         if out.full() {
@@ -1449,8 +1497,21 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let kc = ks(at);
             let (a, b) = t.in_out(i);
             // Turning towards the left normal puts the tile's +y side on the inside.
-            let tile =
-                if turns_inside(a, b) { inner_tile.or(outer.as_ref().map(Corner::Art)) } else { outer_tile.or(inner.as_ref().map(Corner::Art)) };
+            // Each kind takes its own art, else its source, else the other kind's art.
+            let (primary, secondary, source) = if turns_inside(a, b) {
+                (PatternTiles::INNER, PatternTiles::OUTER, pb.inner_source)
+            } else {
+                (PatternTiles::OUTER, PatternTiles::INNER, pb.outer_source)
+            };
+            let tile = if tiles.prepare(primary) && tiles.place(primary) {
+                tiles.get(primary).map(Corner::Art)
+            } else if let Some(source) = source {
+                Some(Corner::Source(source))
+            } else if tiles.prepare(secondary) && tiles.place(secondary) {
+                tiles.get(secondary).map(Corner::Art)
+            } else {
+                None
+            };
             let (art, bb) = match tile {
                 Some(Corner::Art(tile)) => tile,
                 Some(Corner::Source(source)) => {
@@ -1508,26 +1569,28 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             }
             a += trim(ca);
             b -= trim(cb);
-            if !t.closed
-                && ri == 0
-                && let Some(st) = &start
-            {
+            if !t.closed && ri == 0 && tiles.prepare(PatternTiles::START) {
+                let st = tiles.get(PatternTiles::START).unwrap();
                 // As long as the scale at its middle.
                 let breaks: Option<Vec<f64>> = marks.as_ref().map(|m| m.iter().map(|&m| 2.0 * (m - a)).collect());
                 let w = end_tile_length(st.1.width(), b - a, &|w| ks(a + w / 2.0), breaks.as_deref());
-                if b - a > w {
-                    out.take(tile_scaled(&t, st, a, a + w, &ks, marks.as_deref()));
+                if b - a > w
+                    && let Some(piece) = tile_scaled(&t, st, a, a + w, &ks, marks.as_deref())
+                    && tiles.place(PatternTiles::START)
+                {
+                    out.take(Some(piece));
                     a += w;
                 }
             }
-            if !t.closed
-                && ri + 1 == nruns
-                && let Some(en) = &end
-            {
+            if !t.closed && ri + 1 == nruns && tiles.prepare(PatternTiles::END) {
+                let en = tiles.get(PatternTiles::END).unwrap();
                 let breaks: Option<Vec<f64>> = marks.as_ref().map(|m| m.iter().map(|&m| 2.0 * (b - m)).collect());
                 let w = end_tile_length(en.1.width(), b - a, &|w| ks(b - w / 2.0), breaks.as_deref());
-                if b - a > w {
-                    out.take(tile_scaled(&t, en, b - w, b, &ks, marks.as_deref()));
+                if b - a > w
+                    && let Some(piece) = tile_scaled(&t, en, b - w, b, &ks, marks.as_deref())
+                    && tiles.place(PatternTiles::END)
+                {
+                    out.take(Some(piece));
                     b -= w;
                 }
             }
