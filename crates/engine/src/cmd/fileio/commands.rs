@@ -86,6 +86,15 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::font_export::command
         ),
         cmd!(
+            query "document.exportFontCollection",
+            "Export Font Collection",
+            [],
+            None,
+            "{format: ttc|otc, documents?: [index…], path?, acknowledgeLoss?} exports two to four open drawings of one family as a TrueType (ttc) or CFF (otc) font collection, each drawing with its saved font settings. Each drawing needs saved font settings with the same family name and a different family style. documents lists zero-based open drawing indices in face order; by default the collection holds every open drawing whose saved family matches the active drawing's, ordered Regular, Italic, Bold and Bold Italic. Faces share identical tables. The collection is at most 128 MiB. Choose a path other than an open drawing or omit path for dataBase64. Returns {format, documents, styles}.",
+            has_doc,
+            crate::font_collection::command
+        ),
+        cmd!(
             "document.open",
             "Open Document",
             [],

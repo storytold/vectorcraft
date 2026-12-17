@@ -1184,7 +1184,14 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(cmd, "Specify a nonempty path."))).transpose()?;
     if let Some(dest) = path {
         crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
-        if session.documents().iter().filter_map(|doc| doc.path.as_deref().or(doc.links_from.as_deref())).any(|path| fileio::same_file(path, dest)) {
+        // A drawing saved under a new name keeps the file it was read from in `links_from`.
+        if session
+            .documents()
+            .iter()
+            .flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()])
+            .flatten()
+            .any(|path| fileio::same_file(path, dest))
+        {
             return Err(bad(cmd, "Choose a font destination other than an open drawing."));
         }
         for doc in session.documents() {
@@ -1269,6 +1276,32 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
     fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))
+}
+
+/// The saved family name and style of a drawing, or `None` when it has no saved font settings.
+pub fn saved_family_style(doc: &Document) -> Option<(String, Style)> {
+    let settings: Settings = serde_json::from_value(doc.unknown.get(KEY)?.clone()).ok()?;
+    Some((settings.family.trim().to_owned(), settings.features.style))
+}
+
+/// Exports a drawing with its saved font settings, as `document.exportFont` does without overrides.
+pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, String> {
+    let settings: Settings = doc
+        .unknown
+        .get(KEY)
+        .and_then(|saved| serde_json::from_value(saved.clone()).ok())
+        .ok_or("Save font settings in each drawing of the collection.")?;
+    let mut letters = collect_outlines(
+        doc,
+        &settings.sequence,
+        settings.baseline,
+        settings.auto_space,
+        settings.margin,
+        OutlineUse::Output(format),
+        &settings.features,
+    )?;
+    settings.features.apply(&mut letters)?;
+    export(&letters, &settings.family, &settings.pairs, format)
 }
 
 pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters, String> {
