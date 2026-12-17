@@ -1194,9 +1194,10 @@ fn solid_geo_width(node: &vectorcraft_doc::Node) -> f64 {
     max_x - min_x
 }
 
-/// Issue #12264: typing true isometric angles (`45°`, `-35.264°`, `30°`) into Extrude & Bevel (Classic) keeps tall
-/// vertical extrusions aligned instead of drifting sideways as `-35.3°` (1-decimal rounding) or `-35.26°` (2-decimal
-/// rounding) does, and shows Custom in Presets rather than aliasing Isometric Top's `-35.26°`.
+/// Issue #12264: choosing the `Isometric Top` preset or typing true isometric angles (`45°`, `-35.264°`, `30°`) into
+/// Extrude & Bevel (Classic) keeps tall vertical extrusions aligned instead of drifting sideways as `-35.3°`
+/// (1-decimal rounding) or `-35.26°` (2-decimal rounding) does, while preserving `Isometric Top` in Presets for
+/// both `-35.264°` and legacy `-35.26°` (0.005 match tolerance) and showing `Custom` for `-35.3°`.
 #[test]
 fn extrude_bevel_classic_isometric_precision_prevents_tall_extrusion_drift() {
     let width_for = |depth: f64, ry_text: &str, expected_preset: &str| {
@@ -1214,11 +1215,32 @@ fn extrude_bevel_classic_isometric_precision_prevents_tall_extrusion_drift() {
         solid_geo_width(node)
     };
 
-    let base_width = width_for(0.0, "-35.264", "Custom");
-    let exact_drift = (width_for(1000.0, "-35.264", "Custom") - base_width).abs();
+    let base_width = width_for(0.0, "-35.264", "Isometric Top");
+
+    let mut preset_h = drawn(SQUARE, CLASSIC_EXTRUDE);
+    preset_h.set("depth", json!(1000.0));
+    preset_h.set("__page", json!("rotation"));
+    preset_h.press("Presets");
+    for _ in 0..ROTATION_PRESETS.len() {
+        if preset_h.fixture.by_label("Isometric Top").is_some() {
+            break;
+        }
+        preset_h.fixture.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    preset_h.press("Isometric Top");
+    preset_h.settle();
+    assert_eq!(preset_h.shown("Presets").as_deref(), Some("Isometric Top"));
+    preset_h.ok();
+    let preset_app = preset_h.app();
+    let preset_state = preset_app.session.doc().unwrap();
+    let preset_node = preset_state.doc.node(preset_state.selection.objects[0]).unwrap();
+    let preset_drift = (solid_geo_width(preset_node) - base_width).abs();
+
+    let exact_drift = (width_for(1000.0, "-35.264", "Isometric Top") - base_width).abs();
     let two_decimal_drift = (width_for(1000.0, "-35.26", "Isometric Top") - base_width).abs();
     let one_decimal_drift = (width_for(1000.0, "-35.3", "Custom") - base_width).abs();
 
+    assert!(preset_drift < 0.01, "Isometric Top preset keeps tall extrusion vertical (drift {preset_drift} pt)");
     assert!(exact_drift < 0.01, "true isometric -35.264° keeps tall extrusion vertical (drift {exact_drift} pt)");
     assert!(
         two_decimal_drift > exact_drift * 5.0,

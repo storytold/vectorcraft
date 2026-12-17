@@ -590,7 +590,7 @@ fn presets_row(on_set: fn(&mut DialogFields, &str, Value) -> Result<(), String>)
             None
         } else {
             let angles = ROTATION_KEYS.map(|key| fields.number(key).unwrap_or(0.0));
-            ROTATION_PRESETS.iter().position(|(_, preset)| preset.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.0005))
+            ROTATION_PRESETS.iter().position(|(_, preset)| preset.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.005))
         };
         let mut titles: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
         titles.push(tl!("Custom").to_string());
