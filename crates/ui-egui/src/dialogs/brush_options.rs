@@ -573,8 +573,10 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
             if let Some(picked) = Select::new(name.clone(), Bind::given(mode.clone()), &entries).id_salt("mode").show(ui).events.committed() {
                 edits.push((mode_id.clone(), FieldValue::Text(picked.clone())));
             }
-            Field::new(tl!("Variation:")).id_salt("variation").show(ui, |ui, _| {
-                let typed = NumberField::new(tl!("Variation:"), Bind::given(Some(clamped(d, &variation_id, (0.0, max)))))
+            let spread = clamped(d, &variation_id, (0.0, max));
+            let field = Field::new(tl!("Variation:")).id_salt("variation");
+            super::variation::zero_variation_help(field, mode != Variation::Fixed.id(), spread).show(ui, |ui, _| {
+                let typed = NumberField::new(tl!("Variation:"), Bind::given(Some(spread)))
                     .range(0.0..=max)
                     .unit(suffix)
                     .fixed_decimals(decimals as _)
