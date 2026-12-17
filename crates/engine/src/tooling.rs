@@ -2246,6 +2246,10 @@ impl Session {
         Ok(())
     }
 
+    fn doc_edited(&self, before: Option<(u64, std::sync::Arc<vectorcraft_doc::Document>)>) -> bool {
+        before.is_some_and(|(uid, doc)| self.active().is_some_and(|st| st.uid == uid && !std::sync::Arc::ptr_eq(&doc, &st.doc)))
+    }
+
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
     /// in place of the one kept before it, and the kept preview is applied before any other action.
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
@@ -2364,7 +2368,7 @@ impl Session {
                 }
                 // The place cursor's file, read within the roots of whoever loaded the cursor.
                 Action::Exec(cmd, mut p) if cmd == "file.place" => {
-                    let before = self.active().map(|st| std::sync::Arc::clone(&st.doc));
+                    let before = self.active().map(|st| (st.uid, std::sync::Arc::clone(&st.doc)));
                     crate::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
                     if let Some(params) = p.as_object_mut() {
                         for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
@@ -2373,7 +2377,7 @@ impl Session {
                     }
                     let roots = self.place_queue_roots.clone();
                     let result = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?;
-                    doc_changed = before.is_some_and(|b| self.active().is_some_and(|st| !std::sync::Arc::ptr_eq(&b, &st.doc)));
+                    doc_changed = self.doc_edited(before);
                     let mut warnings: Vec<_> = result.get("warning").and_then(Value::as_str).into_iter().collect();
                     for warning in result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                         if !warnings.contains(&warning) {
@@ -2385,7 +2389,7 @@ impl Session {
                     }
                 }
                 Action::Exec(cmd, mut p) => {
-                    let before = self.active().map(|st| std::sync::Arc::clone(&st.doc));
+                    let before = self.active().map(|st| (st.uid, std::sync::Arc::clone(&st.doc)));
                     // A click that draws (the Flare tool's, a shape the Shaper recognizes) leaves the
                     // selection as it was while Select Newly Drawn Objects is off.
                     if !self.prefs.select_newly_drawn_objects {
@@ -2394,7 +2398,7 @@ impl Session {
                     // A command's warning (Crop Image's when the image couldn't be decoded) goes to the
                     // status bar too.
                     let result = self.execute(&cmd, &p)?;
-                    doc_changed = before.is_some_and(|b| self.active().is_some_and(|st| !std::sync::Arc::ptr_eq(&b, &st.doc)));
+                    doc_changed = self.doc_edited(before);
                     if let Some(w) = result.get("warning").and_then(Value::as_str) {
                         ui.push(UiRequest::Status(w.to_string()));
                     }

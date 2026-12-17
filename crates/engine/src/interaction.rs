@@ -120,6 +120,17 @@ impl Interaction {
         self.preview_defaults_only = false;
     }
 
+    pub(crate) fn discard_queued_preview(&mut self) {
+        if self.preview_queued {
+            self.preview = None;
+            self.preview_warn_on_snap = false;
+            self.preview_queued = false;
+            if let Some((_, armed)) = &mut self.select_on_commit {
+                *armed = false;
+            }
+        }
+    }
+
     /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
     pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
         (tool_paints

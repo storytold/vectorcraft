@@ -1540,6 +1540,7 @@ impl Session {
         }
         let st = self.doc_mut()?;
         if let Some(it) = &mut st.interaction {
+            let doc_unchanged = Arc::ptr_eq(&st.doc, &it.doc);
             // Keep this preview's row snapshots independent of the undo baseline.
             it.active_appearance_item = Some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
@@ -1549,7 +1550,7 @@ impl Session {
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
             it.clear_preview_commands();
-            if (!preserve_select_on_commit || r.is_err())
+            if (!preserve_select_on_commit || it.preview.is_none() || doc_unchanged)
                 && let Some((_, armed)) = &mut it.select_on_commit
             {
                 *armed = false;

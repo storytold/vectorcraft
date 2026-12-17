@@ -772,4 +772,57 @@ fn width_tool_select_on_commit_tracks_surviving_width_preview() {
         assert_eq!(s.doc().unwrap().selection.objects, vec![closed_id], "realtime={realtime}: resumed start-handle drag selects `closed_id`");
         assert!(s.doc().unwrap().doc.node(closed_id).unwrap().appearance.stroke().unwrap().profile_start_norm() > 0.0);
     }
+
+    // 4. With Real-time Drawing off, a direct `Exec` inside the interaction discards the queued
+    //    Width preview and disarms `select_on_commit` so committing does not select untouched `b`.
+    let (mut s, a, _) = circle();
+    s.prefs.real_time_drawing = false;
+    let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+    let c = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 350, "x2": 300, "y2": 350})).unwrap()["id"].as_u64().unwrap());
+    s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.select_tool("width", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 220.0), v).unwrap();
+    s.apply_actions(vec![
+        vectorcraft_tools::Action::Exec("stroke.set".into(), json!({"ids": [c.0], "weight": 25})),
+        vectorcraft_tools::Action::Commit,
+    ])
+    .unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+    assert!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.is_none());
+
+    // 5. With Real-time Drawing on, a no-op start-point preview disarms `select_on_commit`, so an
+    //    appended direct edit on another object in the same interaction keeps `a` selected.
+    let (mut s, closed_id, (ux, uy)) = circle();
+    s.execute("stroke.set", &json!({"ids": [closed_id.0], "profile": "lens"})).unwrap();
+    let other = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+    let third = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 450, "x2": 80, "y2": 450})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.select_tool("width", v).unwrap();
+    let start = s.doc().unwrap().doc.node(closed_id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    s.pointer(&PointerEvent::new(PointerKind::Move, start.x, start.y), v).unwrap();
+    let hx = start.x + 14.0 * ux;
+    let hy = start.y + 14.0 * uy;
+    s.pointer(&PointerEvent::new(PointerKind::Down, hx, hy), v).unwrap();
+    s.apply_actions(vec![
+        vectorcraft_tools::Action::Preview("stroke.widthProfile.setStart".into(), json!({"id": closed_id.0, "start": 0.0})),
+        vectorcraft_tools::Action::Exec("stroke.set".into(), json!({"ids": [third.0], "weight": 25})),
+        vectorcraft_tools::Action::Commit,
+    ])
+    .unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other]);
+
+    // 6. `Action::SelectIfEdited` ignores tab switches (`document.activate`) that change active tab without editing.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+    let first_tab_obj = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+    s.apply_actions(vec![
+        vectorcraft_tools::Action::Exec("document.activate".into(), json!({"index": 0})),
+        vectorcraft_tools::Action::SelectIfEdited(first_tab_obj),
+    ])
+    .unwrap();
+    assert!(s.doc().unwrap().selection.objects.is_empty());
 }
