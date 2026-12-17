@@ -6,7 +6,7 @@
 //! the selection (`vectorcraft_engine::auto_simplify_level`), so the canvas first shows the
 //! auto-simplified paths, as the Simplify help page describes
 //! (https://helpx.adobe.com/illustrator/desktop/draw-shapes-and-paths/modify-paths/manually-simplify-paths.html).
-//! `vectorcraft_pathops::simplify_level_tolerance` maps levels to tolerances.
+//! `craft_pathops::simplify_level_tolerance` maps levels to tolerances.
 //!
 //! The strip ([`Strip`]) is shared with Object › Path › Smooth's slider (`smooth_slider`) through
 //! [`StripKind`]. The canvas body calls [`show`] once per frame.

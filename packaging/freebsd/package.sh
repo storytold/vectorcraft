@@ -3,7 +3,7 @@
 #
 #   $DIST/vectorcraft-<version>-freebsd-<arch>.tar.gz   a /usr/local-style tree:
 #       vectorcraft-<version>-freebsd-<arch>/{bin, share/applications, share/icons, share/mime,
-#       share/metainfo, share/doc/vectorcraft}
+#       share/metainfo, share/doc/vectorcraft, share/vectorcraft/fonts}
 #
 # Install by copying the tree's contents into /usr/local, e.g.
 #   tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
@@ -74,6 +74,8 @@ copy_docs "$STAGE/share/doc/vectorcraft"
 for f in NOTICE ASSETS.md; do
   if [[ -f "$ROOT/$f" ]]; then cp "$ROOT/$f" "$STAGE/share/doc/vectorcraft/"; fi
 done
+# The fonts the programs read from ../share/vectorcraft/fonts beside bin.
+write_font_folder "$STAGE/share/vectorcraft/fonts" "$STAGE/bin/vectorcraft" "$STAGE/bin/vectorcraft-cli"
 
 # ---- .tar.gz -------------------------------------------------------------------------------------
 tar -C "$WORK" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"

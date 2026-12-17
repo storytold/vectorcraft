@@ -346,6 +346,44 @@ fn scale_text_attributes_bakes_group_scale_and_undoes() {
     near(text(&s, id).runs[0].style.size, 12.0);
 }
 
+#[test]
+fn scale_text_attributes_reports_contour_refusals() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut s = session();
+    let fill = create(&mut s, 12.0);
+    let stroke = create(&mut s, 12.0);
+    let plain = create(&mut s, 12.0);
+    let contour = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Contour,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    for id in [fill, stroke] {
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        if id == fill {
+            style.fill = contour.clone();
+        } else {
+            style.stroke = contour.clone();
+            style.stroke_width = 2.0;
+        }
+    }
+    s.execute("object.scale", &json!({"ids": [fill.0, stroke.0, plain.0], "sx": 200, "sy": 300})).unwrap();
+    let before = [text(&s, fill), text(&s, stroke)];
+    let error = s.execute("type.scaleTextAttributes", &json!({"ids": [fill.0, stroke.0]})).unwrap_err().to_string();
+    assert!(error.contains("character contour"), "{error}");
+
+    let result = s.execute("type.scaleTextAttributes", &json!({"ids": [fill.0, stroke.0, plain.0]})).unwrap();
+    assert_eq!(result["changed"], 1);
+    assert!(result["warning"].as_str().unwrap().contains("character contour"));
+    assert_eq!(result["skipped"][0]["id"], fill.0);
+    assert_eq!(result["skipped"][1]["id"], stroke.0);
+    assert!(result["skipped"].as_array().unwrap().iter().all(|entry| entry["reason"].as_str().unwrap().contains("character contour")));
+    assert_eq!([text(&s, fill), text(&s, stroke)], before);
+    assert!(text(&s, plain).runs[0].style.size > 12.0);
+}
+
 /// Scale Text Attributes bakes a horizontal stretch into the Horizontal Scale: tracked type stays
 /// where the stretch drew it, as tracking is measured in the em the Horizontal Scale draws
 /// (`vectorcraft_text::spacing_scale`). It used to lose the stretch's share of the tracking.

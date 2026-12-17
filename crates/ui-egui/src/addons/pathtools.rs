@@ -55,12 +55,11 @@ pub const BOUNDING_RECTANGLE: &str = "addon.pathtools.boundingRectangle";
 pub const BOUNDING_CIRCLE: &str = "addon.pathtools.boundingCircle";
 /// Add Inscribed Circle's command, whose menu item runs it with no dialog.
 pub const INSCRIBED_CIRCLE: &str = "addon.pathtools.inscribedCircle";
+pub const CENTERLINE: &str = "addon.pathtools.centerline";
 /// The close modes, as `addon.pathtools.close` names them, and their labels.
 const CLOSE_MODES: [(&str, &str); 3] = [("handles", "Keep Handles"), ("straight", "Straight"), ("smooth", "Smooth")];
 /// The Anchor Inspector's anchor edits: X and Y, and each handle's length and angle, label and field side by side.
 const COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content, ColumnWidth::fill(1.0), ColumnWidth::Content, ColumnWidth::fill(1.0)];
-/// The close buttons, one share each.
-const CLOSE_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
 /// The buttons that run an add-on command on the selection, as (label, command).
 const ACTIONS: [(&str, &str); 4] = [
     ("Make Smooth", "addon.pathtools.smooth"),
@@ -122,9 +121,9 @@ pub(crate) fn effect_choices(effect: &str, key: &str) -> Option<&'static [(&'sta
 }
 
 /// Object › Plug-ins › Path Precision Tools.
-pub fn menu() -> Vec<Node> {
+pub fn menu(show_centerline: bool) -> Vec<Node> {
     let tool = |label, id: &str| cp(label, "tool.select", json!({ "tool": id }));
-    vec![
+    let mut items = vec![
         tool("Anchor Eraser Brush", anchor_eraser::ID),
         tool("Extend Path Tool", extend_path::ID),
         tool("Measure & Inspect Tool", measure_inspect::ID),
@@ -149,7 +148,15 @@ pub fn menu() -> Vec<Node> {
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
         cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
         cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
-    ]
+    ];
+    if show_centerline {
+        items.push(cp(
+            "Centerline…",
+            CENTERLINE,
+            json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false }),
+        ));
+    }
+    items
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.
@@ -170,7 +177,9 @@ fn polar(p: Point, h: Point) -> Option<(f64, f64)> {
 
 /// What the Anchor Inspector shows for the selection.
 pub(crate) fn readout(app: &VectorcraftApp) -> Readout {
-    let Some((a, count)) = first_anchor(app) else { return Readout { count: 0, anchor: None } };
+    let Some((a, count)) = first_anchor(app) else {
+        return Readout { count: 0, anchor: None };
+    };
     let origin = app.ruler_origin();
     let handles = [a.h_in, a.h_out].map(|h| polar(a.p, h));
     let anchor = AnchorReadout {
@@ -240,7 +249,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
             // A handle's length is a size: `50%` is half of it.
             let len = fields::size_field(ui, tl!("Length"), anchor.map(|a| a.lengths[i]), lengths);
             edits.push(length(ui, if i == 0 { "in-length" } else { "out-length" }, len, &|v| json!({ format!("{side}Length"): v })));
-            Text::new("∠").show(ui);
+            Text::new(tl!("Angle")).show(ui);
             let shown = anchor.and_then(|a| a.angles[i]).map(|v| in_turn_of(v, typed_angles[i]));
             let events = angle(ui, if i == 0 { "in-angle" } else { "out-angle" }, shown);
             typed_angles[i] = if events.ended().is_some() { None } else { events.value().copied().flatten().or(typed_angles[i]) };
@@ -263,9 +272,10 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
             points = v as u32;
         }
     });
-    // The label above and the three ways under it: beside the label they overflow a narrow dock.
+    // The label above and the three ways under it: beside the label they overflow a narrow dock. Each button keeps its
+    // label's width, and a button the line has no room for goes to the next line.
     Text::new(tl!("Close Path:")).show(ui);
-    let _ = Grid::new(&CLOSE_COLUMNS).show(ui, |ui, _| {
+    let _ = Row::new().wrap(true).show(ui, |ui, _| {
         for (mode, label) in CLOSE_MODES {
             if clicked(&Button::new(tl!(label)).enabled(selected).show(ui)) {
                 action = Some(("addon.pathtools.close", json!({ "mode": mode })));

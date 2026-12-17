@@ -17,8 +17,8 @@ mod presentation;
 
 pub(crate) use held_tool::{HeldTool, note_tool_use};
 pub(crate) use labels::{leave_to_labels, run_left_by_labels};
-use presentation::escape_resets_rotation;
-pub(crate) use presentation::presentation_step;
+pub(crate) use presentation::{RotationEscape, presentation_step};
+use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, and every other command runs as its menu item does.
@@ -79,6 +79,26 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
+    // Changing only the borrowed tool is safe between a drawing tool's clicks. Use the
+    // firing chord so a Cmd/Ctrl release before dispatch cannot turn it into a permanent switch.
+    if fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && command.id == "tool.switchSelectionTools"
+        && fired.mods.cmd
+        && app.session.prefs.keep_drawing_tool_during_selection_hold
+    {
+        let mods = vectorcraft_tools::Mods { cmd: true, ctrl: fired.mods.ctrl, shift: fired.mods.shift, alt: fired.mods.alt, space: false };
+        let hold_is_current = ctx.input(|input| {
+            input.focused
+                && input.modifiers.command
+                && !input.events.iter().skip(fired.place.map_or(0, |place| place.saturating_add(1))).any(selection_hold_ended)
+        });
+        if app.session.switch_lent_selection_tool(&mods, hold_is_current && fired.phase == FirePhase::Press).is_some() {
+            app.canvas.hover_cursor = None;
+            ctx.request_repaint();
+            return;
+        }
+    }
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
     // commands did.
@@ -137,12 +157,31 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
+    #[cfg(windows)]
+    let original_read = if fired.source == FireSource::Key && command.id.starts_with("edit.paste") {
+        crate::sysclip::shortcut_offer(ctx, fired.time).map(|offer| app.services.clipboard_read_later.replace(offer))
+    } else {
+        None
+    };
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
     }
+    #[cfg(windows)]
+    if let Some(original_read) = original_read {
+        app.services.clipboard_read_later = original_read;
+    }
     if picked {
         crate::palette::record_pick(app, command);
+    }
+}
+
+/// A physical release or loss of focus ends the current temporary selection-tool choice.
+pub(crate) fn selection_hold_ended(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::WindowFocused(false) => true,
+        egui::Event::ModifiersChanged(mods) => !mods.command,
+        _ => false,
     }
 }
 
@@ -208,11 +247,31 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else ends
-/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode. With Escape
-/// Deselects on, a plain Escape that ends none of these deselects, unless a path is being drawn or a tool's gesture
-/// is running.
+/// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else goes to
+/// the tool when the tool claims it, or else ends the first thing on: pattern editing, isolation, Global Edit, a
+/// rotated view or, for an unmodified Escape, a full screen mode. With a tool other than Rotate View, a rotated view
+/// comes after the full screen mode and resets on the second of two Escape presses in a row: the first does what Escape
+/// does with that tool or ends what is on, wherever it was taken. A click, another key, a change of document, tool
+/// or angle, or loss of window focus starts the count again. With Escape Deselects on, a plain Escape that ends
+/// none of these deselects. An active tool edit keeps both the rotation and selection when Escape reaches the window.
 pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let pass = take_rotation_escape(app, ctx);
+    window_escape(app, ctx, pass.first);
+    if pass.arm {
+        app.ui.rotation_escape = rotation_escape(app);
+    }
+}
+
+/// An Escape pressed while the menu bar is open or has the keys: the menu takes it, and it counts as the first of the
+/// two Escape presses in a row that reset a rotated view ([`escape`]).
+pub(crate) fn menu_bar_escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if take_rotation_escape(app, ctx).arm {
+        app.ui.rotation_escape = rotation_escape(app);
+    }
+}
+
+/// The Escape of [`escape`], after the press before it (`first_escape`) was read.
+fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Option<RotationEscape>) {
     // Cancel reads the same in either reading direction.
     if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
         return;
@@ -228,7 +287,7 @@ pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::canvas::apply_requests(app, r);
         return;
     }
-    escape_ends_one_thing(app, ctx);
+    escape_ends_one_thing(app, ctx, first_escape);
 }
 
 /// In a floating panel's OS window, the keys none of its controls took, which production's palette windows passed
@@ -244,8 +303,10 @@ pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context)
     }
 }
 
-/// An Escape that nothing else took ends the first of these that is on.
-fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
+/// An Escape that nothing else took ends the first of these that is on. `first_escape` is the state the Escape press
+/// before it left, when no other input or loss of window focus came between. An active tool edit keeps the rotation
+/// and selection when Escape reaches the window.
+fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Option<RotationEscape>) {
     if app.session.active().is_some_and(|d| d.doc.pattern_edit.is_some()) {
         let _ = app.run("object.pattern.done", json!({}));
     } else if app.session.active().is_some_and(|d| d.isolation.is_some()) {
@@ -258,9 +319,15 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let _ = app.run("view.rotateReset", json!({}));
     } else if matches!(app.ui.screen_mode, 1 | 2) && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none()) {
         let _ = app.run("view.screenMode", json!({ "mode": 0 }));
-    } else if escape_resets_rotation(app, ctx) {
-        // An Escape that has nothing else to end resets a rotated view. A modified Escape does not leave a full
-        // screen mode, so it resets the view there.
+    } else if escape_resets_rotation(app, ctx)
+        && first_escape.is_some()
+        && first_escape == rotation_escape(app)
+        && !app.session.tool_busy()
+        && !app.session.tool_ends_on_escape(app.view_info())
+    {
+        // With another tool, the second of two Escape presses in a row resets a rotated view, in the same document,
+        // with the same tool and at the same angle as the first left. A modified Escape does not leave a full screen
+        // mode, so it counts there. The first press keeps the view's angle and goes on to Escape Deselects.
         let _ = app.run("view.rotateReset", json!({}));
     } else if app.session.prefs.escape_deselects
         && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none())
@@ -350,11 +417,12 @@ fn clicked_row(app: &VectorcraftApp, source: FireSource, c: &CommandRef) -> Opti
     Some(crate::menus::click_target(&row.label, &c.id, &c.params))
 }
 
-/// Params used when a shortcut invokes its command. The named panel function keys retain their
-/// toggle action when their bindings are reassigned.
+/// The named panel function keys toggle the tab group even when their bindings are reassigned.
+/// This function adds `toggle` and `toggleGroup` only when the command omits `toggle`.
 fn shortcut_params(c: &CommandRef) -> serde_json::Value {
     let mut params = if c.params.is_null() { json!({}) } else { c.params.clone() };
     if c.id == "window.panel"
+        && params.get("toggle").is_none()
         && matches!(
             params.get("panel").and_then(serde_json::Value::as_str),
             Some(

@@ -18,6 +18,7 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
+use super::state::why_off_with_graph_selection;
 use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::icons::ToolIcons;
@@ -31,7 +32,7 @@ pub(crate) const MAC_LABELS: &[&str] =
     &["Settings", "Appearance", "Services", "Hide VectorCraft", "Hide Others", "Show All", "Minimize", "Zoom", "Bring All to Front"];
 
 /// The tooltip of a row that is not built yet.
-const TODO_TOOLTIP: &str = "Coming soon — tracked in the parity plan";
+pub(crate) const TODO_TOOLTIP: &str = "Coming soon — tracked in the parity plan";
 
 /// The menus as the frame reads them.
 #[derive(Default)]
@@ -124,16 +125,16 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
         let previewing = d.interaction.as_ref().is_some_and(|it| !it.by_tool());
         (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
     }
-    (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts().len()).hash(&mut h);
+    (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts()).hash(&mut h);
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
     // What a click on the canvas or a key no field takes changes without a command: the tool (a tool's key, a held
-    // Space), the panels shown (Tab), the open panel flyout and the dock workspace's identity and revision (panels
-    // shown, hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard
-    // (a selection tool's press on one), and a dialog opened or closed (Escape, Enter).
+    // Space), the panels shown (Tab), the open panel flyout and what the menus read from the dock (panels shown,
+    // hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard (a
+    // selection tool's press on one), and a dialog opened or closed (Escape, Enter).
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
-    (&app.ui.open_panel, std::sync::Arc::as_ptr(&app.ui.dock_workspace).addr(), app.ui.dock_workspace.revision()).hash(&mut h);
+    (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
     (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
@@ -294,7 +295,7 @@ pub(crate) fn gate_lets(app: &VectorcraftApp, command: &CommandRef) -> bool {
     gate_open(&gate_state(app), command)
 }
 
-fn role(title: &str) -> MenuRole {
+pub(crate) fn role(title: &str) -> MenuRole {
     match title {
         "VectorCraft" => MenuRole::App,
         "File" => MenuRole::File,
@@ -367,7 +368,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
     // The Glyphs panel menu's East Asian glyph forms read the faces that draw the selected text from the layout this keeps.
     crate::panels::glyphs::refresh_form_faces(app);
     let listed = Listed::of(app);
-    let mut build = Build { app, lang: crate::i18n::current(), states: CommandStates::new(), refs: Vec::new(), checks: Checks::default() };
+    let mut build = Build { app, lang: crate::i18n::current(), states: States::default(), refs: Vec::new(), checks: Checks::default() };
     let menus: Vec<Menu> = menu_tree_named(app.session.prefs.font_names_in_english, &listed)
         .into_iter()
         .map(|(title, nodes)| {
@@ -377,7 +378,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
             if translated { menu.english(title) } else { menu }
         })
         .collect();
-    let Build { mut states, refs, mut checks, .. } = build;
+    let Build { states: mut built, refs, mut checks, .. } = build;
 
     // The catalog is built again only when what its rows are made from changed; edits and selection changes change
     // the rows' states alone.
@@ -402,13 +403,18 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
             CatalogRows { inputs, defs, known, accepted }
         }
     };
-    row_states(app, &rows, &mut states, &mut checks);
+    row_states(app, &rows.defs, &rows.known, &mut built, &mut checks);
+    let mut states = built.states;
     crate::panels::panel_menu_states(app, &mut states);
+    toolbar_item_states(app, &mut states, &mut checks);
+    quick_action_item_states(app, &mut states, &mut checks);
 
     app.menus.rows = Some(rows);
     app.menus.bar = MenuBar::new(menus);
     lay_out(app, target);
-    app.menus.states.edit(|s| *s = states);
+    if *app.menus.states != states {
+        app.menus.states.edit(|s| *s = states);
+    }
 }
 
 /// What the catalog's rows are made from: the editor's entries, the platform, the actions' function keys, the menu
@@ -524,20 +530,79 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
     }
 }
 
-/// The state of every catalog row the tree did not set, and of the engine commands the palette lists that no row
-/// names.
-fn row_states(app: &VectorcraftApp, rows: &CatalogRows, states: &mut CommandStates, checks: &mut Checks) {
-    for d in &rows.defs {
-        if states.get(&d.command).is_none() {
+/// The state of every catalog row in `defs` the tree did not set, and of the engine commands the palette lists that no
+/// row names (`known` holds the rows' keys).
+fn row_states(app: &VectorcraftApp, defs: &[CommandDef], known: &HashSet<String>, states: &mut States, checks: &mut Checks) {
+    for d in defs {
+        if !states.has(&d.command) {
             states.set(d.command.clone(), row_state(app, &d.command, &d.label, checks));
         }
     }
     // The engine commands the palette lists and no row names (Asset Export's Remove and Rename) are dimmed there and say
     // why, as the rows are.
-    for c in crate::palette::listed_engine_commands().filter(|c| !rows.known.contains(c.id)) {
+    for c in crate::palette::listed_engine_commands().filter(|c| !known.contains(c.id)) {
         let command = CommandRef::new(c.id);
-        if states.get(&command).is_none() {
+        if !states.has(&command) {
             states.set(command.clone(), row_state(app, &command, c.label, checks));
+        }
+    }
+}
+
+/// The states the menu tree and the catalog rows get during a rebuild, with the binding key ([`CommandRef::key`]) of
+/// each command given one. [`CommandStates::get`] compares a command with the states of the same id until it finds it,
+/// and every Type › Font row runs `text.setStyle`: with a large font library, looking up each font row there compares
+/// thousands. A command whose key is recorded has a state, since commands with equal keys are equal.
+#[derive(Default)]
+struct States {
+    states: CommandStates,
+    keys: HashSet<String>,
+}
+
+impl States {
+    /// Gives `command` `state`, in place of the state it had.
+    fn set(&mut self, command: CommandRef, state: CommandState) {
+        self.keys.insert(command.key());
+        self.states.set(command, state);
+    }
+
+    /// Whether `command` has a state: found by its key, else by [`CommandStates::get`], which also finds a command
+    /// equal to one with another key (JSON numbers `0.0` and `-0.0` are equal and write different keys).
+    fn has(&self, command: &CommandRef) -> bool {
+        self.keys.contains(command.key_text().as_ref()) || self.states.get(command).is_some()
+    }
+}
+
+/// The state of the menu bar's items that toolbars made with New Toolbar hold, where no row sets it: a "…" item with
+/// params of its own, whose button opens its dialog.
+fn toolbar_item_states(app: &VectorcraftApp, states: &mut CommandStates, checks: &mut Checks) {
+    if app.ui.custom_toolbars.iter().all(|bar| bar.commands.is_empty()) {
+        return;
+    }
+    let items = crate::custom_toolbars::items::menu_bar_items();
+    let held = app.ui.custom_toolbars.iter().flat_map(|bar| &bar.commands);
+    for item in held.filter_map(|id| items.find(id)).filter(|item| item.built()) {
+        let run = item.run();
+        if states.get(&run).is_none() {
+            states.set(run, row_state(app, &item.command, &item.label, checks));
+        }
+    }
+}
+
+/// The state of each menu bar item added to the selection's Quick Actions, where no row sets it.
+fn quick_action_item_states(app: &mut VectorcraftApp, states: &mut CommandStates, checks: &mut Checks) {
+    use crate::panels::properties::{default_actions, quick_actions};
+
+    let Some(kind) = quick_actions::kind(app) else { return };
+    if app.ui.quick_actions.get(kind).is_none_or(Vec::is_empty) {
+        return;
+    }
+    let defaults = default_actions(app);
+    let items = crate::custom_toolbars::items::menu_bar_items();
+    let held = app.ui.quick_actions.get(kind).into_iter().flatten().filter(|id| !defaults.iter().any(|(action, _)| action.command == *id));
+    for item in held.filter_map(|id| items.find(id)).filter(|item| item.built()) {
+        let run = item.run();
+        if states.get(&run).is_none() {
+            states.set(run, row_state(app, &item.command, &item.label, checks));
         }
     }
 }
@@ -546,15 +611,18 @@ fn row_states(app: &VectorcraftApp, rows: &CatalogRows, states: &mut CommandStat
 /// not on the row's params, so the rows that share an id (Effect's dialogs, Window's panels, the interface languages)
 /// run their command's check once.
 #[derive(Default)]
-struct Checks(std::collections::HashMap<String, Option<Option<String>>>);
+struct Checks {
+    by_command: std::collections::HashMap<String, Option<Option<String>>>,
+    graph_selection: Option<bool>,
+}
 
 impl Checks {
     fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
-        if let Some(why) = self.0.get(id) {
+        if let Some(why) = self.by_command.get(id) {
             return why.clone();
         }
-        let why = why_off(app, id);
-        self.0.insert(id.to_owned(), why.clone());
+        let why = why_off_with_graph_selection(app, id, &mut self.graph_selection);
+        self.by_command.insert(id.to_owned(), why.clone());
         why
     }
 }
@@ -637,7 +705,7 @@ pub(crate) fn item_title(app: &VectorcraftApp, lang: crate::i18n::Lang, id: &str
 struct Build<'a> {
     app: &'a VectorcraftApp,
     lang: crate::i18n::Lang,
-    states: CommandStates,
+    states: States,
     /// Every command reference the tree holds, its English label, and whether it is checkable.
     refs: Vec<(CommandRef, String, bool)>,
     checks: Checks,
@@ -660,11 +728,12 @@ impl Build<'_> {
             Node::Heading(text) => Node::Heading(self.title(&text, true)),
             // A plug-in's submenu shows its name as it is, as its items do, and so does a subfolder of
             // the Scripts folder.
-            Node::Submenu { label, children, role, platforms, .. } => {
+            Node::Submenu { label, children, role, platforms, open_with_disabled_children, .. } => {
                 let named = holds_plugin_commands(&children) || crate::scripts_menu::is_folder(&children);
                 let shown = self.title(&label, !named);
                 let translated = shown != label;
-                let mut submenu = Node::submenu(shown, self.nodes(children)).platforms(platforms);
+                let mut submenu =
+                    Node::submenu(shown, self.nodes(children)).platforms(platforms).open_with_disabled_children(open_with_disabled_children);
                 if translated {
                     submenu = submenu.english(label);
                 }
@@ -791,18 +860,20 @@ mod tests {
             let catalog = app.menus.catalog.as_ref().expect("the menus' catalog");
             catalog.defs().iter().find(|d| d.command.id == format!("tool:{tool}")).and_then(|d| d.icon.as_deref().map(str::to_owned))
         };
-        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"), "Classic is the default");
-        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"), "Classic is the default");
         assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"), "a tool whose icon did not change keeps it");
         let classic = app.menus.catalog_generation();
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "current"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("dc-rect"));
         assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"));
         assert_ne!(app.menus.catalog_generation(), classic, "the catalog's generation moves with the set");
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "classic"})).unwrap();
         refresh(&mut app, &ctx);
-        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"));
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
     }
 
     /// Edits and selection changes give the rows new states and leave the catalog's rows as they were made.
@@ -831,6 +902,23 @@ mod tests {
         assert_eq!(remade, 0, "11 rebuilds after edits and selection changes made the catalog's rows again");
         assert!(app.menus.states.get(&CommandRef::new("edit.undo")).is_some_and(CommandState::is_enabled), "the states follow the edits");
         assert!(app.menus.states.get(&CommandRef::new("object.group")).is_some_and(CommandState::is_enabled));
+    }
+
+    #[test]
+    fn rebuilding_the_menu_only_publishes_changed_command_states() {
+        let (mut app, _) = app_with_document();
+        let fonts = vectorcraft_text::FontDb::global();
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+        let target = app.menus.target.unwrap();
+        rebuild(&mut app, target);
+        let revision = app.menus.states.revision();
+        rebuild(&mut app, target);
+        assert_eq!(app.menus.states.revision(), revision);
+
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        rebuild(&mut app, target);
+        assert_ne!(app.menus.states.revision(), revision);
+        assert!(app.menus.states.get(&CommandRef::new("edit.undo")).is_some_and(CommandState::is_enabled));
     }
 
     /// A new Scripts revision that leaves the menu's rows as they were (the note before the first listing, or a read
@@ -975,6 +1063,117 @@ mod tests {
             assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
             assert!(app.menus.states.get(&CommandRef::new(id)).is_some_and(|s| !s.is_enabled()), "{id} is still dimmed");
         }
+    }
+
+    #[test]
+    fn a_rebuild_shares_the_graph_selection_across_graph_rows() {
+        let (mut app, ctx) = app_with_document();
+        let rows = ["graph.setData", "graph.setType", "graph.column", "graph.marker"];
+        let check = |app: &mut VectorcraftApp, walks, enabled| {
+            super::super::state::GRAPH_SELECTION_WALKS.set(0);
+            refresh(app, &ctx);
+            assert_eq!(super::super::state::GRAPH_SELECTION_WALKS.get(), walks);
+            for id in rows {
+                let row = app.menus.states.get(&CommandRef::new(id)).unwrap();
+                assert_eq!(row.is_enabled(), enabled, "{id}");
+            }
+        };
+
+        let rectangle = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        check(&mut app, 1, false);
+        assert_eq!(why_off(&app, "graph.setData"), Some(Some("select a graph".into())));
+
+        let graph = app
+            .run("graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 120, "height": 100, "rows": [[3, 2], [5, 4]]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        check(&mut app, 1, true);
+        let series = app
+            .session
+            .active()
+            .unwrap()
+            .doc
+            .node(vectorcraft_doc::NodeId(graph))
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .find(|child| child.extras().series_index == Some(1))
+            .unwrap()
+            .id;
+        app.run("select.set", json!({"ids": [rectangle, series.0]})).unwrap();
+        check(&mut app, 1, true);
+        let mixed = vectorcraft_engine::graph_type_subject(&app.session).unwrap();
+        assert_eq!(mixed.id.0, graph);
+        assert!(mixed.series.is_empty());
+        app.run("select.set", json!({"ids": [series.0]})).unwrap();
+        check(&mut app, 1, true);
+        assert_eq!(vectorcraft_engine::graph_type_subject(&app.session).unwrap().series, [1]);
+
+        app.run("select.none", json!({})).unwrap();
+        check(&mut app, 0, false);
+        assert_eq!(why_off(&app, "graph.setData"), Some(Some("nothing selected".into())));
+    }
+
+    /// The catalog rows the tree set keep the tree's states, and the catalog pass finds them without comparing states:
+    /// with 2,000 Type › Font rows, all `text.setStyle`, looking each one up in the states compares about two million.
+    /// A row the tree did not set gets the state its command has. The palette's engine commands keep a state already
+    /// set, and a command a catalog row names gets none from the palette.
+    #[test]
+    fn catalog_rows_the_tree_set_are_found_without_comparing_states() {
+        use craft::ui::runtime::commands::command_state_comparisons;
+
+        const FAMILIES: usize = 2_000;
+        let (app, _ctx) = app_with_document();
+        let template = app.menus.rows.as_ref().and_then(|rows| rows.defs.first()).cloned().unwrap();
+        let font = |i: usize| CommandRef::with_params("text.setStyle", json!({ "font": format!("Family {i}") }));
+        let mut defs: Vec<CommandDef> = (0..FAMILIES).map(|i| CommandDef { command: font(i), ..template.clone() }).collect();
+        let unset = CommandRef::with_params("text.setStyle", json!({ "font": "Family Not In The Tree" }));
+        defs.push(CommandDef { command: unset.clone(), label: "Family Not In The Tree".into(), ..template.clone() });
+        let mut listed = crate::palette::listed_engine_commands().map(|c| CommandRef::new(c.id));
+        let (named, preset) = (listed.next().unwrap(), listed.next().unwrap());
+        let mut states = States::default();
+        let by_tree = CommandState::new().enabled(false).title("Set by the tree");
+        for i in 0..FAMILIES {
+            states.set(font(i), by_tree.clone());
+        }
+        states.set(preset.clone(), by_tree.clone());
+
+        let before = command_state_comparisons();
+        row_states(&app, &defs, &HashSet::from([named.id.clone()]), &mut states, &mut Checks::default());
+        let compared = command_state_comparisons() - before;
+
+        // Looking up and adding the one font row the tree did not set compares it with each font row twice.
+        assert!(compared < 3 * FAMILIES as u64, "{compared} comparisons for {FAMILIES} font rows");
+        let states = states.states;
+        assert_eq!(states.get(&font(0)), Some(&by_tree), "a row the tree set keeps its state");
+        assert_eq!(states.get(&font(FAMILIES - 1)), Some(&by_tree));
+        let own = row_state(&app, &unset, "Family Not In The Tree", &mut Checks::default());
+        assert_ne!(own, by_tree);
+        assert_eq!(states.get(&unset), Some(&own), "a row the tree did not set gets its command's state");
+        assert_eq!(states.get(&preset), Some(&by_tree), "a palette command keeps the state it has");
+        assert_eq!(states.get(&named), None, "a command a catalog row names gets no state from the palette");
+    }
+
+    /// A catalog row equal to a row the tree set keeps the tree's state when the two write different binding keys.
+    #[test]
+    fn a_catalog_row_equal_to_a_tree_row_with_another_key_keeps_the_tree_state() {
+        let (app, _ctx) = app_with_document();
+        let template = app.menus.rows.as_ref().and_then(|rows| rows.defs.first()).cloned().unwrap();
+        let (tree, catalog) = (
+            CommandRef::with_params("text.setStyle", json!({ "tracking": 0.0 })),
+            CommandRef::with_params("text.setStyle", json!({ "tracking": -0.0 })),
+        );
+        assert_eq!(tree, catalog);
+        assert_ne!(tree.key(), catalog.key());
+        let mut states = States::default();
+        let by_tree = CommandState::new().enabled(false).title("Set by the tree");
+        states.set(tree.clone(), by_tree.clone());
+
+        row_states(&app, &[CommandDef { command: catalog, ..template }], &HashSet::new(), &mut states, &mut Checks::default());
+
+        assert_eq!(states.states.get(&tree), Some(&by_tree));
     }
 
     /// A rebuild walks the selection's appearance once for Object › Expand…, for its state and its tooltip together.

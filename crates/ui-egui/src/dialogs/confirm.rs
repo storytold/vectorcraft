@@ -247,19 +247,25 @@ pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[Str
 
 /// Ask before replacing `files`. OK runs `then` on document `doc` and allows replacing those files and `allowed`.
 pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], then: Then) {
+    ask_replace_files_noting(app, doc, files, allowed, "", then);
+}
+
+/// A late collision can follow completed output files. Explain what Cancel still skips.
+pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, then: Then) {
     let Some(dialogs) = app.dialogs() else {
         return;
     };
     let name = |f: &String| vectorcraft_engine::cmd::fileio::file_name(f);
     let first = files.first().map(name).unwrap_or_default();
-    let prompt = StandardPrompt::replace_file(first, None).lines(files.iter().skip(1).map(|f| name(f).into())).tag(ReplaceFiles {
-        doc,
-        files: files.to_vec(),
-        allowed: allowed.to_vec(),
-        then,
-        scope: ScopeHandle::capture(),
-        automated: app.automation_asked(),
-    });
+    let prompt =
+        StandardPrompt::replace_file(first, None).paragraph(note.to_string()).lines(files.iter().skip(1).map(|f| name(f).into())).tag(ReplaceFiles {
+            doc,
+            files: files.to_vec(),
+            allowed: allowed.to_vec(),
+            then,
+            scope: ScopeHandle::capture(),
+            automated: app.automation_asked(),
+        });
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
     dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt)));
@@ -269,8 +275,9 @@ pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: 
 /// tool names in `p` (`token`, `missing` and `style`: "family style" names, `more`: how many more
 /// there are). The detail names each font (family and style, the family's own names, which are
 /// not translated). OK starts the edit where the type was clicked; Cancel and Escape start nothing.
-/// While another dialog is open (a press sent with `ui.pointer` reaches the tool then), that dialog
-/// stays and the Type tool forgets the edit, as Cancel would.
+/// While another dialog or a popup is open (a press sent with `ui.pointer` reaches the tool then),
+/// it stays and the Type tool forgets the edit, as Cancel would. A panel in an icon column's flyout
+/// does not count, and the question asks over it ([`VectorcraftApp::dialog_has_keys`]).
 pub(crate) fn ask_missing_font_edit(app: &mut VectorcraftApp, p: &Value) {
     let Some(token) = p.get("token").and_then(Value::as_u64) else {
         return;
@@ -279,7 +286,7 @@ pub(crate) fn ask_missing_font_edit(app: &mut VectorcraftApp, p: &Value) {
         answer_missing_font_edit(app, token, false);
         return;
     };
-    if app.any_dialog_open() && !dialogs.with(|host| host.is_open::<MissingFontQuestion>()) {
+    if app.dialog_has_keys() && !dialogs.with(|host| host.is_open::<MissingFontQuestion>()) {
         answer_missing_font_edit(app, token, false);
         return;
     }

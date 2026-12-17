@@ -149,7 +149,19 @@ pub fn theme_usable(
 /// back (#2450).
 pub fn theme_missing() -> bool {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-    !theme_usable(|n| std::env::var_os(n), home.as_deref(), |p| std::fs::read_to_string(p).ok(), |p| p.is_file(), |p| p.is_dir())
+    !theme_usable(
+        |n| std::env::var_os(n),
+        home.as_deref(),
+        |p| match std::fs::read_to_string(p) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                log::debug!("cursor theme: reading a theme file failed: {:?}", e.kind());
+                None
+            }
+        },
+        |p| p.is_file(),
+        |p| p.is_dir(),
+    )
 }
 
 /// The shell's capabilities `caps`, without [`Caps::SYSTEM_CURSOR`] when the window opens on

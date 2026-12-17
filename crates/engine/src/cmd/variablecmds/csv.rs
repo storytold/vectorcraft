@@ -213,7 +213,7 @@ fn end_csv_cell(cur: &mut String, closed: &mut Option<usize>) -> String {
     }
 }
 
-fn csv_escape(s: &str) -> String {
+pub(crate) fn csv_escape(s: &str) -> String {
     // An empty string is quoted so that it reads back as an empty value, not as a missing one. A
     // tab is quoted so that a header of one variable whose name holds a tab isn't read as
     // tab-separated.
