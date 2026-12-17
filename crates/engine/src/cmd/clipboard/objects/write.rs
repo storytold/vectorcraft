@@ -12,7 +12,7 @@ use craft_objects::{Payload, model::Paint as CoPaint};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
-use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeKind};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeKind, Scaling};
 
 use super::super::Clipboard;
 use super::text;
@@ -64,6 +64,13 @@ pub(super) mod needs {
     pub const TEXT_WRAP: &str = "vectorcraft_text_wrap";
     pub const TYPE_PATH_PAINT: &str = "vectorcraft_type_path_paint";
     pub const IMAGE_PIXELS: &str = "vectorcraft_image_pixels";
+    pub const IMAGE_COLORIZE: &str = "vectorcraft_image_colorize";
+    pub const IMAGE_COLOR_MASK: &str = "vectorcraft_image_color_mask";
+    pub const IMAGE_DISTORT: &str = "vectorcraft_image_distort";
+    pub const IMAGE_PIXELATED: &str = "vectorcraft_image_pixelated";
+    pub const CLIP_PAINT: &str = "vectorcraft_clip_paint";
+    pub const CLIP_OVERLAP: &str = "vectorcraft_clip_overlap";
+    pub const PERSPECTIVE: &str = "vectorcraft_perspective";
 }
 
 /// How a node is converted: with its own fallback where the core loses something, or for a
@@ -109,7 +116,9 @@ impl<'a> Writer<'a> {
     pub(super) fn payload(mut self) -> Payload {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
-        self.payload.source = self.clip.source_doc.map(|uid| Source { document_uid: uid.to_string(), page_id: String::new() });
+        // Document ids are only unique within a process.
+        self.payload.source =
+            self.clip.source_doc.map(|uid| Source { document_uid: format!("{:016x}-{uid}", super::super::process_tag()), page_id: String::new() });
         self.payload.page = self.clip.source_artboard.map(|r| r.size());
         let mut roots = Vec::new();
         let mut bounds: Option<Rect> = None;
@@ -146,7 +155,7 @@ impl<'a> Writer<'a> {
         node.opacity = f64::from(n.opacity);
         node.blend = blend(n.blend);
         match (&n.kind, &node.kind) {
-            (NodeKind::Image(img), CoKind::Image(_)) => node.transform = Some(img.xf),
+            (NodeKind::Image(img), CoKind::Image(asset)) => node.transform = Some(img.xf * asset_scale(img, asset)),
             (NodeKind::Text(t), CoKind::Text(text)) => {
                 node.transform = Some(t.xf);
                 if let Some(story) = self.payload.stories.get_mut(text.story.0 as usize) {
@@ -167,14 +176,14 @@ impl<'a> Writer<'a> {
             Mode::Core => lost.extend(own),
             // Every text node carries its look for readers without editable text.
             Mode::Full if matches!(node.kind, CoKind::Text(_)) => {
-                node.fallback = text::fallback(self, n, &own);
+                node.fallback = own_space(n, node.transform).and_then(|(local, unit)| text::fallback(self, &local, &own, unit));
                 if node.fallback.is_some() {
                     node.requires = own.into_iter().map(String::from).collect();
                 }
             }
             Mode::Full if !own.is_empty() => {
                 // A node without a fallback can't list requirements: it keeps what the core holds.
-                if let Some(fallback) = self.fallback(n) {
+                if let Some(fallback) = own_space(n, node.transform).and_then(|(local, unit)| self.fallback(&local, unit)) {
                     node.requires = own.into_iter().map(String::from).collect();
                     node.fallback = Some(fallback);
                 }
@@ -214,6 +223,17 @@ impl<'a> Writer<'a> {
             NodeKind::Image(img) => {
                 if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
                     own.push(needs::CONTAINER_PAINT);
+                }
+                let e = n.extras();
+                for (on, name) in [
+                    (e.colorize.is_some(), needs::IMAGE_COLORIZE),
+                    (e.color_mask.is_some(), needs::IMAGE_COLOR_MASK),
+                    (e.image_quad.is_some(), needs::IMAGE_DISTORT),
+                    (e.pixelated, needs::IMAGE_PIXELATED),
+                ] {
+                    if on {
+                        own.push(name);
+                    }
                 }
                 match self.image(img) {
                     Some(kind) => kind,
@@ -256,12 +276,23 @@ impl<'a> Writer<'a> {
             own.extend(lost);
         }
         // A clip group whose clipping path draws nothing on the page clips nothing away.
-        let clip = clip && children.first().is_some_and(|c| !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let clip_path = children.first().filter(|c| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        if let Some(c) = clip_path {
+            // The core never draws the clipping path, and clips to the union of a group's members.
+            let paint = c.clip_paint();
+            if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
+                own.push(needs::CLIP_PAINT);
+            }
+            if c.clips_by_overlap() {
+                own.push(needs::CLIP_OVERLAP);
+            }
+        }
+        let clip = clip_path.is_some();
         Group { children: out, clip: if clip { ClipMode::Outline } else { ClipMode::None }, isolate, knockout }
     }
 
     /// The image's pixels as an asset: PNG and JPEG as stored, other encodings as PNG, and a linked
-    /// image whose file can't be read as its preview.
+    /// image whose file can't be read as its preview. The image's size is the asset's.
     fn image(&mut self, img: &vectorcraft_doc::ImageObject) -> Option<CoKind> {
         let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
         let (mime, bytes) = match (blob.mime.as_str(), &blob.proxy) {
@@ -269,8 +300,9 @@ impl<'a> Writer<'a> {
             ("image/png" | "image/jpeg", _) => (blob.mime.clone(), blob.bytes.to_vec()),
             _ => ("image/png".to_string(), repng(&blob)?),
         };
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
         let asset = self.payload.add_asset(mime, bytes);
-        let mut image = co::Image::new(asset, img.width, img.height);
+        let mut image = co::Image::new(asset, w, h);
         image.link = img.link.as_ref().map(|l| ImageLink { uri: file_uri(&l.path) });
         Some(CoKind::Image(image))
     }
@@ -482,7 +514,8 @@ impl<'a> Writer<'a> {
 
     /// The fallback of `n`, drawn without its own opacity, blending and visibility, which the
     /// node keeps: the objects Object › Expand makes of it when the core carries them, else a PNG.
-    pub(super) fn fallback(&mut self, n: &Node) -> Option<Fallback> {
+    /// `unit`: the points one unit of `n`'s space covers on the page.
+    pub(super) fn fallback(&mut self, n: &Node, unit: f64) -> Option<Fallback> {
         let mut plain = n.clone();
         plain.opacity = 1.0;
         plain.blend = BlendMode::Normal;
@@ -495,7 +528,7 @@ impl<'a> Writer<'a> {
                 return Some(Fallback::Nodes(nodes));
             }
         }
-        self.rendered(plain)
+        self.rendered(plain, unit)
     }
 
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
@@ -520,19 +553,47 @@ impl<'a> Writer<'a> {
         out
     }
 
-    /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point.
-    fn rendered(&mut self, n: Node) -> Option<Fallback> {
+    /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point on the page
+    /// (`unit`: the points one unit of `n`'s space covers).
+    fn rendered(&mut self, n: Node, unit: f64) -> Option<Fallback> {
+        // The PNG covers all the node draws, its effects' reach included.
+        let b = vectorcraft_render::drawn_bounds(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
         let one = Clipboard { nodes: vec![n], ..self.clip.clone() };
-        let b = one.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
-        let scale = FALLBACK_SCALE.min(FALLBACK_SIDE / b.width().max(b.height()));
+        let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
         if scale < MIN_FALLBACK_SCALE {
             return None;
         }
-        let (png, w, h, _) = one.png(scale).ok()??;
+        let (png, w, h, _) = one.png_over(b, scale).ok()?;
         let asset = self.payload.add_asset("image/png", png);
-        // The PNG covers the art's bounds.
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
     }
+}
+
+/// `n` in the space of a node `transform` places on the page, its strokes and effects scaled with
+/// it, and the points one unit of that space covers; `None` when `transform` collapses the node.
+pub(super) fn own_space(n: &Node, transform: Option<Affine>) -> Option<(Node, f64)> {
+    let Some(xf) = transform else { return Some((n.clone(), 1.0)) };
+    if !invertible(xf) {
+        return None;
+    }
+    let mut local = n.clone();
+    local.transform(
+        xf.inverse(),
+        Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() },
+    );
+    Some((local, xf.determinant().abs().sqrt()))
+}
+
+pub(super) fn invertible(xf: Affine) -> bool {
+    let d = xf.determinant();
+    d.is_finite() && d.abs() > 1e-12 && xf.as_coeffs().iter().all(|v| v.is_finite())
+}
+
+/// The map from the pixels of image `asset` to those of VectorCraft image `img`: the asset may be
+/// a linked image's smaller preview.
+fn asset_scale(img: &vectorcraft_doc::ImageObject, asset: &co::Image) -> Affine {
+    let ratio = |of: u32, to: u32| if of == 0 || to == 0 || of == to { 1.0 } else { f64::from(of) / f64::from(to) };
+    Affine::scale_non_uniform(ratio(img.width, asset.width), ratio(img.height, asset.height))
 }
 
 /// The width of VectorCraft's arrowheads at 100 % in stroke widths (four units of the head's

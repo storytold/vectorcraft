@@ -306,11 +306,17 @@ impl Clipboard {
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
+        let Some(b) = self.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0) else { return Ok(None) };
+        self.png_over(b, scale).map(Some)
+    }
+
+    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
+    pub(super) fn png_over(&self, b: craft_geom::Rect, scale: f64) -> Result<Png> {
         const C: &str = "clipboard.exportPng";
-        let Some((doc, b)) = self.cropped() else { return Ok(None) };
+        let doc = fileio::with_single_artboard(self.to_document(), b, "Clipboard");
         let (w, h) = vectorcraft_render::raster_size(b, scale).map_err(|e| bad(C, e))?;
         let (png, warnings) = fileio::encode_with_warnings(&doc, "png", &json!({ "scale": scale, "background": "transparent" }))?;
-        Ok(Some((png, w, h, warnings)))
+        Ok((png, w, h, warnings))
     }
 
     /// A one-page PDF of the objects (without the native document inside) → (bytes, the encoder's

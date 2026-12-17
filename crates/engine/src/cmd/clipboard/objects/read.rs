@@ -262,15 +262,19 @@ impl Reader {
             GradientShape::Radial => GradientKind::Radial,
             _ => return None,
         };
-        let stops = g
-            .stops
-            .iter()
-            .map(|s| GradientStop {
+        let mut stops = Vec::with_capacity(g.stops.len());
+        for s in &g.stops {
+            // VectorCraft's midpoints run from 13 % to 87 % of the way to the next stop.
+            let midpoint = s.midpoint.clamp(0.13, 0.87);
+            if midpoint != s.midpoint {
+                self.report.drop_feature(Feature::GradientMidpoint);
+            }
+            stops.push(GradientStop {
                 opacity: s.opacity.clamp(0.0, 1.0) as f32,
-                midpoint: s.midpoint.clamp(0.13, 0.87) as f32,
+                midpoint: midpoint as f32,
                 ..GradientStop::new(s.offset.clamp(0.0, 1.0) as f32, self.colour(&s.colour))
-            })
-            .collect();
+            });
+        }
         let mut geom = GradientGeom { start: g.start, end: g.end, aspect: 1.0, focal: g.focal.filter(|f| *f != g.start) };
         if let Some(t) = g.transform {
             geom.transform(t, kind);

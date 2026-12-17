@@ -22,7 +22,7 @@ use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, T
 use vectorcraft_text::{FontDb, FontMatch};
 
 use super::read::Reader;
-use super::write::{Mode, Writer, needs};
+use super::write::{Mode, Writer, invertible, needs};
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, char_attrs as char_style_attrs, para_attrs as para_style_attrs, with_attrs};
 
 /// Copy: the kind of type object `n` (its type `t`). In [`Mode::Core`] it is drawn with core
@@ -43,22 +43,19 @@ pub(super) fn to_objects(w: &mut Writer<'_>, n: &Node, t: &TextObject, mode: Mod
     Some(CoKind::Text(text))
 }
 
-/// The fallback of text node `n` in its own space, drawn without its own opacity, blending and
-/// visibility: its outlines, or what Object › Expand makes of it when its effects, opacity mask or
-/// inline graphics need more than the outlines show.
-pub(super) fn fallback(w: &mut Writer<'_>, n: &Node, own: &[&'static str]) -> Option<Fallback> {
-    let NodeKind::Text(t) = &n.kind else { return w.fallback(n) };
-    let mut local = n.clone();
-    local.transform(t.xf.inverse(), false);
-    let outlines_do = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK, needs::INLINE_ART].contains(f));
-    if outlines_do && let Some(outlines) = crate::cmd::flatten::outlined_text(&local) {
+/// The fallback of text node `local` (in its own space, `unit` points a unit on the page), drawn
+/// without its own opacity, blending and visibility: its outlines, or what Object › Expand makes of
+/// it when its effects, opacity mask or inline graphics need more than the outlines show.
+pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], unit: f64) -> Option<Fallback> {
+    let outlines_do = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK, needs::INLINE_ART, needs::PERSPECTIVE].contains(f));
+    if outlines_do && let Some(outlines) = crate::cmd::flatten::outlined_text(local) {
         let mut lost = Vec::new();
         let nodes = outlines.children().into_iter().flatten().filter_map(|c| w.node(c, false, Mode::Core, &mut lost)).collect();
         if lost.is_empty() {
             return Some(Fallback::Nodes(nodes));
         }
     }
-    w.fallback(&local)
+    w.fallback(local, unit)
 }
 
 /// Type as its outlines, painted as the type is.
@@ -76,11 +73,6 @@ fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str
         own.extend(lost);
     }
     CoKind::Group(Group { children, ..Group::default() })
-}
-
-fn invertible(xf: Affine) -> bool {
-    let d = xf.determinant();
-    d.is_finite() && d.abs() > 1e-12 && xf.as_coeffs().iter().all(|v| v.is_finite())
 }
 
 fn table_id(index: usize) -> u32 {
@@ -107,6 +99,7 @@ fn unsupported(n: &Node, t: &TextObject) -> Vec<&'static str> {
     add(n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()), needs::CONTAINER_PAINT);
     add(on_path && (t.path_effect != Default::default() || t.path_align != Default::default() || t.path_spacing != 0.0), needs::PATH_TYPE_OPTIONS);
     add(t.runs.iter().any(|r| r.inline.is_some()), needs::INLINE_ART);
+    add(n.projection().is_some(), needs::PERSPECTIVE);
     let d = ParaStyle::default();
     for p in t.para_styles() {
         add(p.list.is_some(), needs::LISTS);
@@ -169,17 +162,56 @@ fn frame(t: &TextObject, own: &mut Vec<&'static str>) -> co::Frame {
         TextKind::Point => co::Frame::Point { origin: Point::ZERO },
         TextKind::Area { frame } => co::Frame::Area { path: SubPath::from_geom(frame) },
         TextKind::OnPath { path, .. } => {
-            let mut subpaths = SubPath::from_geom(path);
-            if subpaths.len() != 1 || t.kind.starts_before_path() {
+            if path.subpaths.len() != 1 || t.kind.starts_before_path() {
                 own.push(needs::PATH_TYPE_OPTIONS);
             }
+            let (mut start, mut end) = t.kind.path_span().unwrap_or((0.0, 1.0));
+            let mut subpaths = match path.subpaths.first() {
+                // The span round a closed path may run on past its start: the path starts at the
+                // span's start instead.
+                Some(sp) if sp.closed && path.subpaths.len() == 1 => {
+                    let rotated = started_at(sp, start);
+                    (start, end) = (0.0, end - start);
+                    SubPath::from_geom(&craft_geom::PathData::single(rotated))
+                }
+                _ => SubPath::from_geom(path),
+            };
             let path = if subpaths.is_empty() { SubPath::new(Vec::new(), false) } else { subpaths.swap_remove(0) };
-            let (start, end) = t.kind.path_span().unwrap_or((0.0, 1.0));
-            // Round a closed path the span may run on past the path's start.
-            let end = if end > 1.0 { end - 1.0 } else { end };
-            co::Frame::OnPath { path, start, end, flip: false }
+            co::Frame::OnPath { path, start, end: end.min(1.0), flip: false }
         }
     }
+}
+
+/// Closed subpath `sp` starting at fraction `at` (0..1) of its length, at a new anchor unless one
+/// is there.
+fn started_at(sp: &craft_geom::SubPath, at: f64) -> craft_geom::SubPath {
+    use craft_geom::kurbo::ParamCurveArclen;
+    const ACCURACY: f64 = 1e-4;
+    let lengths: Vec<f64> =
+        (0..sp.segment_count()).map(|i| craft_geom::path::measured_arclen(&craft_geom::PathSeg::Cubic(sp.segment(i)), ACCURACY)).collect();
+    let mut left = at * lengths.iter().sum::<f64>();
+    let mut sp = sp.clone();
+    let mut first = 0;
+    for (i, l) in lengths.into_iter().enumerate() {
+        if left < l {
+            let t = sp.segment(i).inv_arclen(left, ACCURACY);
+            first = if t <= 1e-9 {
+                i
+            } else if t >= 1.0 - 1e-9 {
+                i + 1
+            } else {
+                sp.insert_anchor(i, t)
+            };
+            break;
+        }
+        left -= l;
+    }
+    let mut anchors = sp.anchors.to_vec();
+    if !anchors.is_empty() {
+        let n = anchors.len();
+        anchors.rotate_left(first % n);
+    }
+    craft_geom::SubPath::new(anchors, true)
 }
 
 fn area(text: &mut co::Text, a: &AreaOptions, own: &mut Vec<&'static str>) {

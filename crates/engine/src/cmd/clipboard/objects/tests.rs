@@ -361,3 +361,71 @@ fn a_threaded_story_is_shared_out_among_its_frames() {
     assert!(a.starts_with("one") && !b.is_empty(), "{a:?} | {b:?}");
     assert_eq!(a + &b, text);
 }
+
+/// An image placed by a transform, with an effect, pastes as its fallback where it was.
+#[test]
+fn a_placed_image_with_an_effect_pastes_where_it_was() {
+    let blob = ImageBlob::png(fixtures::PNG_2X2.to_vec());
+    let key = blob.content_key();
+    let xf = Affine::new([10.0, 0.0, 0.0, 10.0, 500.0, 500.0]);
+    let image = ImageObject { key: key.clone(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+    n.appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({ "x": 10, "y": 0, "blur": 0, "opacity": 100 }),
+        visible: true,
+    });
+    let (back, report) = round_trip(&Clipboard { nodes: vec![n], images: [(key, blob)].into(), ..Clipboard::default() });
+    assert!(report.dropped().contains(&Feature::Other("vectorcraft_effects".into())), "{:?}", report.dropped());
+    // The fallback covers the image and its shadow, with at most a margin round them.
+    let b = back.nodes[0].geometric_bounds().unwrap();
+    let drawn = Rect::new(500.0, 500.0, 530.0, 520.0);
+    assert!(b.inflate(0.5, 0.5).contains_rect(drawn) && drawn.inflate(15.0, 15.0).contains_rect(b), "{b:?} != {drawn:?}");
+}
+
+/// Runs and paragraphs whose boundaries fall between multi-byte characters keep their text and
+/// attributes.
+#[test]
+fn non_ascii_runs_and_paragraphs_round_trip() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let mut t = TextObject::point(Point::new(200.0, 100.0), "", CharStyle::default());
+    t.runs = vec![TextRun::new("Grüße ", styled(24.0, red)), TextRun::new("日本\n語é", styled(12.0, blue)), TextRun::new("🙂", styled(18.0, red))];
+    let para = |justify| ParaStyle { justify, ..ParaStyle::default() };
+    t.set_paragraph_styles(vec![para(Justify::Center), para(Justify::Right)]);
+    let (back, report) = round_trip(&Clipboard { nodes: vec![text_node(1, t)], ..Clipboard::default() });
+    assert!(report.is_empty(), "{:?}", report.dropped());
+    let p = text_of(&back.nodes[0]);
+    let runs: Vec<_> = p.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+    assert_eq!(runs, [("Grüße ", 24.0), ("日本\n語é", 12.0), ("🙂", 18.0)]);
+    let paras: Vec<_> = p.paragraph_styles().iter().map(|s| s.justify).collect();
+    assert_eq!(paras, [Justify::Center, Justify::Right]);
+}
+
+/// Type on a closed path whose span runs on past the path's start is written as a span from 0
+/// on the path started at the type's start, and pastes in the same place.
+#[test]
+fn closed_path_type_past_the_paths_start_round_trips() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let at = |path: &PathData, f: f64| {
+        let arc = craft_geom::ArcPath::new(path);
+        arc.at(f * arc.len()).0
+    };
+    for (start, end, run) in [(0.7, Some(0.2), 0.5), (0.3, None, 1.0)] {
+        let mut t = TextObject::point(Point::ZERO, "Round", styled(9.0, Color::rgb(1.0, 0.0, 0.0)));
+        t.kind = TextKind::OnPath { path: square.clone(), start, end };
+        let clip = Clipboard { nodes: vec![text_node(1, t)], ..Clipboard::default() };
+        let payload = to_objects(&clip);
+        let CoKind::Text(text) = &payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+        let Frame::OnPath { start: s, end: e, .. } = &text.frame else { panic!("{:?}", text.frame) };
+        assert!(*s == 0.0 && (e - run).abs() < 1e-9, "{s} {e}");
+        let (back, report) = round_trip(&clip);
+        assert!(report.is_empty(), "{:?}", report.dropped());
+        let TextKind::OnPath { path, start: s, end: e } = &text_of(&back.nodes[0]).kind else { panic!() };
+        let near = |a: Point, b: Point| assert!((a - b).hypot() < 1e-3, "{a:?} != {b:?}");
+        near(at(path, *s), at(&square, start));
+        let e = e.unwrap_or(*s + 1.0);
+        assert!((e - s - run).abs() < 1e-6, "{s} {e}");
+        near(at(path, e), at(&square, start + run));
+    }
+}
