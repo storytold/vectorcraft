@@ -1731,6 +1731,7 @@ fn aligned_explicit_transparency_flags_do_not_require_the_listed_anchor() {
     let err = s.execute("transparency.set", &json!({"item": 0, "opacity": 40, "aligned": true})).unwrap_err();
     assert!(err.to_string().contains("no appearance item 0"), "{err}");
     assert_eq!(s.doc().unwrap().doc, before);
+    run(&mut s, "appearance.addFill", json!({"id": group.0}));
     // Isolation and knockout are object-level, so an explicit row does not need the listed anchor.
     run(&mut s, "transparency.set", json!({"item": 0, "isolate": true, "aligned": true}));
     assert!(node(&s, other).isolate);
