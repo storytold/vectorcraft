@@ -374,7 +374,7 @@ impl Writer<'_> {
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
         let start = self.body.len();
-        let (state, gs, charges, bound) = (self.state, self.gs, self.charges(), self.bound.len());
+        let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
         self.nest += 1;
         self.hidden += 1;
@@ -427,6 +427,7 @@ impl Writer<'_> {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
+            self.assets_back(assets);
             // The stories of the type in the lines taken out go with them.
             self.texts.take_back(texts);
             // The warnings of art written as its art again are that art's.

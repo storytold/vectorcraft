@@ -185,6 +185,8 @@ mod legacy_text;
 // The `.ai` writer defines symbols as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
 pub(crate) use types::MAX_SYMBOLS;
+// The `.ai` writer writes the Asset Export collection within these.
+pub(crate) use assets::{MAX_ARTS as MAX_ASSET_ARTS, MAX_ASSETS, MAX_MEMBERS as MAX_ASSET_MEMBERS, MAX_TAGGED as MAX_ASSET_TAGGED};
 
 /// What the editing data holds: the document of its art, and where its art space is.
 #[derive(Debug)]

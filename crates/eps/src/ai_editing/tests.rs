@@ -17470,3 +17470,82 @@ fn the_asset_export_collection_is_written_and_read_back() {
     doc.assets.clear();
     assert!(!program(&doc).contains("(artId)"));
 }
+
+/// An object of an asset inside an envelope written as its art again keeps no id, so the
+/// collection doesn't list it and the save warns: here mirrored type sends the envelope back to
+/// its art.
+#[test]
+fn an_asset_object_in_an_envelope_written_as_its_art_is_left_out_with_a_warning() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc =
+        envelope_doc(EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] }, 50.0, false, EnvelopeOptions::NEW);
+    let envelope = doc.layers[0].children().unwrap()[0].id;
+    let member = match &doc.node(envelope).unwrap().kind {
+        NodeKind::Envelope { content, .. } => content[0].id,
+        k => panic!("{k:?}"),
+    };
+    let id = doc.alloc_id().0;
+    doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Inside".into(), nodes: vec![member], format_3d: None });
+    // Live, the envelope's object is written with its id.
+    assert!(program(&doc).contains("(artId)"));
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    if let NodeKind::Envelope { content, .. } = &mut doc.node_mut(envelope).unwrap().kind {
+        let mut t = Node::new(
+            vectorcraft_doc::NodeId(9_000),
+            NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(
+                craft_geom::Point::new(50.0, 50.0),
+                "Type",
+                vectorcraft_doc::CharStyle::default(),
+            ))),
+        );
+        if let NodeKind::Text(t) = &mut t.kind {
+            t.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 50.0]);
+        }
+        content.push(Arc::new(t));
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::ASSETS), "{warnings:?}");
+    assert!(!String::from_utf8_lossy(&p.data).contains("ExportableAssetsKey"));
+}
+
+/// The collection is written within what the reader keeps, with a warning past it: assets past
+/// its count, and an asset's objects past its count, open with nothing more left out.
+#[test]
+fn the_asset_export_collection_is_written_within_the_readers_limits() {
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut ids = vec![];
+    for i in 0..=crate::import::MAX_ASSET_ARTS {
+        let x = (i % 100) as f64 * 3.0;
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 2.0, 12.0), Color::gray(0.5));
+        ids.push(n.id);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let add = |doc: &mut Document, nodes: Vec<vectorcraft_doc::NodeId>| {
+        let id = doc.alloc_id().0;
+        doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Asset".into(), nodes, format_3d: None });
+    };
+    let open = |doc: &Document| {
+        let (p, warnings) = private_data(doc, &opts()).unwrap();
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        (back, warnings, notes)
+    };
+    // One asset of more objects than the reader keeps of one.
+    add(&mut doc, ids.clone());
+    let (back, warnings, notes) = open(&doc);
+    assert!(warnings.iter().any(|w| w == writer::ASSET_LIMITS), "{warnings:?}");
+    assert!(back.assets[0].nodes.len() < doc.assets[0].nodes.len());
+    assert!(!notes.iter().any(|n| n.contains("Asset Export")), "{notes:?}");
+    // More assets than the reader keeps.
+    doc.assets.clear();
+    for _ in 0..=crate::import::MAX_ASSETS {
+        add(&mut doc, vec![ids[0]]);
+    }
+    let (back, warnings, notes) = open(&doc);
+    assert!(warnings.iter().any(|w| w == writer::ASSET_LIMITS), "{warnings:?}");
+    assert!(back.assets.len() < doc.assets.len());
+    assert!(!notes.iter().any(|n| n.contains("Asset Export")), "{notes:?}");
+    // Within them, no warning.
+    doc.assets.truncate(2);
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+}

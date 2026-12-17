@@ -664,7 +664,7 @@ impl Writer<'_> {
         }
         let doc = self.doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
-        let (before, bound) = (self.charges(), self.bound.len());
+        let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
@@ -722,6 +722,7 @@ impl Writer<'_> {
         if self.left_out_since(before) {
             self.give_back(before, &art);
             self.bound.truncate(bound);
+            self.assets_back(assets);
             return false;
         }
         self.keep_since(before);

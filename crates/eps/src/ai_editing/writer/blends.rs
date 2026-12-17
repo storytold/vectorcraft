@@ -204,6 +204,7 @@ impl Writer<'_> {
         let Some(b) = self.live_blend(n) else { return false };
         let start = self.body.len();
         let (state, gs, charges, bound, warnings) = (self.state, self.gs, self.charges(), self.bound.len(), self.warnings.len());
+        let assets = self.asset_order.len();
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
         self.line("0 Ae");
@@ -245,6 +246,7 @@ impl Writer<'_> {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
+            self.assets_back(assets);
             // The warnings of art written as its steps again are those steps'.
             if !self.left_out_since(charges) {
                 self.warnings.truncate(warnings);

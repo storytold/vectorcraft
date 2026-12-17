@@ -15,14 +15,14 @@ use super::{Document, NodeId, NodeKind, Obj, Reader};
 /// The `/Document` dictionary's entry with the assets.
 const ASSETS_KEY: &str = "DocumentDict/ExportableAssetsKey";
 /// Most assets read from one file.
-const MAX_ASSETS: usize = 10_000;
+pub(crate) const MAX_ASSETS: usize = 10_000;
 /// Most ids one asset lists.
-const MAX_ARTS: usize = 10_000;
+pub(crate) const MAX_ARTS: usize = 10_000;
 /// Most objects whose ids are kept.
-const MAX_TAGGED: usize = 1_000_000;
+pub(crate) const MAX_TAGGED: usize = 1_000_000;
 /// Most object ids the assets resolve to, all together: an id can name many objects, and many
 /// assets can list it.
-const MAX_MEMBERS: usize = 1_000_000;
+pub(crate) const MAX_MEMBERS: usize = 1_000_000;
 /// The note when a limit above cuts the collection short.
 pub(super) const CUT: &str = "the Asset Export collection has more assets, art or ids than VectorCraft reads: the assets past its limits are left out or hold less of their art";
 
