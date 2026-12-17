@@ -284,6 +284,16 @@ fn old_freehand_versions_are_refused() {
 }
 
 #[test]
+fn a_wrapped_header_is_visible_before_the_whole_chunk_arrives() {
+    let mut wrapped = vec![0x1C, 0x08, 0x0A, 0x80, 0x04];
+    wrapped.extend(u32::MAX.to_be_bytes());
+    wrapped.extend(synth::demo());
+    assert!(crate::has_header(&wrapped[..13]));
+    assert!(is_freehand(&wrapped));
+    assert!(read(&wrapped, Limits::default()).is_err(), "a truncated wrapper must still be rejected");
+}
+
+#[test]
 fn structural_damage_is_a_short_error() {
     assert_eq!(message(&b"AGD4\x00\x00\x00\x00\x00\x00\x00\x64junk"[..]), "the FreeHand file's data block runs past the end of the file");
 

@@ -93,10 +93,11 @@ fn product_text(bytes: &[u8]) -> bool {
     head.windows(10).any(|w| w == b"FreeHand11" || w == b"FreeHand10")
 }
 
-/// Byte offset of a FreeHand header, or `None` when `bytes` does not hold one.
-pub(crate) fn locate(bytes: &[u8]) -> Option<usize> {
+/// Header offset and declared payload length. A bounded probe can see the header
+/// before it has the whole payload. Only the reader requires the complete chunk.
+fn locate(bytes: &[u8]) -> Option<(usize, usize)> {
     if magic_at(bytes, 0) {
-        return Some(0);
+        return Some((0, bytes.len()));
     }
     if bytes.first().copied() != Some(0x1C) {
         return None;
@@ -126,11 +127,11 @@ pub(crate) fn locate(bytes: &[u8]) -> Option<usize> {
         } else {
             len_b
         };
+        if op == 0x080A && payload >= 4 && magic_at(bytes, pos) {
+            return Some((pos, payload));
+        }
         if payload > bytes.len().saturating_sub(pos) {
             return None;
-        }
-        if op == 0x080A && payload >= 4 && magic_at(bytes, pos) {
-            return Some(pos);
         }
         pos += payload;
         chunks += 1;
@@ -138,9 +139,14 @@ pub(crate) fn locate(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// A bare or chunk-wrapped file signature, independent of any product name.
+pub fn has_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"ALDUS LZW") || locate(bytes).is_some()
+}
+
 /// Whether `bytes` is recognisably FreeHand, including versions this reader refuses.
 pub fn is_freehand(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"ALDUS LZW") || product_text(bytes) || locate(bytes).is_some()
+    product_text(bytes) || has_header(bytes)
 }
 
 fn unsupported(n: &str) -> Error {
@@ -206,7 +212,7 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     if bytes.starts_with(b"ALDUS LZW") {
         return Err(unsupported("1"));
     }
-    let Some(start) = locate(bytes) else {
+    let Some((start, _)) = locate(bytes).filter(|&(pos, len)| len <= bytes.len() - pos) else {
         if product_text(bytes) || bytes.len() < 4 {
             return Err("the FreeHand file is cut off in the header".into());
         }

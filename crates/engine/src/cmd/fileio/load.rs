@@ -174,13 +174,13 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if clipboard::looks_like_svg(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])) {
         return format("svg");
     }
+    // A PICT application prefix can mention FreeHand, and a FreeHand Data record can
+    // contain a PICT frame. Only a structural FreeHand signature outranks that frame.
+    if vectorcraft_metafile::is_pict(bytes) && !vectorcraft_freehand::has_header(bytes) {
+        return format("pict");
+    }
     if vectorcraft_freehand::is_freehand(bytes) {
         return format("freehand");
-    }
-    // PICT's frame and version opcodes may also occur inside a FreeHand Data record.
-    // Check formats identified at the start of the file before this positional probe.
-    if vectorcraft_metafile::is_pict(bytes) {
-        return format("pict");
     }
     // HP-GL has no signature: a file that starts with plotter instructions, named as one or with an
     // extension no other format (text, the formats VectorCraft names as unsupported, and the files

@@ -8,6 +8,9 @@ pub type OpenApplicationFn = Box<dyn FnMut(&str, &str) -> Result<bool, String>>;
 
 pub type ReadFn = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
 
+/// Open a regular file once so a document read can continue after a bounded probe.
+pub type OpenReaderFn = Box<dyn Fn(&str) -> Result<Box<dyn std::io::Read>, String>>;
+
 /// The first `max` bytes of the file at a path (all of it when it is shorter); the rest of the file
 /// is not read.
 pub type ReadHeadFn = Box<dyn Fn(&str, usize) -> Result<Vec<u8>, String>>;
@@ -76,6 +79,7 @@ pub struct Services {
     /// the tablet driver's Wintab context only while it does). Without it nothing is told.
     pub stylus_wheel: Option<Box<dyn FnMut(bool)>>,
     pub read: Option<ReadFn>,
+    pub open_reader: Option<OpenReaderFn>,
     /// Read at most a number of bytes from a file (desktop). A file with a size limit is read one
     /// byte past the limit, so a larger file is refused without reading all of it. Without it, the
     /// whole file is read with `read`.

@@ -131,6 +131,14 @@ fn freehand_data_does_not_select_the_positional_pict_reader() {
             assert!(!vectorcraft_freehand::is_freehand(&pict));
             assert_eq!(super::detect("picture.bin", &pict).unwrap().id, "pict");
         }
+        for product in [b"FreeHand10", b"FreeHand11"] {
+            let mut pict = vec![0; 512];
+            pict[..product.len()].copy_from_slice(product);
+            assert_eq!(super::detect("short.bin", &pict).unwrap().id, "freehand");
+            pict.extend(&picture);
+            assert!(vectorcraft_freehand::is_freehand(&pict));
+            assert_eq!(super::detect("picture.bin", &pict).unwrap().id, "pict");
+        }
         for padding in [0, 32] {
             let mut extended = picture.clone();
             extended.resize(picture.len() + padding, 0);

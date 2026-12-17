@@ -57,6 +57,8 @@ FreeHand 1 (`acf3`), 2 (`FHD2`), 3 (`FH31`), 4 and 5 (`AGD1`), 7 (`AGD2`), the `
 files that begin `ALDUS LZW`. The error names the version and says VectorCraft opens FreeHand 8
 to MX (11). A `FreeHand10` or `FreeHand11` text with no `AGD` header is recognised and reported
 as cut off in the header. The optional `0x1C` chunk wrapper is followed until the `AGD` header.
+When a PICT frame is also present, the engine gives a FreeHand file signature priority
+over the frame and the frame priority over a product name alone.
 
 ## Errors
 

@@ -14,7 +14,7 @@ mod records;
 #[cfg(any(test, feature = "synth"))]
 pub mod synth;
 
-pub use container::{Limits, is_freehand};
+pub use container::{Limits, has_header, is_freehand};
 pub use model::{Document, Fill, Item, Layer, Page, Path, Rgba, Stop, Stroke, Subpath, Text, TextRun, read};
 
 use std::fmt;
