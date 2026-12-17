@@ -10308,7 +10308,11 @@ rotation, and spacing. The `radialOptions` object accepts partial updates.
   outer radius is half the diagonal of the boundary's bounds, measured in the Repeater's axes after
   `angle` turns them; an `innerRadius` at or past it gives a layout with no copies.
 - Concentric rings accept `fixedRings` (zero means automatic), `ringShift` in degrees per ring,
-  and `insertCenter` for a copy at a zero inner radius.
+  and `insertCenter` for a copy at a zero inner radius. A nonzero `fixedRings` spreads that many
+  rings evenly from the inner radius to the outer radius, so the gap does not set the interval
+  between them; a single fixed ring sits at the inner radius. With an `innerRadius` of 0, the
+  innermost ring still sits at the gap (including the copy height when `fixedSegmentGap` is
+  off), at most half the outer radius.
 - Spirals accept `decay` from −4 to 4 and `clockwise`. Offset Spiral also accepts a circle,
   square, or triangle `shape`, `innerTurns`, and `reversed`.
 - Polygonal Spiral accepts `sides` from 3 to 128, a straight or curved `sideShape`, `bending`
