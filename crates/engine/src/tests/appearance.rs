@@ -2475,6 +2475,28 @@ fn displayed_target_contents_selects_members_of_a_selected_layer() {
 }
 
 #[test]
+fn the_appearance_selection_lists_several_layers_selected_by_id() {
+    let mut s = session();
+    let a = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    rect(&mut s, 10.0);
+    let b = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    rect(&mut s, 30.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    assert_eq!(s.doc().unwrap().selection.target, None);
+
+    let listed: Vec<_> = s.appearance_selection().map(|n| n.id).collect();
+    assert_eq!(listed, [a, b]);
+    assert_eq!(s.first_appearance_subject().map(|n| n.id), Some(a));
+
+    // A sublayer selected with its parent is left out, as appearance.targetContents leaves it out.
+    let sublayer = NodeId(run(&mut s, "layer.newSublayer", json!({"parent": a.0}))["id"].as_u64().unwrap());
+    rect(&mut s, 50.0);
+    run(&mut s, "select.set", json!({"ids": [sublayer.0, a.0]}));
+    let listed: Vec<_> = s.appearance_selection().map(|n| n.id).collect();
+    assert_eq!(listed, [a]);
+}
+
+#[test]
 fn displayed_target_contents_selects_only_direct_members_of_the_outermost_selected_layer() {
     let mut s = session();
     let layer = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();

@@ -202,15 +202,34 @@ impl DocState {
 
     /// The distinct stacks listed by the Appearance panel, in selection order. A selected
     /// descendant is omitted when its ancestor is also an edit target, unless the ancestor
-    /// delegates its row edits to that graph member. Type paths keep their own selected stacks.
+    /// delegates its row edits to that graph member. Type paths keep their own selected stacks,
+    /// and layers selected by id keep theirs.
     pub(crate) fn appearance_selection(&self) -> impl Iterator<Item = &Node> {
         let subjects = self.selection.subjects();
         let mut targets = (subjects.len() > 1 && !self.selection.is_type_paths()).then(|| {
             let owners = appearance_owners(self, &selection_roots(self));
             let member_targets = if owners.len() < subjects.len() { rowless_series_marks(&self.doc, &owners) } else { vec![] };
-            owners.into_iter().chain(member_targets).collect::<HashSet<_>>()
+            // The selection's roots leave out layers; a sublayer selected with its parent is left out too.
+            let layers: Vec<_> = subjects.iter().copied().filter(|id| self.doc.node(*id).is_some_and(Node::is_layer)).collect();
+            let layers = if layers.is_empty() { layers } else { outermost(&self.doc, layers) };
+            owners.into_iter().chain(member_targets).chain(layers).collect::<HashSet<_>>()
         });
         subjects.iter().filter_map(|id| self.appearance_subject(*id)).filter(move |node| targets.as_mut().is_none_or(|ids| ids.remove(&node.id)))
+    }
+
+    /// The first stack of [`Self::appearance_selection`]. A first subject that draws with its own stack
+    /// and has no selected ancestor is listed first, read without finding the selection's roots.
+    fn first_appearance_subject(&self) -> Option<&Node> {
+        let subjects = self.selection.subjects();
+        let first = self.appearance_subject(*subjects.first()?)?;
+        if subjects.len() == 1 || self.selection.is_type_paths() {
+            return Some(first);
+        }
+        let inside_a_subject = || self.doc.ancestry(first.id).is_none_or(|a| a.iter().rev().skip(1).any(|id| subjects.contains(id)));
+        if first.id == subjects[0] && !inside_a_subject() {
+            return Some(first);
+        }
+        self.appearance_selection().next()
     }
 }
 
@@ -260,14 +279,15 @@ impl Session {
 
     /// The distinct stacks listed by the Appearance panel, in selection order. A selected
     /// descendant is omitted when its ancestor is also an edit target, unless the ancestor
-    /// delegates its row edits to that graph member. Type paths keep their own selected stacks.
+    /// delegates its row edits to that graph member. Type paths keep their own selected stacks,
+    /// and layers selected by id keep theirs.
     pub fn appearance_selection(&self) -> impl Iterator<Item = &Node> {
         self.active().into_iter().flat_map(DocState::appearance_selection)
     }
 
     /// The appearance owner whose stack supplies the panel's row indices.
     pub fn first_appearance_subject(&self) -> Option<&Node> {
-        self.appearance_selection().next()
+        self.active()?.first_appearance_subject()
     }
 
     /// The active fill or stroke in the first subject's appearance owner or selected type path.

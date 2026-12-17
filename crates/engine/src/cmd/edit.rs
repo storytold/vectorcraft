@@ -1098,12 +1098,6 @@ pub(crate) fn roots_found() -> u64 {
     ROOTS_FOUND.get()
 }
 
-/// Drops the roots [`selection_roots`] keeps on this thread, so its next call finds them again.
-#[cfg(test)]
-pub(crate) fn forget_selection_roots() {
-    ROOTS.with_borrow_mut(|kept| *kept = None);
-}
-
 /// [`super::brushsym::part_only`] while an object of a dynamic symbol instance's art is selected:
 /// for the commands that read the selected objects without [`selected_roots`]. A command that
 /// changes nothing in the document ([`Session::reading`]) reads the instance instead.
