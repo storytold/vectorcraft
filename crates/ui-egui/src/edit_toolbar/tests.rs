@@ -629,6 +629,28 @@ fn basic_or_advanced_takes_the_drawer_to_the_tools_panel() {
     assert_eq!(crate::custom_toolbars::find(&app.ui, "Mine").unwrap().slots, [["pen"]], "Mine as it was");
 }
 
+/// The drawer's menu names its layout rows Basic and Advanced, and checks the one the Tools panel
+/// has, in either layout; picking the other moves the check.
+#[test]
+fn the_drawer_menu_names_basic_and_advanced_and_checks_the_layout_shown() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    const MENU: &str = "Drawer Menu"; // PLAN: assumed `RailWords::drawer_menu` in English
+    let mut app = app();
+    app.run("window.editToolbar", json!({"open": true})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    for advanced in [false, true, false] {
+        crate::menus::invoke(&mut window.app(), "window.toolbarAdvanced", json!({ "advanced": advanced }));
+        window.frame();
+        window.click(MENU);
+        assert_eq!((window.count_named("Basic"), window.count_named("Advanced")), (1, 1), "one row for each layout, with advanced {advanced}");
+        let checks = (window.toggled("Basic"), window.toggled("Advanced"));
+        assert_eq!(checks, (Some(Mixed::Same(!advanced)), Some(Mixed::Same(advanced))), "only the layout shown is checked");
+        window.key(egui::Key::Escape, egui::Modifiers::NONE);
+    }
+    assert!(!window.app().ui.toolbar_advanced);
+}
+
 /// A toolbar edited and saved before the Trim at Crossings Tool joined the Scissors group keeps
 /// its saved layout: the tool stays in the drawer until Reset Toolbar or a drag adds it.
 #[test]
