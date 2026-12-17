@@ -300,14 +300,13 @@ color layers require separate authoring.
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
-the decompressed table data, the table sizes in the WOFF2 table directory,
-and the most bytes the transformed `glyf`, `loca` and `hmtx` tables can
-rebuild to. The header's `totalSfntSize` value is not used. A WOFF2 font
-collection is rejected, and so is a WOFF2 file that lists a table twice,
-gives a table a transform version the format does not define, or transforms
-the `hmtx` table while storing the `glyf` table unchanged. The decoder pads
-each rebuilt glyph to four bytes, so a font with short `loca` offsets whose
-rebuilt `glyf` table passes 131,070 bytes is also rejected.
+the table sizes in the WOFF2 table directory, the decompressed table data,
+and the most bytes the rebuilt font can take, which is checked before the
+font is rebuilt. The header's `totalSfntSize` value is not used. A WOFF2
+font collection is rejected, and so is a WOFF2 file that lists a table twice
+or gives a table a transform version the format does not define. A
+transformed `hmtx` table beside a stored `glyf` table is rebuilt from the
+glyph bounds, and a font with short `loca` offsets keeps them.
 In the web build, **Choose TTF, OTF, WOFF, or WOFF2** checks the chosen
 file's size before reading it and refuses a file over 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.

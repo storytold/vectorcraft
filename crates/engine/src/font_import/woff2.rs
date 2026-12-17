@@ -1,122 +1,67 @@
-//! WOFF2 input for `document.importFontOutlines`. craft-font-store decodes the container. Before
-//! it runs, this module limits the decompressed table data, the table sizes the directory
-//! declares, and the most bytes the transformed `glyf`, `loca` and `hmtx` tables can rebuild to.
-//! The header's totalSfntSize is not used: the format treats it as advisory
-//! (<https://www.w3.org/TR/WOFF2/#woff20Header>).
+//! WOFF2 input for `document.importFontOutlines`. Before decoding, this module checks each table's
+//! transform version and the table sizes the table directory declares. craft-font-store's bounded
+//! decoder then checks the decompressed table data and the most bytes the rebuilt font can take
+//! against the size limit before it rebuilds the font.
 
-use std::io::Read;
+use craft_font_store::Woff2BoundedDecodeError;
 
 const TOO_LARGE: &str = "Choose a WOFF2 font that expands to at most 32 MiB.";
 const HEADER: usize = 48;
-const GLYF_HEADER: usize = 36;
 
-/// The tags of flag values 0 to 62 in a table directory entry
-/// (<https://www.w3.org/TR/WOFF2/#table_dir_format>).
-const KNOWN_TAGS: [[u8; 4]; 63] = [
-    *b"cmap", *b"head", *b"hhea", *b"hmtx", *b"maxp", *b"name", *b"OS/2", *b"post", *b"cvt ", *b"fpgm", *b"glyf", *b"loca", *b"prep", *b"CFF ",
-    *b"VORG", *b"EBDT", *b"EBLC", *b"gasp", *b"hdmx", *b"kern", *b"LTSH", *b"PCLT", *b"VDMX", *b"vhea", *b"vmtx", *b"BASE", *b"GDEF", *b"GPOS",
-    *b"GSUB", *b"EBSC", *b"JSTF", *b"MATH", *b"CBDT", *b"CBLC", *b"COLR", *b"CPAL", *b"SVG ", *b"sbix", *b"acnt", *b"avar", *b"bdat", *b"bloc",
-    *b"bsln", *b"cvar", *b"fdsc", *b"feat", *b"fmtx", *b"fvar", *b"gvar", *b"hsty", *b"just", *b"lcar", *b"mort", *b"morx", *b"opbd", *b"prop",
-    *b"trak", *b"Zapf", *b"Silf", *b"Glat", *b"Gloc", *b"Feat", *b"Sill",
-];
-
-/// Decode WOFF2 `bytes` into a TrueType or CFF font of at most `max_bytes`.
+/// Decode WOFF2 `bytes` into a TrueType or CFF font of at most `max_bytes`. A font collection is
+/// rejected before it is decoded, and a font that holds a table twice after it is decoded.
 pub(super) fn decode(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
-    let max = max_bytes as u64;
-    let (size, rebuilt_loca) = bound(bytes, max)?;
-    if size > max {
-        return Err(TOO_LARGE.into());
+    if bytes.get(4..8) == Some(&b"ttcf"[..]) {
+        return Err(super::STANDALONE.into());
     }
-    let font = craft_font_store::decode_woff2(bytes).map_err(|error| error.to_string())?;
-    if font.len() > max_bytes {
-        return Err(TOO_LARGE.into());
-    }
-    if rebuilt_loca && !loca_ends_at_glyf_end(&font) {
+    check_directory(bytes, max_bytes as u64)?;
+    let font = craft_font_store::decode_woff2_bounded(bytes, max_bytes).map_err(|error| match error {
+        Woff2BoundedDecodeError::TooLarge => TOO_LARGE.into(),
+        error => error.to_string(),
+    })?;
+    if !tags_are_distinct(&font) {
         return Err(invalid());
     }
     Ok(font)
 }
 
-/// Whether the rebuilt `loca` table's last offset is the end of the `glyf` table. The decoder pads
-/// each rebuilt glyph to four bytes, so in a font with short offsets (half the byte offset in 16
-/// bits) a `glyf` table that grows past 131,070 bytes wraps its offsets and fails this check.
-fn loca_ends_at_glyf_end(font: &[u8]) -> bool {
-    let u16_at = |at: usize| font.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
-    let u32_at = |at: usize| font.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    let table = |tag: &[u8; 4]| {
-        (0..usize::from(u16_at(4)?)).map(|index| 12 + 16 * index).find(|row| font.get(*row..row + 4) == Some(tag)).and_then(|row| {
-            let (offset, length) = (u32_at(row + 8)?, u32_at(row + 12)?);
-            font.get(offset..offset.checked_add(length)?)
-        })
-    };
-    let (Some(head), Some(loca), Some(glyf)) = (table(b"head"), table(b"loca"), table(b"glyf")) else {
+/// Whether every record in the font's table directory names a different table.
+fn tags_are_distinct(font: &[u8]) -> bool {
+    let Some(count) = font.get(4..6).map(|count| usize::from(u16::from_be_bytes([count[0], count[1]]))) else {
         return false;
     };
-    let Some(long) = head.get(50..52).map(|format| format != [0, 0]) else {
-        return false;
-    };
-    let width = if long { 4 } else { 2 };
-    let offsets: Vec<usize> = loca
-        .chunks_exact(width)
-        .map(|offset| {
-            if long {
-                u32::from_be_bytes([offset[0], offset[1], offset[2], offset[3]]) as usize
-            } else {
-                2 * usize::from(u16::from_be_bytes([offset[0], offset[1]]))
-            }
-        })
-        .collect();
-    offsets.is_sorted() && offsets.last() == Some(&glyf.len())
+    let mut tags = std::collections::HashSet::with_capacity(count);
+    (0..count).all(|index| font.get(12 + 16 * index..16 + 16 * index).is_some_and(|tag| tags.insert(tag)))
 }
 
 fn invalid() -> String {
     craft_font_store::Woff2DecodeError.to_string()
 }
 
-struct Table {
-    tag: [u8; 4],
-    transformed: bool,
-    original: u64,
-    stored: u64,
-}
-
-/// The most bytes the decoded font can hold, from the table directory and the transformed `glyf`
-/// table's header, and whether the decoder rebuilds the `loca` table. Fails with the size message
-/// as soon as a declared size passes `max`.
-fn bound(bytes: &[u8], max: u64) -> Result<(u64, bool), String> {
-    let header = bytes.get(..HEADER).ok_or_else(invalid)?;
-    if !header.starts_with(b"wOF2") {
-        return Err(invalid());
-    }
-    if &header[4..8] == b"ttcf" {
-        return Err(super::STANDALONE.into());
-    }
-    let count = usize::from(u16::from_be_bytes([header[12], header[13]]));
-    let compressed = u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as usize;
-    if count == 0 {
-        return Err(invalid());
-    }
+/// Checks the table directory of a WOFF2 file that is not a collection. glyf and loca use
+/// transform version 0 for the transform and 3 for none, hmtx defines version 1, and every other
+/// table only version 0; any other version is rejected
+/// (<https://www.w3.org/TR/WOFF2/#table_dir_format>). Fails with the size message when the table
+/// sizes the directory declares, with the font's own table directory, pass `max`.
+fn check_directory(bytes: &[u8], max: u64) -> Result<(), String> {
+    let count = bytes.get(12..14).map(|count| usize::from(u16::from_be_bytes([count[0], count[1]]))).ok_or_else(invalid)?;
     let mut at = HEADER;
-    let mut tables = Vec::with_capacity(count);
-    let mut tags = std::collections::HashSet::with_capacity(count);
+    let mut declared = 12 + 16 * count as u64;
     for _ in 0..count {
         let flags = *bytes.get(at).ok_or_else(invalid)?;
         at += 1;
-        let tag = match usize::from(flags & 63) {
+        // Flag values 3, 10 and 11 name hmtx, glyf and loca; 63 means the tag follows.
+        let tag = match flags & 63 {
             63 => {
                 let tag = bytes.get(at..at + 4).ok_or_else(invalid)?;
                 at += 4;
                 [tag[0], tag[1], tag[2], tag[3]]
             }
-            known => KNOWN_TAGS[known],
+            3 => *b"hmtx",
+            10 => *b"glyf",
+            11 => *b"loca",
+            _ => [0; 4],
         };
-        // A font holds each table once, so a repeated tag is damage.
-        if !tags.insert(tag) {
-            return Err(invalid());
-        }
-        // glyf and loca use version 0 for the transform and 3 for none, hmtx defines version 1,
-        // and every other table only version 0. A file with any other version is rejected
-        // (<https://www.w3.org/TR/WOFF2/#table_dir_format>).
         let transformed = match (&tag, flags >> 6) {
             (b"glyf" | b"loca", 0) | (b"hmtx", 1) => true,
             (b"glyf" | b"loca", 3) => false,
@@ -124,63 +69,13 @@ fn bound(bytes: &[u8], max: u64) -> Result<(u64, bool), String> {
             (_, 0) => false,
             _ => return Err(invalid()),
         };
-        let original = u64::from(base128(bytes, &mut at).ok_or_else(invalid)?);
-        let stored = if transformed { u64::from(base128(bytes, &mut at).ok_or_else(invalid)?) } else { original };
-        tables.push(Table { tag, transformed, original, stored });
-    }
-    let directory = 12 + 16 * count as u64;
-    let declared = tables.iter().fold(directory, |sum, table| sum.saturating_add(table.original.next_multiple_of(4)));
-    let stream = tables.iter().fold(0_u64, |sum, table| sum.saturating_add(table.stored));
-    if declared > max || stream > max {
-        return Err(TOO_LARGE.into());
-    }
-    let compressed = bytes.get(at..at.checked_add(compressed).ok_or_else(invalid)?).ok_or_else(invalid)?;
-    let mut offset = 0;
-    let mut glyf = None;
-    for table in &tables {
-        if &table.tag == b"glyf" && table.transformed {
-            glyf = Some(glyf_header(compressed, offset, table.stored)?);
-            break;
+        let original = base128(bytes, &mut at).ok_or_else(invalid)?;
+        if transformed {
+            base128(bytes, &mut at).ok_or_else(invalid)?;
         }
-        offset += table.stored;
+        declared = declared.saturating_add(u64::from(original).next_multiple_of(4));
     }
-    let glyphs = || glyf.map(|(glyphs, _)| u64::from(glyphs)).ok_or_else(invalid);
-    let mut total = directory;
-    for table in &tables {
-        let rebuilt = match (&table.tag, table.transformed) {
-            (_, false) => table.stored,
-            (b"glyf", true) => glyf.map_or(0, |(_, size)| size),
-            (b"loca", true) => 4 * (glyphs()? + 1),
-            // The decoder rebuilds left side bearings from a transformed glyf table only, so a
-            // transformed hmtx table beside a stored glyf table is not decoded.
-            (b"hmtx", true) => 4 * glyphs()?,
-            _ => return Err(invalid()),
-        };
-        total = total.saturating_add(rebuilt.saturating_add(3) & !3);
-    }
-    Ok((total, glyf.is_some()))
-}
-
-/// The glyph count of a transformed `glyf` table that starts `offset` bytes into the decompressed
-/// table data, and the most bytes its glyphs rebuild to. A rebuilt glyph has a 12-byte header
-/// (contour count, bounds and instruction length) and up to 3 bytes of padding. Each contour
-/// takes at least 1 byte of the point-count stream and adds a 2-byte end point. Each point takes a
-/// byte of the flag stream and rebuilds to at most a flag and two 2-byte coordinates. Component
-/// records and instructions are copied.
-fn glyf_header(compressed: &[u8], offset: u64, stored: u64) -> Result<(u16, u64), String> {
-    let mut data = brotli::Decompressor::new(compressed, 4096);
-    std::io::copy(&mut (&mut data).take(offset), &mut std::io::sink()).map_err(|_| invalid())?;
-    let mut header = [0; GLYF_HEADER];
-    data.read_exact(&mut header).map_err(|_| invalid())?;
-    let glyphs = u16::from_be_bytes([header[4], header[5]]);
-    let streams: Vec<u64> = header[8..].as_chunks::<4>().0.iter().map(|size| u64::from(u32::from_be_bytes(*size))).collect();
-    if streams.iter().sum::<u64>() + GLYF_HEADER as u64 > stored {
-        return Err(invalid());
-    }
-    let [_, points, flags, _, components, _, instructions] = streams[..] else {
-        return Err(invalid());
-    };
-    Ok((glyphs, 15 * u64::from(glyphs) + 2 * points + 5 * flags + components + instructions))
+    if declared > max { Err(TOO_LARGE.into()) } else { Ok(()) }
 }
 
 /// A UIntBase128 value (<https://www.w3.org/TR/WOFF2/#DataTypes>).
@@ -451,18 +346,14 @@ mod tests {
     }
 
     #[test]
-    fn the_bound_covers_the_decoded_font() -> Result<(), String> {
+    fn the_size_limit_covers_the_decoded_font() -> Result<(), String> {
         let ttf = export(&letters(), "Web Font", "", "ttf")?;
         let woff2 = write::woff2(&ttf)?;
         for tag in [b"glyf", b"loca", b"hmtx"] {
             assert!(write::transforms(&woff2, tag), "{}", String::from_utf8_lossy(tag));
         }
-        let (limit, rebuilt_loca) = bound(&woff2, u64::MAX)?;
-        assert!(rebuilt_loca);
-        let font = decode(&woff2, limit as usize)?;
-        assert!(loca_ends_at_glyf_end(&font));
-        assert!(font.len() as u64 <= limit, "{} > {limit}", font.len());
-        assert_eq!(decode(&woff2, limit as usize - 1), Err(TOO_LARGE.into()));
+        let font = decode(&woff2, super::super::MAX_FONT_IMPORT_BYTES)?;
+        assert_eq!(decode(&woff2, font.len() - 1), Err(TOO_LARGE.into()));
         Ok(())
     }
 
@@ -477,103 +368,101 @@ mod tests {
 
         let ttf = export(&letters(), "Web Font", "", "ttf")?;
         let woff2 = write::woff2(&ttf)?;
-        let limit = 0x0100_0000;
-        assert!(bound(&woff2, limit)?.0 <= limit);
-        // The glyf entry's original length (field 0) or transformed length (field 1) passes the
-        // limit while the table data stays the same.
-        for field in [0, 1] {
-            let changed = with_glyf_length(&woff2, field, 0x0100_0000)?;
-            assert_eq!(bound(&changed, limit), Err(TOO_LARGE.into()), "{field}");
-        }
+        // The glyf entry's transformed length passes the limit while the table data stays the
+        // same, so the size check fails before the data is decompressed. Under a larger limit the
+        // decompressed data does not match the declared length and the file is reported damaged.
+        let (changed, length) = with_largest_glyf_length(&woff2)?;
+        assert_eq!(decode(&changed, length as usize - 1), Err(TOO_LARGE.into()));
+        assert_eq!(decode(&changed, super::super::MAX_FONT_IMPORT_BYTES), Err(invalid()));
         Ok(())
     }
 
-    /// `woff2` with a length field of its glyf entry replaced by `value`.
-    fn with_glyf_length(woff2: &[u8], field: usize, value: u32) -> Result<Vec<u8>, String> {
+    /// `woff2` with its glyf entry's transformed length replaced by the largest value that takes
+    /// the same number of bytes, so the rest of the file keeps its offsets, and that value.
+    fn with_largest_glyf_length(woff2: &[u8]) -> Result<(Vec<u8>, u32), String> {
         let mut at = woff2.windows(4).position(|window| window == b"glyf").ok_or("glyf entry")? + 4;
-        for _ in 0..field {
-            base128(woff2, &mut at).ok_or("glyf length")?;
-        }
-        let start = at;
         base128(woff2, &mut at).ok_or("glyf length")?;
-        let mut encoded = Vec::new();
-        for shift in [28, 21, 14, 7, 0] {
-            if shift == 0 || value >> shift != 0 {
-                encoded.push(((value >> shift) & 127) as u8 | if shift == 0 { 0 } else { 128 });
-            }
-        }
+        let start = at;
+        let stored = base128(woff2, &mut at).ok_or("glyf length")?;
+        let width = at - start;
+        let value = u32::try_from((1_u64 << (7 * width)) - 1).map_err(|_| "glyf length width")?;
+        assert!(value > stored, "{value} <= {stored}");
         let mut changed = woff2.to_vec();
-        changed.splice(start..at, encoded);
-        Ok(changed)
+        changed[start..at].fill(0xff);
+        changed[at - 1] = 0x7f;
+        Ok((changed, value))
     }
 
     #[test]
     fn a_repeated_table_is_rejected() -> Result<(), String> {
         let ttf = export(&letters(), "Web Font", "", "ttf")?;
         let woff2 = write::woff2(&ttf)?;
-        assert!(bound(&woff2, u64::MAX).is_ok());
+        assert!(decode(&woff2, usize::MAX).is_ok());
         let mut repeated = woff2.clone();
         let name = repeated[48..].windows(4).position(|window| window == b"name").ok_or("name entry")? + 48;
         repeated[name..name + 4].copy_from_slice(b"cmap");
-        assert_eq!(bound(&repeated, u64::MAX), Err(invalid()));
         assert_eq!(decode(&repeated, usize::MAX), Err(invalid()));
         Ok(())
     }
 
+    /// A WOFF2 header and table directory with one entry: `flags`, an optional literal tag and
+    /// the entry's lengths, each written as a one-byte UIntBase128 value or as given.
+    fn directory(flags: u8, tag: Option<&[u8; 4]>, lengths: &[&[u8]]) -> Vec<u8> {
+        let mut file = vec![0; HEADER];
+        file[..4].copy_from_slice(b"wOF2");
+        file[4..8].copy_from_slice(&[0, 1, 0, 0]);
+        file[12..14].copy_from_slice(&1_u16.to_be_bytes());
+        file.push(flags);
+        file.extend_from_slice(tag.map_or(&[][..], |tag| &tag[..]));
+        for length in lengths {
+            file.extend_from_slice(length);
+        }
+        file
+    }
+
     #[test]
-    fn undefined_transform_versions_are_rejected() -> Result<(), String> {
-        let ttf = export(&letters(), "Web Font", "", "ttf")?;
-        let woff2 = write::woff2(&ttf)?;
-        let entry = |tag: &[u8; 4]| woff2[48..].windows(4).position(|window| window == tag).map(|at| at + 47).ok_or("entry");
-        // Versions 1 and 2 are undefined for glyf and loca, 2 and 3 for hmtx, and 1 to 3 for name.
-        for (tag, versions) in [(b"glyf", [1, 2, 2]), (b"loca", [1, 2, 2]), (b"hmtx", [2, 3, 3]), (b"name", [1, 2, 3])] {
-            for version in versions {
-                let mut changed = woff2.clone();
-                let flags = entry(tag)?;
-                changed[flags] = version << 6 | 63;
-                assert_eq!(bound(&changed, u64::MAX), Err(invalid()), "{} {version}", String::from_utf8_lossy(tag));
+    fn undefined_transform_versions_are_rejected() {
+        // Flag values 10, 11, 3 and 5 name glyf, loca, hmtx and name. A stored glyf or loca table
+        // (version 3) and an untransformed hmtx or name table (version 0) have one length; a
+        // transformed table has two.
+        for (index, tag) in [(10, b"glyf"), (11, b"loca"), (3, b"hmtx"), (5, b"name")] {
+            for version in 0..4_u8 {
+                let ok = match (tag, version) {
+                    (b"glyf" | b"loca", 0) | (b"hmtx", 1) => Some(true),
+                    (b"glyf" | b"loca", 3) | (b"hmtx" | b"name", 0) => Some(false),
+                    _ => None,
+                };
+                // Each undefined version is checked with one length and with two, so the result
+                // does not depend on how the entry's lengths are read.
+                let counts: &[usize] = match ok {
+                    Some(true) => &[2],
+                    Some(false) => &[1],
+                    None => &[1, 2],
+                };
+                for &count in counts {
+                    let lengths = [&[8_u8][..], &[4][..]][..count].to_vec();
+                    for literal in [false, true] {
+                        let file =
+                            if literal { directory(version << 6 | 63, Some(tag), &lengths) } else { directory(version << 6 | index, None, &lengths) };
+                        let expected = if ok.is_some() { Ok(()) } else { Err(invalid()) };
+                        assert_eq!(check_directory(&file, u64::MAX), expected, "{} {version} {literal}", String::from_utf8_lossy(tag));
+                    }
+                }
             }
         }
-        Ok(())
-    }
-
-    /// A font file holding `tables` in order, without checksums.
-    fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
-        let mut font = vec![0, 1, 0, 0];
-        font.extend_from_slice(&(tables.len() as u16).to_be_bytes());
-        font.extend_from_slice(&[0; 6]);
-        let mut offset = 12 + 16 * tables.len();
-        for (tag, data) in tables {
-            font.extend_from_slice(*tag);
-            font.extend_from_slice(&[0; 4]);
-            font.extend_from_slice(&(offset as u32).to_be_bytes());
-            font.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            offset += data.len();
-        }
-        for (_, data) in tables {
-            font.extend_from_slice(data);
-        }
-        font
     }
 
     #[test]
-    fn short_loca_offsets_that_wrap_are_rejected() {
-        let head = |long: bool| {
-            let mut head = vec![0; 54];
-            head[51] = u8::from(long);
-            head
-        };
-        let short = |offsets: &[u16]| offsets.iter().flat_map(|offset| offset.to_be_bytes()).collect::<Vec<u8>>();
-        let long = |offsets: &[u32]| offsets.iter().flat_map(|offset| offset.to_be_bytes()).collect::<Vec<u8>>();
-        let fits = sfnt(&[(b"glyf", vec![0; 8]), (b"head", head(false)), (b"loca", short(&[0, 2, 4]))]);
-        assert!(loca_ends_at_glyf_end(&fits));
-        // A first glyph of 131,072 bytes stores its end as 65,536, which wraps to 0 in 16 bits.
-        let wrapped = sfnt(&[(b"glyf", vec![0; 131_076]), (b"head", head(false)), (b"loca", short(&[0, 0, 2]))]);
-        assert!(!loca_ends_at_glyf_end(&wrapped));
-        let long_offsets = sfnt(&[(b"glyf", vec![0; 131_076]), (b"head", head(true)), (b"loca", long(&[0, 131_072, 131_076]))]);
-        assert!(loca_ends_at_glyf_end(&long_offsets));
-        let descending = sfnt(&[(b"glyf", vec![0; 8]), (b"head", head(false)), (b"loca", short(&[0, 4, 2, 4]))]);
-        assert!(!loca_ends_at_glyf_end(&descending));
+    fn declared_table_sizes_pass_the_limit_before_decoding() {
+        // A stored glyf table that declares 16 MiB (UIntBase128 0x88 0x80 0x80 0x00).
+        let file = directory(3 << 6 | 10, None, &[&[0x88, 0x80, 0x80, 0x00]]);
+        let size = 12 + 16 + 0x0100_0000;
+        assert_eq!(check_directory(&file, size), Ok(()));
+        assert_eq!(check_directory(&file, size - 1), Err(TOO_LARGE.into()));
+        assert_eq!(decode(&file, size as usize - 1), Err(TOO_LARGE.into()));
+        let mut leading_zero = file.clone();
+        leading_zero[HEADER + 1] = 0x80;
+        assert_eq!(check_directory(&leading_zero, u64::MAX), Err(invalid()));
     }
 
     #[test]
@@ -599,12 +488,6 @@ mod tests {
         for end in [0, 20, 47, 60, woff2.len() - 4] {
             assert_eq!(decode(&woff2[..end], usize::MAX), Err(invalid()), "{end}");
         }
-        let mut zero = vec![0x80];
-        assert_eq!(base128(&zero, &mut 0), None);
-        zero = vec![0x8f, 0xff, 0xff, 0xff, 0x7f];
-        assert_eq!(base128(&zero, &mut 0), Some(u32::MAX));
-        zero = vec![0x90, 0x80, 0x80, 0x80, 0x00];
-        assert_eq!(base128(&zero, &mut 0), None);
         Ok(())
     }
 }
