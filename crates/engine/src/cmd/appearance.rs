@@ -31,7 +31,7 @@ use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
-use super::edit::{outermost, selected_roots};
+use super::edit::{outermost, selected_roots, selection_roots};
 use super::opacitymask::percent;
 use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
@@ -39,7 +39,7 @@ use super::{
     CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, ids_param, index, leaf_targets, object_param, ok,
     paint_targets, switch_or, targets, u64_req,
 };
-use crate::EngineError;
+use crate::{DocState, EngineError};
 
 /// The Appearance panel's commands: fills and strokes, their order and copies, and the active item.
 pub fn specs() -> Vec<CommandSpec> {
@@ -194,7 +194,46 @@ pub(crate) fn selected_appearance_owner<'a>(st: &'a crate::DocState, node: &'a N
     if st.selection.target == Some(node.id) { node } else { super::appearance_owner(&st.doc, node) }
 }
 
-/// The corresponding row in another stack, with the same-index fallback used for implicit active rows.
+impl DocState {
+    fn appearance_subject(&self, id: NodeId) -> Option<&Node> {
+        let node = self.doc.node(id)?;
+        Some(if self.selection.is_type_paths() { node } else { selected_appearance_owner(self, node) })
+    }
+
+    /// The distinct stacks listed by the Appearance panel, in selection order. A selected
+    /// descendant is omitted when its ancestor is also an edit target, unless the ancestor
+    /// delegates its row edits to that graph member. Type paths keep their own selected stacks,
+    /// and layers selected by id keep theirs.
+    pub(crate) fn appearance_selection(&self) -> impl Iterator<Item = &Node> {
+        let subjects = self.selection.subjects();
+        let mut targets = (subjects.len() > 1 && !self.selection.is_type_paths()).then(|| {
+            let owners = appearance_owners(self, &selection_roots(self));
+            let member_targets = if owners.len() < subjects.len() { rowless_series_marks(&self.doc, &owners) } else { vec![] };
+            // The selection's roots leave out layers; a sublayer selected with its parent is left out too.
+            let layers: Vec<_> = subjects.iter().copied().filter(|id| self.doc.node(*id).is_some_and(Node::is_layer)).collect();
+            let layers = if layers.is_empty() { layers } else { outermost(&self.doc, layers) };
+            owners.into_iter().chain(member_targets).chain(layers).collect::<HashSet<_>>()
+        });
+        subjects.iter().filter_map(|id| self.appearance_subject(*id)).filter(move |node| targets.as_mut().is_none_or(|ids| ids.remove(&node.id)))
+    }
+
+    /// The first stack of [`Self::appearance_selection`]. A first subject that draws with its own stack
+    /// and has no selected ancestor is listed first, read without finding the selection's roots.
+    fn first_appearance_subject(&self) -> Option<&Node> {
+        let subjects = self.selection.subjects();
+        let first = self.appearance_subject(*subjects.first()?)?;
+        if subjects.len() == 1 || self.selection.is_type_paths() {
+            return Some(first);
+        }
+        let inside_a_subject = || self.doc.ancestry(first.id).is_none_or(|a| a.iter().rev().skip(1).any(|id| subjects.contains(id)));
+        if first.id == subjects[0] && !inside_a_subject() {
+            return Some(first);
+        }
+        self.appearance_selection().next()
+    }
+}
+
+/// The corresponding row in another stack, falling back to the same index as paint edits do.
 pub(super) fn aligned_row(first: &Appearance, other: &Appearance, index: usize) -> usize {
     if std::ptr::eq(first, other) { index } else { shared_stack(first, other).item_in(index, 1).unwrap_or(index) }
 }
@@ -235,13 +274,20 @@ impl Session {
     /// object keeps its own stack, and a selected type path belongs to its own text object.
     /// Selecting a compound's member shows the stack that draws it.
     pub fn appearance_subject(&self, id: NodeId) -> Option<&Node> {
-        let st = self.active()?;
-        let node = st.doc.node(id)?;
-        Some(if st.selection.is_type_paths() { node } else { selected_appearance_owner(st, node) })
+        self.active()?.appearance_subject(id)
     }
 
-    pub(crate) fn first_appearance_subject(&self) -> Option<&Node> {
-        self.appearance_subject(*self.active()?.selection.subjects().first()?)
+    /// The distinct stacks listed by the Appearance panel, in selection order. A selected
+    /// descendant is omitted when its ancestor is also an edit target, unless the ancestor
+    /// delegates its row edits to that graph member. Type paths keep their own selected stacks,
+    /// and layers selected by id keep theirs.
+    pub fn appearance_selection(&self) -> impl Iterator<Item = &Node> {
+        self.active().into_iter().flat_map(DocState::appearance_selection)
+    }
+
+    /// The appearance owner whose stack supplies the panel's row indices.
+    pub fn first_appearance_subject(&self) -> Option<&Node> {
+        self.active()?.first_appearance_subject()
     }
 
     /// The active fill or stroke in the first subject's appearance owner or selected type path.
@@ -374,11 +420,12 @@ pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Re
             .ok_or_else(|| bad(cmd, format!("`{key}` must be an appearance item index (paint order) or null"))),
         // The active item is a row of the first selected object's own stack.
         None if p.get("ids").is_some() || p.get("id").is_some() || contents => Ok(ItemTarget::Top),
-        // A row of a graph design's art in a series stands for nothing: the commands leave that art out.
-        None if s.active().and_then(|st| st.selection.subjects().first().map(|id| super::graph::is_design_art(&st.doc, *id))) == Some(true) => {
-            Ok(ItemTarget::Top)
+        None => {
+            // A row of a graph design's art in a series stands for nothing: the commands leave that art out.
+            let active = s.appearance_item().zip(s.active_appearance_item.as_ref());
+            let row = active.filter(|(_, row)| s.active().is_some_and(|st| !super::graph::is_design_art(&st.doc, row.owner)));
+            Ok(row.map_or(ItemTarget::Top, |(index, _)| ItemTarget::active(index)))
         }
-        None => Ok(s.appearance_item().map_or(ItemTarget::Top, ItemTarget::active)),
     }
 }
 
@@ -780,7 +827,7 @@ pub(super) fn appearance_roots(s: &Session, p: &Value, resolve_owners: bool) -> 
         } else {
             subject_roots(s)?
         };
-        if resolve_owners { appearance_owners(s, &roots) } else { Ok(roots) }
+        if resolve_owners { Ok(appearance_owners(s.doc()?, &roots)) } else { Ok(roots) }
     } else {
         let d = &s.doc()?.doc;
         Ok(outermost(d, targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some()).collect()))
@@ -792,14 +839,14 @@ fn targets_layer(st: &crate::DocState) -> bool {
 }
 
 /// The stacks drawn for these subjects, keeping only one copy of each compound and dropping its contained subjects.
-fn appearance_owners(s: &Session, subjects: &[NodeId]) -> Result<Vec<NodeId>> {
-    let owners: Vec<_> = subjects.iter().filter_map(|id| s.appearance_subject(*id).map(|node| node.id)).collect();
+fn appearance_owners(st: &DocState, subjects: &[NodeId]) -> Vec<NodeId> {
+    let owners: Vec<_> = subjects.iter().filter_map(|id| st.appearance_subject(*id).map(|node| node.id)).collect();
     if owners.as_slice() == subjects {
-        return Ok(owners);
+        return owners;
     }
     let mut seen = HashSet::new();
     let owners = owners.into_iter().filter(|id| seen.insert(*id)).collect();
-    Ok(outermost(&s.doc()?.doc, owners))
+    outermost(&st.doc, owners)
 }
 
 /// The parts of the Live Paint groups whose contents `p` targets (`target: "contents"`) that a fill
@@ -2646,8 +2693,9 @@ fn focal_rows(s: &Session, p: &Value, roots: &[NodeId]) -> Result<HashMap<NodeId
     if item == ItemTarget::Top {
         return Ok(HashMap::new());
     }
-    let d = &s.doc()?.doc;
-    let roots = appearance_owners(s, roots)?;
+    let st = s.doc()?;
+    let d = &st.doc;
+    let roots = appearance_owners(st, roots);
     let in_series = |id: NodeId| d.parent_of(id).and_then(|g| d.node(g)).is_some_and(|g| super::graph::is_series_group(d, g));
     let labels = super::graph::graph_labels_among(d, &roots);
     let active_fill = item.of_kind(s, true) != ItemTarget::Top;

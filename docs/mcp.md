@@ -123,6 +123,13 @@ after rounding to CFF coordinates. With TrueType bearings and custom metrics
 on any mapped glyph, suggestions measure the outlines in TrueType coordinates.
 A weight source without custom metrics or masters of its own can use its
 source outline for kerning if rounding collapses a contour.
+With TrueType bearings and custom metrics, suggestions check weight master
+rules the way export does: a rule with more than one character on either
+side, a glyph listed twice or mapped to itself, and an intermediate master for
+a glyph without a heavy master or listed twice at one weight are rejected.
+Export also requires both glyphs of each rule to be mapped. With TrueType
+bearings, the initial metrics for one glyph need every rule in input=output
+form and apply the other checks to that glyph's rules only.
 CFF suggestions with custom metrics use complete weight rules in draft settings
 and enforce the 4,096-byte limit per weight field. You can save spacing settings
 while glyphs are blank or paths are open. Saving rechecks the current artboard
@@ -2586,8 +2593,16 @@ the decoded path, leaving color unpreblending to the decoder. Ordinary masks sti
 A DeviceN image of one process plate and one spot ink can open as one separated image. The plates follow the file's order,
 the spot ink becomes a global spot swatch, and a supported gray soft mask becomes an opacity mask.
 Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
-each ink into its own CMYK channels. Images can have up to 4,194,304 pixels with unfiltered or ASCIIHex-encoded 8-bit
-samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
+each ink into its own CMYK channels.
+A DeviceN image of three or four inks, process plates and spot inks in any order with at least one spot ink, opens the
+same way, with a swatch for each spot ink. Its calculator function has the form the two-ink check reads: a Domain of
+unit intervals and a Range of four, written in place, a dictionary of up to 4,096 bytes, and a program of up to 512
+bytes and 32 tokens that uses only `dup`, `exch`, `roll` and whole numbers, each operator and each number counting
+as a token. It must show no ink as no color and each ink alone at 100 % in CMYK channels no other ink uses, a process
+plate in its own channel only. The importer evaluates the function for each distinct pixel of the image and keeps the plates only when it copies each ink into its
+channels there. Five or more inks, and two spot inks without a process plate, use the alternate appearance.
+Images can have up to 4,194,304 pixels with two inks (3,355,443 with three and 2,796,202 with four), with unfiltered
+or ASCIIHex-encoded 8-bit samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
 entries such as Decode, Interpolate, and Intent. The draw needs full fill opacity, normal blending, and no graphics-state
 soft mask, fill overprint, or isolated or knockout group.
 The file must be unencrypted, with a classic cross-reference table of up to 1,024 entries and a file size of up to 8 MiB.
@@ -3477,9 +3492,12 @@ The Transform box for a selected group uses its visible members, including when 
 placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
 An unclipped group with all art hidden can still be sized when selected through Layers, and so can a clip group whose
 art is all hidden. A clip group inside a selected group adds its frame if the clip shows art or a
-containing group's own fill or stroke paints the frame.
+containing group's own fill or stroke paints the frame. A fill or stroke at 0% opacity paints no frame. With Use
+Preview Bounds, when a member's effect makes the group draw its fills and strokes as art, the box measures that art,
+which can include the frame.
 For placed SVG art, `file.place` reports the geometric size of the visible art. A clip containing only hidden
-art adds no size unless its clipping path paints or a containing group's own fill or stroke paints the frame.
+art adds no size unless its clipping path paints or a containing group's own fill or stroke above 0% opacity
+paints the frame.
 A clip holding shown art adds its whole clipping frame, so the
 reported size can be larger than the visible art. An explicit crop reports its frame. The Transform box of the
 placed art follows the same rule.
@@ -8473,7 +8491,8 @@ already walks Image Trace. Short agent entry points:
   stroke also a weight above 0). An unpainted top row can sit over a lower row that draws, so `fill`, `stroke` and
   `width` alone may not describe what the part draws.
   With `detect: true`, paint stops at the gaps that run
-  from a loose end of a path to the nearest path, up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
+  from a loose end of a path to the nearest path, or across the narrowest place between two closed paths that nearly
+  touch (one gap for each such pair), up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
   number of points up to 72); `closeGaps: true` adds an unpainted path across each of them. `color` (the Gap Preview
   Color) is `#rrggbb` or a layer color's name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error and
   changes nothing. The options are saved with the group, and the reply
@@ -10323,7 +10342,10 @@ unless Precision is set.
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
 ```
 
-Compound shapes (the Pathfinder panel menu, and Alt-clicking a Shape Mode button): `object.compoundShape.make
+Compound shapes (the Pathfinder panel menu, and Alt-clicking a Shape Mode button on the Pathfinder panel, in the Properties
+panel's Pathfinder section, the Properties panel's Unite Quick Action or the Contextual Task Bar's Unite; with `window.pathfinder.compoundShapes` on, a plain click makes
+one there and Alt-click gives the permanent result; with members of a compound shape selected, a plain click sets their mode
+and Alt-click makes a compound shape of the two or more selected objects, whether the setting is on or off): `object.compoundShape.make
 {mode?, ids?}` makes the two or more selected objects (paths, compound paths, groups, compound shapes, type, blends,
 envelopes) the members of one live compound shape, each in shape mode `mode` (`"add"`, the default, `"subtract"`,
 `"intersect"` or `"exclude"`). It draws, prints and exports as the area its members make from the backmost up (a blend
@@ -13008,7 +13030,11 @@ template, AI or AIT format counts artboard file names when the document has any 
 counts them when the document has several artboards.
 Under Data Set Name, VectorCraft makes Windows device names safe (`CON` becomes `CON-`). This is
 VectorCraft's naming behavior. Caps: 500
-files or data sets, 8 folder levels, 256 steps. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
+files or data sets, 8 folder levels, 256 steps. The resolved values captured for journal replay, together
+with the values a replayed entry already holds, have a 32 MiB estimated memory limit across all sources in
+one batch, checked after each step. Exceeding it stops the entire batch with an
+error even with `stopOnError: false`. Source edits or files may already have changed. The failed batch has
+no outer replay entry. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
 `overrideSave`, `overrideExport` or `stopOnError` given as anything but true or false, such as `"false"`, with
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
 `datasetFileNaming` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
@@ -13454,7 +13480,9 @@ Exports, `ui.render`, the document, panels and thumbnails are not converted; wit
 first and then converted. Translucent art and the antialiased edges of art over an artboard's paper or the
 transparency grid are blended with it in sRGB, and the blend is converted; over the pasteboard and in Outline the art
 is converted on its own. In Overprint Preview the white canvas around the artboards is paper too, and the art there is
-blended with it.
+blended with it. On Windows and X11, large canvas frames reuse conversion workers within the Render Threads limit.
+Small frames, frames with at most one available conversion worker, and frames arriving while the pool is busy
+convert on the calling thread.
 `ui.inspect` returns `displayProfile`: `{enabled, display, source, profile, from, applied, reason,
 osManaged, readRequested}`, where `source` is `profile`, `srgbProfile` (a profile that shows sRGB unchanged), `system`, `none`,
 `pending` or `unsupported`, `applied` says whether the canvas is converted, `reason` says why not, and `readRequested`
@@ -13748,7 +13776,8 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   Character panel, Control bar, Properties panel, Glyphs panel, the Composite Fonts and Dimension Tool Options dialogs, and Type → Font
   in the in-window menu bar) draws each family's sample in dark type on a white area in every interface brightness. In
   a menu row the white area leaves 2 pt above and below it, where a highlighted row's color shows; the names and the
-  rest of the menu keep the interface's colors. It has an effect only while `fontPreview` is on, and Preferences dims
+  rest of the menu keep the interface's colors. A sample appears once its face is ready, while the menu remains usable.
+  It has an effect only while `fontPreview` is on, and Preferences dims
   its checkbox while previews are off. It is VectorCraft's own option. `prefs.set` refuses a value that is not a
   boolean.
 - `hyphenationExceptions` (empty by default): Preferences › Hyphenation › Exceptions. A comma-separated list of words,
@@ -13971,8 +14000,8 @@ first; no spaces), stored back as the object name.
 `typeSizeIncrement`, `baselineShiftIncrement`) with `measure: "general"|"type"`; they are kept in points and also take
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
-`renderThreads` is -1 for automatic (one worker thread fewer than the cores VectorCraft may use, at most 8, or the count
-`VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
+`renderThreads` is -1 for automatic (one worker thread for each processor thread VectorCraft may use, at most 64 and
+none when it may use only one, or the count `VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
 shows -1 as Performance › Automatic Render Threads, a box over the field. Preferences reads the automatic count when
 the dialog opens and again when you clear the box to set a manual count. Clearing the box and checking it again before
 OK or Apply leaves Render Threads as it was, including any count set by a command while the dialog was open, unless you
@@ -14053,8 +14082,11 @@ and small caps proportions, SVG text export), the background contents (white: ra
 art) and Align New Objects to Pixel Grid (see [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
 `outlineImages` is Show Images in Outline Mode. While it is off, Outline mode draws a linked image's frame crossed
 from corner to corner, and a placed document as its box crossed the same way without its art; an embedded image
-shows its frame alone. Effects that change geometry, a placed document's own or its group's, reshape the crossed box
-instead of the file's art, and an envelope holding a placed document distorts its crossed box. Each step of a blend
+shows its frame alone. Outline mode draws no effects, so a placed document's crossed box stays where it is whatever
+its own or its group's effects do in Preview, and an envelope holding a placed document distorts its crossed box. A
+template layer stays in Preview in Outline mode, so a placed document on one is drawn with its file's art where its
+effects move it, and an envelope with Distort Appearance on draws its paths with the geometry effects of symbol art it
+holds baked in. Each step of a blend
 of placed documents is crossed too. While it is on, images show their pixels in gray and
 placed documents show their art.
 Pass any of these keys to change them in one undo step; `document.setUnits` stays as an alias for `units`.
@@ -17400,10 +17432,13 @@ point type in the font the file names (embedded Type 1 and Type 42 fonts' charac
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`
 (else `%%BoundingBox`; a letter page without one). A program the interpreter can't run (an operator it doesn't know,
 an error, a runaway loop) or that draws nothing comes in as its TIFF preview (palette previews with an alpha channel
-too) with a warning; without a preview, the art drawn up to the error is kept with a warning, and a file with none is
-refused with a message saying why. A PostScript error is named as PostScript spells it, followed by what it means:
-``a PostScript error (typecheck in `add`; a value has the wrong type for the operator)``. The status bar shows
-the meaning in the interface language, and the name stays as it is.
+too; a preview with several image directories shows its first full-size page, turned upright by that page's
+orientation; when the image decoder can't read that page for a reason other than its size, an uncompressed 8-bit
+palette image without a predictor on that page is read and turned the same way, else one in the first directory as
+stored, each only within the decoder's size limits) with a warning; without a preview, the art drawn up to the error
+is kept with a warning, and a file with none is refused with a message saying why. A PostScript error is named as
+PostScript spells it, followed by what it means: ``a PostScript error (typecheck in `add`; a value has the wrong
+type for the operator)``. The status bar shows the meaning in the interface language, and the name stays as it is.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/logo.eps"}}}
@@ -20613,8 +20648,9 @@ within 6 screen pixels; with a button down, Shift constrains the move as before.
 the plane it makes active through the same point. The plane goes back to its place, and the other planes show
 again, when an object is drawn on it or attached to it (`perspective.draw`, `perspective.attach`, or an object
 brought into perspective by `perspective.move` or `perspective.transform`; a drag keeps the plane held until it is
-committed), when `perspective.plane.matchObject` moves a plane, when the grid hides, when no plane is active, when
-the file is opened again, and with `clear` (Escape with the Perspective Selection tool). `perspective.plane.move`
+committed, and a point `perspective.plane.infer` finds while a panel's preview is open, the held point included,
+stays held once the preview is kept), when `perspective.plane.matchObject` moves a plane, when the grid hides, when
+no plane is active, when the file is opened again, and with `clear` (Escape with the Perspective Selection tool). `perspective.plane.move`
 moves the held plane from where it is held and leaves it at its new place, and the other planes show again.
 The held point is view state, not an undo step: `perspective.grid.get` reports it as `grid.inferred` (x, y and z
 in the grid's frame). `perspective.grid.set`, `perspective.grid.define` and `perspective.grid.preset` keep it
@@ -22351,7 +22387,10 @@ Edit `d` on an ordinary path with no object-level effects that carries `data-vc-
 marked `data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs
 a group. The marked path updates the geometry of the whole object. Use the canvas for paths with object-level
 effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
-wedges or images. SVG Source does not mark synthetic text outlines as editable paths. The draft and the
+wedges or images. SVG Source does not mark synthetic text outlines as editable paths. A `d` value that
+changes only whitespace, separators or the spelling of its numbers (`10`, `10.0` or `1e1`) leaves the native path
+unchanged and adds no undo step. Any other change, including a coordinate past seven decimal places or a rewrite into
+other path commands, is a path edit. The draft and the
 resulting SVG source can each be up to 1 MiB.
 Actions record SVG Source edits only when the document changes. They replay the edits on the original objects
 in their original open drawing.

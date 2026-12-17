@@ -638,6 +638,9 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                // Outline view evaluates the object from sources without their effects.
+                let plain = self.sources_plain_in(self.outline_for(f, a), a);
+                let a = plain.as_ref().unwrap_or(a);
                 let type_outer = self.outline_type_ids.len();
                 // In Outline view, a copy whose converted type is marked as such is made, and
                 // evaluated, again each frame.

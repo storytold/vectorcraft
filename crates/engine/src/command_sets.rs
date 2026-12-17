@@ -61,7 +61,8 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; and the source box inferred by Free Distort); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 43] = [
+const REPLAY_ONLY: [(&str, &str); 44] = [
+    ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
     ("file.new", "created"),

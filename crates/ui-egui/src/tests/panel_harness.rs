@@ -186,6 +186,15 @@ impl Panel {
         self.after();
     }
 
+    /// The center of the item named `name` of the open menu in the latest frame, where a control of the panel may have
+    /// the same name.
+    pub(crate) fn menu_item_center(&self, name: &str) -> Pos2 {
+        let tree = self.fixture.tree();
+        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
+        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
+        self.aim(name, item).center()
+    }
+
     /// Whether the item named `name` of the open menu takes input, where a control of the panel may have the same name.
     pub(crate) fn menu_item_enabled(&self, name: &str) -> bool {
         let tree = self.fixture.tree();
