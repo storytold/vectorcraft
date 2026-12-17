@@ -565,6 +565,8 @@ fn a_search_starts_with_the_threads_left_and_fails_when_none_is() {
 fn a_search_takes_the_cpus_the_renderer_leaves_from_two_to_eight() {
     use super::walk::threads_for;
     assert_eq!([threads_for(64, 4), threads_for(12, 4), threads_for(4, 4), threads_for(1, 0)], [8, 7, 2, 2]);
+    // A renderer with a worker on every CPU leaves the search the CPUs past half of them.
+    assert_eq!([threads_for(24, 24), threads_for(8, 8), threads_for(12, 6)], [8, 3, 5]);
     assert!((2..=8).contains(&threads()));
 }
 
