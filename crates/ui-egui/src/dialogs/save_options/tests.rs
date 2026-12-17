@@ -473,19 +473,28 @@ fn hosted_save_messages_distinguish_adopted_files_from_copies_and_in_place_saves
     }));
     host_opens(&mut app, &page, "original.svg", HOSTED_SVG);
     assert_eq!(app.session.active().unwrap().path, None);
-    save_as(&mut app, "file.save");
+    assert_eq!(save_as(&mut app, "file.save").as_deref(), Some(KIND));
     assert!(messages.lock().unwrap().is_empty(), "the dialog has not been accepted");
+    set(&mut app, "format", json!("svg"));
+    frame(&mut app);
     set(&mut app, "path", json!("first.svg"));
-    ok(&mut app);
-    ok(&mut app);
+    assert!(ok(&mut app));
+    assert_eq!(host(&app, |h| h.open_dialogs().last().and_then(|d| d.key.clone())).as_deref(), Some("svgOptions"));
+    assert!(ok(&mut app));
+    assert_eq!(open_dialogs(&mut app), 0);
     assert_eq!(app.session.active().unwrap().path.as_deref(), Some("first.svg"));
     app.run("file.save", json!({})).unwrap();
+    assert_eq!(open_dialogs(&mut app), 0);
     app.run("file.saveAs", json!({"path": "second.svg"})).unwrap();
     frame(&mut app);
-    ok(&mut app);
+    assert_eq!(host(&app, |h| h.open_dialogs().last().and_then(|d| d.key.clone())).as_deref(), Some("svgOptions"));
+    assert!(ok(&mut app));
+    assert_eq!(open_dialogs(&mut app), 0);
     app.run("file.saveCopy", json!({"path": "copy.svg"})).unwrap();
     frame(&mut app);
-    ok(&mut app);
+    assert_eq!(host(&app, |h| h.open_dialogs().last().and_then(|d| d.key.clone())).as_deref(), Some("svgOptions"));
+    assert!(ok(&mut app));
+    assert_eq!(open_dialogs(&mut app), 0);
     let sent = messages.lock().unwrap();
     assert_eq!(
         sent.iter().map(|(name, flag, _)| (name.as_str(), *flag)).collect::<Vec<_>>(),
@@ -755,7 +764,14 @@ fn automatic_host_saves_share_identical_linked_images() {
     assert_eq!(second["path"], "second.svg");
     assert_eq!(first["linked"], second["linked"]);
     let linked = first["linked"][0].as_str().unwrap();
-    assert_eq!(*messages.lock().unwrap(), [(String::from("first.svg"), false), (String::from("second.svg"), false)]);
+    let adopted = app.run("file.saveAs", json!({"path": "third.svg", "options": {"images": "link"}})).unwrap();
+    assert!(adopted["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert_eq!(
+        *messages.lock().unwrap(),
+        [(String::from("first.svg"), false), (String::from("second.svg"), false), (String::from("third.svg"), true)]
+    );
+    let third_link = adopted["linked"][0].as_str().unwrap();
+    assert!(written.borrow().iter().any(|(name, _)| name == third_link), "the companion remains a regular download");
     let written = written.borrow();
     let mut images = written.iter().filter(|(name, _)| name == linked);
     assert_eq!(images.next().unwrap(), images.next().unwrap());
