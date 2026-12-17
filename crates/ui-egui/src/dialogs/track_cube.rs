@@ -66,7 +66,8 @@ fn turn(axis: [f64; 3], degrees: f64) -> M3 {
     ]
 }
 
-/// An angle as the rotation fields hold it: above -180° up to 180°, to a hundredth of a degree.
+/// An angle turned by the track cube: above -180° up to 180°, rounded to a hundredth of a degree (untouched axes keep
+/// their original precision in [`angles_of`]).
 fn tidy(degrees: f64) -> f64 {
     let wrapped = 180.0 - (180.0 - degrees).rem_euclid(360.0);
     (wrapped * 100.0).round() / 100.0 + 0.0

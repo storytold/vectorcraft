@@ -1269,3 +1269,230 @@ fn a_3d_rows_reset_mark_stands_off_its_labels_colon() {
         h.cancel();
     }
 }
+
+/// Find the `Role::SPIN_BUTTON` control named `label` in the open 3D dialog.
+fn spin_field(h: &ThreeD, label: &str) -> craft::ui::testing::Target {
+    use craft::ui::contract::Role;
+    let tree = h.fixture.tree();
+    h.fixture
+        .by_role(Role::SPIN_BUTTON)
+        .into_iter()
+        .find(|t| tree.name_of(t.node) == Some(label))
+        .unwrap_or_else(|| panic!("no spin field named {label:?}"))
+}
+
+/// Type `text` into the spin field named `label`, commit with Tab so the dialog stays open, and settle.
+fn type_spin_field(h: &mut ThreeD, label: &str, text: &str) {
+    let target = spin_field(h, label);
+    h.fixture.click(&target);
+    h.fixture.key(Key::A, Modifiers::COMMAND).type_text(text).key(Key::Tab, Modifiers::NONE);
+    h.settle();
+}
+
+/// Issue #12264: Extrude & Bevel (Classic) and the other 3D rotation inputs keep and display three decimal places
+/// (such as `35.264°` and `-35.264°` for true isometric views, and `±270.125°` within Revolve's `±360°` range) instead
+/// of rounding to one or two decimal places, while whole degrees show without trailing zeros.
+#[test]
+fn three_d_rotation_inputs_preserve_three_decimal_places() {
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE, CLASSIC_ROTATE, EXTRUDE, INFLATE, ROTATE, REVOLVE] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("rotation"));
+        let inputs = [
+            ("rotationX", "Rotation X", "35.264", 35.264),
+            ("rotationY", "Rotation Y", "-35.264", -35.264),
+            ("rotationZ", "Rotation Z", "35.264", 35.264),
+        ];
+        for (key, label, typed, want) in inputs {
+            type_spin_field(&mut h, label, typed);
+            let shown = h.fixture.tree().value_of(spin_field(&h, label).node).map(str::to_owned);
+            assert!(
+                shown.as_deref().is_some_and(|s| s.contains("35.264") && (want >= 0.0 || s.starts_with('-') || s.starts_with('−'))),
+                "{effect} {key}: typed {typed} shows with three decimals, not rounded: {shown:?}"
+            );
+            let field_val = h.json(key).as_f64();
+            assert!(field_val.is_some_and(|v| (v - want).abs() < 1e-9), "{effect} {key}: field keeps {want}, got {field_val:?}");
+            let preview_val = stored(&h, effect)[key].as_f64();
+            assert!(preview_val.is_some_and(|v| (v - want).abs() < 1e-9), "{effect} {key}: preview keeps {want}, got {preview_val:?}");
+        }
+        if effect == REVOLVE {
+            for (key, label, typed, want) in [("rotationX", "Rotation X", "270.125", 270.125), ("rotationY", "Rotation Y", "-270.125", -270.125)] {
+                type_spin_field(&mut h, label, typed);
+                let shown = h.fixture.tree().value_of(spin_field(&h, label).node).map(str::to_owned);
+                assert!(
+                    shown.as_deref().is_some_and(|s| s.contains("270.125") && (want >= 0.0 || s.starts_with('-') || s.starts_with('−'))),
+                    "Revolve {key}: typed {typed} keeps three decimals in ±360° range: {shown:?}"
+                );
+                assert!(h.json(key).as_f64().is_some_and(|v| (v - want).abs() < 1e-9));
+            }
+            type_spin_field(&mut h, "Rotation X", "35.264");
+            type_spin_field(&mut h, "Rotation Y", "-35.264");
+        }
+        // Whole degrees stay free of trailing zeros.
+        type_spin_field(&mut h, "Rotation Z", "45");
+        let whole = h.fixture.tree().value_of(spin_field(&h, "Rotation Z").node).map(str::to_owned);
+        assert!(whole.as_deref().is_some_and(|s| s.contains("45") && !s.contains('.')), "{effect}: whole degrees show cleanly: {whole:?}");
+        type_spin_field(&mut h, "Rotation Z", "35.264");
+
+        h.ok();
+        let committed = stored(&h, effect);
+        for (key, _, _, want) in inputs {
+            let val = committed[key].as_f64();
+            assert!(val.is_some_and(|v| (v - want).abs() < 1e-9), "{effect} {key}: OK keeps {want}, got {val:?}");
+        }
+    }
+}
+
+/// Exact geometric horizontal span of the faces produced by `solid_art` on `node` (ignoring seam strokes).
+fn solid_geo_width(node: &vectorcraft_doc::Node) -> f64 {
+    let art = vectorcraft_effects::solid_art(node).expect("classic extrude builds solid art");
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    art.walk(&mut |face| {
+        if let Some(b) = face.path_data().and_then(craft_geom::PathData::bounds) {
+            min_x = min_x.min(b.x0);
+            max_x = max_x.max(b.x1);
+        }
+    });
+    assert!(min_x.is_finite() && max_x.is_finite(), "extrusion has geometric face bounds");
+    max_x - min_x
+}
+
+/// Issue #12264: choosing the `Isometric Top` preset or typing true isometric angles (`45°`, `-35.264°`, `30°`) into
+/// Extrude & Bevel (Classic) keeps tall vertical extrusions aligned instead of drifting sideways as `-35.3°`
+/// (1-decimal rounding) or `-35.26°` (2-decimal rounding) does, while preserving `Isometric Top` in Presets for
+/// both `-35.264°` and legacy `-35.26°` (0.005 match tolerance) and showing `Custom` for `-35.3°`.
+#[test]
+fn extrude_bevel_classic_isometric_precision_prevents_tall_extrusion_drift() {
+    let width_for = |depth: f64, ry_text: &str, expected_preset: &str| {
+        let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);
+        h.set("depth", json!(depth));
+        h.set("__page", json!("rotation"));
+        type_spin_field(&mut h, "Rotation X", "45");
+        type_spin_field(&mut h, "Rotation Y", ry_text);
+        type_spin_field(&mut h, "Rotation Z", "30");
+        assert_eq!(h.shown("Presets").as_deref(), Some(expected_preset), "Presets label for ry={ry_text}");
+        h.ok();
+        let app = h.app();
+        let state = app.session.doc().unwrap();
+        let node = state.doc.node(state.selection.objects[0]).unwrap();
+        solid_geo_width(node)
+    };
+
+    let base_width = width_for(0.0, "-35.264", "Isometric Top");
+
+    let mut preset_h = drawn(SQUARE, CLASSIC_EXTRUDE);
+    preset_h.set("depth", json!(1000.0));
+    preset_h.set("__page", json!("rotation"));
+    preset_h.press("Presets");
+    for _ in 0..ROTATION_PRESETS.len() {
+        if preset_h.fixture.by_label("Isometric Top").is_some() {
+            break;
+        }
+        preset_h.fixture.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    preset_h.press("Isometric Top");
+    preset_h.settle();
+    assert_eq!(preset_h.shown("Presets").as_deref(), Some("Isometric Top"));
+    preset_h.ok();
+    let preset_app = preset_h.app();
+    let preset_state = preset_app.session.doc().unwrap();
+    let preset_node = preset_state.doc.node(preset_state.selection.objects[0]).unwrap();
+    let preset_drift = (solid_geo_width(preset_node) - base_width).abs();
+
+    let exact_drift = (width_for(1000.0, "-35.264", "Isometric Top") - base_width).abs();
+    let two_decimal_drift = (width_for(1000.0, "-35.26", "Isometric Top") - base_width).abs();
+    let one_decimal_drift = (width_for(1000.0, "-35.3", "Custom") - base_width).abs();
+
+    assert!(preset_drift < 0.01, "Isometric Top preset keeps tall extrusion vertical (drift {preset_drift} pt)");
+    assert!(exact_drift < 0.01, "true isometric -35.264° keeps tall extrusion vertical (drift {exact_drift} pt)");
+    assert!(
+        two_decimal_drift > exact_drift * 5.0,
+        "2-decimal rounding (-35.26°) drifts significantly more than -35.264° ({two_decimal_drift} vs {exact_drift} pt)"
+    );
+    assert!(
+        one_decimal_drift > exact_drift * 50.0,
+        "1-decimal rounding (-35.3°) drifts dramatically more than -35.264° ({one_decimal_drift} vs {exact_drift} pt)"
+    );
+}
+
+/// Typing an out-of-range rotation and pressing Enter clamps the field and keeps the dialog open instead of closing.
+#[test]
+fn rotation_out_of_range_enter_holds_dialog_open() {
+    for (effect, clamped) in [(CLASSIC_EXTRUDE, 180.0), (REVOLVE, 360.0)] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("rotation"));
+        let target = spin_field(&h, "Rotation X");
+        h.fixture.click(&target);
+        h.fixture.key(Key::A, Modifiers::COMMAND).type_text("500").key(Key::Enter, Modifiers::NONE);
+        h.settle();
+        assert!(h.app().three_d_dialog.is_some(), "{effect}: out-of-range Enter keeps the dialog open");
+        assert_eq!(h.json("rotationX").as_f64(), Some(clamped), "{effect}: out-of-range value clamps to {clamped}");
+        h.cancel();
+    }
+}
+
+/// Automation and the 3D and Materials panel enforce each rotation row's range without reading `__effect`, declare
+/// `UnitKind::Degrees`, and preserve three decimal places when typed in the panel.
+#[test]
+fn rotation_automation_and_panel_validate_range_and_preserve_three_decimals() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::StackDialog as _;
+    use craft::ui::patterns::form_dialogs::{DialogFields, set_param_field};
+    use craft::ui::runtime::env::UnitKind;
+
+    use crate::tests::panel_harness::Panel;
+
+    // Dialog automation rejects out-of-range and non-numeric values on the Rotation page.
+    for (effect, valid, too_high, too_low) in [(CLASSIC_EXTRUDE, 35.264, 181.0, -181.0), (REVOLVE, 270.125, 361.0, -361.0)] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("rotation"));
+        let ctx = h.fixture.ctx().clone();
+        for bad in [json!(too_high), json!(too_low), json!("NaN"), json!(null)] {
+            let res = super::super::three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "rotationX", bad.clone())).unwrap();
+            assert!(res.is_err(), "{effect}: expected refusal for rotationX={bad}");
+        }
+        let ok = super::super::three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "rotationX", json!(valid))).unwrap();
+        assert!(ok.is_ok(), "{effect}: expected acceptance for rotationX={valid}");
+        h.settle();
+        assert_eq!(h.json("rotationX").as_f64(), Some(valid));
+        h.cancel();
+    }
+
+    // Place::Panel params carry UnitKind::Degrees and validate range without `__effect` in DialogFields.
+    for (effect, valid, invalid) in [(CLASSIC_EXTRUDE, -35.264, 181.0), (REVOLVE, -270.125, 361.0)] {
+        let app = app_with(SQUARE);
+        let data = super::super::three_d::data(&app, Some(effect), &serde_json::Map::new());
+        let mut fields = DialogFields::new();
+        fields.set("__page", "rotation");
+        let rows = super::params(&data, &fields, super::Place::Panel);
+        for key in ["rotationX", "rotationY", "rotationZ"] {
+            let row = rows.iter().find(|p| p.key == key).unwrap_or_else(|| panic!("{effect}: missing {key} row"));
+            assert_eq!(row.unit, Some(UnitKind::Degrees), "{effect} {key}: unit metadata is Degrees");
+        }
+        assert!(set_param_field(&rows, &mut fields, "rotationX", json!(invalid)).is_err(), "{effect}: panel rejects {invalid}");
+        assert!(set_param_field(&rows, &mut fields, "rotationX", json!("NaN")).is_err(), "{effect}: panel rejects non-numeric");
+        assert!(set_param_field(&rows, &mut fields, "rotationX", json!(valid)).is_ok(), "{effect}: panel accepts {valid}");
+        assert_eq!(fields.number("rotationX"), Some(valid));
+    }
+
+    // Typing `-35.264` in the live 3D and Materials panel keeps exact three-decimal precision on the document.
+    let mut app = app_with(SQUARE);
+    app.run("effect.apply", json!({"effect": CLASSIC_EXTRUDE, "item": null})).unwrap();
+    let mut panel = Panel::new(app, crate::panels::three_d::show);
+    panel.frame();
+    panel.click("Rotation");
+    panel.frame();
+    panel.click_role("Rotation Y", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("-35.264");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    let shown = panel.value_role("Rotation Y", Role::SPIN_BUTTON);
+    assert!(
+        shown.as_deref().is_some_and(|s| s.contains("35.264") && (s.starts_with('-') || s.starts_with('−'))),
+        "panel Rotation Y shows -35.264°: {shown:?}"
+    );
+    let app = panel.app();
+    let state = app.session.doc().unwrap();
+    let params = merged_params(CLASSIC_EXTRUDE, &state.doc.node(state.selection.objects[0]).unwrap().appearance.effects[0].params);
+    assert!(params["rotationY"].as_f64().is_some_and(|v| (v - (-35.264)).abs() < 1e-9), "panel committed exact -35.264: {params:?}");
+}
