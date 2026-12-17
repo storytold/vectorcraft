@@ -167,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Discard Empty Type",
             [],
             None,
-            "{id} remove text object `id` if it has no characters (what the Type tool does with point type it placed when editing ends). When nothing but that text changed since the step that created it, the steps since are dropped instead, leaving no trace in the history → {removed}",
+            "{id} remove text object `id` if it has no characters (what the Type tool does with point type it placed when editing ends). When nothing but that text changed since the step that created it, discard its creation and later undo steps and clear redo → {removed}",
             has_doc,
             discard_empty
         ),
@@ -2282,8 +2282,11 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
         let mut before = (*created.doc).clone();
         before.alloc_id();
         if now.remove(id).is_ok() && now == before {
+            let previous_next_id = st.doc.peek_next_id();
             st.doc = created.doc.clone();
+            st.take_freed_svg_source_targets(previous_next_id);
             st.history.undo.truncate(k);
+            st.history.clear_redo(None);
             st.selection.prune(&st.doc);
             super::globaledit::follow_history(st);
             st.revision += 1;

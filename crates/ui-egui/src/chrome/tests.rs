@@ -1057,6 +1057,24 @@ fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
 }
 
 #[test]
+fn svg_source_warning_free_direct_save_is_shown_in_the_current_language() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("translated-save-status");
+    let path = dir.join("drawing with spaces.vectorcraft");
+    let previous = crate::i18n::current();
+    let french = crate::i18n::Lang::from_code("fr").expect("French is bundled");
+    crate::i18n::set_current(french);
+    let result = app.run("document.save", json!({"path": path, "pdfCompatible": false})).unwrap();
+    let shown = super::status_bar::status_message(&app);
+    crate::i18n::set_current(previous);
+
+    assert!(crate::io::notes_of(&result).is_empty());
+    assert!(app.ui.status_notes.is_none());
+    assert_eq!(shown, format!("{} enregistré", path.display()));
+}
+
+#[test]
 fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.session.script_frames = false;

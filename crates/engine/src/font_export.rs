@@ -588,7 +588,13 @@ fn shape_proof(
             }));
             let mut metrics = ProofMetrics::default();
             let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options).font_funcs(Some(&mut metrics)));
-            let gap_before = if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().first())
+            // Kerning between runs pairs spacing glyphs and skips positioned marks.
+            let kerning_glyph = |glyph: &&harfrust::GlyphInfo| {
+                face.tables().gdef.and_then(|gdef| gdef.glyph_class(ttf_parser::GlyphId(glyph.glyph_id as u16)))
+                    != Some(ttf_parser::gdef::GlyphClass::Mark)
+            };
+            let first_spacing = shaped.glyph_infos().iter().position(|glyph| kerning_glyph(&glyph)).unwrap_or(0);
+            let gap_before = if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().get(first_spacing))
                 && let Some(kern) = face.tables().kern.and_then(|k| k.subtables.into_iter().next())
                 && let Some(amount) = kern.glyphs_kerning(left_id, ttf_parser::GlyphId(first.glyph_id as u16))
             {
@@ -597,7 +603,7 @@ fn shape_proof(
                 0
             };
             x += i32::from(gap_before);
-            previous = shaped.glyph_infos().last().map(|g| ttf_parser::GlyphId(g.glyph_id as u16));
+            previous = shaped.glyph_infos().iter().rfind(kerning_glyph).map(|g| ttf_parser::GlyphId(g.glyph_id as u16));
             for (index, (info, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
                 let id = ttf_parser::GlyphId(info.glyph_id as u16);
                 let end = shaped.glyph_infos().iter().map(|g| g.cluster).filter(|&offset| offset > info.cluster).min();
@@ -618,7 +624,7 @@ fn shape_proof(
                     y: pos.y_offset,
                     advance: pos.x_advance,
                     nominal_advance,
-                    gap_before: if index == 0 { gap_before } else { 0 },
+                    gap_before: if index == first_spacing { gap_before } else { 0 },
                 })?;
                 x += pos.x_advance;
             }
@@ -890,7 +896,7 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
         &settings.features,
     )
     .map_err(|e| bad(CMD, e))?;
-    settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
+    settings.features.validate_draft(&mut letters, settings.auto_space).map_err(|e| bad(CMD, e))?;
     // Auto-spaced glyphs without custom metrics get their advances at export, up to the fitting limit.
     let fitted = |ch: char| settings.auto_space && !settings.features.glyph_metrics.contains_key(&ch);
     let advance = |ch: char| if fitted(ch) { crate::font_spacing::MAX_AUTO_ADVANCE } else { letters[&ch].1 };
@@ -999,8 +1005,15 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         if sample.char_indices().any(|(i, _)| vectorcraft_text::char_is_rtl(&sample, None, i)) {
             return Err(bad(cmd, "Kerning suggestions require a left-to-right sample."));
         }
+        let anchors = &letters.plan.anchors;
+        // Positioned marks attach to their base, so kerning skips them.
+        let spacing_sample: String = if anchors.positions_marks() {
+            sample.chars().filter(|&ch| !letters.contains_key(&ch) || !anchors.is_mark(ch)).collect()
+        } else {
+            sample.clone()
+        };
         validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
-        let pairs = crate::font_spacing::suggest_pairs(&letters, &sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
+        let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
         let unmapped: String = sample.chars().take(80).filter(|ch| !matches!(ch, ' ' | '\n' | '\r') && !letters.contains_key(ch)).collect();
         let count = crate::font_design::parse_pairs(&pairs).map_err(|e| bad(cmd, e))?.len();
@@ -1139,7 +1152,7 @@ fn map_artboards(
     if baseline > 1000 {
         return Err("Use an integer baseline from 0 to 1,000.".into());
     }
-    let mut letters = Letters { baseline: baseline as i16, glyphs: Default::default(), plan: Default::default() };
+    let mut letters = Letters { baseline: baseline as i16, glyphs: Default::default(), plan: Default::default(), fitted_offsets: Default::default() };
     let mut boards = Vec::new();
     let mut mapped = glyph_artboards(doc, sequence)?;
     mapped.sort_unstable_by_key(|(_, index)| *index);
@@ -1163,7 +1176,14 @@ fn map_artboards(
     if boards.is_empty() {
         return Err("Name each glyph artboard with a character or a code such as U+0041.".into());
     }
-    let sampled = sample.map(|text| if text.is_empty() { letters.keys().take(80).collect::<String>() } else { text.chars().take(80).collect() });
+    let sampled = sample
+        .map(|text| {
+            let text: String = if text.is_empty() { letters.keys().take(80).collect() } else { text.chars().take(80).collect() };
+            let masters = if features.kerning_uses_true_type_outlines(&letters) { features.metric_masters()? } else { BTreeMap::new() };
+            let (_, required) = features.kerning_outline_sources(&text, &masters)?;
+            Ok::<_, String>(required.into_iter().collect::<String>())
+        })
+        .transpose()?;
     let format = MetricOutline::for_use(use_for, features.true_type_bearings != Some(false));
     let families = if let OutlineUse::MetricDefaults(character) = use_for {
         let masters = if matches!(format, MetricOutline::TrueType) { features.metric_masters()?.remove(&character) } else { None };
@@ -1575,6 +1595,7 @@ fn collect_outlines(
     if margin > 500 {
         return Err("Use an integer margin from 0 to 500.".into());
     }
+    features.check_composed_metrics()?;
     let doc = &*doc.without_edit_modes();
     let ArtboardMapping { mut letters, boards, sampled, mut families } = map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
@@ -1651,6 +1672,8 @@ fn collect_outlines(
 
     let mut fitted_origins = BTreeMap::new();
     let mut unexportable_helpers = BTreeSet::new();
+    // Fitting only translates outlines. Anchors drawn on the artboard follow the same shift.
+    let mut artboard_origins = BTreeMap::new();
     for (ch, (mut outline, mut visible_for_fit)) in outlines {
         let Some(glyph) = letters.glyphs.get_mut(&ch) else { continue };
         let in_sample = sample.is_none_or(|sample| sample.contains(ch));
@@ -1661,6 +1684,9 @@ fn collect_outlines(
                 Some(Err(error)) if required(ch) => return Err(error),
                 failed => visible_for_fit = failed,
             }
+        }
+        if auto_space && !outline.is_empty() {
+            artboard_origins.insert(ch, outline.control_box().x0);
         }
         let fit = auto_space && in_sample && metric.is_none();
         if fit {
@@ -1696,6 +1722,12 @@ fn collect_outlines(
     // helper. An optional family can influence placement only if export can fit it.
     families.retain(|family| needs_shared_outline(family[0], sample) || !family.iter().any(|ch| unexportable_helpers.contains(ch)));
     apply_fitted_metric_origins(&mut letters, fitted_origins, features, metric_outline, &families, sample);
+    for (ch, origin) in artboard_origins {
+        let shift = letters[&ch].0.control_box().x0 - origin;
+        if shift != 0. && shift.is_finite() {
+            letters.fitted_offsets.insert(ch, shift);
+        }
+    }
     Ok(letters)
 }
 
@@ -1714,11 +1746,271 @@ mod tests {
             board.name = ch.to_string();
             board.rect = Rect::new(x, 0., x + 600., 1000.);
             doc.artboards.push(board);
+            if outline.is_empty() {
+                continue;
+            }
             let drawing = Affine::new([1., 0., 0., -1., x + 120., 800.]) * outline;
             let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&drawing), Appearance::default_art());
             doc.insert(Some(layer), index, node).map_err(|error| bad("document.exportFont", error.to_string()))?;
         }
         Ok(doc)
+    }
+
+    fn component_artboards(glyphs: &[(char, Option<Rect>)]) -> crate::Result<Document> {
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, &(ch, outline)) in glyphs.iter().enumerate() {
+            let x = index as f64 * 640.;
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = format!("U+{:04X}", u32::from(ch));
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            if let Some(outline) = outline {
+                let drawing = Affine::new([1., 0., 0., -1., x + 120., 800.]) * outline.to_path(0.1);
+                let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&drawing), Appearance::default_art());
+                doc.insert(Some(layer), index, node).map_err(|error| bad("document.exportFont", error.to_string()))?;
+            }
+        }
+        Ok(doc)
+    }
+
+    #[test]
+    fn components_and_anchors_follow_custom_metrics() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let base = Rect::new(0., 0., 200., 600.).to_path(0.1);
+        let right = Rect::new(0., 0., 200., 594.).to_path(0.1);
+        let accent = BezPath::from_svg("M0,-110 L120,-110 L174,-90 L174,80 L0,80 Z").map_err(|error| bad(command, error.to_string()))?;
+        let doc = metric_artboards([('A', base), ('B', right), ('\u{301}', accent), ('Á', BezPath::new())])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({
+            "components": "Á=A+\u{301}@anchor",
+            "baseAnchors": "A=top:220:700,B=top:220:700",
+            "markAnchors": "\u{301}=top:150:0",
+            "glyphMetrics": {"A": {"advance": 400, "leftBearing": 30}, "B": {"advance": 400, "leftBearing": 30}},
+        });
+        let result = session.execute(command, &json!({"format":"ttf","family":"Composed","features":features}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let bounds = |ch| face.glyph_index(ch).and_then(|id| face.glyph_bounding_box(id).map(|b| (b.x_min, b.y_min, b.x_max, b.y_max)));
+        let advance = |ch| face.glyph_index(ch).and_then(|id| face.glyph_hor_advance(id));
+        assert_eq!(bounds('A'), Some((30, 0, 230, 600)));
+        // A sits at its custom bearing, and the accent meets A's moved top anchor.
+        assert_eq!(bounds('Á'), Some((30, 0, 274, 780)));
+        assert_eq!((advance('Á'), advance('\u{301}')), (Some(400), Some(0)));
+        let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let data = harfrust::ShaperData::new(&font);
+        let shaper = data.shaper(&font).build();
+        // Shaping composes A and the acute into the mapped Á, so B carries the mark.
+        let mut text = harfrust::UnicodeBuffer::new();
+        text.push_str("B\u{301}");
+        text.guess_segment_properties();
+        let shaped = shaper.shape(text, harfrust::ShapeOptions::new());
+        let mark = shaped.glyph_positions().get(1).ok_or_else(|| bad(command, "Missing mark."))?;
+        // The offset is measured from the pen position after B's 400-unit advance.
+        assert_eq!((mark.x_offset, mark.y_offset, mark.x_advance), (-20 - 400, 700, 0));
+
+        // The accent crosses A's right edge at y=593.70. The exported join rounds that
+        // vertex to y=594, where B ends. Joining the rounded sources leaves it below B's top.
+        let composed_id = face.glyph_index('Á').ok_or_else(|| bad(command, "Missing composed glyph."))?;
+        let mut pen = Pen(tiny_skia::PathBuilder::new());
+        face.outline_glyph(composed_id, &mut pen).ok_or_else(|| bad(command, "Missing composed outline."))?;
+        let outline = pen.0.finish().ok_or_else(|| bad(command, "Missing composed outline."))?;
+        let (left_b, bottom_b, _, top_b) = bounds('B').ok_or_else(|| bad(command, "Missing B outline."))?;
+        let right_composed = outline
+            .points()
+            .iter()
+            .filter(|point| (f32::from(bottom_b)..=f32::from(top_b)).contains(&point.y))
+            .map(|point| point.x)
+            .max_by(f32::total_cmp)
+            .ok_or_else(|| bad(command, "Missing overlapping outline."))? as i32;
+        let composed_advance = i32::from(advance('Á').ok_or_else(|| bad(command, "Missing composed advance."))?);
+        let exported_gap = composed_advance + i32::from(left_b) - right_composed;
+        let gap = 50;
+        let suggested = session.execute("document.suggestKerning", &json!({"sample":"ÁB","gap":gap,"features":features}))?;
+        assert_eq!(suggested["pairs"], format!("ÁB {}", gap - exported_gap));
+
+        let zero = json!({"components": "Á=A+\u{301}@300:720", "glyphMetrics": {"A": {"advance": 0, "leftBearing": 30}}});
+        let error = session.execute(command, &json!({"format":"ttf","family":"Composed","features":zero})).unwrap_err().to_string();
+        assert!(error.contains("Start a spacing glyph with a component that has an advance"), "{error}");
+        let master = json!({"components": "Á=A+\u{301}@300:720", "weightMasters": "B=Á", "glyphMetrics": {"B": {"advance": 400, "leftBearing": 30}}});
+        let error = session.execute(command, &json!({"format":"ttf","family":"Composed","features":master})).unwrap_err().to_string();
+        assert!(error.contains("Draw the weight masters"), "{error}");
+        let composed = json!({"components": "Á=A+\u{301}@anchor", "glyphMetrics": {"Á": {"advance": 400, "leftBearing": 30}}});
+        let error = session.execute(command, &json!({"format":"ttf","family":"Composed","features":composed})).unwrap_err().to_string();
+        assert!(error.contains("first component instead of the composed glyph"), "{error}");
+        let mark_advance = json!({
+            "baseAnchors": "A=top:220:700",
+            "markAnchors": "\u{301}=top:150:0",
+            "glyphMetrics": {"\u{301}": {"advance": 60, "leftBearing": 0}},
+        });
+        let error = session.execute(command, &json!({"format":"ttf","family":"Composed","features":mark_advance})).unwrap_err().to_string();
+        assert!(error.contains("advance of 0 for a positioned combining mark"), "{error}");
+        let axis = json!({"baseAnchors": "A=top:220:700", "markAnchors": "\u{301}=top:150:0", "widthAxis": true});
+        let error = session.execute(command, &json!({"format":"ttf","family":"Composed","features":axis})).unwrap_err().to_string();
+        assert!(error.contains("Turn off the width and slant axes"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_collects_sources_used_only_by_a_composed_weight_master() -> crate::Result<()> {
+        let base = Some(Rect::new(0., 0., 200., 600.));
+        let doc = component_artboards(&[('A', base), ('B', base), ('E', base), ('C', None), ('D', None)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc.clone(), None);
+        let features = json!({
+            "components": "C=A,D=B",
+            "weightMasters": "C=D",
+            "glyphMetrics": {"E": {"advance": 400, "leftBearing": 30}},
+        });
+        let command = "document.suggestKerning";
+        let result = session.execute(command, &json!({"sample":"CC","features":features}))?;
+        assert_eq!(result["pairs"], "CC -350");
+
+        let mut features: Features = serde_json::from_value(features).map_err(|error| bad(command, error.to_string()))?;
+        features.glyph_metrics.insert('B', GlyphMetrics { advance: 400, left_bearing: 45 });
+        let mut letters = collect_outlines(&doc, "", 800, false, 50, OutlineUse::Kerning("CC"), &features).map_err(|error| bad(command, error))?;
+        features.apply_kerning_metrics(&mut letters, "CC").map_err(|error| bad(command, error))?;
+        assert_eq!(letters[&'D'].0.bounding_box().x0, 45.);
+        Ok(())
+    }
+
+    #[test]
+    fn save_font_settings_rejects_inherited_zero_advance_for_a_spacing_component() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        session.add_document(component_artboards(&[('A', None), ('\u{301}', None), ('Á', None)])?, None);
+        for components in ["Á=A", "Á=\u{301},\u{301}=A"] {
+            let features = json!({"components":components,"glyphMetrics":{"A":{"advance":0,"leftBearing":30}}});
+            let error = session.execute("document.setFontSettings", &json!({"family":"Draft","features":features})).unwrap_err().to_string();
+            assert!(error.contains("Start a spacing glyph with a component that has an advance.\nÁ"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn weight_anchors_are_compared_after_custom_bearings_move_them() -> crate::Result<()> {
+        // A starts at X=120 and B at X=150. A left bearing of 30 moves both anchors to X=130.
+        let doc = component_artboards(&[
+            ('A', Some(Rect::new(0., 0., 200., 600.))),
+            ('B', Some(Rect::new(30., 0., 230., 600.))),
+            ('\u{301}', Some(Rect::new(0., 0., 60., 80.))),
+        ])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = |b_anchor: &str| {
+            json!({
+                "weightMasters": "A=B",
+                "baseAnchors": format!("A=top:220:700,B=top:{b_anchor}:700"),
+                "markAnchors": "\u{301}=top:30:0",
+                "glyphMetrics": {"A": {"advance": 400, "leftBearing": 30}, "B": {"advance": 400, "leftBearing": 30}},
+            })
+        };
+        session.execute("document.setFontSettings", &json!({"family":"Draft","features":features("250")}))?;
+        session.execute("document.exportFont", &json!({"format":"ttf","family":"Draft","features":features("250")}))?;
+        let error =
+            session.execute("document.exportFont", &json!({"format":"ttf","family":"Draft","features":features("260")})).unwrap_err().to_string();
+        assert!(error.contains("Use matching anchors on the glyph and its weight master"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn save_settings_defers_anchors_of_a_glyph_composed_from_a_custom_bearing() -> crate::Result<()> {
+        // A starts at X=120 and B at X=150. A left bearing of 30 on A moves the composed Á and its anchor from 220 to 130.
+        let doc = component_artboards(&[
+            ('A', Some(Rect::new(0., 0., 200., 600.))),
+            ('B', Some(Rect::new(30., 0., 230., 600.))),
+            ('\u{301}', Some(Rect::new(0., 0., 60., 80.))),
+            ('Á', None),
+        ])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = |b_anchor: &str| {
+            json!({
+                "components": "Á=A",
+                "weightMasters": "Á=B",
+                "baseAnchors": format!("Á=top:220:700,B=top:{b_anchor}:700"),
+                "markAnchors": "\u{301}=top:30:0",
+                "glyphMetrics": {"A": {"advance": 400, "leftBearing": 30}},
+            })
+        };
+        session.execute("document.setFontSettings", &json!({"family":"Draft","features":features("130")}))?;
+        session.execute("document.exportFont", &json!({"format":"ttf","family":"Draft","features":features("130")}))?;
+        let error =
+            session.execute("document.exportFont", &json!({"format":"ttf","family":"Draft","features":features("140")})).unwrap_err().to_string();
+        assert!(error.contains("Use matching anchors on the glyph and its weight master"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unanchored_combining_mark_keeps_no_custom_advance_when_marks_are_positioned() -> crate::Result<()> {
+        let mark = Some(Rect::new(0., 0., 60., 80.));
+        let doc = component_artboards(&[('A', Some(Rect::new(0., 0., 200., 600.))), ('\u{300}', mark), ('\u{301}', mark)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut features = json!({"baseAnchors": "A=top:220:700", "glyphMetrics": {"\u{300}": {"advance": 60, "leftBearing": 0}}});
+        // Without positioned marks the font has no mark class, so the advance is kept.
+        session.execute("document.exportFont", &json!({"format":"ttf","family":"Marks","features":features}))?;
+        features["markAnchors"] = json!("\u{301}=top:30:0");
+        let save = json!({"family":"Marks","features":features});
+        let export = json!({"format":"ttf","family":"Marks","features":features});
+        for (command, params) in [("document.setFontSettings", save), ("document.exportFont", export)] {
+            let error = session.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("Use an advance of 0 for a combining mark in a font that positions marks.\n\u{300}"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fitted_margins_move_composed_glyphs_and_their_anchors() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let base = Some(Rect::new(0., 0., 200., 600.));
+        // The mark is drawn 30 units further right than the bases, so fitting moves it farther.
+        let doc = component_artboards(&[('A', base), ('B', base), ('\u{301}', Some(Rect::new(30., 0., 90., 80.))), ('Á', None)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"components": "Á=A+\u{301}@anchor", "baseAnchors": "A=top:220:700,B=top:220:700", "markAnchors": "\u{301}=top:150:0"});
+        let result = session.execute(command, &json!({"format":"ttf","family":"Fitted","autoSpace":true,"margin":40,"features":features}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let bounds = |ch| face.glyph_index(ch).and_then(|id| face.glyph_bounding_box(id).map(|b| (b.x_min, b.y_min, b.x_max, b.y_max)));
+        // A moves from 120 to the 40-unit margin, and its anchor moves with it to 140.
+        // The mark moves from 150 to 40, so its anchor is at 40 and the accent starts at 140 - 40 + 40.
+        assert_eq!(bounds('A'), Some((40, 0, 240, 600)));
+        assert_eq!(bounds('Á'), Some((40, 0, 240, 780)));
+        let advance = |ch| face.glyph_index(ch).and_then(|id| face.glyph_hor_advance(id));
+        assert_eq!((advance('A'), advance('Á')), (Some(280), Some(280)));
+        let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let data = harfrust::ShaperData::new(&font);
+        let shaper = data.shaper(&font).build();
+        let mut text = harfrust::UnicodeBuffer::new();
+        text.push_str("B\u{301}");
+        text.guess_segment_properties();
+        let shaped = shaper.shape(text, harfrust::ShapeOptions::new());
+        let mark = shaped.glyph_positions().get(1).ok_or_else(|| bad(command, "Missing mark."))?;
+        // B's anchor at 140 less the mark's anchor at 40, measured from the pen after B's 280-unit advance.
+        assert_eq!((mark.x_offset, mark.y_offset), (140 - 40 - 280, 700));
+        Ok(())
+    }
+
+    #[test]
+    fn component_kerning_ignores_an_unanchored_nonspacing_mark() -> crate::Result<()> {
+        let doc = component_artboards(&[
+            ('A', Some(Rect::new(-100., 80., 80., 650.))),
+            ('V', Some(Rect::new(-100., 80., 80., 650.))),
+            ('\u{300}', Some(Rect::new(-100., 80., 80., 650.))),
+            ('\u{301}', Some(Rect::new(-100., 80., 80., 650.))),
+        ])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"baseAnchors": "A=top:200:700", "markAnchors": "\u{301}=top:0:0"});
+        let result = session.execute("document.suggestKerning", &json!({"sample": "A\u{300}V", "features": features}))?;
+        let plain = session.execute("document.suggestKerning", &json!({"sample": "AV"}))?;
+        assert_eq!(result["pairs"], plain["pairs"]);
+        let result = session.execute("document.suggestKerning", &json!({"sample": "A\u{300}V", "pairs": "A\u{300} -20", "features": features}));
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[test]
@@ -2787,10 +3079,10 @@ mod tests {
 
     #[test]
     fn cff_kerning_accepts_an_unfinished_weight_rule_with_custom_metrics() -> crate::Result<()> {
-        let glyph = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let glyph = Some(Rect::new(0., 0., 200., 200.));
         let mut session = crate::Session::new();
-        session.add_document(metric_artboards([('A', glyph.clone()), ('V', glyph)])?, None);
-        let mut features = json!({"trueTypeBearings":false,"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        session.add_document(component_artboards(&[('A', glyph), ('V', glyph), ('C', None)])?, None);
+        let mut features = json!({"trueTypeBearings":false,"components":"C=V","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
         let expected = session.execute("document.suggestKerning", &json!({"sample":"AV","features":features}))?;
         assert_eq!(expected["pairs"], "AV -440");
         features["weightMasters"] = json!("B=");

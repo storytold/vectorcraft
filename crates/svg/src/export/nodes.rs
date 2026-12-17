@@ -1,5 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
+use craft_geom::kurbo::PathEl;
+
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
@@ -113,24 +115,33 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
 struct NestedStrokes {
     ordinary: bool,
     inline: bool,
+    inline_lobes: bool,
+    inline_uneven_width: bool,
+    own_lobes: bool,
 }
 
-/// Find nested strokes that can depend on placement. Visit each symbol once per placement mode.
-fn nested_strokes<'d>(find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, symbol: &'d vectorcraft_doc::Symbol) -> NestedStrokes {
+/// Find the symbol's own strokes and the nested strokes that can depend on placement. Visit each
+/// symbol once per placement mode and stretch state.
+fn nested_strokes<'d>(
+    doc: &Document,
+    find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>,
+    symbol: &'d vectorcraft_doc::Symbol,
+) -> NestedStrokes {
     let mut found = NestedStrokes::default();
-    let mut visited = HashSet::from([(symbol.name.as_str(), None)]);
-    let mut pending = VecDeque::from([(&*symbol.art, None, 0)]);
-    while let Some((art, is_inline, depth)) = pending.pop_front() {
-        let mut enqueue = |name: &str, is_inline: bool| {
+    let mut visited = HashSet::from([(symbol.name.as_str(), None, false)]);
+    let mut pending = VecDeque::from([(&*symbol.art, None, false, 0)]);
+    while let Some((art, is_inline, stretched, depth)) = pending.pop_front() {
+        let mut enqueue = |name: &str, is_inline: bool, xf: Affine| {
+            let stretched = stretched || !is_similarity(xf) || (is_inline && !is_similarity(doc.symbol_natural_xf(name)));
             if depth < MAX_SYMBOL_NEST
                 && let Some(s) = find(name)
-                && visited.insert((s.name.as_str(), Some(is_inline)))
+                && visited.insert((s.name.as_str(), Some(is_inline), stretched))
             {
-                pending.push_back((&*s.art, Some(is_inline), depth + 1));
+                pending.push_back((&*s.art, Some(is_inline), stretched, depth + 1));
             }
         };
-        scan_nested_strokes(art, is_inline, &mut enqueue, &mut found);
-        if found.ordinary && found.inline {
+        scan_nested_strokes(art, is_inline, stretched, &mut enqueue, &mut found);
+        if found.ordinary && found.inline_lobes && found.inline_uneven_width {
             break;
         }
     }
@@ -138,34 +149,60 @@ fn nested_strokes<'d>(find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>
 }
 
 /// Scan this art's own nodes and collect the symbol references to visit next.
-fn scan_nested_strokes(n: &Node, is_inline: Option<bool>, enqueue: &mut impl FnMut(&str, bool), found: &mut NestedStrokes) {
+fn scan_nested_strokes(n: &Node, is_inline: Option<bool>, stretched: bool, enqueue: &mut impl FnMut(&str, bool, Affine), found: &mut NestedStrokes) {
     #[cfg(test)]
     NESTED_STROKE_VISITS.with(|count| count.set(count.get() + 1));
 
-    if let Some(is_inline) = is_inline {
-        let has_stroke = if is_inline { &mut found.inline } else { &mut found.ordinary };
-        // A placed file can contain strokes that are only visible after expanding its art.
-        *has_stroke = *has_stroke
-            || matches!(n.kind, NodeKind::PlacedDocument(_))
-            || node_appearances(n)
-                .flat_map(|ap| &ap.items)
-                .any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0));
+    let unknown = matches!(n.kind, NodeKind::PlacedDocument(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+    let strokes = || node_appearances(n).flat_map(|ap| ap.painted_strokes()).filter(|s| s.width > 0.0);
+    if is_inline == Some(false) {
+        found.ordinary = found.ordinary || unknown || strokes().next().is_some();
+    } else {
+        if is_inline == Some(true) {
+            found.inline = found.inline || unknown || strokes().next().is_some();
+            found.inline_uneven_width = found.inline_uneven_width || strokes().any(uneven_width);
+        }
+        let lobes = if is_inline == Some(true) { &mut found.inline_lobes } else { &mut found.own_lobes };
+        let mut line = None;
+        *lobes = *lobes
+            || unknown
+            || strokes().any(|s| {
+                if s.dash.is_some()
+                    || s.brush.is_some()
+                    || s.effects.iter().any(|e| e.visible)
+                    || n.appearance.effects.iter().any(|e| e.visible)
+                    || matches!(&s.paint, Paint::Gradient(g) if g.contour().is_some())
+                {
+                    return true;
+                }
+                let NodeKind::Path { path, live: None, .. } = &n.kind else { return true };
+                let line = line.get_or_insert_with(|| path.to_bezpath());
+                if s.profile.is_some() {
+                    // The normals along one straight segment per open subpath cannot cross.
+                    let (subpaths, remainder) = line.elements().as_chunks::<2>();
+                    return !subpaths.iter().all(|els| matches!(els, [PathEl::MoveTo(_), PathEl::LineTo(_)])) || !remainder.is_empty();
+                }
+                if stretched {
+                    return line.segments().any(|seg| !matches!(seg, craft_geom::kurbo::PathSeg::Line(_)));
+                }
+                stroke::may_have_inner_lobe(line, s, stroke::aligned_width(s, stroke::is_closed(line)))
+            });
     }
     match &n.kind {
         NodeKind::SymbolInstance { .. } if !n.extras().symbol_overrides.is_empty() => found.ordinary = true,
-        NodeKind::SymbolInstance { symbol, .. } => enqueue(symbol, false),
+        NodeKind::SymbolInstance { symbol, xf } => enqueue(symbol, false, *xf),
         NodeKind::Text(t) => {
             for art in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                enqueue(&art.symbol, true);
+                enqueue(&art.symbol, true, t.xf);
             }
         }
         _ => {}
     }
     if let Some(m) = &n.extras().mask {
-        scan_nested_strokes(&m.art, is_inline, enqueue, found);
+        scan_nested_strokes(&m.art, is_inline, stretched, enqueue, found);
     }
     for c in n.children().into_iter().flatten() {
-        scan_nested_strokes(c, is_inline, enqueue, found);
+        scan_nested_strokes(c, is_inline, stretched, enqueue, found);
     }
 }
 
@@ -278,6 +315,11 @@ fn contour_art(n: &Node) -> bool {
             || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| contour(&r.style.fill) || contour(&r.style.stroke)));
     });
     used
+}
+
+/// The editable path marker for the first element that `allowed` lets carry it.
+fn editable_marker(slot: &mut bool, allowed: bool) -> String {
+    if allowed && std::mem::take(slot) { format!(" {}=\"true\"", crate::source::PATH_KEY) } else { String::new() }
 }
 
 /// Are `children` the pieces of a raster mesh warp ([`vectorcraft_doc::live::mesh_warp_image`]):
@@ -395,10 +437,27 @@ impl Writer<'_> {
         self.shape_with_path_data(n, |_| d.as_str(), None, &[path], ShapePaint { rule: FillRule::NonZero, bounds: Some(bounds), stroke_scale });
     }
 
+    /// Whether a group of appearance items can carry the object's editable path, and whether a
+    /// native fill carries it.
+    fn editable_geometry(&self, n: &Node, tag: &str, items: &[(&AppearanceItem, &AppearanceItem)], bounds: Option<Rect>) -> (bool, bool) {
+        let editable = self.opts.editor_markers
+            && !self.anonymous
+            && !self.suppress_identity
+            && tag == "path"
+            && n.appearance.effects.is_empty()
+            && matches!(&n.kind, NodeKind::Path { live: None, guide: false, clipping: false, .. });
+        let native_fill = editable
+            && items.iter().any(|(item, _)| match item {
+                AppearanceItem::Fill(fill) => pixel_gradient(&fill.paint, true).zip(bounds).is_none(),
+                AppearanceItem::Stroke(_) => false,
+            });
+        (editable, native_fill)
+    }
+
     /// Returns the fill, stroke, and paint order properties for a single SVG element.
-    fn simple_shape_props(&mut self, items: &[&AppearanceItem], fills: usize, rule: FillRule, bounds: Option<Rect>) -> Props {
+    fn simple_shape_props(&mut self, items: &[(&AppearanceItem, &AppearanceItem)], fills: usize, rule: FillRule, bounds: Option<Rect>) -> Props {
         let mut p = Props::new();
-        match items.iter().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
+        match items.iter().find_map(|(i, _)| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
             Some(f) => self.fill_props(f, rule, bounds, &mut p),
             None => {
                 p.push(("fill", "none".into()));
@@ -407,9 +466,9 @@ impl Writer<'_> {
                 }
             }
         }
-        if let Some(s) = items.iter().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }) {
+        if let Some(s) = items.iter().find_map(|(i, _)| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }) {
             self.stroke_props(s, s.width, bounds.map(|b| s.paint_bounds(b)), &mut p);
-            if matches!(items.first(), Some(AppearanceItem::Stroke(_))) && fills == 1 {
+            if matches!(items.first(), Some((AppearanceItem::Stroke(_), _))) && fills == 1 {
                 p.push(("paint-order", "stroke".into()));
             }
         }
@@ -449,6 +508,25 @@ impl Writer<'_> {
         (paint_stroke, paint_from_local, paint_box)
     }
 
+    /// The clean outline of plain stroke `s` whose gradient is an image, in local space and already
+    /// on its side of an aligned stroke's path. `None` when it can't be made: the line's own
+    /// outline is then clipped to its side.
+    fn image_stroke_region(
+        &self,
+        s: &StrokeLayer,
+        placed: Option<&BezPath>,
+        plan_xf: Affine,
+        bp: &mut Option<BezPath>,
+        paths: &[&PathData],
+        rule: FillRule,
+    ) -> Option<BezPath> {
+        let clean = |line: &BezPath, st: &StrokeLayer| stroke::written_region(&PathData::from_bezpath(line), rule, st);
+        match placed {
+            Some(line) => clean(line, &self.placed_stroke(s, plan_xf)).map(|region| plan_xf.inverse() * region.to_bezpath()),
+            None => clean(bp.get_or_insert_with(|| doc_path(paths)), s).map(|region| region.to_bezpath()),
+        }
+    }
+
     /// Basic SVG elements need full path data only when a mask, clip, or raster fill uses it.
     fn shape_with_path_data<'p>(
         &mut self,
@@ -465,11 +543,12 @@ impl Writer<'_> {
             |i: &AppearanceItem| (i.opacity() <= 0.0 || i.opacity().is_nan()) && matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some());
         let reflected = if self.xf.determinant() < 0.0 { reflected_width_appearance(&n.appearance) } else { None };
         let appearance = reflected.as_ref().unwrap_or(&n.appearance);
-        let items: Vec<&AppearanceItem> = appearance
+        let items: Vec<(&AppearanceItem, &AppearanceItem)> = appearance
             .items
             .iter()
-            .filter(|i| !clear_contour(i) || has_raster(i.effects()))
-            .filter(|i| match i {
+            .zip(&n.appearance.items)
+            .filter(|(i, _)| !clear_contour(i) || has_raster(i.effects()))
+            .filter(|(i, _)| match i {
                 AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
                 AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
             })
@@ -477,24 +556,24 @@ impl Writer<'_> {
         let mut bp = None;
         let plans: Vec<Option<StrokePlan>> = items
             .iter()
-            .map(|i| match i {
-                AppearanceItem::Stroke(s) if !clear_contour(i) => match stroke_scale {
-                    Some(scale) => {
-                        paths.first().map(|path| glyph_stroke_plan(path, rule, s, scale).unwrap_or_else(|| self.stroke_plan(s, &mut bp, paths)))
-                    }
-                    None => Some(self.stroke_plan(s, &mut bp, paths)),
+            .map(|&(i, original)| match (i, original) {
+                (AppearanceItem::Stroke(s), AppearanceItem::Stroke(original)) if !clear_contour(i) => match stroke_scale {
+                    Some(scale) => paths
+                        .first()
+                        .map(|path| glyph_stroke_plan(path, rule, s, scale).unwrap_or_else(|| self.stroke_plan(s, original, &mut bp, paths, rule))),
+                    None => Some(self.stroke_plan(s, original, &mut bp, paths, rule)),
                 },
                 _ => None,
             })
             .collect();
-        let fills = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).count();
+        let fills = items.iter().filter(|(i, _)| matches!(i, AppearanceItem::Fill(_))).count();
         let strokes = items.len() - fills;
         let simple = fills <= 1
             && strokes <= 1
-            && !items.iter().any(|i| has_raster(i.effects()))
-            && items.iter().all(|i| i.blend() == BlendMode::Normal)
-            && !items.iter().any(|i| pixel_gradient(i.paint(), matches!(i, AppearanceItem::Fill(_))).is_some())
-            && items.iter().zip(&plans).all(|(item, plan)| match plan {
+            && !items.iter().any(|(i, _)| has_raster(i.effects()))
+            && items.iter().all(|(i, _)| i.blend() == BlendMode::Normal)
+            && !items.iter().any(|(i, _)| pixel_gradient(i.paint(), matches!(i, AppearanceItem::Fill(_))).is_some())
+            && items.iter().zip(&plans).all(|((item, _), plan)| match plan {
                 None => true,
                 Some(StrokePlan::Written { stroke: Written { shape: WrittenShape::Stroke { .. }, side: None }, placed }) => {
                     placed.is_none() || !matches!(item.paint(), Paint::Gradient(_))
@@ -511,7 +590,11 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
-        for (it, plan) in items.into_iter().zip(plans) {
+        // The group keeps the object's ID and classes. A native fill, or a native stroke when
+        // there is no native fill, carries its single editable path.
+        let (mut editable_geometry, native_fill) = self.editable_geometry(n, tag, &items, bounds);
+        for ((local, original), plan) in items.into_iter().zip(plans) {
+            let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone.
             let (filters, _) = self.open_filters(n, it.effects());
             if clear_contour(it) {
@@ -538,7 +621,8 @@ impl Writer<'_> {
                         self.fill_props(f, rule, bounds, &mut p);
                         p.extend(blend);
                         let a = self.attrs(&p);
-                        self.line(&format!("<{tag}{geom}{a}/>"));
+                        let editable = editable_marker(&mut editable_geometry, true);
+                        self.line(&format!("<{tag}{geom}{editable}{a}/>"));
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Brush { art })) => {
@@ -577,12 +661,15 @@ impl Writer<'_> {
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written { stroke: w, placed })) => {
-                    let d = w.side.map_or("", |_| path_data(self));
-                    let side = self.side_attr(w.side, d, rule, w.reach(s, bounds.unwrap_or_default()));
-                    let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
-                    let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let xf = self.xf;
                     let plan_xf = self.stroke_plan_xf();
+                    let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
+                    let region = image.then(|| self.image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
+                    let sided = w.side.filter(|_| region.is_none());
+                    let d = sided.map_or("", |_| path_data(self));
+                    let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
+                    let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
+                    let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);
                     let paint_reach = |outline: &BezPath| {
                         let b = craft_geom::kurbo::Shape::bounding_box(outline);
@@ -593,7 +680,9 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
-                            let outline = if let Some(line) = &placed {
+                            let outline = if let Some(region) = region {
+                                region
+                            } else if let Some(line) = &placed {
                                 plan_xf.inverse() * stroke::line_outline(line, s, *width, OUTLINE_TOLERANCE)
                             } else {
                                 let bp = bp.get_or_insert_with(|| doc_path(paths));
@@ -619,7 +708,8 @@ impl Writer<'_> {
                             self.stroke_props(&paint_stroke, *width, paint_box, &mut p);
                             p.extend(blend);
                             let a = self.attrs(&p);
-                            self.line(&format!("<{tag}{geom}{a}{side}/>"));
+                            let editable = editable_marker(&mut editable_geometry, !native_fill);
+                            self.line(&format!("<{tag}{geom}{editable}{a}{side}/>"));
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
@@ -1312,7 +1402,7 @@ impl Writer<'_> {
                 }
             }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
-            NodeKind::Path { path, rule, .. } => {
+            NodeKind::Path { path, rule, live, clipping, .. } => {
                 if path.is_empty() {
                     return;
                 }
@@ -1326,7 +1416,9 @@ impl Writer<'_> {
                 let path_data = |writer: &Self| data.get_or_init(|| format_path(writer)).as_str();
                 let dashed =
                     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
-                let basic = self.basic_shape(path, xf, dashed);
+                let editable = self.opts.editor_markers && live.is_none() && !clipping && n.appearance.effects.is_empty();
+                // A native path shown in SVG Source must keep an editable d attribute.
+                let basic = (!editable).then(|| self.basic_shape(path, xf, dashed)).flatten();
                 let paint = ShapePaint { rule: *rule, bounds: export_shape_bounds(n), stroke_scale: None };
                 self.shape_with_path_data(n, path_data, basic, &[path], paint);
             }
@@ -1443,7 +1535,7 @@ impl Writer<'_> {
                         if !Reuse::RIGID.allows(moved) && contour_art(&art) {
                             // Work in placed coordinates, as on the canvas. Scaling an image
                             // baked in the definition's coordinates would also scale its falloff.
-                            art.transform(moved, false);
+                            art.transform(moved, inline);
                             self.xf *= moved.inverse();
                             self.instance_xf = Affine::IDENTITY;
                             self.stroke_instance_xf = stroke_xf * moved.inverse();
@@ -1507,7 +1599,7 @@ impl Writer<'_> {
             let lookup = &self.symbol_lookup;
             let find = |name: &str| lookup.symbol(name);
             let reuse = Reuse::of(self.doc, &find, &sym.art);
-            let nested_strokes = if trim { nested_strokes(&find, sym) } else { NestedStrokes::default() };
+            let nested_strokes = if trim { nested_strokes(self.doc, &find, sym) } else { NestedStrokes::default() };
             self.symbols.insert(sym.name.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
         }
         let def = self.symbols.get(&sym.name)?;
@@ -1515,10 +1607,15 @@ impl Writer<'_> {
             return None;
         }
         if trim {
-            let uneven = !is_similarity(stroke_xf);
-            let own_strokes_change = if inline { !def.reuse.scales && uneven } else { !def.reuse.allows(stroke_xf) };
+            // The canvas decides the lobes of strokes that scale with the art at their placed size,
+            // so the def stands for them only under placements that keep stroke weights.
+            let resized = !preserves_stroke_width(stroke_xf);
+            let stretched = !is_similarity(stroke_xf);
             let nested = &def.nested_strokes;
-            if own_strokes_change || (nested.ordinary && !preserves_stroke_width(stroke_xf)) || (nested.inline && uneven) {
+            let own_strokes_change =
+                if inline { (!def.reuse.scales && stretched) || (nested.own_lobes && resized) } else { !def.reuse.allows(stroke_xf) };
+            let inline_widths_reverse = nested.inline_uneven_width && stroke_xf.determinant() < 0.0;
+            if own_strokes_change || inline_widths_reverse || (resized && (nested.ordinary || nested.inline_lobes || (stretched && nested.inline))) {
                 return None;
             }
         }
@@ -1813,7 +1910,7 @@ mod stroke_placement_tests {
         let find = |name: &str| symbols.iter().find(|s| s.name == name);
         stroke::with_trim_inner_lobes(true, || {
             NESTED_STROKE_VISITS.set(0);
-            let nested = nested_strokes(&find, &symbols[0]);
+            let nested = nested_strokes(&Document::new(100.0, 100.0), &find, &symbols[0]);
             assert!(!nested.ordinary && !nested.inline);
             assert_eq!(NESTED_STROKE_VISITS.get(), symbols.len());
         });
