@@ -1118,34 +1118,58 @@ fn ask_path(
     if let Some(folder) = folder {
         request = request.directory(folder);
     }
-    Ok(ask_save_path(app, request, owner, ext, keeps, |path| Ok(path.to_string_lossy().into_owned()), then))
+    Ok(ask_save_path(app, request, owner, (ext, keeps), |path| Ok(path.to_string_lossy().into_owned()), None::<fn(&mut VectorcraftApp, &str)>, then))
 }
 
-/// Ask for a save path, settle its extension and confirm replacement if the settled path exists.
+/// Asks for a save path, settles its extension and confirms replacement if the settled path exists.
+/// `on_failure` sees picker, path-name and continuation errors before they go to the status bar.
 pub(crate) fn ask_save_path(
     app: &mut VectorcraftApp,
     request: PickRequest,
     owner: Owner,
-    ext: String,
-    keeps: impl Fn(&Format) -> bool + 'static,
+    (ext, keeps): (String, impl Fn(&Format) -> bool + 'static),
     path_name: impl Fn(&Path) -> Result<String, String> + 'static,
+    on_failure: Option<impl FnOnce(&mut VectorcraftApp, &str) + 'static>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Value {
-    file_asks::ask(app, request.clone(), owner, move |app, picked| {
+    let report_picker_failure = on_failure.is_some();
+    let pick_request = request.clone();
+    let on_pick = move |app: &mut VectorcraftApp, picked| {
         let picked = match picked {
-            Picked::Saved { path, .. } => path,
-            Picked::Failed(error) => return Err(error),
+            Picked::Saved { path, .. } => path_name(&path),
+            Picked::Failed(error) => Err(error),
             _ => return Err("cancelled".into()),
         };
-        let picked = path_name(&picked)?;
+        let picked = match picked {
+            Ok(picked) => picked,
+            Err(error) => {
+                if let Some(on_failure) = on_failure {
+                    on_failure(app, &error);
+                }
+                return Err(error);
+            }
+        };
         let path = with_written_extension(&picked, &ext, &keeps);
         if let Some((name, folder)) = portal_ask_again(app, &picked, &path) {
             let mut request = request.file_name(name);
             request.directory = folder;
-            return Ok(ask_save_path(app, request, owner, ext, keeps, path_name, then));
+            return Ok(ask_save_path(app, request, owner, (ext, keeps), path_name, on_failure, then));
         }
-        replaces_unasked(app, &picked, &path, then)
-    })
+        replaces_unasked(app, &picked, &path, move |app, path| {
+            let result = then(app, path);
+            if let Err(error) = &result
+                && let Some(on_failure) = on_failure
+            {
+                on_failure(app, error);
+            }
+            result
+        })
+    };
+    if report_picker_failure {
+        file_asks::ask_with_picker_failures(app, pick_request, owner, on_pick)
+    } else {
+        file_asks::ask(app, pick_request, owner, on_pick)
+    }
 }
 
 /// Whether the save panel's answer `picked` was made into another name, `path`, in a folder of the
@@ -2276,9 +2300,9 @@ mod tests {
                 app,
                 PickRequest::save("font specimen").file_name("Proof.pdf"),
                 Owner::Document,
-                "pdf".into(),
-                |_| false,
+                ("pdf".into(), |_| false),
                 |path| Ok(path.to_string_lossy().into_owned()),
+                None::<fn(&mut VectorcraftApp, &str)>,
                 |_, _| panic!("the picker returned no path"),
             )
         };

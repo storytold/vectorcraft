@@ -142,7 +142,8 @@ pub(crate) fn ask(
     start(app, owner, |files| files.pick(request), PickReply::Open, None, then)
 }
 
-/// Like [`ask`], but delivers an unavailable picker as a localized `Picked::Failed` answer.
+/// Like [`ask`], but delivers picker failures without checking or activating the owning drawing.
+/// An unavailable picker produces a localized `Picked::Failed` answer.
 pub(crate) fn ask_with_picker_failures(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -176,8 +177,8 @@ pub(crate) fn save(
     start(app, owner, |files| files.save(request, bytes), PickReply::Save, None, then)
 }
 
-/// Like [`save`], but delivers a failed save to `then` as `Picked::Failed`, for a requester that shows
-/// the error where the status bar may be hidden.
+/// Like [`save`], but delivers a failed save to `then` as `Picked::Failed` regardless of the original
+/// document's state and without activating it, so the requester can show the error.
 pub(crate) fn save_with_failures(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -375,7 +376,8 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             }
             picked => picked,
         };
-        if w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
+        let report_failure = matches!((w.reply, &picked), (PickReply::OpenWithPickerFailures | PickReply::SaveWithFailures, Picked::Failed(_)));
+        if !report_failure && w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
             continue;
         }
         let Waiting { scope, automated, then, .. } = w;

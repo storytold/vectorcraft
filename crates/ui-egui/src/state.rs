@@ -610,7 +610,10 @@ pub struct UiState {
     #[serde(skip)]
     pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Import creates a drawing, so picker errors belong to the window instead of a drawing draft.
+    #[serde(skip)]
     pub(crate) font_import_error: Option<String>,
+    #[serde(skip)]
+    pub(crate) scroll_to_font_import_error: bool,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -1670,6 +1673,7 @@ impl Default for UiState {
             font_studio: None,
             font_drafts: Default::default(),
             font_import_error: None,
+            scroll_to_font_import_error: false,
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),
@@ -1878,6 +1882,15 @@ pub(crate) const FONT_INSTALL_POLL: std::time::Duration = std::time::Duration::f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_import_error_does_not_persist_in_preferences() -> serde_json::Result<()> {
+        let ui = UiState { font_import_error: Some("Could not show the save dialog.".into()), ..Default::default() };
+        let saved = serde_json::to_value(&ui)?;
+        let restored: UiState = serde_json::from_value(saved)?;
+        assert!(restored.font_import_error.is_none());
+        Ok(())
+    }
 
     /// storytold/vectorcraft#2719: 100% in the zoom field matches Actual Size when Display Print Size is on.
     #[test]
