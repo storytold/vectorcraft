@@ -70,8 +70,12 @@ impl ValueKey {
 pub(crate) enum PasteInput {
     /// A paste key that brought no paste event: the clipboard's text.
     Clipboard,
-    /// The text a paste event brought; `None` for a picture or no text.
+    /// The text a paste event brought; `None` for a picture or no text. A Copy or Cut that is writing its formats, or
+    /// whose formats could not be written, gives its text instead ([`VectorcraftApp::event_paste_text`]).
     Delivered(Option<String>),
+    /// With no text on the clipboard, the text of a Copy or Cut whose formats could not be written ([`textless_paste`]).
+    #[cfg(any(windows, test))]
+    Copied(Option<String>),
     /// The deferred text read from the offer Windows captured at the key press.
     #[cfg(any(windows, test))]
     Read(crate::sysclip::DeferredClipboardRead),
@@ -183,18 +187,9 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
     }
     let decimal = decimal_sign(&Env::of(ui).units());
     #[cfg(any(windows, test))]
-    if !app.canvas.value_reads.pending.is_empty() {
+    {
         let editing = app.canvas.value_keys.iter().any(|key| !matches!(key, ValueKey::Paste { .. }));
-        let open = app.session.tool_value_box_open();
-        let (completed, dropped) = app.canvas.value_reads.finish(open, editing);
-        // In paste order, so a read that drops a failed Copy or Cut's text does so before the next read uses it.
-        for (result, copied) in completed {
-            let text = result.map(|held| read_text(app, held, copied));
-            finish_paste(app, text, decimal, view);
-        }
-        if dropped > 0 {
-            app.status("The paste was canceled before the clipboard could be read");
-        }
+        take_reads(app, editing, decimal, view);
     }
     // Keep the offer even when a host event holds the paste until a later pass.
     #[cfg(any(windows, test))]
@@ -221,7 +216,7 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
         let r = match key {
             ValueKey::Paste { arrival, command, input } => {
                 app.canvas.value_pastes.push((arrival, command));
-                paste(app, input, decimal, view);
+                paste(app, ui.ctx(), input, decimal, view);
                 continue;
             }
             ValueKey::Text(text) => {
@@ -241,18 +236,41 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
     taken
 }
 
-/// Whether the active tool's value box is open and has the keys: no text field, dialog or Type tool edit has them.
+/// Whether the active tool's value box is open and has the keys: the canvas has them ([`keys_on_canvas`]), and no text
+/// field, dialog or Type tool edit has them.
 pub(crate) fn has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
-    !WindowHost::of(ctx).typing() && !app.dialog_has_keys() && !app.session.tool_wants_text() && app.session.tool_value_box_open()
+    !WindowHost::of(ctx).typing()
+        && !app.dialog_has_keys()
+        && !app.session.tool_wants_text()
+        && app.session.tool_value_box_open()
+        && keys_on_canvas(app, ctx)
+}
+
+/// Whether the keys are on the current document window's canvas: nothing or that canvas has the focus. While the menu
+/// bar is open or has the keys, whether they were on the canvas after the last pass without it ([`note_has_keys`]).
+fn keys_on_canvas(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    if craft::ui::menu::bar::is_focused(ctx) || craft::ui::menu::bar::is_open(ctx) {
+        return ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(ON_CANVAS))).unwrap_or(false);
+    }
+    let canvas = crate::doc_windows::current(app).map(super::canvas_id);
+    ctx.memory(|m| m.focused()).is_none_or(|id| Some(id) == canvas)
 }
 
 /// Where each pass saves [`has_keys`] ([`note_has_keys`]).
 const HAS_KEYS: &str = "vectorcraft.value-box.has-keys";
 
+/// Where each pass without the menu bar saves [`keys_on_canvas`] ([`note_has_keys`]).
+const ON_CANVAS: &str = "vectorcraft.value-box.keys-on-canvas";
+
 /// Saves after the window's pass whether the box has the keys, for a paste the host takes between passes
-/// ([`had_keys`]).
+/// ([`had_keys`]), and, while the menu bar is neither open nor focused, whether the canvas has them, for a menu's Paste
+/// ([`keys_on_canvas`]).
 pub(crate) fn note_has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let has = has_keys(app, ctx);
+    if !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx) {
+        let on_canvas = keys_on_canvas(app, ctx);
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(ON_CANVAS), on_canvas));
+    }
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(HAS_KEYS), has));
 }
 
@@ -288,12 +306,12 @@ pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired
             && let Some(read) = crate::sysclip::shortcut_paste_text(ctx, fired.time)
         {
             let input = captured(read, textless_paste(app).as_ref(), publishing(app, ctx));
-            paste(app, input, decimal_sign(&Env::of_root(ctx).units()), app.view_info());
+            paste(app, ctx, input, decimal_sign(&Env::of_root(ctx).units()), app.view_info());
             return true;
         }
         PasteInput::Clipboard
     };
-    paste(app, input, decimal_sign(&Env::of_root(ctx).units()), app.view_info());
+    paste(app, ctx, input, decimal_sign(&Env::of_root(ctx).units()), app.view_info());
     true
 }
 
@@ -308,10 +326,13 @@ pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str
         return None;
     }
     let view = app.view_info();
+    let decimal = decimal_sign(&Env::of_root(ctx).units());
+    #[cfg(any(windows, test))]
+    take_reads(app, true, decimal, view);
     let before = cells(&app.session.overlays(view)).map(<[ValueCell]>::to_vec);
     let text = app.field_paste_text();
     let empty = text.as_deref().is_none_or(str::is_empty);
-    finish_paste(app, Ok(text), decimal_sign(&Env::of_root(ctx).units()), view);
+    finish_paste(app, Ok(text), decimal, view);
     let changed = cells(&app.session.overlays(app.view_info())).map(<[ValueCell]>::to_vec) != before;
     Some(match (empty, changed) {
         (true, _) => Err(NO_TEXT),
@@ -321,22 +342,49 @@ pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str
 }
 
 /// Types the first line of `input`'s text, trimmed, in the open box's active value, as typed characters: those the
-/// value does not take are left out. With no text to paste the status bar says so.
-fn paste(app: &mut VectorcraftApp, input: PasteInput, decimal: char, view: ViewInfo) {
+/// value does not take are left out. With no text to paste the status bar says so. A paste that types at once first
+/// types the earlier keyboard pastes whose reads have finished and cancels the others ([`take_reads`]), so none of
+/// them types after it.
+fn paste(app: &mut VectorcraftApp, ctx: &egui::Context, input: PasteInput, decimal: char, view: ViewInfo) {
+    #[cfg(any(windows, test))]
+    if let PasteInput::Read(read) = input {
+        if let Some(ctx) = app.ui_ctx.clone() {
+            let jobs = app.jobs();
+            let copied = app.unwritten_copy_unchecked().map(|copy| copy.copied);
+            app.canvas.value_reads.start(&ctx, &*jobs, read, copied);
+        }
+        return;
+    }
+    #[cfg(any(windows, test))]
+    take_reads(app, true, decimal, view);
     let text = match input {
         PasteInput::Clipboard => app.field_paste_text(),
-        PasteInput::Delivered(text) => text,
+        PasteInput::Delivered(text) => app.event_paste_text(ctx, text),
         #[cfg(any(windows, test))]
-        PasteInput::Read(read) => {
-            if let Some(ctx) = app.ui_ctx.clone() {
-                let jobs = app.jobs();
-                let copied = app.unwritten_copy_unchecked().map(|copy| copy.copied);
-                app.canvas.value_reads.start(&ctx, &*jobs, read, copied);
-            }
-            return;
-        }
+        PasteInput::Copied(text) => text,
+        #[cfg(any(windows, test))]
+        PasteInput::Read(_) => return,
     };
     finish_paste(app, Ok(text), decimal, view);
+}
+
+/// Types the reads of earlier keyboard pastes that have finished, in paste order, so a read that drops a failed Copy or
+/// Cut's text does so before the next read uses it. With `cancel`, as before an edit, drops the reads still running and
+/// says so ([`ValueReads::finish`]).
+#[cfg(any(windows, test))]
+fn take_reads(app: &mut VectorcraftApp, cancel: bool, decimal: char, view: ViewInfo) {
+    if app.canvas.value_reads.pending.is_empty() {
+        return;
+    }
+    let open = app.session.tool_value_box_open();
+    let (completed, dropped) = app.canvas.value_reads.finish(open, cancel);
+    for (result, copied) in completed {
+        let text = result.map(|held| read_text(app, held, copied));
+        finish_paste(app, text, decimal, view);
+    }
+    if dropped > 0 {
+        app.status("The paste was canceled before the clipboard could be read");
+    }
 }
 
 /// The text a paste takes when the clipboard holds no text: that of a Copy or Cut whose formats could not be written
@@ -355,7 +403,7 @@ fn captured(read: Option<crate::sysclip::DeferredClipboardRead>, textless: Optio
     match (read, textless) {
         _ if publishing => PasteInput::Clipboard,
         (Some(read), _) => PasteInput::Read(read),
-        (None, textless) => PasteInput::Delivered(textless.cloned()),
+        (None, textless) => PasteInput::Copied(textless.cloned()),
     }
 }
 

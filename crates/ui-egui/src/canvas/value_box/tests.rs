@@ -611,11 +611,9 @@ fn a_failed_copy_after_the_paste_was_pressed_leaves_its_read_alone() {
     assert_eq!(read_text(&mut app, Some(b"99".to_vec()), Some(copied)).as_deref(), Some("25"));
 }
 
-/// A keyboard paste pressed while a Copy is still writing its formats waits for the write, as a paste into a text field
-/// does: when the write then fails with the clipboard unchanged, the paste types that copy's text, not the text the
-/// clipboard kept.
-#[test]
-fn a_keyboard_paste_while_a_copy_is_writing_waits_for_the_write() {
+/// The Circle tool with its first point and `1` typed, while a Copy of the text `25` waits to write its formats to a
+/// clipboard that holds `99` and fails every write. Dropping the sender lets the formats be written.
+fn while_a_copy_is_writing() -> (VectorcraftApp, egui::Context, std::sync::mpsc::Sender<()>) {
     let services = crate::Services {
         clipboard: Some(Box::new(HeldOpen("99".into()))),
         write_shared: Some(std::sync::Arc::new(|_: &str, _: &[u8]| Err("no files are written here".into()))),
@@ -639,6 +637,41 @@ fn a_keyboard_paste_while_a_copy_is_writing_waits_for_the_write() {
     place_first_point(&mut app, &ctx);
     step(&mut app, &ctx, key(Key::Num1, "1"));
     assert!(app.clipboard_publishing.is_pending(), "the formats still wait");
+    (app, ctx, hold)
+}
+
+/// A paste event that brings the clipboard's text, as the paste keys do on macOS and Linux, types the text of a Copy
+/// whose formats could not be written when it brings the text the clipboard kept, and waits for a Copy still writing
+/// its formats, as a paste into a text field does. Other text it brings drops that copy.
+#[test]
+fn a_paste_event_takes_a_failed_or_writing_copy_s_text() {
+    let (mut app, ctx) = after_a_failed_copy();
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    let before = objects(&app);
+    step(&mut app, &ctx, vec![Event::Paste("99".into())]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "125", "after a failed Copy");
+    // Other text the event brought is typed even while the clipboard holds the earlier text, and drops that copy.
+    step(&mut app, &ctx, vec![Event::Paste("42".into())]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "12542", "another app's copy");
+    step(&mut app, &ctx, vec![Event::Paste("99".into())]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1254299", "the failed Copy was dropped");
+    assert_eq!(objects(&app), before);
+
+    let (mut app, ctx, hold) = while_a_copy_is_writing();
+    crate::background::ON_WAIT.set(Some(Box::new(move || drop(hold))));
+    step(&mut app, &ctx, vec![Event::Paste("99".into())]);
+    crate::background::ON_WAIT.set(None);
+    assert!(!app.clipboard_publishing.is_pending(), "the paste waited for the write");
+    assert_eq!(shown(&mut app).unwrap()[0].text, "125", "while a Copy is writing");
+}
+
+/// A keyboard paste pressed while a Copy is still writing its formats waits for the write, as a paste into a text field
+/// does: when the write then fails with the clipboard unchanged, the paste types that copy's text, not the text the
+/// clipboard kept.
+#[test]
+fn a_keyboard_paste_while_a_copy_is_writing_waits_for_the_write() {
+    let (mut app, ctx, hold) = while_a_copy_is_writing();
     crate::background::ON_WAIT.set(Some(Box::new(move || drop(hold))));
     let raw = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
@@ -882,6 +915,67 @@ fn an_automation_menu_paste_with_no_text_fails() {
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(r["error"], "The value box took none of the pasted text", "{r}");
     assert_eq!(shown(&mut app).unwrap()[0].text, "3");
+}
+
+/// A menu's Paste while an earlier keyboard paste's read is still running cancels that read and says so, so the read
+/// cannot type after the menu's text; from the Edit menu and from an automation client alike.
+#[test]
+fn a_menu_paste_cancels_an_unfinished_keyboard_paste() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    for automation in [false, true] {
+        let (mut app, ctx) = with_clipboard("2");
+        place_first_point(&mut app, &ctx);
+        let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+        craft::host::Host::builder(craft::host::AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") })
+            .jobs(jobs.clone())
+            .install(&ctx);
+        let before = objects(&app);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+            time: Some(10.0),
+            events: chord(Key::V),
+            ..Default::default()
+        };
+        crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("1"))))));
+        crate::testing::app_frame(&mut app, &ctx, raw);
+        crate::sysclip::clear_shortcut_offers(&ctx);
+        assert!(shown(&mut app).unwrap().iter().all(|c| !c.typed), "the keyboard paste is still being read");
+        if automation {
+            let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+            assert_eq!(r["result"]["handledBy"], "valueBox", "{r}");
+        } else {
+            let menu = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+            crate::shortcuts::run_fired(&mut app, &ctx, &menu);
+        }
+        assert_eq!(shown(&mut app).unwrap()[0].text, "2");
+        assert_eq!(app.ui.status, "The paste was canceled before the clipboard could be read");
+        assert!(jobs.run_all() > 0, "the canceled read still ran");
+        step(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&mut app).unwrap()[0].text, "2", "automation {automation}");
+        assert_eq!(objects(&app), before);
+    }
+}
+
+/// While a panel control that takes no text has the keys, Paste from its key or from an automation client types nothing
+/// in the open box: the canvas does not have the keys.
+#[test]
+fn paste_leaves_the_box_alone_while_a_panel_control_has_the_keys() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    for automation in [false, true] {
+        let (mut app, ctx) = with_clipboard("25");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("a panel's button")));
+        if automation {
+            let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+            assert!(r["result"]["handledBy"].is_null(), "{r}");
+        } else {
+            let pressed = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Key, FirePhase::Press, 0.0);
+            crate::shortcuts::run_fired(&mut app, &ctx, &pressed);
+        }
+        let typed = shown(&mut app).map(|cells| cells[0].text.clone());
+        assert!(typed.as_deref().is_none_or(|text| text == "3"), "automation {automation}: {typed:?}");
+    }
 }
 
 /// A picture or file the host read from a paste pastes nothing while the box is open, as a text field takes none;

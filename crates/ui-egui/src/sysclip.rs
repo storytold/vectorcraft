@@ -1431,6 +1431,28 @@ impl VectorcraftApp {
         }
     }
 
+    /// The text a paste event gives a drawing tool's open value box, as [`Self::write_formats_before_text_input`] gives
+    /// a text field: while a Copy or Cut is writing its formats, or was when this frame's tick began, the clipboard's
+    /// text once they are written. After a Copy or Cut whose formats could not be written, when `delivered`, the text
+    /// the event brought, is the text the clipboard held when the write failed, that copy's text, empty when it has
+    /// none; other text drops that copy, as [`Self::holds_unwritten_copy`] does. Otherwise `delivered`.
+    pub(crate) fn event_paste_text(&mut self, ctx: &egui::Context, delivered: Option<String>) -> Option<String> {
+        let waited = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("clipboard.pending-at-tick"))).unwrap_or(false);
+        if self.clipboard_publishing.pending || waited {
+            return self.field_paste_text();
+        }
+        let publishing = &mut self.clipboard_publishing;
+        let Some((held, text)) = &publishing.unwritten else { return delivered };
+        if delivered.as_deref().map(str::as_bytes) == held.as_deref() {
+            return Some(text.clone().unwrap_or_default());
+        }
+        // Only other text shows another app's copy.
+        if delivered.is_some() {
+            publishing.unwritten = None;
+        }
+        delivered
+    }
+
     /// The text on the system clipboard, if any.
     pub(crate) fn system_clipboard_text(&mut self) -> Option<String> {
         self.clipboard.read(&[TEXT]).ok().flatten().map(|f| String::from_utf8_lossy(&f.data).into_owned())
