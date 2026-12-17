@@ -169,6 +169,26 @@ fn line_break_hyphens_are_written_as_text_where_the_canvas_draws_them() {
     assert!(off < 0.5, "{real:?} vs {outlined:?}");
 }
 
+#[test]
+#[ignore = "requires pinned language data; run in packed-hyphenation workflow"]
+fn rfc93_packed_regional_pdf_de_ch() {
+    assert!(std::env::var_os("VECTORCRAFT_EXPECT_PROOF_PATTERNS").is_some(), "packed data is required for this validation");
+    let text = "Silbentrennung Silbentrennung Silbentrennung Silbentrennung";
+    let mut s = style(14.0);
+    s.language = Some("de-CH".into());
+    let d = doc(vec![hyphenated(text, s, true)]);
+    let (drawn, hyphens) = drawn_with_hyphens(&d);
+    assert!(!hyphens.is_empty(), "de-CH layout must use embedded patterns: {drawn:?}");
+    let solid = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    let all = texts(&back).concat();
+    assert_eq!(solid(&all), solid(&drawn), "exported text must follow the canvas layout");
+    let got = hyphen_origins(&back);
+    for p in &hyphens {
+        assert!(got.iter().any(|g| g.distance(*p) < 0.1), "hyphen at {p:?}: {got:?}");
+    }
+}
+
 /// Right-to-left area type broken at its soft hyphens writes each hyphen as text where the canvas
 /// draws it, and its letters come back in their order. Skipped without a font that covers Hebrew.
 #[test]

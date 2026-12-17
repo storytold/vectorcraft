@@ -753,6 +753,22 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     changed |= response.changed();
                 }
             });
+            ui.collapsing(tr("Glyph components and anchors"), |ui| {
+                for (caption, value) in [
+                    ("Components (Á=A+´@300:720)", &mut s.features.components),
+                    ("Base anchors (A=top:300:700)", &mut s.features.base_anchors),
+                    ("Mark anchors (choose top or bottom)", &mut s.features.mark_anchors),
+                ] {
+                    let label = ui.label(tr(caption));
+                    let response = ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id);
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    changed |= response.changed();
+                }
+                ui.label(tr("Use @anchor to align a mark to the first component's matching base anchor."));
+                ui.label(tr("Composed glyphs use the first component's advance and metrics."));
+            });
             for (caption, field) in [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs)] {
                 ui.horizontal(|ui| {
                     let label = ui.label(tr(caption));

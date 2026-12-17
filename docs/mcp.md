@@ -312,6 +312,58 @@ Use absolute HTTP or HTTPS URLs without credentials for website fields.
 Percent-encode unsupported characters, such as literal brackets in query
 strings, and use two hexadecimal digits after each percent sign.
 
+### Glyph components and accent anchors
+
+Draw reusable shapes on mapped artboards. Leave the mapped artboard for a
+composed character empty and enter a recipe under **Glyph components and
+anchors**. For example, `Á=A+´@300:720` places A at the origin and adds the
+acute accent with X and Y offsets of 300 and 720 font units. The composed
+glyph uses the first component's advance and horizontal placement, including
+custom metrics and automatic margins. Set glyph metrics on the first component
+instead of the composed glyph. If a glyph or one of its weight masters uses a
+custom TrueType bearing, draw the glyph and all its weight masters. Edits to
+either source artboard appear in the next preview and export.
+
+Use `A=top:300:700` as a base anchor and assign a matching `top` or
+`bottom` mark anchor to the accent artboard. For example, with `´=top:0:0`
+in **Mark anchors**, `Á=A+´@anchor` aligns the acute to A's top anchor.
+To position marks in text without a composed character, map the nonspacing
+combining mark itself, such as U+0301, and assign it a mark anchor. Export the
+positioning with TTF, OTF, WOFF, or WOFF2. A positioned combining mark has
+a zero advance, so custom metrics for it must use an advance of 0. Mark
+positioning cannot be combined with the width or slant axis.
+Spacing accent glyphs keep their artboard advances when used as components.
+Anchors move horizontally with their source outlines when automatic margins
+or a custom left bearing move the outline.
+An anchor on a composed glyph follows the first component's shift.
+A spacing glyph must start with a component with a nonzero advance. Save
+Settings checks custom advances inherited through nested component recipes.
+If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
+When the font positions marks, custom metrics for any combining mark, including
+a mark without an anchor, must use an advance of 0. When a glyph or its weight
+master, or the first component it is composed from, has a custom left bearing, Save Settings skips the horizontal anchor
+comparison, and preview and export compare the anchors after applying the
+bearings.
+Mark-positioning anchors stay fixed as weight changes. When both a glyph
+and one of its weight masters supply active positioning anchors, their roles,
+classes, and coordinates must match after margins have been fitted.
+**Save Settings** stores recipes before the artwork is finished. Preview
+and export require empty target artboards and drawn component sources.
+TrueType kerning suggestions include sources of composed weight masters when
+custom metrics require TrueType outline measurement. CFF kerning suggestions
+allow unfinished weight rules such as `B=`.
+
+Automation accepts `components`, `baseAnchors`, and `markAnchors` in
+`features`. Separate recipes or anchors with commas. Each field accepts
+up to 4,096 bytes. Each component recipe can use up to eight parts and
+eight levels of nesting. Use a Unicode escape such as `\u{002B}` for a
+plus glyph. Kerning suggestions calculate component placements for the sample
+and its component sources. Use Validate TTF to check all placements. When the font positions marks,
+suggestions skip mapped nonspacing marks that are not bases. Manual
+kerning pairs require glyphs outside that mark class.
+SVG and UFOZ can export the combined outlines
+when the font uses no mark positioning.
+
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
@@ -1386,8 +1438,18 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
-The Gradient tool's vector and freeform annotators read the selected type path's gradient. Freeform point and line
-edits also use that paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
+The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
+When generated and editable artwork are selected together, the Gradient tool's proxies and mark selection follow
+the editable gradient shown on the canvas. The Gradient tool looks for a gradient across the selection and matches
+the active Appearance row in each editable object's stack. When both a group and its child are selected, the active
+row edit uses the group's stack.
+When a targeted layer's own row is active, the proxies and annotator show that row, which the edits change.
+Without an active row, a selected compound member shows the gradient that draws it, and a selected plain
+group, layer or Live Paint group shows no handles of its own gradient.
+
+The vector and freeform annotators read the selected type path's gradient. The Gradient tool's freeform point and
+line edits use the paint shown by the annotator. A frame edit requires a freeform gradient on the frame and leaves
+the characters unchanged.
 Point selection with `index: null` clears the mark even after the frame paint ceases to be freeform; the named
 frame and row must still be valid. Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
 frame independently of other selected frames. An unselected id is refused. An edit without `index` follows the
@@ -2826,6 +2888,11 @@ the shape and grades out to the last color at the edge of its painted extent. A 
 uses the stroke's outline, including its two sides, caps, and joins. Selection spanning
 requires a linear, radial, conic, or diamond gradient.
 
+When the Gradient tool displays a vector annotator, `gradient.selectStop` and
+`gradient.selectMidpoint` use the displayed gradient even if a contour gradient is
+selected first. The Gradient panel can show a contour gradient when the selection
+has no editable gradient with an annotator.
+
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"showContourGradient","value":true}}}
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"kind":"contour","contour":{"direction":"outward","distance":18}}}}
@@ -3259,6 +3326,16 @@ A row's own keys (`scale`, `suffix`…), `includeArtboardFill`, `richBlack`, `pa
 warning, and neither do the options of an `exportPreset` or, for `assets.export`, the settings the document keeps.
 `document.exportPresets.save` checks its `settings`, with the rows and settings in it, the same way, and `assets.export`
 and `assets.settings.set` check the rows and settings they are given.
+
+In the desktop app, `file.exportForScreens` and the Asset Export panel's Export ask before they replace files that are in
+the folder, and `file.saveForWeb` before it replaces output files other than the file confirmed by the save panel.
+The reply is `{"pending": "replaceFiles"}`. A collision found before writing leaves every output untouched; a collision during the final writes preserves the colliding file and explains that Cancel skips only the remaining files (`replaceFiles` in
+[control-protocol.md](control-protocol.md)). The engine's `document.exportForScreens`, `assets.export`,
+`assets.export3D` and `document.exportForWeb` replace them without asking.
+Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
+Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
+Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
+CSS export rejects a stylesheet and companion image that resolve to the same destination.
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of
@@ -6576,8 +6653,8 @@ inside a hidden or locked group or layer, on a template layer, or outside the is
 selection holds no other type, they return the error "select a text object".
 
 `select.same.fillColor`, `strokeColor`, `fillAndStroke`, `strokeWeight`, `opacity`, `blendingMode`, `appearance`,
-`shapeType`, `graphicStyle`, `appearanceAttribute` and `symbolInstance` compare the other objects with the first
-selected object, in selection order, that can be selected. That object can be of any kind: a group, a member of a
+`shapeType`, `appearanceAttribute` and `symbolInstance` compare the other objects with the first selected object,
+in selection order, that can be selected. That object can be of any kind: a group, a member of a
 group selected on its own, or, for `symbolInstance`, an object that is not a symbol instance, which matches nothing and
 leaves the selection empty. A selected object that is hidden or locked, inside a hidden or locked group or layer, on a
 template layer, on a locked artboard while nothing is isolated, or outside the isolated group is passed over. New art,
@@ -6607,9 +6684,20 @@ with no active row, so `appearanceAttribute` matches that object's first effect,
 effect, rather than the original row. A call that gave `item` uses that index on the new
 reference. If art is already selected or targeted, Reselect repeats the command using that current selection.
 
+`select.same.graphicStyle` uses the targeted layer's linked style, even for an empty layer. Otherwise it uses the
+linked style of the first selected object that can be selected. When that object is a member of a compound path or
+compound shape, the command uses the linked style of the outermost compound that draws it, unless the member is the
+targeted object or the command runs in isolation mode inside a compound path. After Deselect, Reselect restores the layer reference
+and repeats the query. If Undo removes the layer and Redo brings it back, Reselect can use that layer again. A new
+undo step recorded while the layer is absent discards the saved layer reference. If the layer was deleted,
+surviving reference objects supply the style. A replay that fails leaves nothing selected and keeps the current
+layer and the highlighted Layers panel rows.
+Canceling an undo group keeps a layer reference from a query run in that group if the layer
+exists after cancellation. Redo cannot attach a discarded reference to a layer with the same ID.
+
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
 ([help](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165)). It selects the
-objects like the first selected object by `by` and returns `{count, by}`. `by` is `fillColor`, `fillAndStroke`,
+objects matching the reference used by `by` and returns `{count, by}`. `by` is `fillColor`, `fillAndStroke`,
 `strokeColor`, `strokeWeight`, `opacity`, `blendingMode`, `appearance`, `graphicStyle`, `shapeType` or
 `symbolInstance`, which runs the `select.same.*` command of that name, or `all`, which selects the objects whose fill
 and stroke colors, stroke weight, opacity and blending mode all match (tints, compound paths and Live Paint faces as
@@ -6617,10 +6705,10 @@ and stroke colors, stroke weight, opacity and blending mode all match (tints, co
 compares are VectorCraft's own. A `by` given is kept for the session once the selection is made, and the menu checks
 it; without `by` the command uses the kept one, `all` until one is given. Any other `by` is an error that keeps the
 selection and the kept attribute, and an error of the `select.same.*` command it runs (for example "the selection has
-no graphic style") keeps the kept attribute too. It needs a selection and records no undo step; the journal records the
-attribute used, so a recorded action repeats it, and a script run that fails puts the kept attribute back. The button
-and the menu show while something is selected and the
-Object Options group is on, at the right end of the bar after the X, Y, W and H fields. They take only the room the
+no graphic style") keeps the kept attribute too. It needs an object selection or a targeted layer when `by` is
+`graphicStyle`. It records no undo step. The journal records the attribute used so a recorded action repeats it, and
+a script run that fails puts the kept attribute back. The button and the menu show while something is selected and
+the Object Options group is on, at the right end of the bar after the X, Y, W and H fields. They take only the room the
 other controls leave, so the bar leaves them out, together, before any other control.
 
 `select.object.allOnSameLayers` selects the objects on the layers and sublayers of the selected objects that can be
@@ -6871,8 +6959,9 @@ The status bar reports when the command closes a tool strip.
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
-`classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon. Other tools
-keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+`classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon, and the
+Enclosing Lasso and Slice Selection tools have Classic icons of their own instead of sharing the Lasso's and the
+Slice's. Other tools keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
 The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
@@ -8660,9 +8749,10 @@ without Alt the style moves (`graphicStyle.move`). The art of a column or marker
 linked:
 `graphicStyle.new` can make a style from it, and `graphicStyle.redefine` leaves its look as it was and unlinks it,
 whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and the
-style the Appearance panel's object is linked to. `select.same.graphicStyle` selects objects that use the same style.
-Compound members match by the style that draws them, including in isolation within a compound shape.
-In isolation within a compound path, member paths match by their own graphic style links.
+linked style of the object shown in the Appearance panel. `select.same.graphicStyle` selects objects that share the
+targeted layer's linked style. Without a targeted layer, it uses the first eligible selected object. Compound
+members match by the style that draws them, including in isolation within a compound shape. In isolation within
+a compound path, member paths match by their own graphic style links.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
 
@@ -10588,6 +10678,11 @@ clear the selection to edit the drawing defaults.
 Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
 freeform art. A freeform default recolors its points along the edited stops.
+Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient,
+and the edit changes the other targets as usual. The command still
+checks the params against the freeform gradients it leaves out, and returns only the objects it
+edits. The Gradient tool sends it with the stops of the vector gradient bar it shows, so a stop edit
+there does not recolor selected freeform points.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
@@ -16787,7 +16882,8 @@ writes the `.css` file with the PNGs of rasterized art next to it (no path: `dat
 nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but a malformed one is still
 an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,
 type written in the fallback font…). In the app, `css.copy` copies the CSS and `css.exportFile` writes it through a save panel (the web
-downloads it) and shows the first note in the status bar, with how many there are; resting the pointer on the
+downloads it; it asks before replacing existing output files except the stylesheet confirmed by the save panel, with the reply
+`{"pending": "replaceFiles"}`) and shows the first note in the status bar, with how many there are; resting the pointer on the
 message lists up to 30 of them, fewer when the list would not fit in the window, with how many were left out.
 
 ```json

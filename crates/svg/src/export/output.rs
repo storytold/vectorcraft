@@ -392,9 +392,11 @@ impl Writer<'_> {
         }
         match self.styling() {
             Styling::PresentationAttributes => {
-                // CSS-only properties go in a style attribute (SVG Tiny has none: left out).
-                let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|(k, _)| {
-                    matches!(*k, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
+                // CSS-only properties go in a style attribute (SVG Tiny has none: left out), with
+                // the CSS values of a hard-pixel request, which viewers ignore as attributes.
+                let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|p| {
+                    matches!(p.0, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
+                        || css::hard_pixels_in_style(props, p)
                 });
                 let mut s: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v))).collect();
                 if !style.is_empty() {
