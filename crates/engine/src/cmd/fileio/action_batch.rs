@@ -425,7 +425,8 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], stem: &str, defa
                     return;
                 }
                 assigned = s.active().and_then(|st| {
-                    rewrite_paths(run, &st.doc, stem, output_extension(default_ext), step, written, st.path.as_deref().map(Path::new))
+                    let source = st.path.as_deref().or(st.links_from.as_deref()).map(Path::new);
+                    rewrite_paths(run, &st.doc, stem, output_extension(default_ext), step, written, source)
                 });
             }
             Step::Completed(result) => {
@@ -1109,6 +1110,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dir.join("A-2.svg"))), "{result}");
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    /// A redirected font export gets a numbered path and preserves its imported source.
+    #[test]
+    fn batch_numbers_a_font_export_that_would_replace_its_imported_source() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-font-over-imported-source");
+        let source = dir.join("A.svg");
+        let mut drawing = Session::new();
+        drawing.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        drawing.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+        // The embedded template opens untitled and retains the vector outline for the glyph.
+        std::sync::Arc::make_mut(&mut drawing.doc_mut().unwrap().doc).template = true;
+        drawing.execute("document.export", &json!({"path": source, "format": "svg", "preserveEditing": true})).unwrap();
+        let before = std::fs::read(&source).unwrap();
+
+        let mut session = Session::new();
+        let result = session
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": (dir.to_string_lossy()),
+                    "destination": "none",
+                    "destinationFolder": (dir.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [{"command": "document.exportFont", "params": {"format": "svg", "family": "Proof", "sequence": "A"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        let opened = session.doc().unwrap();
+        assert!(opened.path.is_none());
+        assert_eq!(opened.links_from.as_deref().map(Path::new), Some(source.as_path()));
         assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dir.join("A-2.svg"))), "{result}");
         assert_eq!(std::fs::read(&source).unwrap(), before);
     }
