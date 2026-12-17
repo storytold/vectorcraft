@@ -127,6 +127,215 @@ fn options_name_only_repeaters() {
 }
 
 #[test]
+fn backdrop_options_change_the_layout_as_one_undo_step() {
+    let mut s = session();
+    shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let transforms = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(r).unwrap().kind else { panic!("a Repeat") };
+        spec.transforms(Some(d))
+    };
+    let original = transforms(&s);
+    assert!(!original.is_empty());
+    let before = undo_steps(&s);
+    let changes = json!({"scaling": "backdropContent", "scaleMin": 50, "scaleMax": 50});
+    assert_eq!(s.execute("object.repeater.options", &changes).unwrap()["changed"], 1);
+    assert_eq!(info(&mut s)["scaling"], "backdropContent");
+    let scaled = transforms(&s);
+    assert_eq!(scaled.len(), original.len());
+    assert!(original.iter().zip(scaled).all(|(a, b)| (a.determinant() / 4.0 - b.determinant()).abs() < 1e-10));
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(transforms(&s), original);
+}
+
+#[test]
+fn backdrop_gradient_controls_copy_size_rotation_and_paint_after_reopen() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let gradient = json!({
+        "kind": "linear", "start": [50, 0], "end": [50, 100],
+        "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]
+    });
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "gradient": gradient})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
+    let r = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "scaling": "backdropContent", "scaleMin": -5, "scaleMax": 100,
+                "rotateByTone": true, "toneRotation": 90, "colorizer": "backdropContent"
+            }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(info(&mut s)["scaleMin"], json!(0.0));
+    let verify = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(r).unwrap().kind else { panic!("a Repeat") };
+        let transforms = spec.transforms(Some(d));
+        let source_center = craft_geom::Point::new(5.0, 5.0);
+        let at = |y: f64| {
+            let p = craft_geom::Point::new(50.0, y);
+            transforms.iter().find(|a| (**a * source_center - p).hypot() < 1e-6).copied().unwrap()
+        };
+        let lighter = at(12.5);
+        let darker = at(87.5);
+        assert!(lighter.determinant() < 0.1 && darker.determinant() > 0.6);
+        let drop_axis = |a: Affine| (a * craft_geom::Point::new(1.0, 0.0) - a * craft_geom::Point::ZERO).y;
+        assert!(drop_axis(darker) > 3.0 * drop_axis(lighter), "the darker copy turns further");
+        let frame = render(s);
+        let bright_copy = frame.pixel(50, 12);
+        let dark_copy = frame.pixel(50, 87);
+        assert!(bright_copy[3] > 128 && dark_copy[3] > 128);
+        assert!(bright_copy[0] > 200 && dark_copy[0] < 70);
+    };
+    verify(&s);
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": "backdrop.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    verify(&opened);
+
+    let before = undo_steps(&s);
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#000000"})).unwrap();
+    let darkened = render(&s).pixel(50, 12);
+    assert!(darkened[0] < 70 && darkened[3] > 128, "a boundary edit updates the Repeater");
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    verify(&s);
+}
+
+#[test]
+fn backdrop_recolors_symbol_copies_when_the_boundarys_pattern_changes() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
+    select(&mut s, &[square]);
+    let symbol = id_of(&s.execute("symbol.new", &json!({"name": "Square"})).unwrap());
+    let tile = rect(&mut s, 120.0, 0.0, 20.0, 20.0);
+    let setup = |s: &mut Session, color: &str| {
+        s.execute("paint.setFill", &json!({"ids": [tile.0], "color": color})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [tile.0], "none": true})).unwrap();
+    };
+    setup(&mut s, "#ff0000");
+    s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Backdrop", "edit": false})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+    select(&mut s, &[boundary, symbol]);
+    s.execute("object.repeater.make", &json!({"colorizer": "backdropContent"})).unwrap();
+    let pixel = render(&s).pixel(50, 50);
+    assert!(pixel[0] > 220 && pixel[2] < 50 && pixel[3] > 235, "the symbol takes the original backdrop color: {pixel:?}");
+
+    setup(&mut s, "#0000ff");
+    s.execute("object.pattern.replaceArt", &json!({"ids": [tile.0], "name": "Backdrop"})).unwrap();
+    let pixel = render(&s).pixel(50, 50);
+    assert!(pixel[0] < 50 && pixel[2] > 220 && pixel[3] > 235, "definition edits invalidate the backdrop sample: {pixel:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let pixel = render(&s).pixel(50, 50);
+    assert!(pixel[0] > 220 && pixel[2] < 50 && pixel[3] > 235, "undo restores the old definition and color: {pixel:?}");
+}
+
+#[test]
+fn backdrop_refreshes_when_only_the_boundarys_brush_definition_changes() {
+    let mut s = session();
+    let (boundary, _) = shapes(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [boundary.0], "color": "#000000"})).unwrap();
+    s.execute("brush.new", &json!({"type": "calligraphic", "name": "Backdrop", "params": {"size": 40, "roundness": 100}})).unwrap();
+    s.execute("brush.apply", &json!({"ids": [boundary.0], "name": "Backdrop"})).unwrap();
+    let r = id_of(&s.execute("object.repeater.make", &json!({"colorizer": "backdropContent"})).unwrap());
+    let state = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(r).unwrap().kind else { panic!("a Repeat") };
+        let RepeatKind::Repeater(g) = &spec.kind else { panic!("a Repeater") };
+        (spec.boundary().unwrap().clone(), g.backdrop.sample.clone().unwrap())
+    };
+    let (before_boundary, before_sample) = state(&s);
+    let steps = undo_steps(&s);
+    s.execute("brush.options", &json!({"name": "Backdrop", "params": {"size": 4}})).unwrap();
+    let (after_boundary, after_sample) = state(&s);
+    assert!(std::sync::Arc::ptr_eq(&before_boundary, &after_boundary), "only the brush library changed");
+    assert_ne!(before_sample, after_sample, "the boundary's newly painted brush changes the sampled pixels");
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&s).1, before_sample);
+}
+
+#[test]
+fn moving_or_copying_a_patterned_boundary_samples_its_current_tiles() {
+    for (patterns, copy) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = session();
+        let (boundary, square) = shapes(&mut s);
+        s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
+        let red = rect(&mut s, 120.0, 0.0, 10.0, 20.0);
+        let blue = rect(&mut s, 130.0, 0.0, 10.0, 20.0);
+        for (id, color) in [(red, "#ff0000"), (blue, "#0000ff")] {
+            s.execute("paint.setFill", &json!({"ids": [id.0], "color": color})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
+        }
+        s.execute("object.pattern.make", &json!({"ids": [red.0, blue.0], "name": "Backdrop", "edit": false})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+        select(&mut s, &[boundary, square]);
+        let original = id_of(
+            &s.execute("object.repeater.make", &json!({"colorizer": "backdropContent", "spaceX": 0, "spaceY": 0, "fixedTileCount": true})).unwrap(),
+        );
+        let before = render(&s).pixel(5, 5);
+        assert!(before[0] > 220 && before[2] < 50 && before[3] > 235, "starts on a red stripe: {before:?}");
+        let steps = undo_steps(&s);
+        s.execute("object.move", &json!({"dx": 10, "dy": 0, "patterns": patterns, "copy": copy})).unwrap();
+        assert_eq!(undo_steps(&s), steps + 1);
+        if copy {
+            assert_ne!(s.doc().unwrap().selection.objects, [original], "the live copy has a new id");
+            assert_eq!(render(&s).pixel(5, 5), before, "the original is unchanged");
+        }
+        let after = render(&s).pixel(15, 5);
+        assert!(after[3] > 235, "the moved copy remains opaque: {after:?}");
+        if patterns {
+            assert!(after[0] > 220 && after[2] < 50, "moving the tiles preserves red: {after:?}");
+        } else {
+            assert!(after[0] < 50 && after[2] > 220, "stationary tiles now sample blue: {after:?}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(render(&s).pixel(5, 5), before);
+    }
+}
+
+#[test]
+fn stored_backdrop_samples_propagate_through_patterns_before_visible_consumers() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
+    let tile = rect(&mut s, 120.0, 0.0, 20.0, 20.0);
+    s.execute("paint.setStroke", &json!({"ids": [tile.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#ff0000"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Backdrop", "edit": false})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+    select(&mut s, &[boundary, square]);
+    let repeater = id_of(
+        &s.execute("object.repeater.make", &json!({"colorizer": "backdropContent", "spaceX": 0, "spaceY": 0, "fixedTileCount": true})).unwrap(),
+    );
+    // Each stored Repeater samples the preceding pattern. The visible Repeater samples the
+    // last one, so one simultaneous refresh cannot carry a change all the way through.
+    for name in ["Sampled First", "Sampled Second", "Sampled Third"] {
+        s.execute("object.pattern.make", &json!({"ids": [repeater.0], "name": name, "edit": false})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": name})).unwrap();
+    }
+    let before = s.doc().unwrap().doc.clone();
+    let red = render(&s).pixel(50, 50);
+    assert!(red[0] > 220 && red[2] < 50 && red[3] > 235, "the chain starts red: {red:?}");
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#0000ff"})).unwrap();
+    let steps = undo_steps(&s);
+    s.execute("object.pattern.replaceArt", &json!({"ids": [tile.0], "name": "Backdrop"})).unwrap();
+    let blue = render(&s).pixel(50, 50);
+    assert!(blue[0] < 50 && blue[2] > 220 && blue[3] > 235, "stored samples propagate to the visible consumer: {blue:?}");
+    assert_eq!(undo_steps(&s), steps + 1, "propagation stays in the definition edit's undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(render(&s).pixel(50, 50), red);
+    for (old, restored) in before.patterns.iter().zip(&s.doc().unwrap().doc.patterns) {
+        assert_eq!(old.art, restored.art, "undo restores stored samples too");
+    }
+}
+
+#[test]
 fn the_other_repeat_commands_leave_a_repeater_alone() {
     let mut s = session();
     shapes(&mut s);

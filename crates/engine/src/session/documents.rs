@@ -478,8 +478,8 @@ impl Session {
     /// (Refresh Font List, in this session or another of the process) → whether some document
     /// still waits, so the app looks again. As [`Session::poll_language_packs`], it is a change
     /// that is not an edit: no undo step, and a saved document stays saved. Only what measuring
-    /// changes is replaced: a document whose type measures as it did stays the same document, and
-    /// only threads with a frame that changed flow again and only area type on a layer that
+    /// changes is replaced, and live Repeater backdrops that may draw text are sampled again.
+    /// Only threads with a frame that changed flow again and only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
     /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
@@ -805,12 +805,12 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    if trees.is_empty() && original.is_empty() {
-        st.doc.type_measured.set(now);
-        return false;
-    }
+    let changed = !(trees.is_empty() && original.is_empty());
+    let before = st.doc.clone();
     st.change_unsaved(|doc| {
-        let before = doc.clone();
+        if !changed {
+            return;
+        }
         let d = Arc::make_mut(doc);
         let mut trees = trees.into_iter().peekable();
         for (i, tree) in text_trees_mut(d).enumerate() {
@@ -839,10 +839,12 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         let edited = d.symbol_edit.as_ref().map(|e| e.changed);
         let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
         let old_art = symbol_art(d);
-        if d.symbol_edit.is_some()
-            && let Err(e) = cmd::symboledit::sync(&before, d)
-        {
-            log::warn!("the symbol being edited keeps its type as measured before: {e}");
+        if d.symbol_edit.is_some() {
+            let mut staged = d.clone();
+            match cmd::symboledit::sync(&before, &mut staged, &mut cmd::textwrap::WrapRefreshBudget::new()) {
+                Ok(_) => *d = staged,
+                Err(e) => log::warn!("the symbol being edited keeps its type as measured before: {e}"),
+            }
         }
         // When that changes the symbol (its area type took new wrap shapes), its inline graphics
         // follow it and the threads they are in flow again, as after an edit.
@@ -861,9 +863,39 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         if d.mask_edit.is_some() {
             cmd::maskedit::sync(d);
         }
-        d.type_measured.set(now);
     });
-    true
+    let sampled_changed = refresh_font_backdrops(st).unwrap_or_else(|e| {
+        log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
+        false
+    });
+    st.doc.type_measured.set(now);
+    changed || sampled_changed
+}
+
+/// Stage sampling and everything it invalidates together, outside edit history.
+fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
+    let mut sampled = st.doc.clone();
+    let mut selection = st.selection.clone();
+    let mut inline = st.inline_resolved.clone();
+    super::edit::refresh_repeater_dependents(
+        &mut sampled,
+        &mut selection,
+        &mut inline,
+        &st.doc,
+        &HashSet::new(),
+        &mut cmd::textwrap::WrapRefreshBudget::new(),
+        true,
+    )?;
+    if Arc::ptr_eq(&sampled, &st.doc) {
+        return Ok(false);
+    }
+    if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
+        after.changed = before.changed;
+    }
+    st.change_unsaved(|doc| *doc = sampled);
+    st.selection = selection;
+    st.inline_resolved = inline;
+    Ok(true)
 }
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it

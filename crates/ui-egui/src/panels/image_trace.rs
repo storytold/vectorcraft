@@ -352,7 +352,9 @@ fn run_reporting(app: &mut VectorcraftApp, id: &str, params: Value) {
 /// View calls it; per the public documentation of the panel, that control is pressed and held to
 /// view the source image
 /// (<https://web.archive.org/web/20250831090623/https://helpx.adobe.com/illustrator/using/image-trace.html>).
-fn hold_source(app: &mut VectorcraftApp, down: bool) {
+/// `ctx` is the pass of the window the panel is drawn in, the main window or the panel's floating
+/// window: the canvas ends the hold when that window's primary button is up.
+fn hold_source(app: &mut VectorcraftApp, ctx: &egui::Context, down: bool) {
     let ids = app
         .session
         .active()
@@ -360,11 +362,12 @@ fn hold_source(app: &mut VectorcraftApp, down: bool) {
         .map(|st| st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(is_trace)).collect::<Vec<_>>())
         .filter(|ids| !ids.is_empty())
         .map(std::sync::Arc::new);
+    if ids.is_some() {
+        app.ui.trace_hold_viewport = ctx.viewport_id();
+    }
     if ids != app.ui.trace_hold_source {
         app.ui.trace_hold_source = ids;
-        if let Some(ctx) = &app.ui_ctx {
-            ctx.request_repaint();
-        }
+        ctx.request_repaint();
     }
 }
 
@@ -881,7 +884,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (mut retrace, held) = settings.inner.unwrap_or_default();
     let (preview_toggled, trace_clicked, expand_clicked) = actions;
     if !ui.is_sizing_pass() {
-        hold_source(app, t.any_trace && held);
+        hold_source(app, ui.ctx(), t.any_trace && held);
     }
     if preview_toggled {
         run_reporting(app, "imageTrace.preview", json!({}));

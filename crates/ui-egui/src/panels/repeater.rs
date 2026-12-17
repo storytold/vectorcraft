@@ -140,6 +140,29 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 edits.extend(out.events.committed().map(|on| json!({ key: on })));
             }
         });
+        let modes = [Entry::new("none", tl!("None")), Entry::new("backdropContent", tl!("Backdrop Content"))];
+        for (key, heading) in [("colorizer", tl!("Colorizer:")), ("scaling", tl!("Scaling:"))] {
+            row(ui, heading, |ui, name| {
+                let mode = if r[key] == "backdropContent" { "backdropContent" } else { "none" };
+                let selected = Select::new(name.to_owned(), Bind::given(mode), &modes).show(ui).events.committed().copied();
+                edits.extend(selected.map(|v| json!({ key: v })));
+            });
+        }
+        if r["scaling"] == "backdropContent" {
+            for (key, heading) in [("scaleMin", tl!("Scale Min:")), ("scaleMax", tl!("Scale Max:"))] {
+                row(ui, heading, |ui, name| {
+                    edits.extend(number(ui, name, num(key), "%", 0.0..=1000.0).map(|v| json!({ key: v })));
+                });
+            }
+        }
+        let rotate = flag("rotateByTone");
+        let out = Checkbox::new(Bind::given(rotate)).label(tl!("Rotate by Tone")).show(ui);
+        edits.extend(out.events.committed().map(|on| json!({ "rotateByTone": on })));
+        if rotate {
+            row(ui, tl!("Tone Rotation:"), |ui, name| {
+                edits.extend(number(ui, name, num("toneRotation"), "°", -360.0..=360.0).map(|v| json!({ "toneRotation": v })));
+            });
+        }
         let copies = r["copies"].as_u64().unwrap_or(0);
         Text::new(if copies == 1 { tl!("1 copy").to_owned() } else { format!("{copies} {}", tl!("copies")) }).shade(Shade::Muted).show(ui);
         Divider::horizontal().show(ui);
@@ -159,7 +182,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::transform::set_pref(app, "constrainProportions", on);
     }
     if let Some(id) = run {
-        command(app, id, json!({}));
+        command(app, id, json!({"ids": [r["id"]]}));
     }
 }
 
@@ -304,6 +327,23 @@ mod tests {
         assert_eq!(option(&panel, "flipRowsHorizontal"), json!(false));
         panel.click("Clipped Content");
         assert_eq!(option(&panel, "clipped"), json!(false));
+    }
+
+    #[test]
+    fn the_backdrop_pickers_and_fields_edit_the_repeaters_options() {
+        let mut panel = panel();
+        panel.frame();
+        panel.click("Scaling");
+        panel.click("Backdrop Content");
+        assert_eq!(option(&panel, "scaling"), json!("backdropContent"));
+        panel.type_into("Scale Min", "32");
+        assert_eq!(option(&panel, "scaleMin"), json!(32.0));
+        panel.click("Rotate by Tone");
+        panel.type_into("Tone Rotation", "90");
+        assert_eq!(option(&panel, "toneRotation"), json!(90.0));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(option(&panel, "toneRotation"), json!(45.0));
+        assert_eq!(option(&panel, "rotateByTone"), json!(true));
     }
 
     #[test]

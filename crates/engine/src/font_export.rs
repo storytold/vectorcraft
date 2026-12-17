@@ -1129,6 +1129,17 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     )
     .map_err(|e| bad(CMD, e))?;
     settings.features.validate_draft(&mut letters, settings.auto_space).map_err(|e| bad(CMD, e))?;
+    let attaches = |ch| letters.plan.anchors.attaches(ch);
+    let first_source = crate::font_components::first_sources_until(&settings.features.components, attaches).map_err(|e| bad(CMD, e))?;
+    let fitted = |ch: char| settings.auto_space && !settings.features.glyph_metrics.contains_key(&ch);
+    let advance = |ch: char| {
+        let source = first_source(ch);
+        if attaches(source) {
+            return 0;
+        }
+        if fitted(source) { crate::font_spacing::MAX_AUTO_ADVANCE } else { letters[&source].1 }
+    };
+    crate::font_opentype::validate_ligature_caret_bounds(&letters, advance).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
         return Ok(json!({"changed":false}));
@@ -1185,7 +1196,14 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(cmd, "Specify a nonempty path."))).transpose()?;
     if let Some(dest) = path {
         crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
-        if session.documents().iter().filter_map(|doc| doc.path.as_deref().or(doc.links_from.as_deref())).any(|path| fileio::same_file(path, dest)) {
+        // A drawing saved under a new name keeps the file it was read from in `links_from`.
+        if session
+            .documents()
+            .iter()
+            .flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()])
+            .flatten()
+            .any(|path| fileio::same_file(path, dest))
+        {
             return Err(bad(cmd, "Choose a font destination other than an open drawing."));
         }
         for doc in session.documents() {
@@ -1270,6 +1288,32 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
     fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))
+}
+
+/// The saved family name and style of a drawing, or `None` when it has no saved font settings.
+pub fn saved_family_style(doc: &Document) -> Option<(String, Style)> {
+    let settings: Settings = serde_json::from_value(doc.unknown.get(KEY)?.clone()).ok()?;
+    Some((settings.family.trim().to_owned(), settings.features.style))
+}
+
+/// Exports a drawing with its saved font settings, as `document.exportFont` does without overrides.
+pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, String> {
+    let settings: Settings = doc
+        .unknown
+        .get(KEY)
+        .and_then(|saved| serde_json::from_value(saved.clone()).ok())
+        .ok_or("Save font settings in each drawing of the collection.")?;
+    let mut letters = collect_outlines(
+        doc,
+        &settings.sequence,
+        settings.baseline,
+        settings.auto_space,
+        settings.margin,
+        OutlineUse::Output(format),
+        &settings.features,
+    )?;
+    settings.features.apply(&mut letters)?;
+    export(&letters, &settings.family, &settings.pairs, format)
 }
 
 pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters, String> {
@@ -4960,6 +5004,32 @@ mod tests {
         assert!(proof(&bytes, "ABA", &letters, &settings)? == proof(&bytes, "ACA", &letters, &settings)?);
         Ok(())
     }
+
+    #[test]
+    fn stylistic_alternates_and_fractions_apply_in_the_order_of_the_shaper() -> Result<(), String> {
+        let mut letters = Letters::from(['A', '1', '/', '2', '3', '½', 'क'].map(|ch| {
+            let x = 100. + f64::from(u32::from(ch) % 1000);
+            (ch, (Rect::new(20., 0., x, 600.).to_path(0.1), 500))
+        }));
+        let settings =
+            Features { fractions: "1/2=½".into(), alternates: "3=1,½=A".into(), preview_features: vec!["frac".into()], ..Default::default() };
+        settings.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let plain = |sample| proof(&bytes, sample, &letters, &settings);
+        let mut alternate = settings.clone();
+        alternate.preview_alternate = 1;
+        let draw = |sample| proof(&bytes, sample, &letters, &alternate);
+        // In a Latin run, salt applies before frac: a typed 3 becomes 1 and forms the fraction, and the fraction stays ½.
+        assert!(draw("3/2")? == plain("½")?);
+        assert!(draw("1/2")? == plain("½")?);
+        assert!(draw("½")? == plain("A")?);
+        assert!(plain("½")? != plain("A")?);
+        // The Indic shaper applies frac in an earlier stage than salt, so salt replaces the fraction output.
+        assert!(draw("क1/2")? == draw("क½")?);
+        assert!(draw("क½")? != plain("क½")?);
+        assert!(draw("क3/2")? != draw("क½")?);
+        Ok(())
+    }
     use craft_geom::{Point, Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
     #[test]
@@ -5028,6 +5098,117 @@ mod tests {
         assert_eq!(result["changed"], false);
         assert_eq!(session.journal.len(), before);
         assert!(session.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
+        Ok(())
+    }
+
+    fn ligature_caret_draft() -> crate::Session {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "ﬁ".into();
+        for (offset, name) in [(1, "f"), (2, "i")] {
+            let mut board = doc.artboards[0].clone();
+            board.id += offset;
+            board.name = name.into();
+            let x = f64::from(offset) * 650.;
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        session
+    }
+
+    #[test]
+    fn draft_ligature_caret_bounds_are_checked_for_fixed_width_settings() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let mut settings = json!({"family":"Draft","autoSpace":false,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=600"}});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret at the fixed advance was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["autoSpace"] = json!(true);
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_spaced_draft_rejects_carets_at_the_advance_limit() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let mut settings = json!({"family":"Draft","autoSpace":true,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=16000"}});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret at the auto-spacing limit was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=15999");
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_spaced_draft_checks_carets_against_custom_advances() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let features = json!({"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=150","glyphMetrics":{"ﬁ":{"advance":100,"leftBearing":0}}});
+        let mut settings = json!({"family":"Draft","autoSpace":true,"features":features});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret past a custom advance was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=99");
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn draft_checks_composed_ligature_carets_against_the_first_source() -> crate::Result<()> {
+        let mut doc =
+            component_artboards(&[('f', Some(Rect::new(0., 0., 400., 600.))), ('i', Some(Rect::new(0., 0., 40., 400.))), ('F', None), ('ﬁ', None)])?;
+        doc.artboards[3].rect.x1 = doc.artboards[3].rect.x0 + 300.;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut settings = json!({
+            "family": "Draft",
+            "autoSpace": false,
+            "features": {"ligatures": "fi=ﬁ", "ligatureCarets": "ﬁ=450", "components": "ﬁ=F+i@450:0,F=f"}
+        });
+        let saved = session.execute("document.setFontSettings", &settings).expect("The caret fits the 600-unit source advance");
+        assert_eq!(saved["changed"], true);
+
+        settings["autoSpace"] = json!(true);
+        assert_eq!(session.execute("document.setFontSettings", &settings)?["changed"], true);
+        settings["features"]["glyphMetrics"] = json!({"f": {"advance": 500, "leftBearing": 0}});
+        assert_eq!(session.execute("document.setFontSettings", &settings)?["changed"], true);
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=501");
+        let error = session.execute("document.setFontSettings", &settings).expect_err("The caret exceeds the 500-unit custom advance").to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn draft_rejects_ligature_carets_when_a_nested_first_component_attaches() -> crate::Result<()> {
+        let doc = component_artboards(&[
+            ('f', Some(Rect::new(0., 0., 400., 600.))),
+            ('i', Some(Rect::new(0., 0., 40., 400.))),
+            ('\u{300}', None),
+            ('\u{301}', None),
+        ])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        // The base anchor on U+0300 keeps it out of the mark class, so the caret check reaches the chain.
+        let settings = json!({
+            "family": "Draft",
+            "features": {
+                "ligatures": "fi=\u{300}",
+                "ligatureCarets": "\u{300}=150",
+                "components": "\u{300}=\u{301},\u{301}=f",
+                "baseAnchors": "f=top:220:700,\u{300}=top:30:700",
+                "markAnchors": "\u{301}=top:30:0",
+            }
+        });
+        let error = session
+            .execute("document.setFontSettings", &settings)
+            .expect_err("A positive caret exceeds the zero advance inherited from the attached mark")
+            .to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\n\u{300}"), "{error}");
         Ok(())
     }
 
