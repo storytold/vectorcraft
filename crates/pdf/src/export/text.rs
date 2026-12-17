@@ -604,8 +604,10 @@ fn marker_chars(layout: &TextLayout, m: &ListMarker) -> Vec<Option<std::ops::Ran
 /// stroke (center-aligned, undashed, no brush, arrowheads or width profile), opaque, normal,
 /// without effects or overprint, and its characters have no fill, stroke or inline graphic of
 /// their own and stand upright and unbent, each at an even scale (as does the type), so the
-/// stroke keeps its width and shape as text. Its glyphs must stay apart, stroke included
-/// ([`glyphs_overlap`]). → the fill, the stroke and its width in text space.
+/// stroke keeps its width and shape as text. The width in text space is within the writer's
+/// coordinate limit, the stroke leaves no glyph's inner lobe out (Trim Inner Stroke Lobes), and
+/// the glyphs stay apart, stroke included ([`glyphs_overlap`]). → the fill, the stroke and its
+/// width in text space.
 fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
     let [AppearanceItem::Fill(fl), AppearanceItem::Stroke(st)] = n.appearance.items.as_slice() else { return None };
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. });
@@ -629,8 +631,12 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
     let width = st.width / scale;
     let glyphs_ok = layout.inlines.is_empty()
         && layout.glyphs.iter().all(|g| g.bend.is_none() && g.image.is_none() && g.colour.is_none() && !g.off_path && even(g.xf));
-    let eligible = fill_ok && stroke_ok && runs_ok && glyphs_ok && n.appearance.effects.is_empty() && even(t.xf) && width.is_finite();
-    (eligible && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
+    let eligible = fill_ok && stroke_ok && runs_ok && glyphs_ok && n.appearance.effects.is_empty() && even(t.xf) && in_range(&[width]);
+    // With Trim Inner Stroke Lobes on, a stroke whose outline leaves out a glyph's inner lobe is
+    // drawn as that trimmed outline, which text can't paint.
+    let along = StrokeLayer { width, ..st.clone() };
+    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along(&g.outline, &along));
+    (eligible && untrimmed() && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
 }
 
 /// Whether one glyph of `layout`, stroked `width` wide with `st`'s join, meets another's fill.

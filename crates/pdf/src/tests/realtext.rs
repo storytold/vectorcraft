@@ -1379,6 +1379,28 @@ fn the_stroke_of_type_written_filled_and_stroked_stays_over_every_fill() {
     assert!(beveled.contains("2 Tr"), "the same type with beveled corners is written as text");
 }
 
+/// With Trim Inner Stroke Lobes on, a stroke wide enough to fold inside a glyph's tight curves is
+/// drawn as its trimmed outline, as other strokes are: type with it stays outlines, which text
+/// filled and stroked can't paint. The same type with trimming off is written as text.
+#[test]
+fn type_whose_stroke_trims_inner_lobes_stays_outlines() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+    let d = fill_under_stroke(vec![unpainted("e", 12.0)], 12.0, 1.0, 4.0);
+    let (trimmed, kept) = (with_trim_inner_lobes(true, || ops(&d)), with_trim_inner_lobes(false, || ops(&d)));
+    assert!(!trimmed.contains("2 Tr") && trimmed.contains("3 Tr"), "a trimmed stroke stays outlines with invisible text");
+    assert!(kept.contains("2 Tr"), "the same type without trimming is written as text");
+}
+
+/// A stroke whose width in text space passes the writer's coordinate limit is not written as text:
+/// it takes the outline route. A narrower stroke on the same type is written as text.
+#[test]
+fn type_whose_stroke_is_too_wide_to_write_stays_outlines() {
+    let wide = ops(&fill_under_stroke(vec![unpainted("H", 24.0)], 24.0, 1e-3, 2e6));
+    let narrow = ops(&fill_under_stroke(vec![unpainted("H", 24.0)], 24.0, 1e-3, 1e-3));
+    assert!(!wide.contains("2 Tr"), "a stroke past the coordinate limit is not written as text");
+    assert!(narrow.contains("2 Tr"), "a stroke within it is written as text");
+}
+
 /// A line real text leaves out (its pen beyond the writer's coordinate limit, though the type is
 /// small on the page) is drawn as the outlines it stands for, as type with this style was before.
 #[test]
