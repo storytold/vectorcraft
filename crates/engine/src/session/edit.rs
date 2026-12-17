@@ -1362,6 +1362,7 @@ impl Session {
             field_preview: false,
             gradient_marks,
             shown_stop: None,
+            select_on_commit: None,
         });
         Ok(())
     }
@@ -1563,10 +1564,6 @@ impl Session {
     }
 
     pub fn commit_interaction(&mut self) -> Result<()> {
-        self.commit_interaction_changed().map(drop)
-    }
-
-    pub(crate) fn commit_interaction_changed(&mut self) -> Result<bool> {
         // The interaction is taken below, so its starting state is read first: the commit is what
         // the previews that came before it changed.
         let before = (self.depth == 0).then(|| self.active().and_then(|st| st.interaction.as_ref().map(|it| st.layers_view_before(it)))).flatten();
@@ -1576,10 +1573,15 @@ impl Session {
         if let Some(before) = before {
             self.reveal_since(&before);
         }
-        if r.is_ok() && open {
+        let selected = match r {
+            Ok(Some(owner)) => self.select_if_unselected(owner),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if selected.is_ok() && open {
             self.plugin_events_interaction_ended();
         }
-        r
+        selected
     }
 
     /// Restore the opening selection unless a command changed or explicitly replaced the preview selection.
@@ -1642,7 +1644,7 @@ impl Session {
         Ok(())
     }
 
-    fn commit_interaction_unwatched(&mut self) -> Result<bool> {
+    fn commit_interaction_unwatched(&mut self) -> Result<Option<NodeId>> {
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.put_back_interaction();
@@ -1666,11 +1668,11 @@ impl Session {
         self.restore_drawing_preview_selection()?;
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
-        let Some(mut it) = st.interaction.take() else { return Ok(false) };
+        let Some(mut it) = st.interaction.take() else { return Ok(None) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(mut preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
             st.history.join_swatch_edits(it.swatch_edits);
-            return Ok(false);
+            return Ok(None);
         };
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
@@ -1681,6 +1683,7 @@ impl Session {
         let uid = st.uid;
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
+        let select_on_commit = it.select_on_commit.and_then(|(id, armed)| armed.then_some(id));
         let copy = preview.0 == "object.transform" && preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
         // Alt pressed or released during a move drag turns it into a copy or back: name it for
         // what it did in the end.
@@ -1783,7 +1786,7 @@ impl Session {
         if self.tool.id() == vectorcraft_tools::curvature_circle::ID || (changed && field_preview) {
             self.after_command(None);
         }
-        Ok(changed)
+        Ok(changed.then_some(select_on_commit).flatten())
     }
 
     /// Remember the paint a live preview applied (as its interaction is kept).

@@ -569,3 +569,89 @@ fn width_tool_selection_tracks_committed_changes_only() {
     assert_eq!(s.doc().unwrap().selection.objects, vec![other]);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
 }
+
+#[test]
+fn width_tool_selection_applies_when_external_command_settles_drag() {
+    let v = ViewInfo::default();
+    for realtime in [true, false] {
+        // 1. An empty `command.batch` mid-drag settles the modifying width drag and selects `b`,
+        //    and a later release or tool switch leaves `b` selected.
+        for deactivate in [false, true] {
+            let (mut s, a, _) = circle();
+            s.prefs.real_time_drawing = realtime;
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.select_tool("width", v).unwrap();
+
+            s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 220.0), v).unwrap();
+            s.execute("command.batch", &json!({"commands": []})).unwrap();
+            assert_eq!(
+                s.doc().unwrap().selection.objects,
+                vec![b],
+                "realtime={realtime} deactivate={deactivate}: batch settlement must select modified `b`"
+            );
+            if deactivate {
+                s.select_tool("selection", v).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 220.0), v).unwrap();
+            }
+            assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+        }
+
+        // 2. If the batch explicitly changes selection after settling, later release preserves the
+        //    batch's selection rather than overwriting it with `b`.
+        let (mut s, a, _) = circle();
+        s.prefs.real_time_drawing = realtime;
+        let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+        let c = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 300, "y2": 300})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.select_tool("width", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 220.0), v).unwrap();
+        s.execute("command.batch", &json!({"commands": [{"command": "select.set", "params": {"ids": [c.0]}}]})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![c]);
+        s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 220.0), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![c]);
+
+        // 3. Settling an un-dragged press or a rejected (>100_000) preview leaves `a` selected.
+        for rejected in [false, true] {
+            let (mut s, a, _) = circle();
+            s.prefs.real_time_drawing = realtime;
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.select_tool("width", v).unwrap();
+
+            s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+            if rejected {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 100_202.0), v).unwrap();
+            }
+            s.execute("command.batch", &json!({"commands": []})).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, vec![a], "realtime={realtime} rejected={rejected}");
+            s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 201.0), v).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+        }
+
+        // 4. Settling a closed-path start-handle drag via `command.batch` selects the modified path.
+        let (mut s, closed_id, (ux, uy)) = circle();
+        s.prefs.real_time_drawing = realtime;
+        s.execute("stroke.set", &json!({"ids": [closed_id.0], "profile": "lens"})).unwrap();
+        let other = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        s.select_tool("width", v).unwrap();
+        // Hover closed path to reveal its start triangle, then grab it outside the stroke edge.
+        let start = s.doc().unwrap().doc.node(closed_id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+        s.pointer(&PointerEvent::new(PointerKind::Move, start.x, start.y), v).unwrap();
+        let hx = start.x + 14.0 * ux;
+        let hy = start.y + 14.0 * uy;
+        s.pointer(&PointerEvent::new(PointerKind::Down, hx, hy), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0 - 100.0 * uy, 200.0 + 100.0 * ux), v).unwrap();
+        s.execute("command.batch", &json!({"commands": []})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![closed_id], "realtime={realtime}: settled start drag selects path");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 200.0 - 100.0 * uy, 200.0 + 100.0 * ux), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![closed_id]);
+    }
+}

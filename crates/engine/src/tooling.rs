@@ -2225,6 +2225,27 @@ impl Session {
         self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.field_preview && !it.tool && !it.tool_joined)
     }
 
+    /// Mark any pending `select_on_commit` on the open (or held) interaction as armed by a preview.
+    fn arm_select_on_commit(&mut self) {
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            if let Some((_, armed)) = &mut it.select_on_commit {
+                *armed = true;
+            }
+        } else if let Some(h) = &mut self.held_interaction
+            && let Some((_, armed)) = &mut h.interaction.select_on_commit
+        {
+            *armed = true;
+        }
+    }
+
+    /// Select `id` when it exists and neither `id` nor an ancestor is already selected.
+    pub(crate) fn select_if_unselected(&mut self, id: NodeId) -> Result<()> {
+        if self.active().is_some_and(|st| st.doc.node(id).is_some() && !st.selection.contains_object(&st.doc, id)) {
+            self.execute("select.set", &serde_json::json!({ "ids": [id.0] }))?;
+        }
+        Ok(())
+    }
+
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
     /// in place of the one kept before it, and the kept preview is applied before any other action.
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
@@ -2257,6 +2278,7 @@ impl Session {
                 }
                 Action::Preview(cmd, p) => {
                     doc_changed = false;
+                    self.arm_select_on_commit();
                     // Performance › Real-time Drawing and Editing (#394): off, remember the latest
                     // params and apply them once on Commit instead of every move. A ruler guide
                     // being dragged still shows: the guide is all there is to see (#4646). So does a
@@ -2324,7 +2346,8 @@ impl Session {
                             }
                         }
                     }
-                    doc_changed = self.commit_interaction_changed()?;
+                    doc_changed = false;
+                    self.commit_interaction()?;
                     if let Some(id) = drawn {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
                     }
@@ -2390,9 +2413,14 @@ impl Session {
                     self.restore_tool_selection(uid, selection)?;
                 }
                 Action::ClearStatus(msg) => ui.push(UiRequest::ClearStatus(msg)),
+                Action::SelectOnCommit(id) => {
+                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                        it.select_on_commit = Some((id, false));
+                    }
+                }
                 Action::SelectIfEdited(id) => {
-                    if std::mem::take(&mut doc_changed) && self.active().is_some_and(|st| !st.selection.contains_object(&st.doc, id)) {
-                        self.execute("select.set", &serde_json::json!({ "ids": [id.0] }))?;
+                    if std::mem::take(&mut doc_changed) {
+                        self.select_if_unselected(id)?;
                     }
                 }
                 Action::Notify(what) => {
