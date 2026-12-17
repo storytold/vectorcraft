@@ -173,10 +173,25 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     Ok(d.wrap(ids, |children| Node::group(gid, children))?)
 }
 
-/// The status message of an Ungroup that leaves every selected group whole because each is a clip group or a
-/// clipping path.
+/// The status message of an Ungroup that leaves every selected group whole because each is a clip group or the
+/// clipping path of one.
 const UNGROUP_KEEPS_CLIP_GROUPS: &str =
     "Ungroup leaves clipping masks whole: select the clip group and use Object › Clipping Mask › Release to remove its mask";
+
+/// The status message of an Ungroup that leaves every selected group whole because each is the clipping path of a
+/// clipping layer.
+const UNGROUP_KEEPS_LAYER_CLIPS: &str =
+    "Ungroup leaves clipping masks whole: use Make/Release Clipping Mask in the Layers panel on the layer to remove its mask";
+
+/// The status message of an Ungroup that leaves every selected group whole when the selection holds both kinds.
+const UNGROUP_KEEPS_BOTH_CLIPS: &str = "Ungroup leaves clipping masks whole: select a clip group and use Object › Clipping Mask › Release, \
+     or use Make/Release Clipping Mask in the Layers panel on a clipping layer, to remove its mask";
+
+/// Is `id` the clipping path of a clipping layer?
+fn is_layer_clipping_path(d: &Document, id: NodeId) -> bool {
+    d.position(id)
+        .is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Layer { .. }) && p.clips()))
+}
 
 /// Is `id` a group that Ungroup leaves whole when it keeps clipping masks: a clip group, or a group that is
 /// the clipping path of the clip group or clipping layer that holds it?
@@ -205,8 +220,17 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     // With no group to take apart, the document, the selection and the undo history stay as they are.
     let d = &s.doc()?.doc;
     if !ids.iter().any(|id| ungroup_takes(d, *id, clips)) {
-        if ids.iter().any(|id| is_mask_group(d, *id)) {
-            return Ok(json!({ "warning": UNGROUP_KEEPS_CLIP_GROUPS }));
+        let masks: Vec<NodeId> = ids.iter().copied().filter(|id| is_mask_group(d, *id)).collect();
+        if !masks.is_empty() {
+            // A clip group that is also the clipping path of a clipping layer holds both masks.
+            let layer = masks.iter().any(|id| is_layer_clipping_path(d, *id));
+            let group = masks.iter().any(|id| !is_layer_clipping_path(d, *id) || d.node(*id).is_some_and(Node::clips));
+            let warning = match (layer, group) {
+                (true, true) => UNGROUP_KEEPS_BOTH_CLIPS,
+                (true, false) => UNGROUP_KEEPS_LAYER_CLIPS,
+                _ => UNGROUP_KEEPS_CLIP_GROUPS,
+            };
+            return Ok(json!({ "warning": warning }));
         }
         return ok();
     }

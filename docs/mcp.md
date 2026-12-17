@@ -13337,7 +13337,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   the selected plain groups and leaves each selected clip group, and each selected group that is the clipping path of
   a clip group or a clipping layer, whole and selected, in one undo step. When the selection holds such groups and no
   other group, the document and the undo history stay as they are (an `ids` param still selects those objects first), and
-  the reply's `warning` points to Object › Clipping Mask › Release on the clip group, which removes the mask. The
+  the reply's `warning` says how to remove the mask: Object › Clipping Mask › Release (`object.clippingMask.release`)
+  with the clip group selected, or, for the clipping path of a clipping layer, the Layers panel's Make/Release
+  Clipping Mask (`layer.clippingMask.toggle`) on that layer. The
   Properties panel's Quick Actions then offer Ungroup only when a plain group is among the selected objects Ungroup acts
   on. `includeClipGroups: true` takes clip groups apart whatever the preference is, and `false`
   keeps them; a value that is not true or false is refused. The value used joins the command's journal entry; a saved

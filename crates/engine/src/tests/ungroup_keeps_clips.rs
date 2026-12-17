@@ -123,13 +123,44 @@ fn with_the_preference_on_a_group_used_as_a_clipping_path_stays_whole() {
     assert!(exists(&s, mask), "the mask group stays");
     assert_eq!(s.doc().unwrap().doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(g), 0)), "it still clips the group");
     assert_eq!(history(&s).0, before, "no undo step");
-    assert!(r["warning"].is_string(), "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("select the clip group")), "{r}");
     assert!(!crate::cmd::selection_has_ungroup_target(&s), "Ungroup is not offered for it");
 
     keep_clips(&mut s, false);
     assert!(crate::cmd::selection_has_ungroup_target(&s), "with the preference off Ungroup is offered");
     ungroup(&mut s, &[mask], json!({})).unwrap();
     assert!(!exists(&s, mask), "with the preference off Ungroup takes the mask group apart as before");
+}
+
+#[test]
+fn with_the_preference_on_a_clipping_layer_group_stays_whole_and_the_warning_names_the_layers_panel() {
+    let mut s = session();
+    keep_clips(&mut s, true);
+    rect(&mut s, 100.0);
+    let mask = plain_group(&mut s, 120.0);
+    rect(&mut s, 140.0);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    // Make/Release Clipping Mask clips by a path, so the group goes in the clipping path's place directly.
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).move_node(mask, Some(layer), 0).unwrap();
+    assert_eq!(s.doc().unwrap().doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(layer), 0)), "the group clips the layer");
+    let before = history(&s).0;
+    let r = ungroup(&mut s, &[mask], json!({})).unwrap();
+    assert!(exists(&s, mask), "the mask group stays");
+    assert_eq!(history(&s).0, before, "no undo step");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Layers panel") && !w.contains("select the clip group")), "{r}");
+
+    let (_, clip_mask) = clip_group_with_a_group_mask(&mut s);
+    let r = ungroup(&mut s, &[mask, clip_mask], json!({})).unwrap();
+    assert!(exists(&s, mask) && exists(&s, clip_mask), "both mask groups stay");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Layers panel") && w.contains("Object › Clipping Mask › Release")), "{r}");
+
+    // A clip group in the clipping path's place holds both masks.
+    let g = clip_group(&mut s, 300.0);
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).move_node(g, Some(layer), 0).unwrap();
+    let r = ungroup(&mut s, &[g], json!({})).unwrap();
+    assert!(exists(&s, g), "the clip group stays");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Layers panel") && w.contains("Object › Clipping Mask › Release")), "{r}");
 }
 
 #[test]
