@@ -1,6 +1,6 @@
 use super::*;
-use craft_geom::{Affine, Rect};
-use vectorcraft_doc::{Appearance, FillLayer, ImageObject, NodeId, PatternDef, StrokeLayer, Symbol, SymbolOverride};
+use craft_geom::{Affine, Point, Rect, shapes};
+use vectorcraft_doc::{CharStyle, FillLayer, ImageObject, NodeId, PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject};
 
 fn document() -> Document {
     let mut s = crate::Session::new();
@@ -27,6 +27,70 @@ fn coverage_at(d: &Document, art: Node) -> u8 {
     d.layers = vec![Arc::new(art)];
     let pixels = vectorcraft_render::Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 40.0, 40.0), 1.0, true).pixels;
     coverage(&pixels)[20 * 40 + 20]
+}
+
+#[test]
+fn a_spot_text_frame_uses_process_colors_when_its_paints_blend_channels() {
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 0, "y": 0, "text": "Text", "area": {"width": 40, "height": 40}})).unwrap();
+    let mut art = s.doc().unwrap().doc.node(NodeId(id["id"].as_u64().unwrap())).unwrap().clone();
+    let set_frame = |art: &mut Node, spot| {
+        let NodeKind::Text(t) = &mut art.kind else { panic!("expected area text") };
+        t.type_path_paint = Some(Box::new(Appearance {
+            items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))), AppearanceItem::Fill(spot)],
+            ..Default::default()
+        }));
+        assert!(art.type_path_shape().is_some());
+    };
+    let d = document();
+    let mut spot = FillLayer::new(ink());
+    set_frame(&mut art, spot.clone());
+    assert!(Spots::of(&d, &art).unwrap().inks().any(|name| name == "Ink"));
+    spot.blend = BlendMode::Screen;
+    set_frame(&mut art, spot);
+    assert!(Spots::of(&d, &art).is_none(), "Screen blends the frame's spot and process fills");
+}
+
+fn check_text_frame_effect(effect: Effect, on_fill: bool) {
+    let d = document();
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(5.0, 10.0, 19.0, 30.0)) };
+    let mut frame = Appearance::basic(ink(), Paint::None, 0.0);
+    if on_fill {
+        frame.items[0].effects_mut().push(effect);
+    } else {
+        frame.effects.push(effect);
+    }
+    text.type_path_paint = Some(Box::new(frame));
+    let art = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+    let spots = Spots::of(&d, &art).expect("the frame's spot ink can be separated");
+
+    // The sample at (20, 20) is outside the frame but covered by its effect.
+    let (process, process_art) = spots.process(&d, &art);
+    assert!(coverage_at(&process, process_art) > 0, "the frame effect draws in the process image");
+    let (plate, plate_art) = spots.plate(&d, &art, "Ink");
+    assert_eq!(coverage_at(&plate, plate_art), 0, "the frame effect adds no spot ink");
+}
+
+#[test]
+fn a_text_frame_shadow_stays_in_process_colors() {
+    check_text_frame_effect(
+        Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"mode": "normal", "color": "#000000", "opacity": 100, "x": 7, "y": 0, "blur": 1}),
+            visible: true,
+        },
+        false,
+    );
+}
+
+#[test]
+fn a_text_frame_fill_glow_stays_in_process_colors() {
+    check_text_frame_effect(
+        Effect { id: "stylize.outerGlow".into(), params: json!({"mode": "normal", "color": "#000000", "opacity": 100, "blur": 5}), visible: true },
+        true,
+    );
 }
 
 #[test]

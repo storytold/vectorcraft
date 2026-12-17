@@ -1739,6 +1739,20 @@ impl GestureTool {
         match self.id {
             "pencil" | "paintbrush" => {
                 if !self.began {
+                    // General › Paintbrush Click Draws a Dot: a Paintbrush click that did not drag
+                    // draws a dot where it pressed, as a new path. A move of less than a screen
+                    // pixel adds no sample, so a pen's jitter during a tap still counts as a
+                    // click; a release farther away without a drag step draws nothing, as before.
+                    if self.id == "paintbrush"
+                        && cx.paintbrush_click_dot
+                        && let [first] = pts.as_slice()
+                    {
+                        let points = self.samples_json(&[(0, *first)]);
+                        return vec![Action::Exec(
+                            "path.freehand".into(),
+                            json!({"points": points, "style": "brush", "dot": true, "fill": self.fill, "keepSelected": self.keep_selected}),
+                        )];
+                    }
                     return vec![];
                 }
                 // Close Paths When Ends Are Within is off at 0 pixels. A stroke continuing a

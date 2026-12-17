@@ -73,7 +73,7 @@ pub use adjust::{
 };
 pub use bake::{
     StrokeArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf,
-    fresh_ids, needs_bake, try_bake_appearance,
+    fresh_ids, fresh_ids_with, needs_bake, try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline,
@@ -88,7 +88,7 @@ pub use group::{
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
     expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing, expanded_live_group,
-    expanded_live_group_for_drawing, outline_object, text_outliner,
+    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_for_drawing, outline_object, text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};

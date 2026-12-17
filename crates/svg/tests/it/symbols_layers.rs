@@ -400,6 +400,91 @@ fn three_instances_give_one_symbol_and_three_uses() {
     assert!(boxes.iter().any(|b| (b.x0 - 90.0).abs() < 1e-3 && (b.y0 - 30.0).abs() < 1e-3), "{boxes:?}");
 }
 
+#[test]
+fn copies_with_matching_sampled_colors_share_their_svg_symbol() {
+    let mut d = symbol_doc(1.0, &[]);
+    let same_ink = Color::lab(30.0, 12.0, -6.0);
+    let mut nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    nested.extras_mut().repeater_color = Some(Box::new(Paint::solid(same_ink)));
+    d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(nested) });
+    instance(&mut d, "Holder", Affine::translate((30.0, 60.0)));
+    for (x, color) in [(80.0, same_ink), (130.0, Color::lab(70.0, 5.0, 6.0))] {
+        let node = instance(&mut d, "My Mark", Affine::translate((x, 60.0)));
+        d.node_mut(node.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(color)));
+    }
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<symbol ").count(), 3, "{svg}");
+    assert_eq!(svg.matches("<use ").count(), 4, "{svg}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
+#[test]
+fn sampled_symbol_scaling_keeps_nested_override_strokes_at_their_width() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let mut d = symbol_doc(4.0, &[]);
+    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().paint = Paint::None;
+    d.symbols[0].dynamic = true;
+    let mut nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    nested.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(nested), dynamic: false });
+    for xf in [Affine::translate((30.0, 60.0)), Affine::translate((120.0, 60.0)) * Affine::scale(3.0)] {
+        let stamp = instance(&mut d, "Holder", xf);
+        d.node_mut(stamp.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::lab(30.0, 12.0, -6.0))));
+    }
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<use ").count(), 1, "{svg}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
+#[test]
+fn sampled_inline_symbol_scaling_preserves_stroke_width() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject};
+
+    let mut d = symbol_doc(4.0, &[]);
+    let mut text = TextObject::point(craft_geom::Point::ZERO, "\u{fffc}", CharStyle::default());
+    text.runs[0].inline = Some(InlineArt { symbol: "My Mark".into(), scale: 2.0, baseline_shift: 0.0, bounds: None });
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    d.symbols.push(Symbol { name: "Inline Holder".into(), dynamic: false, art: Arc::new(art) });
+    for xf in [Affine::translate((30.0, 60.0)), Affine::translate((95.0, 75.0)) * Affine::scale(3.0)] {
+        let stamp = instance(&mut d, "Inline Holder", xf);
+        d.node_mut(stamp.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::lab(30.0, 12.0, -6.0))));
+    }
+    d.resolve_inline_art();
+    let svg = export(&d, &ExportOptions::default());
+    // Inline graphics scale their strokes with the placement, so the scaled copy shares the
+    // sampled definition, whose inline art keeps its own weight.
+    assert_eq!(svg.matches("xlink:href=\"#Inline_Holder-repeater\"").count(), 2, "{svg}");
+    assert_eq!(svg.matches("stroke-width=\"4\"").count(), 1, "{svg}");
+}
+
+#[test]
+fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
+    let mut d = symbol_doc(1.0, &[]);
+    let ink = Paint::solid(Color::lab(30.0, 12.0, -6.0));
+    let leaf = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Sampled".into(), art: Arc::new(leaf) });
+    let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
+    held.extras_mut().repeater_color = Some(Box::new(ink.clone()));
+    // The first placement reaches nesting 8, where the sampled symbol can be written but its
+    // child cannot. The matching page-level placement has room for the whole definition.
+    for level in 0..8 {
+        let name = format!("Holder {level}");
+        d.symbols.push(Symbol { dynamic: false, name: name.clone(), art: Arc::new(held) });
+        held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+    }
+    let NodeKind::SymbolInstance { symbol, .. } = held.kind else { panic!("the outer holder is a symbol instance") };
+    instance(&mut d, &symbol, Affine::translate((30.0, 60.0)));
+    let shallow = instance(&mut d, "Sampled", Affine::translate((130.0, 60.0)));
+    d.node_mut(shallow.id).unwrap().extras_mut().repeater_color = Some(Box::new(ink));
+
+    let svg = export(&d, &ExportOptions::default());
+    let rendered = resvg_render(&svg, 200, 120);
+    let red_at = |x: usize| rendered.rgba[(60 * rendered.width as usize + x) * 4];
+    assert_eq!(red_at(30), 255, "the deep placement omits its child");
+    assert!(red_at(130) < 150, "the shallow placement draws its child: {svg}");
+}
+
 /// 2,000 symbols, then two named "Mark" (a red square with a black stroke, then a blue one) and
 /// "Holder", holding an instance of "Mark". Instances: "Mark" moved, "Mark" stretched (written as
 /// its own art) and "Holder". With `second` the blue square's symbol is named that instead.
