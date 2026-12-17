@@ -1145,6 +1145,15 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     if in_batch {
         crate::schemas::check(spec, params, false)?;
     }
+    // A batch with `discard: true` checks its preview as a step, and a batch preview's own steps, before
+    // it ends an open preview.
+    if id == "command.batch"
+        && !in_batch
+        && let Some(preview) = params.get("preview")
+        && let Some(preview_id) = preview.get("command").and_then(Value::as_str)
+    {
+        check_params_in(preview_id, preview.get("params").unwrap_or(&Value::Null), preview_id != "command.batch")?;
+    }
     let steps = match id {
         "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
         "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),

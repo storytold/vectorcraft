@@ -6054,6 +6054,97 @@ fn a_discarding_batch_keeps_the_clipboard_and_puts_the_document_back() {
     assert!(entry["preview"]["params"].get("easeEnds").is_some(), "{entry}");
 }
 
+/// An undo group neither begins nor ends in a preview, a batch's steps included, so the commands a
+/// canceled preview drops are never journaled with one as their preview, and a replay runs them.
+#[test]
+fn an_undo_group_does_not_begin_or_end_in_a_preview() {
+    let in_batch = |id: &str| json!({"commands": [{"command": id}, {"command": "object.move", "params": {"dx": 10, "dy": 0}}]});
+    for (command, params) in [
+        ("edit.undoGroup.begin", json!({})),
+        ("edit.undoGroup.end", json!({})),
+        ("command.batch", in_batch("edit.undoGroup.begin")),
+        ("command.batch", in_batch("edit.undoGroup.end")),
+    ] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.begin_interaction("Move").unwrap();
+        let e = s.preview(command, &params).unwrap_err().to_string();
+        assert!(e.contains("in a preview"), "{params}: {e}");
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        for (id, p) in s.journal.since(0) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{params}: {id} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{params}: replay pastes what the live session copied");
+    }
+}
+
+/// Canceling an undo group drops a batch with `discard: true` whole, also when its preview is a batch
+/// of its own, whose steps are not the entry's.
+#[test]
+fn a_canceled_undo_group_drops_a_discarding_batch_with_a_batch_preview_whole() {
+    let mut s = session();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let discard = json!({
+        "discard": true,
+        "preview": {"command": "command.batch", "params": {"commands": [{"command": "object.move", "params": {"dx": 5, "dy": 0}}]}},
+        "commands": [{"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 10, "height": 10}}, {"command": "edit.copy"}]
+    });
+    s.execute("command.batch", &discard).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    let left: Vec<_> = s.journal.since(0).iter().filter(|(id, _)| id == "command.batch").map(|(_, p)| p.clone()).collect();
+    assert!(left.is_empty(), "the group's discarding batch is dropped whole: {left:?}");
+}
+
+/// A dropped Document Color Mode preview replays with the new-art paints the live preview left: the
+/// preview puts back the paints it started from, so the steps after it draw with those paints.
+#[test]
+fn a_dropped_color_mode_preview_replays_with_the_live_new_art_paints() {
+    let mut s = session();
+    s.prefs.new_art_basic = false;
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.begin_interaction("Document Color Mode").unwrap();
+    s.preview("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+    let mut replay = Session::new();
+    replay.prefs.new_art_basic = false;
+    for (id, p) in s.journal.since(0) {
+        replay.replay(id, p).unwrap_or_else(|e| panic!("{id} fails on replay: {e}"));
+    }
+    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replay pastes the shape with the paints it was drawn with live");
+    assert_eq!(replay.paint, s.paint, "replay keeps the same new-art paints");
+}
+
+/// A batch with `discard: true` whose preview has an unknown key, in the preview, in its params or in
+/// a step of a batch preview, fails before it ends a preview that is open: that preview stays open
+/// and can still be canceled.
+#[test]
+fn a_discarding_batch_checks_its_preview_before_it_ends_an_open_preview() {
+    for preview in [
+        json!({"command": "object.move", "param": {"dx": 5}}),
+        json!({"command": "object.move", "params": {"dx": 5, "dz": 1}}),
+        json!({"command": "command.batch", "params": {"commands": [{"command": "object.move", "params": {"dx": 5, "dz": 1}}]}}),
+    ] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        let before = s.doc().unwrap().doc.clone();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        let batch = json!({"discard": true, "preview": preview, "commands": [{"command": "edit.copy"}]});
+        let e = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(e.contains("unknown"), "{preview}: {e}");
+        assert!(s.doc().unwrap().interaction.is_some(), "{preview}: the open preview stays open");
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{preview}: the open preview's Move is canceled");
+    }
+}
+
 /// Preview restrictions apply to its steps while later standalone saves keep their original options.
 #[test]
 fn panel_preview_direct_saves_keep_standalone_options() {

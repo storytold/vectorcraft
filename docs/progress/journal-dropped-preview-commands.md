@@ -1,1 +1,1 @@
-A command run inside a panel's preview that Cancel or the next preview drops, such as a Copy, is journaled as a `command.batch` with `discard: true`, so a replay keeps what it copied and still puts the document back.
+A command run inside a panel's preview that Cancel or the next preview drops, such as a Copy, is journaled as a `command.batch` with `discard: true`, so a replay keeps what it copied and still puts the document back. A preview cannot begin or end an undo group.

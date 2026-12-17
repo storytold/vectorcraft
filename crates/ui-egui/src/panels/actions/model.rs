@@ -286,6 +286,10 @@ pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &V
     // Only the steps the action records count.
     let proposed: Vec<_> =
         proposed.iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params)).copied().collect();
+    // Steps the action leaves out add nothing to it, however full it is.
+    if proposed.is_empty() {
+        return Ok(());
+    }
     let Some((holder, _)) = recording_target(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
     if stored + recorded_count(app, start) + proposed.len() > files::MAX_ACTION_STEPS {

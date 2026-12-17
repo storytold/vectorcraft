@@ -90,6 +90,9 @@ fn dropped_preview_commands_do_not_count_toward_the_step_limit() {
     assert_eq!(super::model::recording_room_for(&mut app, &[("command.batch", &dropped)]), Ok(()), "a dropped preview's commands still run");
     let steps = "the action already has 10,000 steps";
     assert_eq!(super::model::recording_room_for(&mut app, &[("object.group", &group)]).unwrap_err(), steps);
+    // A recording past the limit (the Enclosing Lasso can leave one) still runs them.
+    app.session.journal.push(("object.group".to_string(), json!({})));
+    assert_eq!(super::model::recording_room_for(&mut app, &[("command.batch", &dropped)]), Ok(()), "they run past the limit too");
 }
 
 /// A step put by its set and action into the action that the recording in progress records into

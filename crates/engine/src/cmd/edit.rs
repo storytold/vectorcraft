@@ -155,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163)",
+            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163); a preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return",
+            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; a preview, or a step of a command.batch that runs as a preview, cannot close one",
             always,
             undo_group_end
         ),
@@ -701,6 +701,9 @@ pub(crate) fn typing_in_progress(s: &Session) -> bool {
 
 fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.undoGroup.begin";
+    if s.previewing {
+        return Err(bad(C, "an undo group does not begin in a preview"));
+    }
     let label = match p.get("label") {
         None | Some(Value::Null) => None,
         Some(Value::String(l)) if !l.trim().is_empty() && l.chars().count() <= 200 => Some(l.trim().to_string()),
@@ -713,6 +716,9 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
     let cancel = switch_or(p, "cancel", false, "edit.undoGroup.end")?;
+    if s.previewing {
+        return Err(bad("edit.undoGroup.end", "an undo group does not end in a preview"));
+    }
     s.end_undo_group(cancel);
     ok()
 }

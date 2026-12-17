@@ -231,6 +231,9 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => {
             let command = v.get("command").and_then(Value::as_str).ok_or_else(|| bad("command.batch", "`preview` must be {command, params}"))?;
+            if let Some(key) = v.as_object().and_then(|o| o.keys().find(|key| !matches!(key.as_str(), "command" | "params"))) {
+                return Err(bad("command.batch", format!("unknown key `{key}` in `preview`; it takes: command, params")));
+            }
             let batched = v["params"]["commands"].as_array().filter(|_| command == "command.batch").into_iter().flatten();
             let mut previewed = batched.filter_map(|step| step.get("command").and_then(Value::as_str)).chain([command]);
             if let Some(id) = previewed.find(|id| unpreviewed(id)) {
@@ -355,10 +358,16 @@ fn run_discarded(
     if let Some((command, params)) = preview {
         let selection = super::super::select::loads_paints(command, &params).then(|| s.active().map(|d| d.selection.clone())).flatten();
         s.preview_step(command, &params)?;
+        // A batch preview leaves its own steps' undo groups, which are not the steps of this entry.
+        s.batch_steps = None;
         if !open(s) {
             return Err(bad("command.batch", format!("the preview `{command}` ended the preview it ran in")));
         }
-        s.inherit_new_art();
+        // A color-mode preview puts back the new-art paints it started from after its run took them
+        // from the selection ([`Session::preview`]), and the live preview left them so.
+        if !matches!(command, "file.documentColorMode" | "object.convertDocumentColorMode") {
+            s.inherit_new_art();
+        }
         if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
             s.load_selection_paints();
         }
