@@ -1,7 +1,8 @@
 //! Copy and Cut while text is selected in a label, such as a Document Info value or an Info panel readout. The key
 //! stage leaves the Copy or Cut event in egui's input then, for the labels to copy their text. When no label of the
 //! window copies anything in that pass (the selected text is in another window, or its label is not drawn), the
-//! command runs in the next pass, on the selection it was given.
+//! command runs in the next pass on the selection it was given, unless the Home screen covered the document when the
+//! key was pressed.
 
 use craft::ui::runtime::windows::WindowHost;
 use egui::text_selection::LabelSelectionState;
@@ -18,7 +19,8 @@ struct LeftToLabels {
     given: Option<(u64, Selection)>,
 }
 
-/// The Copy or Cut command left to the labels of viewport `viewport` in this pass.
+/// The optional artwork fallback for a Copy or Cut left to the labels of viewport `viewport` in this pass.
+/// A stored `None` still lets the plugin detect a label copy when Home blocks the fallback.
 fn waiting_id(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("copy-waits-for-labels", viewport))
 }
@@ -55,7 +57,8 @@ pub(crate) fn run_left_by_labels(app: &mut VectorcraftApp, ctx: &egui::Context) 
 /// copy at the end of the pass beyond them is the labels' ([`CopyAfterLabels`]). The labels' text, or the art copied
 /// in the next pass when they copy nothing, replaces what an earlier Copy or Cut has not written yet. Every window
 /// calls it in its own pass, the OS windows of floating panels and documents included: the key stage of each window
-/// leaves its Copy or Cut to the labels while text is selected in a label of any window.
+/// leaves its Copy or Cut to the labels while text is selected in a label of any window. If Home covers the
+/// document when the event is left to the labels, only the labels can copy.
 pub(crate) fn leave_to_labels(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let viewport = ctx.viewport_id();
     let n = copies(ctx);
@@ -71,9 +74,11 @@ pub(crate) fn leave_to_labels(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(command) = command.filter(|_| selected && !WindowHost::of(ctx).typing() && ctx.plugin_opt::<CopyAfterLabels>().is_some()) else {
         return;
     };
-    let given = active_selection(app);
-    ctx.data_mut(|d| d.insert_temp(waiting_id(viewport), LeftToLabels { id: command, given }));
-    app.drop_unwritten_formats();
+    let fallback = (!crate::menus::hidden_by_home(app, command)).then(|| {
+        app.drop_unwritten_formats();
+        LeftToLabels { id: command, given: active_selection(app) }
+    });
+    ctx.data_mut(|d| d.insert_temp(waiting_id(viewport), fallback));
 }
 
 /// The `uid` of `app`'s active document and its selection.
@@ -134,13 +139,18 @@ impl egui::Plugin for CopyAfterLabels {
         let viewport = ctx.viewport_id();
         // The art a Copy or Cut copied earlier in this pass is not the labels' copy.
         let before = ctx.data_mut(|d| d.remove_temp::<usize>(copies_before_labels_id(viewport))).unwrap_or(0);
-        let Some(command) = ctx.data_mut(|d| d.remove_temp::<LeftToLabels>(waiting_id(viewport))) else {
+        let Some(fallback) = ctx.data_mut(|d| d.remove_temp::<Option<LeftToLabels>>(waiting_id(viewport))) else {
             return;
         };
         // In a pass egui discards too: its rerun gets no input, so nothing leaves the command to the labels again.
-        if copies(ctx) == before {
-            ctx.data_mut(|d| d.insert_temp(after_labels_id(), command));
-            ctx.request_repaint();
+        let after = copies(ctx);
+        match fallback {
+            Some(command) if after == before => {
+                ctx.data_mut(|d| d.insert_temp(after_labels_id(), command));
+                ctx.request_repaint();
+            }
+            None if after > before => crate::sysclip::editor_copy_published(ctx),
+            _ => {}
         }
     }
 }

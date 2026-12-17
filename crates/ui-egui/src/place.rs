@@ -830,8 +830,10 @@ fn clicked_at_full_size(app: &VectorcraftApp, p: &Value) -> Value {
 }
 
 /// The cursor's thumbnails and its files' sizes from `file.place.queue`'s reply `r` once the cursor
-/// is loaded; `asks`: its files ask for their import options when placed.
+/// is loaded; `asks`: its files ask for their import options when placed. The cursor places into the active document,
+/// so a Home screen that covers it closes.
 pub(crate) fn show_thumbnails(app: &mut VectorcraftApp, r: &Value, asks: bool) {
+    app.ui.home = None;
     app.place.queue_load = app.session.place_queue_loads();
     app.place.queue_asks = asks;
     app.place.asked = None;

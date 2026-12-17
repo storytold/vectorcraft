@@ -650,6 +650,12 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     rect.height()
 }
 
+/// An error when the Home screen covers the document and holds command `id` back ([`crate::menus::hidden_by_home`]),
+/// so a tool's options that open `id`'s dialog refuse instead of reporting a dialog that does not open.
+fn not_under_home(app: &VectorcraftApp, id: &str) -> Result<(), String> {
+    if crate::menus::hidden_by_home(app, id) { Err("the Home screen covers the document".into()) } else { Ok(()) }
+}
+
 /// Open a tool's options (`tool.options`, a double-click on its button): the Gradient tool's are
 /// the Gradient panel, the Eyedropper's the Eyedropper Options dialog, a Liquify tool's its Tool
 /// Options dialog, the Blend tool's Blend
@@ -677,6 +683,7 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
             if let Some(c) = vectorcraft_engine::find_command(&id) {
                 (c.enabled)(&app.session)?;
             }
+            not_under_home(app, &id)?;
             crate::menus::invoke(app, &id, json!({}));
             Ok(json!({ "dialog": dialog }))
         }
@@ -735,6 +742,7 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
             if let Some(c) = vectorcraft_engine::find_command(id) {
                 (c.enabled)(&app.session)?;
             }
+            not_under_home(app, id)?;
             app.session.execute(id, &json!({})).map_err(|e| e.to_string())?;
             crate::menus::invoke(app, id, json!({}));
             Ok(json!({ "dialog": "command" }))

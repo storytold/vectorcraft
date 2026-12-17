@@ -540,6 +540,29 @@ fn copy_then_cut_with_text_selected_in_another_window_copy_and_cut_the_art() {
     assert_eq!(objects(&a), 1, "Cut cut the selected object a frame later");
 }
 
+/// Under the Home screen, a Copy left to the labels of another window copies no art, and an earlier copy whose write
+/// is still pending reaches the clipboard.
+#[test]
+fn copy_under_home_preserves_a_pending_write_when_no_label_copies() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    super::sysclip::copy_rect(&mut a.app);
+    assert!(a.app.clipboard_publishing.is_pending());
+    a.app.run("app.home", json!({})).unwrap();
+    a.frame(vec![]);
+    assert!(crate::menus::hidden_by_home(&a.app, "edit.copy"));
+    select_label_text_in_another_window(&mut a);
+    assert!(a.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false));
+
+    let (copy, after) = clipboard_chord(&mut a, Event::Copy);
+    assert!(copied(&copy).is_empty());
+    assert!(copied(&after).is_empty());
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is still pending");
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert_eq!(super::sysclip::writes(&board), 1, "the earlier copy reached the clipboard");
+}
+
 /// #8432: with text selected in another window's label, a Cut that runs a pass later cuts the
 /// object selected when it was pressed, not the objects a Select All in the same frame selected.
 /// The objects Select All selected stay selected after it.

@@ -2727,6 +2727,63 @@ fn cmd_f6_goes_to_the_next_document_and_cmd_shift_f6_to_the_previous_one() {
     assert_eq!(one.session.active_index(), Some(0));
 }
 
+/// While the Home screen covers a document, the keys of the commands that act on its art do nothing: Select All and
+/// Delete, Default Fill and Stroke (D), Swap Fill and Stroke (Shift+X) and Drawing Mode (Shift+D) leave the document,
+/// its selection and its history as they were, and the Home screen stays. Back on the document, the same keys reach
+/// the art.
+#[test]
+fn keys_do_not_edit_a_document_the_home_screen_covers() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let before = |app: &crate::VectorcraftApp| {
+        let d = app.session.active().expect("the document is open");
+        (Arc::clone(&d.doc), d.history.undo.len(), app.session.draw_mode)
+    };
+    let (doc, undo, mode) = before(&app);
+    app.run("app.home", json!({})).unwrap();
+    key_through_the_app(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
+    key_through_the_app(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+    key_through_the_app(&mut app, egui::Key::D, egui::Modifiers::NONE);
+    key_through_the_app(&mut app, egui::Key::X, egui::Modifiers::SHIFT);
+    key_through_the_app(&mut app, egui::Key::D, egui::Modifiers::SHIFT);
+    let (after, after_undo, after_mode) = before(&app);
+    assert!(Arc::ptr_eq(&doc, &after), "the covered document is unchanged");
+    assert_eq!((after_undo, after_mode), (undo, mode), "no undo step, and the drawing mode stays");
+    assert!(app.session.active().is_some_and(|d| d.selection.is_empty()), "Select All selected nothing");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    app.ui.home = None;
+    key_through_the_app(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
+    key_through_the_app(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+    let (shown, shown_undo, _) = before(&app);
+    assert!(!Arc::ptr_eq(&doc, &shown) && shown_undo > undo, "on the document, Select All and Delete delete the art");
+}
+
+/// The app bar's Home turns off with a second click, which returns to the active document. With no document open the
+/// Home screen stays.
+#[test]
+fn a_second_click_on_home_returns_to_the_document() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), |app, ui| app.ui(ui));
+    bar.frame(Vec::new()).frame(Vec::new());
+    let home = |bar: &mut Shown| {
+        let target = bar.app_bar_control("Home").unwrap_or_else(|| panic!("Home shows in {:?}", bar.names()));
+        bar.click_on(&target).frame(Vec::new());
+        crate::menus::home_showing(&bar.app())
+    };
+    assert!(home(&mut bar), "the first click shows the Home screen");
+    assert!(!home(&mut bar), "the second click returns to the document");
+    assert!(bar.app().ui.home.is_none());
+    assert!(home(&mut bar), "a third click shows the Home screen again");
+    bar.app().run("file.close", json!({})).unwrap();
+    bar.frame(Vec::new());
+    assert!(crate::menus::home_showing(&bar.app()), "with no document open the Home screen shows");
+    assert!(home(&mut bar), "a click with no document open leaves the Home screen up");
+}
+
 /// With the Artboard tool, Cmd+F6 and Cmd+Shift+F6 switch documents as a click on a tab does: the
 /// document switched back to keeps the artboard it shows as the tool's target, so the Properties
 /// panel's Delete Artboard then removes that artboard. Switching is not an edit.

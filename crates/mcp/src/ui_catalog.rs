@@ -175,7 +175,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Cmd+Alt+N",
         "{} makes a document with the settings the New Document dialog opens on (the first Recent entry, else the Print category's Letter), named after the next untitled document, without opening the dialog → {index, previewMode}",
     ),
-    ("app.home", "Home", "", "{} shows the Home screen (new file presets, Open) over the open documents; choosing a document tab returns to it"),
+    (
+        "app.home",
+        "Home",
+        "",
+        "{} shows the Home screen (new file presets, Open) over the open documents, and choosing a document tab returns to it. While Home covers the active document, menus, shortcuts, and the command palette disable commands that require the document to be visible. File and Window commands remain available, and an edit to the covered document (from a File command, a panel, a script, a placed file, or an automation call) closes the Home screen",
+    ),
     ("edit.preferences", "Preferences…", "Cmd+K", "{category?} open Preferences (engine: prefs.get / prefs.set / prefs.list)"),
     (
         "prefs.agents",

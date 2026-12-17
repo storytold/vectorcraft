@@ -105,8 +105,11 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
     // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
     ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
-    if home != before {
+    // A second click returns to the active document; with no document open the Home screen stays.
+    if home && !before {
         app.run("app.home", json!({})).ok();
+    } else if !home && before && app.session.active().is_some() {
+        app.ui.home = None;
     }
     // With the macOS menu bar the menus are at the top of the screen instead. General › Alt Key Selects the Menu Bar
     // decides whether a lone Alt and Alt with a letter reach this bar; F10 and clicks reach it either way.

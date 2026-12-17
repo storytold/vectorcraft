@@ -234,6 +234,23 @@ fn tools_open_their_options() {
     }
 }
 
+/// While the Home screen covers the document, the transform and selection tools' options refuse with a reason and
+/// open no dialog, though an object is selected. Back on the document they open their dialogs again.
+#[test]
+fn tool_options_refuse_while_home_covers_the_document() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    for tool in ["rotate", "selection"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool}");
+    }
+    assert!(!app.any_dialog_open(), "no dialog opened under the Home screen");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    app.ui.home = None;
+    assert_eq!(open_options(&mut app, "selection").unwrap()["dialog"], "move");
+    assert!(app.any_dialog_open(), "on the document, Move opens");
+}
+
 #[test]
 fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hint() {
     let mut app = app_with(600, 400);
