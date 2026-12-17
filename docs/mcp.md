@@ -1489,6 +1489,8 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
+In Outline view (`view.outline`), an area type frame or a type on a path's path draws as a black hairline whether or
+not it has paint of its own; type in perspective draws neither.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
 When generated and editable artwork are selected together, the Gradient tool's proxies and mark selection follow
 the editable gradient shown on the canvas. The Gradient tool looks for a gradient across the selection and matches
