@@ -1675,7 +1675,11 @@ fn aligned_active_paint_uses_the_effective_group_anchor() {
         let mut aligned = params.clone();
         aligned["aligned"] = json!(true);
         run(&mut s, command, aligned);
-        assert_eq!(node(&s, group).appearance.fill_paint(), node(&s, other).appearance.fill_paint(), "{command} must edit corresponding group and peer rows");
+        assert_eq!(
+            node(&s, group).appearance.fill_paint(),
+            node(&s, other).appearance.fill_paint(),
+            "{command} must edit corresponding group and peer rows"
+        );
         assert_eq!(node(&s, child).appearance, before.node(child).unwrap().appearance, "{command} changed the covered child");
     }
     assert!(history(&s).0 > steps.0);
