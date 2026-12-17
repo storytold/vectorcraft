@@ -2234,19 +2234,12 @@ fn overprint_uses_the_equal_active_stroke_without_editing_an_unmatched_stroke() 
     run(&mut s, "appearance.addStroke", json!({"ids": [b.0]}));
     run(&mut s, "appearance.setItem", json!({"ids": [b.0], "index": 3, "weight": 13}));
     run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
-    for (command, params) in [
-        ("object.setOverprint", json!({"stroke": true})),
-        ("attributes.set", json!({"overprintStroke": true})),
-    ] {
+    for (command, params) in [("object.setOverprint", json!({"stroke": true})), ("attributes.set", json!({"overprintStroke": true}))] {
         run(&mut s, command, params);
         assert!(stroke(&node(&s, a), 1).overprint, "{command}");
         assert!(stroke(&node(&s, b), 2).overprint, "{command}");
         assert!(!stroke(&node(&s, b), 3).overprint, "{command} must leave the unmatched stroke alone");
-        assert_eq!(
-            run(&mut s, "attributes.info", json!({}))["overprintStroke"],
-            true,
-            "reads and writes must address the same shared row"
-        );
+        assert_eq!(run(&mut s, "attributes.info", json!({}))["overprintStroke"], true, "reads and writes must address the same shared row");
         run(&mut s, "edit.undo", json!({}));
         assert!(!stroke(&node(&s, a), 1).overprint);
         assert!(!stroke(&node(&s, b), 2).overprint);

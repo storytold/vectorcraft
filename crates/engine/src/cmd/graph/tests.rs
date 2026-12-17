@@ -489,7 +489,8 @@ fn aligned_overprint_keeps_a_graph_designs_row_as_the_explicit_anchor() {
         both.items.insert(1, different.items[0].clone());
         doc.node_mut(b).unwrap().appearance = both;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let params = json!({"ids": [art.0, a.0, b.0], "item": 0, "aligned": true, "fill": true});
     s.execute("object.setOverprint", &params).unwrap();
     let doc = &s.doc().unwrap().doc;
