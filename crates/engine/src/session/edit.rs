@@ -1199,6 +1199,7 @@ impl Session {
             if !field {
                 it.preview = None;
                 it.preview_warn_on_snap = false;
+                it.select_on_commit = None;
                 it.clear_preview_commands();
             }
         } else {
@@ -1212,6 +1213,7 @@ impl Session {
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
             it.preview_warn_on_snap = false;
+            it.select_on_commit = None;
             it.clear_preview_commands();
         }
         it.copies = None;
@@ -1258,7 +1260,7 @@ impl Session {
         } else {
             p
         };
-        match self.preview_with_snap_warning(cmd, p, warn_on_snap) {
+        match self.preview_with_snap_warning(cmd, p, warn_on_snap, true) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     self.note_settled_warning(w);
@@ -1375,10 +1377,16 @@ impl Session {
 
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
-        self.preview_with_snap_warning(cmd, params, false)
+        self.preview_with_snap_warning(cmd, params, false, false)
     }
 
-    fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
+    /// Re-apply the active tool's own preview (or its queued preview) without invalidating
+    /// [`Interaction::select_on_commit`].
+    pub(crate) fn preview_preserving_select(&mut self, cmd: &str, params: &Value) -> Result<Value> {
+        self.preview_with_snap_warning(cmd, params, false, true)
+    }
+
+    fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool, preserve_select_on_commit: bool) -> Result<Value> {
         self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
@@ -1541,6 +1549,13 @@ impl Session {
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
             it.clear_preview_commands();
+            if !preserve_select_on_commit {
+                it.select_on_commit = None;
+            } else if r.is_err()
+                && let Some((_, armed)) = &mut it.select_on_commit
+            {
+                *armed = false;
+            }
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
@@ -1574,7 +1589,7 @@ impl Session {
             self.reveal_since(&before);
         }
         let selected = match r {
-            Ok(Some(owner)) => self.select_if_unselected(owner),
+            Ok(Some(owner)) => self.select_committed_owner(owner),
             Ok(None) => Ok(()),
             Err(e) => Err(e),
         };
@@ -1582,6 +1597,29 @@ impl Session {
             self.plugin_events_interaction_ended();
         }
         selected
+    }
+
+    /// Select `owner` after a committed interaction changed the document (when `owner` exists and
+    /// neither `owner` nor an ancestor is already selected). When committed while nested inside an
+    /// outer command (such as `command.batch` settling a drag), also load the new selection's
+    /// paints and journal the selection step so replay and new-art paints match a top-level
+    /// release.
+    fn select_committed_owner(&mut self, owner: NodeId) -> Result<()> {
+        if !self.active().is_some_and(|st| st.doc.node(owner).is_some() && !st.selection.contains_object(&st.doc, owner)) {
+            return Ok(());
+        }
+        let nested = self.depth > 0;
+        let selection_before = nested.then(|| self.active().map(|st| st.selection.clone())).flatten();
+        let params = serde_json::json!({ "ids": [owner.0] });
+        self.execute("select.set", &params)?;
+        if nested && selection_before.is_some_and(|was| self.active().is_some_and(|st| st.selection != was)) {
+            self.inherit_new_art();
+            self.load_selection_paints();
+            let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
+            self.journal.push(("select.set".into(), params));
+            self.journal_in_undo_groups(doc, &grouped, journal);
+        }
+        Ok(())
     }
 
     /// Restore the opening selection unless a command changed or explicitly replaced the preview selection.

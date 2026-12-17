@@ -2329,7 +2329,7 @@ impl Session {
                     self.liquify_stroke = None;
                     let mut drawn = None;
                     if let Some((cmd, p)) = self.interaction_preview_for_commit() {
-                        match self.preview(&cmd, &p) {
+                        match self.preview_preserving_select(&cmd, &p) {
                             Ok(v) => {
                                 drawn = v.get("id").and_then(Value::as_u64).map(NodeId);
                                 if let Some(w) = v.get("warning").and_then(Value::as_str)
@@ -2456,7 +2456,7 @@ impl Session {
     /// is logged and leaves the interaction open.
     fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) {
         self.clear_deferred_overlay_cache();
-        match self.preview(cmd, p) {
+        match self.preview_preserving_select(cmd, p) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str)
                     && !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))
@@ -2522,7 +2522,7 @@ impl Session {
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
         let preview_count = self.preview_count;
-        let (overlays, transform_box) = if self.preview(cmd, p).is_ok() {
+        let (overlays, transform_box) = if self.preview_preserving_select(cmd, p).is_ok() {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
                 .active()

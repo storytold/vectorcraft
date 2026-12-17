@@ -655,3 +655,82 @@ fn width_tool_selection_applies_when_external_command_settles_drag() {
         assert_eq!(s.doc().unwrap().selection.objects, vec![closed_id]);
     }
 }
+
+#[test]
+fn width_tool_batch_settlement_records_journal_and_loads_paints() {
+    let v = ViewInfo::default();
+    for new_art_basic in [true, false] {
+        for realtime in [true, false] {
+            let mut s = Session::new();
+            s.prefs.new_art_basic = new_art_basic;
+            s.prefs.real_time_drawing = realtime;
+            s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+            let a = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 100, "x2": 300, "y2": 100})).unwrap()["id"].as_u64().unwrap());
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [a.0], "weight": 20})).unwrap();
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            assert!((s.paint.stroke_width - 20.0).abs() < 1e-9, "new_art_basic={new_art_basic}: A's stroke weight loaded");
+
+            s.select_tool("width", v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 220.0), v).unwrap();
+            s.execute("command.batch", &json!({"commands": []})).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+            assert!(
+                (s.paint.stroke_width - 10.0).abs() < 1e-9,
+                "new_art_basic={new_art_basic} realtime={realtime}: settled commit must load B's stroke width, got {}",
+                s.paint.stroke_width
+            );
+
+            // Follow-up command without `ids` acts on B both live and on journal replay.
+            s.execute("stroke.set", &json!({"weight": 14})).unwrap();
+            assert!((s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().width - 14.0).abs() < 1e-9);
+            assert!((s.doc().unwrap().doc.node(a).unwrap().appearance.stroke().unwrap().width - 20.0).abs() < 1e-9);
+
+            let mut replayed = Session::new();
+            replayed.prefs.new_art_basic = new_art_basic;
+            for (cmd, params) in &s.journal {
+                replayed.replay(cmd, params).unwrap();
+            }
+            assert_eq!(replayed.doc().unwrap().selection.objects, vec![b]);
+            assert!((replayed.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().width - 14.0).abs() < 1e-9);
+            assert!((replayed.doc().unwrap().doc.node(a).unwrap().appearance.stroke().unwrap().width - 20.0).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn width_tool_select_on_commit_tracks_surviving_width_preview() {
+    let v = ViewInfo::default();
+    // 1. Replacing a Width drag preview with another preview via public Session API discards the
+    //    Width owner selection so committing keeps `a` selected.
+    let (mut s, a, _) = circle();
+    let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+    s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.select_tool("width", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 220.0), v).unwrap();
+    s.begin_interaction("Stroke").unwrap();
+    s.preview("stroke.set", &json!({"weight": 30})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+    assert!((s.doc().unwrap().doc.node(a).unwrap().appearance.stroke().unwrap().width - 30.0).abs() < 1e-9);
+    assert!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.is_none());
+
+    // 2. Reapplying the same Width preview after an outside command preserves owner selection.
+    let (mut s, a, _) = circle();
+    let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+    let c = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 350, "x2": 300, "y2": 350})).unwrap()["id"].as_u64().unwrap());
+    s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.select_tool("width", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 220.0), v).unwrap();
+    // Run an outside command on `c` while the drag is open (triggers `put_back_interaction` -> `preview_again`).
+    s.execute("object.move", &json!({"ids": [c.0], "dx": 10, "dy": 0})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 220.0), v).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+    assert!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.is_some());
+}
