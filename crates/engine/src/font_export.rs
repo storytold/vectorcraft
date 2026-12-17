@@ -1749,6 +1749,40 @@ mod tests {
     }
 
     #[test]
+    fn saved_font_metrics_reach_the_export_and_report_omitted_ufo_extents() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block)])?, None);
+        let metrics = json!({"ascent":950,"descent":-250,"lineGap":90,"spaceAdvance":420});
+        assert!(
+            session.execute("document.setFontSettings", &json!({"family":"Saved","features":{"fontMetrics":{"ascent":-1}}})).is_err(),
+            "an ascent below zero is rejected"
+        );
+        assert!(
+            session.execute("document.setFontSettings", &json!({"family":"Saved","features":{"fontMetrics":{"spaceAdvance":"wide"}}})).is_err(),
+            "a space advance that is not a number is rejected"
+        );
+        session.execute("document.setFontSettings", &json!({"family":"Saved","features":{"fontMetrics":metrics}}))?;
+        let result = session.execute(command, &json!({"format":"ttf"}))?;
+        assert!(result.get("warnings").is_none());
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        assert_eq!((face.ascender(), face.descender(), face.line_gap()), (950, -250, 90));
+        assert_eq!(face.glyph_index(' ').and_then(|id| face.glyph_hor_advance(id)), Some(420));
+
+        let mut tall = BezPath::new();
+        tall.move_to((0., 0.));
+        tall.quad_to((250., 110_000.), (500., 0.));
+        tall.close_path();
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', tall)])?, None);
+        let result = session.execute(command, &json!({"format":"ufoz","family":"Tall"}))?;
+        assert_eq!(result["warnings"], json!(["UFOZ omits Windows ascent above 65,535 font units."]));
+        Ok(())
+    }
+
+    #[test]
     fn font_metric_suggestions_ignore_inherited_metrics_for_remapped_glyphs() -> crate::Result<()> {
         let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
         let mut session = crate::Session::new();
