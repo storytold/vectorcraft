@@ -380,6 +380,51 @@ fn the_list_view_shows_hex_values_and_takes_drops_by_row() {
     assert!(!panel.shows("#0044aa"), "back to chips");
 }
 
+#[test]
+fn cmyk_library_items_show_ink_values_and_apply_the_stored_color() {
+    let mut app = app();
+    app.run("file.new", json!({"colorMode": "cmyk"})).unwrap();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    // Original synthetic swatch values from the stock replay. An unnamed drop is keyed by its values.
+    let paint = json!({"c": 18, "m": 72, "y": 27, "k": 11});
+    let added = app.run("library.add", json!({"kind": "fillColor", "color": paint})).unwrap();
+    let key = added["name"].as_str().unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Print Pink", "color": {"c": 24, "m": 64, "y": 20, "k": 9}})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Ocean Blue", "color": "#0044aa"})).unwrap();
+    let id = art(&mut app, 10.0, None)[0];
+    let fill = |panel: &Harness| panel.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint().color();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+
+    let ink_values = "C 18% M 72% Y 27% K 11%";
+    let tip = format!("{key}, {ink_values}");
+    assert!(panel.shows(&tip), "the tile's accessible name includes the stored ink values");
+    assert!(panel.painted(&tip).is_empty(), "the tooltip is absent before hovering");
+    panel.hover(&tip);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.painted(&tip).is_empty(), "the actual tooltip shows the CMYK components");
+    assert!(panel.shows("Print Pink, C 24% M 64% Y 20% K 9%"));
+    assert!(panel.shows("Ocean Blue"), "RGB tile keeps its name");
+
+    let cmyk = Color::cmyk(0.18, 0.72, 0.27, 0.11);
+    assert_ne!(fill(&panel), Some(cmyk));
+    panel.frame_with(vec![egui::Event::PointerGone]);
+    panel.frame();
+    panel.click(&tip);
+    assert_eq!(fill(&panel), Some(cmyk), "the tile still applies the exact stored CMYK color");
+    let library = panel.app().run("library.get", json!({})).unwrap();
+    assert_eq!(library["colors"][0]["name"], key, "the displayed values do not replace the item key");
+
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    assert!(!panel.painted(ink_values).is_empty(), "list paints the original ink values");
+    assert!(panel.description(key).is_some_and(|text| text.contains(ink_values)), "the list reads the ink values with the name");
+    assert!(panel.description("Print Pink").is_some_and(|text| text.contains("C 24% M 64% Y 20% K 9%")));
+    assert!(panel.description("Ocean Blue").is_some_and(|text| text.contains("#0044aa")));
+}
+
 /// Dragging in the panel and dropping on it: items move before or after another of their kind
 /// and into or out of groups, groups move by their headers, art and swatches are added where they
 /// are dropped, and a click on a gradient or pattern paints the selection.
@@ -428,6 +473,62 @@ fn a_spot_swatch_dropped_on_the_list_stays_spot() {
     let lib = app.session.libraries.get("Brand").unwrap();
     let inks: Vec<_> = lib.colors.iter().map(|c| (c.spot.as_deref(), c.tint)).collect();
     assert_eq!(inks, [(Some("Kiss-cut"), 1.0), (Some("Kiss-cut"), 0.5)]);
+}
+
+/// A CMYK process swatch dropped on the panel keeps its name, and its chip's tooltip and its list
+/// row show that name with its CMYK values, with no RGB hex (#11410).
+#[test]
+fn a_cmyk_swatch_dropped_on_the_panel_keeps_its_name() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("swatch.new", json!({"name": "Brand Teal", "color": {"c": 80, "m": 0, "y": 40, "k": 10}, "keepModel": true})).unwrap();
+    let mut panel = Harness::new(app, with_source);
+    panel.frame();
+    // As the Swatches panel drags a swatch: its paint, with its name.
+    let paint = panel.app().session.active().unwrap().doc.swatch("Brand Teal").unwrap().paint.clone();
+    let drag = PanelDrag::Paint { paint, params: json!({"swatch": "Brand Teal"}), rows: None, library: None, source: None };
+    drop_at(&mut panel, drag, BELOW);
+    let names: Vec<String> = panel.app().session.libraries.get("Brand").unwrap().colors.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(names, ["Brand Teal"], "the swatch's name comes along");
+    let values = "C 80% M 0% Y 40% K 10%";
+    let tip = format!("Brand Teal, {values}");
+    panel.hover(&tip);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.painted(&tip).is_empty(), "the chip's tooltip names the swatch with its values");
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    let beside = panel.description("Brand Teal").unwrap_or_default();
+    assert!(beside.contains(values) && !beside.contains('#'), "the row's values: {beside}");
+    // Gray and Lab colors show their own values too, not a hex.
+    panel.app().run("library.add", json!({"kind": "fillColor", "name": "Mid Gray", "color": {"gray": 40}})).unwrap();
+    panel.app().run("library.add", json!({"kind": "fillColor", "name": "Plum", "color": {"l": 52, "a": 70, "b": -30}})).unwrap();
+    panel.frame();
+    let gray = panel.description("Mid Gray").unwrap_or_default();
+    assert!(gray.contains("K 40%") && !gray.contains('#'), "the gray row's value: {gray}");
+    let lab = panel.description("Plum").unwrap_or_default();
+    assert!(lab.contains("L 52 a 70 b -30") && !lab.contains('#'), "the Lab row's values: {lab}");
+}
+
+/// An unnamed color's row shows the values its name was made from: a channel ending in .5 rounds
+/// away from zero in both, and a channel just below zero reads 0 in both, never -0.
+#[test]
+fn an_unnamed_colors_row_rounds_its_values_as_its_name_does() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let mut add = |color: Value| app.run("library.add", json!({"kind": "fillColor", "color": color})).unwrap()["name"].as_str().unwrap().to_string();
+    let lab = add(json!({"l": 52.5, "a": -30.5, "b": -0.4}));
+    let cmyk = add(json!({"c": 12.5, "m": 0, "y": 0, "k": 0}));
+    let gray = add(json!({"gray": 12.5}));
+    assert_eq!([lab.as_str(), cmyk.as_str(), gray.as_str()], ["L=53 a=-31 b=0", "C=13 M=0 Y=0 K=0", "Gray K=13"]);
+    let mut panel = Harness::new(app, with_source);
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    for (name, values) in [(lab, "L 53 a -31 b 0"), (cmyk, "C 13% M 0% Y 0% K 0%"), (gray, "K 13%")] {
+        let beside = panel.description(&name).unwrap_or_default();
+        assert!(beside.contains(values), "{name}'s row: {beside}");
+    }
 }
 
 /// The open dialog opened last, and the value of its field `name`.
@@ -735,4 +836,136 @@ fn graphic_thumbnails_decode_a_few_a_frame_and_once() {
     }
     assert!(later > 0, "the rest decode in later frames");
     assert_eq!(decoded(&mut panel), 0, "a shown thumbnail is not decoded again");
+}
+
+/// The kinds of the shapes the frame paints, in the order they are drawn.
+type Drawn = Vec<std::mem::Discriminant<Shape>>;
+
+/// What a stored gradient's chip paints (#12525): the kinds of its shapes in drawing order, and the
+/// vertices of its last mesh (the gradient, drawn over the checkerboard).
+fn chip(paint: GradientPaint) -> (Drawn, Vec<egui::epaint::Vertex>) {
+    use craft::ui::display::Picture;
+    use craft::ui::testing::Fixture;
+    fn walk(shape: &Shape, drawn: &mut Drawn, meshes: &mut Vec<egui::Mesh>) {
+        match shape {
+            Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, drawn, meshes)),
+            Shape::Mesh(mesh) => {
+                drawn.push(std::mem::discriminant(shape));
+                meshes.push(egui::Mesh::clone(mesh));
+            }
+            _ => drawn.push(std::mem::discriminant(shape)),
+        }
+    }
+    let mut fixture = Fixture::new(move |ui| {
+        let paint = paint.clone();
+        Picture::painter("", ThumbAspect::new(1, 1), move |cx, rect| Look::Gradient(&paint).paint(cx, rect)).show(ui);
+    });
+    fixture.frame(vec![]);
+    let (mut drawn, mut meshes) = (Vec::new(), Vec::new());
+    fixture.frame_shapes().iter().for_each(|s| walk(s, &mut drawn, &mut meshes));
+    let vertices = meshes.pop().filter(|mesh| !mesh.indices.is_empty()).map(|mesh| mesh.vertices).unwrap_or_default();
+    (drawn, vertices)
+}
+
+/// The middle of the box around `vertices`.
+fn middle(vertices: &[egui::epaint::Vertex]) -> Pos2 {
+    let (min, max) =
+        vertices.iter().fold((Pos2::new(f32::MAX, f32::MAX), Pos2::new(f32::MIN, f32::MIN)), |(lo, hi), v| (lo.min(v.pos), hi.max(v.pos)));
+    min + (max - min) / 2.0
+}
+
+/// A stored radial gradient's chip darkens with the distance from its middle, where its White start
+/// stop is, as the Swatches panel shows it (#12525): it was drawn as a strip from left to right,
+/// White at the left edge.
+#[test]
+fn radial_gradient_chip_spreads_from_its_center() {
+    let (_, vertices) = chip(GradientPaint::new(vectorcraft_color::Gradient { kind: vectorcraft_color::GradientKind::Radial, ..Default::default() }));
+    assert!(!vertices.is_empty(), "the chip paints a mesh with triangles");
+    let center = middle(&vertices);
+    let nearest = |to: Pos2| vertices.iter().min_by(|a, b| a.pos.distance(to).total_cmp(&b.pos.distance(to))).map(|v| v.color.r());
+    let left = vertices.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min);
+    let (mid, left_edge) = (nearest(center), nearest(pos2(left, center.y)));
+    assert!(mid > left_edge, "middle {mid:?}, middle of the left edge {left_edge:?}");
+    let out_of_order = vertices.iter().find_map(|a| {
+        vertices
+            .iter()
+            .find(|b| a.pos.distance(center) + 0.5 < b.pos.distance(center) && a.color.r().saturating_add(1) < b.color.r())
+            .map(|b| (a.pos, b.pos))
+    });
+    assert_eq!(out_of_order, None, "a nearer point is darker than a farther one");
+}
+
+/// A stored linear gradient keeps its angle on the chip: at 90 degrees its colors run from White at
+/// the bottom to Black at the top and stay the same along each row (#12525).
+#[test]
+fn linear_gradient_chip_follows_its_angle() {
+    let mut paint = GradientPaint::new(vectorcraft_color::Gradient::default());
+    paint.angle = 90.0;
+    let (_, vertices) = chip(paint);
+    assert!(!vertices.is_empty(), "the chip paints a mesh with triangles");
+    let same_row_differs = vertices.iter().any(|a| vertices.iter().any(|b| a.pos.y == b.pos.y && a.color != b.color));
+    assert!(!same_row_differs, "a row changes color");
+    let top = vertices.iter().min_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).map(|v| v.color.r());
+    let bottom = vertices.iter().max_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).map(|v| v.color.r());
+    assert!(bottom > top, "bottom {bottom:?}, top {top:?}");
+}
+
+/// A see-through stop puts the checkerboard under the chip, and an opaque gradient draws none.
+#[test]
+fn a_see_through_gradient_chip_has_the_checkerboard_under_it() {
+    let opaque = GradientPaint::new(vectorcraft_color::Gradient::default());
+    let mut clear = opaque.clone();
+    clear.gradient.stops[0].opacity = 0.5;
+    let ((opaque_drawn, opaque_mesh), (clear_drawn, clear_mesh)) = (chip(opaque), chip(clear));
+    assert!(!opaque_mesh.is_empty() && !clear_mesh.is_empty(), "both chips paint the gradient's mesh");
+    assert_eq!(clear_drawn.len(), opaque_drawn.len() + 1, "the see-through chip draws one shape more, its checkerboard");
+    let checker = clear_drawn.iter().zip(&opaque_drawn).position(|(a, b)| a != b).unwrap_or(opaque_drawn.len());
+    let gradient = clear_drawn.iter().rposition(|d| *d == std::mem::discriminant(&Shape::Mesh(Default::default())));
+    assert!(gradient.is_some_and(|g| checker < g), "checkerboard drawn at {checker}, gradient at {gradient:?}");
+    assert!(clear_mesh.iter().any(|v| v.color.a() < u8::MAX), "the see-through stop stays see-through");
+}
+
+/// The shared tile/list chip draws non-linear gradients across both dimensions.
+#[test]
+fn gradient_chips_show_the_stored_geometry() {
+    use craft::ui::contract::Show as _;
+    use craft::ui::display::Picture;
+    use craft::ui::list::ThumbAspect;
+    use craft::ui::testing::Fixture;
+    use egui::Mesh;
+    use vectorcraft_color::{Gradient, GradientKind};
+
+    fn meshes<'a>(shape: &'a Shape, found: &mut Vec<&'a Mesh>) {
+        match shape {
+            Shape::Mesh(mesh) => found.push(mesh),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| meshes(s, found)),
+            _ => {}
+        }
+    }
+
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform] {
+        let mut paint = GradientPaint::new(Gradient { kind, ..Default::default() });
+        paint.gradient.stops[0].opacity = 0.5;
+        let mut fixture = Fixture::new(move |ui| {
+            let paint = paint.clone();
+            Picture::painter("", ThumbAspect::new(1, 1), move |cx, rect| Look::Gradient(&paint).paint(cx, rect)).show(ui);
+        });
+        fixture.frame(vec![]);
+        let shapes = fixture.frame_shapes();
+        let mut found = Vec::new();
+        shapes.iter().for_each(|s| meshes(s, &mut found));
+        let mesh = found.last().expect("the gradient chip paints a mesh");
+        let vertices = &mesh.vertices;
+        assert!(vertices.iter().any(|v| v.color.a() < 255), "translucent stop remains translucent");
+        if kind == GradientKind::Linear {
+            assert!(vertices.iter().any(|a| vertices.iter().any(|b| a.pos.x != b.pos.x && a.color != b.color)));
+            assert!(!vertices.iter().any(|a| vertices.iter().any(|b| a.pos.x == b.pos.x && a.color != b.color)));
+        } else {
+            assert!(vertices.len() > 4);
+            let colors: std::collections::HashSet<_> = vertices.iter().map(|v| v.color).collect();
+            assert!(colors.len() > 1, "{kind:?} should show more than one color");
+            let rows_differ = vertices.iter().any(|a| vertices.iter().any(|b| b.pos.x == a.pos.x && b.pos.y != a.pos.y && b.color != a.color));
+            assert!(rows_differ, "{kind:?} should vary vertically");
+        }
+    }
 }

@@ -72,7 +72,7 @@ fn clicking_a_library_brush_adds_it_to_the_documents_brushes_in_one_step() {
     // List rows give the type.
     let lib = BrushLibraries::get(&app, "art-ribbons").unwrap().1;
     let rows = BrushLibraries::rows(&lib, "art-ribbons");
-    let teardrop = rows.iter().find(|r| r.name == "Teardrop").and_then(|r| r.item).expect("Teardrop is listed");
+    let (teardrop, _) = rows.iter().find(|r| r.name == "Teardrop").and_then(|r| r.item).expect("Teardrop is listed");
     assert_eq!(BrushLibraries::describe(teardrop), "Art");
     assert!(app.run("window.brushLibrary", json!({"library": "nope"})).is_err());
     app.run("window.brushLibrary", json!({"library": null})).unwrap();

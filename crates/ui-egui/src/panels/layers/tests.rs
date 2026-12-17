@@ -4,9 +4,9 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::i18n::LangExt;
 // PLAN: assumed paths for the framework and keymap types the table tests build events from.
-use craft::behavior::SelectionChange;
+use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed, SelectionChange};
 use craft::keymap::{Chord, Mods};
-use craft::layers::ui::panel::{LayerColumn, LayerSelect, LayersEvent};
+use craft::layers::ui::panel::{LayerColumn, LayerSelect, LayerToggle, LayersEvent};
 use craft::layers::ui::tree::LayerRowKey;
 use craft::layers::ui::tree::LayerTree;
 
@@ -260,6 +260,81 @@ fn delete_selection_refusals_and_a_document_change() {
     assert!(first.node(NodeId(art)).is_some(), "the first document keeps the layer");
 }
 
+/// Delete in the rows on the panel's selection: what [`LayerTree::selection`] lists, as the rows
+/// report it, answered OK when the panel asks.
+fn delete_the_selected_rows(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let rows = DocLayers::new(app, app.session.active().unwrap()).selection().layers;
+    feed(app, vec![LayersEvent::Delete(rows.into_iter().map(LayerRowKey::Layer).collect())]);
+    answer(app, ctx, true);
+}
+
+/// A plain click on a ruler guide's row, after an object row in another layer made that layer
+/// current, highlights only the guide's row, and Delete, the trash and the menu's Delete
+/// Selection each delete the guide and keep both layers and the art (#10599).
+#[test]
+fn delete_after_a_guide_row_click_deletes_the_guide_not_the_current_layer() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let first = app.session.active().unwrap().doc.layers[0].id;
+    run(&mut app, "guide.add", json!({"vertical": false, "pos": 50, "layer": first.0}));
+    let second = NodeId(run(&mut app, "layer.new", json!({"top": true}))["id"].as_u64().unwrap());
+    let rect = NodeId(run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+    run(&mut app, "select.none", json!({}));
+    let click_the_guide = |app: &mut VectorcraftApp| {
+        select_with(app, rect, Mods::NONE);
+        assert_eq!(app.session.active().unwrap().current_layer(), Some(second), "the object's row makes Layer 2 current");
+        feed(app, vec![LayersEvent::Select(LayerSelect::new(SelectionChange::Set(vec![RowId::Guide(0)]), None))]);
+        let st = app.session.active().unwrap();
+        assert_eq!(vectorcraft_engine::cmd::guide_indexes(&st.doc, &st.selection.guides), [0], "the guide is selected");
+        assert_eq!(DocLayers::new(app, st).selection().layers, [RowId::Guide(0)], "only the guide's row is highlighted");
+    };
+    let kept = |app: &VectorcraftApp, how: &str| {
+        let st = app.session.active().unwrap();
+        assert!(st.doc.ruler_guides().is_empty(), "{how} deletes the guide");
+        assert!([first, second, rect].iter().all(|id| st.doc.node(*id).is_some()), "{how} keeps both layers and the art");
+        assert!(!app.any_dialog_open(), "{how} asks nothing");
+    };
+
+    click_the_guide(&mut app);
+    delete_the_selected_rows(&mut app, &ctx);
+    kept(&app, "Delete");
+
+    for how in ["The trash", "Delete Selection"] {
+        run(&mut app, "edit.undo", json!({}));
+        click_the_guide(&mut app);
+        let (id, params) = match how {
+            "The trash" => controls::footer_pick(&DocLayers::new(&app, app.session.active().unwrap()), controls::DELETE, Mods::NONE).unwrap(),
+            _ => ("ui.layerDelete".to_string(), json!({})),
+        };
+        app.run(&id, params).unwrap();
+        answer(&mut app, &ctx, true);
+        kept(&app, how);
+    }
+}
+
+/// With a blend selected and no row highlighted, Delete in the rows deletes the blend its spine's
+/// row stands for, not the current layer, and that row alone is highlighted.
+#[test]
+fn delete_on_a_spine_row_deletes_the_blend_not_the_current_layer() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    let st = app.session.active().unwrap();
+    assert!(st.highlighted_rows().is_empty() && st.current_layer() == Some(layer));
+    assert_eq!(DocLayers::new(&app, st).selection().layers, [RowId::Spine(blend)], "only the spine's row is highlighted");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.node(layer).is_some(), "Delete keeps the current layer");
+}
+
 /// Mask editing lists only the mask's layer, and ending it lists the rows again.
 #[test]
 fn mask_editing_lists_only_the_mask() {
@@ -330,7 +405,7 @@ fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
     let doc = Arc::make_mut(&mut st.doc);
     let (first, second) = (doc.layers[0].id, doc.add_layer(Some("Guides only")));
     for l in [first, second] {
-        let g = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, artboard: None });
+        let g = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, angle: 0.0, artboard: None });
         doc.insert(Some(l), usize::MAX, g).unwrap();
     }
     let ids: Vec<NodeId> = listed_ids(&app).into_iter().map(|(id, _)| id).collect();
@@ -364,6 +439,91 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
 /// The undo steps of the active document.
 pub(super) fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
+}
+
+fn toggle_rows(app: &mut VectorcraftApp, column: LayerColumn, rows: &[NodeId], edit: EditEvent<bool>) {
+    feed(app, vec![LayersEvent::Toggle(LayerToggle::new(rows.iter().copied().map(layer_key).collect(), column, edit))]);
+}
+
+/// Read each node's own state, including the two objects inside the first layer.
+fn own_toggle_state(app: &VectorcraftApp, rows: [NodeId; 4], column: LayerColumn) -> [bool; 4] {
+    let doc = &app.session.active().unwrap().doc;
+    rows.map(|id| {
+        let node = doc.node(id).unwrap();
+        if column == LayerColumn::Visibility { node.visible } else { node.locked }
+    })
+}
+
+#[test]
+fn separately_reported_eye_and_lock_rows_stay_changed_through_release_and_one_undo() {
+    for (column, prop, on) in [(LayerColumn::Visibility, "visible", false), (LayerColumn::Lock, "locked", true)] {
+        let (mut app, layer, [a, b]) = two_rects();
+        let last = NodeId(app.run("layer.new", json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+        app.run("layer.setProps", json!({"ids": [b.0], prop: on})).unwrap();
+        let rows = [layer, a, b, last];
+        let initial = [!on, !on, on, !on];
+        let before = undo_len(&app);
+        let id = GestureId::new(1);
+        toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(!on), "Sweep".into(), None));
+        toggle_rows(&mut app, column, &[layer], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on, !on, on, !on]);
+        toggle_rows(&mut app, column, &[a, b], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on, on, on, !on]);
+        toggle_rows(&mut app, column, &[last], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on; 4]);
+        assert_eq!(undo_len(&app), before);
+        toggle_rows(&mut app, column, &[layer], EditEvent::commit(id, Mixed::Same(!on), on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on; 4]);
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(own_toggle_state(&app, rows, column), initial);
+    }
+}
+
+#[test]
+fn cancelling_a_sweep_restores_mixed_flags_and_the_next_click_only_edits_its_row() {
+    let (mut app, layer, [a, b]) = two_rects();
+    let column = LayerColumn::Visibility;
+    let last = NodeId(app.run("layer.new", json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("layer.setProps", json!({"ids": [b.0], "visible": false})).unwrap();
+    let rows = [layer, a, b, last];
+    let before = undo_len(&app);
+    let id = GestureId::new(1);
+    toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(true), "Sweep".into(), None));
+    toggle_rows(&mut app, column, &[layer, a], EditEvent::update(id, false));
+    toggle_rows(&mut app, column, &[b, last], EditEvent::update(id, false));
+    assert_eq!(own_toggle_state(&app, rows, column), [false; 4]);
+    toggle_rows(&mut app, column, &[layer, a, last], EditEvent::cancel(id, CancelReason::Escape, Some(Mixed::Same(true))));
+    toggle_rows(&mut app, column, &[b], EditEvent::cancel(id, CancelReason::Escape, Some(Mixed::Same(false))));
+    assert_eq!(own_toggle_state(&app, rows, column), [true, true, false, true]);
+    assert_eq!(undo_len(&app), before);
+    assert!(!app.session.in_interaction());
+    toggle_rows(&mut app, column, &[a], EditEvent::set(Mixed::Same(true), false, "Visibility".into(), None));
+    assert_eq!(own_toggle_state(&app, rows, column), [true, false, false, true]);
+    assert_eq!(undo_len(&app), before + 1);
+}
+
+#[test]
+fn a_sweep_release_does_not_apply_to_the_next_document() {
+    let (mut app, layer, [a, _]) = two_rects();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let other = app.session.active().unwrap().doc.layers[0].id;
+    let column = LayerColumn::Lock;
+    let id = GestureId::new(1);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let before = undo_len(&app);
+    toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(false), "Lock".into(), None));
+    toggle_rows(&mut app, column, &[layer], EditEvent::update(id, true));
+    toggle_rows(&mut app, column, &[a], EditEvent::update(id, true));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let other_before = undo_len(&app);
+    toggle_rows(&mut app, column, &[other], EditEvent::commit(id, Mixed::Same(false), true));
+    assert!(!app.session.active().unwrap().doc.node(other).unwrap().locked);
+    assert_eq!(undo_len(&app), other_before);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(layer).unwrap().locked && doc.node(a).unwrap().locked);
+    assert_eq!(undo_len(&app), before + 1);
 }
 
 /// Cmd+Alt+L pressed through the key stage opens Layer Options for a new layer on the host, as
@@ -1165,6 +1325,250 @@ fn row_menus_list_plugin_commands() {
     assert!(plugins(&app, b).is_empty(), "removed: no Plug-ins submenu");
 }
 
+/// Layer `id`'s color in the active document.
+fn layer_color_of(app: &VectorcraftApp, id: NodeId) -> vectorcraft_doc::LayerColor {
+    match app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Layer { color, .. } => color,
+        _ => panic!("{id} is not a layer"),
+    }
+}
+
+/// The preset of `LAYER_COLORS` named `name`.
+fn preset(name: &str) -> vectorcraft_doc::LayerColor {
+    let i = vectorcraft_doc::LAYER_COLORS.iter().position(|(n, _)| *n == name).unwrap();
+    vectorcraft_doc::LayerColor::Preset(u8::try_from(i).unwrap())
+}
+
+/// Right-clicks the row named `row`, opening its menu.
+fn row_menu_on(panel: &mut crate::tests::panel_harness::Panel, row: &str) {
+    panel.secondary_click_role(row, craft::ui::contract::Role::TREE_ITEM);
+}
+
+/// Right-clicks the row named `row` and picks `color` in its Label Color submenu.
+fn pick_label_color(panel: &mut crate::tests::panel_harness::Panel, row: &str, color: &str) {
+    row_menu_on(panel, row);
+    panel.click_menu_item("Label Color");
+    panel.click_role(color, craft::ui::contract::Role::MENU_ITEM_CHECK_BOX);
+}
+
+/// A layer row's Label Color submenu sets the layer's color: the label's layer color, in one undo step, shown by
+/// the row's color bar and checked in the submenu (the row's label), and the canvas draws that layer's selection
+/// in it. No Color sets the layer back to Light Blue. With two layer rows highlighted, one pick colors both in one
+/// step. An object row's menu has no Label Color submenu.
+#[test]
+fn label_color_sets_the_layer_color() {
+    use crate::tests::panel_harness::Panel;
+    use craft::theme::LabelColor;
+
+    let (mut app, layer, [a, _]) = two_rects();
+    name_row(&mut app, layer, "Art");
+    name_row(&mut app, a, "A");
+    app.run("layer.new", json!({})).unwrap();
+    let other = app.session.active().unwrap().current_layer().unwrap();
+    name_row(&mut app, other, "Other");
+    expand(&mut app, &json!({})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let info = |panel: &Panel, id: NodeId| {
+        let app = panel.app();
+        DocLayers::new(&app, app.session.active().unwrap()).info(&RowId::Node(id))
+    };
+
+    let mut panel = Panel::new(app, show);
+    let undo = undo_len(&panel.app());
+    pick_label_color(&mut panel, "Art", "Green");
+    assert_eq!(layer_color_of(&panel.app(), layer), preset("Green"));
+    assert_eq!(undo_len(&panel.app()), undo + 1, "one undo step");
+    let [r, g, b] = preset("Green").rgb();
+    let row = info(&panel, layer);
+    assert_eq!(row.color, Some(craft::ui::style::DataColor::new(Color32::from_rgb(r, g, b))), "the row's color bar");
+    assert_eq!(row.label, Some(LabelColor::Green), "the submenu checks Green");
+    panel.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    assert_eq!(panel.app().session.active().unwrap().doc.layer_color(a), [r, g, b], "the selection is drawn in Green");
+    panel.app().run("select.none", json!({})).unwrap();
+
+    pick_label_color(&mut panel, "Art", "No Color");
+    assert_eq!(layer_color_of(&panel.app(), layer), preset("Light Blue"));
+    assert_eq!(info(&panel, layer).label, None);
+
+    panel.app().run("layer.highlight", json!({"ids": [layer.0, other.0], "mode": "set"})).unwrap();
+    let undo = undo_len(&panel.app());
+    pick_label_color(&mut panel, "Other", "Red");
+    assert_eq!(layer_color_of(&panel.app(), layer), preset("Red"));
+    assert_eq!(layer_color_of(&panel.app(), other), preset("Red"));
+    assert_eq!(undo_len(&panel.app()), undo + 1, "both layers in one undo step");
+
+    panel.app().run("layer.highlight", json!({"ids": [], "mode": "set"})).unwrap();
+    row_menu_on(&mut panel, "A");
+    assert!(panel.shows("Layer Options…") || panel.shows("Options…"), "the object row's menu is open");
+    assert!(!panel.shows("Label Color"), "an object has no layer color of its own");
+}
+
+/// A label color pick (the row menu's submenu or the eye's menu) colors the layer and sublayer rows among its rows in
+/// one `layer.setProps`, leaving objects and ruler guides out; with no layer among them there is no command.
+#[test]
+fn label_color_picks_color_only_layer_rows() {
+    use craft::theme::LabelColor;
+
+    let (mut app, layer, [a, _]) = two_rects();
+    let sub = NodeId(app.run("layer.newSublayer", json!({})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let command = |rows: &[RowId], color| rows::label_color_command(&doc, rows, color);
+    let rows = [RowId::Node(a), RowId::Node(layer), RowId::Guide(0), RowId::Node(sub)];
+    assert_eq!(command(&rows, Some(LabelColor::Seafoam)), Some(("layer.setProps".into(), json!({"ids": [layer.0, sub.0], "color": "Teal"}))));
+    assert_eq!(command(&[RowId::Node(sub)], None), Some(("layer.setProps".into(), json!({"ids": [sub.0], "color": "Light Blue"}))));
+    assert_eq!(command(&[RowId::Node(a), RowId::Guide(0)], Some(LabelColor::Green)), None, "no layer row");
+}
+
+/// Locate Object in an object row's menu finds the art selected on the canvas, whichever row was right-clicked, and is
+/// off with nothing selected. A ruler guide row's entry finds the selected art as well.
+#[test]
+fn row_menu_locate_object_finds_the_canvas_selection() {
+    use crate::tests::panel_harness::Panel;
+    use craft::keymap::CommandRef;
+    use craft::layers::ui::panel::MenuTarget;
+    use craft::ui::menu::MenuRow;
+
+    let (mut app, layer, [a, b]) = two_rects();
+    name_row(&mut app, layer, "Art");
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    expand(&mut app, &json!({})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+
+    let mut panel = Panel::new(app, show);
+    row_menu_on(&mut panel, "B");
+    assert!(panel.menu_item_enabled("Locate Object"));
+    panel.click_menu_item("Locate Object");
+    assert_eq!(rows_of(&panel.app()), vec![a], "the selected object's row, not the right-clicked one");
+
+    panel.app().run("select.none", json!({})).unwrap();
+    row_menu_on(&mut panel, "B");
+    assert!(!panel.menu_item_enabled("Locate Object"), "nothing selected to locate");
+
+    // A ruler guide row's entry finds the canvas selection too, not the guide.
+    panel.app().run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    panel.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    let (command, params, enabled) = {
+        let app = panel.app();
+        let tree = DocLayers::new(&app, app.session.active().unwrap());
+        let menu = controls::row_menu(&tree, &MenuTarget::new(Some(LayerRowKey::Layer(RowId::Guide(0)))));
+        menu.iter()
+            .find_map(|r| match r {
+                MenuRow::Entry(e) if e.label().as_str() == "Locate Object" => {
+                    let c = CommandRef::parse_key(e.value().expect("a command")).expect("a command key");
+                    Some((c.id.to_string(), c.params.clone(), e.is_enabled()))
+                }
+                _ => None,
+            })
+            .expect("a guide row's menu has Locate Object")
+    };
+    assert!(enabled, "art is selected");
+    panel.app().run(&command, params).unwrap();
+    assert_eq!(rows_of(&panel.app()), vec![b], "the selected object's row, not the guide's");
+}
+
+/// Collect for Export in a row's menu makes an asset of that row's art, not the canvas selection, and shows the
+/// Asset Export panel with it selected. Picking it again adds no asset and no undo step and still shows it. An empty
+/// layer's entries are off; a layer holding only a path made into a guide has art to collect.
+#[test]
+fn row_menu_collect_for_export_shows_the_new_asset() {
+    use crate::tests::panel_harness::Panel;
+    use craft::keymap::CommandRef;
+
+    let (mut app, layer, [a, b]) = two_rects();
+    name_row(&mut app, layer, "Art");
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    expand(&mut app, &json!({})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let assets = |panel: &Panel| panel.app().session.active().unwrap().doc.assets.iter().map(|x| (x.id, x.nodes.clone())).collect::<Vec<_>>();
+    let shown = |panel: &Panel| crate::panel_docking::visible(&panel.app(), crate::panels::asset_export::ID);
+
+    let mut panel = Panel::new(app, show);
+    assert!(!shown(&panel));
+    let undo = undo_len(&panel.app());
+    row_menu_on(&mut panel, "B");
+    panel.click_menu_item("Collect for Export");
+    panel.click_menu_item("As Single Asset");
+    let made = assets(&panel);
+    assert_eq!(made.iter().map(|(_, nodes)| nodes.clone()).collect::<Vec<_>>(), vec![vec![b]], "the row's art");
+    assert_eq!(undo_len(&panel.app()), undo + 1);
+    assert!(shown(&panel), "Asset Export shows the new asset");
+    assert_eq!(crate::panels::asset_export::selected(&panel.app()), vec![made[0].0], "selected in the panel");
+
+    crate::panel_docking::hide_group(&mut panel.app(), crate::panels::asset_export::ID).unwrap();
+    assert!(!shown(&panel));
+    row_menu_on(&mut panel, "B");
+    panel.click_menu_item("Collect for Export");
+    panel.click_menu_item("As Single Asset");
+    assert_eq!(assets(&panel), made, "no second asset");
+    assert_eq!(undo_len(&panel.app()), undo + 1, "no undo step");
+    assert!(shown(&panel));
+
+    let empty = NodeId(panel.app().run("layer.new", json!({"name": "Empty"})).unwrap()["id"].as_u64().unwrap());
+    let collect_entries = |row: NodeId| {
+        let app = panel.app();
+        let tree = DocLayers::new(&app, app.session.active().unwrap());
+        let menu = controls::row_menu(&tree, &craft::layers::ui::panel::MenuTarget::new(Some(layer_key(row))));
+        let entries = menu.iter().find_map(|r| match r {
+            craft::ui::menu::MenuRow::Submenu(label, entries) if label.as_str() == tl!("Collect for Export") => Some(entries.clone()),
+            _ => None,
+        });
+        let entry = |r: &craft::ui::menu::MenuRow<String>| {
+            let craft::ui::menu::MenuRow::Entry(e) = r else { panic!("a Collect for Export submenu holds entries only") };
+            let c = CommandRef::parse_key(e.value().expect("an entry runs a command")).expect("a command key");
+            (c.id.to_string(), c.params.clone(), e.is_enabled())
+        };
+        entries.expect("a Collect for Export submenu").iter().map(entry).collect::<Vec<_>>()
+    };
+    let collect_enabled = |row| collect_entries(row).iter().map(|e| e.2).collect::<Vec<_>>();
+    assert_eq!(collect_enabled(empty), [false, false], "an empty layer has no art");
+    assert_eq!(collect_enabled(layer), [true, true]);
+    let guides = NodeId(panel.app().run("layer.new", json!({"name": "Guides"})).unwrap()["id"].as_u64().unwrap());
+    panel.app().run("shape.rectangle", json!({"x": 0, "y": 100, "width": 20, "height": 20})).unwrap();
+    panel.app().run("view.guides.make", json!({})).unwrap();
+    assert_eq!(collect_enabled(guides), [true, true], "assets.add collects a path made into a guide");
+
+    panel.app().run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    let guide = panel.app().session.active().unwrap().doc.ruler_guides()[0].id.unwrap();
+    // A ruler guide among the highlighted rows (`layer.locate {id}` of a guide highlights its node).
+    panel.app().session.active_mut().unwrap().layer_rows = vec![layer, guide];
+    let entries = collect_entries(layer);
+    assert_eq!(entries.iter().map(|e| e.2).collect::<Vec<_>>(), [true, true], "highlighted ruler guides do not block collecting art");
+    for (_, params, _) in &entries {
+        assert_eq!(params["ids"], json!([layer.0]), "highlighted ruler guides are left out");
+    }
+    let (command, params, _) = &entries[0];
+    panel.app().run(command, params.clone()).unwrap();
+
+    // The panel menu's entries follow the same rule for the highlighted rows.
+    let panel_entry = |panel: &Panel, ids: &[NodeId]| {
+        let mut states = craft::ui::runtime::commands::CommandStates::default();
+        controls::menu_states(&panel.app(), &mut states);
+        let row = CommandRef::with_params("ui.collectForExport", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "multiple": false}));
+        states.get(&row).map(craft::ui::runtime::commands::CommandState::is_enabled)
+    };
+    panel.app().session.active_mut().unwrap().layer_rows = vec![empty];
+    assert_eq!(panel_entry(&panel, &[empty]), Some(false), "an empty layer has no art");
+    panel.app().session.active_mut().unwrap().layer_rows = vec![layer, guide];
+    assert_eq!(panel_entry(&panel, &[layer]), Some(true), "the guide is left out");
+
+    panel.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    panel.app().session.active_mut().unwrap().layer_rows = vec![guide];
+    assert_eq!(panel_entry(&panel, &[]), Some(false), "a ruler guide alone does not fall back to selected art");
+    panel.app().session.active_mut().unwrap().layer_rows = vec![layer, guide];
+
+    // A refused call leaves the assets, the undo history and the panel as they were.
+    crate::panel_docking::hide_group(&mut panel.app(), crate::panels::asset_export::ID).unwrap();
+    panel.app().run("select.none", json!({})).unwrap();
+    let (before, undo) = (assets(&panel), undo_len(&panel.app()));
+    assert!(panel.app().run("ui.collectForExport", json!({"multiple": "yes"})).is_err(), "multiple must be true or false");
+    assert!(panel.app().run("ui.collectForExport", json!({})).is_err(), "nothing selected to collect");
+    assert_eq!((assets(&panel), undo_len(&panel.app())), (before, undo));
+    assert!(!shown(&panel));
+}
+
 /// Whether `a` and `b` are within float rounding of each other.
 fn near(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-6
@@ -1661,6 +2065,121 @@ fn the_order_revision_follows_what_the_display_order_reads() {
     assert_ne!(closed, left, "closing a row moves it");
     name_row(&mut app, a, "A");
     assert_ne!(order(&app), closed, "an edit moves it");
+}
+
+/// With a blend and a ruler guide both selected, Delete in the rows deletes both, not only the
+/// blend, and keeps the layer.
+#[test]
+fn delete_with_a_blend_and_a_guide_selected_deletes_both() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.ruler_guides().is_empty(), "Delete deletes the guide too");
+    assert!(doc.node(layer).is_some(), "Delete keeps the layer");
+}
+
+/// With a blend, a ruler guide and other art selected, and no row highlighted, Delete in the rows
+/// deletes the blend and the guide the rows show, and leaves the other art.
+#[test]
+fn delete_with_a_blend_and_a_guide_selected_keeps_other_selected_art() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    let rect = NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.add", json!({"ids": [blend.0]})).unwrap();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    assert!(!rows.contains(&RowId::Node(rect)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.ruler_guides().is_empty(), "Delete deletes the guide");
+    assert!(doc.node(rect).is_some(), "the rectangle the rows don't show stays");
+}
+
+/// In isolation mode, Delete Selection with a ruler guide selected and no row highlighted deletes
+/// nothing outside the isolated art: the guide and the art stay.
+#[test]
+fn delete_selection_in_isolation_mode_keeps_a_selected_guide_outside_it() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    let _ = app.run("ui.layerDelete", json!({}));
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.ruler_guides().len(), 1, "the guide outside the isolated group stays");
+    assert!([layer, group, a, b].iter().all(|id| doc.node(*id).is_some()), "nothing else is deleted");
+}
+
+/// In isolation mode, Delete in the rows with a blend in the isolated group and a ruler guide
+/// selected deletes the blend and keeps the guide.
+#[test]
+fn delete_in_isolation_mode_keeps_a_selected_guide_and_deletes_the_blend() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend in the isolated group");
+    assert_eq!(doc.ruler_guides().len(), 1, "Delete keeps the guide in isolation mode");
+}
+
+/// In isolation mode, Delete in the rows with only a ruler guide selected keeps the guide, as
+/// Delete Selection does there.
+#[test]
+fn delete_in_isolation_mode_keeps_a_selected_guide() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert_eq!(DocLayers::new(&app, app.session.active().unwrap()).selection().layers, [RowId::Guide(0)]);
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.ruler_guides().len(), 1, "the guide stays in isolation mode");
+    assert!([layer, group, a, b].iter().all(|id| doc.node(*id).is_some()), "nothing else is deleted");
 }
 
 /// The Layers panel beside the Swatches panel, for comparing their footer icons.

@@ -30,12 +30,16 @@ mod memory;
 mod meshwarp;
 mod movedstroke;
 mod objectfx;
+mod outlinetype;
 mod paintedbrush;
 mod paintedlook;
 pub(crate) mod placed_document;
 mod rasterize;
 mod setup;
+mod sourceicc;
+mod stackedmasks;
 mod strokegradient;
+mod strokeunion;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
@@ -807,7 +811,10 @@ fn outline_view_draws_paths_from_kept_geometry() {
     let mut r = Renderer::new();
     r.render(&d, 100, 100, Affine::IDENTITY, &outline);
     let member_fx = d.node(id_of(&ids, "member fx")).map(|n| n as *const Node as usize);
-    assert!(member_fx.is_some_and(|key| r.fx_geom.contains_key(&key)), "the member's live-effect geometry is kept");
+    // Outline view draws the member without its effects: from a copy kept with it, with no
+    // live-effect geometry made.
+    assert!(member_fx.is_some_and(|key| r.outline_plain.contains_key(&key)), "the member's copy without effects is kept");
+    assert!(member_fx.is_some_and(|key| !r.fx_geom.contains_key(&key)), "no live-effect geometry is made in Outline view");
     // Zoomed in 4× on part of the clip group.
     let mut r = Renderer::new();
     r.render(&d, 100, 100, Affine::scale(4.0) * Affine::translate((-40.0, -35.0)), &outline);
@@ -815,6 +822,31 @@ fn outline_view_draws_paths_from_kept_geometry() {
         let id = id_of(&ids, name);
         assert!(r.geom.values().any(|e| e.node.id == id && e.bounds.is_some() && e.path.is_none()), "{name}: culled by kept bounds");
     }
+}
+
+/// Outline view makes no copy without effects of a hidden object with effects, which it does not
+/// draw; it makes one of the same object shown.
+#[test]
+fn outline_view_makes_no_copy_of_a_hidden_object_with_effects() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut p = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    p.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true });
+    p.visible = false;
+    let id = p.id;
+    d.insert(Some(d.layers[0].id), 0, p).unwrap();
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    let kept = |d: &Document| {
+        let mut r = Renderer::new();
+        r.render(d, 100, 100, Affine::IDENTITY, &outline);
+        d.node(id).is_some_and(|n| r.outline_plain.contains_key(&(n as *const Node as usize)))
+    };
+    assert!(!kept(&d), "no copy is made of the hidden path");
+    d.node_mut(id).unwrap().visible = true;
+    assert!(kept(&d), "a copy is made of the path shown");
 }
 
 /// An Image Trace object listed in `trace_source` draws its source image on screen whatever its
@@ -1147,6 +1179,37 @@ fn node_thumbnail_applies_the_root_mask() {
     assert_eq!(img.pixel(75, 50), [255, 255, 255, 255]);
 }
 
+/// An Outline view thumbnail of a path whose Transform effect moves it 80 points right, farther
+/// than its width, is fitted to the path where Outline view draws it.
+#[test]
+fn an_outline_thumbnail_fits_a_path_moved_by_its_effects_where_it_is_drawn() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut node = rect_node(&mut d, Rect::new(10.0, 10.0, 20.0, 20.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    node.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 80}), visible: true });
+    let opts = RenderOptions { outline: true, ..Default::default() };
+    let img = Renderer::new().render_node_thumbnail_with(&d, &node, 40, None, &opts).unwrap();
+    assert!(img.pixels.chunks(4).any(|p| p[3] > 0), "the path's outline is drawn");
+}
+
+/// The same for a symbol instance whose art's Transform effect moves the art 1,000 points right:
+/// the thumbnail is fitted to the art Outline view draws, not to where the effect moves it.
+#[test]
+fn an_outline_thumbnail_fits_a_symbols_art_moved_by_its_effects_where_it_is_drawn() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = rect_node(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    art.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 1000}),
+        visible: true,
+    });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+    let opts = RenderOptions { outline: true, ..Default::default() };
+    let img = Renderer::new().render_node_thumbnail_with(&d, &instance, 40, None, &opts).unwrap();
+    let drawn = (0..img.width).filter(|&x| (0..img.height).any(|y| img.pixel(x, y)[3] > 0)).count();
+    assert!(drawn >= 30, "the art fills the thumbnail's width: {drawn} columns drawn");
+}
+
 /// #3602: a thumbnail reports the size it was drawn at, and one too small for its 1-pixel margin
 /// still draws the art.
 #[test]
@@ -1160,6 +1223,162 @@ fn node_thumbnail_reports_the_size_it_draws() {
         assert_eq!(img.width, size.max(1), "size {size}");
         assert_eq!(img.height, size.max(1), "size {size}");
         assert!(img.pixels.chunks(4).any(|p| p[3] > 0), "size {size}: the art is drawn");
+    }
+}
+
+#[test]
+fn node_thumbnail_inner_glow_skips_an_empty_fill_but_preserves_painted_outlines() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut renderer = Renderer::new();
+    let glow = Effect {
+        id: "stylize.innerGlow".into(),
+        params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "normal", "opacity": 100, "source": "edge"}),
+        visible: true,
+    };
+    let mut segment = BezPath::new();
+    segment.move_to((20.0, 15.0));
+    segment.line_to((20.000_000_1, 15.000_000_3));
+    let mut fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    fill.fill_mut().unwrap().effects.push(glow.clone());
+    let empty = Node::path(doc.alloc_id(), PathData::from_bezpath(&segment), fill.clone());
+    let thumbnail = renderer.render_node_thumbnail(&doc, &empty, 32, None).expect("the node has thumbnail bounds");
+    assert_eq!((thumbnail.width, thumbnail.height), (32, 32));
+    assert_eq!(thumbnail.pixels, vec![0; 32 * 32 * 4], "a two-point straight fill has no glow or pixels");
+
+    let mut curved = BezPath::new();
+    curved.move_to((10.0, 30.0));
+    curved.curve_to((10.0, 0.0), (50.0, 0.0), (50.0, 30.0));
+    let curved = Node::path(doc.alloc_id(), PathData::from_bezpath(&curved), fill);
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    stroked.stroke_mut().unwrap().effects.push(glow);
+    let stroked = Node::path(doc.alloc_id(), PathData::from_bezpath(&BezPath::from_svg("M10 10 L50 30").unwrap()), stroked);
+    for node in [curved, stroked] {
+        let effected = renderer.render_node_thumbnail(&doc, &node, 32, None).unwrap();
+        let mut plain = node;
+        for item in &mut plain.appearance.items {
+            item.effects_mut().clear();
+        }
+        let plain = renderer.render_node_thumbnail(&doc, &plain, 32, None).unwrap();
+        assert_ne!(effected.pixels, plain.pixels, "Inner Glow changes a filled curve or a straight stroke");
+        assert!(effected.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0 && pixel[0] > 0), "Inner Glow adds visible light pixels");
+    }
+}
+
+#[test]
+fn node_thumbnail_inner_glow_preserves_a_tiny_closed_curved_fill() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut curved = BezPath::new();
+    curved.move_to((20.0, 15.0));
+    curved.curve_to((20.0, 15.000_000_3), (20.000_000_4, 15.000_000_3), (20.000_000_4, 15.0));
+    curved.close_path();
+    let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let plain = Node::path(doc.alloc_id(), PathData::from_bezpath(&curved), fill);
+    let mut effected = plain.clone();
+    effected.appearance.fill_mut().unwrap().effects.push(Effect {
+        id: "stylize.innerGlow".into(),
+        params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "normal", "opacity": 100, "source": "edge"}),
+        visible: true,
+    });
+    let mut renderer = Renderer::new();
+    let plain = renderer.render_node_thumbnail(&doc, &plain, 32, None).expect("the curved fill has bounds");
+    assert!(plain.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), "a tiny closed curve still encloses painted area");
+    let effected = renderer.render_node_thumbnail(&doc, &effected, 32, None).expect("the curved fill has bounds");
+    assert_eq!((effected.width, effected.height), (32, 32));
+    assert_ne!(effected.pixels, plain.pixels, "Inner Glow changes a tiny curved fill");
+    assert!(effected.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0 && pixel[0] > 0), "the glow remains visible on a tiny curved fill");
+}
+
+/// Synthetic PNG pixels exercise the destination alpha independently of the filtered source.
+/// At tiny document sizes the blur needs a coarse source raster, but the thumbnail still shows
+/// transparent, translucent and opaque image pixels on its full-resolution destination grid.
+#[test]
+fn node_thumbnail_inner_glow_preserves_image_alpha_at_tiny_sizes() {
+    use vectorcraft_doc::{Effect, ImageBlob, ImageObject};
+
+    let rgba: Vec<u8> = (0..40 * 40)
+        .flat_map(|i| {
+            let alpha = match i % 40 {
+                0..20 => 0,
+                20..30 => 128,
+                _ => 255,
+            };
+            [0, 0, 0, alpha]
+        })
+        .collect();
+    let png = crate::encode::png::encode(&rgba, 40, 40, &Default::default()).unwrap();
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert("glow-alpha".into(), ImageBlob::new("image/png", png));
+    let mut renderer = Renderer::new();
+    for scale in [1.0, 1e-8] {
+        let image = ImageObject {
+            key: "glow-alpha".into(),
+            width: 40,
+            height: 40,
+            xf: Affine::translate((20.0, 15.0)) * Affine::scale(scale),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        let plain = renderer.render_node_thumbnail(&doc, &node, 32, None).unwrap();
+        let base = plain.pixels.as_chunks::<4>().0;
+        assert!(base.iter().any(|p| p[3] > 0 && p[3] < 255), "the control contains partial alpha");
+        for source in ["edge", "center"] {
+            let mut light = Vec::new();
+            for opacity in [0, 50, 100] {
+                let mut effected = node.clone();
+                effected.appearance.effects.push(Effect {
+                    id: "stylize.innerGlow".into(),
+                    params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "normal", "opacity": opacity, "source": source}),
+                    visible: true,
+                });
+                let before_pixels = OFFSCREEN_PIXELS.with(|n| n.get());
+                let glow = renderer.render_node_thumbnail(&doc, &effected, 32, None).unwrap();
+                let pixels = glow.pixels.as_chunks::<4>().0;
+                assert_eq!(pixels.len(), base.len(), "the glow preserves the thumbnail's pixel count");
+                for (before, after) in base.iter().zip(pixels) {
+                    if before[3] == 0 {
+                        assert_eq!(after, before, "{scale} {source}: no glow in transparent pixels or outside the image");
+                    } else {
+                        assert!(after[3] >= before[3], "{scale} {source}: masking the glow must not erase the base image");
+                        if before[3] < 200 {
+                            assert!(after[3] < 255, "{scale} {source}: the glow respects partial image alpha");
+                        }
+                    }
+                }
+                if opacity == 0 {
+                    assert_eq!(glow.pixels, plain.pixels, "zero opacity leaves the base image intact");
+                    let after_pixels = OFFSCREEN_PIXELS.with(|n| n.get());
+                    assert_eq!(after_pixels, before_pixels, "{scale} {source}: a zero-opacity glow needs no offscreen raster");
+                }
+                light.push(pixels.iter().map(|p| u64::from(p[0])).sum::<u64>());
+            }
+            assert!(light[0] <= light[1] && light[1] <= light[2], "{scale} {source}: opacity controls the glow's light");
+            // A huge blur of finite center alpha can fall below an 8-bit channel. The edge
+            // source still surrounds the image and lights its full-resolution visible pixels.
+            if source == "edge" || scale == 1.0 {
+                assert!(light[2] > light[1] && light[1] > light[0], "{scale} {source}: the masked glow remains visible");
+            }
+            let mut multiplied = node.clone();
+            multiplied.appearance.effects.push(Effect {
+                id: "stylize.innerGlow".into(),
+                params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "multiply", "opacity": 100, "source": source}),
+                visible: true,
+            });
+            let multiplied = renderer.render_node_thumbnail(&doc, &multiplied, 32, None).unwrap();
+            assert_eq!(multiplied.pixels.len(), plain.pixels.len(), "the blended glow preserves the thumbnail's pixel count");
+            for (before, after) in base.iter().zip(multiplied.pixels.as_chunks::<4>().0) {
+                if before[3] == 255 {
+                    assert_eq!(after, before, "{scale} {source}: Multiply blends against the opaque black image below the clip");
+                }
+            }
+        }
     }
 }
 
@@ -2227,8 +2446,8 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
 
 /// A supersampled render draws Outline view's lines one output pixel wide, as an unsupersampled
 /// one does, instead of a quarter of a pixel: the line down x = 50.5 draws darker than 64 of 255
-/// either way, and no wider than one pixel. So do the outlines of type and a dotted guide along
-/// y = 90.5.
+/// either way, and no wider than one pixel. So does a dotted guide along y = 90.5. Live type,
+/// which Outline view fills, draws its stems as wide either way.
 #[test]
 fn supersampled_outlines_stay_one_pixel_wide() {
     let _fonts = crate::tests_fontchange::fonts_steady();
@@ -2265,8 +2484,7 @@ fn supersampled_outlines_stay_one_pixel_wide() {
     assert!(guide_darkest(&draw(false)) < 64, "unsupersampled guide: {}", guide_darkest(&draw(false)));
     assert!(guide_darkest(&draw(true)) < 64, "supersampled guide: {}", guide_darkest(&draw(true)));
     // One pixel wide, not wider: across each line, the pixels darker than `dark` are one pixel. The
-    // path lies on pixel centers; the type's stems do not, and the guide's dots are 1.5 pixels
-    // wide, so their edges are softer.
+    // path lies on pixel centers; the guide's dots are 1.5 pixels wide, so their edges are softer.
     let widest = |values: Vec<u8>, dark: u8| {
         let mut runs = vec![0usize];
         for v in values {
@@ -2278,15 +2496,17 @@ fn supersampled_outlines_stay_one_pixel_wide() {
         }
         runs.into_iter().max().unwrap()
     };
+    let mut stems = Vec::new();
     for supersample in [false, true] {
         let r = draw(supersample);
         let row = |y: u32, xs: std::ops::RangeInclusive<u32>| xs.map(|x| r.pixel(x, y)[0]).collect::<Vec<_>>();
         assert_eq!(widest(row(50, 44..=56), 200), 1, "path, supersample {supersample}: {:?}", row(50, 44..=56));
         // Below the H's crossbar, across its two stems.
-        assert_eq!(widest(row(76, 56..=95), 128), 1, "type, supersample {supersample}: {:?}", row(76, 56..=95));
+        stems.push(widest(row(76, 56..=95), 128));
         let guide = (10..=90).map(|x| widest((86..=95).map(|y| r.pixel(x, y)[0]).collect(), 128)).max().unwrap();
         assert_eq!(guide, 1, "guide, supersample {supersample}");
     }
+    assert!(stems[0] > 1 && stems[0].abs_diff(stems[1]) <= 1, "type stems, unsupersampled and supersampled: {stems:?}");
 }
 
 /// #1613: a zero-length subpath (`m` then `L` to the same point, as `.ai` files write dots) is a

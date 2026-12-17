@@ -15,8 +15,9 @@ use super::{Ui, VectorcraftApp, json};
 /// The presets the Home screen offers as templates (`file.newPresets`).
 const TEMPLATES: [&str; 6] = ["Letter", "A4", "Web 1920×1080", "Phone 390×844", "Postcard", "Social Square Post 1080×1080"];
 
-/// The icons of the three `community::link_urls` links, in their order.
-const LINK_ICONS: [&str; 3] = ["globe", "external-link", "git-branch"];
+/// The id of the card after the presets, More Settings, which opens the New Document dialog (`file.newDialog`) for a
+/// custom size and units. No preset in `TEMPLATES` has this name.
+const NEW_DIALOG_CARD: &str = "file.newDialog";
 
 /// The Learn cards across a full-width column, and across a narrower one.
 const FOUR: &[ColumnWidth] = &[ColumnWidth::fill(1.0); 4];
@@ -31,18 +32,17 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
             RecentFile::new(path, name)
         })
         .collect();
-    let templates: Vec<Template> = TEMPLATES
+    let mut templates: Vec<Template> = TEMPLATES
         .iter()
         .filter_map(|name| vectorcraft_engine::cmd::newdoc::find(&app.session, name))
         .map(|s| Template::new(s.name.clone(), s.name.clone(), s.size_label()).page(s.width, s.height))
         .collect();
+    // The card shows an upright page, as Letter's does; the dialog it opens sets the size.
+    templates.push(Template::new(NEW_DIALOG_CARD, tl!("More Settings"), tl!("Custom size and units")).page(612.0, 792.0));
     let mut links = vec![];
     let discord = crate::credits::discord_url(app);
     if !discord.is_empty() {
         links.push(StartLink::url(tl!("Join our Discord"), Some(IconId::new("message-circle")), discord).primary());
-    }
-    for ((label, url), icon) in crate::community::link_urls(app).into_iter().zip(LINK_ICONS) {
-        links.push(StartLink::url(tl!(label), Some(IconId::new(icon)), url));
     }
     let mut pressed = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -102,6 +102,7 @@ fn run_action(app: &mut VectorcraftApp, action: StartAction) {
         StartAction::Open => run(app, "file.open", json!({})),
         // A failure is reported to the user there.
         StartAction::OpenRecent(path) => drop(crate::io::open_reporting(app, &path.to_string_lossy())),
+        StartAction::UseTemplate(name) if name == NEW_DIALOG_CARD => run(app, "file.newDialog", json!({})),
         StartAction::UseTemplate(name) => run(app, "file.new", json!({ "preset": name })),
         StartAction::ClearRecent => run(app, "file.clearRecent", json!({})),
         StartAction::RemoveRecent(path) => app.ui.recent_files.retain(|recent| std::path::Path::new(recent) != path),

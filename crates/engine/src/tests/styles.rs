@@ -210,6 +210,113 @@ fn redefine_updates_every_linked_object() {
 }
 
 #[test]
+fn graphic_style_commands_use_the_compound_of_a_selected_member() {
+    for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0);
+        let member = rect(&mut s, 35.0);
+        run(&mut s, "select.set", json!({"ids": [a.0, member.0]}));
+        let compound = NodeId(run(&mut s, make, json!({}))["id"].as_u64().unwrap());
+        set_fill(&mut s, compound, "#0000ff");
+        run(&mut s, "select.set", json!({"ids": [member.0]}));
+
+        run(&mut s, "graphicStyle.new", json!({"name": "Compound Look"}));
+        let original = style(&s, "Compound Look").appearance.fill_paint();
+        assert_eq!(original, fill(&s, compound));
+        assert_eq!(linked(&mut s, "Compound Look"), vec![compound.0]);
+        assert_eq!(run(&mut s, "graphicStyle.list", json!({}))["selected"], "Compound Look");
+
+        let other = rect(&mut s, 100.0);
+        run(&mut s, "graphicStyle.apply", json!({"name": "Compound Look"}));
+        run(&mut s, "select.set", json!({"ids": [member.0]}));
+        run(&mut s, "select.same.graphicStyle", json!({}));
+        assert_eq!(s.doc().unwrap().selection.objects, [compound, other], "{make}");
+        run(&mut s, "select.set", json!({"ids": [member.0]}));
+
+        set_fill(&mut s, compound, "#00ff00");
+        run(&mut s, "graphicStyle.redefine", json!({}));
+        let redefined = style(&s, "Compound Look").appearance.fill_paint();
+        assert_ne!(redefined, original);
+        assert_eq!(redefined, fill(&s, compound));
+        assert_eq!(linked(&mut s, "Compound Look"), vec![compound.0, other.0]);
+
+        run(&mut s, "graphicStyle.breakLink", json!({}));
+        assert!(s.graphic_style_of(compound).is_none());
+        assert!(s.graphic_style_of(member).is_none());
+        assert_eq!(fill(&s, compound), redefined);
+        assert!(run(&mut s, "graphicStyle.list", json!({}))["selected"].is_null());
+    }
+}
+
+#[test]
+fn graphic_style_commands_use_the_selected_group_of_the_first_selected_child() {
+    let mut s = session();
+    let child = rect(&mut s, 10.0);
+    let sibling = rect(&mut s, 100.0);
+    run(&mut s, "select.set", json!({"ids": [child.0, sibling.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [child.0, group.0]}));
+    assert_eq!(s.doc().unwrap().selection.objects, [child, group]);
+
+    run(&mut s, "graphicStyle.new", json!({"name": "Group Look"}));
+    assert_eq!(linked(&mut s, "Group Look"), vec![group.0]);
+    assert_eq!(run(&mut s, "graphicStyle.list", json!({}))["selected"], "Group Look");
+
+    run(&mut s, "graphicStyle.breakLink", json!({}));
+    assert!(s.graphic_style_of(group).is_none());
+    assert!(s.graphic_style_of(child).is_none());
+}
+
+#[test]
+fn graphic_style_commands_require_selected_objects_to_use_a_targeted_layer() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "appearance.addFill", json!({}));
+    run(&mut s, "appearance.setItem", json!({"index": 0, "color": "#0000ff"}));
+    run(&mut s, "graphicStyle.new", json!({"id": layer.0, "name": "Layer Look"}));
+    run(&mut s, "appearance.setItem", json!({"index": 0, "color": "#00ff00"}));
+
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.target, Some(layer));
+    assert!(st.selection.objects.is_empty());
+    let (before, steps) = (st.doc.clone(), st.history.undo.len());
+    for command in ["graphicStyle.new", "graphicStyle.redefine"] {
+        let error = s.execute(command, &json!({})).unwrap_err().to_string();
+        assert!(error.contains("select an object (or pass `id`)"), "{error}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc, before);
+        assert_eq!(st.history.undo.len(), steps);
+    }
+
+    let child = rect(&mut s, 10.0);
+    set_fill(&mut s, child, "#ff0000");
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    assert_eq!(s.doc().unwrap().selection.objects, [child]);
+    run(&mut s, "graphicStyle.new", json!({"name": "Selected Layer Look"}));
+    assert_eq!(style(&s, "Selected Layer Look").appearance, *node(&s, layer).appearance);
+    assert_eq!(linked(&mut s, "Selected Layer Look"), vec![layer.0]);
+}
+
+#[test]
+fn redefine_uses_the_first_selected_object_instead_of_paint_order() {
+    let mut s = session();
+    let back = rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Back"}));
+    let front = rect(&mut s, 100.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Front"}));
+    set_fill(&mut s, back, "#0000ff");
+    set_fill(&mut s, front, "#00ff00");
+    run(&mut s, "select.set", json!({"ids": [front.0, back.0]}));
+
+    let back_style = style(&s, "Back");
+    assert_eq!(s.selection_graphic_style().map(|(g, linked)| (g.name.as_str(), linked)), Some(("Front", false)));
+    assert_eq!(run(&mut s, "graphicStyle.redefine", json!({}))["name"], "Front");
+    assert_eq!(style(&s, "Front").appearance.fill_paint(), fill(&s, front));
+    assert_eq!(style(&s, "Back"), back_style);
+}
+
+#[test]
 fn redefine_leaves_unlinked_and_edited_objects_alone() {
     let mut s = session();
     let (a, b, c) = linked_three(&mut s);
@@ -393,6 +500,94 @@ fn unused_styles_and_sort_by_name() {
 }
 
 #[test]
+fn select_same_graphic_style_uses_the_targeted_layers_link() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let child = rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Child style"}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "graphicStyle.new", json!({"id": layer.0, "name": "Layer style"}));
+    let other_layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    let other = rect(&mut s, 100.0);
+    run(&mut s, "graphicStyle.apply", json!({"id": other.0, "name": "Layer style"}));
+
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "the layer's style takes precedence over its child's");
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "replay uses the layer's style");
+
+    let empty = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "graphicStyle.apply", json!({"id": empty.0, "name": "Layer style"}));
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "an empty layer supplies its own linked style");
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "replay restores the empty layer target");
+
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.execute("select.similar", &json!({"by": "fillColor"})).is_err());
+    run(&mut s, "select.similar", json!({"by": "graphicStyle"}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other]);
+    run(&mut s, "graphicStyle.breakLink", json!({"id": empty.0}));
+    run(&mut s, "select.none", json!({}));
+    let error = s.execute("select.reselect", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("the selection has no graphic style"), "{error}");
+    assert_eq!(s.doc().unwrap().selection, Default::default(), "a failed replay clears the temporary reference");
+
+    run(&mut s, "select.set", json!({"ids": [child.0]}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child]);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child], "ordinary object references still replay");
+
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "graphicStyle.breakLink", json!({"id": layer.0}));
+    let active_layer = s.doc().unwrap().active_layer;
+    assert!(s.execute("select.reselect", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().active_layer, active_layer, "temporary selection does not change layers on failure");
+    run(&mut s, "graphicStyle.apply", json!({"id": layer.0, "name": "Layer style"}));
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
+    assert!(s.execute("select.reselect", &json!({})).is_err(), "a locked layer is not targeted again");
+    assert_eq!(s.doc().unwrap().selection, Default::default());
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": false}));
+    run(&mut s, "node.move", json!({"id": child.0, "parent": other_layer.0, "index": 0}));
+    run(&mut s, "layer.delete", json!({"id": layer.0}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child], "a surviving object is used if the saved layer was deleted");
+}
+
+#[test]
+fn select_same_graphic_style_from_a_targeted_layer_uses_the_compounds_style_for_members() {
+    let mut s = session();
+    let separate = rect(&mut s, 10.0);
+    set_fill(&mut s, separate, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"name": "Red"}));
+    let member = rect(&mut s, 100.0);
+    run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
+    let sibling = rect(&mut s, 130.0);
+    set_fill(&mut s, sibling, "#0000ff");
+    run(&mut s, "graphicStyle.new", json!({"name": "Blue"}));
+    run(&mut s, "select.set", json!({"ids": [member.0, sibling.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Blue"}));
+    assert!(linked(&mut s, "Red").contains(&member.0));
+
+    let empty = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "graphicStyle.apply", json!({"id": empty.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [separate]);
+}
+
+#[test]
 fn select_same_appearance_attribute() {
     let mut s = session();
     let a = rect(&mut s, 10.0);
@@ -413,9 +608,11 @@ fn select_same_appearance_attribute() {
     run(&mut s, "select.set", json!({"ids": [a.0]}));
     run(&mut s, "select.same.appearanceAttribute", json!({"item": (1u64 << 32) + 1}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, b]);
-    // Null is the default: the shared effect.
+    // Left out, `item` is the default: the shared effect. A null is refused.
     run(&mut s, "select.set", json!({"ids": [a.0]}));
-    run(&mut s, "select.same.appearanceAttribute", json!({"item": null}));
+    assert!(s.execute("select.same.appearanceAttribute", &json!({"item": null})).is_err());
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, b]);
 }
 
@@ -521,6 +718,54 @@ fn select_same_style_and_attribute_from_a_compound_path_member() {
     run(&mut s, "object.isolate", json!({"id": c.0}));
     run(&mut s, "select.set", json!({"ids": [outer.0]}));
     assert!(s.execute("select.same.graphicStyle", &json!({})).is_err());
+    // They have no rows either: one given there is not taken from the compound path's stack.
+    let before = s.doc().unwrap().selection.clone();
+    assert!(s.execute("select.same.appearanceAttribute", &json!({"item": 0})).is_err());
+    assert_eq!(s.doc().unwrap().selection, before);
+}
+
+#[test]
+fn isolated_compound_shape_select_same_uses_the_displayed_graphic_style() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    let b = rect(&mut s, 35.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let compound = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "graphicStyle.new", json!({"name": "Compound Look"}));
+    assert_eq!(linked(&mut s, "Compound Look"), vec![compound]);
+
+    run(&mut s, "object.isolate", json!({"id": compound}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+}
+
+#[test]
+fn select_same_graphic_style_uses_the_compounds_style_from_a_selected_type_path() {
+    for own_style in [false, true] {
+        let mut s = session();
+        let text = NodeId(
+            run(&mut s, "text.create", json!({"x": 10, "y": 10, "size": 12, "area": {"width": 80, "height": 60}, "text": "Hi"}))["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        run(&mut s, "select.set", json!({"ids": [text.0]}));
+        if own_style {
+            run(&mut s, "graphicStyle.new", json!({"name": "Text Look"}));
+        }
+        let path = rect(&mut s, 35.0);
+        run(&mut s, "select.set", json!({"ids": [text.0, path.0]}));
+        let compound = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+        run(&mut s, "graphicStyle.new", json!({"name": "Compound Look"}));
+        assert_eq!(linked(&mut s, "Compound Look"), [compound]);
+        assert_eq!(node(&s, text).extras().graphic_style.is_some(), own_style);
+
+        run(&mut s, "object.isolate", json!({"id": compound}));
+        run(&mut s, "select.typePath", json!({"ids": [text.0]}));
+        assert!(s.doc().unwrap().selection.is_type_paths());
+        assert_eq!(run(&mut s, "select.same.graphicStyle", json!({})), json!({"count": 2}));
+        assert_eq!(s.doc().unwrap().selection.objects, [text, path]);
+    }
 }
 
 /// Select > Same > Graphic Style and Appearance Attribute pass over a hidden object selected first
@@ -557,4 +802,34 @@ fn document_info_lists_style_names() {
     assert_eq!(i["graphicStyleNames"].as_array().unwrap().len(), 5);
     run(&mut s, "select.set", json!({"ids": [a.0]}));
     assert_eq!(run(&mut s, "document.info", json!({"selectionOnly": true}))["graphicStyleNames"], json!(["S"]));
+}
+
+#[test]
+fn review_select_same_ignores_styles_and_attributes_overridden_by_compounds() {
+    let mut s = session();
+    let plain = rect(&mut s, 10.0);
+    set_fill(&mut s, plain, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"name": "Red"}));
+    let a = rect(&mut s, 30.0);
+    let b = rect(&mut s, 60.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let red = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
+    let hidden_red = rect(&mut s, 140.0);
+    run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
+    let sibling = rect(&mut s, 170.0);
+    run(&mut s, "select.set", json!({"ids": [hidden_red.0, sibling.0]}));
+    let other = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    set_fill(&mut s, NodeId(other), "#0000ff");
+    assert_eq!(linked(&mut s, "Red"), [plain.0, red, hidden_red.0]);
+
+    for (cmd, params) in [
+        ("select.same.graphicStyle", json!({})),
+        ("select.same.appearanceAttribute", json!({"item": 0})),
+        ("select.same.appearanceAttribute", json!({})),
+    ] {
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        run(&mut s, cmd, params);
+        assert_eq!(s.doc().unwrap().selection.objects, [plain, NodeId(red)], "{cmd}");
+    }
 }

@@ -12,6 +12,9 @@ pub type ReadFn = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
 /// is not read.
 pub type ReadHeadFn = Box<dyn Fn(&str, usize) -> Result<Vec<u8>, String>>;
 
+/// Creates a whole new file; `Ok(false)` means its name is already taken.
+pub type WriteNewFn = Arc<dyn Fn(&str, &[u8]) -> Result<bool, String> + Send + Sync>;
+
 pub type WriteFn = Box<dyn FnMut(&str, &[u8]) -> Result<(), String>>;
 
 /// A save writer that keeps typed filesystem failures, on either the UI or background thread.
@@ -55,6 +58,13 @@ pub struct Services {
     /// The system clipboard (desktop). Without it (tests, the web before its host sets one) copies
     /// stay inside the app.
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
+    /// Takes a clipboard snapshot whose data can be read on the paste worker.
+    pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
+    /// The clipboard sequence recorded by the last successful write on this host.
+    pub clipboard_written_sequence: Option<fn() -> Option<u32>>,
+    /// The system clipboard's change counter, sampled around a paste of a picture beside its address.
+    /// The counter can also move when an app supplies a format on demand.
+    pub clipboard_changes: Option<Box<dyn Fn() -> Option<u64>>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.
@@ -83,6 +93,8 @@ pub struct Services {
     pub page_inbox: Option<Inbox>,
     /// Web: trigger a browser download instead of writing a path.
     pub download: Option<DownloadFn>,
+    /// Web: saves go to a hosting page that keeps files by name.
+    pub host_bridge: bool,
     /// Files that arrived asynchronously to be placed (web: dropped on the canvas).
     pub place_inbox: Option<place::PlaceInbox>,
     /// File → Show in Folder: select a file in the system file manager (desktop).
@@ -90,6 +102,8 @@ pub struct Services {
     /// Write a file from any thread (desktop): lets Background Save and Export write off the UI
     /// thread ([`background`]). Without it they run at once.
     pub write_shared: Option<background::SharedWriteFn>,
+    /// Exclusive creation for exports: never replace a destination without consent.
+    pub write_new: Option<WriteNewFn>,
     /// Write a file from any thread with what a filler writes into it (desktop): native saves
     /// stream into the file as they are encoded instead of being held whole in memory first.
     /// Without it they are encoded, then written with `write` / `write_shared`.

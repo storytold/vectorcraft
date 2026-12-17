@@ -80,7 +80,7 @@ pub(super) fn mask_flags(xml: &roxmltree::Document) -> HashMap<String, (bool, bo
 }
 
 /// Prefix of the ids [`prepass`] gives the elements it has to find again that have none.
-pub(super) const MADE_UP_ID: &str = "vectorcraft-id-";
+pub(crate) const MADE_UP_ID: &str = "vectorcraft-id-";
 
 /// Is `id` one [`prepass`] made up (not a name)?
 pub(super) fn made_up(id: &str) -> bool {
@@ -263,12 +263,12 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
         _ => {
             let paths: Vec<(PathData, FillRule)> = clips.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
             let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-            (vectorcraft_pathops::unite_all(&refs), FillRule::NonZero)
+            (craft_pathops::unite_all(&refs), FillRule::NonZero)
         }
     };
     for (bp, r) in shapes {
         let child_data = PathData::from_bezpath(bp);
-        let inter = vectorcraft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, vectorcraft_pathops::BoolOp::Intersect);
+        let inter = craft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, craft_pathops::BoolOp::Intersect);
         if !inter.subpaths.is_empty() {
             out.push((inter.to_bezpath(), FillRule::NonZero));
         }

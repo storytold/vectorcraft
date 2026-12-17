@@ -1,6 +1,6 @@
 use super::compare::{
-    MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageView, compare, comparison_samples, difference,
-    pixels_compared,
+    MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
+    comparison_samples, pixels_compared,
 };
 use super::plan::{made_only, make_slots, plan, readable_all};
 use super::slots::{
@@ -17,8 +17,10 @@ use vectorcraft_doc::{PlacedDocument, Symbol};
 pub(super) enum Page {
     /// An EPS's page is its art's bounding box.
     Art,
-    /// A `.ai` is read on its (first and only) artboard.
+    /// A `.ai` is read on its saved artboards.
     Artboard,
+    /// An explicit PDF Crop Box allows native artboards that match the pages they preview.
+    CropBox,
     /// A `.ai` in the legacy format (PostScript, not an EPS): its page is its art's bounding box, as
     /// an EPS's is, and its artboard is the one its header gives.
     Program,
@@ -318,6 +320,25 @@ pub(super) fn build_from(
     build_weighing(structure, data, visible, page, outlined, trust, unit, &mut None, &mut ReadText::default())
 }
 
+/// Report page sizes in points and their ratio when both dimensions are proportional.
+/// `points_per_unit` converts the coordinates used for comparison back to points.
+fn page_size_mismatch(rect: Rect, page_rect: Rect, points_per_unit: f64) -> String {
+    let n = |v: f64| Unit::Points.number(v);
+    let (w, h, pw, ph) = (
+        n(rect.width() * points_per_unit),
+        n(rect.height() * points_per_unit),
+        n(page_rect.width() * points_per_unit),
+        n(page_rect.height() * points_per_unit),
+    );
+    let k = page_rect.width() / rect.width();
+    let factor = n(k.max(1.0 / k));
+    if k.is_finite() && k > 0.0 && (rect.height() * k - page_rect.height()).abs() <= 0.5 && factor != "1" {
+        let scale = if k >= 1.0 { format!("1:{factor}") } else { format!("{factor}:1") };
+        return format!("its editing data is for a {w} × {h} pt page, the file's {pw} × {ph} pt page at {scale}");
+    }
+    format!("its editing data is for a {w} × {h} pt page, not the file's {pw} × {ph} pt page")
+}
+
 /// [`build_from`]. When the layers with their live envelopes don't draw as the page, and don't with
 /// the drawn art of every live envelope put back either, `free` is set to the envelopes of type
 /// (by their place among them, as read) that opened live and that the page doesn't hold against
@@ -372,7 +393,7 @@ pub(super) fn build_weighing(
     // A page cropped to the art (see below) is in those units as well, when the art's box is and
     // the artboard isn't the page in points.
     let art = bbox.map(|[a, b, c, d]| to_doc.transform_rect_bbox(Rect::new(a, b, c, d)));
-    let scaled = page_scale(board, art, visible.filter(|_| matches!(page, Page::Artboard)), unit, canvas_scale);
+    let scaled = page_scale(board, art, visible.filter(|_| !page.of_art()), unit, canvas_scale);
     let unit = scaled.unwrap_or(unit);
     let small = visible.filter(|_| scaled.is_some()).map(|v| {
         let mut v = v.clone();
@@ -387,7 +408,7 @@ pub(super) fn build_weighing(
     if let Some(visible) = visible {
         let art_box = match page {
             Page::Art | Page::Program => bbox.map(|[a, b, c, d]| Rect::new(a, b, c, d)).ok_or("its editing data doesn't say where its art is")?,
-            Page::Artboard => artboard.ok_or("its editing data doesn't say where its artboard is")?,
+            Page::Artboard | Page::CropBox => artboard.ok_or("its editing data doesn't say where its artboard is")?,
         };
         let page_rect = visible.artboards.first().map(|a| a.rect).ok_or("it has no page")?;
         // The layers' art in the document's terms: a Large Canvas editing copy is written at 1/N
@@ -412,18 +433,7 @@ pub(super) fn build_weighing(
         }
         rect = compared_page_rect(&doc, visible, rect, page_rect, trust.then_some(page), unit, &mut warnings);
         if !fits(&rect) {
-            // Both sizes in points as the fields show them, and the editing data's page to the
-            // file's as a scale (1:10 is a tenth of its size) when its sides are in proportion and
-            // the scale doesn't round to 1:1.
-            let n = |v: f64| Unit::Points.number(v);
-            let (w, h, pw, ph) = (n(rect.width()), n(rect.height()), n(page_rect.width()), n(page_rect.height()));
-            let k = page_rect.width() / rect.width();
-            let factor = n(k.max(1.0 / k));
-            if k.is_finite() && k > 0.0 && (rect.height() * k - page_rect.height()).abs() <= 0.5 && factor != "1" {
-                let scale = if k >= 1.0 { format!("1:{factor}") } else { format!("{factor}:1") };
-                return Err(format!("its editing data is for a {w} × {h} pt page, the file's {pw} × {ph} pt page at {scale}"));
-            }
-            return Err(format!("its editing data is for a {w} × {h} pt page, not the file's {pw} × {ph} pt page"));
+            return Err(page_size_mismatch(rect, page_rect, scaled.unwrap_or(1.0)));
         }
         // The page's area in the layers' document, and the page's type moved there.
         let shift = Affine::translate(Vec2::new(rect.x0 - page_rect.x0, rect.y0 - page_rect.y0));
@@ -442,6 +452,9 @@ pub(super) fn build_weighing(
         // the type on each goes where the layers have that artboard.
         let pages: Vec<Rect> = visible.artboards.iter().map(|a| a.rect).collect();
         let boards = page_boards(&doc, visible, first, &pages);
+        if matches!(page, Page::CropBox) && pages.len() > 1 && boards.is_none() {
+            return Err("its editing data's artboards do not match the PDF crop boxes".into());
+        }
         // The first page's type goes to the first artboard only when that artboard is the page's
         // (every artboard has a page); otherwise it goes to `rect`, the art's box or the editing
         // data's artboard.
@@ -547,9 +560,10 @@ pub(super) fn build_weighing(
     let mut layers = std::mem::take(&mut doc.layers);
     let mut made = vec![];
     let mut filled = std::collections::HashMap::new();
-    fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled);
+    fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled)?;
     clip_by_type(&mut layers, &type_clips, &filled);
     doc.layers = layers;
+    assets_follow_slots(&mut doc, &filled);
     made.sort();
     let threads = threads_of(&made);
     let threaded_frames: BTreeSet<NodeId> = threads.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
@@ -577,7 +591,9 @@ pub(super) fn build_weighing(
     let bound = [&bound_text, &bound_visible];
     let ai::TypedSettled { put_back: typed, retyped, .. } =
         settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
-    // A live envelope's type is the text object it took the place of, under an id of its own.
+    // A live envelope's type is the text object it took the place of, under an id of its own: a
+    // variable bound to that text object binds the type in the envelope instead.
+    let retyped_ids: std::collections::HashMap<NodeId, NodeId> = retyped.iter().copied().collect();
     let made_ids: std::collections::HashMap<NodeId, (u32, usize)> = made.iter().map(|(story, frame, id)| (*id, (*story, *frame))).collect();
     made.extend(retyped.into_iter().filter_map(|(old, new)| made_ids.get(&old).map(|(story, frame)| (*story, *frame, new))));
     // Each live envelope of type's place among the envelopes of type, by its id.
@@ -667,7 +683,7 @@ pub(super) fn build_weighing(
         None => unmark(&mut doc.layers, true, true, &mut vec![]),
     }
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &text_looks, &mut notes);
+    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
     if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
         notes.push(ai::LINKED_PREVIEWS.to_string());
     }
@@ -687,7 +703,42 @@ pub(super) fn build_weighing(
         let own_scales = crate::import::ate::linked_own_scales(kept);
         doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
+    // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
+    // assets follow the type of the live envelopes left. Other steps take objects out (a blank
+    // point-type slot merged away, type the page doesn't draw, art the page replaces): an asset
+    // keeps what is left of its art, or goes.
+    assets_follow(&mut doc, &retyped_ids);
+    doc.prune_assets();
     Ok((doc, notes))
+}
+
+/// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its
+/// type, or the page's art for it.
+fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>) {
+    for a in &mut doc.assets {
+        if !a.nodes.iter().any(|id| filled.contains_key(id)) {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let nodes = a.nodes.iter().flat_map(|id| filled.get(id).map_or_else(|| vec![*id], |f| f.objects.clone()));
+        a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
+    }
+}
+
+/// The Asset Export assets holding a text object a live envelope's type took the place of
+/// ([`settle_warped_type`]) hold that type instead, while it is in the document: an envelope given
+/// its drawn art back holds the text object again.
+fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId, NodeId>) {
+    let live: std::collections::HashMap<NodeId, NodeId> =
+        retyped.iter().filter(|(_, new)| doc.node(**new).is_some()).map(|(old, new)| (*old, *new)).collect();
+    for a in &mut doc.assets {
+        if !a.nodes.iter().any(|id| live.contains_key(id)) {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let nodes = a.nodes.iter().map(|id| live.get(id).copied().unwrap_or(*id));
+        a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
+    }
 }
 
 /// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art included, as placed
@@ -758,23 +809,27 @@ fn to_placed_documents(
 /// Bind the objects of `doc` to the variables of its library that `bindings` binds them to, each
 /// object named by its XML id (`ids`: the object read with that id, or what `filled` made of a text
 /// object's slot: for a visibility variable every object that took the slot's place, for a text
-/// variable the one text object among them). A visibility variable binds a styled text object's
-/// group with its look (`text_looks`, by slot) in place of the type: the group is what is hidden or
-/// shown. An object is bound when it is of the variable's kind:
-/// type for a text variable, a linked image for an image variable, any object for a visibility
-/// variable. Locked and hidden objects, objects in locked or hidden layers and groups, and objects
-/// on locked artboards keep their bindings. Graph variables and
-/// variables of unknown kind bind nothing. The note counts the bindings that weren't made, with
-/// `skipped` more that the reader left out.
+/// variable the one text object among them). `redirected` sends each kind elsewhere in one case. A
+/// visibility variable binds a styled text object's group with its look (the first map, by slot) in
+/// place of the type: the group is what is hidden or shown. A text variable binds, where that
+/// hidden text object went for a live envelope's type, the type in the envelope's contents (the
+/// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
+/// as a live envelope's type ([`settle_warped_type`]). An object is bound when it is of the
+/// variable's kind: type for a text variable, a linked image for an image variable, any object for
+/// a visibility variable. Locked and hidden objects, objects in locked or hidden layers and groups,
+/// and objects on locked artboards keep their bindings. Graph variables and variables of unknown
+/// kind bind nothing. The note counts the bindings that weren't made, with `skipped` more that the
+/// reader left out.
 fn bind_variables(
     doc: &mut Document,
     bindings: &[ai::BindingRef],
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
-    text_looks: &std::collections::HashMap<NodeId, NodeId>,
+    redirected: [&std::collections::HashMap<NodeId, NodeId>; 2],
     notes: &mut Vec<String>,
 ) {
+    let [text_looks, retyped] = redirected;
     let mut skipped = skipped;
     if bindings.is_empty() {
         notes.extend(ai::bindings_note(skipped));
@@ -792,7 +847,7 @@ fn bind_variables(
             (Some(id), Some(kind)) => match filled.get(&id) {
                 Some(f) if kind == VariableKind::Visibility => f.objects.clone(),
                 Some(f) => match f.text.as_slice() {
-                    [one] => vec![*one],
+                    [one] => vec![retyped.get(one).copied().filter(|id| doc.node(*id).is_some()).unwrap_or(*one)],
                     _ => vec![],
                 },
                 None => vec![id],
@@ -844,11 +899,12 @@ fn bound_slots(
 /// `restyled`. Fails as [`resolve_text_wrap`] does when the looks give the wrap shapes too many
 /// anchors. Before that, the envelopes of type open live where they draw as their drawn art, with
 /// the type of their text slots (made type, one text object for the slot, not threaded, bound to
-/// no text variable and no visibility variable, `bound`'s second set, and no wrap object); the
-/// others keep their drawn art, with a note. Returns what the envelopes of type did: each live one's
-/// place among them (in the order they were read) and id, with what takes its place again (its
-/// hidden type, then its drawn art), and each hidden text object a live one's type took the place
-/// of, with the id of that type.
+/// no visibility variable, `bound`'s second set, and no wrap object); the others keep their drawn
+/// art, with a note. A text variable doesn't keep the drawn art: it binds the type in the live
+/// envelope ([`bind_variables`]). Returns what the envelopes of type did: each live one's place
+/// among them (in the order they were read) and id, with what takes its place again (its hidden
+/// type, then its drawn art), and each hidden text object a live one's type took the place of, with
+/// the id of that type.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
@@ -859,19 +915,22 @@ fn settle_warped_type(
     notes: &mut Vec<String>,
 ) -> Result<ai::TypedSettled, String> {
     let [bound_text, bound_visible] = bound;
-    let made = |slot| match filled.get(&slot).map(|f| f.text.as_slice()).filter(|_| !bound_text.contains(&slot)) {
+    let made_type = |slot| match filled.get(&slot).map(|f| f.text.as_slice()) {
         Some(&[one]) => Some(one),
         _ => None,
     };
+    let made = |slot| made_type(slot).filter(|_| !bound_text.contains(&slot));
     // An envelope's type: the one text object a slot became (hidden, with nothing else), named as
-    // the slot (made type is no longer weighed against the page: the envelope draws it). A variable
-    // binds the hidden text object a slot became, which the live envelope's type takes the place of
-    // with an id of its own: a slot bound to one keeps its type hidden, and the drawn art stays.
+    // the slot (made type is no longer weighed against the page: the envelope draws it). The live
+    // envelope's type takes the place of that hidden text object with an id of its own: a text
+    // variable bound to the hidden one binds the type in the envelope instead ([`bind_variables`]).
+    // A visibility variable would show and hide only the type in the envelope, not the envelope, so
+    // a slot bound to one keeps its type hidden, and the drawn art stays.
     let type_of = |doc: &Document, slot: NodeId| {
         if bound_visible.contains(&slot) {
             return None;
         }
-        let id = made(slot).filter(|id| !threaded.contains(id) && filled.get(&slot).is_some_and(|f| f.objects == [*id]))?;
+        let id = made_type(slot).filter(|id| !threaded.contains(id) && filled.get(&slot).is_some_and(|f| f.objects == [*id]))?;
         let mut text = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)) && n.extras().wrap.is_none())?.clone();
         if let Some(name) = text.name.as_deref().and_then(|n| n.strip_prefix(MADE)) {
             text.name = (!name.is_empty()).then(|| name.to_string());
@@ -1635,6 +1694,7 @@ fn settle_blank_stories(
             for (left_out, note) in [
                 (story.tabs_left_out(), crate::import::ate::TABS_LEFT_OUT),
                 (story.kinsoku_sets_left_out(), crate::import::ate::KINSOKU_SETS_LEFT_OUT),
+                (story.mojikumi_sets_left_out(), crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
             ] {
                 if left_out && !notes.iter().any(|n| n == note) {
                     notes.push(note.into());
@@ -2057,8 +2117,9 @@ fn shown_artboard(doc: &Document, visible: &Document, page: Page, page_rect: Rec
         return *only;
     }
     let mut best: Option<(usize, f64)> = None;
+    let mut comparison = None;
     for (i, a) in sized.iter().filter_map(|&i| Some((i, doc.artboards.get(i)?))) {
-        let d = difference(visible, page_rect, doc, a.rect).any;
+        let d = comparison.get_or_insert_with(|| PageComparison::new(visible, page_rect, doc)).difference(a.rect);
         if best.is_none_or(|(_, b)| d < b) {
             best = Some((i, d));
         }
@@ -2119,8 +2180,9 @@ fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect])
                 let weigh: Vec<usize> = many.iter().copied().take(MAX_BOARDS_WEIGHED.saturating_sub(weighed)).collect();
                 weighed += weigh.len();
                 let mut best: Option<(usize, f64)> = None;
+                let mut comparison = None;
                 for (j, a) in weigh.iter().filter_map(|&j| Some((j, boards.get(j)?))) {
-                    let d = difference(visible, *page, doc, a.rect).any;
+                    let d = comparison.get_or_insert_with(|| PageComparison::new(visible, *page, doc)).difference(a.rect);
                     if best.is_none_or(|(_, b)| d < b) {
                         best = Some((j, d));
                     }
@@ -2158,8 +2220,21 @@ pub(crate) fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     }
     if styles {
         for g in doc.graphic_styles.iter_mut() {
-            g.appearance.scale_strokes(k);
-            g.appearance.scale_effects(k, vectorcraft_effects::scale_effect);
+            scale_style(g, k);
+        }
+    }
+}
+
+pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64) {
+    style.appearance.scale_strokes(scale);
+    style.appearance.scale_effects(scale, vectorcraft_effects::scale_effect);
+    transform_style_patterns(style, Affine::scale(scale));
+}
+
+pub(super) fn transform_style_patterns(style: &mut vectorcraft_doc::GraphicStyle, transform: Affine) {
+    for item in &mut style.appearance.items {
+        if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint_mut() {
+            *xf = transform * *xf;
         }
     }
 }
@@ -2527,6 +2602,7 @@ mod candidate_tests {
         // third page has no weighing left and takes artboard 18.
         let shown = page_boards(&doc, &page, 0, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0, wide]));
+        assert_eq!(super::super::compare::take_reference_page_draws(), 1);
     }
 
     /// The first page of a PDF of some artboards shows an artboard that leaves one for each later
@@ -2559,6 +2635,7 @@ mod candidate_tests {
         let fits = |r: &Rect| (r.width() - 100.0).abs() <= 0.5 && (r.height() - 100.0).abs() <= 0.5;
         let first = shown_artboard(&doc, &page, Page::Artboard, pages[0], fits);
         assert_eq!(first, 0);
+        assert_eq!(super::super::compare::take_reference_page_draws(), 1);
         let shown = page_boards(&doc, &page, first, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0]));
     }
@@ -2855,7 +2932,7 @@ mod candidate_tests {
             bind("v_graph", "path"),
         ];
         let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, &Default::default(), &mut notes);
+        bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()], &mut notes);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v

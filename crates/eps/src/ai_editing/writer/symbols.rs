@@ -139,8 +139,8 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
 impl Writer<'_> {
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, is written as an instance: not on the
     /// layers of a large canvas, in a pattern's tile or in art cut to a clipping object, without a
-    /// fill or appearance changes of its own (which stain or change the art it draws; a dynamic
-    /// symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
+    /// fill, generated color or appearance changes of its own (which stain or change the art it draws;
+    /// a dynamic symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
     /// isolation, knockout or knockout shape of its own (which an instance's transparency doesn't
     /// hold), of a symbol without 9-slice guides and without pattern paint in its art (the canvas
     /// keeps an instance's pattern tiles where the document puts them, and a definition's art moves
@@ -152,7 +152,7 @@ impl Writer<'_> {
         let sym = doc.symbols.iter().find(|s| s.name == symbol);
         let dynamic = sym.is_some_and(|s| s.dynamic);
         let overrides = &n.extras().symbol_overrides;
-        let own = vectorcraft_brush::stain(n).is_some() || (!dynamic && !overrides.is_empty());
+        let own = vectorcraft_brush::stain(n).is_some() || n.extras().repeater_color.is_some() || (!dynamic && !overrides.is_empty());
         let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
         // The matrix as written (to ten decimals) must still keep the art's area.
         let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));

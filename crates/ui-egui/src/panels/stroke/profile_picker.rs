@@ -23,7 +23,7 @@ use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::{SelectFace, toggle_on_key};
 use craft::ui::primitives::ContentPainterCx;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{InBar, Label};
 use craft::ui::runtime::focus::{FocusMove, KeyUse};
 use craft::ui::runtime::memory::Remember as _;
 use craft::ui::runtime::overlay::CloseReason;
@@ -33,9 +33,10 @@ use egui::{Rect, Response, Vec2};
 
 const PROFILE_COL: ColumnKey = ColumnKey::new("profile");
 /// The narrowest the closed control and the open list get, in points: room for a built-in's thumbnail and its
-/// longest label.
+/// longest English label.
 const DROPDOWN_MIN_WIDTH: f32 = 132.0;
-/// The widest the closed control gets, in points, however long the picked profile's name.
+/// The widest a saved profile's name makes the closed control, in points, however long the name. A built-in's label
+/// widens it as far as the label needs, up to a field length.
 const CLOSED_MAX_WIDTH: f32 = 145.0;
 /// The rows Page Up and Page Down step the closed control by.
 const PAGE_ROWS: isize = 12;
@@ -279,10 +280,12 @@ impl ProfileSelect {
         (tl!("Mixed").to_owned(), None, true)
     }
 
-    fn face(&self, current: Option<&String>) -> SelectFace<'static> {
+    /// The closed control's face for the pick `current`. In a bar (`in_bar`) it shows the profile's picture alone; the
+    /// name stays the control's value, and the tooltip `profile_select` gives it names the profile.
+    fn face(&self, current: Option<&String>, in_bar: bool) -> SelectFace<'static> {
         let (text, points, placeholder) = self.display_for(current);
         let paint = self.paint;
-        let face = SelectFace::new(text).fit(true).thumb(profile_thumb_aspect(), move |cx, rect| paint(cx, rect, points.as_deref()));
+        let face = SelectFace::new(text).fit(true).thumb(profile_thumb_aspect(), move |cx, rect| paint(cx, rect, points.as_deref())).name(!in_bar);
         if placeholder { face.placeholder() } else { face }
     }
 
@@ -370,7 +373,14 @@ impl Component for ProfileSelect {
     }
 
     fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
-        let mut size = cx.face(self.face(cx.value()));
+        let in_bar = cx.env.get::<InBar>().0;
+        let mut size = cx.face(self.face(cx.value(), in_bar));
+        // A picture alone is as wide for every pick, so a bar's control takes only its own width.
+        if in_bar {
+            return size;
+        }
+        // Only a saved profile's name is capped; the built-ins below keep the room their labels need in any language.
+        size.x = size.x.min(CLOSED_MAX_WIDTH);
         let paint = self.paint;
         let aspect = profile_thumb_aspect();
         for entry in self.entries.iter().filter(|e| e.built_in) {
@@ -380,7 +390,7 @@ impl Component for ProfileSelect {
             size.x = size.x.max(measured.x);
             size.y = size.y.max(measured.y);
         }
-        Vec2::new(size.x.clamp(DROPDOWN_MIN_WIDTH, CLOSED_MAX_WIDTH), size.y)
+        Vec2::new(size.x.max(DROPDOWN_MIN_WIDTH), size.y)
     }
 
     fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
@@ -531,7 +541,7 @@ impl Component for ProfileSelect {
     }
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
-        ui.face(FACE, self.face(cx.value()));
+        ui.face(FACE, self.face(cx.value(), cx.env.get::<InBar>().0));
     }
 
     fn finish(mut self, cx: Cx<'_, Self>) -> ProfileSelectOutput {

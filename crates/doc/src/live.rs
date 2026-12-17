@@ -45,6 +45,7 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
 mod expand;
 mod mesh;
 mod warp;
@@ -58,10 +59,12 @@ pub use envelope::{
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, warp_grid,
 };
 pub use expand::{
-    Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, expand_deep, expand_deep_hooks, expand_live, expand_live_hooks, expand_live_with,
-    expanded_group, expanded_group_hooks, is_drawn_live, is_live, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, subtree_has_live,
+    DepthOutliner, Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks,
+    expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group, expanded_group_bounded, expanded_group_charged,
+    expanded_group_hooks, expanded_group_with_children, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
+    reserve_placement_work, subtree_has_live, with_generation_budget, with_placement_work,
 };
-pub(crate) use expand::{max_outset, mesh_warp_image_with};
+pub(crate) use expand::{max_outset, warp_image_pieces};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds};
@@ -889,7 +892,7 @@ mod tests {
         let big = mesh(150).quads(64);
         assert!(big.len() <= GradientMesh::MAX_QUADS && big.len() >= 22_500, "{} quads", big.len());
         // More patches than the budget has quads is malformed, as a point count that doesn't fit is.
-        let point = MeshPoint { p: Point::ZERO, color: Color::rgb(0.0, 0.0, 0.0), opacity: 1.0, handles: [Vec2::ZERO; 4] };
+        let point = MeshPoint::new(Point::ZERO, Color::rgb(0.0, 0.0, 0.0), 1.0, [Vec2::ZERO; 4]);
         let huge = GradientMesh { rows: 2000, cols: 2000, points: vec![point; 2001 * 2001] };
         assert!(!huge.is_valid());
         assert!(huge.quads(1).is_empty());
@@ -1299,11 +1302,186 @@ mod tests {
         assert_eq!(m.points[m.idx(1, 1)].color.to_hex(), "#ffffff");
     }
 
+    /// A mesh of a swatch's tint keeps the link: the highlight lightens it to a lighter tint, a new
+    /// line's points and the flat pieces take the tint between their corners, and a corner linked
+    /// to another swatch (unlike a paper white one) leaves them unlinked.
+    #[test]
+    fn a_mesh_of_a_swatch_tint_keeps_its_link() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let linked = |name: &str, tint: f32| Paint::Solid { color: ink.tinted(tint), swatch: Some(name.into()), tint };
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mesh = |n, app| GradientMesh::for_path_painted(&square, n, n, &linked("Spot", 0.4), app, 50.0).unwrap();
+        let m = mesh(2, MeshAppearance::ToCenter);
+        assert_eq!(m.points[0].paint(), linked("Spot", 0.4));
+        let centre = &m.points[m.idx(1, 1)];
+        assert_eq!(centre.swatch.as_deref(), Some("Spot"));
+        assert!((centre.tint - 0.2).abs() < 1e-6, "{}", centre.tint);
+
+        let mut m = mesh(1, MeshAppearance::Flat);
+        m.points[1].set_paint(&linked("Spot", 0.8));
+        m.points[3].set_paint(&Paint::solid(Color::WHITE));
+        let halfway = |m: &GradientMesh| match m.paint_at(0, 0, 0.5, 0.5).0 {
+            Paint::Solid { swatch, tint, .. } => (swatch, tint),
+            p => panic!("{p:?}"),
+        };
+        let (swatch, tint) = halfway(&m);
+        assert_eq!(swatch.as_deref(), Some("Spot"));
+        assert!((tint - 0.4).abs() < 1e-6, "{tint}");
+        let mut split = m.clone();
+        let i = split.add_lines_at(Point::new(50.0, 50.0), 0.0).unwrap();
+        assert_eq!(split.points[i].swatch.as_deref(), Some("Spot"));
+        assert!((split.points[i].tint - 0.4).abs() < 1e-6, "{}", split.points[i].tint);
+        for n in [1, 4] {
+            assert!(m.pieces(n).iter().all(|q| matches!(&q.paint, Paint::Solid { swatch: Some(s), .. } if s == "Spot")), "{n}");
+        }
+
+        // A Lab swatch's tints mix in Lab.
+        let lab = Color::Lab { l: 60.0, a: 40.0, b: -20.0 };
+        let mut l = mesh(1, MeshAppearance::Flat);
+        for (q, tint) in l.points.iter_mut().zip([1.0, 0.0, 0.5, 0.5]) {
+            q.set_paint(&Paint::Solid { color: lab.tinted(tint), swatch: Some("Lab".into()), tint });
+        }
+        let (color, _) = l.color_at(0, 0, 0.5, 0.5);
+        let Paint::Solid { color: mixed @ Color::Lab { l, a, b }, tint, .. } = l.paint_at(0, 0, 0.5, 0.5).0 else { panic!("mixed out of Lab") };
+        assert_eq!(color, mixed);
+        assert!((l - 80.0).abs() < 1e-3 && (a - 20.0).abs() < 1e-3 && (b + 10.0).abs() < 1e-3 && (tint - 0.5).abs() < 1e-6, "{l} {a} {b} {tint}");
+
+        m.points[2].set_paint(&linked("Other", 1.0));
+        assert_eq!(halfway(&m), (None, 1.0));
+    }
+
+    /// White ink still has a printable tint ramp, even though its preview is uniform.
+    #[test]
+    fn mesh_pieces_keep_a_white_inks_tint_ramp() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let linked = |tint| Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 0.0), swatch: Some("White ink".into()), tint };
+        let mut m = GradientMesh::for_path_painted(&square, 1, 1, &linked(0.5), MeshAppearance::Flat, 0.0).unwrap();
+        assert_eq!(m.pieces(8).len(), 1, "uniform ink can join");
+        for (p, tint) in m.points.iter_mut().zip([0.0, 1.0, 0.0, 1.0]) {
+            p.set_paint(&linked(tint));
+        }
+        let pieces = m.pieces(8);
+        let tints: Vec<_> = pieces
+            .iter()
+            .map(|p| match &p.paint {
+                Paint::Solid { swatch: Some(name), tint, .. } if name == "White ink" => *tint,
+                p => panic!("lost ink: {p:?}"),
+            })
+            .collect();
+        assert!(tints.iter().any(|t| *t < 0.2) && tints.iter().any(|t| *t > 0.8), "{tints:?}");
+        m.points.pop();
+        assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
+    }
+
+    #[test]
+    fn opaque_mesh_pieces_overlap_across_patches_without_changing_paint() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        for row in 0..=1 {
+            let i = m.idx(row, 0);
+            m.points[i].color = Color::rgb(0.0, 0.0, 1.0);
+        }
+        let plain = m.pieces(8);
+        let overlapping = m.overlapping_pieces(8);
+        assert_eq!(plain.len(), overlapping.len());
+        for (a, b) in plain.iter().zip(&overlapping) {
+            assert_eq!((a.patch, &a.paint, a.opacity), (b.patch, &b.paint, b.opacity));
+        }
+        let bounds = |p: &MeshPiece| p.pts.iter().copied().fold(Rect::from_points(p.pts[0], p.pts[0]), |r, pt| r.union_pt(pt));
+        let (first, extended) = (bounds(&plain[0]), bounds(&overlapping[0]));
+        assert!(extended.x1 > first.x1 && extended.y1 > first.y1);
+        let patch_end = plain.iter().position(|p| p.patch == (0, 1)).unwrap() - 1;
+        assert!(bounds(&overlapping[patch_end]).x1 > bounds(&plain[patch_end]).x1);
+        let mesh = m.bounds().unwrap().inflate(1e-9, 1e-9);
+        assert!(overlapping.iter().flat_map(|p| &p.pts).all(|p| mesh.contains(*p)));
+    }
+
+    /// A fold between two patches: the piece on its near side does not reach across it.
+    #[test]
+    fn an_opaque_mesh_piece_keeps_its_outline_at_a_fold() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        let (flat, flat_reach) = (m.pieces(8), m.overlapping_pieces(8));
+        assert_ne!(flat[0].pts, flat_reach[0].pts, "without a fold the first patch reaches under the second");
+        // The right side of the second patch moves left of its first, so that patch turns the other way.
+        for row in 0..=1 {
+            let i = m.idx(row, 2);
+            m.points[i].p.x -= 80.0;
+            for h in &mut m.points[i].handles {
+                h.x = -h.x;
+            }
+            let i = m.idx(row, 1);
+            for h in &mut m.points[i].handles {
+                h.x = -h.x.abs();
+            }
+        }
+        let (plain, reach) = (m.pieces(8), m.overlapping_pieces(8));
+        let first = plain.iter().position(|p| p.patch == (0, 1)).unwrap() - 1;
+        assert_eq!(plain[first].pts, reach[first].pts);
+    }
+
+    /// One quad per patch, the second crossing itself with more area on the first one's side.
+    #[test]
+    fn an_opaque_mesh_piece_does_not_reach_over_a_quad_that_crosses_itself() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        assert_ne!(m.pieces(1)[0].pts, m.overlapping_pieces(1)[0].pts);
+        let (middle, corner) = (m.points[m.idx(1, 1)].p, m.idx(1, 2));
+        m.points[corner].p.x = middle.x - 30.0;
+        assert_eq!(m.pieces(1)[0].pts, m.overlapping_pieces(1)[0].pts);
+    }
+
+    #[test]
+    fn a_see_through_mesh_point_keeps_the_plain_piece_outlines() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].opacity = 0.5;
+        let plain = m.pieces(8);
+        assert!(plain.len() > 2);
+        assert_eq!(m.overlapping_pieces(8), plain);
+    }
+
+    /// Ink-loss provenance belongs to each patch, follows geometry, and is never saved.
+    #[test]
+    fn mesh_piece_ink_sources_follow_their_patch_only_during_export() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 3, Color::cmyk(1.0, 0.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        for r in 0..=1 {
+            let i = m.idx(r, 3);
+            m.points[i].set_paint(&Paint::Solid { color: ink, swatch: Some("Ink".into()), tint: 1.0 });
+        }
+        let plain = mesh_quad_nodes(&m, 8);
+        assert!(!plain.is_empty());
+        assert!(plain.iter().all(|n| n.extras().mesh_ink_sources.is_none()));
+        let tracked = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        let uses_ink = |n: &Node| n.extras().mesh_ink_sources.as_ref().is_some_and(|s| s.iter().any(|(_, name)| name.as_deref() == Some("Ink")));
+        assert!(tracked.iter().any(uses_ink));
+        let process: Vec<_> = tracked.iter().filter(|n| n.geometric_bounds().unwrap().x1 <= 200.0).collect();
+        assert!(!process.is_empty());
+        assert!(process.iter().all(|n| n.extras().mesh_ink_sources.is_none()), "unlinked patches have no other patch's ink");
+        let mut piece = tracked.iter().find(|n| uses_ink(n)).unwrap().clone();
+        piece.transform(Affine::translate((50.0, 0.0)), false);
+        assert!(uses_ink(&piece), "geometry keeps the diagnostic source");
+        let saved = serde_json::to_value(&piece).unwrap();
+        assert!(saved.get("mesh_ink_sources").is_none(), "diagnostic sources are not written");
+        let back: Node = serde_json::from_value(saved).unwrap();
+        assert!(!uses_ink(&back), "saved art has no export diagnostics");
+        for p in &mut m.points {
+            p.tint = 0.0;
+        }
+        let zero = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        assert!(!zero.is_empty());
+        assert!(zero.iter().all(|n| n.extras().mesh_ink_sources.is_none()), "zero tint loses no ink");
+        m.points.pop();
+        assert!(crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)).is_empty(), "malformed meshes have no sources");
+    }
+
     /// Alt-clicking a point of a mesh from a file with fewer points than its rows and columns need
     /// deletes nothing (it indexed past the points, a panic).
     #[test]
     fn mesh_lines_of_a_malformed_mesh_stay() {
-        let point = |i: u32| MeshPoint { p: Point::new(f64::from(i), 0.0), color: Color::BLACK, opacity: 1.0, handles: [Vec2::ZERO; 4] };
+        let point = |i: u32| MeshPoint::new(Point::new(f64::from(i), 0.0), Color::BLACK, 1.0, [Vec2::ZERO; 4]);
         // An interior row's point and an interior column's point, each with 3 of the 6 points.
         for (rows, cols, index) in [(2, 1, 2), (1, 2, 1)] {
             let mut m = GradientMesh { rows, cols, points: (0..3).map(point).collect() };

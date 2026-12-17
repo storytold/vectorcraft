@@ -232,13 +232,7 @@ impl Decoded {
                 .map(|tp| {
                     let mut tp = within_image(tp, size);
                     if let Some(width) = tp.stroke.take() {
-                        tp.path = vectorcraft_pathops::outline_stroke(
-                            &tp.path,
-                            width,
-                            vectorcraft_pathops::Cap::Butt,
-                            vectorcraft_pathops::Join::Round,
-                            4.0,
-                        );
+                        tp.path = craft_pathops::outline_stroke(&tp.path, width, craft_pathops::Cap::Butt, craft_pathops::Join::Round, 4.0);
                     }
                     tp
                 })

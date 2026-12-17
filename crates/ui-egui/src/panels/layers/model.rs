@@ -12,13 +12,63 @@ use craft::layers::ui::panel::MenuTarget;
 use craft::layers::ui::tree::{
     LayerInfo, LayerKind, LayerPart, LayerProperties, LayerRowKey, LayerSelection, LayerTree, LayerView, SubRowGroup, SubRows,
 };
+use craft::theme::LabelColor;
 use craft::ui::contract::{Entry, PlainData, ReorderMove};
 use craft::ui::list::LabelUnderline;
 use craft::ui::style::DataColor;
-use vectorcraft_doc::Guide;
+use vectorcraft_doc::{Guide, LAYER_COLORS, LayerColor};
 use vectorcraft_engine::{DocState, OpenRows};
 
 use super::{Arc, Color32, Document, LiveShape, Node, NodeId, NodeKind, PanelOptions, Value, VectorcraftApp};
+
+/// The layer color each label color of the row menu's Label Color submenu and the eye menu sets, by its
+/// [`LAYER_COLORS`] name: the named layer color nearest the label.
+///
+/// | Label   | Layer color |
+/// |---------|-------------|
+/// | Red     | Red         |
+/// | Orange  | Orange      |
+/// | Yellow  | Yellow      |
+/// | Green   | Green       |
+/// | Seafoam | Teal        |
+/// | Blue    | Blue        |
+/// | Indigo  | Dark Blue   |
+/// | Magenta | Magenta     |
+/// | Fuchsia | Purple      |
+/// | Violet  | Violet      |
+/// | Gray    | Gray        |
+///
+/// No Color sets [`NO_LABEL_COLOR`].
+const LABEL_LAYER_COLORS: [(LabelColor, &str); 11] = [
+    (LabelColor::Red, "Red"),
+    (LabelColor::Orange, "Orange"),
+    (LabelColor::Yellow, "Yellow"),
+    (LabelColor::Green, "Green"),
+    (LabelColor::Seafoam, "Teal"),
+    (LabelColor::Blue, "Blue"),
+    (LabelColor::Indigo, "Dark Blue"),
+    (LabelColor::Magenta, "Magenta"),
+    (LabelColor::Fuchsia, "Purple"),
+    (LabelColor::Violet, "Violet"),
+    (LabelColor::Gray, "Gray"),
+];
+
+/// The layer color No Color sets: Light Blue, the color of a new document's first layer.
+const NO_LABEL_COLOR: &str = "Light Blue";
+
+/// The [`LAYER_COLORS`] name of the layer color label `label` sets ([`LABEL_LAYER_COLORS`]; `None`, No Color:
+/// [`NO_LABEL_COLOR`]).
+pub(super) fn label_layer_color(label: Option<LabelColor>) -> &'static str {
+    label.and_then(|label| LABEL_LAYER_COLORS.iter().find(|(l, _)| *l == label)).map_or(NO_LABEL_COLOR, |(_, name)| name)
+}
+
+/// The label color a layer of color `color` shows in its eye cell and checks in the Label Color submenu: the label
+/// that sets it ([`label_layer_color`]), else none.
+pub(super) fn label_of(color: LayerColor) -> Option<LabelColor> {
+    let LayerColor::Preset(i) = color else { return None };
+    let (name, _) = LAYER_COLORS.get(usize::from(i))?;
+    LABEL_LAYER_COLORS.iter().find(|(_, n)| n == name).map(|(label, _)| *label)
+}
 
 /// The name painted for a row in `lang`: a generated `<Kind>` name is translated, anything else is
 /// user data (an unnamed text object shows its text, which can look like `<Path>`; only an empty
@@ -44,7 +94,7 @@ const HORIZONTAL_GUIDE_ICON: &str = "dc-guide-horizontal";
 const VERTICAL_GUIDE_ICON: &str = "dc-guide-vertical";
 
 /// Whether Identify Objects By is XML ID.
-fn by_xml_id(app: &VectorcraftApp) -> bool {
+pub(crate) fn by_xml_id(app: &VectorcraftApp) -> bool {
     app.session.prefs.identify_objects_by == "xmlId"
 }
 
@@ -145,6 +195,90 @@ fn kind_of(n: &Node) -> LayerKind {
         NodeKind::Image(_) => LayerKind::Image,
         _ => LayerKind::Object,
     }
+}
+
+/// Whether `n` has an effect, shown or hidden, on the object itself or on one of its fills or strokes.
+fn has_effects(n: &Node) -> bool {
+    !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty())
+}
+
+/// Whether `n` is placed linked: a placed document, or an image with a link.
+fn linked(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::PlacedDocument(_) => true,
+        NodeKind::Image(im) => im.link.is_some(),
+        _ => false,
+    }
+}
+
+/// What the row of `n` shows of `n` itself, besides its thumbnail and the selection: what [`LayerRows::node_info`] and
+/// the row's cells read from it.
+#[derive(PartialEq)]
+struct RowLook {
+    name: String,
+    kind: LayerKind,
+    visible: bool,
+    locked: bool,
+    /// A layer's color, Template, Print, Preview and clipping mask.
+    layer: Option<([u8; 3], bool, bool, bool, bool)>,
+    /// Whether a ruler guide is vertical, which names its row and picks its glyph.
+    vertical_guide: Option<bool>,
+    /// Whether the object is a blend, whose rows end with its spine's.
+    blend: bool,
+    clips: bool,
+    masked: bool,
+    effects: bool,
+    linked: bool,
+    styled: bool,
+}
+
+impl RowLook {
+    fn of(n: &Node, xml_id: bool, lang: crate::i18n::Lang) -> Self {
+        let layer = match &n.kind {
+            NodeKind::Layer { color, template, printable, preview, clip, .. } => Some((color.rgb(), *template, *printable, *preview, *clip)),
+            _ => None,
+        };
+        RowLook {
+            name: listed_name(n, xml_id, lang),
+            kind: kind_of(n),
+            visible: n.visible,
+            locked: n.locked,
+            layer,
+            vertical_guide: match n.kind {
+                NodeKind::RulerGuide { vertical, .. } => Some(vertical),
+                _ => None,
+            },
+            blend: matches!(n.kind, NodeKind::Blend { .. }),
+            clips: n.clips(),
+            masked: n.extras().mask.is_some(),
+            effects: has_effects(n),
+            linked: linked(n),
+            styled: super::rows::has_styled_target(n),
+        }
+    }
+}
+
+/// Whether the Layers panel lists other rows for document `b` than for document `a`, or shows a row differently, with
+/// Identify Objects By read as `xml_id` and names in `lang`: the tree's objects in order, what [`RowLook`] reads of
+/// each, and the opacity mask being edited. Thumbnails are not compared. An object both documents hold in the same
+/// `Arc` is not read, so for a drag that moves one object only that object and the objects holding it are compared.
+pub(crate) fn rows_differ(a: &Document, b: &Document, xml_id: bool, lang: crate::i18n::Lang) -> bool {
+    a.mask_edit != b.mask_edit || children_differ(&a.layers, &b.layers, xml_id, lang)
+}
+
+/// [`rows_differ`] for the objects `a` and `b` hold.
+fn children_differ(a: &[Arc<Node>], b: &[Arc<Node>], xml_id: bool, lang: crate::i18n::Lang) -> bool {
+    a.len() != b.len()
+        || a.iter().zip(b).any(|(x, y)| {
+            !Arc::ptr_eq(x, y)
+                && (x.id != y.id
+                    || RowLook::of(x, xml_id, lang) != RowLook::of(y, xml_id, lang)
+                    || match (x.children(), y.children()) {
+                        (Some(x), Some(y)) => children_differ(x, y, xml_id, lang),
+                        (None, None) => false,
+                        _ => true,
+                    })
+        })
 }
 
 /// A row of the Layers panel.
@@ -323,6 +457,11 @@ impl LayerRows {
         &self.guides
     }
 
+    /// Whether any art is selected on the canvas.
+    pub(super) fn selects_art(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
     /// Whether object `id` is selected.
     pub(super) fn is_selected(&self, id: NodeId) -> bool {
         self.selected.contains(&id)
@@ -419,6 +558,9 @@ impl LayerRows {
         info.dimmed = !self.shown(n.id) || n.is_template();
         info.locks.all = n.locked;
         info.color = Some(self.color(n.id));
+        if let NodeKind::Layer { color, .. } = &n.kind {
+            info.label = label_of(*color);
+        }
         info.view = if n.is_template() {
             LayerView::Template
         } else if matches!(n.kind, NodeKind::Layer { preview: false, .. }) {
@@ -438,21 +580,24 @@ impl LayerRows {
             LabelUnderline::None
         };
         info.thumbnail = self.opts.thumb(n);
-        // An effect, shown or hidden, on the object itself or on one of its fills or strokes.
-        info.has_effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
-        let linked = match &n.kind {
-            NodeKind::PlacedDocument(_) => true,
-            NodeKind::Image(im) => im.link.is_some(),
-            _ => false,
-        };
-        info.smart = linked.then_some(SmartSource::Linked);
+        info.has_effects = has_effects(n);
+        info.smart = linked(n).then_some(SmartSource::Linked);
         info
     }
 
     fn guide_info(&self, i: usize) -> LayerInfo {
         let g = self.ruler.get(i);
         let vertical = g.is_some_and(|g| g.vertical);
-        let name = format!("<{}>", if vertical { tl!("Vertical Guide") } else { tl!("Horizontal Guide") });
+        let name = format!(
+            "<{}>",
+            if g.is_some_and(|g| g.slant().is_some()) {
+                tl!("Angled Guide")
+            } else if vertical {
+                tl!("Vertical Guide")
+            } else {
+                tl!("Horizontal Guide")
+            }
+        );
         let mut info = LayerInfo::new(name, LayerKind::Guide);
         let node = g.and_then(|g| g.id).and_then(|id| self.doc.node(id));
         info.visible = node.is_none_or(|n| n.visible);
@@ -515,6 +660,13 @@ impl LayerTree for LayerRows {
         false
     }
 
+    /// The Label Color submenu ends the menu of a layer or sublayer row only: objects, groups, ruler guides and
+    /// spines have no layer color of their own.
+    fn label_colors_in_menu(&self, target: &MenuTarget<RowId>) -> bool {
+        let Some(LayerRowKey::Layer(RowId::Node(id))) = &target.row else { return false };
+        target.part.is_none() && self.doc.node(*id).is_some_and(Node::is_layer)
+    }
+
     /// The display order changes only with what [`LayerRows::order_of`] hashes: a selection change keeps it.
     fn order_revision(&self) -> Option<u64> {
         Some(self.order)
@@ -553,12 +705,13 @@ impl LayerTree for LayerRows {
         }
     }
 
-    /// The highlighted rows, else the current layer's; the selected ruler guides; the spines of the
-    /// selected blends.
+    /// The highlighted rows; the selected ruler guides; the spines of the selected blends; with none
+    /// of them, the current layer's row, so Delete in the rows never takes the current layer in
+    /// place of a selected guide or blend (#10599).
     fn selection(&self) -> LayerSelection<RowId> {
         let mut rows: Vec<RowId> = self.highlighted.iter().copied().map(RowId::Node).collect();
         let current = self.current.map(RowId::Node);
-        if rows.is_empty() {
+        if rows.is_empty() && self.guides.is_empty() && self.blends.is_empty() {
             rows.extend(current);
         }
         rows.extend(self.guides.iter().map(|i| RowId::Guide(*i)));
@@ -613,5 +766,24 @@ impl LayerTree for LayerRows {
             }
             Some(_) => false,
         }
+    }
+
+    /// Only layers lie at the top level: an object or a ruler guide dropped over any part of a top
+    /// row goes into that layer. In isolation mode nothing lies beside the isolated art, so a sublayer
+    /// dropped there goes into it too. A row inside another dragged row moves with it (`layer.move`
+    /// drops it), so only the outermost rows decide.
+    fn top_level_takes(&self, rows: &[LayerRowKey<RowId>]) -> bool {
+        let node = |key: &LayerRowKey<RowId>| match key {
+            LayerRowKey::Layer(RowId::Node(id)) => Some(*id),
+            _ => None,
+        };
+        let dragged: HashSet<NodeId> = rows.iter().filter_map(node).collect();
+        let carried =
+            |id: NodeId| self.doc.ancestry(id).is_some_and(|a| a.split_last().is_some_and(|(_, above)| above.iter().any(|x| dragged.contains(x))));
+        let layer = |key: &LayerRowKey<RowId>| match node(key) {
+            Some(id) => carried(id) || self.doc.node(id).is_some_and(Node::is_layer),
+            None => false,
+        };
+        self.root.is_none() && rows.iter().all(layer)
     }
 }

@@ -293,6 +293,33 @@ fn import_asks_before_replacing_saved_presets() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Replace imports only the presets the question listed: a preset the first import added, then
+/// changed or deleted while the question was open, stays as it is.
+#[test]
+fn replace_touches_only_the_presets_the_question_lists() {
+    let (mut app, ctx) = windowed(Default::default());
+    app.run("imageTrace.presets.save", json!({"name": "Poster", "params": {"noise": 40}})).unwrap();
+    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
+    pass(&mut app, &ctx);
+    let contents = br#"{"format": "vctracepresets", "version": 1, "presets": [{"name": "Poster", "params": {"noise": 7}}, {"name": "Ink", "params": {"noise": 8}}, {"name": "Fresh", "params": {}}]}"#;
+    open_file(&mut app, contents).unwrap();
+    pass(&mut app, &ctx);
+    assert_eq!(saved_names(&app), ["Poster", "Ink", "Fresh"]);
+    // While the question is open, Ink changes and Fresh is deleted.
+    app.run("imageTrace.presets.save", json!({"name": "Ink", "params": {"noise": 50}})).unwrap();
+    app.run("imageTrace.presets.delete", json!({"name": "Fresh"})).unwrap();
+    let replace = dialog_id(REPLACE_KIND);
+    app.dialogs().unwrap().with(|h| {
+        h.set_json_field(&ctx, replace, "choice", json!("proceed")).unwrap();
+        assert!(h.confirm_by_id(&ctx, replace));
+    });
+    pass(&mut app, &ctx);
+    assert_eq!(app.session.trace_preset("Poster").unwrap().params.noise, 7, "the listed preset is replaced");
+    assert_eq!(app.session.trace_preset("Ink").unwrap().params.noise, 50, "Ink keeps the change made while the question was open");
+    assert_eq!(saved_names(&app), ["Poster", "Ink"], "Fresh stays deleted");
+    assert_eq!(selected(&app).as_deref(), Some("Poster"));
+}
+
 #[test]
 fn delayed_import_keeps_the_reopened_tracing_preset_managers_selection() {
     let (mut app, ctx) = windowed(Default::default());

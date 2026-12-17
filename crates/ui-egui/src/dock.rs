@@ -1,22 +1,90 @@
 //! Panel bodies: what the dock area ([`crate::panel_docking`]) draws inside a docked, floating or
 //! flyout panel.
 
-use craft::ui::contract::{MemoProps, MemoView, Props as _, Scroll, ShowContainer as _};
+use craft::ui::contract::{Lazy, MemoKey, MemoProps, MemoView, Props as _, Scroll, ShowContainer as _};
 use craft::ui::layout_components::Stack;
 use egui::Ui;
+
+pub(crate) mod inputs;
 
 use crate::state::DockTab;
 use crate::{VectorcraftApp, panels};
 
 /// The panels whose bodies show in a `MemoView` ([`memoized`]): a frame that changes none of what [`BodyInputs`] holds
 /// replays the body instead of running it again.
-const MEMOIZED: [&str; 8] = ["appearance", "character", "color", "gradient", "layers", "paragraph", "stroke", "swatches"];
+const MEMOIZED: [&str; 17] = [
+    "anchorInspector",
+    "appearance",
+    "assetExport",
+    "attributes",
+    "character",
+    "color",
+    "colorThemes",
+    "cssProperties",
+    "docInfo",
+    "flattenerPreview",
+    "glyphs",
+    "gradient",
+    "layers",
+    "paragraph",
+    "separations",
+    "stroke",
+    "swatches",
+];
+
+/// The memoized panels that show what objects are painted with and what new art takes, and nothing of where objects
+/// are: while the active tool drags on the canvas they run again only when [`GestureStyle`] changes, not on every move.
+const STYLE_PANELS: [&str; 7] = ["appearance", "character", "color", "gradient", "paragraph", "stroke", "swatches"];
+
+/// The memoized panels with special handling for geometry and selection during a canvas drag.
+const DRAG_MEMOIZED: [&str; 3] = ["align", "properties", "transform"];
+
+/// What a panel shows of a drag of the active tool on the canvas, which decides the moves that run its body again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragShows {
+    /// What [`GestureStyle`] reads: the panels in [`STYLE_PANELS`], and the Align panel, whose buttons follow the
+    /// selection and the artboards.
+    Style,
+    /// The Layers panel's rows and the selection they mark ([`GestureRows`]), and not the paint [`GestureStyle`] reads.
+    Rows,
+    /// What [`GestureStyle`] reads and where the selection is ([`GestureGeometry`]): the Transform and Properties
+    /// panels, whose fields show the selection's position and size while a drag moves it.
+    Geometry,
+}
+
+impl DragShows {
+    /// What panel `id` shows of a drag; `None` for a panel that runs on every move.
+    fn of(id: &str) -> Option<Self> {
+        match id {
+            "layers" => Some(DragShows::Rows),
+            "properties" | "transform" => Some(DragShows::Geometry),
+            "align" => Some(DragShows::Style),
+            _ if STYLE_PANELS.contains(&id) => Some(DragShows::Style),
+            _ => None,
+        }
+    }
+
+    /// When this panel runs again in this pass: the Layers panel on a new generation of [`GestureRows`], every other
+    /// panel on a new generation of [`GestureStyle`]. The Transform and Properties panels also run in every pass in which
+    /// [`GestureGeometry`] changed, which a drag that moves the selection does on each move, so their containers measure
+    /// as in a body shown directly.
+    fn live(self, app: &VectorcraftApp, ctx: &egui::Context) -> Live {
+        match self {
+            DragShows::Style => Live::Drag(GestureStyle::generation(app, ctx).0, 0),
+            DragShows::Rows => Live::Drag(0, GestureRows::generation(app, ctx).0),
+            DragShows::Geometry => match GestureGeometry::generation(app, ctx) {
+                (_, true) => Live::EveryPass,
+                (geometry, false) => Live::Drag(GestureStyle::generation(app, ctx).0, geometry),
+            },
+        }
+    }
+}
 
 /// Panel `id`'s contents in the room its group gives it; content taller than the group scrolls in
 /// the group's body.
 pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     match DockTab::from_id(id) {
-        Some(DockTab::Properties) => panels::properties::show(app, ui),
+        Some(DockTab::Properties) => memoized(app, ui, id, properties_body),
         Some(DockTab::Layers) => memoized(app, ui, id, layers_body),
         Some(DockTab::Libraries) => panels::libraries(app, ui),
         None if matches!(
@@ -32,6 +100,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "paragraph"
                 | "pathfinder"
                 | "patternOptions"
+                | "repeater"
                 | "stroke"
                 | "tabs"
                 | "transform"
@@ -40,7 +109,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         {
             // These panels lay out forms. Collection panels own their scrolling viewport
             // and reserve their own footer outside it.
-            let scroll = if empty_state_only(app, id) { Scroll::vertical().overlay().at_rest() } else { Scroll::vertical() };
+            let scroll = if empty_state_only(app, ui.ctx(), id) { Scroll::vertical().overlay().at_rest() } else { Scroll::vertical() };
             Stack::new().id_salt(id).fill().scroll(scroll).show(ui, |ui, _| memoized(app, ui, id, icon_panel_body));
         }
         None => memoized(app, ui, id, icon_panel_body),
@@ -52,12 +121,32 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
 /// message that wraps onto one more line there kept a bar it did not need. This case is temporary: the craft-libs pin
 /// bump that includes craft-libs#4898, which fixes the measuring run, removes it and the two `shows_only_empty_state`
 /// helpers.
-fn empty_state_only(app: &VectorcraftApp, id: &str) -> bool {
-    match id {
+fn empty_state_only(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> bool {
+    if !matches!(id, "character" | "paragraph") {
+        return false;
+    }
+    type EmptyGate = (Option<(u64, u64, u64)>, Option<u64>, u64, &'static str, bool, bool);
+    let gate: EmptyGate = (
+        app.session.active().map(|st| (st.uid, st.reverts, st.revision)),
+        inputs::selection(app, ctx),
+        inputs::text_context(app, ctx),
+        app.session.tool_id(),
+        app.session.tool_wants_text(),
+        app.ui.snap_to_glyph_options,
+    );
+    let cache = egui::Id::unique(("dock-empty-state", id, ctx.viewport_id()));
+    if let Some((previous, empty)) = ctx.data(|data| data.get_temp::<(EmptyGate, bool)>(cache))
+        && previous == gate
+    {
+        return empty;
+    }
+    let empty = match id {
         "character" => panels::character::shows_only_empty_state(app),
         "paragraph" => panels::paragraph::shows_only_empty_state(app),
         _ => false,
-    }
+    };
+    ctx.data_mut(|data| data.insert_temp(cache, (gate, empty)));
+    empty
 }
 
 /// The Layers panel's body.
@@ -67,26 +156,69 @@ fn layers_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
     panels::layers::show(p.app, ui);
 }
 
+/// The Properties panel's body.
+fn properties_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::count_run();
+    panels::properties::show(p.app, ui);
+}
+
 /// An icon panel's body.
 fn icon_panel_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
+    if p.id == "docInfo" {
+        // The report resolves font metadata as it is built. Its document cache has no font key.
+        let id = egui::Id::unique("document-info-fonts");
+        let fonts = vectorcraft_text::layout_inputs();
+        let previous = ui.data_mut(|data| {
+            let previous = data.get_temp::<u64>(id);
+            data.insert_temp(id, fonts);
+            previous
+        });
+        if previous != Some(fonts) {
+            p.app.canvas.doc_info = None;
+        }
+    }
     panels::show_icon_panel(p.app, ui, p.id);
 }
 
-/// Shows panel `id`'s `body`: in a `MemoView` keyed on [`BodyInputs`] for a panel in [`MEMOIZED`], directly for any
-/// other. What the body picks it carries out on the app in the run that picks it: a view runs in every pass the pointer
-/// or the focus engages it.
+/// Shows panel `id`'s `body`: in a `MemoView` keyed on [`BodyInputs`] for a panel in [`MEMOIZED`] or
+/// [`DRAG_MEMOIZED`], without recording for moving Properties geometry, and directly for other panels. The body
+/// applies its picks in the pass it receives them, and a memoized view runs in every pass the pointer or the focus engages it.
 fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyProps<'_>, &mut Ui)) {
+    let listed = MEMOIZED.contains(&id) || DRAG_MEMOIZED.contains(&id);
     #[cfg(test)]
-    let memoized = MEMOIZED.contains(&id) && !tests::shown_directly();
+    let memoized = listed && !tests::shown_directly();
     #[cfg(not(test))]
-    let memoized = MEMOIZED.contains(&id);
-    let inputs = memoized.then(|| BodyInputs::of(app, ui.ctx(), id));
+    let memoized = listed;
+    // A moving Properties panel must draw live geometry. Avoid recording a body it cannot replay in this pass.
+    // Once the geometry stops, its changed generation keys the next recorded body.
+    let properties_moving = memoized
+        && id == "properties"
+        && app.session.interaction_joined_by_tool()
+        && !app.session.tool_waiting()
+        && GestureGeometry::generation(app, ui.ctx()).1;
+    if memoized && !properties_moving && id == "properties" {
+        panels::properties::prepare_memo(app);
+    }
+    let inputs = (memoized && !properties_moving).then(|| BodyInputs::of(app, ui.ctx(), id));
     let mut props = BodyProps { app, id, inputs };
+    if properties_moving {
+        // Properties owns its scroll view. Use the MemoView's child scope to preserve field IDs and scroll state.
+        let _ = Lazy::new(("panel-body", id), 0.0).show(ui, |ui| body(&mut props, ui));
+        return;
+    }
     if !memoized {
         body(&mut props, ui);
         return;
+    }
+    #[cfg(test)]
+    if id == "properties"
+        && props.app.session.interaction_joined_by_tool()
+        && props.inputs.as_ref().is_some_and(|inputs| inputs.live == Live::EveryPass)
+    {
+        tests::count_live_properties_capture();
     }
     let _ = MemoView::new(("panel-body", id), props, body).shown_out_of_view().show(ui);
 }
@@ -102,45 +234,51 @@ struct BodyProps<'a> {
     inputs: Option<BodyInputs>,
 }
 
-/// What can change a panel body from outside it: the active document's edits, selection and view (its revision), the
-/// documents open, every command run (panel menus, shortcuts, other panels and dialogs, and the commands a tool runs on
-/// the session), a gesture's previews, the active tool and its
-/// options (the Type tool's text selection), the fill or stroke in front, a font preview, the fonts and plug-ins
-/// installed, the interface language, and panel settings shared with dialogs and popovers.
+/// Options shared with the Stroke popover, including the last disabled dash pattern.
+#[derive(MemoProps)]
+struct StrokeOptions {
+    hide_options: bool,
+    scale_linked: bool,
+    dash_last: Option<(Vec<f64>, bool)>,
+}
+
+/// What a dock body reads, including panel state that can change between commands.
 #[derive(MemoProps)]
 struct BodyInputs {
-    /// The active document's uid and revision.
-    document: Option<(u64, u64)>,
-    /// How many documents are open.
-    documents: usize,
-    /// How many commands the app has run.
-    commands: u64,
-    /// How many commands the session journaled, and how many times it rewrote its journal: a tool runs its commands
-    /// on the session without the app (the Gradient tool's click on a stop).
-    journal: (usize, u64),
+    /// The document's identity and revision. A tool drag uses its baseline revision for the panels
+    /// that follow its [`DragShows`] readings.
+    document: Option<(u64, u64, u64)>,
+    /// The selected artwork, anchors, segments and key object.
+    selection: Option<u64>,
+    /// Inputs sampled at the panel's turn, independently of the document revision.
+    panel: u64,
+    editing: Option<u64>,
+    cms: u64,
     /// The active tool.
     tool: &'static str,
-    /// The active tool's options, as JSON.
-    tool_options: String,
+    /// A shared fingerprint of the active tool's actual options.
+    tool_options: u64,
     /// Whether the fill is in front of the stroke.
     fill_active: bool,
     /// The options replaced by the Layers Panel Options dialog's OK callback.
     #[memo_props(hash = "the Layers panel's saved display options")]
-    layers_options: panels::layers::PanelOptions,
+    layers_options: Option<panels::layers::PanelOptions>,
     /// The Color panel's settings, also edited by the paint chip's Color Mixer popover.
-    color_options: craft::color_ui::ui::ColorPanelState,
+    color_options: Option<craft::color_ui::ui::ColorPanelState>,
     /// Options shared with the Stroke popover, including the last disabled dash pattern.
-    stroke_options: (bool, bool, Option<(Vec<f64>, bool)>),
+    stroke_options: Option<StrokeOptions>,
     /// The browser state shared with a paint chip's Swatches popover. `None` for every panel but Swatches: no other
     /// body reads it.
     swatches: Option<panels::swatches::BodyInputs>,
     /// Whether the Swatches footer's library button is pressed. `None` for every panel but Swatches.
     swatch_libraries_open: Option<bool>,
-    /// Whether a font preview shows in the document.
-    font_preview: bool,
-    /// While a gesture previews its edit (a scrubbed field, a drag on the canvas) or a tool computes its edit, the
-    /// pass: a preview can change what new art takes without a command, so the bodies run in every pass until it ends.
-    live: Option<u64>,
+    /// Which font preview owns the current document edit.
+    font_preview: Option<u64>,
+    /// While a gesture previews its edit (a scrubbed field, a drag on the canvas) or a tool computes its edit,
+    /// [`Live::EveryPass`]: a preview can change what new art takes without a command, so the bodies run in every pass
+    /// until it ends. For a panel with a [`DragShows`] while the active tool drags on the canvas, what
+    /// [`DragShows::live`] gives instead.
+    live: Live,
     /// The fonts and hyphenation exceptions ([`vectorcraft_text::layout_inputs`]).
     fonts: u64,
     /// The plug-ins installed.
@@ -153,25 +291,366 @@ impl BodyInputs {
     /// The inputs of panel `id`'s body.
     fn of(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> Self {
         let swatches = id == "swatches";
-        let live = app.session.active().is_some_and(|d| d.interaction.is_some()) || app.session.tool_waiting();
+        let waiting = app.session.tool_waiting();
+        let in_interaction = app.session.in_interaction();
+        // Each preview moves the document's revision, so a tool's drag keys these panels on the revision it began from.
+        let shows = DragShows::of(id).filter(|_| in_interaction && !waiting && app.session.interaction_joined_by_tool());
+        let tool_drag = shows.is_some();
+        let live = if inputs::pending(app, ctx, id) {
+            Live::EveryPass
+        } else if let Some(shows) = shows {
+            shows.live(app, ctx)
+        } else if in_interaction || waiting || (DRAG_MEMOIZED.contains(&id) && app.session.active().is_some_and(|st| st.undo_group.is_some())) {
+            Live::EveryPass
+        } else {
+            Live::Idle
+        };
+        let document = app.session.active().map(|d| match &d.interaction {
+            Some(it) if tool_drag => (d.uid, d.reverts, it.revision),
+            _ => (d.uid, d.reverts, d.revision),
+        });
         BodyInputs {
-            live: live.then(|| ctx.cumulative_pass_nr()),
-            document: app.session.active().map(|d| (d.uid, d.revision)),
-            documents: app.session.documents().len(),
-            commands: app.run_count,
-            journal: (app.session.journal.len(), app.session.journal.rewrites()),
+            live,
+            document,
+            selection: inputs::selection(app, ctx),
+            panel: inputs::panel(app, ctx, id),
+            editing: (STYLE_PANELS.contains(&id) || DRAG_MEMOIZED.contains(&id) || matches!(id, "colorThemes" | "glyphs"))
+                .then(|| inputs::generation(ctx, "dock-editing", inputs::editing(app, ctx))),
+            cms: panels::color_key(),
             tool: app.session.tool_id(),
-            tool_options: app.session.tool_options().to_string(),
+            tool_options: inputs::tool_options(app, ctx),
             fill_active: app.session.fill_active,
-            layers_options: app.ui.layers_panel.clone(),
-            color_options: app.ui.color_panel,
-            stroke_options: (app.ui.stroke_panel.hide_options, app.ui.stroke_panel.scale_linked, app.ui.stroke_panel.dash_last.clone()),
+            layers_options: (id == "layers").then(|| app.ui.layers_panel.clone()),
+            color_options: matches!(id, "color" | "gradient").then_some(app.ui.color_panel),
+            stroke_options: matches!(id, "stroke" | "properties").then(|| {
+                let stroke = &app.ui.stroke_panel;
+                StrokeOptions { hide_options: stroke.hide_options, scale_linked: stroke.scale_linked, dash_last: stroke.dash_last.clone() }
+            }),
             swatches: swatches.then(|| panels::swatches::BodyInputs::of(app)),
             swatch_libraries_open: swatches.then(|| panels::library_panel::any_open::<panels::swatches::SwatchLibraries>(&app.ui)),
-            font_preview: app.font_preview_owner.is_some(),
+            font_preview: crate::font_menu::owns_preview(app).then(|| app.session.preview_count()),
             fonts: vectorcraft_text::layout_inputs(),
             plugins: vectorcraft_plugins::registry::revision(),
             lang: crate::i18n::current(),
+        }
+    }
+}
+
+/// When a panel body runs again besides its other [`BodyInputs`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Live {
+    /// Only when another input changes.
+    Idle,
+    /// In every pass. The key takes the pass number and is marked as changing in every pass, so the containers in the
+    /// body measure as they do in a body shown directly instead of measuring afresh in each pass.
+    EveryPass,
+    /// When one of the generations of what the panel shows of a drag of the active tool changes ([`DragShows::live`]).
+    Drag(u64, u64),
+}
+
+impl MemoProps for Live {
+    fn key(&self, key: &mut MemoKey) {
+        match *self {
+            Live::Idle => key.feed_hash(&0u8),
+            Live::EveryPass => key.changes_every_pass(),
+            Live::Drag(style, shown) => key.feed_hash(&(2u8, style, shown)),
+        }
+    }
+}
+
+/// One reading of what a drag can change, kept with its pass, document revision and a generation
+/// that moves when the reading changes. Later bodies can share the reading while the document holds still.
+/// Each viewport keeps its own reading: viewports count their passes separately, so a pass in a floating window can
+/// have the number of a pass in the main window.
+struct Kept<T> {
+    pass: u64,
+    document: Option<(u64, u64)>,
+    generation: u64,
+    moved: bool,
+    seen: Option<std::sync::Arc<T>>,
+}
+
+impl<T> Clone for Kept<T> {
+    fn clone(&self) -> Self {
+        Kept { pass: self.pass, document: self.document, generation: self.generation, moved: self.moved, seen: self.seen.clone() }
+    }
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Kept { pass: 0, document: None, generation: 0, moved: false, seen: None }
+    }
+}
+
+impl<T: Send + Sync + 'static> Kept<T> {
+    /// The generation of the reading kept under `salt` for this pass's viewport, and whether this pass moved it: `read`
+    /// runs once per pass of each viewport while its document revision holds. A reading that `differs` from that
+    /// viewport's last one, or a missing one, moves the generation.
+    fn generation(
+        ctx: &egui::Context,
+        salt: &'static str,
+        document: Option<(u64, u64)>,
+        read: impl FnOnce() -> Option<T>,
+        differs: impl FnOnce(&T, &T) -> bool,
+    ) -> (u64, bool) {
+        let id = egui::Id::unique(("dock-gesture", salt, ctx.viewport_id()));
+        let pass = ctx.cumulative_pass_nr();
+        let mut kept = ctx.data_mut(|d| d.get_temp::<Kept<T>>(id)).unwrap_or_default();
+        if kept.seen.is_some() && kept.pass == pass && kept.document == document {
+            return (kept.generation, kept.moved);
+        }
+        let seen = read();
+        kept.moved = match (kept.seen.as_deref(), seen.as_ref()) {
+            (Some(last), Some(now)) => differs(last, now),
+            _ => true,
+        };
+        if kept.moved {
+            kept.generation += 1;
+        }
+        kept.pass = pass;
+        kept.document = document;
+        kept.seen = seen.map(std::sync::Arc::new);
+        let generation = (kept.generation, kept.moved);
+        ctx.data_mut(|d| d.insert_temp(id, kept));
+        generation
+    }
+}
+
+/// A command or preview can change the active drawing between two bodies in one pass.
+fn gesture_revision(app: &VectorcraftApp) -> Option<(u64, u64)> {
+    app.session.active().map(|st| (st.uid, st.revision))
+}
+
+/// What a drag of the active tool can change that the panels with [`DragShows::Style`] show: the active document, its
+/// selection and artboard count, the appearance, opacity, blend mode and type of each selected object and of the
+/// objects inside it, the units lengths show in, and the paint new art takes.
+struct GestureStyle;
+
+/// One pass's [`GestureStyle`].
+#[derive(Clone, PartialEq)]
+struct StyleSeen {
+    document: u64,
+    selection: vectorcraft_doc::Selection,
+    artboards: usize,
+    objects: Vec<Option<ObjectStyle>>,
+    target: Option<ObjectStyle>,
+    /// The General, Stroke and Type units, and whether a number without a unit is read as points.
+    units: (vectorcraft_doc::Unit, vectorcraft_doc::Unit, vectorcraft_doc::Unit, bool),
+    paint: vectorcraft_tools::PaintDefaults,
+}
+
+/// The [`GestureStyle`] of a selected object or an object inside one. Shared appearances compare by address first, so
+/// an appearance a move copies compares equal without being read.
+#[derive(Clone, PartialEq)]
+struct ObjectStyle {
+    appearance: vectorcraft_doc::Shared<vectorcraft_doc::Appearance>,
+    opacity: f32,
+    blend: vectorcraft_color::BlendMode,
+    kind: &'static str,
+    text: Option<Box<vectorcraft_doc::TextObject>>,
+}
+
+impl GestureStyle {
+    /// The generation of the active document's [`GestureStyle`] in this pass, read once per pass of each viewport
+    /// ([`Kept`]), and whether this pass moved it.
+    fn generation(app: &VectorcraftApp, ctx: &egui::Context) -> (u64, bool) {
+        Kept::generation(ctx, "style", gesture_revision(app), || Self::read(app), |last: &StyleSeen, now| last != now)
+    }
+
+    /// The active document's style as this pass shows it; `None` without a document.
+    fn read(app: &VectorcraftApp) -> Option<StyleSeen> {
+        let st = app.session.active()?;
+        let mut objects = Vec::new();
+        for id in &st.selection.objects {
+            match st.doc.node(*id) {
+                Some(n) => ObjectStyle::of_tree(n, &mut objects),
+                None => objects.push(None),
+            }
+        }
+        let target = st.selection.target.and_then(|id| st.doc.node(id)).map(ObjectStyle::of);
+        Some(StyleSeen {
+            document: st.uid,
+            selection: st.selection.clone(),
+            artboards: st.doc.artboards.len(),
+            objects,
+            target,
+            units: (
+                app.session.general_unit(),
+                app.session.stroke_unit(),
+                app.session.type_unit(),
+                app.session.prefs.numbers_without_units_are_points,
+            ),
+            paint: app.session.paint.clone(),
+        })
+    }
+}
+
+/// What a drag of the active tool can change that the Layers panel's rows show: the rows of the document's tree
+/// ([`panels::layers::rows_differ`]), the selection they mark, the rows open, highlighted and revealed, the current layer
+/// and isolation mode. Paint that a row shows only in its thumbnail is not read: as after a move, the thumbnails are
+/// drawn again when the drag ends. Paint that marks a row as a styled target is read.
+struct GestureRows;
+
+/// One pass's [`GestureRows`].
+struct RowsSeen {
+    doc: std::sync::Arc<vectorcraft_doc::Document>,
+    state: RowsState,
+    xml_id: bool,
+    lang: crate::i18n::Lang,
+}
+
+/// The parts of a document's editing state that [`RowsSeen`] compares by value.
+#[derive(PartialEq)]
+struct RowsState {
+    selection: vectorcraft_doc::Selection,
+    open: u64,
+    highlighted: Vec<vectorcraft_doc::NodeId>,
+    current: Option<vectorcraft_doc::NodeId>,
+    isolation: Option<vectorcraft_doc::NodeId>,
+    reveal: bool,
+}
+
+impl GestureRows {
+    /// The generation of the active document's [`GestureRows`] in this pass, read once per pass of each viewport
+    /// ([`Kept`]), and whether this pass moved it.
+    fn generation(app: &VectorcraftApp, ctx: &egui::Context) -> (u64, bool) {
+        Kept::generation(
+            ctx,
+            "rows",
+            gesture_revision(app),
+            || Self::read(app),
+            |last: &RowsSeen, now| {
+                last.state != now.state
+                    || (last.xml_id, last.lang) != (now.xml_id, now.lang)
+                    || panels::layers::rows_differ(&last.doc, &now.doc, now.xml_id, now.lang)
+            },
+        )
+    }
+
+    /// The active document's rows as this pass shows them; `None` without a document.
+    fn read(app: &VectorcraftApp) -> Option<RowsSeen> {
+        let st = app.session.active()?;
+        let state = RowsState {
+            selection: st.selection.clone(),
+            open: st.layers_open.generation(),
+            highlighted: st.layer_rows.clone(),
+            current: st.active_layer,
+            isolation: st.isolation,
+            reveal: st.layers_reveal.is_some(),
+        };
+        Some(RowsSeen { doc: st.doc.clone(), state, xml_id: panels::layers::by_xml_id(app), lang: crate::i18n::current() })
+    }
+}
+
+/// What a drag of the active tool can change that the Transform and Properties panels show besides [`GestureStyle`]:
+/// each selected object and ruler guide, which a move replaces, the artboards, what the rulers measure from (for the
+/// active artboard too), the reference point, the symbols an instance's bounds come from and the threads of area type.
+struct GestureGeometry;
+
+/// One pass's [`GestureGeometry`]. The document is kept so that the addresses of its objects stay theirs.
+struct GeometrySeen {
+    doc: std::sync::Arc<vectorcraft_doc::Document>,
+    /// The address of each selected object and ruler guide, 0 for one the document does not hold.
+    selected: Vec<usize>,
+    /// The zero point the position fields count from ([`VectorcraftApp::ruler_origin`]).
+    origin: craft_geom::Point,
+    /// The Transform panel's reference point, which the Properties panel shares.
+    reference: usize,
+}
+
+/// Whether `a` and `b` list other symbols: a symbol whose art is not held in the same `Arc` counts as changed.
+fn symbols_differ(a: &[vectorcraft_doc::Symbol], b: &[vectorcraft_doc::Symbol]) -> bool {
+    a.len() != b.len() || a.iter().zip(b).any(|(x, y)| !std::sync::Arc::ptr_eq(&x.art, &y.art) || x.name != y.name || x.dynamic != y.dynamic)
+}
+
+impl GestureGeometry {
+    /// The generation of the active document's [`GestureGeometry`] in this pass, read once per pass of each viewport
+    /// ([`Kept`]), and whether this pass moved it.
+    fn generation(app: &VectorcraftApp, ctx: &egui::Context) -> (u64, bool) {
+        Kept::generation(
+            ctx,
+            "geometry",
+            gesture_revision(app),
+            || Self::read(app),
+            |last: &GeometrySeen, now| {
+                let (a, b) = (&last.doc, &now.doc);
+                last.selected != now.selected
+                    || last.origin != now.origin
+                    || last.reference != now.reference
+                    || a.artboards != b.artboards
+                    || a.units != b.units
+                    || a.ruler_origin != b.ruler_origin
+                    || a.rulers != b.rulers
+                    || a.artboard_ruler_origins != b.artboard_ruler_origins
+                    || a.text_threads != b.text_threads
+                    || symbols_differ(&a.symbols, &b.symbols)
+            },
+        )
+    }
+
+    /// Where the active document's selection is in this pass; `None` without a document.
+    fn read(app: &VectorcraftApp) -> Option<GeometrySeen> {
+        let st = app.session.active()?;
+        let address = |id: &vectorcraft_doc::NodeId| st.doc.node(*id).map_or(0, |n| std::ptr::from_ref(n).addr());
+        let selected = st.selection.objects.iter().chain(&st.selection.guides).map(address).collect();
+        Some(GeometrySeen { doc: st.doc.clone(), selected, origin: app.ruler_origin(), reference: app.ui.transform_panel.reference_point })
+    }
+}
+
+impl ObjectStyle {
+    fn of(node: &vectorcraft_doc::Node) -> Self {
+        Self {
+            appearance: node.appearance.clone(),
+            opacity: node.opacity,
+            blend: node.blend,
+            kind: node.kind_label(),
+            text: match &node.kind {
+                vectorcraft_doc::NodeKind::Text(t) => Some(Box::new(Self::unplaced(t))),
+                _ => None,
+            },
+        }
+    }
+
+    /// Pushes the style of `node` and of every object inside it, in order: the panels show a group's members' paint.
+    fn of_tree(node: &vectorcraft_doc::Node, out: &mut Vec<Option<ObjectStyle>>) {
+        out.push(Some(Self::of(node)));
+        for child in node.children().into_iter().flatten() {
+            Self::of_tree(child, out);
+        }
+    }
+
+    /// A copy of `t` without what a move changes: the offset of its transform, the wrap shapes resolved from the
+    /// objects around it, and its cached bounds, baselines and ink. A scale or rotation keeps its transform's other
+    /// coefficients, so it still compares different. Only the fields kept are copied.
+    fn unplaced(t: &vectorcraft_doc::TextObject) -> vectorcraft_doc::TextObject {
+        let [a, b, c, d, ..] = t.xf.as_coeffs();
+        vectorcraft_doc::TextObject {
+            vertical: t.vertical,
+            kind: t.kind.clone(),
+            xf: craft_geom::Affine::new([a, b, c, d, 0.0, 0.0]),
+            runs: t.runs.clone(),
+            ruby: t.ruby.clone(),
+            para: t.para.clone(),
+            paras: t.paras.clone(),
+            first_para_continues: t.first_para_continues,
+            first_para_lead: t.first_para_lead,
+            area: t.area.clone(),
+            path_effect: t.path_effect,
+            path_align: t.path_align,
+            path_spacing: t.path_spacing,
+            dynamic_text: t.dynamic_text,
+            wrap: Vec::new(),
+            optical_margin: t.optical_margin,
+            anti_alias: t.anti_alias,
+            system_layout: t.system_layout,
+            fractional_widths: t.fractional_widths,
+            list_count: t.list_count,
+            file_fonts: t.file_fonts.clone(),
+            list_level_counts: t.list_level_counts.clone(),
+            type_path_paint: t.type_path_paint.clone(),
+            cached_bounds: None,
+            cached_baselines: Vec::new(),
+            cached_ink: None,
         }
     }
 }
@@ -190,6 +669,10 @@ mod tests {
     thread_local! {
         /// How many times this thread ran a panel body.
         static BODY_RUNS: Cell<u64> = const { Cell::new(0) };
+        /// Tool-options encodings used to build panel input keys on this thread.
+        static TOOL_OPTIONS_KEYS: Cell<u64> = const { Cell::new(0) };
+        /// Live geometry passes that still entered the Properties outer memo view.
+        static LIVE_PROPERTIES_CAPTURES: Cell<u64> = const { Cell::new(0) };
         /// This thread shows the memoized bodies directly, outside their `MemoView`s.
         static DIRECT: Cell<bool> = const { Cell::new(false) };
         /// The panel [`draw`] shows.
@@ -200,6 +683,14 @@ mod tests {
 
     pub(super) fn count_run() {
         BODY_RUNS.with(|n| n.set(n.get() + 1));
+    }
+
+    pub(super) fn count_tool_options_key() {
+        TOOL_OPTIONS_KEYS.with(|n| n.set(n.get() + 1));
+    }
+
+    pub(super) fn count_live_properties_capture() {
+        LIVE_PROPERTIES_CAPTURES.with(|n| n.set(n.get() + 1));
     }
 
     fn runs() -> u64 {
@@ -216,6 +707,10 @@ mod tests {
 
     /// Panel `id` over a document with a rectangle selected, after its first frames.
     fn panel(id: &'static str) -> Panel {
+        panel_with_paint(id, false)
+    }
+
+    fn panel_with_paint(id: &'static str, record: bool) -> Panel {
         SHOWN.with(|s| *s.borrow_mut() = id);
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the
@@ -223,10 +718,19 @@ mod tests {
         vectorcraft_text::FontDb::global().family_list();
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-        let mut panel = Panel::new(app, draw);
+        let mut panel = if record { Panel::recording(app, draw) } else { Panel::new(app, draw) };
         panel.frame();
         panel.frame();
         panel
+    }
+
+    /// Restore normal replay even if an exact-scope audit assertion panics.
+    struct ReplayAudit(egui::Context);
+
+    impl Drop for ReplayAudit {
+        fn drop(&mut self) {
+            craft::ui::testing::audit_replays(&self.0, false);
+        }
     }
 
     /// How many times `frames` frames run the body.
@@ -236,6 +740,233 @@ mod tests {
             panel.frame();
         }
         runs() - before
+    }
+
+    /// Finish requested picture batches and animations before measuring an idle interval. The finite
+    /// frame count catches runaway work; it is not a wall-clock or rendering-speed bound.
+    fn finish_requested_frames(panel: &mut Panel, id: &str) {
+        let mut quiet = 0;
+        for frame in 0..256 {
+            panel.frame();
+            quiet = if panel.next_frame_asked() { 0 } else { quiet + 1 };
+            if quiet == 2 {
+                eprintln!("perf19562 settled_panel={id} requested_frames={}", frame + 1);
+                return;
+            }
+        }
+        panic!("{id} still requests frames after the fixture's 256-frame runaway guard");
+    }
+
+    /// Rejected app commands advance the dispatch counter but change neither the document nor the panel's contents.
+    fn unchanged_after_rejected_commands(id: &'static str) {
+        let mut panel = panel(id);
+        runs_in(&mut panel, 12);
+        if id == "glyphs" {
+            finish_requested_frames(&mut panel, id);
+            assert_eq!(runs_in(&mut panel, 1), 0, "the completed Glyphs frame replays before the measured commands");
+            assert!(!panel.next_frame_asked(), "the Glyphs grid has no remaining requested pictures");
+        }
+        let shown = panel.values();
+        let texts = panel.texts();
+        let document = panel.app().session.active().map(|d| (d.uid, d.revision));
+        let mut body_runs = 0;
+        for _ in 0..8 {
+            assert!(panel.app().run("__perf19562_unregistered__", json!({})).is_err());
+            assert_eq!(panel.app().session.active().map(|d| (d.uid, d.revision)), document);
+            body_runs += runs_in(&mut panel, 1);
+            assert_eq!(panel.values(), shown, "the rejected command changes no {id} values");
+            assert_eq!(panel.texts(), texts, "the rejected command changes no {id} text or placement");
+        }
+        eprintln!("perf19562 panel={id} rejected_commands=8 body_runs={body_runs}");
+        assert_eq!(body_runs, 0, "unchanged {id} inputs must replay after rejected commands");
+    }
+
+    #[test]
+    fn perf19562_rejected_commands_replay_color() {
+        unchanged_after_rejected_commands("color");
+    }
+
+    #[test]
+    fn perf19562_rejected_commands_replay_stroke() {
+        unchanged_after_rejected_commands("stroke");
+    }
+
+    #[test]
+    fn perf19562_rejected_commands_replay_layers() {
+        unchanged_after_rejected_commands("layers");
+    }
+
+    #[test]
+    fn perf19562_rejected_commands_replay_doc_info() {
+        unchanged_after_rejected_commands("docInfo");
+    }
+
+    fn unchanged_idle_body_replays(id: &'static str) {
+        let mut panel = panel(id);
+        runs_in(&mut panel, 12);
+        let shown = panel.values();
+        let texts = panel.texts();
+        let count = runs_in(&mut panel, 8);
+        eprintln!("perf19562 panel={id} idle_frames=8 body_runs={count}");
+        assert_eq!(panel.values(), shown);
+        assert_eq!(panel.texts(), texts);
+        assert_eq!(count, 0, "settled idle {id} contents must replay");
+    }
+
+    #[test]
+    fn perf19562_idle_align_replays() {
+        unchanged_idle_body_replays("align");
+    }
+
+    #[test]
+    fn perf19562_idle_transform_replays() {
+        unchanged_idle_body_replays("transform");
+    }
+
+    #[test]
+    fn perf19562_idle_properties_replays() {
+        unchanged_idle_body_replays("properties");
+    }
+
+    #[test]
+    fn perf19562_tool_options_are_encoded_once_for_unchanged_inputs_in_a_pass() {
+        let panel = panel("color");
+        let ctx = egui::Context::default();
+        let before = TOOL_OPTIONS_KEYS.with(Cell::get);
+        {
+            let app = panel.app();
+            for id in super::MEMOIZED {
+                let _ = super::BodyInputs::of(&app, &ctx, id);
+            }
+        }
+        let encoded = TOOL_OPTIONS_KEYS.with(Cell::get) - before;
+        eprintln!("perf19562 panels={} tool_options_encodings={encoded}", super::MEMOIZED.len());
+        assert_eq!(encoded, 1, "unchanged tool options are encoded once for the viewport pass");
+    }
+
+    #[test]
+    fn help_bar_toggle_replays_unchanged_panel_bodies() {
+        for id in super::MEMOIZED.into_iter().chain(super::DRAG_MEMOIZED) {
+            let mut panel = panel(id);
+            runs_in(&mut panel, 12);
+            if id == "glyphs" {
+                finish_requested_frames(&mut panel, id);
+                assert_eq!(runs_in(&mut panel, 1), 0, "the completed Glyphs frame replays before the measured command");
+                assert!(!panel.next_frame_asked(), "the Glyphs grid has no remaining requested pictures");
+            }
+            let before = panel.app().ui.help_bar;
+            let values = panel.values();
+            let texts = panel.texts();
+            panel.app().run("window.helpBar", json!({})).unwrap();
+            assert_eq!(panel.app().ui.help_bar, !before, "the command changed the Help Bar");
+            assert_eq!(runs_in(&mut panel, 2), 0, "{id} replays");
+            assert_eq!(panel.values(), values);
+            assert_eq!(panel.texts(), texts);
+        }
+    }
+
+    #[test]
+    fn rejected_commands_replay_every_settled_panel_body() {
+        for id in super::MEMOIZED.into_iter().chain(super::DRAG_MEMOIZED) {
+            unchanged_after_rejected_commands(id);
+        }
+    }
+
+    #[test]
+    fn properties_replays_after_help_toggle_and_refreshes_arranged_quick_actions() {
+        let mut panel = panel("properties");
+        panel.room(egui::vec2(360.0, 720.0));
+        panel.app().ui.quick_actions.insert("path".into(), vec!["object.lock".into()]);
+        runs_in(&mut panel, 12);
+        assert!(panel.enabled("Lock"));
+        assert!(!panel.shows("Offset Path"));
+
+        panel.app().run("window.helpBar", json!({})).unwrap();
+        assert_eq!(runs_in(&mut panel, 2), 0);
+        assert!(panel.enabled("Lock"));
+
+        panel.app().ui.quick_actions.insert("path".into(), vec!["object.path.offsetPath".into()]);
+        assert!(runs_in(&mut panel, 2) > 0);
+        assert!(!panel.shows("Lock"));
+        assert!(panel.enabled("Offset Path"));
+    }
+
+    #[test]
+    fn gradient_options_hidden_directly_remove_the_type_controls() {
+        let mut panel = panel("gradient");
+        runs_in(&mut panel, 12);
+        assert!(panel.shows("Edit Gradient"));
+        crate::panels::set_part_hidden(&mut panel.app(), "gradient-hide-options", true);
+        assert!(runs_in(&mut panel, 2) > 0);
+        assert!(!panel.shows("Edit Gradient"));
+    }
+
+    #[test]
+    fn stroke_unit_preference_refreshes_the_displayed_weight() {
+        let mut panel = panel("stroke");
+        panel.app().run("stroke.set", json!({"weight": 72})).unwrap();
+        runs_in(&mut panel, 12);
+        assert_eq!(runs_in(&mut panel, 5), 0);
+        assert_eq!(panel.value("Weight").as_deref().and_then(leading_number), Some(72.0));
+        panel.app().session.prefs.units_stroke = "millimeters".into();
+        assert!(runs_in(&mut panel, 2) > 0);
+        assert_eq!(panel.value("Weight").as_deref().and_then(leading_number), Some(25.4));
+    }
+
+    #[test]
+    fn new_art_color_refreshes_without_a_document_or_command() {
+        let mut panel = panel("color");
+        assert!(panel.app().session.close_document(0));
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 5), 0);
+        let values = panel.values();
+        panel.app().session.paint.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(51, 102, 153));
+        assert!(runs_in(&mut panel, 2) > 0);
+        assert_ne!(panel.values(), values);
+        assert!(panel.shows_value_with(|v| v.eq_ignore_ascii_case("336699")));
+    }
+
+    #[test]
+    fn same_pass_tool_option_change_updates_the_properties_field() {
+        use craft::ui::contract::MemoKey;
+        use std::rc::Rc;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("scallop");
+        app.session.set_tool_option("complexity", &json!(7));
+        let change = Rc::new(Cell::new(false));
+        let pending = Rc::clone(&change);
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if pending.replace(false) {
+                let before = super::BodyInputs::of(app, ui.ctx(), "properties");
+                app.session.set_tool_option("complexity", &json!(12));
+                let after = super::BodyInputs::of(app, ui.ctx(), "properties");
+                assert_ne!(MemoKey::of(&after), MemoKey::of(&before));
+            }
+            super::panel_body(app, ui, "properties");
+        });
+        assert_eq!(panel.value("Complexity").as_deref().and_then(leading_number), Some(7.0));
+        change.set(true);
+        panel.frame();
+        assert_eq!(panel.value("Complexity").as_deref().and_then(leading_number), Some(12.0));
+    }
+
+    #[test]
+    fn memoized_properties_consumes_next_frame_flyout_focus() {
+        let mut panel = panel("properties");
+        runs_in(&mut panel, 12);
+        assert_eq!(runs_in(&mut panel, 5), 0);
+        assert!(!panel.focused("Rotate"));
+        {
+            let mut app = panel.app();
+            app.run("window.focusSelectionProperties", json!({})).unwrap();
+            app.ui.open_panel = Some("properties".into());
+        }
+        panel.frame();
+        assert!(!panel.focused("Rotate"), "the first flyout frame defers focus");
+        panel.frame();
+        assert!(panel.focused("Rotate"), "the next frame delivers focus");
     }
 
     /// Frames that change nothing replay the Color panel's body. A fill set by a command run elsewhere runs it again,
@@ -278,11 +1009,14 @@ mod tests {
         assert_eq!(runs_in(&mut panel, 10), 0, "the Layers panel has settled");
         let texts = panel.texts();
         assert!(texts.iter().any(|(text, _)| text.contains("Rectangle")), "the object row shows: {texts:?}");
+        let counters = |app: &VectorcraftApp| (app.run_count, app.session.journal.len(), app.session.journal.rewrites());
         let before = super::BodyInputs::of(&panel.app(), panel.ctx(), "layers");
+        let before_commands = counters(&panel.app());
         let options = panel.app().ui.layers_panel.clone();
         panel.app().ui.layers_panel = crate::panels::layers::PanelOptions { layers_only: true, ..options };
         let after = super::BodyInputs::of(&panel.app(), panel.ctx(), "layers");
-        assert_eq!((after.document, after.commands, after.journal), (before.document, before.commands, before.journal));
+        assert_eq!(after.document, before.document);
+        assert_eq!(counters(&panel.app()), before_commands);
         assert!(runs_in(&mut panel, 2) > 0, "the options run the body again without a command");
         assert!(!panel.texts().iter().any(|(text, _)| text.contains("Rectangle")), "Show Layers Only hides the object row");
         assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
@@ -356,6 +1090,95 @@ mod tests {
         assert!(runs_in(&mut panel, 2) > 0, "a stop selected through the session runs the Gradient panel again");
     }
 
+    /// A completed Location gesture keeps tracking an external preview until its owner ends. The retired
+    /// tracking still rejects late events, but does not keep an unfocused, idle panel running.
+    #[test]
+    fn a_completed_gradient_location_replays_after_its_joined_preview_ends() {
+        for commit in [false, true] {
+            let mut panel = panel("gradient");
+            let room = egui::vec2(320.0, 1200.0);
+            panel.room(room);
+            let stops = json!([
+                {"offset": 0, "color": "#ffffff"},
+                {"offset": 0.4, "color": "#808080"},
+                {"offset": 0.6, "color": "#404040"},
+                {"offset": 1, "color": "#000000"},
+            ]);
+            panel.app().run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+            panel.app().run("gradient.selectStop", json!({"index": 1})).unwrap();
+            panel.advance(0.5);
+            runs_in(&mut panel, 12);
+            let read_stops = |app: &VectorcraftApp| match crate::panels::active_paint(app) {
+                vectorcraft_color::Paint::Gradient(gradient) => gradient.gradient.stops,
+                _ => panic!("the selected rectangle has a gradient fill"),
+            };
+            let before = read_stops(&panel.app());
+            {
+                let mut app = panel.app();
+                app.begin_interaction("Other edit").unwrap();
+                app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
+            }
+            panel.frame();
+            assert!(panel.app().session.in_interaction(), "the external preview remains open before the Location gesture");
+            let role = craft::ui::contract::Role::SPIN_BUTTON;
+            assert!(panel.enabled_role("Location", role), "the real Location control accepts the joined gesture");
+            assert_eq!(panel.numeric_role("Location", role).and_then(|number| number.value), Some(40.0));
+            assert_eq!(panel.app().session.selected_stop(), Some(1));
+            // Production permits label scrubbing, not dragging the numeric field's body. A real
+            // focused wheel gesture takes the same Location edit-event path under that policy.
+            panel.wheel_field("Location", 40);
+            {
+                let app = panel.app();
+                eprintln!(
+                    "perf19562 joined_location commit={commit} value={:?} stops={:?} shown={:?} interaction={} tracking={:?}",
+                    panel.numeric_role("Location", role).and_then(|number| number.value),
+                    read_stops(&app),
+                    app.session.shown_stop(),
+                    app.session.in_interaction(),
+                    crate::panels::gradient::location_gesture(&app),
+                );
+            }
+            assert_eq!(panel.app().session.shown_stop(), Some(2), "the gray stop moved past its neighbor");
+            assert_eq!(panel.numeric_role("Location", craft::ui::contract::Role::SPIN_BUTTON).and_then(|number| number.value), Some(80.0),);
+            panel.end_wheel();
+            assert!(panel.app().session.in_interaction(), "ending Location does not end the preview it joined");
+            assert!(crate::panels::gradient::location_gesture(&panel.app()).is_some(), "the joined gesture keeps tracking its owner");
+            {
+                let mut app = panel.app();
+                if commit {
+                    app.session.commit_interaction().unwrap();
+                } else {
+                    app.session.cancel_interaction().unwrap();
+                }
+                app.sync_views();
+            }
+            panel.frame();
+            let mut expected = before;
+            if commit {
+                expected[1].offset = 0.8;
+                expected.sort_by(|left, right| left.offset.total_cmp(&right.offset));
+            }
+            assert_eq!(read_stops(&panel.app()), expected, "only the gray stop moves, and cancel restores every stop");
+            assert_eq!(panel.app().session.selected_stop(), Some(if commit { 2 } else { 1 }));
+            assert_eq!(
+                panel.numeric_role("Location", craft::ui::contract::Role::SPIN_BUTTON).and_then(|number| number.value),
+                Some(if commit { 80.0 } else { 40.0 }),
+            );
+            assert!(panel.enabled("Delete Stop"), "the restored or committed gray stop remains editable");
+            // A focused field or a hovered body intentionally stays live; end those engagements first.
+            panel.click_at(egui::pos2(8.0, room.y - 8.0));
+            panel.frame_with(vec![egui::Event::PointerMoved(egui::pos2(room.x + 20.0, room.y + 20.0))]);
+            panel.advance(0.5);
+            runs_in(&mut panel, 12);
+            assert!(!panel.focused("Location"), "the counter does not measure a focused field");
+            assert!(!panel.app().session.in_interaction() && !panel.app().session.tool_waiting());
+            assert!(crate::panels::gradient::location_gesture(&panel.app()).is_some(), "the completed record remains to reject late events");
+            let count = runs_in(&mut panel, 10);
+            eprintln!("perf19562 retired_gradient commit={commit} idle_frames=10 body_runs={count}");
+            assert_eq!(count, 0, "retired joined tracking does not rebuild an idle Gradient body");
+        }
+    }
+
     /// A stroke weight scrubbed outside the Stroke panel with nothing selected previews what new art takes, without a
     /// command or a new document revision: the panel runs in every frame of the gesture and shows the weight.
     #[test]
@@ -373,6 +1196,526 @@ mod tests {
             assert!(runs_in(&mut panel, 1) > 0, "a frame of the gesture at {weight} pt runs the Stroke panel");
         }
         assert!(panel.shows_value_with(|v| v.starts_with('7')), "the panel shows the 7 pt weight: {:?}", panel.values());
+    }
+
+    /// Frames that change nothing replay the Document Info panel's body, as they do in a floating window beside the
+    /// canvas, and a new object, drawn by a command run elsewhere, runs it again with the new counts.
+    #[test]
+    fn idle_frames_replay_the_document_info_panel() {
+        let mut panel = panel("docInfo");
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Document Info panel");
+        let before = panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        panel.app().run("shape.ellipse", json!({"x": 80, "y": 80, "width": 40, "height": 40})).unwrap();
+        assert!(runs_in(&mut panel, 2) > 0, "a new object runs the Document Info panel again");
+        let after = panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        assert_ne!(after, before, "and it shows the new counts");
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the frames after replay it again");
+    }
+
+    /// Frames that change nothing replay the Separations Preview panel's body, and a spot color added by a command run
+    /// elsewhere runs it again and lists the spot plate.
+    #[test]
+    fn idle_frames_replay_the_separations_panel() {
+        let mut panel = panel("separations");
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Separations Preview panel");
+        assert!(!panel.texts().iter().any(|(text, _)| text == "Memo Ink (spot)"), "no spot plate yet");
+        let ink = json!({"name": "Memo Ink", "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true});
+        panel.app().run("swatch.new", ink).unwrap();
+        assert!(runs_in(&mut panel, 2) > 0, "a new spot color runs the Separations Preview panel again");
+        assert!(panel.texts().iter().any(|(text, _)| text == "Memo Ink (spot)"), "and it lists the spot plate: {:?}", panel.texts());
+    }
+
+    /// The Selection tool dragging the selected rectangle previews a move on every pointer move without changing its
+    /// paint: the Color panel runs in the drag's first frame and replays in the frames after it. A fill the selected
+    /// rectangle takes during the drag without a command or a new revision runs it again and shows the new fill; so
+    /// does the drag's end.
+    #[test]
+    fn a_canvas_drag_replays_the_color_panel_until_the_selection_paint_changes() {
+        drag_then_paint(false);
+    }
+
+    /// As [`a_canvas_drag_replays_the_color_panel_until_the_selection_paint_changes`], with the rectangle in a group
+    /// that the drag moves: a fill the rectangle takes inside the selected group runs the Color panel.
+    #[test]
+    fn a_canvas_drag_runs_the_color_panel_when_a_member_of_the_selected_group_changes_paint() {
+        drag_then_paint(true);
+    }
+
+    /// The Selection tool dragging selected type moves its transform on every pointer move: the Character panel
+    /// replays in the frames that only move it.
+    #[test]
+    fn a_canvas_drag_of_type_replays_the_character_panel() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut panel = panel("character");
+        let at = {
+            let mut app = panel.app();
+            app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+            app.select_tool("selection");
+            app.selection_bounds().unwrap().center()
+        };
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Character panel");
+        let drag = |panel: &mut Panel, kind: PointerKind, d: f64| {
+            let mut app = panel.app();
+            let view = app.view_info();
+            app.session.pointer(&PointerEvent::new(kind, at.x + d, at.y + d), view).unwrap();
+        };
+        drag(&mut panel, PointerKind::Down, 0.0);
+        for d in [4.0, 8.0, 12.0] {
+            drag(&mut panel, PointerKind::Drag, d);
+        }
+        assert!(panel.app().session.interaction_joined_by_tool(), "the drag previews a move");
+        runs_in(&mut panel, 1);
+        let mut moves = 0;
+        for k in 0..10 {
+            drag(&mut panel, PointerKind::Drag, 14.0 + 2.0 * k as f64);
+            moves += runs_in(&mut panel, 1);
+        }
+        let moved = panel.app().selection_bounds().unwrap().center();
+        assert!(moved.x > at.x + 20.0, "the type moved: {at:?} to {moved:?}");
+        assert_eq!(moves, 0, "frames that only move the type replay the Character panel");
+        drag(&mut panel, PointerKind::Up, 34.0);
+        assert!(runs_in(&mut panel, 1) > 0, "the drag's end runs the Character panel");
+    }
+
+    /// The pointer moving outside the Appearance panel, as it does over the canvas while a tool draws, replays the
+    /// panel's body; the pointer moving over it runs it.
+    #[test]
+    fn pointer_moves_outside_the_appearance_panel_replay_it() {
+        let mut panel = panel("appearance");
+        runs_in(&mut panel, 10);
+        let outside = crate::tests::panel_harness::ROOM.x + 40.0;
+        let before = runs();
+        for k in 0..10 {
+            panel.frame_with(vec![egui::Event::PointerMoved(egui::pos2(outside + 3.0 * k as f32, 200.0))]);
+        }
+        assert_eq!(runs() - before, 0, "moves outside the panel replay it");
+        let before = runs();
+        panel.frame_with(vec![egui::Event::PointerMoved(egui::pos2(20.0, 20.0))]);
+        assert!(runs() > before, "a move over the panel runs it");
+    }
+
+    /// Sends a pointer event of `kind` at (`x`, `y`) in document space to the active tool.
+    fn pointer(panel: &mut Panel, kind: vectorcraft_tools::PointerKind, x: f64, y: f64) {
+        let mut app = panel.app();
+        let view = app.view_info();
+        app.session.pointer(&vectorcraft_tools::PointerEvent::new(kind, x, y), view).unwrap();
+    }
+
+    /// Starts a drag of `tool` at (`x`, `y`) and moves it until the drag previews its edit, then runs one frame.
+    fn start_drag(panel: &mut Panel, tool: &str, x: f64, y: f64) {
+        use vectorcraft_tools::PointerKind;
+        panel.app().select_tool(tool);
+        runs_in(panel, 10);
+        pointer(panel, PointerKind::Down, x, y);
+        for d in [4.0, 8.0, 12.0] {
+            pointer(panel, PointerKind::Drag, x + d, y + d);
+        }
+        assert!(panel.app().session.interaction_joined_by_tool(), "the {tool} drag previews its edit");
+        runs_in(panel, 1);
+    }
+
+    /// How many times ten more moves of a drag from (`x`, `y`) run the body, one frame after each.
+    fn runs_in_moves(panel: &mut Panel, x: f64, y: f64) -> u64 {
+        let mut runs = 0;
+        for k in 0..10 {
+            let d = 14.0 + 2.0 * k as f64;
+            pointer(panel, vectorcraft_tools::PointerKind::Drag, x + d, y + d * 0.5);
+            runs += runs_in(panel, 1);
+        }
+        runs
+    }
+
+    /// The Selection tool dragging the selected rectangle moves it on every pointer move without changing the rows: the
+    /// Layers panel replays. A name the rectangle takes during the drag without a command runs it again and shows the
+    /// name; so does the drag's end.
+    #[test]
+    fn a_canvas_drag_replays_the_layers_panel_until_its_rows_change() {
+        use vectorcraft_tools::PointerKind;
+        let mut panel = panel("layers");
+        panel.app().run("ui.layersExpand", json!({"open": true})).unwrap();
+        start_drag(&mut panel, "selection", 30.0, 30.0);
+        assert_eq!(runs_in_moves(&mut panel, 30.0, 30.0), 0, "frames that only move the rectangle replay the Layers panel");
+        {
+            let mut app = panel.app();
+            let st = app.session.active_mut().unwrap();
+            let id = st.selection.objects.first().copied().unwrap();
+            std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap().name = Some("Dragged box".into());
+            // A preview's edit moves the revision, which the panel lists its rows at.
+            st.revision += 1;
+        }
+        assert!(runs_in(&mut panel, 1) > 0, "a new name of the dragged rectangle runs the Layers panel");
+        assert!(panel.texts().iter().any(|(text, _)| text == "Dragged box"), "and its row shows the name: {:?}", panel.texts());
+        pointer(&mut panel, PointerKind::Up, 60.0, 50.0);
+        assert!(runs_in(&mut panel, 1) > 0, "the drag's end runs the Layers panel");
+    }
+
+    #[test]
+    fn idle_geometry_panels_replay_until_their_inputs_change() {
+        for id in super::DRAG_MEMOIZED {
+            let mut panel = panel(id);
+            runs_in(&mut panel, 8);
+            assert_eq!(runs_in(&mut panel, 5), 0, "idle frames replay {id}");
+            if id == "align" {
+                assert!(panel.shows("Distribute Spacing"));
+                panel.app().run("ui.align.hideOptions", json!({})).unwrap();
+                assert!(runs_in(&mut panel, 2) > 0);
+                assert!(!panel.shows("Distribute Spacing"));
+            } else {
+                let before = panel.value("X position").expect("the X field shows");
+                panel.app().ui.transform_panel.reference_point = 0;
+                assert!(runs_in(&mut panel, 2) > 0);
+                let after = panel.value("X position").expect("the X field still shows");
+                assert_ne!(after, before, "{id} shows the selected reference point");
+            }
+            runs_in(&mut panel, 8);
+            assert_eq!(runs_in(&mut panel, 5), 0, "the updated {id} body replays");
+        }
+    }
+
+    /// The components that ran in the last pass of an idle frame of panel `id`, measuring runs included, with its body
+    /// shown in its `MemoView` or, with `direct`, directly.
+    fn component_runs(id: &'static str, direct: bool) -> u32 {
+        DIRECT.with(|d| d.set(direct));
+        let mut panel = panel(id);
+        panel.frame();
+        let runs = craft::ui::runtime::measure::last_pass_runs(panel.ctx()).iter().map(|(_, n)| n).sum();
+        DIRECT.with(|d| d.set(false));
+        runs
+    }
+
+    /// The components that ran in the last pass of a frame of panel `id` after a move of a Selection tool drag, measuring
+    /// runs included, with its body shown in its `MemoView` or, with `direct`, directly.
+    fn drag_component_runs(id: &'static str, direct: bool) -> u32 {
+        DIRECT.with(|d| d.set(direct));
+        let mut panel = panel(id);
+        start_drag(&mut panel, "selection", 30.0, 30.0);
+        runs_in_moves(&mut panel, 30.0, 30.0);
+        let runs = craft::ui::runtime::measure::last_pass_runs(panel.ctx()).iter().map(|(_, n)| n).sum();
+        DIRECT.with(|d| d.set(false));
+        runs
+    }
+
+    /// A body that runs in every frame measures what it holds as the same body shown directly does: an idle frame of
+    /// the Transform, Properties and Align panels runs no more components in their `MemoView`s, and neither does a move
+    /// of a drag that runs the Transform and Properties panels.
+    #[test]
+    fn bodies_run_in_every_frame_measure_as_direct_ones() {
+        for id in super::DRAG_MEMOIZED {
+            let (memoized, direct) = (component_runs(id, false), component_runs(id, true));
+            assert!(direct > 0, "the {id} panel runs components");
+            assert!(memoized <= direct, "an idle frame of the {id} panel runs {memoized} components in its view, {direct} directly");
+        }
+        for id in ["transform", "properties"] {
+            let (memoized, direct) = (drag_component_runs(id, false), drag_component_runs(id, true));
+            assert!(direct > 0, "a move runs the {id} panel's components");
+            assert!(memoized <= direct, "a move runs {memoized} components of the {id} panel in its view, {direct} directly");
+        }
+    }
+
+    /// The Selection tool dragging the selected rectangle moves it on every pointer move: the Transform and Properties
+    /// panels run in the frame after each move and show its position in their X and Y fields, and the Align panel,
+    /// whose buttons do not change, replays. Once a frame without a move has shown where the moves stopped, the next
+    /// frames replay all three.
+    #[test]
+    fn a_canvas_drag_of_the_selection_runs_the_panels_that_show_its_position() {
+        for id in ["transform", "properties", "align"] {
+            let mut panel = panel(id);
+            start_drag(&mut panel, "selection", 30.0, 30.0);
+            if id == "align" {
+                assert_eq!(runs_in_moves(&mut panel, 30.0, 30.0), 0, "frames that only move the rectangle replay the Align panel");
+            } else {
+                let mut shown = panel.values();
+                for k in 0..10 {
+                    let d = 14.0 + 2.0 * k as f64;
+                    pointer(&mut panel, vectorcraft_tools::PointerKind::Drag, 30.0 + d, 30.0 + d * 0.5);
+                    assert!(runs_in(&mut panel, 1) > 0, "move {k} runs the {id} panel");
+                    let now = panel.values();
+                    assert_ne!(now, shown, "after move {k} the {id} panel shows where the rectangle moved");
+                    shown = now;
+                    let at = {
+                        let mut app = panel.app();
+                        app.selection_bounds().unwrap().center() - app.ruler_origin().to_vec2()
+                    };
+                    for (field, want) in [("X position", at.x), ("Y position", at.y)] {
+                        let value = panel.value(field);
+                        assert!(
+                            value.as_deref().and_then(leading_number).is_some_and(|got| (got - want).abs() < 0.01),
+                            "after move {k} the {id} panel's {field} shows {want}: {value:?}"
+                        );
+                    }
+                }
+            }
+            runs_in(&mut panel, 1);
+            assert_eq!(runs_in(&mut panel, 5), 0, "frames of the drag without a move replay the {id} panel");
+        }
+    }
+
+    #[test]
+    fn a_rectangle_drag_updates_properties_without_capturing_a_live_body() {
+        use vectorcraft_tools::PointerKind;
+        let mut panel = panel("properties");
+        panel.app().run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        start_drag(&mut panel, "rectangle", 60.0, 70.0);
+        let captures = LIVE_PROPERTIES_CAPTURES.with(Cell::get);
+        let mut previous = None;
+        for (x, y) in [(90.0, 100.0), (102.0, 124.0), (125.0, 150.0)] {
+            pointer(&mut panel, PointerKind::Drag, x, y);
+            assert!(runs_in(&mut panel, 1) > 0, "moving the rectangle updates Properties");
+            let (bounds, at) = {
+                let app = panel.app();
+                let st = app.session.active().unwrap();
+                let bounds = st.doc.node(st.selection.objects[0]).unwrap().path_data().unwrap().bounds().unwrap();
+                (bounds, bounds.center() - app.ruler_origin().to_vec2())
+            };
+            assert_ne!(previous.replace(bounds), Some(bounds), "each move resizes the rectangle");
+            for (label, expected) in [("X position", at.x), ("Y position", at.y), ("Width", bounds.width()), ("Height", bounds.height())] {
+                let value = panel.value(label);
+                assert!(
+                    value.as_deref().and_then(leading_number).is_some_and(|actual| (actual - expected).abs() < 0.01),
+                    "drag to ({x}, {y}) shows {expected} for {label}: {value:?}"
+                );
+            }
+        }
+        assert_eq!(LIVE_PROPERTIES_CAPTURES.with(Cell::get), captures, "live Properties geometry never enters the outer memo view");
+        runs_in(&mut panel, 1);
+        assert_eq!(runs_in(&mut panel, 5), 0, "stationary drag frames replay the Properties body");
+
+        let button = "Flip Along Horizontal Axis";
+        panel.focus(button);
+        assert!(panel.focused(button), "the button takes keyboard focus while the drag rests");
+        pointer(&mut panel, PointerKind::Drag, 140.0, 165.0);
+        panel.frame();
+        assert!(panel.focused(button), "the moving Properties body keeps its keyboard focus");
+        panel.frame();
+        assert!(panel.focused(button), "the same button keeps focus once the drag rests again");
+    }
+
+    /// The number a field's value text starts with, before its unit: 42.5 for "42.5 pt".
+    fn leading_number(value: &str) -> Option<f64> {
+        let end = value.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(value.len());
+        value[..end].parse().ok()
+    }
+
+    /// The Pencil tool selects the path it draws when its drag starts. Once the Align panel shows that selection, the
+    /// moves that extend the path replay it, and the drag's end runs it.
+    #[test]
+    fn a_pencil_drag_replays_the_align_panel_while_the_selection_stays() {
+        use vectorcraft_tools::PointerKind;
+        let mut panel = panel("align");
+        panel.app().run("select.none", json!({})).unwrap();
+        start_drag(&mut panel, "pencil", 120.0, 120.0);
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in_moves(&mut panel, 120.0, 120.0), 0, "frames of the Pencil drag replay the Align panel");
+        pointer(&mut panel, PointerKind::Up, 160.0, 140.0);
+        assert!(runs_in(&mut panel, 1) > 0, "the drag's end runs the Align panel");
+    }
+
+    /// Changes the active document during a drag as a preview's edit does, moving its revision.
+    fn edit_during_drag(panel: &mut Panel, edit: impl FnOnce(&mut vectorcraft_doc::Document, &vectorcraft_doc::Selection)) {
+        let mut app = panel.app();
+        let st = app.session.active_mut().unwrap();
+        let selection = st.selection.clone();
+        edit(std::sync::Arc::make_mut(&mut st.doc), &selection);
+        st.revision += 1;
+    }
+
+    /// Sets the opacity of the first selected object to `opacity`.
+    fn fade(opacity: f32) -> impl FnOnce(&mut vectorcraft_doc::Document, &vectorcraft_doc::Selection) {
+        move |doc, sel| {
+            let id = sel.objects.first().copied().unwrap();
+            doc.node_mut(id).unwrap().opacity = opacity;
+        }
+    }
+
+    /// A paint change of the dragged rectangle that its row does not show (a second opacity, once the row marks the
+    /// first) replays the Layers panel while it runs the Align panel; a change of the selection, a layer targeted, runs the
+    /// Layers panel, whose rows mark it.
+    #[test]
+    fn a_drag_runs_the_layers_panel_on_a_selection_change_and_not_on_a_paint_change() {
+        let mut layers = panel("layers");
+        layers.app().run("ui.layersExpand", json!({"open": true})).unwrap();
+        start_drag(&mut layers, "selection", 30.0, 30.0);
+        runs_in(&mut layers, 1);
+        edit_during_drag(&mut layers, fade(0.25));
+        assert!(runs_in(&mut layers, 1) > 0, "an opacity that the row marks as a styled target runs the Layers panel");
+        edit_during_drag(&mut layers, fade(0.5));
+        assert_eq!(runs_in(&mut layers, 3), 0, "another opacity during the drag replays the Layers panel");
+        {
+            let mut app = layers.app();
+            let st = app.session.active_mut().unwrap();
+            st.selection.target = Some(st.doc.layers[0].id);
+        }
+        assert!(runs_in(&mut layers, 1) > 0, "a layer targeted during the drag runs the Layers panel");
+
+        let mut align = panel("align");
+        start_drag(&mut align, "selection", 30.0, 30.0);
+        runs_in(&mut align, 1);
+        edit_during_drag(&mut align, fade(0.5));
+        assert!(runs_in(&mut align, 1) > 0, "an opacity change during the drag runs the Align panel");
+    }
+
+    /// A ruler guide turned from vertical to horizontal during a drag, which names its row and picks its glyph, runs the
+    /// Layers panel, and the row shows the new name.
+    #[test]
+    fn a_drag_runs_the_layers_panel_when_a_guide_turns() {
+        let mut panel = panel("layers");
+        let guide = {
+            let mut app = panel.app();
+            app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+            app.run("ui.layersExpand", json!({"open": true})).unwrap();
+            let doc = &app.session.active().unwrap().doc;
+            doc.ruler_guides().first().and_then(|g| g.id).unwrap()
+        };
+        start_drag(&mut panel, "selection", 30.0, 30.0);
+        runs_in(&mut panel, 1);
+        assert!(panel.texts().iter().any(|(text, _)| text == "<Vertical Guide>"), "{:?}", panel.texts());
+        edit_during_drag(&mut panel, |doc, _| {
+            if let vectorcraft_doc::NodeKind::RulerGuide { vertical, .. } = &mut doc.node_mut(guide).unwrap().kind {
+                *vertical = false;
+            }
+        });
+        assert!(runs_in(&mut panel, 1) > 0, "a guide that turns during the drag runs the Layers panel");
+        assert!(panel.texts().iter().any(|(text, _)| text == "<Horizontal Guide>"), "{:?}", panel.texts());
+    }
+
+    /// A change of the General unit during a drag runs the Align panel, whose spacing field shows lengths in it.
+    #[test]
+    fn a_drag_runs_the_align_panel_when_the_unit_changes() {
+        let mut panel = panel("align");
+        start_drag(&mut panel, "selection", 30.0, 30.0);
+        runs_in(&mut panel, 1);
+        assert_eq!(runs_in(&mut panel, 3), 0, "frames without a change replay the Align panel");
+        edit_during_drag(&mut panel, |doc, _| doc.units = vectorcraft_doc::Unit::Millimeters);
+        assert!(runs_in(&mut panel, 1) > 0, "a unit change during the drag runs the Align panel");
+        assert_eq!(runs_in(&mut panel, 3), 0, "and the frames after it replay it");
+    }
+
+    /// A reference point picked during a drag without a command runs the Transform and Properties panels, whose
+    /// position fields count from it; frames that keep it replay them.
+    #[test]
+    fn a_drag_runs_the_geometry_panels_when_the_reference_point_changes() {
+        for id in ["transform", "properties"] {
+            let mut panel = panel(id);
+            start_drag(&mut panel, "selection", 30.0, 30.0);
+            runs_in(&mut panel, 1);
+            assert_eq!(runs_in(&mut panel, 3), 0, "frames without a move replay the {id} panel");
+            panel.app().ui.transform_panel.reference_point = 0;
+            assert!(runs_in(&mut panel, 2) > 0, "a new reference point runs the {id} panel");
+            assert_eq!(runs_in(&mut panel, 3), 0, "and the frames after it replay the {id} panel");
+        }
+    }
+
+    #[test]
+    fn a_targeted_layers_opacity_change_during_a_drag_refreshes_the_appearance_panel() {
+        use vectorcraft_tools::PointerKind;
+
+        let mut panel = panel("appearance");
+        let layer = {
+            let mut app = panel.app();
+            let layer = app.session.active().unwrap().doc.layers[0].id;
+            app.run("layer.target", json!({"id": layer.0})).unwrap();
+            app.run("appearance.addFill", json!({})).unwrap();
+            app.run("paint.setFill", json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}})).unwrap();
+            app.select_tool("gradient");
+            layer
+        };
+        runs_in(&mut panel, 10);
+        pointer(&mut panel, PointerKind::Down, 25.0, 30.0);
+        pointer(&mut panel, PointerKind::Drag, 45.0, 35.0);
+        assert!(panel.app().session.interaction_joined_by_tool());
+        panel.app().session.active_mut().unwrap().selection.target = Some(layer);
+        runs_in(&mut panel, 1);
+        assert_eq!(crate::panels::appearance::object_label(&panel.app()), "Layer");
+        {
+            let mut app = panel.app();
+            let st = app.session.active_mut().unwrap();
+            std::sync::Arc::make_mut(&mut st.doc).node_mut(layer).unwrap().opacity = 0.5;
+        }
+        assert!(runs_in(&mut panel, 1) > 0, "the panel redraws when the targeted layer's own opacity changes");
+        assert_eq!(runs_in(&mut panel, 10), 0, "an unchanged preview replays");
+        pointer(&mut panel, PointerKind::Up, 45.0, 35.0);
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the committed panel settles");
+    }
+
+    #[test]
+    fn a_corner_drag_refreshes_the_live_shape_label_in_both_directions() {
+        use vectorcraft_tools::PointerKind;
+
+        let mut panel = panel("appearance");
+        panel.app().select_tool("directSelection");
+        runs_in(&mut panel, 10);
+        pointer(&mut panel, PointerKind::Down, 50.0, 51.0);
+        pointer(&mut panel, PointerKind::Drag, 45.0, 46.0);
+        assert!(panel.app().session.interaction_joined_by_tool());
+        runs_in(&mut panel, 1);
+        assert!(panel.texts().iter().any(|(text, _)| text == "Rounded Rectangle"));
+        pointer(&mut panel, PointerKind::Drag, 65.0, 66.0);
+        assert_eq!(crate::panels::appearance::object_label(&panel.app()), "Rectangle");
+        assert!(runs_in(&mut panel, 1) > 0, "a sharp preview refreshes the label");
+        assert!(panel.texts().iter().any(|(text, _)| text == "Rectangle"));
+        pointer(&mut panel, PointerKind::Drag, 40.0, 41.0);
+        assert_eq!(crate::panels::appearance::object_label(&panel.app()), "Rounded Rectangle");
+        assert!(runs_in(&mut panel, 1) > 0, "a rounded preview refreshes the label");
+        assert!(panel.texts().iter().any(|(text, _)| text == "Rounded Rectangle"));
+        pointer(&mut panel, PointerKind::Drag, 35.0, 36.0);
+        assert_eq!(runs_in(&mut panel, 1), 0, "a radius change that keeps the kind replays");
+        pointer(&mut panel, PointerKind::Up, 35.0, 36.0);
+    }
+
+    /// The Selection tool drags the rectangle, in a group with `grouped`, and a fill it takes during the drag shows.
+    fn drag_then_paint(grouped: bool) {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut panel = panel("color");
+        let (moved, painted) = {
+            let mut app = panel.app();
+            let moved = app.session.active().and_then(|st| st.selection.objects.first().copied()).unwrap();
+            app.run("shape.rectangle", json!({"x": 120, "y": 120, "width": 40, "height": 40})).unwrap();
+            app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+            let painted = app.session.active().and_then(|st| st.selection.objects.first().copied()).unwrap();
+            app.run("select.set", json!({"ids": [moved.0]})).unwrap();
+            if grouped {
+                app.run("object.group", json!({})).unwrap();
+                let group = app.session.active().and_then(|st| st.selection.objects.first().copied()).unwrap();
+                assert_ne!(group, moved, "the group is selected");
+            }
+            app.select_tool("selection");
+            (moved, painted)
+        };
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Color panel");
+        let drag = |panel: &mut Panel, kind: PointerKind, at: f64| {
+            let mut app = panel.app();
+            let view = app.view_info();
+            app.session.pointer(&PointerEvent::new(kind, at, at), view).unwrap();
+        };
+        drag(&mut panel, PointerKind::Down, 30.0);
+        for at in [34.0, 38.0, 42.0] {
+            drag(&mut panel, PointerKind::Drag, at);
+        }
+        assert!(panel.app().session.interaction_joined_by_tool(), "the drag previews a move");
+        runs_in(&mut panel, 1);
+        let mut moves = 0;
+        for k in 0..10 {
+            drag(&mut panel, PointerKind::Drag, 44.0 + 2.0 * k as f64);
+            moves += runs_in(&mut panel, 1);
+        }
+        assert_eq!(moves, 0, "frames that only move the rectangle replay the Color panel");
+        {
+            let mut app = panel.app();
+            let st = app.session.active_mut().unwrap();
+            let fill = st.doc.node(painted).map(|n| n.appearance.clone()).unwrap();
+            std::sync::Arc::make_mut(&mut st.doc).node_mut(moved).unwrap().appearance = fill;
+        }
+        assert!(runs_in(&mut panel, 1) > 0, "a fill the selected rectangle takes during the drag runs the Color panel");
+        assert!(panel.shows_value_with(|v| v.eq_ignore_ascii_case("336699")), "and it shows the fill: {:?}", panel.values());
+        drag(&mut panel, PointerKind::Up, 64.0);
+        assert!(!panel.app().session.in_interaction(), "the drag has ended");
+        assert!(runs_in(&mut panel, 1) > 0, "the drag's end runs the Color panel");
     }
 
     /// The Character or Paragraph empty state, drawn without a scroll body; [`UNSCROLLED_HEIGHT`] holds its height.
@@ -463,5 +1806,227 @@ mod tests {
             assert!(!direct.is_empty(), "{id} paints text");
             assert_eq!(texts(id, false), direct, "the memoized {id} body lands where the direct one does");
         }
+    }
+
+    /// Introducing an outer memo view must also preserve the idle panels' existing plain layout.
+    /// Each fixture keeps one mode throughout construction and both edits, with its own app and caches.
+    #[test]
+    fn geometry_panel_pixels_match_the_plain_layout_through_selection_changes() {
+        use egui_kittest::TestRenderer as _;
+
+        struct Picture {
+            size: (u32, u32),
+            bytes: Vec<u8>,
+        }
+
+        fn pictures(id: &'static str, direct: bool) -> Vec<Picture> {
+            struct Restore(bool);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    DIRECT.with(|mode| mode.set(self.0));
+                }
+            }
+            let _restore = Restore(DIRECT.with(|mode| mode.replace(direct)));
+            let mut panel = panel_with_paint(id, true);
+            let mut renderer = egui_kittest::wgpu::WgpuTestRenderer::new();
+            let mut pictures = Vec::new();
+            for changed in [false, true] {
+                if changed {
+                    panel.app().run("shape.rectangle", json!({"x": 60, "y": 70, "width": 25, "height": 30})).unwrap();
+                }
+                runs_in(&mut panel, 12);
+                finish_requested_frames(&mut panel, id);
+                let before = runs();
+                panel.frame();
+                let body_runs = runs() - before;
+                if direct {
+                    assert!(body_runs > 0, "the plain {id} body actually draws");
+                } else {
+                    assert_eq!(body_runs, 0, "the settled {id} body replays");
+                }
+                let mut paint = panel.take_paint();
+                renderer.handle_delta(&mut paint.textures_delta);
+                let image = renderer.render(panel.ctx(), &paint).expect("the independent panel fixture renders");
+                assert!(image.width() > 0 && image.height() > 0);
+                assert!(image.pixels().any(|pixel| pixel.0[3] != 0), "{id} draws visible pixels");
+                pictures.push(Picture { size: image.dimensions(), bytes: image.into_raw() });
+            }
+            pictures
+        }
+
+        for id in super::DRAG_MEMOIZED {
+            let plain = pictures(id, true);
+            let memo = pictures(id, false);
+            assert_eq!(plain.len(), 2, "the plain history includes the initial and changed selection");
+            assert_eq!(memo.len(), plain.len(), "both fixtures run the full same history");
+            for (step, (plain, memo)) in plain.iter().zip(&memo).enumerate() {
+                assert_eq!(memo.size, plain.size, "{id} keeps the plain layout's image dimensions at step {step}");
+                assert!(
+                    memo.bytes == plain.bytes,
+                    "{id} changes the plain layout's pixels at step {step}; first differing channel {:?}",
+                    memo.bytes.iter().zip(&plain.bytes).position(|(left, right)| left != right),
+                );
+                eprintln!("perf19562 plain_layout_panel={id} step={step} pixels={} differing_channels=0", memo.size.0 * memo.size.1);
+            }
+        }
+    }
+
+    /// Compare actual rendered frames, including retained textures and font-atlas updates, rather than
+    /// only text positions or shapes. A replay must paint exactly what a fresh outer body paints.
+    #[test]
+    fn settled_panel_replay_preserves_rendered_pixels() {
+        use egui_kittest::TestRenderer as _;
+
+        for id in super::MEMOIZED.into_iter().chain(super::DRAG_MEMOIZED) {
+            let mut panel = panel_with_paint(id, true);
+            let mut renderer = egui_kittest::wgpu::WgpuTestRenderer::new();
+            for changed in [false, true] {
+                if changed {
+                    panel.app().run("shape.rectangle", json!({"x": 60, "y": 70, "width": 25, "height": 30})).unwrap();
+                }
+                runs_in(&mut panel, 12);
+                finish_requested_frames(&mut panel, id);
+                let before = runs();
+                panel.frame();
+                assert_eq!(runs(), before, "the settled {id} frame replays before its pixels are captured");
+                let mut paint = panel.take_paint();
+                renderer.handle_delta(&mut paint.textures_delta);
+                let replay = renderer.render(panel.ctx(), &paint).expect("the recorded replay renders");
+                assert!(replay.width() > 0 && replay.height() > 0, "{id} renders a real image");
+                assert!(replay.pixels().any(|pixel| pixel.0[3] != 0), "{id} paints visible pixels");
+                let fresh = {
+                    let _reset = ReplayAudit(panel.ctx().clone());
+                    craft::ui::testing::audit_replays(panel.ctx(), true);
+                    // The audit reruns the outer body in its exact memoized scope. Nested views may
+                    // replay, as they do in an ordinary fresh body; no widget IDs or layout versions change.
+                    let before = runs();
+                    panel.frame();
+                    assert!(runs() > before, "the audit actually reruns the {id} body");
+                    let mut paint = panel.take_paint();
+                    renderer.handle_delta(&mut paint.textures_delta);
+                    renderer.render(panel.ctx(), &paint).expect("the fresh outer body renders")
+                };
+                assert_eq!(replay.dimensions(), fresh.dimensions(), "{id} keeps its rendered dimensions after edit={changed}");
+                assert!(replay.as_raw() == fresh.as_raw(), "{id} replay and fresh body pixels differ after edit={changed}");
+                eprintln!("perf19562 pixels_panel={id} edit={changed} pixels={} differing_channels=0", replay.width() * replay.height());
+            }
+        }
+    }
+
+    #[test]
+    fn settled_geometry_panel_replay_preserves_clipped_shapes() {
+        // Use panels whose content has no asynchronously produced thumbnail texture.
+        for id in super::DRAG_MEMOIZED.into_iter().chain(["attributes", "cssProperties", "docInfo"]) {
+            let mut panel = panel(id);
+            for changed in [false, true] {
+                if changed {
+                    panel.app().run("shape.rectangle", json!({"x": 60, "y": 70, "width": 25, "height": 30})).unwrap();
+                }
+                runs_in(&mut panel, 12);
+                let before = runs();
+                let painted = |shapes: Vec<(egui::Rect, egui::Shape)>| {
+                    // Noop is an allocation placeholder and the tessellator paints nothing for it.
+                    shapes.into_iter().filter(|(_, shape)| !matches!(shape, egui::Shape::Noop)).collect::<Vec<_>>()
+                };
+                let replay = painted(panel.clipped_shapes());
+                assert_eq!(runs(), before, "{id} captures a replay");
+                assert!(!replay.is_empty(), "{id} paints clipped shapes");
+                let fresh = {
+                    let _reset = ReplayAudit(panel.ctx().clone());
+                    craft::ui::testing::audit_replays(panel.ctx(), true);
+                    let before = runs();
+                    let fresh = painted(panel.clipped_shapes());
+                    assert!(runs() > before, "the audit actually reruns the {id} body");
+                    fresh
+                };
+                assert_eq!(replay, fresh, "{id} ordered paint and clips after edit={changed}");
+            }
+        }
+    }
+
+    /// A floating window's passes are counted apart from the main window's, so the two can reach the same pass
+    /// number. A reading that changes after the main window's pass moves the generation in the floating window's
+    /// pass of the same number; a floating window's pass without a change keeps its generation.
+    #[test]
+    fn each_viewport_keeps_its_own_gesture_reading() {
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+            let input = egui::RawInput { viewport_id: id, viewports, ..Default::default() };
+            ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let ctx = crate::testing::ui_context();
+        ctx.set_embed_viewports(false);
+        let child = egui::ViewportId::from_hash_of("floating panel");
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("circle");
+        app.session.set_tool_option("roundSizes", &json!(false));
+        let encodings = TOOL_OPTIONS_KEYS.with(Cell::get);
+        let mut options = Vec::new();
+        let reading = Cell::new(1u32);
+        let generation = |ctx: &egui::Context| super::Kept::generation(ctx, "viewports", None, || Some(reading.get()), |a: &u32, b| a != b);
+        let mut floating = Vec::new();
+        for change in [false, true, false] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let main_pass = ui.ctx().cumulative_pass_nr();
+                generation(ui.ctx());
+                let main_options = super::inputs::tool_options(&app, ui.ctx());
+                if change {
+                    reading.set(2);
+                    app.session.set_tool_option("roundSizes", &json!(true));
+                }
+                ui.ctx().show_viewport_immediate(child, egui::ViewportBuilder::default(), |ui, _| {
+                    assert_eq!(ui.ctx().cumulative_pass_nr(), main_pass, "the two windows are at the same pass number");
+                    floating.push(generation(ui.ctx()));
+                    let floating_options = super::inputs::tool_options(&app, ui.ctx());
+                    options.push((main_options, floating_options));
+                });
+            })
+            .textures_delta
+            .clear();
+        }
+        assert_eq!(floating.len(), 3, "the floating window ran once in each frame");
+        assert!(floating[1].1, "the change after the main window's pass moves the floating window's reading");
+        assert_ne!(floating[1].0, floating[0].0, "and its generation");
+        assert!(!floating[2].1, "a pass without a change does not move it");
+        assert_eq!(floating[2].0, floating[1].0, "and keeps its generation");
+        assert_eq!(options[0].0, options[0].1);
+        assert_ne!(options[1].0, options[1].1, "the floating window reads the change made after the main window's read");
+        assert_eq!(options[2].0, options[2].1);
+        assert_eq!(TOOL_OPTIONS_KEYS.with(Cell::get) - encodings, 4, "each viewport encodes each of its two distinct option readings once");
+    }
+
+    /// The style key of type leaves out what a move changes (the offset of its transform and its cached layout) and
+    /// keeps its scale and its type settings.
+    #[test]
+    fn the_style_key_of_type_keeps_what_a_move_does_not_change() {
+        let panel = panel("character");
+        let t = {
+            let mut app = panel.app();
+            app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+            let st = app.session.active().unwrap();
+            let id = st.selection.objects.first().copied().unwrap();
+            match &st.doc.node(id).unwrap().kind {
+                vectorcraft_doc::NodeKind::Text(t) => vectorcraft_doc::TextObject::clone(t),
+                _ => panic!("text.create makes type"),
+            }
+        };
+        let key = |t: &vectorcraft_doc::TextObject| super::ObjectStyle::unplaced(t);
+        let [a, b, c, d, e, f] = t.xf.as_coeffs();
+        let mut moved = t.clone();
+        moved.xf = craft_geom::Affine::new([a, b, c, d, e + 40.0, f + 25.0]);
+        moved.cached_baselines = vec![(craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(90.0, 0.0))];
+        assert_eq!(key(&moved), key(&t), "a move leaves the key as it was");
+        assert!(key(&moved).cached_baselines.is_empty(), "the key holds no cached baselines");
+        let mut scaled = t.clone();
+        scaled.xf = craft_geom::Affine::new([a * 2.0, b, c, d * 2.0, e, f]);
+        assert_ne!(key(&scaled), key(&t), "a scale changes the key");
+        let mut vertical = t.clone();
+        vertical.vertical = !t.vertical;
+        assert_ne!(key(&vertical), key(&t), "vertical type changes the key");
+        let mut counted = t.clone();
+        counted.list_count += 1;
+        assert_ne!(key(&counted), key(&t), "a list count changes the key");
     }
 }

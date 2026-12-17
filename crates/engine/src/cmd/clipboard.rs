@@ -20,7 +20,9 @@ use craft_geom::{PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
-use vectorcraft_doc::{Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextStyleDef};
+use vectorcraft_doc::{
+    Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
+};
 
 pub use flavours::{
     AI, BITMAP, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, is_address, names_a_picture,
@@ -34,7 +36,7 @@ use crate::DocState;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
-        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
+        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty), its width and height in the units of the document they came from, as Save As SVG writes them. Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
         cmd!(
             query "clipboard.importSvg",
             "Load SVG into Clipboard",
@@ -126,6 +128,13 @@ pub struct Clipboard {
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
     pub colors_converted: bool,
+    /// The units of the document the objects came from. The clipboard's SVG writes its size in
+    /// them, as Save As SVG writes that document's.
+    pub units: vectorcraft_doc::Unit,
+    /// The type a Copy or Cut in the Type tool took, at its size in the document, for a paste
+    /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
+    /// type.
+    pub type_range: Option<Arc<TypeFragment>>,
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -285,13 +294,38 @@ impl Clipboard {
         !self.nodes.is_empty() || !self.artboards.is_empty()
     }
 
-    /// One newly made clipboard object and the source document resources it uses. Type-range
-    /// Copy builds an object from selected runs rather than copying a whole document node.
-    pub fn from_node(st: &DocState, node: Node) -> Self {
-        let mut clip = Self::gather(&st.doc, vec![node]);
+    /// The type a Copy or Cut in the Type tool takes: bytes `range` of type object `id`, or with
+    /// `None` the whole threaded story `id` is a frame of. It is kept for a paste into type
+    /// ([`Self::type_range`]) and as point type with the document resources it uses. `None` when
+    /// there are no characters to copy.
+    pub fn of_type(st: &DocState, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
+        let text = |id: NodeId| match &st.doc.node(id)?.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        };
+        let copy = |t: &TextObject, a, b| t.fragment_to_document(vectorcraft_text::edit::copy_range(t, a, b));
+        let fragment = match range {
+            Some(r) => copy(text(id)?, r.start, r.end),
+            None => {
+                let mut all = TypeFragment::default();
+                for t in st.doc.story_of(id).into_iter().filter_map(text) {
+                    all.append(copy(t, 0, usize::MAX));
+                }
+                all
+            }
+        };
+        if fragment.runs.iter().all(|r| r.text.is_empty()) {
+            return None;
+        }
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "", vectorcraft_doc::CharStyle::default());
+        t.runs = fragment.runs.clone();
+        t.ruby = fragment.ruby.clone();
+        t.set_paragraph_styles(fragment.paras.clone());
+        let mut clip = Self::gather(&st.doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
         clip.source_doc = Some(st.uid);
         clip.source_profiles = Some(super::colormgmt::effective_profiles(&st.doc));
-        clip
+        clip.type_range = Some(Arc::new(fragment));
+        Some(clip)
     }
 
     /// Objects `roots` of `st`'s document with their resources, source artboard and layers.
@@ -488,6 +522,9 @@ impl Clipboard {
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
+            units: self.units,
+            // Conversion is for a paste of the objects.
+            type_range: None,
         }
     }
 
@@ -496,7 +533,10 @@ impl Clipboard {
         if !self.has_art() {
             return None;
         }
-        let d = self.to_document();
+        let mut d = self.to_document();
+        // Sized in the source document's units, so SVG readers that treat unitless lengths as
+        // CSS pixels (96 per inch) read a millimeter document's art at its size.
+        d.units = self.units;
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
         let flat = super::rasterfx::flatten_pixel_effects(&d);
         Some(vectorcraft_svg::export(
@@ -566,7 +606,8 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let st = s.doc()?;
-    let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards);
+    let same_doc = s.clipboard.source_doc == Some(st.uid);
+    let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards, same_doc);
     let list: Vec<Value> = converted
         .as_ref()
         .unwrap_or(&s.clipboard)

@@ -225,8 +225,10 @@ impl ParamSchema {
     }
 
     /// `params` checked against the schema: the first problem as an error naming the parameter,
-    /// or, when it has none, `params` with the defaults of its omitted values filled in (`None`
-    /// when no default was filled in, so `params` is used as it is). Null params read as `{}`.
+    /// or, when it has none, `params` with the defaults of its omitted values filled in and the
+    /// null values of parameters that read null as omitted ([`Param::null_omitted`]) left out
+    /// (`None` when nothing was filled in or left out, so `params` is used as it is). Null params
+    /// read as `{}`.
     pub fn validate(&self, params: &Value) -> Result<Option<Value>, ParamError> {
         self.validate_as(params, false)
     }
@@ -527,15 +529,17 @@ fn check_object(
     if let Some((key, _)) = given.iter().find(|(k, v)| refused(k, v)) {
         return Err(ParamError { path: At::Key(at, key).text(), problem: Problem::Unknown { keys: params.iter().map(|p| p.name).collect() } });
     }
-    // The changes are applied once every value has passed, so no refused value is ever copied.
-    let mut changes: Vec<(&'static str, Value)> = Vec::new();
+    // The changes are applied once every value has passed, so no refused value is ever copied. A
+    // change of `None` removes the key: a null read as omitted is left out, so the command reads
+    // it as omitted too.
+    let mut changes: Vec<(&'static str, Option<Value>)> = Vec::new();
     for p in params {
         let here = At::Key(at, p.name);
         match given.get(p.name) {
-            Some(Value::Null) if p.null_omitted => {}
+            Some(Value::Null) if p.null_omitted => changes.push((p.name, None)),
             Some(v) => {
                 if let Some(changed) = check_value(&here, depth, &p.ty, v, p.lenient, saved)? {
-                    changes.push((p.name, changed));
+                    changes.push((p.name, Some(changed)));
                 }
                 continue;
             }
@@ -546,7 +550,7 @@ fn check_object(
         if let Omitted::Value(json) = p.omitted
             && let Ok(v) = serde_json::from_str::<Value>(json)
         {
-            changes.push((p.name, v));
+            changes.push((p.name, Some(v)));
         }
     }
     if changes.is_empty() {
@@ -554,7 +558,10 @@ fn check_object(
     }
     let mut filled = given.clone();
     for (name, v) in changes {
-        filled.insert(name.to_string(), v);
+        match v {
+            Some(v) => _ = filled.insert(name.to_string(), v),
+            None => _ = filled.remove(name),
+        }
     }
     Ok(Some(filled))
 }
