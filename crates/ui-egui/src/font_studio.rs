@@ -93,6 +93,10 @@ pub(crate) struct Studio {
     character_set: usize,
     #[serde(skip)]
     character_set_name: String,
+    /// The last custom set change, in English, with the characters it applied to. It shows until
+    /// another set is picked or the characters change, so a later change is announced again.
+    #[serde(skip)]
+    character_set_notice: Option<(&'static str, String)>,
     #[serde(skip)]
     add_all_missing: bool,
 }
@@ -588,6 +592,7 @@ fn pick_character_set(studio: &mut Studio, picked: usize) {
         None => character_set_characters(studio, picked),
     };
     studio.character_set = picked;
+    studio.character_set_notice = None;
     studio.character_set_name =
         picked.checked_sub(CHARACTER_SETS.len() + 1).and_then(|index| studio.character_sets.keys().nth(index)).cloned().unwrap_or_default();
     if let Some(characters) = characters {
@@ -599,15 +604,18 @@ fn pick_character_set(studio: &mut Studio, picked: usize) {
 /// Saves the checked characters as the custom set named in the name field and selects it.
 fn save_character_set(studio: &mut Studio) {
     let name = studio.character_set_name.trim().to_owned();
-    studio.character_sets.insert(name.clone(), studio.coverage.clone());
+    let replaced = studio.character_sets.insert(name.clone(), studio.coverage.clone()).is_some();
     let position = studio.character_sets.keys().position(|key| *key == name).unwrap_or_default();
     studio.character_set = CHARACTER_SETS.len() + 1 + position;
+    let message = if replaced { "Character set replaced." } else { "Character set saved." };
+    studio.character_set_notice = Some((message, studio.coverage.clone()));
 }
 
 /// Removes the selected custom set and selects the typed characters.
 fn remove_character_set(studio: &mut Studio) {
     if let Some(key) = studio.character_set.checked_sub(CHARACTER_SETS.len() + 1).and_then(|index| studio.character_sets.keys().nth(index)).cloned() {
         studio.character_sets.remove(&key);
+        studio.character_set_notice = Some(("Character set removed.", studio.coverage.clone()));
     }
     studio.character_set = 0;
 }
@@ -616,7 +624,15 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     let tr = |message: &'static str| crate::i18n::tr(lang, message);
     let mut entries = vec![Entry::new(0, tr("Typed characters").to_owned())];
     entries.extend(CHARACTER_SETS.iter().enumerate().map(|(index, &(name, _))| Entry::new(index + 1, tr(name).to_owned())));
-    entries.extend(studio.character_sets.keys().enumerate().map(|(index, name)| Entry::new(CHARACTER_SETS.len() + 1 + index, name.clone())));
+    // Custom entries are marked so a custom name never reads as Typed characters or a built-in set.
+    let custom_label = tr("{name} (custom)");
+    entries.extend(
+        studio
+            .character_sets
+            .keys()
+            .enumerate()
+            .map(|(index, name)| Entry::new(CHARACTER_SETS.len() + 1 + index, custom_label.replace("{name}", name))),
+    );
     if studio.character_set >= entries.len() {
         studio.character_set = 0;
     }
@@ -646,6 +662,12 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
             ui.memory_mut(|memory| memory.request_focus(characters_field));
         }
     });
+    if studio.character_set_notice.as_ref().is_some_and(|(_, characters)| *characters != studio.coverage) {
+        studio.character_set_notice = None;
+    }
+    if let Some((message, _)) = &studio.character_set_notice {
+        Notice::new(Tone::Good, tr(message)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+    }
     let saved = studio.saved.as_ref().and_then(|settings| settings.get("characterSets")).cloned().unwrap_or_else(|| serde_json::json!({}));
     if serde_json::to_value(&studio.character_sets).ok().as_ref() != Some(&saved) {
         ui.label(tr("Click Save Settings to keep custom character sets with the document."));
@@ -1660,6 +1682,20 @@ mod tests {
         assert_eq!(harness.state().character_set, CHARACTER_SETS.len() + 1);
         assert!(!disabled(&harness, "Remove character set"));
         assert!(!disabled(&harness, "Replace character set"), "the name now names a saved set");
+        harness.get_by_label("Character set saved.");
+        assert!(
+            harness.query_by_label("Mine (custom)").is_some() || harness.query_by_value("Mine (custom)").is_some(),
+            "the picker marks a custom set"
+        );
+        save_character_set(harness.state_mut());
+        harness.run();
+        harness.get_by_label("Character set replaced.");
+        harness.state_mut().coverage = "xyw".into();
+        harness.run();
+        assert!(harness.query_by_label("Character set replaced.").is_none(), "editing the characters clears the notice");
+        save_character_set(harness.state_mut());
+        harness.run();
+        harness.get_by_label("Character set replaced.");
         harness.get_by_label("Click Save Settings to keep custom character sets with the document.");
         harness.get_by_label("Character set coverage").click();
         harness.run();
@@ -1669,6 +1705,7 @@ mod tests {
         harness.run();
         assert!(harness.state().character_sets.is_empty());
         assert_eq!(harness.state().character_set, 0);
+        harness.get_by_label("Character set removed.");
         assert!(harness.query_by_label("Click Save Settings to keep custom character sets with the document.").is_none());
         harness.state_mut().character_set_name = "Greek".into();
         harness.run();

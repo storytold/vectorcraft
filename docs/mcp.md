@@ -212,7 +212,9 @@ sets or a custom set. The built-in sets are:
 
 To make a custom set, enter its characters, type a **Character set name** and
 click **Save as character set**. **Remove character set** deletes the selected
-custom set. Click **Save Settings** to keep custom sets with the document.
+custom set. The picker lists each custom set with "(custom)" after its name,
+and the panel shows a message when a set is saved, replaced or removed. Click
+**Save Settings** to keep custom sets with the document.
 **Add all missing artboards** adds an artboard for every missing character in
 one undo step and opens the first one. It adds at most 1,000 artboards at a
 time. **Character set coverage** lists, for each built-in and custom set, how

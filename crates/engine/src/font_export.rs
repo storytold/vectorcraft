@@ -276,14 +276,15 @@ pub(crate) fn add_glyph_artboards(session: &mut crate::Session, p: &Value) -> cr
     let mut mapped = glyph_artboards(&scratch, "").map_err(|error| bad(CMD, error))?;
     let missing = glyph_coverage(&mapped, &characters).missing;
     let unsupported = listed_unsupported(&characters);
+    // Nothing to add is never an error, even on a drawing already past the glyph limit.
+    if missing.is_empty() {
+        return Ok(json!({"indices": [], "unsupported": unsupported}));
+    }
     if missing.len() > MAX_ADDED_GLYPH_ARTBOARDS {
         return Err(bad(CMD, "Add at most 1,000 glyph artboards at a time."));
     }
     if mapped.len() + missing.len() > MAX_MAPPED_GLYPHS {
         return Err(bad(CMD, GLYPH_LIMIT_ERROR));
-    }
-    if missing.is_empty() {
-        return Ok(json!({"indices": [], "unsupported": unsupported}));
     }
     let artwork_bounds = glyph_artwork_bounds(&scratch);
     let mut planned = Vec::with_capacity(missing.len());
@@ -4067,6 +4068,20 @@ mod tests {
         assert_eq!(session.journal.len(), saved_steps);
         assert_eq!(saved_steps, undo_steps + 1);
         assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
+    }
+
+    #[test]
+    fn add_glyph_artboards_with_nothing_missing_ignores_the_glyph_limit() {
+        let mut doc = Document::new(300., 500.);
+        let rect = doc.artboards[0].rect;
+        doc.artboards = ('\u{10000}'..).take(MAX_MAPPED_GLYPHS + 1).zip(1..).map(|(ch, id)| new_glyph_artboard(id, ch, rect)).collect();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let steps = session.journal.len();
+        let result = session.execute("document.addGlyphArtboards", &json!({"characters": "\u{10000}"})).unwrap();
+        assert_eq!(result, json!({"indices": [], "unsupported": []}));
+        assert_eq!(session.journal.len(), steps);
+        assert_eq!(session.doc().unwrap().doc.artboards.len(), MAX_MAPPED_GLYPHS + 1);
     }
 
     #[test]
