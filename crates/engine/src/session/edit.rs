@@ -1181,7 +1181,8 @@ impl Session {
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
         let ends = renumbered(&it.selection, &it.doc, &st.doc) || field_changed;
-        self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped));
+        let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
+        self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art));
         if ends {
             self.clear_deferred_overlay_cache();
             return;
@@ -1262,8 +1263,10 @@ impl Session {
     /// interaction keeps none of them, so a commit does not journal them again and a cancel has nothing of theirs to drop.
     /// With no `journal_start` (the command took earlier entries out of the journal, so the preview's own input is gone)
     /// they are dropped. When the document `uid` had an undo group open before the command (`grouped`) and still has
-    /// one, the entry joins it, so canceling the group drops it with the edits it acted on.
-    fn journal_rebased_preview(&mut self, it: &mut Interaction, journal_start: Option<usize>, (uid, grouped): (u64, bool)) {
+    /// one, the entry joins it, so canceling the group drops it with the edits it acted on. When the preview left the art
+    /// as it was (`kept_art`), a save inside it dated the document under the preview, so the entry also carries
+    /// [`cmd::fileio::PREVIEW_KEPT_ART`] and a replay keeps those dates.
+    fn journal_rebased_preview(&mut self, it: &mut Interaction, journal_start: Option<usize>, (uid, grouped, kept_art): (u64, bool, bool)) {
         let mut direct = std::mem::take(&mut it.preview_commands);
         it.clear_preview_commands();
         let Some(journal_start) = journal_start.filter(|_| !direct.is_empty()) else { return };
@@ -1273,6 +1276,9 @@ impl Session {
             entry = ("command.batch".into(), serde_json::json!({ "commands": [standalone_batch_step(entry)] }));
         }
         entry.1[cmd::fileio::DISCARDED_PREVIEW] = Value::Bool(true);
+        if kept_art {
+            entry.1[cmd::fileio::PREVIEW_KEPT_ART] = Value::Bool(true);
+        }
         let last = self.journal.len();
         // Move the entries from `at` on one place later, and put the new one at `at`. The push can let the oldest
         // entries go, so `at` is taken after it.

@@ -716,6 +716,66 @@ fn a_rebased_dialog_preview_replays_without_its_swatch_rename() {
     assert_eq!(replayed.take_swatch_renames(), vec![], "the replayed preview's rename is not recorded");
 }
 
+/// A save made inside a dialog's preview that changes no art dates the document, and a replay of the rebased preview
+/// keeps those dates. A Caps Lock step in the preview leaves the host's override flag alone in the replay too.
+#[test]
+fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-save");
+    let (mut s, target, other) = two_squares(true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let batch = json!({"commands": [
+        {"command": "select.set", "params": {"ids": [target.0, other.0]}},
+        {"command": "view.capsLock", "params": {"on": true}}
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    let path = dir.join("preview.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": path, "modified": 2_000_000_100})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(2_000_000_100), "the save dates the document");
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(2_000_000_100), "the dates stay after the cancel");
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the save is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "the replay keeps the save's dates");
+    assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+    assert_eq!(replayed.caps_lock_set, s.caps_lock_set, "the preview's Caps Lock step sets no override");
+}
+
+/// A dialog's preview whose edits cancel out, with a copy made inside it, replays on a saved document so that undoing the
+/// outside edit that rebased the preview leaves the replayed document saved, as it leaves the live one.
+#[test]
+fn a_rebased_dialog_preview_that_cancels_out_replays_with_the_saved_document() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-saved");
+    let (mut s, target, other) = two_squares(true);
+    let path = dir.join("saved.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert!(!replayed.doc().unwrap().is_dirty(), "the replay saves the document");
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let batch = json!({"commands": [
+        {"command": "object.move", "params": {"ids": [target.0], "dx": 10, "dy": 0}},
+        {"command": "object.move", "params": {"ids": [target.0], "dx": -10, "dy": 0}}
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    s.execute("edit.undo", &json!({})).unwrap();
+    replayed.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().is_dirty(), "the undo returns the live document to the saved one");
+    assert!(!replayed.doc().unwrap().is_dirty(), "the undo returns the replayed document to the saved one");
+}
+
 /// Every object of the first layer but `other`, as the document has it.
 fn others(s: &Session, other: NodeId) -> Vec<vectorcraft_doc::Node> {
     let d = &s.doc().unwrap().doc;

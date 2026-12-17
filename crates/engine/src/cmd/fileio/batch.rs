@@ -17,8 +17,13 @@ pub(crate) const KEEP_NEW_ART_PAINTS: &str = "keepNewArtPaints";
 /// new-art paints, the swatch change record, the selected gradient marks and Appearance row, and the art, the
 /// selection, the undo history and open undo group, the current layer, the highlighted rows and variable and the
 /// isolation of the document active when the batch began. The preview's paint does not go into Recent Colors. What the
-/// steps did elsewhere, such as a copy to the clipboard or a saved file, stays. Only a replay reads it.
+/// steps did elsewhere, such as a copy to the clipboard or a saved file, stays, and so does the Caps Lock override the
+/// host set. Only a replay reads it.
 pub(crate) const DISCARDED_PREVIEW: &str = "discardedPreview";
+/// Journal metadata next to [`DISCARDED_PREVIEW`]: the live preview left the art as it was, so the dates a save inside
+/// it stamped stayed on the document. A replay puts the art back and keeps the created and modified dates the steps
+/// left.
+pub(crate) const PREVIEW_KEPT_ART: &str = "previewKeptArt";
 
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
@@ -209,13 +214,27 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
             s.paint.clone_from(&saved.0);
             s.put_gradient_marks(gradient_marks);
             s.active_appearance_item = appearance_item;
+            // A `view.capsLock` step in the live preview left the host's override flag alone.
+            s.caps_lock_set = caps_lock.1;
             if let Some(before) = active.and_then(|i| start.get(i))
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == before.uid)
             {
-                if st.doc.peek_next_id() > before.doc.peek_next_id() {
-                    st.rollbacks += 1;
+                // The document from before the batch comes back, the same one the live session kept. After a preview
+                // that kept the art, the dates a save inside it stamped stay.
+                let mut back = before.doc.clone();
+                let dates = |d: &Document| (d.metadata.created, d.metadata.modified);
+                let saved_dates = p.get(PREVIEW_KEPT_ART) == Some(&Value::Bool(true)) && dates(&back) != dates(&st.doc);
+                if saved_dates {
+                    let restored = Arc::make_mut(&mut back);
+                    (restored.metadata.created, restored.metadata.modified) = dates(&st.doc);
                 }
-                st.doc = before.doc.clone();
+                // A document that differs only in the dates a save stamped stays as the save left it.
+                if !(saved_dates && *back == *st.doc) {
+                    if st.doc.peek_next_id() > before.doc.peek_next_id() {
+                        st.rollbacks += 1;
+                    }
+                    st.doc = back;
+                }
                 st.selection.clone_from(&before.selection);
                 st.history = before.history.clone();
                 // Keeping the steps' interaction moved the open undo group's baseline; the live preview never did.
