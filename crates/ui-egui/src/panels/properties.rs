@@ -336,6 +336,7 @@ fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     app.session.tool_wants_text().hash(&mut h);
     app.session.active().map(|st| (st.uid, st.revision, st.isolation)).hash(&mut h);
     app.ui.quick_actions.hash(&mut h);
+    app.session.prefs.ungroup_keeps_clipping_masks.hash(&mut h);
     h.finish()
 }
 
@@ -385,6 +386,15 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
             kinds().all(|kind| matches!(kind, Some(NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }))),
         )
     });
+    // With Ungroup Keeps Clipping Masks on, Ungroup is offered only when a selected object it acts on is a group
+    // that is not a clip group.
+    let ungroups = has_group
+        && (!app.session.prefs.ungroup_keeps_clipping_masks
+            || app.session.active().is_some_and(|st| {
+                vectorcraft_engine::cmd::selected_root_ids(&app.session)
+                    .into_iter()
+                    .any(|id| st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Group { clip: false, .. })))
+            }));
     let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
     // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
     // it, as the Properties panel overview lists them
@@ -403,7 +413,7 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     add(merge_live_paint, tl!("Merge Live Paint"), "livePaint.merge");
     add(blend_options, tl!("Blend Options"), "ui.blendOptions");
     add(repeat_options, tl!("Repeat Options"), "object.repeat.options");
-    add(has_group, tl!("Ungroup"), "object.ungroup");
+    add(ungroups, tl!("Ungroup"), "object.ungroup");
     add(n_sel == 1 && has_group, tl!("Isolate Group"), "object.isolate");
     add(is_live, tl!("Expand Shape"), "object.expandShape");
     // A dynamic symbol instance with appearance changes of its own: Reset shows the symbol's again.

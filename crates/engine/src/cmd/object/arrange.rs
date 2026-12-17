@@ -173,11 +173,19 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     Ok(d.wrap(ids, |children| Node::group(gid, children))?)
 }
 
-pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
+/// The status message of an Ungroup that leaves every selected group whole because each is a clip group.
+const UNGROUP_KEEPS_CLIP_GROUPS: &str = "Ungroup leaves clipping masks whole: use Object › Clipping Mask › Release to remove a mask";
+
+pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
+    let clips = ungroups_clip_groups(s, p)?;
     let ids = selected_roots(s)?;
-    // With no group selected, the document, the selection and the undo history stay as they are.
+    let takes = |n: &Node| matches!(n.kind, NodeKind::Group { clip, .. } if clips || !clip);
+    // With no group to take apart, the document, the selection and the undo history stay as they are.
     let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }))) {
+    if !ids.iter().any(|id| d.node(*id).is_some_and(takes)) {
+        if ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { clip: true, .. }))) {
+            return Ok(json!({ "warning": UNGROUP_KEEPS_CLIP_GROUPS }));
+        }
         return ok();
     }
     s.edit("Ungroup", |d, sel| {
@@ -189,6 +197,10 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
                 new_sel.push(*id);
                 continue;
             };
+            if *clip && !clips {
+                new_sel.push(*id);
+                continue;
+            }
             let mut out = Vec::with_capacity(children.len());
             for c in children {
                 let mut c = (**c).clone();
@@ -208,6 +220,21 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+/// Does Ungroup take clip groups apart (`includeClipGroups` param, else General › Ungroup Keeps Clipping
+/// Masks off)? Noted in the journal, so a replay ungroups the same way whatever the preference is at the
+/// time. A saved step without `includeClipGroups` was recorded before the preference existed, so it takes
+/// clip groups apart as it did then. Outside a replay, params that are not an object are refused, since
+/// the journal could not note the value in them.
+fn ungroups_clip_groups(s: &mut Session, p: &Value) -> Result<bool> {
+    if !s.replaying() && !matches!(p, Value::Null | Value::Object(_)) {
+        return Err(bad("object.ungroup", "params must be an object"));
+    }
+    let default = s.replaying() || !s.prefs.ungroup_keeps_clipping_masks;
+    let on = crate::cmd::switch_or(p, "includeClipGroups", default, "object.ungroup")?;
+    s.note_journal("includeClipGroups", json!(on));
+    Ok(on)
 }
 
 pub(super) fn lock(s: &mut Session, _: &Value) -> Result<Value> {

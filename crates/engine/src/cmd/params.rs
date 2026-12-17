@@ -1136,6 +1136,13 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         check_effect_params(id, effect, given)?;
     }
     check_export_options(id, params)?;
+    // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
+    if id == "object.ungroup" {
+        if !matches!(params, Value::Null | Value::Object(_)) {
+            return Err(bad(id, "params must be an object"));
+        }
+        super::switch_or(params, "includeClipGroups", false, id)?;
+    }
     if UNCHECKED.contains(&id) {
         return Ok(());
     }

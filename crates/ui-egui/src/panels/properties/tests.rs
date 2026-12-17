@@ -195,6 +195,26 @@ fn one_group_offers_ungroup_and_isolate_group() {
     assert!(!panel.shows("Unite") && !panel.shows("Make Clipping Mask"), "one group");
 }
 
+/// A clip group offers Ungroup while Ungroup Keeps Clipping Masks is off, and not while it is on; a plain group
+/// selected with it still offers Ungroup.
+#[test]
+fn ungroup_keeps_clipping_masks_hides_ungroup_for_a_clip_group() {
+    let mut app = new_app();
+    let (art, mask) = (rect(&mut app, 20.0, 20.0, 80.0, 80.0), rect(&mut app, 30.0, 30.0, 40.0, 40.0));
+    let clip = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [clip]})).unwrap();
+
+    let mut panel = Panel::new(app, quick_action_buttons);
+    assert!(panel.shows("Ungroup"), "off: a clip group offers Ungroup");
+    panel.app().run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Ungroup"), "on: a clip group does not offer Ungroup");
+    let plain = group_at(&mut panel.app(), 200.0);
+    panel.app().run("select.set", json!({"ids": [clip, plain]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Ungroup"), "on: a plain group selected with it still offers Ungroup");
+}
+
 /// Several paths, or a compound path with another path, offer Group, Make Clipping Mask and Unite.
 /// Unite joins them in one undo step. A path selected with type does not offer Unite.
 #[test]
