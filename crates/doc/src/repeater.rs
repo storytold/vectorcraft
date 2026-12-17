@@ -189,10 +189,11 @@ impl RepeaterGrid {
     }
 
     /// Whether the layout reads `path_options.gap` as a fixed segment gap, which then needs at
-    /// least [`MIN_FIXED_SEGMENT_GAP`]. Only ZigZag and Waves do; radial geometries read the
-    /// radial gap instead.
+    /// least [`MIN_FIXED_SEGMENT_GAP`]. Only ZigZag and Waves with automatic segments do: a nonzero
+    /// Fixed Segments count sets the spacing, and radial geometries read the radial gap instead.
     pub fn fixes_path_gap(&self) -> bool {
-        self.path_options.fixed_segment_gap && matches!(self.geometry, RepeaterGeometry::ZigZag | RepeaterGeometry::Waves)
+        let p = &self.path_options;
+        p.fixed_segment_gap && p.fixed_segments == 0 && matches!(self.geometry, RepeaterGeometry::ZigZag | RepeaterGeometry::Waves)
     }
 
     /// The steps from one cell to the next across (x) and down (y), before Fixed Tile Count.

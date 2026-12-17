@@ -507,6 +507,22 @@ fn a_radial_fixed_segment_gap_reads_the_radial_gap_not_a_zero_path_gap() {
 }
 
 #[test]
+fn fixed_segments_take_a_zero_fixed_segment_gap() {
+    let mut s = session();
+    shapes(&mut s);
+    id_of(&s.execute("object.repeater.make", &json!({"geometry": "waves"})).unwrap());
+    // A nonzero Fixed Segments count sets the spacing, so the unused gap may be 0.
+    let fixed = json!({"pathOptions": {"fixedSegments": 4, "fixedSegmentGap": true, "gap": 0}});
+    s.execute("object.repeater.options", &fixed).unwrap();
+    s.execute("object.repeater.options", &json!({"geometry": "zigZag"})).unwrap();
+    assert_eq!(info(&mut s)["pathOptions"]["gap"], json!(0.0));
+    // Automatic segments read the gap again, so it needs the minimum.
+    let err = s.execute("object.repeater.options", &json!({"pathOptions": {"fixedSegments": 0}})).unwrap_err().to_string();
+    assert!(err.contains("at least 0.001 pt"), "{err}");
+    s.execute("object.repeater.options", &json!({"pathOptions": {"fixedSegments": 0, "gap": 0.5}})).unwrap();
+}
+
+#[test]
 fn release_gives_back_the_shapes_and_the_boundary() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);
