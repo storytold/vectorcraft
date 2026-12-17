@@ -387,8 +387,7 @@ mod tests {
         assert!(cache.stroke(&st).is_none());
     }
 
-    #[test]
-    fn pattern_raster_ends_paint_from_document_resources() {
+    fn raster_ends_document() -> Document {
         use vectorcraft_brush::{Brush, BrushKind, Colorization, PatternBrush};
         use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
 
@@ -428,6 +427,12 @@ mod tests {
                 }),
             }],
         );
+        d
+    }
+
+    #[test]
+    fn pattern_raster_ends_paint_from_document_resources() {
+        let d = raster_ends_document();
         let mut renderer = Renderer::new();
         let painted = render(&mut renderer, &d);
         for x in [30, 170] {
@@ -437,6 +442,30 @@ mod tests {
         }
         assert!(dark(painted.pixel(100, 50)), "side remains black");
         assert_eq!(render(&mut renderer, &d).pixels, painted.pixels, "cached rendering retains the image ends");
+    }
+
+    #[test]
+    fn curved_pattern_raster_ends_paint_the_mapped_image_frames() {
+        use craft_geom::{BezPath, PathData};
+        use vectorcraft_doc::NodeKind;
+
+        let mut d = raster_ends_document();
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut curve = BezPath::new();
+        curve.move_to((20.0, 65.0));
+        curve.curve_to((60.0, 5.0), (140.0, 5.0), (180.0, 65.0));
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("a stroked path") };
+        *path = PathData::from_bezpath(&curve);
+        let mut renderer = Renderer::new();
+        let painted = render(&mut renderer, &d);
+        // These points lie inside the first and last 20-point spans of the curve.
+        for x in [28, 172] {
+            let p = painted.pixel(x, 54);
+            assert!(p[0] > 200 && p[1] < 50 && p[2] < 50, "mapped image at {x}: {p:?}");
+            assert_eq!(painted.pixel(x, 70), [255, 255, 255, 255], "outside the mapped frame");
+        }
+        assert!(dark(painted.pixel(100, 20)), "the side remains a vector tile");
+        assert_eq!(render(&mut renderer, &d).pixels, painted.pixels);
     }
 
     #[test]
