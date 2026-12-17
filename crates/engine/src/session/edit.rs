@@ -998,6 +998,8 @@ impl Session {
             self.active_appearance_item = row.before.clone();
         }
         let journaled = reselect.is_some();
+        let journal_start = Some(self.journal.len());
+        let undo_grouped = self.docs.iter().any(|d| d.uid == uid && d.undo_group.is_some());
         if let Some(steps) = reselect {
             let (from, grouped) = (self.journal.len(), self.undo_group_docs());
             for step in steps {
@@ -1020,6 +1022,8 @@ impl Session {
             appearance_item,
             paint,
             journaled,
+            journal_start,
+            undo_grouped,
             refused: false,
         });
         if previewed {
@@ -1058,6 +1062,8 @@ impl Session {
             appearance_item,
             paint,
             journaled,
+            journal_start,
+            undo_grouped,
             refused,
         }) = self.held_interaction.take()
         else {
@@ -1174,10 +1180,13 @@ impl Session {
             };
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
-        if renumbered(&it.selection, &it.doc, &st.doc) || field_changed {
+        let ends = renumbered(&it.selection, &it.doc, &st.doc) || field_changed;
+        self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped));
+        if ends {
             self.clear_deferred_overlay_cache();
             return;
         }
+        let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
@@ -1241,6 +1250,51 @@ impl Session {
             // The field's gesture still holds the interaction's latest preview.
             if field {
                 self.preview_count = count;
+            }
+        }
+    }
+
+    /// The commands run directly inside the interaction's preview ([`crate::Interaction::preview_commands`]) acted on a
+    /// document that a command from outside the interaction replaced. They go into the journal at `journal_start`,
+    /// before that command's selection steps and its own entry, with the preview they acted on, as one `command.batch`
+    /// marked [`cmd::fileio::DISCARDED_PREVIEW`]: a replay runs them on the preview and then takes the preview off the
+    /// document again, so what they did outside the document (a copy, a saved file) replays where it happened. The
+    /// interaction keeps none of them, so a commit does not journal them again and a cancel has nothing of theirs to drop.
+    /// With no `journal_start` (the command took earlier entries out of the journal, so the preview's own input is gone)
+    /// they are dropped. When the document `uid` had an undo group open before the command (`grouped`) and still has
+    /// one, the entry joins it, so canceling the group drops it with the edits it acted on.
+    fn journal_rebased_preview(&mut self, it: &mut Interaction, journal_start: Option<usize>, (uid, grouped): (u64, bool)) {
+        let mut direct = std::mem::take(&mut it.preview_commands);
+        it.clear_preview_commands();
+        let Some(journal_start) = journal_start.filter(|_| !direct.is_empty()) else { return };
+        let preview = it.preview.clone().unwrap_or_else(|| direct.remove(0));
+        let mut entry = preview_with_direct(preview, direct);
+        if entry.0 != "command.batch" {
+            entry = ("command.batch".into(), serde_json::json!({ "commands": [standalone_batch_step(entry)] }));
+        }
+        entry.1[cmd::fileio::DISCARDED_PREVIEW] = Value::Bool(true);
+        let last = self.journal.len();
+        // Move the entries from `at` on one place later, and put the new one at `at`. The push can let the oldest
+        // entries go, so `at` is taken after it.
+        self.journal.push(entry.clone());
+        let at = journal_start.min(last).max(self.journal.first_kept());
+        for n in (at..last).rev() {
+            if let Some(moved) = self.journal.get(n).cloned() {
+                self.journal.replace(n + 1, moved);
+            }
+        }
+        self.journal.replace(at, entry);
+        // The open undo groups keep naming the same entries.
+        for st in &mut self.docs {
+            let Some(g) = st.undo_group.as_mut() else { continue };
+            for n in g.journal.iter_mut().map(|(n, _)| n).chain(g.steps.iter_mut().map(|(n, _)| n)) {
+                if *n >= at {
+                    *n += 1;
+                }
+            }
+            if grouped && st.uid == uid {
+                let k = g.journal.partition_point(|&(n, _)| n < at);
+                g.journal.insert(k, (at, None));
             }
         }
     }
@@ -1664,7 +1718,7 @@ impl Session {
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
-        let Some(mut preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+        let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
         };
@@ -1737,34 +1791,7 @@ impl Session {
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
-        let entry = if direct.is_empty() {
-            preview
-        } else if preview.0 == "command.batch" {
-            // Artboards are resolved in the preview's steps. Its execution restrictions must
-            // also stay with those steps, rather than apply to appended standalone commands.
-            let file_access = preview.1.get("fileAccess").cloned();
-            let require_save_path = preview.1.get("requireSavePath").cloned();
-            if let Some(commands) = preview.1.get_mut("commands").and_then(Value::as_array_mut) {
-                for step in commands.iter_mut().filter_map(Value::as_object_mut) {
-                    if file_access == Some(Value::Bool(false)) {
-                        step.insert("fileAccess".into(), Value::Bool(false));
-                    }
-                    if require_save_path == Some(Value::Bool(true)) {
-                        step.insert("requireSavePath".into(), Value::Bool(true));
-                    }
-                }
-                commands.extend(direct.into_iter().map(standalone_batch_step));
-            }
-            if let Some(options) = preview.1.as_object_mut() {
-                for key in ["artboard", "fileAccess", "requireSavePath"] {
-                    options.remove(key);
-                }
-            }
-            preview
-        } else {
-            let commands: Vec<_> = std::iter::once(preview).chain(direct).map(standalone_batch_step).collect();
-            ("command.batch".into(), serde_json::json!({ "commands": commands }))
-        };
+        let entry = preview_with_direct(preview, direct);
         let deselected = entry.0 == "select.none"
             || (entry.0 == "command.batch"
                 && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["command"] == "select.none")));
@@ -2113,6 +2140,39 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
 /// Symbol parts and Objects on Path members do not load paints on replay.
 fn selection_steps_load_paints(steps: &[(String, Value)]) -> bool {
     steps.iter().any(|(id, params)| cmd::select::loads_paints(id, params))
+}
+
+/// The journal entry for `preview` and the commands run directly inside it after it, `direct`: the preview alone, or
+/// one `command.batch` that runs the preview's steps and then each direct command.
+fn preview_with_direct(mut preview: (String, Value), direct: Vec<(String, Value)>) -> (String, Value) {
+    if direct.is_empty() {
+        preview
+    } else if preview.0 == "command.batch" {
+        // Artboards are resolved in the preview's steps. Its execution restrictions must
+        // also stay with those steps, rather than apply to appended standalone commands.
+        let file_access = preview.1.get("fileAccess").cloned();
+        let require_save_path = preview.1.get("requireSavePath").cloned();
+        if let Some(commands) = preview.1.get_mut("commands").and_then(Value::as_array_mut) {
+            for step in commands.iter_mut().filter_map(Value::as_object_mut) {
+                if file_access == Some(Value::Bool(false)) {
+                    step.insert("fileAccess".into(), Value::Bool(false));
+                }
+                if require_save_path == Some(Value::Bool(true)) {
+                    step.insert("requireSavePath".into(), Value::Bool(true));
+                }
+            }
+            commands.extend(direct.into_iter().map(standalone_batch_step));
+        }
+        if let Some(options) = preview.1.as_object_mut() {
+            for key in ["artboard", "fileAccess", "requireSavePath"] {
+                options.remove(key);
+            }
+        }
+        preview
+    } else {
+        let commands: Vec<_> = std::iter::once(preview).chain(direct).map(standalone_batch_step).collect();
+        ("command.batch".into(), serde_json::json!({ "commands": commands }))
+    }
 }
 
 /// Preserve standalone paint updates and targets when converting to a batch step. Batch Fit to Artwork

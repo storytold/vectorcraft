@@ -1,0 +1,1 @@
+A copy or a `file.*` command run during a dialog's preview now replays when a command from outside the dialog changes the document before OK or Cancel. The journal records it with the preview it read, ahead of that command, and a replay runs it on that preview and then takes the preview off again, so a replayed Paste pastes what the live Paste pasted.

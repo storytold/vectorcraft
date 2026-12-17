@@ -12,6 +12,13 @@ use crate::{BatchStepGroups, DocState, EngineError};
 pub(crate) const RESTORED_SELECTION: &str = "restoredSelection";
 /// A drawing's selection restoration keeps the new-art paints set during the preview.
 pub(crate) const KEEP_NEW_ART_PAINTS: &str = "keepNewArtPaints";
+/// Journal metadata for a preview, and the commands run inside it, that a command from outside the interaction took
+/// off the document ([`crate::Session::put_back_interaction`]). A replay runs the steps and then puts back the
+/// new-art paints, the swatch change record, the selected gradient marks and Appearance row, and the art, the
+/// selection, the undo history and open undo group, the current layer, the highlighted rows and variable and the
+/// isolation of the document active when the batch began. The preview's paint does not go into Recent Colors. What the
+/// steps did elsewhere, such as a copy to the clipboard or a saved file, stays. Only a replay reads it.
+pub(crate) const DISCARDED_PREVIEW: &str = "discardedPreview";
 
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
@@ -171,20 +178,56 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
     };
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing {
-        s.remember_pending_paint();
+        let discarded = s.replaying && p.get(DISCARDED_PREVIEW) == Some(&Value::Bool(true));
+        // The live interaction dropped the preview's paint without adding it to Recent Colors.
+        if discarded {
+            s.pending_paint = None;
+        } else {
+            s.remember_pending_paint();
+        }
+        // The document whose history a discarded preview puts back: its undo tip keeps the paints it recorded.
+        let restored = if discarded { active.and_then(|i| start.get(i)).map(|st| st.uid) } else { None };
         for st in &mut s.docs {
             if let Some(mut it) = st.interaction.take() {
                 // Redo restores the new-art colors the whole batch left, not the ones right after a
                 // color-mode step.
-                if let Some((_, after)) = &mut it.color_mode_paints {
+                if let Some((_, after)) = it.color_mode_paints.as_mut().filter(|_| restored != Some(st.uid)) {
                     after.clone_from(&s.paint);
                     s.batch_paint_docs.push(st.uid);
                 }
                 st.keep_interaction(it);
             }
         }
-        if cmds.iter().any(|step| step["command"] == "select.none") {
+        // A discarded preview puts its selection back below, and the live preview never told the tool of a deselection.
+        if !discarded && cmds.iter().any(|step| step["command"] == "select.none") {
             s.notify_deselection();
+        }
+        if discarded {
+            s.batch_steps = None;
+            // The live preview's swatch edits were taken back without reaching the frontends.
+            s.swatch_renames = swatch_renames;
+            s.paint.clone_from(&saved.0);
+            s.put_gradient_marks(gradient_marks);
+            s.active_appearance_item = appearance_item;
+            if let Some(before) = active.and_then(|i| start.get(i))
+                && let Some(st) = s.docs.iter_mut().find(|d| d.uid == before.uid)
+            {
+                if st.doc.peek_next_id() > before.doc.peek_next_id() {
+                    st.rollbacks += 1;
+                }
+                st.doc = before.doc.clone();
+                st.selection.clone_from(&before.selection);
+                st.history = before.history.clone();
+                // Keeping the steps' interaction moved the open undo group's baseline; the live preview never did.
+                st.undo_group.clone_from(&before.undo_group);
+                st.active_layer = before.active_layer;
+                st.layer_rows.clone_from(&before.layer_rows);
+                st.variables_highlight.clone_from(&before.variables_highlight);
+                st.isolation = before.isolation;
+                st.isolation_changes = before.isolation_changes;
+                st.revision += 1;
+                super::super::globaledit::follow_history(st);
+            }
         }
     }
     // The batch journals itself, whichever document it ends in.

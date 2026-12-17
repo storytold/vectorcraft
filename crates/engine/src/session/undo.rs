@@ -303,6 +303,14 @@ impl Session {
                 self.journal.replace(n, ("document.activate".to_string(), serde_json::json!({ "index": index })));
             }
         }
+        // The preview of an interaction set aside for the command that cancels the groups acted on what the removed,
+        // replaced or rewritten entries made, so its entry is left out of the journal.
+        let earliest = journal.iter().map(|&(n, _)| n).chain(rewritten.iter().map(|(n, _)| *n)).min();
+        if let Some(held) = &mut self.held_interaction
+            && held.journal_start.is_some_and(|start| earliest.is_some_and(|n| n < start))
+        {
+            held.journal_start = None;
+        }
         let gone: Vec<usize> = journal.into_iter().filter(|(_, index)| index.is_none()).map(|(n, _)| n).collect();
         self.journal.remove(&gone);
         let below = |n: usize| gone.partition_point(|&m| m < n);
