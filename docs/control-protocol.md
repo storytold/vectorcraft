@@ -618,8 +618,8 @@ The Compound Shapes add-on's setting, `window.pathfinder.compoundShapes` (omitte
 preferences; off by default), swaps what a click and an Alt-click do on the Shape Mode buttons (the Pathfinder panel's, the
 Properties panel's Pathfinder buttons and the Contextual Task Bar's Unite): on, a click makes a compound shape
 (`object.compoundShape.make`) and Alt-click gives the permanent Pathfinder result. With members of a compound shape selected, a
-click gives them the clicked mode (`object.compoundShape.setMode`) and Alt-click makes a compound shape of two or more of them,
-whether the setting is on or off. The setting's submenu, Object › Plug-ins › Compound Shapes, also lists Make, Release and Expand
+click gives them the clicked mode (`object.compoundShape.setMode`) and Alt-click makes a compound shape of the two or more
+selected objects, whether the setting is on or off. The setting's submenu, Object › Plug-ins › Compound Shapes, also lists Make, Release and Expand
 Compound Shape.
 
 While the Free Transform tool (E) is active, a small widget appears near the canvas's top left. Its placement area
