@@ -918,6 +918,21 @@ mod tests {
 
     const CONTROL_ADD_NEW: &str = r#"ui.dialog.set {field: "choice", value: "alternate"}"#;
 
+    #[test]
+    fn effect_dialog_rejects_non_boolean_alignment_before_opening() {
+        for aligned in [json!("true"), json!(1), json!([]), json!({}), Value::Null] {
+            let mut app = app();
+            rect(&mut app, 10);
+            let before = app.session.active().unwrap().doc.clone();
+            let undo = steps(&app);
+            let error = app.run("effect.dialog", json!({"effect": "distort.roughen", "aligned": aligned})).unwrap_err();
+            assert!(error.contains("aligned"), "{error}");
+            assert!(app.effect_dialogs.effect.is_none(), "an invalid request must not open a dialog");
+            assert_eq!(app.session.active().unwrap().doc, before);
+            assert_eq!(steps(&app), undo);
+        }
+    }
+
     /// The requests docs/control-protocol.md gives for the `effectExists` question, sent as an agent sends them:
     /// confirm alone edits the applied effect, and the Add New choice opens a fresh dialog.
     #[test]
