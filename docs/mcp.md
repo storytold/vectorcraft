@@ -17518,7 +17518,9 @@ returns `{editing, start, end}` (the text's id and the selected byte range, whic
 `text.setRangeStyle` take); the art selection stays as it is. Without text being edited it selects every object and
 returns `{count}`. A Select All of the text being edited has a journal entry with `editing: true`, or the frame's id
 when it selected a frame of threaded text. A replay, where no text is being edited, leaves the selection as it is for
-`editing: true` and selects that frame for an id; an action recorded from it has `editing: true`. A Select All of the
+`editing: true` and selects that frame for an id; an action recorded from it has `editing: true`. While the Typing
+step still holds typed text that is not committed, a Select All of that text has no journal entry, so the typed text
+stays pending and an action recorded then has no Select All step. A Select All of the
 objects has a journal entry and an action with `{}`, and its replay selects every object. `editing: null` is the same
 as leaving it out. Any other value, including an id that is not a type object, is an error, also while text is being
 edited, and the selection stays as it was.
