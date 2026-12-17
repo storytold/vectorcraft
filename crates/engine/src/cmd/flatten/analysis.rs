@@ -364,7 +364,7 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
 }
 
 /// The art symbol instance `n` of `d` shows, with `n`'s transparency.
-pub(super) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
+pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
     art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(n, g))

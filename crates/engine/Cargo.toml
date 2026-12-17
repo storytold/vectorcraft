@@ -78,6 +78,9 @@ cfb = "0.15"
 # Cargo.lock (vectorcraft-eps), so this adds no new crate.
 encoding_rs = { workspace = true }
 kurbo = { workspace = true }
+# The ICC profile IDs craft-objects payloads name their colour profiles by. Already in Cargo.lock
+# (vectorcraft-pdf).
+md-5 = { version = "0.10", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

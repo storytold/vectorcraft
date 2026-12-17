@@ -8683,6 +8683,7 @@ dependencies = [
  "keyring-core",
  "kurbo 0.13.1",
  "log",
+ "md-5 0.10.6",
  "proptest",
  "rayon",
  "rustix 1.1.6",

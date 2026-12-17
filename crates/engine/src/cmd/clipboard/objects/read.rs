@@ -1,0 +1,380 @@
+//! Paste: a decoded craft-objects payload as a [`Clipboard`].
+
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect};
+use craft_objects::model::{
+    self as co, Align, ArrowheadShape, Cap, ClipMode, Colour, ColourSpace, Fallback, Feature, GradientShape, Join, NodeKind as CoKind, SubPath,
+};
+use craft_objects::{Decoded, Payload, Report};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_doc::appearance::{ArrowAlign, Arrowhead, Dash, FillLayer, LineCap, LineJoin, StrokeAlign, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind};
+
+use super::super::Clipboard;
+use super::text;
+use super::write::ARROWHEAD_WIDTHS;
+
+pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
+    let Decoded { mut payload, report } = decoded;
+    let roots = std::mem::take(&mut payload.nodes);
+    let mut r = Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0 };
+    r.doc.swatches = Default::default();
+    r.doc.images = Default::default();
+    r.swatches();
+    let nodes: Vec<Arc<Node>> = roots.into_iter().filter_map(|n| r.node(n)).map(Arc::new).collect();
+    let mut layer = Node::layer(r.id(), "Pasted", vectorcraft_doc::LayerColor::Preset(0));
+    if let Some(children) = layer.children_mut() {
+        *children = nodes;
+    }
+    r.doc.layers = vec![Arc::new(layer)];
+    r.doc.fix_next_id();
+    let mut clip = Clipboard::from_document(&r.doc);
+    clip.source_artboard = r.payload.page.map(|size| Rect::from_origin_size(Point::ZERO, size));
+    (clip, r.report)
+}
+
+pub(super) struct Reader {
+    /// Receives the swatches and images the nodes use.
+    doc: Document,
+    /// The payload's tables (its nodes are taken out).
+    pub(super) payload: Payload,
+    pub(super) report: Report,
+    next_id: u64,
+}
+
+impl Reader {
+    fn id(&mut self) -> NodeId {
+        self.next_id += 1;
+        NodeId(self.next_id)
+    }
+
+    /// The payload's swatches as document swatches, their paints unlinked.
+    fn swatches(&mut self) {
+        let list: Vec<Swatch> = self
+            .payload
+            .swatches
+            .clone()
+            .iter()
+            .map(|s| Swatch { name: s.name.clone(), paint: self.paint(&s.paint, &mut 1.0, false), global: s.global, spot: s.spot })
+            .collect();
+        for s in list {
+            if !self.doc.swatches.iter().any(|d| d.name == s.name) {
+                self.doc.swatches.push(s);
+            }
+        }
+    }
+
+    /// `n` in document coordinates: its transform baked into its geometry (an image's into its
+    /// placement). `None` for a node VectorCraft can't draw, without a fallback it can.
+    pub(super) fn node(&mut self, n: co::Node) -> Option<Node> {
+        let mut out = match &n.kind {
+            CoKind::Text(t) => text::from_objects(self, &n, t),
+            _ => None,
+        };
+        let co::Node { name, visible, locked, opacity, blend, transform, fallback, kind, .. } = n;
+        out = out.or_else(|| match kind {
+            CoKind::Group(g) => self.group(g),
+            CoKind::Path(p) => {
+                let mut node = Node::path(self.id(), SubPath::to_geom(&p.subpaths), self.appearance(&p.fills, &p.strokes));
+                if let NodeKind::Path { rule, .. } = &mut node.kind {
+                    *rule = p.fill_rule.into();
+                }
+                Some(node)
+            }
+            CoKind::Image(img) => self.image(&img),
+            _ => None,
+        });
+        if out.is_none() {
+            out = fallback.and_then(|f| self.fallback(f));
+        }
+        let mut out = out?;
+        out.name = Some(name).filter(|s| !s.is_empty());
+        out.visible = visible;
+        out.locked = locked;
+        out.opacity = opacity.clamp(0.0, 1.0) as f32;
+        out.blend = blend_mode(blend);
+        if let Some(t) = transform {
+            out.transform(t, true);
+        }
+        Some(out)
+    }
+
+    /// A node's fallback as a group of its nodes or an image of the rendered PNG.
+    pub(super) fn fallback(&mut self, f: Fallback) -> Option<Node> {
+        match f {
+            Fallback::Nodes(nodes) => {
+                let children = nodes.into_iter().filter_map(|n| self.node(n)).map(Arc::new).collect();
+                Some(Node::group(self.id(), children))
+            }
+            Fallback::Image { asset, transform } => {
+                let blob = ImageBlob::png(self.payload.assets.get(asset)?.bytes.clone());
+                let (w, h) = blob.pixel_size()?;
+                let mut node = self.image_node(blob, w, h, None)?;
+                node.transform(transform, true);
+                Some(node)
+            }
+            _ => None,
+        }
+    }
+
+    fn group(&mut self, g: co::Group) -> Option<Node> {
+        let clip = g.clip == ClipMode::Outline;
+        let mut children: Vec<Node> = Vec::new();
+        for (i, c) in g.children.into_iter().enumerate() {
+            let first = i == 0;
+            match self.node(c) {
+                Some(n) => children.push(n),
+                // A clip group whose clipping path can't be drawn would show what it hides.
+                None if first && clip => return None,
+                None => {}
+            }
+        }
+        if clip && let Some(first) = children.first_mut() {
+            let mut clip_path = match &first.kind {
+                // An image clips by its rectangle (and its own clip, a clip group of its own).
+                NodeKind::Image(img) => {
+                    let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, f64::from(img.width), f64::from(img.height)));
+                    let mut p = Node::path(first.id, rect, Appearance::default());
+                    p.transform(img.xf, false);
+                    p
+                }
+                _ => first.clone(),
+            };
+            clip_path.appearance = Default::default();
+            clip_path.set_clipping_path(true);
+            *first = clip_path;
+        }
+        let mut node = Node::group(self.id(), children.into_iter().map(Arc::new).collect());
+        if let NodeKind::Group { clip: c, .. } = &mut node.kind {
+            *c = clip;
+        }
+        node.isolate = g.isolate;
+        node.knockout = if g.knockout { Knockout::On } else { Knockout::Neutral };
+        Some(node)
+    }
+
+    fn image(&mut self, img: &co::Image) -> Option<Node> {
+        let asset = self.payload.assets.get(img.asset)?;
+        let blob = ImageBlob::new(asset.mime.as_str(), asset.bytes.clone());
+        let link = img.link.as_ref().and_then(|l| match file_path(&l.uri) {
+            Some(path) => Some(LinkInfo { path, ..LinkInfo::default() }),
+            None => {
+                self.report.drop_feature(Feature::ImageLink);
+                None
+            }
+        });
+        let node = self.image_node(blob, img.width, img.height, link)?;
+        let Some(clip) = &img.clip else { return Some(node) };
+        let mut path = Node::path(self.id(), SubPath::to_geom(&clip.subpaths), Appearance::default());
+        if let NodeKind::Path { rule, .. } = &mut path.kind {
+            *rule = clip.fill_rule.into();
+        }
+        path.set_clipping_path(true);
+        let mut group = Node::group(self.id(), vec![Arc::new(path), Arc::new(node)]);
+        if let NodeKind::Group { clip, .. } = &mut group.kind {
+            *clip = true;
+        }
+        Some(group)
+    }
+
+    fn image_node(&mut self, blob: ImageBlob, width: u32, height: u32, link: Option<LinkInfo>) -> Option<Node> {
+        let key = blob.content_key();
+        self.doc.images.entry(key.clone()).or_insert(blob);
+        let img = ImageObject { key, width, height, xf: Affine::IDENTITY, link, placement: Default::default(), pixels: None };
+        Some(Node::new(self.id(), NodeKind::Image(Box::new(img))))
+    }
+
+    /// Fills, then strokes, each a layer of its own.
+    pub(super) fn appearance(&mut self, fills: &[co::Paint], strokes: &[co::Stroke]) -> Appearance {
+        let mut items = Vec::new();
+        for f in fills {
+            let mut opacity = 1.0;
+            let paint = self.paint(f, &mut opacity, true);
+            items.push(AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(paint) }));
+        }
+        for s in strokes {
+            let mut opacity = 1.0;
+            let paint = self.paint(&s.paint, &mut opacity, true);
+            let mut st = StrokeLayer::new(paint, s.width);
+            st.opacity = opacity;
+            st.cap = match s.cap {
+                Cap::Round => LineCap::Round,
+                Cap::Square => LineCap::Square,
+                _ => LineCap::Butt,
+            };
+            st.join = match s.join {
+                Join::Round => LineJoin::Round,
+                Join::Bevel => LineJoin::Bevel,
+                _ => LineJoin::Miter,
+            };
+            st.miter_limit = s.miter;
+            st.align = match s.align {
+                Align::Inside => StrokeAlign::Inside,
+                Align::Outside => StrokeAlign::Outside,
+                _ => StrokeAlign::Center,
+            };
+            if !s.dash.is_empty() {
+                st.dash = Some(Dash { pattern: s.dash.clone(), offset: s.dash_offset, align_corners: false });
+            }
+            let head = |a: Option<co::Arrowhead>| a.and_then(|a| arrowhead(a.shape).map(|h| (h, a.scale / ARROWHEAD_WIDTHS * 100.0)));
+            let (start, end) = (head(s.arrowheads.start), head(s.arrowheads.end));
+            st.start_arrow = start.as_ref().map(|(h, _)| h.clone());
+            st.end_arrow = end.as_ref().map(|(h, _)| h.clone());
+            st.arrow_scale = (start.map_or(100.0, |(_, s)| s), end.map_or(100.0, |(_, s)| s));
+            st.arrow_align = ArrowAlign::Extend;
+            items.push(AppearanceItem::Stroke(st));
+        }
+        Appearance { items, ..Appearance::default() }
+    }
+
+    /// `p` as a paint, its opacity into `opacity` (a solid's; a gradient's stops keep theirs).
+    /// `link`: keep links to the global and spot swatches.
+    pub(super) fn paint(&mut self, p: &co::Paint, opacity: &mut f32, link: bool) -> Paint {
+        match p {
+            co::Paint::Solid(s) => {
+                *opacity = s.opacity.clamp(0.0, 1.0) as f32;
+                let color = self.colour(&s.colour);
+                let tint = s.tint.unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+                let mut swatch =
+                    s.swatch.and_then(|id| self.payload.swatches.get(id.0 as usize)).filter(|w| w.global || w.spot).map(|w| w.name.clone());
+                if !link {
+                    swatch = None;
+                } else if swatch.is_none()
+                    && let Some(ink) = &s.colour.spot
+                {
+                    swatch = Some(self.spot_swatch(ink, color, tint));
+                }
+                Paint::Solid { tint: if swatch.is_some() { tint } else { 1.0 }, color, swatch }
+            }
+            co::Paint::Gradient(g) => self.gradient(g, link).map_or(Paint::None, |g| Paint::Gradient(Box::new(g))),
+            _ => Paint::None,
+        }
+    }
+
+    fn gradient(&mut self, g: &co::Gradient, link: bool) -> Option<GradientPaint> {
+        let kind = match g.shape {
+            GradientShape::Linear => GradientKind::Linear,
+            GradientShape::Radial => GradientKind::Radial,
+            _ => return None,
+        };
+        let stops = g
+            .stops
+            .iter()
+            .map(|s| GradientStop {
+                opacity: s.opacity.clamp(0.0, 1.0) as f32,
+                midpoint: s.midpoint.clamp(0.13, 0.87) as f32,
+                ..GradientStop::new(s.offset.clamp(0.0, 1.0) as f32, self.colour(&s.colour))
+            })
+            .collect();
+        let mut geom = GradientGeom { start: g.start, end: g.end, aspect: 1.0, focal: g.focal.filter(|f| *f != g.start) };
+        if let Some(t) = g.transform {
+            geom.transform(t, kind);
+        }
+        let mut paint = GradientPaint::new(Gradient::new(kind, stops));
+        paint.geom = Some(geom);
+        paint.angle = geom.angle_deg();
+        let named = g.swatch.and_then(|id| self.payload.swatches.get(id.0 as usize)).map(|w| w.name.clone());
+        paint.swatch = named.filter(|_| link);
+        Some(paint)
+    }
+
+    fn colour(&mut self, c: &Colour) -> Color {
+        if c.profile.is_some() {
+            // VectorCraft colours are in their document's profiles: the numbers paste as they are.
+            self.report.drop_feature(Feature::Profile);
+        }
+        let v = |i: usize| c.components.get(i).copied().unwrap_or(0.0) as f32;
+        match c.space {
+            ColourSpace::Cmyk => Color::cmyk(v(0), v(1), v(2), v(3)),
+            ColourSpace::Gray => Color::gray(v(0)),
+            ColourSpace::Lab => Color::lab(v(0), v(1), v(2)),
+            _ => Color::rgb(v(0), v(1), v(2)),
+        }
+    }
+
+    /// The spot swatch of ink `ink`, made from `color` at `tint` when the document has none.
+    fn spot_swatch(&mut self, ink: &str, color: Color, tint: f32) -> String {
+        if !self.doc.swatches.iter().any(|s| s.name == ink) {
+            // The colour is the ink at `tint`: at full tint the ink is the colour as far from paper.
+            let full = if tint > 0.0 && tint < 1.0 { untint(color, tint) } else { color };
+            self.doc.swatches.push(Swatch { name: ink.to_string(), paint: Paint::solid(full), global: true, spot: true });
+        }
+        ink.to_string()
+    }
+}
+
+/// The colour that is `c` at tint `t` ([`Color::tinted`] undone).
+fn untint(c: Color, t: f32) -> Color {
+    let up = |v: f32, paper: f32| paper + (v - paper) / t;
+    match c {
+        Color::Rgb { r, g, b } => Color::rgb(up(r, 1.0).clamp(0.0, 1.0), up(g, 1.0).clamp(0.0, 1.0), up(b, 1.0).clamp(0.0, 1.0)),
+        Color::Cmyk { c, m, y, k } => Color::cmyk((c / t).min(1.0), (m / t).min(1.0), (y / t).min(1.0), (k / t).min(1.0)),
+        Color::Gray { k } => Color::gray((k / t).min(1.0)),
+        Color::Lab { l, a, b } => Color::lab(up(l, 100.0).clamp(0.0, 100.0), a / t, b / t),
+    }
+}
+
+fn arrowhead(s: ArrowheadShape) -> Option<Arrowhead> {
+    Some(match s {
+        ArrowheadShape::OpenArrow => Arrowhead::LineArrow,
+        ArrowheadShape::Triangle => Arrowhead::Triangle,
+        ArrowheadShape::Barbed => Arrowhead::Barbed,
+        ArrowheadShape::Circle => Arrowhead::Circle,
+        ArrowheadShape::CircleOpen => Arrowhead::CircleOpen,
+        ArrowheadShape::Square => Arrowhead::Square,
+        ArrowheadShape::SquareOpen => Arrowhead::SquareOpen,
+        ArrowheadShape::Bar => Arrowhead::Bar,
+        _ => return None,
+    })
+}
+
+fn blend_mode(b: co::BlendMode) -> BlendMode {
+    use co::BlendMode as B;
+    match b {
+        B::Multiply => BlendMode::Multiply,
+        B::Screen => BlendMode::Screen,
+        B::Overlay => BlendMode::Overlay,
+        B::Darken => BlendMode::Darken,
+        B::Lighten => BlendMode::Lighten,
+        B::ColorDodge => BlendMode::ColorDodge,
+        B::ColorBurn => BlendMode::ColorBurn,
+        B::HardLight => BlendMode::HardLight,
+        B::SoftLight => BlendMode::SoftLight,
+        B::Difference => BlendMode::Difference,
+        B::Exclusion => BlendMode::Exclusion,
+        B::Hue => BlendMode::Hue,
+        B::Saturation => BlendMode::Saturation,
+        B::Color => BlendMode::Color,
+        B::Luminosity => BlendMode::Luminosity,
+        _ => BlendMode::Normal,
+    }
+}
+
+/// The path a `file:` URI names; `None` for another scheme.
+fn file_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        match (bytes[i], bytes.get(i + 1).and_then(|b| hex(*b)), bytes.get(i + 2).and_then(|b| hex(*b))) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (b, ..) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    let path = String::from_utf8(out).ok()?;
+    // `file:///C:/…` names a Windows path.
+    Some(match path.as_bytes() {
+        [b'/', d, b':', ..] if d.is_ascii_alphabetic() => path[1..].to_string(),
+        _ => path,
+    })
+}
