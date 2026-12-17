@@ -288,6 +288,17 @@ fn the_unite_quick_action_makes_a_compound_shape_on_alt_click() {
     panel.click_menu_item("Unite");
     panel.frame();
     assert_eq!(top(&panel), (1, 1), "with the setting on, the menu's Unite makes a compound shape");
+
+    // The menu's Unite reads Alt from the click: an Alt released in the same frame, after the click, still counts.
+    let mut panel = two_squares();
+    panel.app().run("ui.quickActions.remove", json!({"command": "object.pathfinder.unite"})).unwrap();
+    panel.frame();
+    panel.click("More Quick Actions");
+    let at = panel.menu_item_center("Unite");
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true), button(false)]);
+    panel.frame();
+    assert_eq!(top(&panel), (1, 1), "Alt-click on the menu's Unite makes a compound shape when Alt is up by the frame's end");
 }
 
 /// One selected clip group has Edit Clipping Path and Edit Contents at the top of the panel,

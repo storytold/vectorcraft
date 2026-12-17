@@ -656,7 +656,8 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
 }
 
 /// Draws `rows` of the More Quick Actions menu: a click on a command runs it, or with `adding` adds it to the Quick
-/// Actions. A click on Unite sets `unite` to whether Alt was held, for the caller to run.
+/// Actions. A click on Unite sets `unite` to whether Alt was held at the click ([`activation_alt`]), for the caller to
+/// run.
 fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite: &mut Option<bool>) {
     for row in rows {
         match row {
@@ -668,8 +669,9 @@ fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite: &mut Optio
                 MenuItem::command(add).label(entry.label.clone()).enabled(*offer == Offer::Addable).show(ui);
             }
             MoreRow::Item(entry, _) if entry.id == UNITE => {
-                if MenuItem::new(entry.label.clone()).show(ui).ran {
-                    *unite = Some(ui.input(|i| i.modifiers.alt));
+                let out = MenuItem::new(entry.label.clone()).show(ui);
+                if out.ran {
+                    *unite = Some(activation_alt(ui, &out.response));
                 }
             }
             MoreRow::Item(entry, _) => {
@@ -677,6 +679,28 @@ fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite: &mut Optio
             }
         }
     }
+}
+
+/// Whether Alt was held at the activation that ran the menu row `row` this pass, so an Alt released later in the same
+/// pass still counts. A click reads the modifiers of the pass's last primary release over the row. Without one, Enter
+/// or Space reads those of the pass's last press of either key, and a pass with neither reads the pass's modifiers.
+fn activation_alt(ui: &Ui, row: &egui::Response) -> bool {
+    let rect = ui.ctx().layer_transform_to_global(row.layer_id).map_or(row.interact_rect, |to_global| to_global * row.interact_rect);
+    ui.input(|i| {
+        let click = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers } if rect.contains(*pos) => {
+                Some(modifiers.alt)
+            }
+            _ => None,
+        });
+        let key = || {
+            i.events.iter().rev().find_map(|event| match event {
+                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, modifiers, .. } => Some(modifiers.alt),
+                _ => None,
+            })
+        };
+        click.or_else(key).unwrap_or(i.modifiers.alt)
+    })
 }
 
 /// The Properties panel menu's rows: Reset Quick Actions.
