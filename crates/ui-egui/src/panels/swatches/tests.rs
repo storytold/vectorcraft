@@ -328,7 +328,7 @@ fn the_delete_keys_delete_selected_color_groups_and_swatches_after_asking() {
     let mut app = app();
     app.run("swatch.newGroup", json!({"name": "Empty"})).unwrap();
     let mut panel = Panel::new(app, show);
-    panel.click("[None]");
+    panel.click("[None], No Color");
     panel.key(Key::Delete, Modifiers::NONE);
     assert!(!dialog_open(&panel.app(), key), "None alone has nothing to delete");
 
@@ -365,7 +365,7 @@ fn the_panel_menus_delete_swatch_asks_only_with_rows_to_delete() {
 
     let key = crate::dialogs::confirm::KIND;
     let mut panel = Panel::new(app(), show);
-    panel.click("[None]");
+    panel.click("[None], No Color");
     panel.app().run("ui.swatches.delete", json!({})).unwrap();
     assert!(!dialog_open(&panel.app(), key), "None alone has nothing to delete");
     panel.click("Brights, 5 presets");
@@ -1603,7 +1603,7 @@ fn the_view_buttons_stand_at_the_end_of_the_fill_stroke_row() {
             assert!(pair.right() < grid.left() && grid.right() <= list.left(), "{at}: the pair leads and the buttons follow");
             let (start, end) = (corner.left().min(pair.left()), width - list.right());
             assert!(start >= 0.0 && end >= 0.0 && (start - end).abs() <= 3.0, "{at}: the row spans the panel, {start} and {end} from its edges");
-            let swatches = panel.rect_role("[None]", Role::LIST_ITEM);
+            let swatches = panel.rect_role("[None], No Color", Role::LIST_ITEM);
             assert!(swatches.top() - pair.bottom() < grid.height(), "{at}: no row between the pair and the swatches: {swatches:?}");
             let mut toolbar = pair.union(corner).union(panel.rect("Swap Fill and Stroke")).union(grid).union(list);
             if find {
@@ -1653,7 +1653,7 @@ fn the_fill_chip_popover_keeps_the_toolbar_inside_its_bounds() {
         assert!(bounds.contains_rect(toolbar), "{at}: the complete toolbar {toolbar:?} fits inside the rendered popover {bounds:?}");
         assert!(panel.seen_rect_role("Grid View", Role::RADIO_BUTTON).is_some_and(|seen| seen.contains_rect(grid)), "{at}: no clip cuts Grid View");
         assert!(panel.seen_rect_role("List View", Role::RADIO_BUTTON).is_some_and(|seen| seen.contains_rect(list)), "{at}: no clip cuts List View");
-        let swatches = panel.rect_role("[None]", Role::LIST_ITEM);
+        let swatches = panel.rect_role("[None], No Color", Role::LIST_ITEM);
         assert!(swatches.top() >= toolbar.bottom(), "{at}: the swatches start below the complete toolbar");
         assert_eq!(panel.shows_role("Recent Colors", Role::LIST_BOX), recent, "{at}: the popover uses its own Recent Colors setting");
         if recent {
@@ -1679,7 +1679,7 @@ fn recent_colors_stand_between_the_fill_stroke_row_and_the_swatches() {
         let panel = Panel::new(app, draw);
         let (stroke, list) = (panel.rect("Stroke"), panel.rect("List View"));
         let chip = panel.rect_role(&name, Role::LIST_BOX_OPTION);
-        let swatch = panel.rect_role("[None]", Role::LIST_ITEM);
+        let swatch = panel.rect_role("[None], No Color", Role::LIST_ITEM);
         assert!(chip.top() >= stroke.bottom() && chip.top() >= list.bottom(), "{chip:?} is under {stroke:?} and {list:?}");
         assert!(swatch.top() >= chip.bottom(), "{swatch:?} is under {chip:?}");
         assert!((chip.left() - swatch.left()).abs() <= 1.0, "{chip:?} starts in the column of {swatch:?}");
