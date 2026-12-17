@@ -350,6 +350,8 @@ pub struct Session {
     /// Parameters the running top-level command resolved from the preferences or the clock, added
     /// to its journal entry so a replay does the same ([`Session::note_journal`]).
     journal_note: serde_json::Map<String, Value>,
+    /// Input-indexed child parameters captured for one action batch pass, at its batch depth.
+    pub(crate) batch_input_notes: Option<(u32, Vec<Value>)>,
     /// The depth of the command whose values [`Session::note_journal`] keeps: 1 (the top-level
     /// command), or a step's while a batch runs it ([`Session::execute_step`]).
     note_depth: u32,

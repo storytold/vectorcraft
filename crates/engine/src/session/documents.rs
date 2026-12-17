@@ -153,6 +153,7 @@ impl Session {
             activations: 0,
             ui_language: None,
             journal_note: Default::default(),
+            batch_input_notes: None,
             note_depth: 1,
             journal_query: false,
             defaults_only_ran: None,

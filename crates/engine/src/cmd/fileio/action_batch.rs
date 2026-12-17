@@ -37,6 +37,8 @@ struct Run<'a> {
     destination: &'a str,
     dest_folder: Option<&'a str>,
     dataset_file_naming: &'a str,
+    resolved: Option<&'a Value>,
+    captured: &'a std::cell::RefCell<serde_json::Map<String, Value>>,
 }
 
 /// Play `commands` on each source file or data set.
@@ -94,6 +96,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         may_write(folder)?;
         std::fs::create_dir_all(folder).map_err(|e| bad(C, format!("{folder}: {e}")))?;
     }
+    let captured = std::cell::RefCell::new(serde_json::Map::new());
     let run = Run {
         label: &label,
         steps: cmds,
@@ -103,8 +106,10 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         destination,
         dest_folder: dest_folder.as_deref(),
         dataset_file_naming,
+        resolved: s.replaying().then(|| p.get("resolvedBatchSteps")).flatten(),
+        captured: &captured,
     };
-    match source {
+    let result = match source {
         "folder" => batch_folder(s, C, p, override_open, &run),
         "datasets" => {
             let one_file = batch_overwrites_one_file(s, p);
@@ -115,7 +120,9 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(r)
         }
         _ => Err(bad(C, "`source` must be `folder` or `datasets`")),
-    }
+    };
+    s.note_journal("resolvedBatchSteps", Value::Object(captured.into_inner()));
+    result
 }
 
 /// The `warning` of a Data Sets batch for which [`batch_overwrites_one_file`] holds.
@@ -371,8 +378,24 @@ fn filter_steps(cmds: &[Value], drop_open: bool) -> (Vec<Value>, Vec<usize>) {
 /// ``action step 3 (`object.move`) failed: …``. Any other error, such as one about the whole batch,
 /// stays as it is.
 #[cfg(not(target_arch = "wasm32"))]
-fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], commands: Vec<Value>) -> Result<Value> {
-    s.execute("command.batch", &json!({"label": run.label, "commands": commands, "requireSavePath": true})).map_err(|e| {
+fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], mut commands: Vec<Value>, source: &str) -> Result<Value> {
+    if let Some(recorded) = run.resolved.and_then(|rows| rows.get(source)) {
+        for (command, place) in commands.iter_mut().zip(places) {
+            if let Some(additions) = recorded.get(place.to_string()).and_then(Value::as_object) {
+                if !command["params"].is_object() {
+                    command["params"] = json!({});
+                }
+                if let Some(params) = command["params"].as_object_mut() {
+                    params.extend(additions.iter().map(|(key, value)| (key.clone(), value.clone())));
+                }
+            }
+        }
+    }
+    let outer = s.batch_input_notes.replace((s.depth + 1, Vec::new()));
+    let result = s.execute("command.batch", &json!({"label": run.label, "commands": commands, "requireSavePath": true}));
+    let notes = s.batch_input_notes.take().map(|(_, notes)| notes).unwrap_or_default();
+    s.batch_input_notes = outer;
+    let result = result.map_err(|e| {
         let text = e.to_string();
         let Some((n, id, reason)) = batch_step_failure(&text) else { return e };
         let same = run.steps.get(n).and_then(|c| c.get("command")).and_then(Value::as_str) == Some(id);
@@ -380,7 +403,25 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], commands: Vec<Va
             Some(&place) if same => EngineError::Other(action_step(place, id, reason)),
             _ => e,
         }
-    })
+    })?;
+    let mut recorded = serde_json::Map::new();
+    for ((command, note), place) in commands.iter().zip(notes).zip(places) {
+        let before = command.get("params");
+        let additions: serde_json::Map<String, Value> = note
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| !matches!(key.as_str(), "path" | "folder") && before.and_then(|p| p.get(key.as_str())) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !additions.is_empty() {
+            recorded.insert(place.to_string(), Value::Object(additions));
+        }
+    }
+    // A failed child batch publishes no partial notes. A later destination failure does not
+    // undo successful child execution, whose per-source values still belong to its journal.
+    run.captured.borrow_mut().insert(source.to_string(), Value::Object(recorded));
+    Ok(result)
 }
 
 /// The text naming the member at `index` of an `action.batch`'s `commands`, counted from 1, with
@@ -418,7 +459,7 @@ fn process_one_file(
     s.execute("document.open", &json!({"path": path}))?;
     let stem = stem_for(&s.doc()?.doc);
     let rewritten = rewrite_paths(run.steps, run.override_save, run.override_export, run.dest_folder, &stem, ext);
-    let batch = play_steps(s, run, places, rewritten)?;
+    let batch = play_steps(s, run, places, rewritten, path)?;
     // Folder sources open a file per pass: close after Save and Close / Folder.
     finish_destination(s, run, &stem, ext, path, true)?;
     Ok(json!({"path": path, "result": batch}))
@@ -428,7 +469,7 @@ fn process_one_file(
 fn process_one_dataset(s: &mut Session, run: &Run<'_>, places: &[usize], name: &str, stem: &str) -> Result<Value> {
     s.execute("dataset.select", &json!({"name": name}))?;
     let rewritten = rewrite_paths(run.steps, run.override_save, run.override_export, run.dest_folder, stem, "vectorcraft");
-    let batch = play_steps(s, run, places, rewritten)?;
+    let batch = play_steps(s, run, places, rewritten, name)?;
     // Data sets share one open document: write each row out but leave it open for the next.
     finish_destination(s, run, stem, "vectorcraft", "", false)?;
     Ok(json!({"dataset": name, "result": batch}))
@@ -1540,6 +1581,102 @@ mod tests {
         s
     }
 
+    #[test]
+    fn action_batch_replay_preserves_the_preferences_its_steps_used() {
+        let mut s = with_data_sets(&["First"]);
+        s.prefs.ease_arc_ends = true;
+        let before = s.docs.clone();
+        let active = s.active;
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "commands": [
+                        {"command": "document.open", "params": {"path": "skipped.vectorcraft"}},
+                        {"command": "shape.arc", "params": {"x1": 10, "y1": 10, "x2": 15, "y2": 70, "slope": 50}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0);
+        let entry = s.journal.iter().rev().find(|(id, _)| id == "action.batch").expect("the batch is journaled").1.clone();
+        let mut replay = Session::new();
+        replay.docs = before;
+        replay.active = active;
+        replay.prefs.ease_arc_ends = false;
+        let result = replay.replay("action.batch", &entry).unwrap();
+        assert_eq!(result["failed"], 0);
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replaying the recorded action keeps its arc geometry after preferences change");
+    }
+
+    #[test]
+    fn action_batch_replay_keeps_each_data_sets_distinct_resolved_values() {
+        let mut s = with_data_sets(&["First", "Second"]);
+        s.prefs.ease_arc_ends = true;
+        let before = s.docs.clone();
+        let active = s.active;
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "commands": [
+                        {"command": "shape.arc", "params": {"x1": 10, "y1": 10, "x2": 15, "y2": 70, "slope": 50}},
+                        {"command": "prefs.set", "params": {"key": "easeArcEnds", "value": false}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["failed"], 0);
+        let entry = s.journal.iter().rev().find(|(id, _)| id == "action.batch").unwrap().1.clone();
+        let mut replay = Session::new();
+        replay.docs = before;
+        replay.active = active;
+        replay.prefs.ease_arc_ends = false;
+        let result = replay.replay("action.batch", &entry).unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["failed"], 0);
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "the first data set uses eased ends and the second uses plain ends");
+    }
+
+    #[test]
+    fn action_batch_replay_does_not_freeze_rewritten_save_paths() {
+        for (tag, path) in [("omitted", None), ("null", Some(Value::Null)), ("given", Some(json!("original.vectorcraft")))] {
+            let first = tmp(&format!("journal-first-{tag}"));
+            let second = tmp(&format!("journal-second-{tag}"));
+            let mut params = json!({});
+            if let Some(path) = path {
+                params["path"] = path;
+            }
+            let mut s = with_data_sets(&["Alpha", "Beta"]);
+            let before = s.docs.clone();
+            let active = s.active;
+            let requested = json!({
+                "source": "datasets", "destinationFolder": first.to_string_lossy(), "datasetFileNaming": "dataSetName",
+                "commands": [{"command": "document.save", "params": params}]
+            });
+            let result = s.execute("action.batch", &requested).unwrap();
+            assert_eq!(result["failed"], 0);
+            assert_eq!(file_names(&first), ["Alpha.vectorcraft", "Beta.vectorcraft"]);
+            let mut entry = s.journal.iter().rev().find(|(id, _)| id == "action.batch").unwrap().1.clone();
+            assert_eq!(entry["commands"], requested["commands"], "original paths, null and omission survive unchanged");
+            let action = s.journal_for_action(0);
+            let recorded = &action.iter().rev().find(|(id, _)| id == "action.batch").unwrap().1;
+            assert!(recorded.get("resolvedBatchSteps").is_none(), "reusable actions leave out per-source replay metadata");
+            entry["destinationFolder"] = json!(second.to_string_lossy());
+            let mut replay = Session::new();
+            replay.docs = before;
+            replay.active = active;
+            let result = replay.replay("action.batch", &entry).unwrap();
+            assert_eq!(result["failed"], 0);
+            assert_eq!(file_names(&second), ["Alpha.vectorcraft", "Beta.vectorcraft"], "replay uses its current destination");
+            let _ = std::fs::remove_dir_all(first);
+            let _ = std::fs::remove_dir_all(second);
+        }
+    }
+
     fn named_batch(s: &mut Session, dest: &std::path::Path, naming: Option<&str>) -> Value {
         let mut p = json!({
             "source": "datasets", "destination": "folder", "destinationFolder": dest.to_string_lossy(),
@@ -1584,6 +1721,8 @@ mod tests {
             destination: "none",
             dest_folder: None,
             dataset_file_naming: "fileDataSetName",
+            resolved: None,
+            captured: &std::cell::RefCell::new(serde_json::Map::new()),
         };
         let stems = dataset_stems(&names, "source", "fileNumber", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap();
         for n in [1, 2, 10, 100, 500] {
@@ -1609,6 +1748,8 @@ mod tests {
             destination: "none",
             dest_folder: None,
             dataset_file_naming: "fileDataSetName",
+            resolved: None,
+            captured: &std::cell::RefCell::new(serde_json::Map::new()),
         };
         assert_eq!(dataset_stems(&[String::new()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
         assert_eq!(dataset_stems(&["   ".to_string()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
@@ -1830,6 +1971,8 @@ mod tests {
             destination: "none",
             dest_folder: Some(&folder),
             dataset_file_naming: "fileDataSetName",
+            resolved: None,
+            captured: &std::cell::RefCell::new(serde_json::Map::new()),
         };
         crate::file_access::confine(Some(&roots), || {
             assert_eq!(
@@ -1869,6 +2012,8 @@ mod tests {
                 destination: "none",
                 dest_folder: Some(&folder),
                 dataset_file_naming: "fileDataSetName",
+                resolved: None,
+                captured: &std::cell::RefCell::new(serde_json::Map::new()),
             };
             assert_eq!(
                 dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0))
@@ -1896,6 +2041,8 @@ mod tests {
             destination: "none",
             dest_folder: Some(&folder),
             dataset_file_naming: "fileDataSetName",
+            resolved: None,
+            captured: &std::cell::RefCell::new(serde_json::Map::new()),
         };
         assert_eq!(
             dataset_stems(&[".".into(), "..".into()], ".", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap(),
