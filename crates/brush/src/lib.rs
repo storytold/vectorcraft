@@ -17,6 +17,7 @@ mod defaults;
 pub mod stored_art;
 pub mod track;
 mod warp;
+pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1441,6 +1442,30 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
+/// Returns whether any track of `bp` reaches the scatter brush's first copy position, half a step
+/// from the start of the track. For size and spacing, Fixed uses the first value, pen modes
+/// interpolate between the two values using the pen at the start of the track, and Random uses
+/// the smallest value in its range. `art_width` comes from [`scatter_art_width`]. The stroke's
+/// own brush settings apply as in [`stroke_pieces`]. Other brush kinds return true.
+pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: &StrokeLayer) -> bool {
+    let brush = with_stroke_settings(brush, stroke);
+    let BrushKind::Scatter(s) = &brush.kind else { return true };
+    warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
+}
+
+/// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
+/// and settings that do not read leave the brush as it is.
+fn with_stroke_settings<'a>(brush: &'a Brush, stroke: &StrokeLayer) -> std::borrow::Cow<'a, Brush> {
+    if stroke.brush_options.is_empty() {
+        return std::borrow::Cow::Borrowed(brush);
+    }
+    brush.with_stroke_options(&stroke.brush_options).map_or(std::borrow::Cow::Borrowed(brush), std::borrow::Cow::Owned)
+}
+
+fn stroke_weight(stroke: &StrokeLayer) -> f64 {
+    if stroke.width > 0.0 { stroke.width } else { 1.0 }
+}
+
 fn stroke_pieces_at(
     doc: &Document,
     brush: &Brush,
@@ -1450,19 +1475,9 @@ fn stroke_pieces_at(
     (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
     budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
-    let edited;
-    let brush = if stroke.brush_options.is_empty() {
-        brush
-    } else {
-        match brush.with_stroke_options(&stroke.brush_options) {
-            Ok(b) => {
-                edited = b;
-                &edited
-            }
-            Err(_) => brush,
-        }
-    };
-    let w = if stroke.width > 0.0 { stroke.width } else { 1.0 };
+    let brush = with_stroke_settings(brush, stroke);
+    let brush = brush.as_ref();
+    let w = stroke_weight(stroke);
     let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key)).unwrap_or(doc);
     let name = brush.name.as_str();
     let seed_name = owner.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name);

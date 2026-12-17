@@ -342,6 +342,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
     (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
+    (crate::panels::svg_source::ID, "SVG Source", "spline-pointer"),
     ("colorThemes", "Color Themes", "sun"),
     (crate::panels::color_wheel::ID, "Color Wheel", "circle"),
     (crate::panels::links::ID, "Links", "link"),
@@ -715,6 +716,14 @@ pub struct UiState {
     /// The toolbars made with New Toolbar, in the order they were made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_toolbars: Vec<CustomToolbar>,
+    /// The Properties panel's Quick Actions as the user arranged them, by kind of selection
+    /// ([`crate::panels::properties::quick_actions`]): a kind that is not listed shows the default ones.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "crate::panels::properties::quick_actions::deserialize"
+    )]
+    pub quick_actions: std::collections::BTreeMap<String, Vec<String>>,
     /// The toolbar made with New Toolbar that the open All Tools drawer edits (none: the Tools
     /// panel's toolbar).
     #[serde(skip)]
@@ -776,6 +785,10 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub profile_defaults_warning: Option<(String, u64)>,
+    /// The status text a save left when it omitted an SVG Source draft, and [`Self::status_sets`] after it was shown.
+    /// Not saved.
+    #[serde(skip)]
+    pub(crate) svg_source_save_warning: Option<(String, u64)>,
     /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
     /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
     /// preview of the same command without a warning clears it while the status line still holds it.
@@ -796,6 +809,13 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub status_notes: Option<(String, Vec<String>)>,
+    /// The status text and its individual command warnings, kept for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
+    /// A print receipt's status text and its parts (the receipt, then the warnings it shows), kept
+    /// for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_print_parts: Option<(String, Vec<String>)>,
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
@@ -1217,6 +1237,8 @@ pub struct UiState {
     /// The SVG Interactivity panel's chosen event. Not saved.
     #[serde(skip)]
     pub(crate) svg_interactivity_panel: crate::panels::svg_interactivity::SvgInteractivityPanel,
+    #[serde(skip)]
+    pub(crate) svg_source_editor: crate::panels::svg_source::Editor,
     /// The CSS Properties panel's options. Not saved.
     #[serde(skip)]
     pub(crate) css_properties_panel: crate::panels::css_properties::CssPropertiesPanel,
@@ -1670,6 +1692,7 @@ impl Default for UiState {
             toolbar_show: ToolbarShow::default(),
             tools_drawer: false,
             custom_toolbars: vec![],
+            quick_actions: Default::default(),
             drawer_toolbar: None,
             docking_hidden_groups: Vec::new(),
             status_bar: true,
@@ -1689,10 +1712,13 @@ impl Default for UiState {
             script_print_receipt: None,
             replace_font_warning: None,
             profile_defaults_warning: None,
+            svg_source_save_warning: None,
             live_warning: None,
             last_find: None,
             find_action: None,
             status_notes: None,
+            status_command_warnings: None,
+            status_print_parts: None,
             status_reveal_error: None,
             startup_notes: Vec::new(),
             startup_note_text: Vec::new(),
@@ -1813,6 +1839,7 @@ impl Default for UiState {
             asset_export_panel: Default::default(),
             pattern_options_panel: Default::default(),
             svg_interactivity_panel: Default::default(),
+            svg_source_editor: Default::default(),
             css_properties_panel: Default::default(),
             preflight_panel: Default::default(),
             trace_pick_clicks: 0,

@@ -306,6 +306,9 @@ pub struct VectorcraftApp {
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
     /// The engine interaction each preview gesture in progress opened with its first preview.
     pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
+    /// The next command on the text the Type tool edits is the preview of a field's gesture
+    /// ([`panels::character::apply_text_event`]).
+    pub(crate) text_preview: bool,
     /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
     pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
@@ -396,6 +399,9 @@ pub struct VectorcraftApp {
     pub(crate) pen_end: stylus::PenEnd,
     /// The window pass whose [`Self::tick`] ran last: work started in that pass, before its end, waits for the next.
     pub(crate) ticked_pass: Option<u64>,
+    /// The number of font folder warnings reported in this window.
+    #[cfg(not(target_arch = "wasm32"))]
+    font_folder_warnings_shown: usize,
     /// A test's clock for [`Self::tick`] and the progress window's delay, replacing the monotonic
     /// clock so idle scheduling can be driven one simulated frame at a time (production always
     /// leaves this `None`).

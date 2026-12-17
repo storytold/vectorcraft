@@ -21,6 +21,34 @@ fn rect(r: Rect) -> PathData {
     shapes::rectangle(r)
 }
 
+fn clip_with_hidden_art(d: &mut Document, clip: Arc<Node>, bounds: Rect) -> Node {
+    let mut art = Node::path(d.alloc_id(), rect(bounds), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.visible = false;
+    Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, Arc::new(art)], clip: true })
+}
+
+#[test]
+fn drawn_bounds_ignores_a_clip_around_hidden_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let bounds = Rect::new(10.0, 10.0, 90.0, 90.0);
+    let clip = path(&mut d, rect(bounds), FillRule::NonZero);
+    let group = clip_with_hidden_art(&mut d, clip, bounds);
+    assert_eq!(crate::encode::drawn_bounds(&d.symbol_boxes(), &group), None);
+}
+
+#[test]
+fn drawn_bounds_keeps_a_clips_painted_text_background() {
+    let mut d = Document::new(100.0, 100.0);
+    let bounds = Rect::new(10.0, 10.0, 90.0, 90.0);
+    let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: rect(bounds) };
+    text.runs.clear();
+    text.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let clip = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text))));
+    let group = clip_with_hidden_art(&mut d, clip, bounds);
+    assert_eq!(crate::encode::drawn_bounds(&d.symbol_boxes(), &group), Some(bounds));
+}
+
 /// `clip` clipping a black square over the whole 100×100 canvas, rendered transparent.
 fn clipped(mut d: Document, clip: Arc<Node>) -> Rendered {
     let art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));

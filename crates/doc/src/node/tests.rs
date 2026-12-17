@@ -806,6 +806,84 @@ fn type_visual_bounds_grow_with_the_character_stroke() {
     assert_eq!(node(&t).visual_bounds(), Some(g), "no stroke, no growth");
 }
 
+#[test]
+fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both_axes() {
+    use crate::text::{CharStyle, TextObject};
+    let style = CharStyle { stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+    t.xf = Affine::scale_non_uniform(3.0, 0.5) * t.xf;
+    let margins = t.char_stroke_outsets();
+    assert!(margins.x > margins.y);
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    let flat = n.geometric_bounds().unwrap();
+    assert_eq!(n.visual_bounds(), Some(flat.inflate(margins.x, margins.y)));
+
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(perspective));
+    let projected = n.geometric_bounds().unwrap();
+    assert_ne!(projected, flat);
+    // The canvas outlines strokes under uneven scaling and projects them with the glyphs.
+    let h = n.projection().unwrap();
+    let reach = h.map_rect_bbox(flat.inflate(margins.x, margins.y)).unwrap();
+    let side = |near: f64, far: f64| near.max(far).max(margins.x);
+    let (mx, my) = (side(projected.x0 - reach.x0, reach.x1 - projected.x1), side(projected.y0 - reach.y0, reach.y1 - projected.y1));
+    assert!(mx > margins.x, "the projection widens the left side of the stroke");
+    assert_eq!(n.visual_bounds(), Some(projected.inflate(mx, my)));
+}
+
+/// Strokes outlined under uneven scaling grow with a projection that enlarges them, while their
+/// contour distance stays in document units.
+#[test]
+fn perspective_type_visual_bounds_take_in_strokes_the_projection_enlarges() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::text::{CharStyle, TextObject};
+    let contour = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    }));
+    let style = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+    t.xf = Affine::scale_non_uniform(2.0, 3.0) * t.xf;
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(perspective));
+    let projected = n.geometric_bounds().unwrap();
+    // Half of the 4 pt weight, stretched 2 × and 3 ×, enlarged 4 ×, plus the 20 pt contour.
+    let v = n.visual_bounds().unwrap();
+    let grown = [projected.x0 - v.x0, v.x1 - projected.x1, projected.y0 - v.y0, v.y1 - projected.y1];
+    for (got, want) in grown.into_iter().zip([36.0, 36.0, 44.0, 44.0]) {
+        assert!((got - want).abs() < 1e-9, "grew {grown:?}, want 36 across and 44 down");
+    }
+}
+
+/// Projected type keeps the full outward contour distance on fills and strokes at any scale.
+#[test]
+fn perspective_type_visual_bounds_keep_the_whole_contour_distance() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::text::{CharStyle, TextObject};
+    let contour = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    }));
+    let fill = CharStyle { fill: contour.clone(), ..Default::default() };
+    let stroke = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
+    for (style, scale, grow, flat_grow) in [(fill, 0.25, 20.0, 5.0), (stroke.clone(), 0.25, 20.5, 5.5), (stroke, 2.0, 24.0, 44.0)] {
+        let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+        t.xf = Affine::scale(scale) * t.xf;
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let flat = n.geometric_bounds().unwrap();
+        assert_eq!(n.visual_bounds(), Some(flat.inflate(flat_grow, flat_grow)), "unprojected type scales the contour");
+
+        let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+        perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(perspective));
+        let projected = n.geometric_bounds().unwrap();
+        assert_eq!(n.visual_bounds(), Some(projected.inflate(grow, grow)), "projected type keeps the contour distance");
+    }
+}
+
 /// A group holding a path, a compound, an image and a nested group, as a file writes it.
 fn nested_group() -> Node {
     let path = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
