@@ -33,12 +33,14 @@ pub struct ScatterSpec {
 }
 
 /// Generates centers in `bounds`, in candidate order. The same bounds, options and seed always
-/// give the same points. `keep` judges each candidate that clears the separation: `Some(true)`
-/// places it, `Some(false)` rejects it without reserving its space, and `None` stops the layout
-/// and returns `None`. Only placed candidates count toward the requested number. A crowded
-/// layout may place fewer than requested, since it never relaxes the separation or exceeds the
-/// Repeater candidate budget.
-pub fn scatter_positions(bounds: Rect, spec: ScatterSpec, mut keep: impl FnMut(Point) -> Option<bool>) -> Option<Vec<Point>> {
+/// give the same points. `keep` judges each candidate that clears the separation, passed as
+/// `Some(point)`: `Some(true)` places it, `Some(false)` rejects it without reserving its space,
+/// and `None` stops the layout and returns `None`. A candidate that the separation rejects is
+/// passed as `None`, so that `keep` can charge the attempt or stop the layout; it is never
+/// placed. Only placed candidates count toward the requested number. A crowded layout may place
+/// fewer than requested, since it never relaxes the separation or exceeds the Repeater candidate
+/// budget.
+pub fn scatter_positions(bounds: Rect, spec: ScatterSpec, mut keep: impl FnMut(Option<Point>) -> Option<bool>) -> Option<Vec<Point>> {
     let width = bounds.width();
     let height = bounds.height();
     if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1, width, height, spec.minimum_separation].iter().all(|v| v.is_finite())
@@ -70,7 +72,11 @@ pub fn scatter_positions(bounds: Rect, spec: ScatterSpec, mut keep: impl FnMut(P
         }
         let [x, y] = candidate(spec.sequence, i, count, shift, &mut random);
         let point = Point::new((bounds.x0 + x * width).min(bounds.x1), (bounds.y0 + y * height).min(bounds.y1));
-        if neighbors.as_ref().is_some_and(|grid| !grid.clear(point)) || !keep(point)? {
+        if neighbors.as_ref().is_some_and(|grid| !grid.clear(point)) {
+            keep(None)?;
+            continue;
+        }
+        if !keep(Some(point))? {
             continue;
         }
         if let Some(grid) = neighbors.as_mut() {
@@ -222,6 +228,7 @@ mod tests {
                 let spec = ScatterSpec { sequence, seed: 1, count: 20, minimum_separation };
                 let mut judged = vec![];
                 let placed = scatter_positions(bounds, spec, |point| {
+                    let Some(point) = point else { return Some(false) };
                     judged.push(point);
                     Some(inside(point))
                 })
@@ -240,6 +247,22 @@ mod tests {
         let spec = ScatterSpec { sequence: ScatterSequence::Random, seed: 1, count: 5, minimum_separation: 0.0 };
         assert_eq!(scatter_positions(bounds, spec, |_| None), None);
         assert_eq!(scatter_positions(bounds, spec, |_| Some(false)), Some(vec![]));
+    }
+
+    #[test]
+    fn candidates_the_separation_rejects_still_reach_keep() {
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        // Only one point fits, so every later candidate is crowded out.
+        let spec = ScatterSpec { sequence: ScatterSequence::Scattered, seed: 1, count: 50, minimum_separation: 500.0 };
+        let mut crowded = 0;
+        let placed = scatter_positions(bounds, spec, |point| {
+            crowded += usize::from(point.is_none());
+            Some(point.is_some())
+        });
+        assert_eq!(placed.map(|p| p.len()), Some(1));
+        assert_eq!(crowded, 50 * 24 - 1, "each crowded attempt is passed on");
+        // Stopping on a crowded attempt stops the layout.
+        assert_eq!(scatter_positions(bounds, spec, |point| point.map(|_| true)), None);
     }
 
     #[test]
