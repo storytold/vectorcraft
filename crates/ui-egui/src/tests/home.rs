@@ -134,7 +134,8 @@ fn home_holds_back_edit_original_for_a_selected_link() {
     use vectorcraft_doc::{ImageObject, LinkInfo, Node, NodeKind};
 
     let mut app = app_with_doc();
-    app.session
+    let id = app
+        .session
         .edit("Place linked image", |doc, _| {
             let image = ImageObject {
                 key: "linked-image".into(),
@@ -147,17 +148,31 @@ fn home_holds_back_edit_original_for_a_selected_link() {
             };
             let id = doc.alloc_id();
             doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
-            Ok(())
+            Ok(id.0)
         })
         .unwrap();
     app.run("select.all", json!({})).unwrap();
 
     let params = json!({});
     let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &params).map(|(enabled, _)| enabled);
+    let list = json!({"links": [{"id": id, "linked": true, "status": "ok"}]});
     assert_eq!(menu_enabled(&app, "links.editOriginal"), Some(true));
+    assert!(crate::panels::links::can_edit_original(&app, &list));
+    assert!(crate::panels::links::can_go_to(&app, &list));
     app.run("app.home", json!({})).unwrap();
     assert_eq!(menu_enabled(&app, "links.editOriginal"), Some(false));
+    assert!(!crate::panels::links::can_edit_original(&app, &list));
+    assert!(!crate::panels::links::can_go_to(&app, &list), "Go To Link would change the covered view");
     assert_eq!(menu_enabled(&app, "links.reveal"), Some(true));
+
+    // A double click on a Links row goes to the link without the footer's check: under Home it leaves the covered
+    // selection alone.
+    app.ui.home = None;
+    app.run("select.none", json!({})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    crate::panels::links::go_to(&mut app, id);
+    assert!(app.session.active().unwrap().selection.is_empty(), "Go To Link leaves the covered selection alone");
+    assert!(app.ui.home.is_some());
 }
 
 /// Under the Home screen, Escape with Escape Deselects on keeps the covered document's selection, and Show Guides is

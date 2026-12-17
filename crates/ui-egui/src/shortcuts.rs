@@ -302,9 +302,9 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
 }
 
 /// In a floating panel's OS window, the keys none of its controls took, which production's palette windows passed
-/// on to the main window: Escape ends one thing as there ([`escape`]), Enter is the canvas's tool's (in
-/// Presentation Mode it opens nothing), and a Copy or Cut that the window's labels copy nothing for runs on the art
-/// ([`leave_to_labels`]).
+/// on to the main window: Escape ends one thing as there ([`escape`]), Enter goes to the canvas tool unless
+/// Presentation Mode is on or Home covers the document, and a Copy or Cut that the window's labels leave unused
+/// can run on the art ([`leave_to_labels`]).
 pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     leave_to_labels(app, ctx);
     escape(app, ctx);

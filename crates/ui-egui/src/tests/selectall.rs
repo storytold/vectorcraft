@@ -566,6 +566,55 @@ fn copy_under_home_preserves_a_pending_write_when_no_label_copies() {
     assert_eq!(super::sysclip::writes(&board), 1, "the earlier copy reached the clipboard");
 }
 
+#[test]
+fn cut_left_to_labels_is_dropped_if_home_opens_before_the_next_pass() {
+    let mut a = App::new();
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    select_label_text_in_another_window(&mut a);
+    a.frame(vec![]);
+    let st = a.app.session.active().unwrap();
+    let doc = st.doc.clone();
+    let undo = st.history.undo.len();
+    assert_eq!(a.selected(), 1);
+
+    let cut = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Cut]);
+    assert!(copied(&cut).is_empty());
+    assert!(std::sync::Arc::ptr_eq(&doc, &a.app.session.active().unwrap().doc), "Cut waits for the next pass");
+    a.app.run("app.home", json!({})).unwrap();
+    let after = a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let st = a.app.session.active().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&doc, &st.doc), "the queued Cut leaves the covered document intact");
+    assert_eq!(st.history.undo.len(), undo);
+    assert!(copied(&after).is_empty());
+    assert!(a.app.ui.home.is_some());
+}
+
+#[test]
+fn label_copy_under_home_supersedes_a_pending_artwork_write() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    super::sysclip::copy_rect(&mut a.app);
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    a.app.run("app.home", json!({})).unwrap();
+    let out = show_document_info(&mut a);
+    let length = "120 pt";
+    select_label_text(&mut a, &out, length);
+    assert!(crate::menus::hidden_by_home(&a.app, "edit.copy"));
+    assert!(a.app.clipboard_publishing.is_pending());
+
+    let copy = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Copy]);
+    assert_eq!(copied(&copy), [length]);
+    // Publish the label output as the window host would before the next pass.
+    super::sysclip::copy_elsewhere(&board, vec![(vectorcraft_engine::cmd::clipboard::TEXT, length.as_bytes().to_vec())]);
+    a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let pending = a.app.clipboard_publishing.is_pending();
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert!(!pending, "the label copy cancels the earlier write");
+    assert_eq!(super::sysclip::writes(&board), 0);
+    assert_eq!(a.app.system_clipboard_text().as_deref(), Some(length));
+}
+
 /// #8432: with text selected in another window's label, a Cut that runs a pass later cuts the
 /// object selected when it was pressed, not the objects a Select All in the same frame selected.
 /// The objects Select All selected stay selected after it.

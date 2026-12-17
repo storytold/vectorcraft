@@ -1,8 +1,8 @@
 //! Copy and Cut while text is selected in a label, such as a Document Info value or an Info panel readout. The key
 //! stage leaves the Copy or Cut event in egui's input then, for the labels to copy their text. When no label of the
 //! window copies anything in that pass (the selected text is in another window, or its label is not drawn), the
-//! command runs in the next pass on the selection it was given, unless the Home screen covered the document when the
-//! key was pressed.
+//! command runs in the next pass on the selection it was given, provided the document is shown both when the
+//! key is pressed and when the command runs.
 
 use craft::ui::runtime::windows::WindowHost;
 use egui::text_selection::LabelSelectionState;
@@ -47,7 +47,9 @@ pub(crate) fn run_left_by_labels(app: &mut VectorcraftApp, ctx: &egui::Context) 
     if ctx.plugin_opt::<CopyAfterLabels>().is_none() {
         ctx.add_plugin(CopyAfterLabels);
     }
-    if let Some(c) = ctx.data_mut(|d| d.remove_temp::<LeftToLabels>(after_labels_id())) {
+    if let Some(c) = ctx.data_mut(|d| d.remove_temp::<LeftToLabels>(after_labels_id()))
+        && !crate::menus::hidden_by_home(app, c.id)
+    {
         run_after_labels(app, c);
     }
 }

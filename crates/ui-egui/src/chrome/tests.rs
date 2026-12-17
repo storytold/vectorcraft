@@ -2736,28 +2736,49 @@ fn keys_do_not_edit_a_document_the_home_screen_covers() {
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#cc3300"})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#0044cc"})).unwrap();
     app.run("select.none", json!({})).unwrap();
-    let before = |app: &crate::VectorcraftApp| {
-        let d = app.session.active().expect("the document is open");
-        (Arc::clone(&d.doc), d.history.undo.len(), app.session.draw_mode)
-    };
-    let (doc, undo, mode) = before(&app);
     app.run("app.home", json!({})).unwrap();
     key_through_the_app(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
-    key_through_the_app(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
-    key_through_the_app(&mut app, egui::Key::D, egui::Modifiers::NONE);
-    key_through_the_app(&mut app, egui::Key::X, egui::Modifiers::SHIFT);
-    key_through_the_app(&mut app, egui::Key::D, egui::Modifiers::SHIFT);
-    let (after, after_undo, after_mode) = before(&app);
-    assert!(Arc::ptr_eq(&doc, &after), "the covered document is unchanged");
-    assert_eq!((after_undo, after_mode), (undo, mode), "no undo step, and the drawing mode stays");
-    assert!(app.session.active().is_some_and(|d| d.selection.is_empty()), "Select All selected nothing");
-    assert!(app.ui.home.is_some(), "the Home screen stays");
+    assert!(app.session.active().unwrap().selection.is_empty(), "Select All selected nothing");
+
     app.ui.home = None;
     key_through_the_app(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
+    let selection = app.session.active().unwrap().selection.clone();
+    assert!(!selection.is_empty(), "Select All works with the document shown");
+    let state = |app: &crate::VectorcraftApp| {
+        let d = app.session.active().expect("the document is open");
+        (Arc::clone(&d.doc), d.history.undo.len(), app.session.draw_mode, app.session.proxy_paints())
+    };
+    let (doc, undo, mode, paints) = state(&app);
+    app.run("app.home", json!({})).unwrap();
+    for (name, key, modifiers) in [
+        ("Delete", egui::Key::Delete, egui::Modifiers::NONE),
+        ("D", egui::Key::D, egui::Modifiers::NONE),
+        ("Shift+X", egui::Key::X, egui::Modifiers::SHIFT),
+        ("Shift+D", egui::Key::D, egui::Modifiers::SHIFT),
+    ] {
+        assert_eq!(app.session.active().unwrap().selection, selection, "{name} starts with selected art");
+        key_through_the_app(&mut app, key, modifiers);
+        let (after, after_undo, after_mode, after_paints) = state(&app);
+        assert!(Arc::ptr_eq(&doc, &after), "{name} leaves the covered document unchanged");
+        assert_eq!((after_undo, after_mode), (undo, mode), "{name} leaves history and drawing mode unchanged");
+        assert_eq!(after_paints, paints, "{name} leaves fill and stroke unchanged");
+        assert_eq!(app.session.active().unwrap().selection, selection, "{name} leaves the selection unchanged");
+        assert!(app.ui.home.is_some(), "{name} leaves Home up");
+    }
+    app.ui.home = None;
+    key_through_the_app(&mut app, egui::Key::X, egui::Modifiers::SHIFT);
+    let swapped = app.session.proxy_paints();
+    assert_ne!(swapped, paints, "Shift+X changes the paint with the document shown");
+    key_through_the_app(&mut app, egui::Key::D, egui::Modifiers::NONE);
+    assert_ne!(app.session.proxy_paints(), swapped, "D changes the paint with the document shown");
+    let (before_delete, before_delete_undo, _, _) = state(&app);
     key_through_the_app(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
-    let (shown, shown_undo, _) = before(&app);
-    assert!(!Arc::ptr_eq(&doc, &shown) && shown_undo > undo, "on the document, Select All and Delete delete the art");
+    let (shown, shown_undo, _, _) = state(&app);
+    assert!(!Arc::ptr_eq(&before_delete, &shown) && shown_undo > before_delete_undo, "Delete works with the document shown");
 }
 
 /// The app bar's Home turns off with a second click, which returns to the active document. With no document open the
