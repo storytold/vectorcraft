@@ -449,6 +449,8 @@ fn custom_sample_coverage_is_not_checked_while_painting() {
             })
         });
     });
+    let info = craft::host::AppInfo { id: "font-sample-test", name: "Font Sample Test", version: "1" };
+    fixture.host(std::sync::Arc::new(craft::host::Host::builder(info).jobs(std::sync::Arc::new(craft::host::InlineJobs)).build()));
     fixture.settle();
     let texts = fixture.texts();
     assert!(texts.iter().any(|run| run.text == "Latin"), "supported text is shown: {texts:?}");

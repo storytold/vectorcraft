@@ -67,6 +67,8 @@ fn samples_show_the_text_in_the_family_or_a_generic_sample() {
             })
         });
     });
+    let info = craft::host::AppInfo { id: "font-sample-test", name: "Font Sample Test", version: "1" };
+    fixture.host(std::sync::Arc::new(craft::host::Host::builder(info).jobs(std::sync::Arc::new(craft::host::InlineJobs)).build()));
     fixture.settle();
     let texts = fixture.texts();
     assert!(!texts.iter().any(|t| t.text == "雅楽"), "no glyphs from another font: {texts:?}");
