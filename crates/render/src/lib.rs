@@ -110,8 +110,8 @@ enum RasterizeBand {
     Drawing,
     /// A band met an incomplete opacity mask or could not be drawn: the content draws at the frame's resolution.
     Rejected,
-    /// A band was denied symbol or image-stack work: the content draws at the frame's resolution,
-    /// and what is drawn from it is not kept for later frames.
+    /// A band exceeds a symbol, image-stack, or filter budget. The content draws at the frame's
+    /// resolution and its raster stays out of caches for later frames.
     WorkDenied,
 }
 
@@ -311,6 +311,8 @@ pub struct Renderer {
     symbol_nodes: u64,
     /// The status of a Rasterize band draw in progress.
     rasterize_band: Option<RasterizeBand>,
+    /// The current band draws into a nested Rasterize image on its fixed grid.
+    rasterize_band_fixed_grid: bool,
     /// Symbol nodes charged to repeated and discarded Rasterize bands in this frame.
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.

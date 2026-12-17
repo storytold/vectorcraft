@@ -52,6 +52,7 @@ pub(super) fn image_size(r: &effects::Rasterize, rect: Rect, line: f64) -> Optio
 #[cfg(test)]
 thread_local! {
     pub(crate) static RASTERIZE_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
+    pub(super) static FILTER_PIXEL_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
 }
 
 pub(super) fn rasterize_budget() -> f64 {
@@ -70,7 +71,7 @@ thread_local! {
     static RASTERIZE_BAND_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts draws that fall back because of the frame's remaining band work allowance.
+/// Counts frame-dependent Rasterize fallbacks that prevent caching the resulting raster.
 pub(crate) fn band_work_fallbacks() -> u64 {
     BAND_WORK_FALLBACKS.get()
 }
@@ -470,7 +471,11 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// [`PIXEL_BUDGET`]. At a high zoom the spread of a wide blur is tens of thousands of pixels a
 /// side, whatever the size of the view (#1706). `None`: nothing to draw.
 pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
-    filter_region_within(reach, screen, blur, PIXEL_BUDGET)
+    #[cfg(test)]
+    let budget = FILTER_PIXEL_BUDGET.get();
+    #[cfg(not(test))]
+    let budget = PIXEL_BUDGET;
+    filter_region_within(reach, screen, blur, budget)
 }
 
 /// The region [`filter_region`] returns, within `budget` pixels instead of [`PIXEL_BUDGET`].

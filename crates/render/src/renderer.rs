@@ -158,6 +158,7 @@ impl Renderer {
             offscreen_budget: 0,
             symbol_nodes: 0,
             rasterize_band: None,
+            rasterize_band_fixed_grid: false,
             band_extra_symbol_nodes: 0,
             band_extra_stack_work: 0,
             twice_drawn: 0,
@@ -550,6 +551,7 @@ impl Renderer {
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
         self.rasterize_band = None;
+        self.rasterize_band_fixed_grid = false;
         self.band_extra_symbol_nodes = 0;
         self.band_extra_stack_work = 0;
         #[cfg(test)]

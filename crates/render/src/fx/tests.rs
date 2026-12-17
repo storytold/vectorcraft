@@ -2413,6 +2413,110 @@ fn a_rasterize_image_drawn_in_bands_leaves_out_an_object_with_an_incomplete_mask
     assert!(r.pixel_fx.values().any(|e| e.image_left_out), "the kept raster reports incomplete mask art");
 }
 
+/// A filter that a band would draw below full resolution rejects the bands, so the image is made
+/// from the frame and counts one fallback.
+#[test]
+fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::pixels::FilterReach;
+    use super::raster::{FILTER_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME, band_work_fallbacks};
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let chain = [RasterFx::Rasterize(effect)];
+        let mut r = Renderer::new();
+        let before = crate::rasterize_band_fallbacks();
+        let work_fallbacks = band_work_fallbacks();
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let budget = RASTERIZE_BUDGET.replace(108.0);
+        // The blur margin pushes the first band over the filter budget.
+        let filter_budget = FILTER_PIXEL_BUDGET.replace(320.0);
+        let mut filter_draws_in_band = 0;
+        let mut filter_draws_from_frame = 0;
+        r.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &chain, &mut |r, ctx, f| {
+            r.with_filters(ctx, f, FilterReach::Spreads(rect), 2.0, None, |r, _, _, _| {
+                if r.rasterize_band.is_some() {
+                    filter_draws_in_band += 1;
+                } else {
+                    filter_draws_from_frame += 1;
+                }
+            });
+        });
+        FILTER_PIXEL_BUDGET.set(filter_budget);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(crate::rasterize_band_fallbacks() - before, 1);
+        assert_eq!(band_work_fallbacks() - work_fallbacks, 1);
+        assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1);
+        assert_eq!(filter_draws_in_band, 0);
+        assert_eq!(filter_draws_from_frame, 1);
+    });
+}
+
+/// A filter reduced on a nested Rasterize image's own grid is reduced the same way in every band,
+/// so the outer image keeps its bands.
+#[test]
+fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::pixels::FilterReach;
+    use super::raster::{FILTER_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let outer = [RasterFx::Rasterize(effect)];
+        let nested = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(36.0), ..effect })];
+        let mut r = Renderer::new();
+        let before = crate::rasterize_band_fallbacks();
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let budget = RASTERIZE_BUDGET.replace(108.0);
+        let filter_budget = FILTER_PIXEL_BUDGET.replace(320.0);
+        let mut bands = 0;
+        let mut reduced_filters_in_bands = 0;
+        r.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &outer, &mut |r, ctx, f| {
+            bands += usize::from(r.rasterize_band.is_some());
+            r.pixel_content(ctx, f, &content, &nested, &mut |r, ctx, f| {
+                r.with_filters(ctx, f, FilterReach::Spreads(rect), 6.0, None, |r, _, filtered, _| {
+                    reduced_filters_in_bands += usize::from(r.rasterize_band.is_some() && filtered.px > f.px);
+                });
+            });
+        });
+        FILTER_PIXEL_BUDGET.set(filter_budget);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(crate::rasterize_band_fallbacks() - before, 0);
+        assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 0);
+        assert!(bands > 1);
+        assert_eq!(reduced_filters_in_bands, bands);
+    });
+}
+
+/// A band uses a separate raster cache key for a nested Rasterize image's fixed grid, where
+/// reduced filters can draw.
+#[test]
+fn a_nested_rasterize_grid_uses_a_separate_raster_cache_key() {
+    use super::entries::Reads;
+
+    with_small_banded_rasterize(|f, _| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let reads = Reads::default();
+        let mut r = Renderer::new();
+        r.rasterize_band = Some(crate::RasterizeBand::Drawing);
+        r.rasterize_band_fixed_grid = true;
+        let fixed_grid = r.raster_inputs(f, &node, reads);
+
+        r.rasterize_band_fixed_grid = false;
+        let band_grid = r.raster_inputs(f, &node, reads);
+
+        assert_ne!(fixed_grid.key, band_grid.key);
+    });
+}
+
 /// A stroke outline fallback in a Rasterize band reaches the draw only when the bands are kept,
 /// not when they are discarded for the frame-resolution retry.
 #[test]
@@ -2455,11 +2559,11 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
     });
 }
 
-/// A Rasterize image past the band limits is made at the frame's resolution and counts one band
-/// fallback in every draw, also when the draw reuses the cached raster.
+/// Each draw of a Rasterize image over the band limit counts one frame-dependent band fallback
+/// and draws the image at the frame's resolution.
 #[test]
 fn a_rasterize_image_over_the_band_limit_reports_one_fallback_per_draw() {
-    use super::raster::RASTERIZED_FROM_FRAME;
+    use super::raster::{RASTERIZED_FROM_FRAME, band_work_fallbacks};
     use crate::rasterize_band_fallbacks;
 
     // At 2400 ppi this square has more than 64 million pixels on its own grid.
@@ -2470,10 +2574,12 @@ fn a_rasterize_image_over_the_band_limit_reports_one_fallback_per_draw() {
     let from_frame = RASTERIZED_FROM_FRAME.get();
     for _ in 0..2 {
         let before = rasterize_band_fallbacks();
+        let work_before = band_work_fallbacks();
         r.render(&d, 72, 72, Affine::scale(0.25), &opts);
-        assert_eq!(rasterize_band_fallbacks() - before, 1, "each draw reports one fallback, including a cache hit");
+        assert_eq!(rasterize_band_fallbacks() - before, 1, "each draw reports one band fallback");
+        assert_eq!(band_work_fallbacks() - work_before, 1, "each draw marks its fallback as frame-dependent");
     }
-    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1, "the second draw reuses the cached frame-resolution raster");
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 2, "each draw rasterizes at the frame's resolution");
 }
 
 #[test]
@@ -2530,6 +2636,50 @@ fn a_rasterize_image_drawn_in_bands_uses_the_band_resolution_for_a_large_child_i
     assert!(outer_bands > 1, "the outer Rasterize draws in bands");
     assert_eq!(image_draws, outer_bands, "only the outer bands draw on their own grid");
     assert!(frame_draws > 0, "the child Rasterize draws at the band's resolution");
+}
+
+/// A Rasterize image inside a band that would need bands of its own is made at the band's
+/// resolution and counts a fallback; a smaller one draws whole without one.
+#[test]
+fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME, band_work_fallbacks};
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let cached_child = Content { cache: Some(0), ..content };
+        let outer = [RasterFx::Rasterize(effect)];
+        let budget = RASTERIZE_BUDGET.replace(72.0);
+        for (ppi, needs_bands) in [(72.0, true), (36.0, false)] {
+            let child = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(ppi), ..effect })];
+            let mut r = Renderer::new();
+            if needs_bands {
+                let opts = RenderOptions { rasterize_bands: false, anti_alias: crate::AntiAlias::Art, ..f.opts.clone() };
+                let frame = crate::Frame { opts: &opts, ..*f };
+                r.pixel_content(&mut frame.offscreen_context(12, 12), &frame, &cached_child, &child, &mut |_, _, _| {});
+                assert!(r.pixel_fx.values().any(|e| e.view.is_none()), "the draw outside a band keeps the whole child raster");
+            }
+            let before = crate::rasterize_band_fallbacks();
+            let work_fallbacks = band_work_fallbacks();
+            let from_frame = RASTERIZED_FROM_FRAME.get();
+            let mut bands = 0;
+            r.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &outer, &mut |r, ctx, f| {
+                assert!(r.rasterize_band.is_some(), "the outer Rasterize stays on its own grid");
+                bands += 1;
+                r.pixel_content(ctx, f, &cached_child, &child, &mut |_, _, _| {});
+            });
+
+            assert!(bands > 1);
+            let expected = if needs_bands { bands } else { 0 };
+            assert_eq!(crate::rasterize_band_fallbacks() - before, expected);
+            assert_eq!(band_work_fallbacks() - work_fallbacks, expected);
+            assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, expected);
+        }
+        RASTERIZE_BUDGET.set(budget);
+    });
 }
 
 fn rasterized_symbol_group() -> Document {

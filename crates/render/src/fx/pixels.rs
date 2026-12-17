@@ -461,8 +461,8 @@ impl Renderer {
         let mut kept_low = None;
         // A cancelled export drew part of the content, and a draft raster around a pattern tile
         // kept at stored quality is not what later drafts draw: neither is kept for later frames.
-        // Nor is a raster whose Rasterize images depended on the band work left in the frame, or
-        // one drawn in a Rasterize band that is being discarded.
+        // Nor is a raster with a frame-dependent Rasterize fallback, or one drawn in a Rasterize
+        // band that is being discarded.
         let showed_still = crate::pattern::stills_in_draft() != stills;
         let work_fallback = band_work_fallbacks() != work_fallbacks;
         if !vectorcraft_doc::cancel::is_cancelled()
@@ -809,7 +809,8 @@ impl Renderer {
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
     /// document's color mode, the color settings, the render mode ([`crate::RenderOptions::precise`]),
     /// the image mip option ([`crate::RenderOptions::image_mips`]), the edge smoothing mode,
-    /// whether large Rasterize images can be drawn in bands ([`draws_in_bands`]),
+    /// whether large Rasterize images can be drawn in bands ([`draws_in_bands`]), whether
+    /// the draw is inside a Rasterize band, and whether it uses a nested Rasterize image's fixed grid,
     /// the hidden objects and the instance left out during symbol editing, whether
     /// guides and template layers are left out, the guide color and style, whether Layer Options
     /// show on screen, whether dashed strokes draw as solid lines,
@@ -849,7 +850,7 @@ impl Renderer {
         std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
-        draws_in_bands(f.opts).hash(&mut h);
+        (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid).hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
@@ -1089,7 +1090,10 @@ impl Renderer {
         let visible = whole_image.unwrap_or(rect);
         let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, opts: &opts, output: view, ..*f };
         let mut off = frame.offscreen_context(w, h);
+        let fixed_grid = self.rasterize_band_fixed_grid;
+        self.rasterize_band_fixed_grid = self.rasterize_band.is_some() && whole_image.is_none();
         self.inside_layer(|s| paint(s, &mut off, &frame));
+        self.rasterize_band_fixed_grid = fixed_grid;
         off.flush();
         let mut pm = crate::group::blank_pixmap(w, h);
         off.render(&mut pm, &mut self.resources);
@@ -1131,7 +1135,8 @@ impl Renderer {
     /// grid ([`Self::rasterize_kept_image`]), or in a frame drawing for output ([`draws_in_bands`])
     /// a larger image drawn in bands and composed into the raster's pixels
     /// ([`Self::rasterize_bands`]). `None` falls back to the frame's resolution. Band planning
-    /// limits and skipped or discarded bands count toward the output warning. A frame skips
+    /// limits and skipped or discarded bands count toward the output warning. A band planning
+    /// refusal marks the retry as frame-dependent and keeps it out of caches. A frame skips
     /// further band draws once repeated and discarded band work reaches one extra symbol or image-stack allowance.
     fn first_rasterize(
         &mut self,
@@ -1147,11 +1152,17 @@ impl Renderer {
             return Some(Rasterized::Image(image, rect));
         }
         if !draws_in_bands(f.opts) {
+            if self.rasterize_band.is_some() {
+                // The nested image uses its band's grid, which can differ from another frame's grid.
+                note_band_work_fallback(true);
+                add_rasterize_band_fallbacks(1);
+            }
             return None;
         }
         let (w, h) = (usize::from(wu), usize::from(hu));
         let cell = r.cell(space.line);
         let Some(bands) = image_bands(rect, cell, space.to_doc, (w, h), rasterize_budget()) else {
+            note_band_work_fallback(true);
             add_rasterize_band_fallbacks(1);
             return None;
         };
@@ -1174,8 +1185,9 @@ impl Renderer {
     /// ([`Self::rasterize_image`]) and composed into the rows it decides
     /// ([`effects::Rasterize::compose`]). Each band starts with the same work allowances, and a
     /// completed image charges the frame the largest band charge of each kind. Repeated and discarded band work can spend
-    /// one extra allowance in the frame. An incomplete mask or denied charge discards the bands
-    /// and restores the starting allowances for the frame-resolution retry. Stops when the export is canceled.
+    /// one extra allowance in the frame. An incomplete mask, filter region reduced on the band's
+    /// grid, or denied charge discards the bands and restores the starting allowances for the
+    /// frame-resolution retry. Stops when the export is canceled.
     pub(super) fn rasterize_bands(
         &mut self,
         f: &Frame,
@@ -1349,6 +1361,14 @@ impl Renderer {
             }
             None => (x0, y0, w, h, k),
         };
+        if k < 1.0 && self.rasterize_band.is_some() && !self.rasterize_band_fixed_grid {
+            // A reduced filter region can sample on a different grid in each band. A smaller
+            // crop can fit the filter budget, so the frame-resolution retry stays out of caches.
+            if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
+                self.rasterize_band = Some(crate::RasterizeBand::WorkDenied);
+            }
+            return;
+        }
         let mut off = f.offscreen_context(w, h);
         let view = Affine::scale(k) * Affine::translate((-x0, -y0)) * f.view;
         // Include the filter source in culling and outlining. A band also culls against the
