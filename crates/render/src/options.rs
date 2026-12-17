@@ -96,6 +96,12 @@ pub struct RenderOptions {
     /// Images are sampled smoothly when scaled or rotated; off, each pixel takes its nearest image
     /// pixel (Pixel Preview with File Handling › Display Bitmaps as Anti-aliased Images off).
     pub smooth_images: bool,
+    /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
+    /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
+    /// images are. Images stacked on one pixel grid follow their stack's rule either way. The
+    /// import's page checks turn it off: the page they compare with draws a PostScript image mask
+    /// as a plain image, which is smoothed.
+    pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).
     pub isolated: Option<NodeId>,
@@ -226,6 +232,7 @@ impl Default for RenderOptions {
             trace_views: false,
             trace_source: None,
             smooth_images: true,
+            hard_image_masks: true,
             isolated: None,
             precise: false,
             supersample: false,

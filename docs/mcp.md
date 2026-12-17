@@ -312,6 +312,58 @@ Use absolute HTTP or HTTPS URLs without credentials for website fields.
 Percent-encode unsupported characters, such as literal brackets in query
 strings, and use two hexadecimal digits after each percent sign.
 
+### Glyph components and accent anchors
+
+Draw reusable shapes on mapped artboards. Leave the mapped artboard for a
+composed character empty and enter a recipe under **Glyph components and
+anchors**. For example, `Á=A+´@300:720` places A at the origin and adds the
+acute accent with X and Y offsets of 300 and 720 font units. The composed
+glyph uses the first component's advance and horizontal placement, including
+custom metrics and automatic margins. Set glyph metrics on the first component
+instead of the composed glyph. If a glyph or one of its weight masters uses a
+custom TrueType bearing, draw the glyph and all its weight masters. Edits to
+either source artboard appear in the next preview and export.
+
+Use `A=top:300:700` as a base anchor and assign a matching `top` or
+`bottom` mark anchor to the accent artboard. For example, with `´=top:0:0`
+in **Mark anchors**, `Á=A+´@anchor` aligns the acute to A's top anchor.
+To position marks in text without a composed character, map the nonspacing
+combining mark itself, such as U+0301, and assign it a mark anchor. Export the
+positioning with TTF, OTF, WOFF, or WOFF2. A positioned combining mark has
+a zero advance, so custom metrics for it must use an advance of 0. Mark
+positioning cannot be combined with the width or slant axis.
+Spacing accent glyphs keep their artboard advances when used as components.
+Anchors move horizontally with their source outlines when automatic margins
+or a custom left bearing move the outline.
+An anchor on a composed glyph follows the first component's shift.
+A spacing glyph must start with a component with a nonzero advance. Save
+Settings checks custom advances inherited through nested component recipes.
+If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
+When the font positions marks, custom metrics for any combining mark, including
+a mark without an anchor, must use an advance of 0. When a glyph or its weight
+master, or the first component it is composed from, has a custom left bearing, Save Settings skips the horizontal anchor
+comparison, and preview and export compare the anchors after applying the
+bearings.
+Mark-positioning anchors stay fixed as weight changes. When both a glyph
+and one of its weight masters supply active positioning anchors, their roles,
+classes, and coordinates must match after margins have been fitted.
+**Save Settings** stores recipes before the artwork is finished. Preview
+and export require empty target artboards and drawn component sources.
+TrueType kerning suggestions include sources of composed weight masters when
+custom metrics require TrueType outline measurement. CFF kerning suggestions
+allow unfinished weight rules such as `B=`.
+
+Automation accepts `components`, `baseAnchors`, and `markAnchors` in
+`features`. Separate recipes or anchors with commas. Each field accepts
+up to 4,096 bytes. Each component recipe can use up to eight parts and
+eight levels of nesting. Use a Unicode escape such as `\u{002B}` for a
+plus glyph. Kerning suggestions calculate component placements for the sample
+and its component sources. Use Validate TTF to check all placements. When the font positions marks,
+suggestions skip mapped nonspacing marks that are not bases. Manual
+kerning pairs require glyphs outside that mark class.
+SVG and UFOZ can export the combined outlines
+when the font uses no mark positioning.
+
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
@@ -3259,6 +3311,16 @@ A row's own keys (`scale`, `suffix`…), `includeArtboardFill`, `richBlack`, `pa
 warning, and neither do the options of an `exportPreset` or, for `assets.export`, the settings the document keeps.
 `document.exportPresets.save` checks its `settings`, with the rows and settings in it, the same way, and `assets.export`
 and `assets.settings.set` check the rows and settings they are given.
+
+In the desktop app, `file.exportForScreens` and the Asset Export panel's Export ask before they replace files that are in
+the folder, and `file.saveForWeb` before it replaces output files other than the file confirmed by the save panel.
+The reply is `{"pending": "replaceFiles"}`. A collision found before writing leaves every output untouched; a collision during the final writes preserves the colliding file and explains that Cancel skips only the remaining files (`replaceFiles` in
+[control-protocol.md](control-protocol.md)). The engine's `document.exportForScreens`, `assets.export`,
+`assets.export3D` and `document.exportForWeb` replace them without asking.
+Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
+Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
+Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
+CSS export rejects a stylesheet and companion image that resolve to the same destination.
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of
@@ -6592,12 +6654,19 @@ the appearance that draws each member. An explicit `item` and the fallback effec
 In isolation within a compound shape, including a group inside it, both the active item and an explicit `item` use the
 compound shape's stack and match against the appearance that draws each member. A compound path isolated inside a
 compound shape follows the compound path rule for an explicit `item`. After Deselect, `select.reselect {}` repeats the last selection command using its saved reference, including any
-still valid type-path selection, Layers target and active Appearance row. The saved row becomes active again only
-while the object it came from is still the command's reference: the equal row wherever the reordered stack holds it,
-else the row at the saved place while it is still a fill or stroke as before (edited in place); otherwise no row
-becomes active. When the reference object was deleted, hidden or locked, the next saved object that can be selected
-becomes the reference with no active row, so `appearanceAttribute` matches that object's first effect, or its
-topmost fill when it has no effect, rather than the original row. A call that gave `item` uses that index on the new
+still valid type-path selection, Layers target and active Appearance row. Saved type paths that are hidden or locked
+are left out, and the rest come back as their type objects when any of them can no longer have a type path, for
+example after it was attached to a perspective plane. The saved row becomes active again only while the object it
+came from is still the command's reference: the equal row wherever the reordered stack holds it, else the row at the
+saved place while the stack still holds the same fills and strokes in the same order (rows edited in place). For a
+selected type path, the stack is the type path's own, so edits to the type object's fills and strokes do not affect
+it. Otherwise no row becomes active, so a row that moved into the place of a deleted row is not used unless the stack
+again holds the same fills and strokes in the same order, and no row of another object's stack is used, such as the
+compound path's stack after the reference became one of its members. With a layer or object targeted and no `item`, the active
+row is read from the target's stack both when the command first runs and when Reselect repeats it. When
+the reference object was deleted, hidden or locked, the next saved object that can be selected becomes the reference
+with no active row, so `appearanceAttribute` matches that object's first effect, or its topmost fill when it has no
+effect, rather than the original row. A call that gave `item` uses that index on the new
 reference. If art is already selected or targeted, Reselect repeats the command using that current selection.
 
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
@@ -6864,8 +6933,9 @@ The status bar reports when the command closes a tool strip.
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
-`classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon. Other tools
-keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+`classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon, and the
+Enclosing Lasso and Slice Selection tools have Classic icons of their own instead of sharing the Lasso's and the
+Slice's. Other tools keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
 The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
@@ -6963,18 +7033,21 @@ stand before the Quick Actions.
 The Global Edit controls stand after the Quick Actions. These fixed controls can't be moved or removed, and
 `ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and
 the commands of installed plug-ins. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
-command to the Quick Actions. An added command from a submenu shows the innermost submenu's translated name before
-its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left, Move Right and Remove from Quick
-Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items for each button, including
-dimmed buttons. The Properties panel menu has Reset Quick Actions. These are VectorCraft's own. The
-`ui.quickActions.*` commands run in the app's window, and headless automation refuses them.
+command to the Quick Actions. The Tools submenu of Add to Quick Actions lists every tool under the headings of
+the Add Tool… menu of a toolbar made with New Toolbar, and a click adds a button that chooses the tool. An added
+command from a submenu shows the innermost submenu's translated name before its own, as in “Slice: Make”. A Quick
+Actions button's context menu has Move Left, Move Right and Remove from Quick Actions. The More Quick Actions menu's
+Edit Quick Actions submenu has the same items for each button, including dimmed buttons. The Properties panel menu
+has Reset Quick Actions. These are VectorCraft's own. The `ui.quickActions.*` commands run in the app's window, and
+headless automation refuses them.
 
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
   Quick Action's command or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
-  leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
-  such as Make Clipping Mask with a raster image in front or Create Outlines with perspective text that has stored
-  frame paint, is an error. Adding `select.globalEdit` is an error because the Global Edit control already runs it.
-  This applies even when the control is hidden.
+  leaves out, by the id `toolbar.addCommand` takes for it, or a tool as `tool:` and its id (`tool:pen`). `tool.select`
+  with a `tool` param names the same tool button, and a tool id that names no tool is an error. A default Quick
+  Action that this selection does not offer, such as Make Clipping Mask with a raster image in front or Create
+  Outlines with perspective text that has stored frame paint, is an error. Adding `select.globalEdit` is an error
+  because the Global Edit control already runs it. This applies even when the control is hidden.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
 - `ui.quickActions.move {command, by}` swaps a button with the previous (-1) or next (1) button shown for the
@@ -6983,9 +7056,10 @@ dimmed buttons. The Properties panel menu has Reset Quick Actions. These are Vec
   (omitted or null: the kind of the selection) and answers `{kind, reset}`. `reset` is true if it removed a saved
   arrangement for that kind, even if the visible buttons stayed the same.
 - `ui.quickActions.list {}` answers
-  `{kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]}`: the buttons the panel shows
-  and the rows of the More Quick Actions menu. `actions[].label` is the button's label. `shown` is true for a command
-  the Quick Actions show already, and `addable` is true for a command Add to Quick Actions can add. For one selected
+  `{kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}], tools: [{command, label,
+  shown, addable}]}`: the buttons the panel shows, the rows of the More Quick Actions menu and the tools of its Tools
+  submenu. `actions[].label` is the button's label. `shown` is true for a command or tool the Quick Actions show
+  already, and `addable` is true for a command Add to Quick Actions can add. For one selected
   image, Object › Image Trace › Make counts as shown, since the Image Trace button before the Quick Actions runs it.
   `addable` is false for every command while the kind holds 64 commands. The answer is the selection's also with the
   Artboard tool, while the panel shows the artboard controls instead.
@@ -11517,10 +11591,12 @@ every shape still unmeasured when one run reaches its limit of work; the reply's
 `object.path.smooth` smooths the selected paths (or the objects in `ids`), compound path members included, as one undo
 step. `level` is the Smooth slider's, a whole number from 0 (minimum smoothing: the path stays within 0.1% of its longer
 side) to 100 (maximum smoothing); `auto: true` (Auto-Smooth) uses level 50, the default. Each path is smoothed along
-its length (by up to 5% of its longer side; none at level 0) and refitted with curves within 0.1% to 2.5% of it,
-keeping a corner only where it turns back on itself, so bumps, jags and kinks become one curve; with anchor points or
-segments of a path direct-selected (and no `ids`), only the sections between them are smoothed, as Simplify does. A refit never has more anchor points than the path had, so a shape whose corners the tolerance can't
-round, such as a rectangle, stays as it is. Closed paths stay closed and keep their start as Simplify keeps it, and open paths keep their end points. The reply has the anchor counts `before` and `after` and the `level` used:
+its length, more the higher the level (none at level 0), so jags go first and then bumps and waves, and at level 100
+the waves along a path flatten towards one bend. It is then refitted with curves, keeping a corner only where it turns
+back on itself; with anchor points or segments of a path direct-selected (and no `ids`), only the sections between
+them are smoothed, at the same level, as Simplify does, and a path with no segment selected and no segment between two
+of its direct-selected anchors is smoothed whole. Above level 0 a refit can have more anchor points than the
+path had, so a rectangle's corners round from the lowest levels up; at level 0 it never has more. Closed paths stay closed and keep their start as Simplify keeps it, and open paths keep their end points. The reply has the anchor counts `before` and `after` and the `level` used:
 
 ```json
 {"name":"run_command","arguments":{"command":"object.path.smooth","params":{"level":80}}}
@@ -13484,6 +13560,15 @@ Guides change where a snapped point lands:
   angles through the point it leaves from (the Pen's or Curvature tool's last anchor, a line's start) lands on that
   line, where a target's alignment line crosses it if one does nearby. "90°" gives the horizontal and the vertical,
   "45°" the diagonals, "60°" and "30°" the multiples of those angles in between. Off, the point only lines up.
+- `typePathAngleTicks` (Angle Ticks for Type on a Path, off by default): on, dragging the start, center or end bracket
+  of type on a circle or an ellipse with the Selection or Direct Selection tool shows the pie widgets' angle ticks
+  every 5° around the path and snaps the bracket to the tick whose point on the path lies nearest where it lands, when
+  that point is within `snappingTolerance`, with the bracket's angle next to the pointer while `measurementLabels` is
+  on. Angles run counterclockwise from the right as the page shows them, on a turned ellipse from the axis nearest the
+  page's horizontal; an ellipse whose radii differ by 0.01% or less counts as a circle. The start and end brackets do
+  not snap onto or past each other, and a drag stays one undo step. Off, or with Smart Guides off, a bracket follows
+  the pointer. A path of one closed contour counts as a circle or an ellipse when 720 points spaced evenly along it
+  lie within 0.2% of the radius of the ellipse fitted to them and go once round its center.
 - `spacingGuides` (on by default): a moved selection (Selection tool / `pointer_gesture` with `selection`) snaps so
   the gap to a neighbour matches the equal spacing among other objects nearby; off, only alignment and construction
   guides pull.
@@ -16804,7 +16889,8 @@ writes the `.css` file with the PNGs of rasterized art next to it (no path: `dat
 nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but a malformed one is still
 an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,
 type written in the fallback font…). In the app, `css.copy` copies the CSS and `css.exportFile` writes it through a save panel (the web
-downloads it) and shows the first note in the status bar, with how many there are; resting the pointer on the
+downloads it; it asks before replacing existing output files except the stylesheet confirmed by the save panel, with the reply
+`{"pending": "replaceFiles"}`) and shows the first note in the status bar, with how many there are; resting the pointer on the
 message lists up to 30 of them, fewer when the list would not fit in the window, with how many were left out.
 
 ```json

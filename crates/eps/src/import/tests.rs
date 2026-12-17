@@ -1589,6 +1589,30 @@ fn a_palette_preview_with_alpha_is_placed() {
 }
 
 #[test]
+fn a_palette_alpha_preview_with_multiple_directories_keeps_its_colors() {
+    let ps = eps("0 0 1 setrgbcolor 10 10 80 80 rectfill frobnicate");
+    let mut tiff = palette_tiff(20, 10, 5, false);
+
+    let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let next_ifd = tiff.len() as u32;
+    let next_ifd_at = tiff.len() - 4;
+    tiff.extend_from_within(ifd..);
+    tiff[next_ifd_at..next_ifd_at + 4].copy_from_slice(&next_ifd.to_le_bytes());
+
+    let r = import(&crate::dos_eps(&ps, &tiff).unwrap()).unwrap();
+    assert!(r.preview);
+    let o = objects(&r.document);
+    let NodeKind::Image(im) = &o[0].kind else { panic!("{:?}", o[0].kind) };
+    assert_eq!((im.width, im.height), (20, 10));
+    let png = craft_image_codecs::decode(&r.document.images[&im.key].bytes).unwrap();
+    let png = image::RgbaImage::from_raw(png.width(), png.height(), png.to_rgba8()).unwrap();
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (19, 9), (7, 4), (3, 6)] {
+        let [r, g, b] = [[255, 0, 0], [0, 128, 0], [0, 0, 255]][((x + y) % 3) as usize];
+        assert_eq!(png.get_pixel(x, y).0, [r, g, b, (x * 12) as u8], "({x}, {y})");
+    }
+}
+
+#[test]
 fn a_damaged_palette_preview_is_refused_without_panicking() {
     let tiff = palette_tiff(20, 10, 5, false);
     assert!(crate::tiff::palette_rgba(&tiff).is_some());

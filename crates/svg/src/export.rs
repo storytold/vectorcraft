@@ -469,9 +469,10 @@ struct Writer<'a> {
     fonts: Vec<FontUse>,
     /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
     shared_images: HashMap<SharedImageKey, String>,
-    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB.
+    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB, each
+    /// href with whether its coverage is black and white ([`vectorcraft_doc::bilevel_coverage`]).
     colorized_counts: HashMap<ColorizedKey, usize>,
-    colorized_hrefs: HashMap<ColorizedKey, String>,
+    colorized_hrefs: HashMap<ColorizedKey, (String, bool)>,
     shared_colorized: HashMap<ColorizedKey, String>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,

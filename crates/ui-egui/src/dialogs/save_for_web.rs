@@ -45,6 +45,8 @@ const WRONG_DOCUMENT: &str = "Save for Web belongs to the document that opened t
 pub(crate) struct WebExport {
     document: Option<(u64, u64)>,
     opening: Arc<()>,
+    /// The exact destination whose replacement the native save panel approved.
+    approved: Option<PathBuf>,
     /// The rendering of the art before optimisation, by [`render_key`].
     render: Option<(String, Result<Arc<WebRender>, String>)>,
     /// The stroke trimming key last used to refresh the dialog's panes.
@@ -307,19 +309,52 @@ pub(crate) fn save(app: &mut VectorcraftApp, mut p: Value) -> Result<Value, Stri
         return Ok(json!({ "files": names, "bytes": r["bytes"], "warnings": r["warnings"] }));
     }
     let ext = if s.output == WebOutput::Html { "html" } else { s.format.ext() };
+    let picked = path.is_none();
     io::target_path(app, path, ext, move |app, path| {
         if let Some(o) = p.as_object_mut() {
             o.insert("path".into(), json!(path));
         }
-        let r = app.run("document.exportForWeb", p)?;
-        let n = r["files"].as_array().map_or(0, Vec::len);
-        if n > 1 && !has_warnings(&r) {
-            app.status(format!("Saved {n} files beside {path}"));
-        } else {
-            io::report_saved(app, &path, &r);
-        }
-        Ok(r)
+        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        write(app, p, path, approved)
     })
+}
+
+/// Writes the export `p` to its `path` and beside it, asking first whether to replace existing output files
+/// except the file confirmed by the save panel ([`io::ReplaceAsk`]).
+fn write(app: &mut VectorcraftApp, p: Value, path: String, approved: bool) -> Result<Value, String> {
+    let asking = io::ReplaceAsk::new(app, if approved { &path } else { "" });
+    let at = app.session.journal.len();
+    let snapshot = crate::panels::actions::WriteSnapshot::capture(app);
+    let prepared = app.session.prepare_web_export(&p);
+    app.session.take_back_journaled(at, "document.exportForWeb");
+    let prepared = prepared.map_err(|e| e.to_string())?;
+    let step = crate::panels::actions::WrittenStep::new(app, "document.exportForWeb", p, snapshot)?;
+    let mut batch = io::export::OutputBatch::engine_files();
+    for (target, bytes) in prepared.files {
+        // As with the engine export, only companion images need a child directory.
+        if target != path
+            && let Some(parent) = std::path::Path::new(&target).parent()
+        {
+            vectorcraft_engine::file_access::check_write(&target)?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        batch.push(&target, &bytes)?;
+    }
+    let r = prepared.reply;
+    batch.write(
+        app,
+        asking,
+        Box::new(move |app| {
+            let n = r["files"].as_array().map_or(0, Vec::len);
+            if n > 1 && !has_warnings(&r) {
+                app.status(format!("Saved {n} files beside {path}"));
+            } else {
+                io::report_saved(app, &path, &r);
+            }
+            step.journal(app);
+            Ok(r)
+        }),
+    )
 }
 
 /// Whether an export's reply `r` has warnings (an image that couldn't be decoded):
@@ -804,7 +839,9 @@ fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id
 }
 
 /// Gives the dialog `id` the path its request `key` asked for.
-fn answer_path(app: &VectorcraftApp, id: DialogId, key: &str, path: PathBuf) {
+fn answer_path(app: &mut VectorcraftApp, id: DialogId, key: &str, path: PathBuf) {
+    app.web_export.approved =
+        (!io::is_web(app) && app.services.exists.as_ref().is_some_and(|exists| exists(&path.to_string_lossy()))).then(|| path.clone());
     if let Some(host) = app.dialogs() {
         host.with(|h| h.get_mut_by_id::<HostedSaveForWeb>(id).map(|d| d.answer_path(key, path)));
     }
@@ -816,6 +853,7 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
     let problem = document_problem(app).filter(|_| result.path.is_some());
     let table = std::mem::take(&mut app.web_export.table);
     let kept = std::mem::take(&mut app.web_export.kept);
+    let approved = app.web_export.approved.take();
     app.web_export = WebExport::default();
     if let Some(reason) = problem {
         return app.status(reason);
@@ -830,7 +868,14 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
     if !io::is_web(app) {
         p["path"] = json!(path.to_string_lossy().replace('\\', "/"));
     }
-    if let Err(e) = save(app, p) {
+    let result = if io::is_web(app) {
+        save(app, p)
+    } else {
+        let approved = approved.as_ref() == Some(&path);
+        let path = path.to_string_lossy().replace('\\', "/");
+        write(app, p, path, approved)
+    };
+    if let Err(e) = result {
         app.status(e);
     }
 }
