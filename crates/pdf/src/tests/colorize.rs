@@ -2725,3 +2725,59 @@ fn duplicate_spaces_of_three_inks_with_equivalent_alternates_keep_the_same_spots
         }
     }
 }
+
+/// The swatch names of `d`'s spot swatches, and the names of each separated image's spot plates.
+fn spot_names(d: &Document) -> (Vec<String>, Vec<Vec<String>>) {
+    let swatches = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.clone()).collect();
+    let mut plates = vec![];
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind
+            && let Some(s) = d.images[&im.key].separated()
+        {
+            plates.push(s.spots().map(|p| p.name.clone()).collect());
+        }
+    });
+    (swatches, plates)
+}
+
+/// Two spot inks of one image whose names would give the same swatch name (`[Registration]`, which
+/// is taken, and `[Registration] 2`) get two names, each its plate's and its swatch's.
+#[test]
+fn spot_inks_of_one_image_get_names_of_their_own() {
+    let r = inks_report("/Black /#5BRegistration#5D /#5BRegistration#5D#202", "{ exch dup 4 -1 roll }", 1, "4080C0", "", &[]);
+    let (swatches, plates) = spot_names(&r.document);
+    assert_eq!(plates.len(), 1, "one separated raster: {:?}", r.warnings);
+    let plates = &plates[0];
+    assert_eq!(plates.len(), 2);
+    assert_ne!(plates[0], plates[1]);
+    assert!(plates.iter().all(|p| p != "[Registration]" && swatches.contains(p)), "{plates:?} {swatches:?}");
+    assert_eq!(swatches.len(), 2, "{swatches:?}");
+    assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{:?}", r.warnings);
+}
+
+/// A spot ink of a second image whose name is the swatch name a first image's spot ink took gets
+/// another name.
+#[test]
+fn a_spot_ink_of_a_later_image_does_not_take_an_earlier_images_name() {
+    let base = first_extra(1);
+    let image = |space: String, hex: &str| {
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream",
+            hex.len() + 1
+        )
+    };
+    let first = image(format!("[/DeviceN [/Black /#5BRegistration#5D /SpotB] /DeviceCMYK {} 0 R]", base + 2), "4080C0");
+    let second = image(format!("[/DeviceN [/Black /#5BRegistration#5D#202 /SpotC] /DeviceCMYK {} 0 R]", base + 2), "C08040");
+    let projection = type4("{ exch dup 4 -1 roll }", 3);
+    let resources = format!("/XObject << /Im1 {base} 0 R /Im2 {} 0 R >>", base + 1);
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 80 0 0 10 10 20 cm /Im1 Do Q q 80 0 0 10 10 60 cm /Im2 Do Q") };
+    let r = import_with_report(&pdf_with(&[page], &[&first, &second, &projection], None), &ImportOptions::default()).unwrap();
+    let (swatches, plates) = spot_names(&r.document);
+    assert_eq!(plates.len(), 2, "two separated rasters: {:?}", r.warnings);
+    let all: Vec<&String> = plates.iter().flatten().collect();
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|p| swatches.contains(p)), "{all:?} {swatches:?}");
+    let distinct: std::collections::HashSet<&&String> = all.iter().collect();
+    assert_eq!(distinct.len(), 4, "{all:?}");
+    assert_eq!(swatches.len(), 4, "{swatches:?}");
+}

@@ -44,11 +44,11 @@ struct RasterInkSpace<'p> {
 /// DeviceN (and Separation) colorants that are process plates, in CMYK channel order.
 const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
 /// Limits on the tint transform of an image of three or more inks, those of the two-ink proof
-/// (`Function::unit_2_to_4_projection`): its program's bytes, its dictionary's bytes, its
-/// operators and its stack.
+/// (`Function::unit_2_to_4_projection`): its program's bytes, its dictionary's bytes, its tokens
+/// (operators and numbers alike, as the proof counts them) and its stack.
 const MAX_PROJECTION_PROGRAM: usize = 512;
 const MAX_PROJECTION_DICT: usize = 4096;
-const MAX_PROJECTION_OPS: usize = 32;
+const MAX_PROJECTION_TOKENS: usize = 32;
 const MAX_PROJECTION_STACK: usize = 16;
 /// The most distinct pixels [`RasterInks::shows`] remembers; past it, a pixel is evaluated each
 /// time it comes.
@@ -57,9 +57,9 @@ const MAX_SHOWN_PIXELS: usize = 1 << 20;
 /// The plates of a mixed-ink raster in source order, before their samples are read.
 pub(crate) struct RasterInks {
     pub plates: Vec<InkPlate>,
-    /// Each spot ink's name in the file and its color at 100 %, marked used once the raster is
-    /// stored.
-    pub spots: Vec<(String, Color)>,
+    /// Each spot ink's name in the file, the swatch name proposed for it (its plate's) and its
+    /// color at 100 %, reserved and marked used once the raster is stored.
+    pub spots: Vec<(String, String, Color)>,
     /// For three or more inks: the tint transform and the ink each CMYK channel copies, which
     /// every pixel of the image must agree with ([`RasterInks::shows`]).
     check: Option<(Function, [Option<usize>; 4])>,
@@ -115,9 +115,9 @@ fn unit_intervals(dict: &Dict<'_>, key: &[u8], count: usize) -> bool {
 }
 
 /// Is `program` a calculator function of `inputs` inputs written only with the operators the
-/// two-ink proof reads (`dup`, `exch`, `roll` and whole numbers), within its operator and stack
-/// limits, leaving four values? Whitespace separates the operators; comments, nested procedures
-/// and any other operator are refused.
+/// two-ink proof reads (`dup`, `exch`, `roll` and whole numbers), within its token and stack
+/// limits (numbers count as tokens, as there), leaving four values? Whitespace separates the
+/// tokens; comments, nested procedures and any other operator are refused.
 fn projection_program(program: &[u8], inputs: usize) -> bool {
     let Ok(text) = std::str::from_utf8(program) else { return false };
     let Some(body) = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0').strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
@@ -141,7 +141,7 @@ fn projection_program(program: &[u8], inputs: usize) -> bool {
             }
         };
         match next {
-            Some(d) if d <= MAX_PROJECTION_STACK && ops <= MAX_PROJECTION_OPS => depth = d,
+            Some(d) if d <= MAX_PROJECTION_STACK && ops <= MAX_PROJECTION_TOKENS => depth = d,
             _ => return false,
         }
     }
@@ -439,7 +439,7 @@ impl<'p> Colors<'p> {
         let spot_cmyk = projection.map(|input| if input == Some(spot_input) { 1.0 } else { 0.0 });
         let [c, m, y, k] = spot_cmyk;
         let color = Color::cmyk(c, m, y, k);
-        let name = self.raster_spot_name(source, color)?;
+        let name = self.raster_spot_name(source, color, &[])?;
         let mut process_cmyk = [0.0; 4];
         process_cmyk[channel] = 1.0;
         let plates = (0..2)
@@ -448,7 +448,7 @@ impl<'p> Colors<'p> {
                 InkPlate { name, cmyk, data: Vec::new() }
             })
             .collect();
-        Some(RasterInks { plates, spots: vec![(source.clone(), color)], check: None })
+        Some(RasterInks { plates, spots: vec![(source.clone(), name, color)], check: None })
     }
 
     /// [`Colors::mixed_raster_inks`] for three or four inks (each needs a process channel of its
@@ -498,6 +498,9 @@ impl<'p> Colors<'p> {
         }
         let mut plates = Vec::with_capacity(names.len());
         let mut spots = Vec::new();
+        // Names this raster's plates take: its process plates' and each spot ink's as it is
+        // proposed, so that two spot inks never get the same one.
+        let mut here: Vec<String> = names.iter().zip(&process).filter(|(_, p)| p.is_some()).map(|(n, _)| n.clone()).collect();
         for (i, (source, process)) in names.iter().zip(&process).enumerate() {
             let cmyk = projection.map(|input| if input == Some(i) { 1.0 } else { 0.0 });
             let name = match process {
@@ -506,8 +509,9 @@ impl<'p> Colors<'p> {
                 None if cmyk.contains(&1.0) => {
                     let [c, m, y, k] = cmyk;
                     let color = Color::cmyk(c, m, y, k);
-                    let name = self.raster_spot_name(source, color)?;
-                    spots.push((source.clone(), color));
+                    let name = self.raster_spot_name(source, color, &here)?;
+                    here.push(name.clone());
+                    spots.push((source.clone(), name.clone(), color));
                     name
                 }
                 None => return None,
@@ -534,19 +538,24 @@ impl<'p> Colors<'p> {
     }
 
     /// The swatch name a raster's spot ink `source` of color `color` would get, proposed without
-    /// reserving it (decoding and encoding can still fail); `None` when the ink already has a
-    /// swatch of another color.
-    fn raster_spot_name(&self, source: &str, color: Color) -> Option<String> {
+    /// reserving it (decoding and encoding can still fail), and other than the names `here` the
+    /// raster's other plates take; `None` when the ink already has a swatch of another color, or
+    /// one of those names.
+    fn raster_spot_name(&self, source: &str, color: Color, here: &[String]) -> Option<String> {
         match self.inks.iter().find(|ink| ink.source == *source) {
-            Some(ink) if ink.color == color => Some(ink.name.clone()),
+            Some(ink) if ink.color == color && !here.contains(&ink.name) => Some(ink.name.clone()),
             Some(_) => None,
-            None => Some(self.swatch_name(source)),
+            None => Some(self.swatch_name_besides(source, here)),
         }
     }
 
-    pub fn mark_raster_ink(&mut self, source: &str, color: Color) {
-        let spot = self.ink(source, color);
-        self.inks[spot].used = true;
+    /// Reserve the swatch name `name` that [`Colors::raster_spot_name`] proposed for spot ink
+    /// `source` of color `color`, and mark the ink used, once its raster is stored.
+    pub fn mark_raster_ink(&mut self, source: &str, name: &str, color: Color) {
+        match self.inks.iter().position(|ink| ink.source == source) {
+            Some(i) => self.inks[i].used = true,
+            None => self.inks.push(Ink { source: source.to_string(), name: name.to_string(), color, used: true }),
+        }
     }
 
     /// Whether a space of inks `names` has the kind, colorant count and tint transform of a space
@@ -767,9 +776,14 @@ impl<'p> Colors<'p> {
 
     /// Leave room for a numbered suffix so a renamed raster ink still fits its plate.
     fn swatch_name(&self, source: &str) -> String {
+        self.swatch_name_besides(source, &[])
+    }
+
+    /// [`Colors::swatch_name`], other than the names `also`.
+    fn swatch_name_besides(&self, source: &str, also: &[String]) -> String {
         let mut name = source.to_string();
         let mut n = 2;
-        while name == REGISTRATION || self.swatch_name_taken(&name) {
+        while name == REGISTRATION || self.swatch_name_taken(&name) || also.contains(&name) {
             let suffix = format!(" {n}");
             let mut end = source.len().min(MAX_NAME.saturating_sub(suffix.len()));
             while !source.is_char_boundary(end) {

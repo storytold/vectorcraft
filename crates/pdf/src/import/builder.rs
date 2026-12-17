@@ -1207,8 +1207,8 @@ impl<'p> Builder<'p> {
         }
         let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
         let mask = self.placed_alpha_mask(mkey, w, h, xf);
-        for (source, color) in spots {
-            self.colors.mark_raster_ink(&source, color);
+        for (source, name, color) in spots {
+            self.colors.mark_raster_ink(&source, &name, color);
         }
         self.add_image_masked(key, || Some((blob, w, h)), xf, mask, None, false);
         self.raster_scales.insert(key, (sx, sy));
