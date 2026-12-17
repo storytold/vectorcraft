@@ -223,13 +223,14 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
                 // that kept the art, the dates a save inside it stamped stay.
                 let mut back = before.doc.clone();
                 let dates = |d: &Document| (d.metadata.created, d.metadata.modified);
-                let saved_dates = p.get(PREVIEW_KEPT_ART) == Some(&Value::Bool(true)) && dates(&back) != dates(&st.doc);
-                if saved_dates {
+                let kept_art = p.get(PREVIEW_KEPT_ART) == Some(&Value::Bool(true));
+                if kept_art && dates(&back) != dates(&st.doc) {
                     let restored = Arc::make_mut(&mut back);
                     (restored.metadata.created, restored.metadata.modified) = dates(&st.doc);
                 }
-                // A document that differs only in the dates a save stamped stays as the save left it.
-                if !(saved_dates && *back == *st.doc) {
+                // A document that differs only in the dates a save stamped stays as the save left it, also when the save
+                // stamped the dates it already had: it is the document the save marked as saved.
+                if !(kept_art && (Arc::ptr_eq(&back, &st.doc) || *back == *st.doc)) {
                     if st.doc.peek_next_id() > before.doc.peek_next_id() {
                         st.rollbacks += 1;
                     }

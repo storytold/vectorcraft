@@ -1261,11 +1261,11 @@ impl Session {
     /// marked [`cmd::fileio::DISCARDED_PREVIEW`]: a replay runs them on the preview and then takes the preview off the
     /// document again, so what they did outside the document (a copy, a saved file) replays where it happened. The
     /// interaction keeps none of them, so a commit does not journal them again and a cancel has nothing of theirs to drop.
-    /// With no `journal_start` (the command took earlier entries out of the journal, so the preview's own input is gone)
-    /// they are dropped. When the document `uid` had an undo group open before the command (`grouped`) and still has
-    /// one, the entry joins it, so canceling the group drops it with the edits it acted on. When the preview left the art
-    /// as it was (`kept_art`), a save inside it dated the document under the preview, so the entry also carries
-    /// [`cmd::fileio::PREVIEW_KEPT_ART`] and a replay keeps those dates.
+    /// With no `journal_start` (the command took earlier entries of the document out of the journal, so the preview's
+    /// own input is gone) they are dropped. When the document `uid` had an undo group open before the command
+    /// (`grouped`) and still has one, the entry joins it, so canceling the group drops it with the edits it acted on.
+    /// When the preview left the art as it was (`kept_art`), a save inside it dated the document under the preview, so
+    /// the entry also carries [`cmd::fileio::PREVIEW_KEPT_ART`] and a replay keeps those dates.
     fn journal_rebased_preview(&mut self, it: &mut Interaction, journal_start: Option<usize>, (uid, grouped, kept_art): (u64, bool, bool)) {
         let mut direct = std::mem::take(&mut it.preview_commands);
         it.clear_preview_commands();
@@ -1534,7 +1534,11 @@ impl Session {
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
-        let (rw, rewrite_error) = if let Some((c, p)) = cmd::distortcmds::perspective_rewrite(self, cmd, params) {
+        let (rw, rewrite_error) = if cmd == "prefs.import" {
+            // The journal records a preview with the commands run inside it as one `command.batch`, which refuses this
+            // step. The refusal fails the preview as any other error does.
+            (None, Some(cmd::bad(cmd, "`prefs.import` runs on its own, not as a preview")))
+        } else if let Some((c, p)) = cmd::distortcmds::perspective_rewrite(self, cmd, params) {
             (Some((c, p, false)), None)
         } else {
             match cmd::bounds_rewrite(self, cmd, params) {

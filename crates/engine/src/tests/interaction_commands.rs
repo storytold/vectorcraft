@@ -776,6 +776,80 @@ fn a_rebased_dialog_preview_that_cancels_out_replays_with_the_saved_document() {
     assert!(!replayed.doc().unwrap().is_dirty(), "the undo returns the replayed document to the saved one");
 }
 
+/// A Save As inside a dialog's preview that changes only the selection, stamping the dates the document already has,
+/// leaves the document saved after Deselect from outside the dialog and a cancel, in the live session and in a replay.
+#[test]
+fn a_rebased_dialog_previews_save_with_the_same_dates_replays_as_saved() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-same-dates");
+    let (mut s, _, other) = two_squares(true);
+    let first = dir.join("first.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": first, "modified": 2_000_000_100})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    let second = dir.join("second.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": second, "modified": 2_000_000_100})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the save is journaled");
+    assert!(!s.doc().unwrap().is_dirty(), "the live document stays saved");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert!(!replayed.doc().unwrap().is_dirty(), "the replayed document stays saved");
+}
+
+/// `prefs.import` is refused as a dialog's preview, which takes back the preview before it as any failed preview does,
+/// so a copy made inside the dialog and an edit from outside it leave a journal that replays.
+#[test]
+fn a_dialog_refuses_prefs_import_as_its_preview() {
+    let (mut s, target, other) = two_squares(true);
+    let base = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Preferences").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [target.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"uiAccent": "green"}}).to_string();
+    let e = s.preview("prefs.import", &json!({"data": file})).unwrap_err().to_string();
+    assert!(e.contains("`prefs.import` runs on its own, not as a preview"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, base, "the refusal takes back the earlier preview");
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// Canceling an undo group of another document from outside a dialog's preview leaves the copy made inside the preview
+/// in the journal, so a replay copies what the live copy copied.
+#[test]
+fn canceling_another_documents_undo_group_keeps_a_dialog_previews_copy() {
+    let (mut s, _, other) = two_squares(true);
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 30, "height": 30})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).ok(), Some(copied), "the replay copies the preview");
+}
+
 /// Every object of the first layer but `other`, as the document has it.
 fn others(s: &Session, other: NodeId) -> Vec<vectorcraft_doc::Node> {
     let d = &s.doc().unwrap().doc;
