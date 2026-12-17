@@ -340,13 +340,17 @@ struct LeftOut {
 }
 
 impl LeftOut {
-    /// Add `skipped` and a `warning` to the reply `out` of an edit that changed an object and left others out. `done`
-    /// starts the warning, which counts the objects not left out among all of them; a warning `out` has follows it.
-    fn report(&self, mut out: Value, done: &str) -> Value {
-        if self.ids.is_empty() || out["ids"].as_array().is_none_or(Vec::is_empty) {
+    /// Add `skipped` and a `warning` to the reply `out` of an edit that changed `changed` objects and left others out.
+    /// `done` starts the warning, which counts the objects changed among all of them, and the objects that have the
+    /// matching effect and did not change apart from the ones left out; a warning `out` has follows it.
+    fn report(&self, mut out: Value, done: &str, changed: usize) -> Value {
+        if self.ids.is_empty() || changed == 0 {
             return out;
         }
-        let partial = format!("{done} {} of {} objects: no matching effect was found in the rest", self.of - self.ids.len(), self.of);
+        let partial = match self.of.saturating_sub(changed + self.ids.len()) {
+            0 => format!("{done} {changed} of {} objects: no matching effect was found in the rest", self.of),
+            same => format!("{done} {changed} of {} objects: {same} did not change and no matching effect was found in {}", self.of, self.ids.len()),
+        };
         out["skipped"] = ids_json(&self.ids);
         out["warning"] = json!(match out["warning"].as_str() {
             Some(other) => format!("{partial}; {other}"),
@@ -806,7 +810,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
         true
     })?;
-    Ok(left_out.report(json!({ "ids": ids_json(&ids) }), "Removed effects from"))
+    Ok(left_out.report(json!({ "ids": ids_json(&ids) }), "Removed effects from", ids.len()))
 }
 
 /// `effect.duplicate`: copies effect `index`, or each of `indices`, right after its original, in one undo step.
@@ -827,7 +831,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         true
     })?;
-    Ok(left_out.report(json!({ "ids": ids_json(&ids) }), "Duplicated effects in"))
+    Ok(left_out.report(json!({ "ids": ids_json(&ids) }), "Duplicated effects in", ids.len()))
 }
 
 impl Session {
@@ -1017,7 +1021,25 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     let index = index_param(p, "index", C)?;
     let item = item_target(s, p, C)?;
     let (targets, left_out) = effect_targets_and_left_out(s, p, item, Some(index), C)?;
-    Ok(left_out.report(set_params_on(s, p, index, &targets)?, "Edited the effect in"))
+    if left_out.ids.is_empty() {
+        return set_params_on(s, p, index, &targets);
+    }
+    // The reply's `ids` hold every object the effect was found in, also one that stores it as asked already. The
+    // warning counts the objects whose stored effect the edit changed (its ID, parameters or visibility), whatever the
+    // edit set. The comparison is of what is stored: a value the effect only drew with (a default it did not store) or
+    // held in another number form (5.0 for 5) is written to it, and that object counts as changed.
+    let before = target_effects(s, &targets)?;
+    let out = set_params_on(s, p, index, &targets)?;
+    let d = &s.doc()?.doc;
+    let stored = |&(id, at, index): &EffectTarget| d.node(id)?.appearance.effects_at(at)?.get(index);
+    let changed: HashSet<NodeId> = targets.iter().zip(&before).filter(|(target, before)| before.as_ref() != stored(target)).map(|t| t.0.0).collect();
+    Ok(left_out.report(out, "Edited the effect in", changed.len()))
+}
+
+/// A copy of the effect each target resolved, None for a target without one there.
+fn target_effects(s: &Session, targets: &[EffectTarget]) -> Result<Vec<Option<Effect>>> {
+    let d = &s.doc()?.doc;
+    Ok(targets.iter().map(|&(id, at, index)| d.node(id)?.appearance.effects_at(at)?.get(index).cloned()).collect())
 }
 
 fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarget]) -> Result<Value> {

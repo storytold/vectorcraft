@@ -1729,10 +1729,14 @@ other target's resolved effect list. An omitted item can use the active row and 
 but an aligned effect edit skips a target whose row is missing or whose list lacks the matching effect.
 When an aligned `effect.setParams`, `effect.remove` or `effect.duplicate` changes an object and skips other targets,
 its answer also has `skipped`, the ids of the skipped targets, each once however often it was given or reached, and a
-`warning` that counts the targets not skipped among all of them. A graph design's art is not a target and is not
-listed, given as the reference or elsewhere in `ids`, and neither is an id inside another given one. A call that skips
-no target, changes nothing or has no `aligned: true` answers without `skipped`. An aligned `effect.apply` does not list
-the targets it skips.
+`warning` that counts the objects whose stored effect it changed among all of them. An `effect.setParams` target
+whose matching effect is stored as asked already is in `ids` and is neither counted as changed nor skipped; the warning
+then also says how many such targets there are and how many were skipped. The comparison is of the stored effect: a
+value equal to one the effect only draws with (a default it does not store) or stores in another number form (5.0 for
+5) is written to it, and that target counts as changed. A graph design's art is not a target and is not listed, given
+as the reference or elsewhere in `ids`, and neither is an id inside another given one. A call that skips no target,
+changes no object or has no `aligned: true` answers without `skipped`. An aligned `effect.apply` does not list the
+targets it skips.
 For object-level parameter edits, a target can also use the same index when it holds the same effect ID
 and that position fits between the exact matches. Captured active rows use the dialog rule below. Graph design
 references require equal effects.
