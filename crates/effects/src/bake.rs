@@ -613,28 +613,44 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
 /// Give `n` and its descendants a new id wherever one was already `seen` (the pieces evaluated art
 /// copies from its source keep ids of their own).
 pub fn fresh_ids(d: &mut Document, n: &mut Node, seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>) {
-    fresh_ids_with(d, n, seen, false, &mut |_, _| {});
+    fresh_ids_with(d, n, seen, None, &mut |_, _| {});
 }
 
-/// Give duplicated nodes new IDs and report each reassignment, optionally including mask art.
+/// Give duplicated nodes new IDs and report each reassignment. With `masks`, the nodes in opacity
+/// mask art whose IDs it lists get new IDs too. Other mask art keeps its IDs, which seed its random
+/// Transform effects.
 pub fn fresh_ids_with(
     d: &mut Document,
     n: &mut Node,
     seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>,
-    masks: bool,
+    masks: Option<&std::collections::HashSet<vectorcraft_doc::NodeId>>,
     renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
 ) {
-    if !seen.insert(n.id) {
+    fresh_ids_in(d, n, seen, masks, false, renamed);
+}
+
+/// [`fresh_ids_with`] on `n`, which is mask art when `in_mask` is set.
+fn fresh_ids_in(
+    d: &mut Document,
+    n: &mut Node,
+    seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>,
+    masks: Option<&std::collections::HashSet<vectorcraft_doc::NodeId>>,
+    in_mask: bool,
+    renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
+) {
+    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && !seen.insert(n.id) {
         let old = n.id;
         n.id = d.alloc_id();
         seen.insert(n.id);
         renamed(old, n.id);
     }
     for c in n.children_mut().into_iter().flatten() {
-        fresh_ids_with(d, Arc::make_mut(c), seen, masks, renamed);
+        fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
     }
-    if masks && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        fresh_ids_with(d, Arc::make_mut(&mut mask.art), seen, masks, renamed);
+    if masks.is_some()
+        && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+    {
+        fresh_ids_in(d, Arc::make_mut(&mut mask.art), seen, masks, true, renamed);
     }
 }
 

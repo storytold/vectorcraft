@@ -1619,7 +1619,13 @@ fn expand_in_place(
 /// [`effects::fresh_ids`] on `c`, with each of `listed` (places in the walk of `c`) given the new
 /// id of the node at its place. Follow protected artwork through the same ID changes.
 fn fresh_ids_listed(d: &mut Document, c: &mut Node, seen: &mut HashSet<NodeId>, listed: &mut [Listed], skip: &mut AppearanceSkip) {
-    effects::fresh_ids_with(d, c, seen, !skip.sampled.is_empty(), &mut |old, new| skip.copied(old, new));
+    // Only linked sampled symbols in opacity masks get new IDs; other mask art keeps its effect seeds.
+    let mut renamed = vec![];
+    let sampled = (!skip.sampled.is_empty()).then_some(&skip.sampled);
+    effects::fresh_ids_with(d, c, seen, sampled, &mut |old, new| renamed.push((old, new)));
+    for (old, new) in renamed {
+        skip.copied(old, new);
+    }
     if listed.is_empty() {
         return;
     }

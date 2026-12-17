@@ -464,9 +464,17 @@ pub(crate) fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node
 
 /// Change the visible paints of a generated copy without adding a fill or stroke.
 pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
+    color_repeat_copy_for_plate(node, color, color);
+}
+
+/// [`color_repeat_copy`] with `plate` as the source paint that brushed strokes keep for print
+/// plates: the sampled paint before a plate separated `color` from it.
+pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate: &Paint) {
     if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
         // Resolve paints lazily with the symbol, retaining the renderer's symbol work budget.
-        node.extras_mut().repeater_color = Some(Box::new(color.clone()));
+        let mut extras = node.extras_mut();
+        extras.repeater_color = Some(Box::new(color.clone()));
+        extras.plate_repeater_color = (plate != color).then(|| Box::new(plate.clone()));
         return;
     }
     let colorize = |paint: &mut Paint, inks: &mut crate::PaintSources| {
@@ -484,7 +492,7 @@ pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
                         && !stroke.paint.is_none()
                         && let Some(source) = stroke.plate_source.as_deref_mut()
                     {
-                        *source = color.clone();
+                        *source = plate.clone();
                     }
                     colorize(&mut stroke.paint, &mut stroke.source_inks);
                 }
@@ -511,11 +519,11 @@ pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
     if let NodeKind::Repeat(spec) = &mut node.kind {
         let len = spec.repeated().len();
         for child in &mut spec.source[..len] {
-            color_repeat_copy(Arc::make_mut(child), color);
+            color_repeat_copy_for_plate(Arc::make_mut(child), color, plate);
         }
     } else if let Some(children) = node.children_mut() {
         for child in children {
-            color_repeat_copy(Arc::make_mut(child), color);
+            color_repeat_copy_for_plate(Arc::make_mut(child), color, plate);
         }
     }
 }
@@ -3120,6 +3128,32 @@ mod tests {
                 assert_eq!(stroke.paint, sampled);
             }
         }
+    }
+
+    /// On a print plate, a sampled symbol's brushed strokes keep the sampled paint from before the
+    /// plate separated it, and so do the symbols nested in its art.
+    #[test]
+    fn plate_separated_sampled_symbol_keeps_its_source_paint_for_brushes() {
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let coverage = Paint::solid(Color::Gray { k: 0.0 });
+        let mut instance = Node::new(NodeId(99), NodeKind::SymbolInstance { symbol: "Tone".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(coverage.clone()));
+        instance.extras_mut().plate_repeater_color = Some(Box::new(cyan.clone()));
+        let mut stroked = (*sq(0.0, 0.0, 10.0)).clone();
+        let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Pen".into());
+        stroke.plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
+        stroked.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let nested = Node::new(NodeId(98), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+        let art = Node::group(NodeId(97), vec![Arc::new(stroked), Arc::new(nested)]);
+
+        let placed = crate::symbol_overrides::instance_art(&art, &instance);
+        let children = placed.children().unwrap_or_else(|| panic!("the art stays a group"));
+        let AppearanceItem::Stroke(stroke) = children[0].appearance.items.last().unwrap() else { panic!("expected the brushed stroke") };
+        assert_eq!(stroke.paint, coverage);
+        assert_eq!(stroke.plate_source.as_deref(), Some(&cyan));
+        assert_eq!(children[1].extras().repeater_color.as_deref(), Some(&coverage));
+        assert_eq!(children[1].extras().plate_repeater_color.as_deref(), Some(&cyan));
     }
 
     #[test]
