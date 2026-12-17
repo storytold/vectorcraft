@@ -445,7 +445,8 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        let unchanged_settings = (id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false))
+            || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled

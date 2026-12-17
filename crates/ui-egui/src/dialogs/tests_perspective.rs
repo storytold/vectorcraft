@@ -1388,11 +1388,18 @@ fn digit_keys_switch_planes_and_the_widget_follows_the_window() {
     assert_eq!(grid(&app).plane.id(), "right");
     key(&mut app, egui::Key::Num2);
     assert_eq!(grid(&app).plane.id(), "ground");
-    // The window the widget stays in: none before the canvas is laid out.
+    // The window the widget stays in, with the scroll bars' strips: none before the canvas is laid out.
+    let (bar_x, bar_y) = app.canvas.scroll_bar_strips;
+    assert!(bar_x > 0.0 && bar_y > 0.0, "the canvas pass measures the scroll bars: {bar_x} {bar_y}");
     app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
     let f = app.screen_frame().unwrap();
     assert_eq!(f.size, (800.0, 600.0));
+    assert_eq!(f.bars, (f64::from(bar_x), f64::from(bar_y)));
     let z = app.view().unwrap().zoom;
     assert!((f.right.x - 1.0 / z).abs() < 1e-9 && f.right.y.abs() < 1e-9);
     assert_eq!(app.view_info().screen, Some(f));
+    // Full Screen Mode shows no scroll bars: the window is the whole canvas.
+    app.ui.screen_mode = 2;
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.canvas.scroll_bar_strips, (0.0, 0.0));
 }
