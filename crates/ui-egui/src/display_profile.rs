@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, RwLock};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, TryLockError};
 
 use craft::cms::Profile;
 use craft::color_ui::display::{DisplayTransform, check_monitor};
@@ -282,7 +282,7 @@ struct ConversionWorkers {
 }
 
 /// The Windows and X11 conversion paths share a pool for their large frames. It only borrows the
-/// pixel buffer until the frame finishes, and a change to its worker count waits for that scope.
+/// pixel buffer until the frame finishes. The pool is reconfigured only while no frame is using it.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 struct ConversionPool(Mutex<ConversionWorkers>);
 
@@ -297,7 +297,12 @@ impl ConversionPool {
         if pixels.len() <= MIN_PARALLEL_BYTES {
             return false;
         }
-        let mut workers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut workers = match self.0.try_lock() {
+            Ok(workers) => workers,
+            // A foreground frame can convert on the caller while a background frame uses the pool.
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
         if workers.requested != threads {
             workers.pool = None;
             workers.requested = threads;
@@ -320,10 +325,12 @@ impl ConversionPool {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
+static CONVERSION_POOL: ConversionPool = ConversionPool::new();
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn convert_in_parallel(pixels: &mut [u8], unit: usize, convert: impl Fn(usize, &mut [u8]) + Sync) -> bool {
-    static POOL: ConversionPool = ConversionPool::new();
     let threads = usize::from(vectorcraft_render::default_threads()).min(vectorcraft_render::usable_threads());
-    POOL.process(pixels, unit, threads, convert)
+    CONVERSION_POOL.process(pixels, unit, threads, convert)
 }
 
 /// `pixels` (premultiplied RGBA8) through `t`.
@@ -618,6 +625,35 @@ pub(crate) fn color32(t: Option<&DisplayTransform>, c: egui::Color32) -> egui::C
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn foreground_monitor_conversion_finishes_while_the_shared_pool_is_busy() {
+        let _background = CONVERSION_POOL.0.lock().unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let transform = transform();
+                    let backdrop = Backdrop { everywhere: Some([230, 235, 240]), artboards: vec![], grid: None };
+                    let (width, height) = (1024, 513);
+                    let over = Over::new(&transform, &backdrop, Affine::IDENTITY, 1.0, (width, height)).unwrap();
+                    let source = [32, 64, 96, 128].repeat(width * height);
+                    let mut direct = source.clone();
+                    convert_over(Some(&transform), &mut direct, width as u32, Affine::IDENTITY, None);
+                    let mut serial = source.clone();
+                    transform.apply_premultiplied_rgba8(&mut serial);
+                    assert_eq!(direct, serial);
+
+                    let mut composited = source.clone();
+                    convert_over(Some(&transform), &mut composited, width as u32, Affine::IDENTITY, Some((&backdrop, 1.0)));
+                    serial.copy_from_slice(&source);
+                    over.rows(&mut serial, 0, width);
+                    assert_eq!(composited, serial);
+                })
+                .join()
+                .unwrap();
+        });
+    }
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[test]

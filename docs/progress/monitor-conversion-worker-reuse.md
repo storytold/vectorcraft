@@ -1,1 +1,1 @@
-- Windows and X11 canvas updates reuse monitor-profile conversion workers across large frames. The same profile, pixel conversion, and backdrop blending apply as before.
+- Windows and X11 canvas updates reuse monitor-profile conversion workers across large frames. A frame can convert on the calling thread while the worker pool is busy. The same profile, pixel conversion, and backdrop blending apply as before.
