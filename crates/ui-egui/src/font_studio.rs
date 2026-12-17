@@ -15,8 +15,8 @@ use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, Features, GlyphMetrics, KEY, Letters, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, collect_for_metric_defaults,
-    collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv,
-    validate_png_sample,
+    collect_with_metrics, export, export_for_session, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping,
+    spacing_csv, validate_png_sample,
 };
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -406,12 +406,12 @@ impl Studio {
         };
         if app.files_host().files().browser_saves() {
             let bytes = if ext == "png" {
-                let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
+                let bytes = export_for_session(&app.session, letters, &self.family, &self.pairs, "ttf")?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
                 image.encode_png().map_err(|e| e.to_string())?
             } else {
-                export(letters, &self.family, &self.pairs, ext)?
+                export_for_session(&app.session, letters, &self.family, &self.pairs, ext)?
             };
             file_asks::save(app, request, bytes, Owner::Document, |_, _| Ok(serde_json::Value::Null));
         } else {
