@@ -864,7 +864,7 @@ struct TraceInputs {
     /// Document Library: decoded RGB keys, which the JSON leaves out
     /// ([`tr::TraceParams::swatches`]).
     swatches: Vec<[u8; 3]>,
-    /// Document Library colors, converted to display keys on the worker when CMYK inks are read.
+    /// Document Library colors used to derive display keys when CMYK inks are read.
     colors: Vec<Color>,
     /// The encoded image the tracer decodes: the blob under the image's key, shared with the
     /// document. Two blobs are equal when they are the same allocation or hold the same bytes.
@@ -1309,7 +1309,9 @@ fn prepare(s: &Session, c: &str, p: &Value) -> Result<Prepared> {
         image,
         params: traced_with,
         swatches: params.swatches.clone(),
-        colors: library.iter().map(|l| l.color).collect(),
+        // RGB sources use the decoded keys alone. Keep the original colors for
+        // CMYK sources, whose display conversion can distinguish equal RGB keys.
+        colors: if cmyk.is_some() { library.iter().map(|l| l.color).collect() } else { vec![] },
         bytes,
         cmyk,
     };
