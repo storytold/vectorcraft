@@ -685,7 +685,7 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
             Some(())
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-            evaluated_outlines(doc, symbols, &effects::expanded_live_group(Some(doc), n), left, out)
+            evaluated_outlines(doc, symbols, &effects::expanded_live_group_for_drawing(Some(doc), n), left, out)
         }
         NodeKind::Mesh(m) => push_outline(Some(m.lines().to_bezpath()), left, out),
         NodeKind::SymbolInstance { .. } => {

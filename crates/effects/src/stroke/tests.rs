@@ -989,7 +989,7 @@ fn nearly_collinear_turns_keep_the_same_lobe_classification_at_each_fit() {
             assert_eq!(has_inner_lobe(&path, &st, st.width, tol), has_lobe, "{svg} at {tol}");
         }
         for trim in [true, false] {
-            let written = with_trim_inner_lobes(trim, || for_writer(&path, &st));
+            let written = with_trim_inner_lobes(trim, || for_writer(&path, FillRule::NonZero, &st));
             assert_eq!(matches!(written.shape, WrittenShape::Fill(_)), trim && has_lobe, "{svg} with trimming {trim}");
         }
     }

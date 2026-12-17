@@ -35,6 +35,11 @@ craft-fonts checkout adds the fonts the site serves beside the wasm: Trunk's `po
 
 Any static file server works for `dist/web`, for example `python3 -m http.server 8766` inside that directory. The release `.wasm` is about 17.5 MB, or 7.1 MB gzipped, so serve it with compression.
 
+On `wasm32-unknown-unknown`, the binary selects the random source for PDF encryption and the
+script engine. The web app, its separately built plug-in worker and the web panels enable
+`getrandom/wasm_js`. An engine embedder can supply its own [getrandom backend](https://docs.rs/getrandom/0.4.3/getrandom/#custom-backend)
+instead. Encrypted export fails if secure randomness is unavailable.
+
 URL flag: `?webgl` forces the WebGL2 backend.
 
 How the web shell (`apps/vectorcraft-web/src/web.rs`) differs from desktop:

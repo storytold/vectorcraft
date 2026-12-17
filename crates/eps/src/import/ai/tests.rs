@@ -9608,6 +9608,35 @@ fn warp_envelopes_read_every_style() {
     }
 }
 
+/// An envelope another app wrote whose contents hold a 1-bit image mask (8 × 2 pixels, 15 by 30
+/// points each, so magnified when compared) and whose drawn art holds the same pixels as an RGB
+/// image with an alpha channel, as a plain image comes in, opens live. The envelope check draws
+/// both with black-and-white colorized images smoothed, as other images are: drawn hard, the live
+/// mask would differ from the drawn image along every pixel edge.
+#[test]
+fn an_envelope_of_an_image_mask_drawn_as_a_plain_image_opens_live() {
+    // Black ('1') pixels take the fill; the mask's 0 bits are those pixels. Both bytes of samples
+    // are ASCII letters, so the mask's binary samples can be written on the contents' `%_` lines.
+    let rows = ["10010110", "10101001"];
+    // Pixels 15 by 30 points: the image fills the grid, 40 20 160 80.
+    let matrix = "[ 15 0 0 30 40 80 ]";
+    let samples: String = rows.iter().map(|r| char::from(!u8::from_str_radix(r, 2).unwrap())).collect();
+    assert!(samples.chars().all(|c| c.is_ascii_alphabetic()), "{samples:?}");
+    let mask = format!("{RED}0 O\n{matrix} 0 0 8 2 8 2 1 1 0 0 1 1\n%%BeginData: 2\r%_XI\r{samples}%_%%EndData\nXH\nF\n");
+    let pixels = || rows.iter().flat_map(|r| r.chars());
+    let rgb: String = pixels().map(|c| if c == '1' { "FF0000" } else { "FFFFFF" }).collect();
+    let alpha: String = pixels().map(|c| if c == '1' { "FF" } else { "00" }).collect();
+    let drawn = format!("%AI5_File:\n%AI5_BeginRaster\n{matrix} 0 0 8 2 8 2 8 3 1 0 0 0 XI\n%{rgb}{alpha}\n%AI5_EndRaster\nF\n");
+    let r = read_ok(&layer(&envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &mask, 2, &drawn)));
+    assert!(!r.warnings.iter().any(|w| w == super::envelope::DRAWN), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let (content, ..) = live_envelope(&a[0]);
+    let mut colorized = 0;
+    content.iter().for_each(|c| c.walk(&mut |n| colorized += usize::from(matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())));
+    assert_eq!(colorized, 1, "the contents keep the image mask: {content:#?}");
+}
+
 /// An envelope made with a mesh opens as a live mesh envelope: its rows and columns, its points
 /// row by row from the top left, and each point's four handles, a moved point and an uneven handle
 /// included.

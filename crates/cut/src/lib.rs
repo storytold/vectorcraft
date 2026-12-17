@@ -52,7 +52,7 @@ pub mod send;
 #[cfg(test)]
 mod tests;
 
-pub use collect::{Design, collect, ignored_appearance};
+pub use collect::{Design, collect, ignored_appearance, straight_curve};
 pub use craft_plotter::gpgl::silhouette::Generation;
 pub use layout::{Layout, Origin};
 pub use machines::{Conditions, MACHINES, Machine, ROLAND_USB_VENDOR, Tool, machine};
