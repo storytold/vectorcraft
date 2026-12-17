@@ -208,6 +208,28 @@ pub(crate) struct AppearancePanel {
     characters_swatch_target: Option<Painted>,
 }
 
+impl AppearancePanel {
+    /// The browser and the specific paint target its swatch popover edits.
+    pub(crate) fn memo_inputs(&self) -> impl PartialEq + Send + Sync + use<> {
+        (
+            self.owner,
+            (self.selection.items.clone(), self.selection.lead, self.selection.anchor),
+            self.open.clone(),
+            self.hide_thumb,
+            self.popup_row,
+            self.swatches_for,
+            self.menu,
+            self.other_resolution.clone(),
+            self.characters_swatch_target,
+        )
+    }
+
+    /// A targeted Swatches popover must process reveal, input and close.
+    pub(crate) fn memo_pending(&self, ctx: &egui::Context) -> bool {
+        self.swatches_for.is_some() || self.popup_row.is_some() || craft::ui::runtime::drag::active::<ListDrag<RowKey>>(ctx).is_some()
+    }
+}
+
 /// A Rasterize effect whose inline editor has Other picked as its Resolution. The effect stores a
 /// resolution, not that choice, and a resolution a preset names would show as the preset again. This
 /// is panel state, not saved, and one slot. Other lasts while each list the panel builds includes

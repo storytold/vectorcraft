@@ -689,6 +689,29 @@ fn area_type() -> TextObject {
 }
 
 #[test]
+fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
+    use crate::{Appearance, Document, Node, NodeKind};
+    use vectorcraft_color::{Color, Paint};
+
+    let mut d = Document::new(300.0, 300.0);
+    let layer = d.default_layer();
+    let frame = d.alloc_id();
+    d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+    let id = d.alloc_id();
+    let mut source = Node::path(id, craft_geom::shapes::rectangle(Rect::new(60.0, 40.0, 80.0, 60.0)), Appearance::default_art());
+    source.extras_mut().wrap = Some(TextWrap::default());
+    d.insert(layer, usize::MAX, source).unwrap();
+    assert_eq!(resolve_wrap(None, &mut d), vec![frame]);
+    let before = d.clone();
+    d.node_mut(id).unwrap().appearance.set_fill(Paint::solid(Color::BLACK));
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut 0), Some(vec![]));
+    assert!(std::ptr::eq(before.node(frame).unwrap(), d.node(frame).unwrap()));
+
+    d.node_mut(id).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut 0), None);
+}
+
+#[test]
 fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
     use crate::{Appearance, Document, Node, NodeKind};
     let mut d = Document::new(300.0, 300.0);

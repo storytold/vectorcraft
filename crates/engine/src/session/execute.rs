@@ -445,7 +445,8 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        let unchanged_settings = (id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false))
+            || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
@@ -598,7 +599,8 @@ impl Session {
     }
 
     /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
+    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now, and without the
+    /// preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
@@ -613,9 +615,11 @@ impl Session {
     }
 
     /// Whether an action records the journal entry `(id, params)`. The commands a canceled or replaced
-    /// preview dropped (a `command.batch` with `discard: true`) are left out, as the preview is.
+    /// preview dropped (a `command.batch` with `discard: true`) are left out, as the preview is. So are
+    /// the preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]):
+    /// an action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
     pub fn action_records(id: &str, params: &Value) -> bool {
-        !(id == "command.batch" && params["discard"] == true)
+        !(id == "command.batch" && (params["discard"] == true || params.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
     }
 
     /// Journals command `id` with `params` for a file the frontend wrote itself rather than through
@@ -659,6 +663,7 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // So does a noted `editing`: the frame Select All selected in the text being edited.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -671,7 +676,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }

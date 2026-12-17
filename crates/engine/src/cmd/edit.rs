@@ -1146,6 +1146,21 @@ pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
     Ok(roots_placed(&st.doc, ids, &paths, |_, _| true))
 }
 
+/// Shape Pathfinder can replace selected members of a Repeater's compound boundary in place.
+pub(crate) fn selected_roots_for_pathfinder(s: &Session) -> Result<Vec<NodeId>> {
+    refuse_symbol_part(s)?;
+    let st = s.doc()?;
+    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
+    Ok(roots_placed(&st.doc, ids, &paths, |compound, member| {
+        paths
+            .get(&member)
+            .and_then(|p| p.split_last())
+            .and_then(|(_, up)| up.split_last())
+            .and_then(|(_, above)| st.doc.node_at(above))
+            .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some_and(|b| b.id == compound)))
+    }))
+}
+
 /// The objects of `objects` that are in `doc`, in paint order as
 /// [`vectorcraft_doc::Selection::in_paint_order`] gives them, with their places in the tree. One
 /// walk finds the places for both the order and [`roots_placed`] ([`roots_within`] after

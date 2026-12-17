@@ -234,6 +234,10 @@ pub struct CanvasCache {
     /// are drawn from: the tools take the handles at the same size (`VectorcraftApp::view_info`). `None` before the
     /// first pass.
     pub theme_handle_side: Option<f32>,
+    /// The widths of the strips the scroll bars take along the canvas's right and bottom edges at the last canvas
+    /// pass (zero in the screen modes without scroll bars), which the tools' screen frame carries
+    /// (`VectorcraftApp::screen_frame`).
+    pub scroll_bar_strips: (f32, f32),
     /// A press on the canvas committed a panel field's running preview before the tool took the press, as the field's
     /// commit came first in production: the field's own commit later in the pass has nothing left to run.
     pub committed_preview: bool,

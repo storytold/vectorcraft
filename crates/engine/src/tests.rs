@@ -138,6 +138,7 @@ mod overprint;
 mod package;
 #[cfg(not(target_arch = "wasm32"))]
 mod packs;
+mod paintbrush_click_dot;
 mod paintopacity;
 mod paintproxy;
 mod panelcmds;
