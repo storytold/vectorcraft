@@ -764,8 +764,7 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
 
 /// Whether a selected object, or the compound path holding it, has more than a basic appearance to reduce.
 fn any_subject_needs_reduction(app: &VectorcraftApp) -> bool {
-    let Some(st) = app.session.active() else { return false };
-    st.selection.subjects().iter().any(|id| app.session.appearance_subject(*id).is_some_and(|n| !n.appearance.is_basic()))
+    app.session.appearance_selection().any(|n| !n.appearance.is_basic())
 }
 
 /// Applies what the rows' parts did: links, swatches, weights and inline editor edits.
@@ -1378,7 +1377,7 @@ fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
         let n = st.doc.node(*st.selection.objects.first()?)?;
         return type_path_node(n).map(std::sync::Arc::new);
     }
-    let owner = app.session.appearance_subject(*st.selection.subjects().first()?)?;
+    let owner = app.session.first_appearance_subject()?;
     super::layers::node_arc(&st.doc, owner.id)
 }
 
@@ -1393,25 +1392,13 @@ fn type_path_node(n: &Node) -> Option<Node> {
 /// "Type", "Layer"…) of the object, or targeted layer, the panel lists, or of every selected
 /// object when they are all of one kind, else "Mixed Objects".
 pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
-    let Some(st) = app.session.active() else { return "No Selection" };
     // A selected type path reads as a path.
-    if st.selection.is_type_paths() {
+    if type_paths_selected(app) {
         return "Path";
     }
-    let mut kinds = st.selection.subjects().iter().map(|id| app.session.appearance_subject(*id).map_or("No Selection", Node::kind_label));
+    let mut kinds = app.session.appearance_selection().map(Node::kind_label);
     let Some(first) = kinds.next() else { return "No Selection" };
     if kinds.all(|k| k == first) { first } else { "Mixed Objects" }
-}
-
-/// The distinct appearance owners shown for the selected subjects, in selection order.
-fn displayed_owners(app: &VectorcraftApp) -> impl Iterator<Item = &Node> {
-    let mut owners = std::collections::HashSet::new();
-    app.session
-        .active()
-        .into_iter()
-        .flat_map(|st| st.selection.subjects())
-        .filter_map(|id| app.session.appearance_subject(*id))
-        .filter(move |node| owners.insert(node.id))
 }
 
 /// The selected objects the panel lists (several, at least one differing from the first in
@@ -1422,7 +1409,7 @@ fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
     if type_paths_selected(app) {
         return None;
     }
-    let nodes: Vec<&Node> = displayed_owners(app).collect();
+    let nodes: Vec<&Node> = app.session.appearance_selection().collect();
     let (first, rest) = nodes.split_first()?;
     let transparency = rest.iter().any(|n| n.opacity != first.opacity || n.blend != first.blend);
     let stacks_differ = rest.iter().any(|n| n.appearance != first.appearance);
@@ -1512,10 +1499,8 @@ pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
 }
 
 fn stacks_differ(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| {
-        let mut aps = st.selection.subjects().iter().filter_map(|id| app.session.appearance_subject(*id)).map(|n| &n.appearance);
-        aps.next().is_some_and(|first| aps.any(|a| a != first))
-    })
+    let mut aps = app.session.appearance_selection().map(|n| &n.appearance);
+    aps.next().is_some_and(|first| aps.any(|a| a != first))
 }
 
 /// Add `aligned` when item or effect indices refer to the shared rows of different stacks.
