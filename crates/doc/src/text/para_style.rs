@@ -243,6 +243,8 @@ pub struct ParaStyle {
     pub composer: Composer,
     /// Tab stops (Tabs panel), sorted by position.
     pub tabs: Vec<TabStop>,
+    /// Distance between implicit tab stops; None keeps the standard half-inch grid.
+    pub default_tab_interval: Option<f64>,
     /// Bullets (Paragraph panel): the list the paragraph is in; None for a paragraph that is not
     /// in a list.
     pub list: Option<ParaList>,
@@ -252,6 +254,10 @@ pub struct ParaStyle {
     /// with the Type tools and `text.create` takes [`Mojikumi::LineEndHalf`]; documents from before
     /// it and imported text (already set) keep [`Mojikumi::None`].
     pub mojikumi: Mojikumi,
+    /// Spacing between Japanese and Latin text in thousandths of a Japanese em.
+    /// Each unset side uses the selected Mojikumi set.
+    pub mojikumi_before_roman: Option<u16>,
+    pub mojikumi_after_roman: Option<u16>,
     /// Paragraph direction (Paragraph panel): the base direction of each paragraph for
     /// bidirectional text (UAX #9). None: from each paragraph's first strong character (Hebrew or
     /// Arabic: right to left).
@@ -317,6 +323,15 @@ impl ParaStyle {
         }
     }
 
+    /// Spacing before and after Latin text, in thousandths of a Japanese em.
+    pub fn mojikumi_roman_spacing(&self) -> (u16, u16) {
+        let preset = match self.mojikumi {
+            Mojikumi::None | Mojikumi::YakumonoZenkaku => 0,
+            _ => 250,
+        };
+        (self.mojikumi_before_roman.unwrap_or(preset).min(1000), self.mojikumi_after_roman.unwrap_or(preset).min(1000))
+    }
+
     /// The paragraph style attributes as a reusable text-style definition, including defaults
     /// omitted by saved paragraph JSON but understood by paraStyle.apply.
     pub fn style_attrs(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -333,8 +348,11 @@ impl ParaStyle {
             ("justification", serde_json::json!(self.justification)),
             ("composer", serde_json::json!(self.composer)),
             ("tabs", serde_json::json!(self.tabs)),
+            ("default_tab_interval", serde_json::json!(self.default_tab_interval)),
             ("list", serde_json::json!(self.list)),
             ("mojikumi", serde_json::json!(self.mojikumi)),
+            ("mojikumi_before_roman", serde_json::json!(self.mojikumi_before_roman)),
+            ("mojikumi_after_roman", serde_json::json!(self.mojikumi_after_roman)),
             ("direction", serde_json::json!(self.direction)),
             ("leading_model", serde_json::json!(self.leading_model)),
             ("burasagari", serde_json::json!(self.burasagari)),
@@ -350,6 +368,11 @@ impl ParaStyle {
             attrs.insert(key.into(), value);
         }
         attrs
+    }
+
+    /// The implicit tab grid, falling back for invalid saved distances.
+    pub fn tab_interval(&self) -> f64 {
+        self.default_tab_interval.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(super::DEFAULT_TAB_INTERVAL)
     }
 
     /// Does kinsoku apply: a custom set, or a Kinsoku Set other than None?
@@ -417,11 +440,17 @@ struct ParaStyleFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tabs: Vec<TabStop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_tab_interval: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<ParaList>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     style_name: Option<String>,
     #[serde(default, skip_serializing_if = "Mojikumi::is_none")]
     mojikumi: Mojikumi,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_before_roman: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_after_roman: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direction: Option<ParaDirection>,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -467,9 +496,12 @@ impl From<ParaStyle> for ParaStyleFile {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -496,9 +528,12 @@ impl From<ParaStyle> for ParaStyleFile {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -529,9 +564,12 @@ impl From<ParaStyleFile> for ParaStyle {
             hyphenation,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -562,9 +600,12 @@ impl From<ParaStyleFile> for ParaStyle {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,

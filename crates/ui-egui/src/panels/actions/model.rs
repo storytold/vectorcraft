@@ -265,19 +265,24 @@ fn recording_base(app: &mut VectorcraftApp) -> usize {
 /// [`recorded_bytes`] to it. Only when that sum is past the limit is the whole file written out to
 /// measure it.
 pub(super) fn recording_room(app: &mut VectorcraftApp, command: &str, params: &Value) -> Result<(), String> {
+    recording_room_for(app, &[(command, params)])
+}
+
+/// Checks all proposed steps together before any of their file writes can commit.
+pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &Value)]) -> Result<(), String> {
     let Some(start) = recording_start(app) else { return Err("no such action".into()) };
     let Some((holder, _)) = recording_target(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
-    if stored + app.session.journal.since(start).len() >= files::MAX_ACTION_STEPS {
+    if stored + app.session.journal.since(start).len() + proposed.len() > files::MAX_ACTION_STEPS {
         return Err("the action already has 10,000 steps".into());
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
-    let added = recorded_bytes(app, start) + files::step_bytes(command, params) + first;
+    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| files::step_bytes(command, params)).sum::<usize>() + first;
     if recording_base(app) + added <= files::MAX_SET_FILE {
         return Ok(());
     }
     let mut steps = recorded_steps(app, start);
-    steps.push(ActionStep::new(command, params.clone()));
+    steps.extend(proposed.iter().map(|(command, params)| ActionStep::new(*command, (*params).clone())));
     let stored = stored_actions(&app.ui.actions, &holder);
     if set_with_recorded(app, &holder, &stored, steps).is_some_and(|(with, _)| files::write_set(&holder, &with).len() > files::MAX_SET_FILE) {
         return Err("the action set would be larger than 8 MiB".into());
@@ -347,9 +352,29 @@ pub mod prefs {
         Value::Array(sets).serialize(s)
     }
 
+    /// Rewrites the steps of the sets [`serialize`] wrote for a file that has no null (the
+    /// preferences' TOML): a step without params becomes `[command]`, and one whose params hold a
+    /// null becomes `[command, {}, "<params as JSON>"]`. [`step_of`] reads both back as they were.
+    pub fn without_nulls(sets: &mut Value) {
+        let actions = sets.as_array_mut().into_iter().flatten().filter_map(|set| set.get_mut("actions")?.as_array_mut()).flatten();
+        let steps = actions.filter_map(|action| action.get_mut("steps")?.as_array_mut()).flatten();
+        for step in steps.filter_map(Value::as_array_mut) {
+            match step.get(1) {
+                Some(Value::Null) => step.truncate(1),
+                Some(params) if crate::settings::holds_null(params) => {
+                    let text = params.to_string();
+                    step.truncate(1);
+                    step.extend([json!({}), Value::String(text)]);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn step_of(value: &Value) -> Option<ActionStep> {
         let pair = value.as_array()?;
-        Some(ActionStep::new(pair.first()?.as_str()?, pair.get(1).cloned().unwrap_or(Value::Null)))
+        let encoded = pair.get(2).and_then(Value::as_str).and_then(|text| serde_json::from_str(text).ok());
+        Some(ActionStep::new(pair.first()?.as_str()?, encoded.or_else(|| pair.get(1).cloned()).unwrap_or(Value::Null)))
     }
 
     /// The action a saved value holds; damaged options read as none, none and false.

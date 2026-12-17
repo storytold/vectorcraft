@@ -1,40 +1,52 @@
-//! The X11 CLIPBOARD selection with every format of a Copy at once ([`Owner`]), and reads of the
+//! The X11 CLIPBOARD selection with every format of a Copy at once (`Owner`, on Linux), and reads of the
 //! formats arboard does not read, SVG and PDF among them ([`Reader`]). arboard's X11 backend owns the
-//! selection with one format, the text or else the PNG.
+//! selection with one format, the text or else the PNG. BSD uses only the reader's type query
+//! outside tests.
 //!
 //! The owner answers `TARGETS`, `TIMESTAMP`, `MULTIPLE` and each type it offers, on a connection
 //! and a hidden window of its own, on its own thread. Data larger than one request can carry goes in
 //! pieces (`INCR`, ICCCM section 2.7.2). When the app drops the owner while it still holds the
 //! selection, it asks the clipboard manager to save the formats (`SAVE_TARGETS` on
-//! `CLIPBOARD_MANAGER`) and serves the manager's requests for at most [`HANDOVER_WAIT`].
+//! `CLIPBOARD_MANAGER`) and serves the manager's requests for at most five seconds.
 
+#[cfg(any(target_os = "linux", test))]
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(any(target_os = "linux", test))]
 use std::os::unix::net::UnixStream;
+#[cfg(any(target_os = "linux", test))]
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+#[cfg(any(target_os = "linux", test))]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(any(target_os = "linux", test))]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
-use x11rb::connection::{Connection, RequestConnection};
+use x11rb::connection::Connection;
+#[cfg(any(target_os = "linux", test))]
+use x11rb::connection::RequestConnection;
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property, SELECTION_NOTIFY_EVENT,
-    SelectionNotifyEvent, SelectionRequestEvent, Timestamp, Window, WindowClass,
-};
+use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, Property, Window, WindowClass};
+#[cfg(any(target_os = "linux", test))]
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Timestamp};
 use x11rb::rust_connection::RustConnection;
+#[cfg(any(target_os = "linux", test))]
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 /// How long the owner serves the clipboard manager's requests after asking it to save the formats.
+#[cfg(any(target_os = "linux", test))]
 const HANDOVER_WAIT: Duration = Duration::from_secs(5);
 /// How long a transfer in pieces may go without the app that pastes asking for the next piece.
+#[cfg(any(target_os = "linux", test))]
 const PIECE_WAIT: Duration = Duration::from_secs(10);
 /// The largest piece sent in one request, VectorCraft's own limit: smaller pieces when the server
 /// takes smaller requests.
+#[cfg(any(target_os = "linux", test))]
 const MAX_PIECE: usize = 256 << 10;
 /// The most pairs of a `MULTIPLE` request answered (untrusted data).
+#[cfg(any(target_os = "linux", test))]
 const MAX_PAIRS: usize = 64;
 /// The most targets of another owner's `TARGETS` list kept (untrusted data).
 const MAX_TARGETS: u32 = 256;
@@ -46,11 +58,16 @@ const PASTE_PROPERTY: &[u8] = b"VECTORCRAFT_CLIPBOARD";
 struct Atoms {
     clipboard: Atom,
     targets: Atom,
+    #[cfg(any(target_os = "linux", test))]
     timestamp: Atom,
+    #[cfg(any(target_os = "linux", test))]
     multiple: Atom,
     incr: Atom,
+    #[cfg(any(target_os = "linux", test))]
     atom_pair: Atom,
+    #[cfg(any(target_os = "linux", test))]
     manager: Atom,
+    #[cfg(any(target_os = "linux", test))]
     save_targets: Atom,
     property: Atom,
 }
@@ -65,11 +82,16 @@ impl Atoms {
         Ok(Self {
             clipboard: atom(conn, b"CLIPBOARD")?,
             targets: atom(conn, b"TARGETS")?,
+            #[cfg(any(target_os = "linux", test))]
             timestamp: atom(conn, b"TIMESTAMP")?,
+            #[cfg(any(target_os = "linux", test))]
             multiple: atom(conn, b"MULTIPLE")?,
             incr: atom(conn, b"INCR")?,
+            #[cfg(any(target_os = "linux", test))]
             atom_pair: atom(conn, b"ATOM_PAIR")?,
+            #[cfg(any(target_os = "linux", test))]
             manager: atom(conn, b"CLIPBOARD_MANAGER")?,
+            #[cfg(any(target_os = "linux", test))]
             save_targets: atom(conn, b"SAVE_TARGETS")?,
             property: atom(conn, PASTE_PROPERTY)?,
         })
@@ -133,6 +155,7 @@ fn next_event(conn: &RustConnection, until: Instant) -> Option<Event> {
 }
 
 /// What the owner answers a request for one target with.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reply {
     /// The list of targets.
@@ -151,6 +174,7 @@ enum Reply {
 
 /// What the owner answers a request for `target` with, when it offers `offered` (the atom of each
 /// type with its data's length) and sends at most `piece` bytes in one property.
+#[cfg(any(target_os = "linux", test))]
 fn reply_for(target: Atom, atoms: &Atoms, offered: &[(Atom, usize)], piece: usize) -> Reply {
     if target == atoms.targets {
         return Reply::Targets;
@@ -170,11 +194,13 @@ fn reply_for(target: Atom, atoms: &Atoms, offered: &[(Atom, usize)], piece: usiz
 
 /// Whether server time `a` comes before `b`. The server's millisecond clock wraps after about 49.7
 /// days; as the X protocol compares times, the half of the clock's range after `a` is later than it.
+#[cfg(any(target_os = "linux", test))]
 fn before(a: Timestamp, b: Timestamp) -> bool {
     a != b && b.wrapping_sub(a) < 1 << 31
 }
 
 /// One transfer in pieces to an app that pastes.
+#[cfg(any(target_os = "linux", test))]
 struct Transfer {
     requestor: Window,
     property: Atom,
@@ -188,6 +214,7 @@ struct Transfer {
     asked: Instant,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Transfer {
     /// The next piece, at most `piece` bytes; an empty one after the last, then `None`.
     fn next_piece(&mut self, piece: usize) -> Option<&[u8]> {
@@ -206,17 +233,20 @@ impl Transfer {
 
 /// The largest piece one property change carries on `conn`: [`MAX_PIECE`], or less than the
 /// server's largest request.
+#[cfg(any(target_os = "linux", test))]
 fn piece_size(conn: &RustConnection) -> usize {
     conn.maximum_request_bytes().saturating_sub(1024).clamp(4096, MAX_PIECE)
 }
 
 /// Whether the owner has lost the selection, set once by its thread.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 struct Lost {
     lost: Mutex<bool>,
     changed: Condvar,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Lost {
     fn set(&self) {
         *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -238,6 +268,7 @@ impl Lost {
 /// The CLIPBOARD selection held with a Copy's formats, served on a thread until another app takes
 /// it. Dropping it while it still holds the selection hands the formats to the clipboard manager
 /// first; otherwise the thread finishes the transfers in pieces already started, on its own.
+#[cfg(any(target_os = "linux", test))]
 pub(super) struct Owner {
     lost: Arc<Lost>,
     /// Wakes the thread to stop it.
@@ -247,6 +278,7 @@ pub(super) struct Owner {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Owner {
     /// Takes the CLIPBOARD selection with `types` (each type's name with its data, best first).
     pub(super) fn take(types: Vec<(&'static str, Arc<[u8]>)>) -> Result<Self, String> {
@@ -292,6 +324,7 @@ impl Owner {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for Owner {
     /// Stops the thread. While it hands the formats to the clipboard manager, for at most
     /// [`HANDOVER_WAIT`], this waits for it; a thread that finishes transfers in pieces to apps
@@ -307,6 +340,7 @@ impl Drop for Owner {
 
 /// The server's time now, read from the property change event of an empty append to `window`'s
 /// `property`; `CURRENT_TIME` when the event does not come.
+#[cfg(any(target_os = "linux", test))]
 fn server_time(conn: &RustConnection, window: Window, property: Atom) -> Timestamp {
     let sent = conn.change_property8(PropMode::APPEND, window, property, AtomEnum::STRING, &[]).is_ok() && conn.flush().is_ok();
     let until = Instant::now() + super::loads::LOAD_WAIT;
@@ -322,6 +356,7 @@ fn server_time(conn: &RustConnection, window: Window, property: Atom) -> Timesta
 }
 
 /// The owner's thread: its connection, window and what it offers.
+#[cfg(any(target_os = "linux", test))]
 struct Serving {
     conn: RustConnection,
     window: Window,
@@ -338,6 +373,7 @@ struct Serving {
     tell: SyncSender<bool>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Serving {
     fn run(mut self, woken: UnixStream) {
         let mut handover: Option<Instant> = None;
@@ -522,6 +558,7 @@ impl Serving {
 }
 
 /// Whether the app asked the thread to stop: a byte came, or the other end closed (no byte).
+#[cfg(any(target_os = "linux", test))]
 fn stop_asked(woken: &UnixStream) -> bool {
     let mut byte = [0u8; 1];
     match (&*woken).read(&mut byte) {
@@ -545,6 +582,30 @@ impl Drop for Conversion<'_> {
     }
 }
 
+/// A conversion that could not start or did not finish within its wait.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Unanswered;
+
+/// The bytes of a transfer in pieces, at most `cap` in all: `wait_for_piece` waits for the next
+/// piece to arrive and `read_piece` reads it with the bytes still allowed, and an empty piece ends
+/// the transfer. `Err` when a piece does not arrive, `Ok(None)` when one can't be read or the data
+/// is more than `cap` bytes.
+fn read_pieces(
+    cap: usize,
+    mut wait_for_piece: impl FnMut() -> Option<()>,
+    mut read_piece: impl FnMut(usize) -> Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, Unanswered> {
+    let mut out = vec![];
+    loop {
+        wait_for_piece().ok_or(Unanswered)?;
+        let Some(piece) = read_piece(cap - out.len()) else { return Ok(None) };
+        if piece.is_empty() {
+            return Ok(Some(out));
+        }
+        out.extend_from_slice(&piece);
+    }
+}
+
 /// A connection that reads the CLIPBOARD selection, each conversion into a property of a hidden
 /// window of its own.
 pub(super) struct Reader {
@@ -564,31 +625,39 @@ impl Reader {
         Some(Conversion { conn: &self.conn, window: hidden_window(&self.conn, self.root).ok()? })
     }
 
-    /// The selection converted to `target` and read from the property; `None` when the owner refuses,
-    /// the conversion does not come within `wait`, or it is more than `cap` bytes. Data sent in pieces
-    /// is read as [`Self::pieces`] says.
+    /// Reads the selection converted to `target`. Returns `None` if the conversion fails, exceeds
+    /// `cap` bytes, or does not finish within `wait`.
+    #[cfg(any(target_os = "linux", test))]
     fn convert(&self, target: Atom, cap: usize, wait: Duration) -> Option<(Atom, Vec<u8>)> {
-        let conversion = self.conversion()?;
+        self.convert_answered(target, cap, wait).ok().flatten()
+    }
+
+    /// Reads the selection converted to `target`. Returns `Err(Unanswered)` if the conversion
+    /// cannot start or if its reply or any piece fails to arrive within `wait`. Returns `Ok(None)`
+    /// if the owner refuses, nobody owns the selection, the property read fails, or the data exceeds
+    /// `cap` bytes.
+    fn convert_answered(&self, target: Atom, cap: usize, wait: Duration) -> Result<Option<(Atom, Vec<u8>)>, Unanswered> {
+        let conversion = self.conversion().ok_or(Unanswered)?;
         let window = conversion.window;
-        self.conn.convert_selection(window, self.atoms.clipboard, target, self.atoms.property, CURRENT_TIME).ok()?;
-        self.conn.flush().ok()?;
+        self.conn.convert_selection(window, self.atoms.clipboard, target, self.atoms.property, CURRENT_TIME).map_err(|_| Unanswered)?;
+        self.conn.flush().map_err(|_| Unanswered)?;
         let until = Instant::now() + wait;
         loop {
-            match next_event(&self.conn, until)? {
+            match next_event(&self.conn, until).ok_or(Unanswered)? {
                 Event::SelectionNotify(e) if e.requestor == window && e.selection == self.atoms.clipboard && e.target == target => {
                     if e.property == NONE {
-                        return None;
+                        return Ok(None);
                     }
                     break;
                 }
                 _ => {}
             }
         }
-        let reply = self.read_property(window, cap)?;
+        let Some(reply) = self.read_property(window, cap) else { return Ok(None) };
         if reply.0 == self.atoms.incr {
-            return Some((target, self.pieces(window, cap, until)?));
+            return self.pieces(window, cap, until).map(|data| data.map(|data| (target, data)));
         }
-        Some(reply)
+        Ok(Some(reply))
     }
 
     /// The property's type and bytes on `window`, deleting it; `None` when it holds more than `cap`
@@ -600,38 +669,54 @@ impl Reader {
         (reply.bytes_after == 0 && reply.value.len() <= cap).then_some((reply.type_, reply.value))
     }
 
-    /// The pieces of a transfer in pieces to `window`, at most `cap` bytes in all, each waited for
-    /// until `until` at most: deleting the `INCR` property (as [`Self::read_property`] reads it) asks
-    /// for the first piece, deleting each piece for the next, and an empty piece ends the transfer.
-    fn pieces(&self, window: Window, cap: usize, until: Instant) -> Option<Vec<u8>> {
-        let mut out = vec![];
-        loop {
-            match next_event(&self.conn, until)? {
-                Event::PropertyNotify(e) if e.window == window && e.atom == self.atoms.property && e.state == Property::NEW_VALUE => {
-                    let (_, piece) = self.read_property(window, cap - out.len())?;
-                    if piece.is_empty() {
-                        return Some(out);
-                    }
-                    out.extend_from_slice(&piece);
+    /// Reads the transfer to `window` until an empty piece ends it. Deleting the `INCR` property
+    /// requests the first piece, and deleting each piece requests the next. Returns `Err(Unanswered)`
+    /// if a piece does not arrive by `until`. Returns `Ok(None)` if a property read fails or the data
+    /// exceeds `cap` bytes.
+    fn pieces(&self, window: Window, cap: usize, until: Instant) -> Result<Option<Vec<u8>>, Unanswered> {
+        read_pieces(
+            cap,
+            || loop {
+                if let Event::PropertyNotify(e) = next_event(&self.conn, until)?
+                    && e.window == window
+                    && e.atom == self.atoms.property
+                    && e.state == Property::NEW_VALUE
+                {
+                    return Some(());
                 }
-                _ => {}
-            }
-        }
+            },
+            |remaining| self.read_property(window, remaining).map(|(_, piece)| piece),
+        )
+    }
+
+    /// Whether some window owns the CLIPBOARD selection, asked of the server; true when the server
+    /// doesn't answer, since an owner may then hold it.
+    pub(super) fn owned(&self) -> bool {
+        let owner = self.conn.get_selection_owner(self.atoms.clipboard).ok().and_then(|c| c.reply().ok());
+        owner.is_none_or(|o| o.owner != NONE)
     }
 
     /// The names of the targets the selection's owner offers, waiting `wait` at most; `None` when
     /// nobody owns it or the owner does not answer.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn targets(&self, wait: Duration) -> Option<Vec<String>> {
-        let (_, value) = self.convert(self.atoms.targets, MAX_TARGETS as usize * 4, wait)?;
+        self.targets_answered(wait).ok().flatten()
+    }
+
+    /// The names of offered targets, distinguishing an owner that does not answer within `wait`, `Err`,
+    /// from no owner, an owner that refuses, and a list of more than [`MAX_TARGETS`], `Ok(None)`.
+    pub(super) fn targets_answered(&self, wait: Duration) -> Result<Option<Vec<String>>, Unanswered> {
+        let Some((_, value)) = self.convert_answered(self.atoms.targets, MAX_TARGETS as usize * 4, wait)? else { return Ok(None) };
         // A 32-bit property arrives in this client's byte order.
         let atoms: Vec<Atom> = value.as_chunks::<4>().0.iter().map(|b| u32::from_ne_bytes(*b)).take(MAX_TARGETS as usize).collect();
         // The name requests go out together; their answers are collected after.
         let cookies: Vec<_> = atoms.into_iter().filter(|&a| a != NONE).filter_map(|a| self.conn.get_atom_name(a).ok()).collect();
-        Some(cookies.into_iter().filter_map(|c| c.reply().ok()).filter_map(|n| String::from_utf8(n.name).ok()).collect())
+        Ok(Some(cookies.into_iter().filter_map(|c| c.reply().ok()).filter_map(|n| String::from_utf8(n.name).ok()).collect()))
     }
 
     /// The selection as the target named `name`, at most `cap` bytes, waiting `wait` at most for the
     /// whole of it.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn read(&self, name: &str, cap: usize, wait: Duration) -> Option<Vec<u8>> {
         let target = atom(&self.conn, name.as_bytes()).ok()?;
         self.convert(target, cap, wait).map(|(_, data)| data)
@@ -664,6 +749,15 @@ mod tests {
 
     fn atoms() -> Atoms {
         Atoms { clipboard: 1, targets: 2, timestamp: 3, multiple: 4, incr: 5, atom_pair: 6, manager: 7, save_targets: 8, property: 9 }
+    }
+
+    #[test]
+    fn a_stalled_incremental_read_is_unanswered() {
+        let mut ready = [()].into_iter();
+        assert_eq!(read_pieces(1, || ready.next(), |_| Some(vec![42])), Err(Unanswered));
+        assert_eq!(read_pieces(1, || Some(()), |_| None), Ok(None));
+        let mut pieces = [vec![42], vec![]].into_iter();
+        assert_eq!(read_pieces(1, || Some(()), |_| pieces.next()), Ok(Some(vec![42])));
     }
 
     #[test]
@@ -767,7 +861,7 @@ mod tests {
         // The next Copy takes the clipboard and the first one is dropped mid-transfer.
         let next = Owner::take(types(&[("UTF8_STRING", b"next")])).unwrap_or_else(|e| panic!("the next owner did not start: {e}"));
         drop(first);
-        assert_eq!(reader.pieces(conversion.window, 1 << 20, until), Some(pdf));
+        assert_eq!(reader.pieces(conversion.window, 1 << 20, until), Ok(Some(pdf)));
         drop(next);
     }
 }

@@ -669,3 +669,84 @@ fn ruler_guide_readouts_count_from_the_active_artboard_with_artboard_rulers() {
         }
     }
 }
+
+/// A ruler guide at 45° through (300, 300) is picked along its whole line, far past the artboard
+/// too, shows a pointer square to it, drags square to it, is taken by a marquee it crosses, and
+/// pulls a point onto it with Snap to Point.
+#[test]
+fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
+    let (mut d, _) = doc_with_rect();
+    let mut angled = Guide { angle: 45.0, ..Guide::new(false, 0.0) };
+    angled.pos = angled.normal().dot(Vec2::new(300.0, 300.0));
+    d.add_ruler_guide(&angled);
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    assert_eq!(guide_at(&c, Point::new(400.0, 200.0)), Some(0));
+    assert_eq!(guide_at(&c, Point::new(1302.0, -700.0)), Some(0), "edge to edge, past the artboard");
+    assert_eq!(guide_at(&c, Point::new(405.0, 200.0)), None, "beyond the 3 px tolerance");
+    assert_eq!(GuideEdit::default().cursor(&c, Point::new(400.0, 200.0)), Some(Cursor::ResizeNwSe), "the pointer moves square to the line");
+    let crossed = craft_geom::Rect::new(1290.0, -710.0, 1310.0, -690.0);
+    assert_eq!(marquee_select(&c, crossed, false), Some(Action::Exec("guide.select".into(), json!({"indexes": [0], "toggle": true}))));
+    assert_eq!(marquee_select(&c, craft_geom::Rect::new(1290.0, 0.0, 1310.0, 20.0), false), None);
+    // A drag sends the pointer's move; the guide takes the part square to its line.
+    let mut g = GuideEdit::default();
+    let m = Mods::default();
+    g.press(&c, &ev(PointerKind::Down, 400.0, 200.0, m));
+    let mut s = s;
+    s.set_guides([gid(&d, 0)]);
+    let c = cx(&d, &s, &p);
+    let a = g.pointer(&c, &ev(PointerKind::Drag, 410.0, 210.0, m)).unwrap();
+    assert_eq!(a[1], Action::Preview("guide.move".into(), json!({"dx": 10.0, "dy": 10.0, "copy": false})));
+    assert!(g.overlays(&c).is_empty(), "no X or Y readout for an angled guide");
+    assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 410.0, 210.0, m)), Some(vec![Action::Commit]));
+    // Snap to Point lands a point near the line on it.
+    let t = Targets::snap_to_point(&ToolContext { smart_guides: false, ..cx(&d, &s, &p) }, &[]).unwrap();
+    let (q, _) = t.snap_point(Point::new(401.0, 201.0), 2.0);
+    assert!(q.distance(Point::new(400.0, 200.0)) < 1e-9, "{q:?}");
+    let (q, _) = t.snap_point(Point::new(405.0, 205.0), 2.0);
+    assert_eq!(q, Point::new(405.0, 205.0), "beyond the 2 px Snap to Point distance");
+    // A dragged selection's grabbed point lands on it too.
+    let (moved, _, held) = Targets::rulers(&cx(&d, &s, &p)).snap_moved_to_rulers(Point::new(401.0, 201.0), None, 2.0, [false, false]);
+    assert!(held && (moved - Vec2::new(-1.0, -1.0)).hypot() < 1e-9, "{moved:?}");
+
+    d.add_ruler_guide(&Guide::new(true, 402.0));
+    let t = Targets::rulers(&cx(&d, &s, &p));
+    let p = Point::new(401.0, 201.0);
+    let (q, _) = t.snap_point(p, 2.0);
+    assert_eq!(q, Point::new(402.0, 201.0));
+    let (moved, _, held) = t.snap_moved_to_rulers(p, None, 2.0, [false, false]);
+    assert!(held);
+    assert_eq!(p + moved, q);
+}
+
+#[test]
+fn constrained_snap_crosses_angled_ruler_guides_within_their_span() {
+    let (s, paint) = (Selection::default(), paint());
+    let inside = Point::new(400.0, 200.0);
+    let outside = Point::new(620.0, -20.0);
+    let missed = Point::new(600.0, 600.0);
+    for (scoped, through, crossing, snaps) in
+        [(false, inside, outside, true), (true, inside, inside, true), (true, inside, outside, false), (true, missed, missed, false)]
+    {
+        let (mut d, _) = doc_with_rect();
+        let mut guide = Guide { angle: 45.0, artboard: scoped.then_some(d.artboards[0].id), ..Guide::new(false, 0.0) };
+        guide.pos = guide.normal().dot(through.to_vec2());
+        d.add_ruler_guide(&guide);
+        let targets = Targets::rulers(&cx(&d, &s, &paint));
+        let dir = Vec2::new(1.0, 0.0);
+        let p = crossing + dir * 3.0;
+        let (q, _) = targets.snap_point_along(p, dir, 2.0);
+        let expected = if snaps { crossing } else { p };
+        assert!(q.distance(expected) < 1e-9, "{crossing:?}, scoped: {scoped}, snapped to {q:?}");
+    }
+}
+
+#[test]
+fn angled_guide_cursor_rounds_the_combined_guide_and_view_turn() {
+    let (mut d, _) = doc_with_rect();
+    let guide = Guide { angle: 20.0, ..Guide::new(false, 300.0) };
+    d.add_ruler_guide(&guide);
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { screen: turned_view(-20.0), ..cx(&d, &s, &p) };
+    assert_eq!(GuideEdit::default().cursor(&cx, guide.point_at(0.0)), Some(Cursor::ResizeNwSe));
+}

@@ -178,6 +178,31 @@ pub fn ordinary_isolation(doc: &Document, isolation: Option<NodeId>) -> Option<N
     })
 }
 
+/// Whether `id` is the object isolated by `isolation` (the document's isolated node) or inside it.
+/// Always true outside isolation mode. The editing layers of pattern, opacity mask and symbol
+/// editing count as isolated objects here.
+pub fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
+    isolation.is_none_or(|iso| doc.ancestry(id).is_some_and(|a| a.contains(&iso)))
+}
+
+/// The side (screen points) of the theme's standard handle, `size.handle.md`, that
+/// [`ToolContext::theme_handle_side`] holds when no window has read the theme (headless).
+pub const DEFAULT_THEME_HANDLE_SIDE: f64 = 8.0;
+
+/// The least side (screen points) of a bounding-box handle, however small the theme's handle and
+/// Selection & Anchor Display › Size make it: VectorCraft's own limit.
+const MIN_BOX_HANDLE_SIDE: f64 = 1.0;
+
+/// The side (screen points) the canvas draws the selection's bounding-box handles at:
+/// `theme_side` (the theme's `size.handle.md`) at the default Selection & Anchor Display › Size 3,
+/// one point bigger or smaller per step of `anchor_size` (1 to 7), as the anchors grow, and never
+/// less than 1 point. A `theme_side` that is not a positive finite number counts as
+/// [`DEFAULT_THEME_HANDLE_SIDE`], as the canvas's handles fall back to the theme's own side.
+pub fn box_handle_side(theme_side: f64, anchor_size: u32) -> f64 {
+    let theme_side = if theme_side.is_finite() && theme_side > 0.0 { theme_side } else { DEFAULT_THEME_HANDLE_SIDE };
+    (theme_side + f64::from(anchor_size.clamp(1, 7)) - 3.0).max(MIN_BOX_HANDLE_SIDE)
+}
+
 /// Read-only context a tool sees.
 pub struct ToolContext<'a> {
     pub doc: &'a Document,
@@ -188,7 +213,13 @@ pub struct ToolContext<'a> {
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.
     pub revision: (u64, u64),
+    /// The document is still the snapshot of an unapplied typing preview. The Type tool's
+    /// pending runs are current text, rather than an edit from outside the tool.
+    pub deferred_text_preview: bool,
     pub selection: &'a Selection,
+    /// Works out the selection [`crate::Action::Cancel`] brings back: the one the open interaction
+    /// began with, without the guides and slices locked or hidden since. None while none is open.
+    pub cancel_selection: Option<&'a dyn Fn() -> Selection>,
     /// Screen pixels per document point.
     pub zoom: f64,
     /// Selection-tool marquee rule; other selection tools keep their own rules.
@@ -199,7 +230,13 @@ pub struct ToolContext<'a> {
     pub smart_guides: bool,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
+    /// Whether guide paths are drawn, including locked guides.
+    pub guides_visible: bool,
+    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    pub hide_templates: bool,
     pub snap_to_grid: bool,
+    /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
+    pub force_snap_to_grid: bool,
     /// Bounding box shown (View → Show/Hide Bounding Box).
     pub show_bbox: bool,
     /// View → Snap to Pixel. Which edits it snaps is [`Self::pixel_snap`]'s choice
@@ -276,6 +313,9 @@ pub struct ToolContext<'a> {
     /// commit), not inserted from the Glyphs panel or a paste: a lone typed `”` may then take the
     /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]).
     pub typed_from_keyboard: bool,
+    /// Units ▸ Numbers Without Units Are Points: a bare number typed for a length in picas counts
+    /// points ([`Self::bare_unit`]).
+    pub bare_numbers_are_points: bool,
     /// View → Hide Slices: the Slice Selection tool can't pick hidden slices.
     pub slices_hidden: bool,
     /// View → Lock Slices: the Slice Selection tool leaves locked slices alone.
@@ -283,11 +323,18 @@ pub struct ToolContext<'a> {
     /// General → Disable Auto Add/Delete is off: the Pen adds an anchor on a selected path's
     /// segment and deletes one of its anchors.
     pub auto_add_delete: bool,
+    /// Selection & Anchor Display → Select Newly Drawn Objects: off, the Pen, the Curvature tool
+    /// and the type tools select again what was selected before a new path or type object once it
+    /// is finished.
+    pub select_new_art: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,
     /// Selection & Anchor Display → Size (1–7, default 3): how big anchors and handles are drawn.
     pub anchor_size: u32,
+    /// The theme's standard handle side (screen points, `size.handle.md`) the canvas draws the
+    /// bounding box's handles from: [`Self::box_handle_side`].
+    pub theme_handle_side: f64,
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
@@ -356,6 +403,10 @@ pub struct ToolContext<'a> {
     /// object shows how far the selection is from it, and over an empty part of an artboard how
     /// far it is from the artboard's edges ([`guides::distance_guides`]).
     pub distance_guides: bool,
+    /// Smart Guides → Angle Ticks While Rotating: with Smart Guides on, a rotation drag (the
+    /// bounding box, the Rotate tool, Free Transform) shows 5° angle ticks around its pivot and
+    /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
+    pub rotation_angle_ticks: bool,
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
@@ -366,6 +417,10 @@ pub struct ToolContext<'a> {
     /// as seen on the page) of the lines through the point a drawn point leaves from, onto which a
     /// point near one lands ([`guides::construction_angles`]); none with the option off.
     pub construction_angles: &'static [f64],
+    /// Smart Guides → Angle Ticks for Type on a Path: with Smart Guides on, dragging a bracket of
+    /// type on a circle or an ellipse shows angle ticks around it and snaps the bracket to them
+    /// ([`crate::pathtype::BracketDrag`]). Off by default.
+    pub type_path_angle_ticks: bool,
     /// The document window (none headless): screen-fixed widgets sit in it.
     pub screen: Option<ScreenFrame>,
     /// Where the Plane Switching Widget sits (Perspective Grid Options); None while it's hidden.
@@ -390,6 +445,11 @@ impl ToolContext<'_> {
     pub fn bounds_measure(&self) -> vectorcraft_effects::preview::Measure {
         vectorcraft_effects::preview::Measure { preview: self.preview_bounds, glyphs: self.glyph_bounds }
     }
+    /// The side (screen points) of the bounding box's handles as the canvas draws them:
+    /// [`box_handle_side`] of [`Self::theme_handle_side`] and [`Self::anchor_size`].
+    pub fn box_handle_side(&self) -> f64 {
+        box_handle_side(self.theme_handle_side, self.anchor_size)
+    }
     /// Tolerance in document units for `px` screen pixels.
     pub fn tol(&self, px: f64) -> f64 {
         px / self.zoom.max(1e-9)
@@ -403,6 +463,17 @@ impl ToolContext<'_> {
     /// How near (document units) a smart guide target pulls: Smart Guides → Snapping Tolerance.
     pub fn snap_tol(&self) -> f64 {
         self.tol(self.snapping_tolerance)
+    }
+    /// The unit a length typed without one is in, as in the General length fields: the General unit,
+    /// or points for picas with [`Self::bare_numbers_are_points`].
+    pub fn bare_unit(&self) -> Unit {
+        if self.bare_numbers_are_points && self.unit == Unit::Picas { Unit::Points } else { self.unit }
+    }
+    /// A position as measurement labels show it: `p` from the rulers' zero point, x then y, in the
+    /// General unit (`4.00 mm, -3.20 mm`).
+    pub fn position_label(&self, p: Point) -> String {
+        let d = p - self.ruler_origin;
+        format!("{}, {}", self.len(d.x), self.len(d.y))
     }
     /// A length as measurement labels show it, in the General unit (`12.50 mm`).
     pub fn len(&self, v: f64) -> String {
@@ -454,6 +525,30 @@ impl ToolContext<'_> {
     pub fn grid_step(&self) -> f64 {
         self.doc.grid.spacing / self.doc.grid.subdivisions.max(1) as f64
     }
+    /// The distance a gridline pulls in document units. The forced mode reaches every point in a grid cell.
+    pub(crate) fn grid_tolerance(&self) -> f64 {
+        if self.force_snap_to_grid { self.grid_step() } else { self.tol(2.0) }
+    }
+    /// A grid adjustment along one axis.
+    pub(crate) fn grid_adjustment(&self, delta: f64) -> f64 {
+        if self.force_snap_to_grid || delta.abs() <= self.grid_tolerance() { delta } else { 0.0 }
+    }
+    /// Choose a reachable gridline by its axis distance, then travel along unit direction `u`.
+    pub(crate) fn grid_adjustment_along(&self, pull: Vec2, u: Vec2) -> f64 {
+        [(pull.x, u.x), (pull.y, u.y)]
+            .into_iter()
+            .filter(|(p, c)| c.abs() > 1e-9 && (self.force_snap_to_grid || p.abs() <= self.grid_tolerance()))
+            .map(|(p, c)| p / c)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.0)
+    }
+    pub(crate) fn snap_grid_axis(&self, value: f64) -> f64 {
+        let snapped = craft_geom::snap::snap_to_grid(value, self.grid_step(), 0.0);
+        if self.force_snap_to_grid || (snapped - value).abs() <= self.grid_tolerance() { snapped } else { value }
+    }
+    pub(crate) fn snap_grid_point(&self, point: Point) -> Point {
+        Point::new(self.snap_grid_axis(point.x), self.snap_grid_axis(point.y))
+    }
     /// The selection tolerance in document units ([`Self::selection_tolerance`]).
     pub fn pick_tol(&self) -> f64 {
         self.tol(self.selection_tolerance)
@@ -466,11 +561,20 @@ impl ToolContext<'_> {
         let half = (5.0 + f64::from(self.anchor_size.clamp(1, 7)) - 3.0) / 2.0;
         self.tol(self.selection_tolerance.max(half + 2.0))
     }
+    /// Whether a tool that looks for art under its gesture may change an object: it is editable
+    /// ([`Document::editable`]), and in isolation mode it is the isolated object or inside it.
+    pub fn editable_in_isolation(&self) -> impl Fn(NodeId) -> bool + '_ {
+        let editable = self.doc.editable();
+        move |id| editable(id) && in_isolation(self.doc, self.isolation, id)
+    }
     pub fn hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
         vectorcraft_doc::hit::HitOptions {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            fill_only: false,
+            painted_coverage: false,
+            hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
             skip_guides: !self.guides,

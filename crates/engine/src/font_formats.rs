@@ -1,0 +1,565 @@
+use crate::font_design::{Letters, compile};
+
+use craft_geom::{BezPath, PathEl, Point, Rect, Shape, kurbo::QuadBez};
+use std::fmt::Write as _;
+use write_fonts::tables::glyf::Bbox;
+
+impl Letters {
+    pub fn check_format(&self, format: &str) -> Result<(), String> {
+        self.plan.anchors.validate_export()?;
+        match format {
+            "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
+            "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
+            "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    letters.check_format(format)?;
+    let family = family.trim();
+    for (&ch, (path, _)) in letters.iter() {
+        if !path.is_finite() || (path.area() == 0. && !crate::font_design::has_fill(path).map_err(|error| format!("{error}\n{ch}"))?) {
+            return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{ch}"));
+        }
+    }
+    match format {
+        "ttf" => compile(letters, family, pairs),
+        "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
+        "woff" => woff(&compile(letters, family, pairs)?, letters.plan.metadata.version_parts()?),
+        "otf" if letters.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
+        "otf" => crate::font_design::compile_otf(letters, family, pairs),
+        "svg" | "ufoz" => {
+            crate::font_design::validate_settings(letters, family, pairs)?;
+            source(letters, family, pairs, format)
+        }
+        _ => Err("Unknown font format.".into()),
+    }
+}
+
+fn woff(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
+    let face = ttf_parser::RawFace::parse(ttf, 0).map_err(|e| e.to_string())?;
+    let mut out = vec![0; 44 + 20 * usize::from(face.table_records.len())];
+    out[..4].copy_from_slice(b"wOFF");
+    out[4..8].copy_from_slice(&ttf[..4]);
+    out[12..14].copy_from_slice(&face.table_records.len().to_be_bytes());
+    out[16..20].copy_from_slice(&(ttf.len() as u32).to_be_bytes());
+    out[20..22].copy_from_slice(&major.to_be_bytes());
+    out[22..24].copy_from_slice(&minor.to_be_bytes());
+    let mut tables: Vec<_> = face.table_records.into_iter().enumerate().collect();
+    tables.sort_unstable_by_key(|(_, row)| row.offset);
+    for (i, row) in tables {
+        let data = face.table(row.tag).ok_or("Missing font table.")?;
+        let offset = u32::try_from(out.len()).map_err(|_| "The font exceeds the WOFF size limit.")?;
+        let pos = 44 + 20 * i;
+        for (dst, value) in out[pos..pos + 20].as_chunks_mut::<4>().0.iter_mut().zip([row.tag.0, offset, row.length, row.length, row.check_sum]) {
+            *dst = value.to_be_bytes();
+        }
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    let size = u32::try_from(out.len()).map_err(|_| "The font exceeds the WOFF size limit.")?;
+    out[8..12].copy_from_slice(&size.to_be_bytes());
+    Ok(out)
+}
+
+fn index(items: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let mut out = (items.len() as u16).to_be_bytes().to_vec();
+    out.push(4);
+    let mut offset = 1u32;
+    out.extend(offset.to_be_bytes());
+    for data in items {
+        offset = offset.checked_add(u32::try_from(data.len()).map_err(|_| "Glyph too large.")?).ok_or("CFF index too large.")?;
+        out.extend(offset.to_be_bytes());
+    }
+    for data in items {
+        out.extend(data);
+    }
+    Ok(out)
+}
+
+fn cubic_path(path: &BezPath) -> BezPath {
+    let mut result = BezPath::new();
+    let mut current = Point::ZERO;
+    for el in path.iter() {
+        match el {
+            PathEl::MoveTo(p) => {
+                result.move_to(p);
+                current = p;
+            }
+            PathEl::LineTo(p) => {
+                result.line_to(p);
+                current = p;
+            }
+            PathEl::QuadTo(c, p) => {
+                let curve = QuadBez::new(current, c, p).raise();
+                result.curve_to(curve.p1, curve.p2, p);
+                current = p;
+            }
+            PathEl::CurveTo(a, b, p) => {
+                result.curve_to(a, b, p);
+                current = p;
+            }
+            PathEl::ClosePath => result.close_path(),
+        }
+    }
+    result
+}
+
+fn charstring(path: &BezPath, width: u16) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![28];
+    bytes.extend(width.to_be_bytes());
+    let mut at = [0i16; 2];
+    for el in path.iter() {
+        let mut delta = |p: Point| {
+            for (prev, val) in at.iter_mut().zip([p.x, p.y]) {
+                let n = val as i16;
+                bytes.push(28);
+                bytes.extend((n - *prev).to_be_bytes());
+                *prev = n;
+            }
+        };
+        match el {
+            PathEl::MoveTo(p) => {
+                delta(p);
+                bytes.push(21);
+            }
+            PathEl::LineTo(p) => {
+                delta(p);
+                bytes.push(5);
+            }
+            PathEl::CurveTo(a, b, p) => {
+                delta(a);
+                delta(b);
+                delta(p);
+                bytes.push(8);
+            }
+            PathEl::ClosePath => (),
+            _ => return Err("Invalid cubic outline.".into()),
+        }
+    }
+    bytes.push(14);
+    if bytes.len() > 65535 {
+        return Err("Simplify the outline for CFF export.".into());
+    }
+    Ok(bytes)
+}
+
+fn glyph_name(c: char) -> String {
+    if c as u32 <= 65535 { format!("uni{:04X}", c as u32) } else { format!("u{:X}", c as u32) }
+}
+
+fn rounded_cubic(path: &BezPath) -> Result<BezPath, String> {
+    crate::font_design::validate_coordinates(path)?;
+    if path.is_empty() || !matches!(path.elements().last(), Some(PathEl::ClosePath)) {
+        return Err("Use closed outlines for every glyph.".into());
+    }
+    Ok(cubic_path(path)
+        .iter()
+        .map(|el| match el {
+            PathEl::MoveTo(p) => PathEl::MoveTo(p.round()),
+            PathEl::LineTo(p) => PathEl::LineTo(p.round()),
+            PathEl::CurveTo(a, b, p) => PathEl::CurveTo(a.round(), b.round(), p.round()),
+            other => other,
+        })
+        .collect())
+}
+
+pub(crate) fn cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
+    cubic_outline_and_bounds(path).map(|(_, bounds)| bounds)
+}
+
+pub(crate) fn cubic_outline_and_bounds(path: &BezPath) -> Result<(BezPath, Bbox), String> {
+    let outline = rounded_cubic(path)?;
+    let bounds = measured_cubic_bounds(&outline)?;
+    Ok((outline, bounds))
+}
+
+fn measured_cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
+    if !crate::font_design::has_fill(path)? {
+        return Err("Remove stray points and collapsed contours.".into());
+    }
+    let b = path.bounding_box().expand();
+    Ok(Bbox { x_min: b.x0 as i16, y_min: b.y0 as i16, x_max: b.x1 as i16, y_max: b.y1 as i16 })
+}
+
+pub(crate) fn position_outline(path: &BezPath, offset: i32) -> Result<std::borrow::Cow<'_, BezPath>, String> {
+    if offset == 0 {
+        return Ok(std::borrow::Cow::Borrowed(path));
+    }
+    let path = craft_geom::Affine::translate((f64::from(offset), 0.)) * path;
+    crate::font_design::validate_coordinates(&path)?;
+    Ok(std::borrow::Cow::Owned(path))
+}
+
+pub(crate) fn cff_glyph(path: &BezPath, width: u16, offset: i32) -> Result<(Bbox, Vec<u8>), String> {
+    // Quantize before translating so crossing the origin preserves the glyph's width.
+    let rounded = rounded_cubic(path)?;
+    let positioned = position_outline(&rounded, offset)?;
+    Ok((measured_cubic_bounds(&positioned)?, charstring(&positioned, width)?))
+}
+
+pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {
+    let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
+    missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
+    let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), 300)?];
+    let mut names = Vec::new();
+    let mut charset = vec![0, 0, 1];
+    for (ch, program) in glyphs {
+        charset.extend((391 + names.len() as u16).to_be_bytes());
+        names.push(glyph_name(ch).into_bytes());
+        programs.push(program);
+    }
+    let strings = index(&names)?;
+    let chars = index(&programs)?;
+    let mut cff = vec![1, 0, 4, 4];
+    cff.extend(index(&[format!("{}-{}", family.replace(' ', ""), letters.plan.style.label().replace(' ', "")).into_bytes()])?);
+    let top = |offset: i32| {
+        let mut dict = Vec::new();
+        if letters.plan.italic_angle != 0 {
+            dict.extend([(i16::from(letters.plan.italic_angle) + 139) as u8, 12, 2]);
+        }
+        for n in bbox {
+            dict.push(28);
+            dict.extend(n.to_be_bytes());
+        }
+        dict.push(5);
+        let start = offset + charset.len() as i32;
+        for (val, op) in [(offset, 15), (start, 17), (start + chars.len() as i32, 18)] {
+            if op == 18 {
+                dict.push(139);
+            }
+            dict.push(29);
+            dict.extend(val.to_be_bytes());
+            dict.push(op);
+        }
+        index(&[dict])
+    };
+    if chars.len() > i32::MAX as usize / 2 {
+        return Err("The CFF data exceeds the size limit.".into());
+    }
+    let offset = cff.len() + top(0)?.len() + strings.len() + 2;
+    cff.extend(top(offset as i32)?);
+    cff.extend(strings);
+    cff.extend([0, 0]);
+    cff.extend(charset);
+    cff.extend(chars);
+    Ok(cff)
+}
+fn glif(path: &BezPath) -> String {
+    let mut out = String::new();
+    let point = |text: &mut String, p: Point, kind: &str| {
+        let _ = write!(text, r#"<point x="{}" y="{}"{kind}/>"#, p.x, p.y);
+    };
+    for el in cubic_path(path).iter() {
+        match el {
+            PathEl::MoveTo(p) => {
+                out.push_str("<contour>");
+                point(&mut out, p, r#" type="line""#);
+            }
+            PathEl::LineTo(p) => point(&mut out, p, r#" type="line""#),
+            PathEl::CurveTo(a, b, p) => {
+                point(&mut out, a, "");
+                point(&mut out, b, "");
+                point(&mut out, p, r#" type="curve""#);
+            }
+            PathEl::ClosePath => out.push_str("</contour>"),
+            _ => (),
+        }
+    }
+    out
+}
+
+fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    let ascent = letters.baseline;
+    let descent = ascent - 1000;
+    let mut kern = std::collections::BTreeMap::<char, Vec<(char, i16)>>::new();
+    for (a, b, n) in crate::font_design::parse_pairs(pairs)? {
+        kern.entry(a).or_default().push((b, n));
+    }
+    let slug = family.replace(' ', "");
+    let style = letters.plan.style.label();
+    let angle = letters.plan.italic_angle;
+    let weight = if letters.plan.style.bold() { 700 } else { 400 };
+    let style_map = style.to_ascii_lowercase();
+    let metadata = &letters.plan.metadata;
+    let (major, minor) = metadata.version_parts()?;
+    if format == "svg" {
+        let descent = 1000 - ascent;
+        let metadata = if metadata.is_empty() {
+            String::new()
+        } else {
+            let mut resolved = metadata.clone();
+            resolved.version = format!("{major}.{minor:03}");
+            let json = serde_json::to_string(&resolved).map_err(|e| e.to_string())?;
+            format!("<metadata id=\"font-metadata\">{}</metadata>", vectorcraft_svg::xml_escape(&json))
+        };
+        let mut svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">{metadata}<defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#,
+            style.replace(' ', ""),
+            if letters.plan.style.bold() { "bold" } else { "normal" },
+            if letters.plan.style.italic() { "italic" } else { "normal" },
+        );
+        for (&ch, (path, width)) in letters.iter() {
+            let path = position_outline(path, letters.plan.bearing_offset(ch))?;
+            let _ =
+                write!(svg, r#"<glyph unicode="&#x{:X};" glyph-name="{}" horiz-adv-x="{width}" d="{}"/>"#, ch as u32, glyph_name(ch), path.to_svg());
+        }
+        for (left, entries) in kern {
+            for (right, value) in entries {
+                let _ = write!(svg, r#"<hkern g1="{}" g2="{}" k="{}"/>"#, glyph_name(left), glyph_name(right), -i32::from(value));
+            }
+        }
+        svg.push_str("</font></defs></svg>");
+        return Ok(svg.into_bytes());
+    }
+    let mut files = Vec::new();
+    let mut put = |name: &str, text: String| files.push((format!("{slug}.ufo/{name}"), text.into_bytes()));
+    let plist = |body: &str| format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">{body}</plist>"#);
+    put("metainfo.plist", plist("<dict><key>formatVersion</key><integer>3</integer></dict>"));
+    put("layercontents.plist", plist("<array><array><string>public.default</string><string>glyphs</string></array></array>"));
+    let mut properties = format!("<key>versionMajor</key><integer>{major}</integer><key>versionMinor</key><integer>{minor}</integer>");
+    for (_, key, value) in metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
+        let value = vectorcraft_svg::xml_escape(value).replace('\r', "&#13;");
+        let _ = write!(properties, "<key>{key}</key><string>{value}</string>");
+    }
+    put(
+        "fontinfo.plist",
+        plist(&format!(
+            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer>{properties}</dict>"
+        )),
+    );
+    put("glyphs/space.glif", r#"<glyph name="space" format="2"><advance width="300"/><unicode hex="0020"/></glyph>"#.into());
+    let mut contents = String::from("<dict><key>space</key><string>space.glif</string>");
+    for (&ch, (path, width)) in letters.iter() {
+        let path = position_outline(path, letters.plan.bearing_offset(ch))?;
+        let name = glyph_name(ch);
+        let _ = write!(contents, "<key>{name}</key><string>{name}.glif</string>");
+        put(
+            &format!("glyphs/{name}.glif"),
+            format!(
+                r#"<glyph name="{name}" format="2"><advance width="{width}"/><unicode hex="{:04X}"/><outline>{}</outline></glyph>"#,
+                ch as u32,
+                glif(&path)
+            ),
+        );
+    }
+    contents.push_str("</dict>");
+    put("glyphs/contents.plist", plist(&contents));
+    let mut values = String::from("<dict>");
+    for (left, entries) in kern {
+        let _ = write!(values, "<key>{}</key><dict>", glyph_name(left));
+        for (right, value) in entries {
+            let _ = write!(values, "<key>{}</key><integer>{value}</integer>", glyph_name(right));
+        }
+        values.push_str("</dict>");
+    }
+    values.push_str("</dict>");
+    put("kerning.plist", plist(&values));
+    crate::cmd::fileio::zip::store(&files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::BezPath;
+    fn sample() -> Letters {
+        let mut p = BezPath::new();
+        p.move_to((0., 0.));
+        p.curve_to((0., 900.), (550., 900.), (550., 0.));
+        p.close_path();
+        Letters::from([('A', (p, 600))])
+    }
+
+    #[test]
+    fn authored_metadata_is_written_to_binary_and_source_fonts() -> Result<(), String> {
+        use crate::font_export::{Features, FontMetadata};
+        let mut letters = sample();
+        let metadata = FontMetadata {
+            version: "2.125".into(),
+            designer: "A & Б".into(),
+            license: "Use <conditionally>\r\nWith permission. 🖋".into(),
+            ..Default::default()
+        };
+        Features { metadata, ..Default::default() }.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let name = |id| face.names().into_iter().find(|record| record.name_id == id).and_then(|record| record.to_string());
+            assert_eq!(name(5).as_deref(), Some("Version 2.125"));
+            assert_eq!(name(9).as_deref(), Some("A & Б"));
+            assert_eq!(name(13).as_deref(), Some("Use <conditionally>\r\nWith permission. 🖋"));
+            let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head table")?;
+            assert_eq!(head.get(4..8), Some(&[0, 2, 32, 0][..]));
+        }
+        for (format, offset) in [("woff", 20), ("woff2", 24)] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            assert_eq!(&bytes[offset..offset + 4], &[0, 2, 0, 125]);
+        }
+        let svg = String::from_utf8(export(&letters, "Proof", "", "svg")?).map_err(|e| e.to_string())?;
+        assert!(svg.contains("Use &lt;conditionally&gt;"));
+        let ufoz = export(&letters, "Proof", "", "ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&ufoz, 20).map_err(|e| format!("{e:?}"))?;
+        let info = files.read("Proof.ufo/fontinfo.plist", 8192).map_err(|e| format!("{e:?}"))?.ok_or("Missing font information")?;
+        let info = String::from_utf8(info).map_err(|e| e.to_string())?;
+        assert!(info.contains("<key>versionMinor</key><integer>125</integer>"));
+        assert!(info.contains("<key>openTypeNameDesigner</key><string>A &amp; Б</string>"));
+        let plist = craft_xml::Options::default().strict().parse(info.as_bytes()).map_err(|e| e.to_string())?;
+        assert!(
+            plist.descendants().any(|item| item.is(craft_xml::Local("string")) && item.deep_text() == "Use <conditionally>\r\nWith permission. 🖋")
+        );
+        assert!(FontMetadata { version: "1.0001".into(), ..Default::default() }.validate().is_err());
+        assert!(serde_json::from_value::<Features>(serde_json::json!({"metadata": ["2.125"]})).is_err());
+        assert!(FontMetadata { vendor_url: "example.com".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://example.com:abc".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https:example.com/path://item".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://example.com/license%ZZ".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://example.com/<license>".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://256.256.256.256/".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { designer_url: "https://example.com:8443/@designer".into(), ..Default::default() }.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn cff_fractional_outline_keeps_its_width_at_a_custom_bearing() -> Result<(), String> {
+        use crate::font_opentype::{Features, GlyphMetrics};
+        use std::collections::BTreeMap;
+        let outline = Rect::new(20.5, 0., 120.5, 300.).to_path(0.1);
+        for left_bearing in [30, -10] {
+            let mut letters = Letters::from([('A', (outline.clone(), 600))]);
+            let features = Features {
+                glyph_metrics: BTreeMap::from([('A', GlyphMetrics { advance: 600, left_bearing })]),
+                true_type_bearings: Some(false),
+                ..Default::default()
+            };
+            features.apply(&mut letters)?;
+            let bytes = export(&letters, "Proof", "", "otf")?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing A")?;
+            let bounds = face.glyph_bounding_box(id).ok_or("Missing outline")?;
+            assert_eq!((face.glyph_hor_side_bearing(id), bounds.x_min, bounds.x_max), (Some(left_bearing), left_bearing, left_bearing + 100));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_rounded_contours_keep_their_fill() -> Result<(), String> {
+        let mut path = Rect::new(20., 0., 100., 100.).to_path(0.1);
+        path.extend(Rect::new(200., 0., 280.25, 100.).to_path(0.1).reverse_subpaths());
+        let letters = Letters::from([('A', (path, 500))]);
+        let bytes = export(&letters, "Proof", "", "otf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let bounds = face.glyph_index('A').and_then(|id| face.glyph_bounding_box(id)).ok_or("Missing A")?;
+        assert_eq!((bounds.x_min, bounds.x_max), (20, 280));
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_outlines_fail_after_point_rounding() {
+        let mut path = Rect::new(20., 0., 100., 100.).to_path(0.1);
+        path.extend(Rect::new(20., 0., 100.25, 100.).to_path(0.1).reverse_subpaths());
+        let canceled = Letters::from([('A', (path, 500))]);
+        for format in ["ttf", "woff", "woff2"] {
+            assert!(export(&canceled, "Proof", "", format).is_err(), "{format}");
+        }
+        let letters = Letters::from([('A', (Rect::new(10.1, 10.1, 10.4, 10.4).to_path(0.1), 500))]);
+        for format in ["ttf", "otf", "woff", "woff2"] {
+            assert!(export(&letters, "Proof", "", format).is_err(), "{format}");
+        }
+    }
+    #[test]
+    fn kerning_requires_two_mapped_characters() {
+        for format in ["ttf", "otf", "woff", "woff2", "svg", "ufoz"] {
+            assert!(export(&sample(), "Proof", "A  -20", format).is_err(), "{format}");
+        }
+    }
+    #[test]
+    fn sparse_character_map_returns_an_error() {
+        let mut letters = sample();
+        let glyph = letters[&'A'].clone();
+        letters.glyphs = (0..8188).filter_map(|n| char::from_u32(0x3400 + 2 * n)).map(|ch| (ch, glyph.clone())).collect();
+        assert!(export(&letters, "Proof", "", "ttf").is_err());
+    }
+    #[test]
+    fn commas_can_be_kerned_on_either_side() -> Result<(), String> {
+        let mut letters = sample();
+        letters.glyphs.insert(',', letters[&'A'].clone());
+        for format in ["otf", "ttf", "svg", "ufoz"] {
+            export(&letters, "Proof", "A, -10, ,A -20, ,, 15", format)?;
+            for invalid in ["A, 1,", ",A1", "A, 7, A, 8"] {
+                assert!(export(&letters, "Proof", invalid, format).is_err());
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn collapsed_glyph_cannot_export() {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        path.line_to((200., 200.));
+        path.line_to((400., 400.));
+        path.close_path();
+        let letters = Letters::from([('A', (path, 500))]);
+        for format in ["otf", "ttf", "svg", "ufoz", "woff", "woff2"] {
+            assert!(export(&letters, "Proof", "", format).is_err(), "{format}");
+        }
+    }
+    #[test]
+    fn opentype_uses_cubic_charstrings() -> Result<(), String> {
+        let bytes = export(&sample(), "Proof", "AA -20", "otf")?;
+        assert_eq!(&bytes[..4], b"OTTO");
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        assert!(face.tables().cff.is_some() && face.tables().glyf.is_none());
+        assert_eq!(face.glyph_bounding_box(id).map(|b| b.y_max), Some(900));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_bearing_moves_the_same_outline_in_each_output() -> Result<(), String> {
+        use crate::font_export::{Features, GlyphMetrics};
+
+        let path = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 Q-100,200 0,0 Z").map_err(|error| error.to_string())?;
+        let original = Letters::from([('A', (path.clone(), 600))]);
+        let mut features = Features::default();
+        let initial = features.default_bearing(&original, 'A')?;
+        assert_eq!(initial, -100, "the control point extends beyond the drawn outline");
+        let export_left = |letters: &Letters, format: &str| -> Result<i16, String> {
+            let bytes = export(letters, "Proof", "", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            face.glyph_index('A').and_then(|id| face.glyph_bounding_box(id)).map(|bounds| bounds.x_min).ok_or("Missing A".into())
+        };
+        for offset in [0, 24] {
+            features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: initial + offset });
+            let mut letters = Letters::from([('A', (path.clone(), 600))]);
+            features.apply(&mut letters)?;
+            for format in ["ttf", "otf"] {
+                assert_eq!(export_left(&letters, format)?, export_left(&original, format)? + offset, "{format} shift {offset}");
+            }
+            let expected = craft_geom::Affine::translate((f64::from(offset), 0.)) * &path;
+            let svg = String::from_utf8(export(&letters, "Proof", "", "svg")?).map_err(|error| error.to_string())?;
+            assert!(svg.contains(&format!(r#"d="{}""#, expected.to_svg())), "SVG shift {offset}");
+            let data = export(&letters, "Proof", "", "ufoz")?;
+            let contents = crate::cmd::fileio::zip::entries(&data)?;
+            let (_, glyph) = contents.into_iter().find(|(name, _)| name == "Proof.ufo/glyphs/uni0041.glif").ok_or("Missing A")?;
+            let glyph = String::from_utf8(glyph).map_err(|error| error.to_string())?;
+            assert!(glyph.contains(&glif(&expected)), "UFO shift {offset}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn web_and_source_formats_preserve_glyphs() -> Result<(), String> {
+        let bytes = |ext| export(&sample(), "Proof", "AA -20", ext);
+        assert_eq!(&bytes("woff")?[..4], b"wOFF");
+        let svg = String::from_utf8(bytes("svg")?).map_err(|e| e.to_string())?;
+        assert!(svg.contains("<glyph ") && svg.contains("<hkern "));
+        assert!(svg.contains(r#"descent="200""#));
+        let data = bytes("ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&data, 20).map_err(|e| format!("{e:?}"))?;
+        assert!(files.contains("Proof.ufo/glyphs/uni0041.glif"));
+        assert!(bytes("bogus").is_err());
+        Ok(())
+    }
+}

@@ -229,6 +229,78 @@ fn home_heads_the_recent_files_recent_files() {
     assert!(home.shows(heading), "German shows {heading}");
 }
 
+/// The accessible name of the More Settings card: its name, then the line under it.
+const MORE_SETTINGS: &str = "More Settings, Custom size and units";
+
+/// Sets the open dialog's `fields` and presses its OK through the control channel, as automation does, then lets the
+/// app run the dialog's answer.
+fn set_and_confirm(app: &mut VectorcraftApp, ctx: &egui::Context, fields: serde_json::Value) {
+    use craft::automation::{ControlRequest, Reply};
+    let (req, _) = ControlRequest::new("ui.dialog.set", json!({ "fields": fields }));
+    let Reply::Done(r) = crate::control::handle(app, ctx, &req) else { panic!("ui.dialog.set answers at once") };
+    assert_eq!(r["ok"], true, "{r}");
+    // The confirm answers once the app has run the dialog's answer, in the frames that follow.
+    let (req, _) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    let _ = crate::control::handle(app, ctx, &req);
+    crate::dialogs::host::pump(app, ctx);
+    for _ in 0..2 {
+        crate::testing::app_frame(app, ctx, egui::RawInput::default());
+    }
+}
+
+/// "Quickly start a new file" ends with More Settings, after the last preset: it opens the New Document dialog
+/// without making a document, and a custom size in inches set there makes that document.
+#[test]
+fn home_quick_start_ends_with_more_settings_which_opens_new_document() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let (last, more) = (home.rect("Social Square Post 1080×1080, 1080 × 1080 px"), home.rect(MORE_SETTINGS));
+    let same_row = (more.center().y - last.center().y).abs() < last.height() / 2.0;
+    assert!(more.top() >= last.bottom() || (same_row && more.left() >= last.right()), "More Settings follows the last preset: {last:?} {more:?}");
+    home.click(MORE_SETTINGS);
+    let ctx = home.ctx().clone();
+    let mut app = home.app();
+    assert!(app.session.documents().is_empty(), "the card makes no document by itself");
+    assert!(dialogs_open(&mut app, &ctx), "More Settings opens the New Document dialog");
+    set_and_confirm(
+        &mut app,
+        &ctx,
+        json!([{"field": "units", "value": "Inches"}, {"field": "width", "value": 360}, {"field": "height", "value": 504}]),
+    );
+    let doc = &app.session.active().expect("Create makes the document").doc;
+    let r = doc.artboards[0].rect;
+    assert_eq!((doc.units, r.width(), r.height()), (vectorcraft_doc::Unit::Inches, 360.0, 504.0), "5 by 7 in");
+}
+
+/// More Settings shows an upright page like the Letter preset's, not a landscape box.
+#[test]
+fn home_more_settings_shows_an_upright_page() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let (shapes, _) = home.paint_at(1.0);
+    for name in ["Letter, 612 × 792 pt", MORE_SETTINGS] {
+        let card = home.rect(name);
+        // The page stands inside the card, so it is narrower than the card's own background.
+        let upright = shapes.iter().any(|shape| match shape {
+            egui::Shape::Rect(r) => {
+                card.contains_rect(r.rect) && r.rect.width() < 0.9 * card.width() && r.rect.width() > 20.0 && r.rect.height() > r.rect.width()
+            }
+            _ => false,
+        });
+        assert!(upright, "{name} shows an upright page in its card {card:?}");
+    }
+}
+
+/// More Settings is a card like the presets: focused and opened with Enter, it opens the New Document dialog.
+#[test]
+fn home_more_settings_opens_new_document_from_the_keyboard() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    home.focus(MORE_SETTINGS);
+    home.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let ctx = home.ctx().clone();
+    let mut app = home.app();
+    assert!(app.session.documents().is_empty());
+    assert!(dialogs_open(&mut app, &ctx), "Enter on More Settings opens the New Document dialog");
+}
+
 /// The Home screen has a Learn section: every tutorial of the Learn panel under its skill. A
 /// tutorial shows the Learn panel at its steps and no document is opened; the Quick skill guide
 /// shows its list of skills.

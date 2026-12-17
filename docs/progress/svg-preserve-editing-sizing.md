@@ -1,0 +1,1 @@
+SVG Save, Save As, and Save a Copy keep the external size of Standard imports when Preserve Editing is enabled. Native-restored SVGs with bare root dimensions retain their document units, including after recovery and in the SVG Options dialog. The 75% comparison between Standard and Legacy applies when neither root dimension is physical.

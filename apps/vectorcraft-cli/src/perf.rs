@@ -69,17 +69,23 @@ fn median_ms(runs: usize, mut f: impl FnMut()) -> f64 {
 /// Five measured runs follow one warmup; no filesystem or GPU window is involved.
 fn native_io(doc: &Document) -> Result<(), String> {
     for (label, compatible, preview) in [
-        ("default options", None, false),
-        ("PDF disabled", Some(false), false),
-        ("preview+gzip", None, true),
-        ("preview+gzip, PDF disabled", Some(false), true),
+        ("default options", None, None),
+        ("PDF and preview disabled", Some(false), Some(false)),
+        ("preview+gzip", None, Some(true)),
+        ("preview+gzip, PDF disabled", Some(false), Some(true)),
     ] {
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc.clone(), None);
-        let mut params = json!({"format":"vectorcraft","modified":null,"preview":preview,"compress":preview});
+        let mut params = json!({"format":"vectorcraft","modified":null});
+        if let Some(value) = preview {
+            params["preview"] = json!(value);
+            params["compress"] = json!(value);
+        }
         if let Some(value) = compatible {
             params["pdfCompatible"] = json!(value);
         }
+        let expected_preview = preview.unwrap_or(true);
+        let expected_compression = preview.unwrap_or(session.prefs.use_compression);
         let (mut saves, mut opens) = (Vec::new(), Vec::new());
         let (mut size, mut has_pdf, mut compressed) = (0, false, false);
         for run in 0..6 {
@@ -94,7 +100,7 @@ fn native_io(doc: &Document) -> Result<(), String> {
                 return Err("native save ignored the explicit PDF opt-out".into());
             }
             compressed = vectorcraft_format::is_compressed(&bytes);
-            if compressed != preview || vectorcraft_format::preview(&bytes).is_some() != preview {
+            if compressed != expected_compression || vectorcraft_format::preview(&bytes).is_some() != expected_preview {
                 return Err("native save did not apply the requested preview/compression options".into());
             }
             let args = json!({"name":"perf.vectorcraft","dataBase64":data});

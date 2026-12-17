@@ -20,6 +20,8 @@ pub mod edit;
 pub mod embed;
 mod features;
 mod file_font;
+#[cfg(not(target_arch = "wasm32"))]
+mod font_folder;
 mod fontdb;
 mod harakat;
 pub mod hyphen;
@@ -38,7 +40,7 @@ pub mod thread;
 
 pub use bitmap::GlyphImage;
 pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
-pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, WEB_FONTS, WebFont};
+pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
 pub use features::{
@@ -46,11 +48,12 @@ pub use features::{
 };
 pub use file_font::{FILE_FONT_UPEM, FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, build_file_font};
 pub use fontdb::{
-    CompositeCoverage, FALLBACK_FAMILY, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES, GlyphAlternate,
-    GlyphCategory, GlyphCategoryKind, GlyphOrigin, IcfMargins, InstalledFace, JoiningPosition, LentCompositeFonts, MAX_FILE_FACES, OutlineFormat,
-    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, StylisticSet, Substitution, SubstitutionKind, UnloadedFile, WantedFont, WantedFonts,
-    app_font_dir, is_font_file, is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
-    set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, user_font_dirs,
+    CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES,
+    GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LentCompositeFonts,
+    MAX_FILE_FACES, OutlineFormat, PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution,
+    SubstitutionKind, UnloadedFile, WantedFont, WantedFonts, app_font_dir, is_font_file, is_generic_family, is_suitcase, set_app_font_dir,
+    set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs,
+    user_font_dirs,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
@@ -59,7 +62,7 @@ pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 
 pub use kept::{KeptLayoutsFrame, LayoutStamp, keep_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
-pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_with, scaled};
+pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_and_ink, layout_for_proof, layout_with, scaled};
 pub use shape::{aki_space, drawn_chars, inseparable, kinsoku_set_from, line_start_space, repeat_base, spacing_scale};
 pub use vectorcraft_doc::TextObject;
 
@@ -67,6 +70,36 @@ pub use vectorcraft_doc::{AreaFit, FirstBaseline, TextFlow, VerticalAlign};
 
 /// Paragraph composer; stored per text object in [`vectorcraft_doc::ParaStyle::composer`].
 pub use vectorcraft_doc::Composer;
+
+/// The problems found so far with the `fonts` folder that desktop builds read most fonts from: no
+/// folder found, an `id.txt` that is missing or holds another build's id, or a listed file that is
+/// missing, can't be opened, has the wrong size, or contains an unreadable face. Each one is also
+/// logged. Empty before the first font lookup, in builds that compile every face in
+/// (`VECTORCRAFT_EMBED_FONTS=1`), and on the web.
+pub fn font_folder_warnings() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        font_folder::warnings()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
+
+/// The number of warnings in [`font_folder_warnings`], without allocating or locking. Zero before
+/// the first font lookup, in builds that compile every face in (`VECTORCRAFT_EMBED_FONTS=1`), and on
+/// the web.
+pub fn font_folder_warning_count() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        font_folder::warning_count()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
 
 /// Layout parameters that the document model doesn't store per object (Area Type Options,
 /// composer, OpenType features). [`layout`] takes rows/columns/inset/first baseline from the object.
@@ -96,6 +129,8 @@ pub struct LayoutOptions {
     /// Overrides the object's paragraph composer (`None` = use `ParaStyle::composer`).
     pub composer: Option<Composer>,
     pub features: OtFeatures,
+    /// Keep foreground ink links in generated color glyphs for separation previews.
+    pub color_glyph_ink_links: bool,
 }
 
 impl Default for LayoutOptions {
@@ -113,6 +148,7 @@ impl Default for LayoutOptions {
             fit: AreaFit::None,
             composer: None,
             features: OtFeatures::default(),
+            color_glyph_ink_links: false,
         }
     }
 }

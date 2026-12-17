@@ -50,6 +50,23 @@ fn poll(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn revert_shows_warnings_from_the_reloaded_file() {
+    let folder = vectorcraft_testkit::TempDir::new("revert-warnings");
+    let path = folder.join("damaged.pdf");
+    let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+    std::fs::write(&path, pdf).unwrap();
+    let mut app = app();
+    io::open_path(&mut app, path.to_str().unwrap()).unwrap();
+    rect(&mut app);
+    app.status("Before Revert");
+
+    let reply = app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let warnings = io::notes_of(&reply);
+    assert!(warnings.iter().any(|note| note.contains("layers weren't read")), "{reply}");
+    assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
+}
+
+#[test]
 fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     let d = dir("revert");
     let path = d.join("a.vectorcraft").to_string_lossy().to_string();
@@ -595,11 +612,18 @@ fn acknowledging_import_loss_does_not_overwrite_the_source_with_another_drawing(
 }
 
 /// Puts `bytes` at `path` as a new file, as a cloud-sync folder puts a file back after uploading
-/// it: the file gets a new inode and new change and modification times.
+/// it: the file gets a new inode and new change and modification times. Windows stamps files from a
+/// clock that steps about every 15.6 ms by default, so a file created and written within one step
+/// of the save that wrote the file it replaces gets the same creation and last-write times. The new
+/// file is given a modification time one second after the old one's, so its stamp always differs.
 fn put_back(path: &str, bytes: &[u8]) {
+    let before = craft::platform::watch::FileStamp::at(std::path::Path::new(path));
+    let later = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
     let next = format!("{path}.sync");
     std::fs::write(&next, bytes).unwrap();
+    std::fs::File::options().write(true).open(&next).unwrap().set_modified(later).unwrap();
     std::fs::rename(&next, path).unwrap();
+    assert_ne!(craft::platform::watch::FileStamp::at(std::path::Path::new(path)), before, "the file put back has another stamp");
 }
 
 /// Once its baseline digest is recorded, Save writes without asking while the file holds the
@@ -618,11 +642,12 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded before sync");
 
     let saved = |app: &VectorcraftApp| vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap().node_count() == objects(app);
-    // File › Save, once the file has been compared: did it ask?
-    let save = |app: &mut VectorcraftApp| {
+    // File › Save, once the file has been compared (on a thread when `on_thread`): did it ask?
+    let save = |app: &mut VectorcraftApp, on_thread: bool| {
         rect(app);
         // The comparison stays pending until the test waits for it.
         app.saves.hold_answers = true;
+        app.saves.held_from_thread = on_thread;
         assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
         io::save::wait_for_checks(app);
         crate::background::wait_all(app);
@@ -633,17 +658,17 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     };
 
     // The unchanged stamp answers without a comparison thread.
-    assert!(!save(&mut app));
+    assert!(!save(&mut app, false));
     assert!(saved(&app));
 
     // Read from the file: the same bytes put back.
     put_back(&path, &std::fs::read(&path).unwrap());
-    assert!(!save(&mut app));
+    assert!(!save(&mut app, true));
     assert!(saved(&app));
 
     // Written by that save: the same bytes put back.
     put_back(&path, &std::fs::read(&path).unwrap());
-    assert!(!save(&mut app));
+    assert!(!save(&mut app, true));
     assert!(saved(&app));
 
     // Other bytes of the same length.
@@ -651,7 +676,7 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     let last = other.last_mut().unwrap();
     *last ^= 0xff;
     put_back(&path, &other);
-    assert!(save(&mut app), "asks whether to replace the file");
+    assert!(save(&mut app, true), "asks whether to replace the file");
     assert_eq!(std::fs::read(&path).unwrap(), other, "nothing is written before the answer");
     let _ = std::fs::remove_dir_all(d);
 }
@@ -678,6 +703,9 @@ fn opened_then_put_back(tag: &str, same: bool) -> (std::path::PathBuf, String, V
     put_back(&path, &other);
     rect(&mut app);
     app.saves.hold_answers = true;
+    // A new stamp at the same length, with the baseline digest taken: the comparison runs on a
+    // thread, which may answer before the save's start returns.
+    app.saves.held_from_thread = true;
     (d, path, app)
 }
 
@@ -747,14 +775,14 @@ fn a_copy_over_the_documents_own_file_is_not_a_change_on_disk() {
     crate::background::wait_all(&mut app);
     assert!(copy.is_ok(), "the copy is written: {copy:?}");
     rect(&mut app);
-    let copy_path = format!("{}/./a.vectorcraft", d.display());
+    let copy_path = d.join(".").join("a.vectorcraft").to_string_lossy().to_string();
     let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
     crate::background::wait_all(&mut app);
     assert!(copy.is_ok(), "the copy is written: {copy:?}");
     // A path through `..`, which path equality does not resolve.
     std::fs::create_dir_all(d.join("sub")).unwrap();
     rect(&mut app);
-    let copy_path = format!("{}/sub/../a.vectorcraft", d.display());
+    let copy_path = d.join("sub").join("..").join("a.vectorcraft").to_string_lossy().to_string();
     let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
     crate::background::wait_all(&mut app);
     let copied = objects(&app);
@@ -914,6 +942,86 @@ fn only_a_comparisons_thread_counts_as_its_wake() {
     assert_eq!(io::save::wake_from(&app, io::save::COMPARE_THREAD), start + 1, "a comparison's thread wake counts");
 }
 
+/// The message of the panic `failed` caught, or an empty string when it did not panic with text.
+fn panic_text(failed: std::thread::Result<()>) -> String {
+    let Err(payload) = failed else { return String::new() };
+    payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|m| (*m).to_string())).unwrap_or_default()
+}
+
+fn held_save_failure(app: &mut VectorcraftApp) -> String {
+    panic_text(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = app.run("file.save", json!({}));
+        io::save::wait_for_checks(app);
+    })))
+}
+
+/// A wait for a comparison's wake that no comparison owes fails at once instead of waiting.
+#[test]
+fn a_wait_for_a_wake_no_comparison_owes_fails_at_once() {
+    let app = app();
+    let start = io::save::wake_from(&app, "test");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| io::save::wait_for_compare_wakes(&app, start + 1)));
+    let text = panic_text(failed);
+    assert!(text.contains("no thread is left to give the rest"), "the wait fails at once: {text:?}");
+}
+
+/// A test that says a save compares its file on a thread, while the file keeps the stamp the app
+/// recorded, fails at the save: the save answers at once, so no comparison's wake would come.
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_when_the_file_kept_its_stamp() {
+    let d = dir("thread-without-change");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    let baseline = io::save::wait_for_contents(&app);
+    rect(&mut app);
+    app.saves.hold_answers = true;
+    app.saves.held_from_thread = true;
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(baseline, Some(()), "the saved file's baseline is recorded");
+    assert!(text.contains("held_from_thread is set"), "the save fails at once: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_when_the_length_changed() {
+    let (d, path, mut app) = opened_then_put_back("compare-length-changed", true);
+    let mut other = std::fs::read(&path).unwrap();
+    other.push(0);
+    put_back(&path, &other);
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "the different length answers without a worker: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_without_a_baseline_digest() {
+    let (d, path, mut app) = opened_then_put_back("compare-no-digest", true);
+    assert_eq!(io::save::record_stamp_only(&mut app, std::path::Path::new(&path)), Some(()));
+    assert_eq!(io::save::wait_for_contents(&app), None, "the watcher now has only the file stamp");
+    put_back(&path, &std::fs::read(&path).unwrap());
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "the missing digest leaves no worker: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_after_an_inline_comparison() {
+    let (d, path, mut app) = opened_then_put_back("compare-inline", true);
+    io::save::use_inline_watch(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.saves.known_now(uid, std::path::Path::new(&path));
+    assert_eq!(io::save::wait_for_contents(&app), Some(()), "the watcher recorded a digest");
+    let mut other = std::fs::read(&path).unwrap();
+    *other.last_mut().unwrap() ^= 0xff;
+    put_back(&path, &other);
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "a synchronous changed answer has no worker wake: {text:?}");
+}
+
 /// A comparison that answers after the document took another file does not ask about the old one.
 #[test]
 fn a_comparison_for_a_file_the_document_no_longer_uses_asks_nothing() {
@@ -965,6 +1073,58 @@ fn a_comparison_waits_while_a_dialog_is_open_over_another_document() {
     assert!(!pending, "no frames are asked for while the save waits for the dialog");
     assert!(unwritten, "nothing is written while the dialog is open");
     assert!(written, "the save finishes once the dialog closes");
+}
+
+/// The opened document of [`opened_then_put_back`] (`same` as there) saved with File › Save while a new document is the
+/// current one and a panel shows in its icon column's flyout, and one whole app frame after the comparison answers.
+/// No pass runs between the save's start and the answer, since a pass would collect the answer. → the folder, the file,
+/// its bytes before the save, the saved document's uid, the app and its frame runner.
+fn saved_under_a_flyout(tag: &str, same: bool) -> (std::path::PathBuf, String, Vec<u8>, u64, VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
+    let (d, path, app) = opened_then_put_back(tag, same);
+    let before = std::fs::read(&path).unwrap();
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    let uid = app.session.active().unwrap().uid;
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    frame(&mut app);
+    crate::opening::tests::assert_only_the_flyout(&app);
+    crate::chrome::show_document(&mut app, 0);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    crate::chrome::show_document(&mut app, 1);
+    io::save::wait_for_answers(&mut app);
+    frame(&mut app);
+    crate::background::wait_all(&mut app);
+    (d, path, before, uid, app, frame)
+}
+
+/// A comparison that answers while a panel shows in its icon column's flyout over another document does not wait for
+/// the flyout to close: the panel asks nothing, so the save goes on, writes the file and leaves the flyout open.
+#[test]
+fn a_comparison_goes_on_while_a_panel_shows_in_its_flyout_over_another_document() {
+    let (d, path, _, uid, mut app, mut frame) = saved_under_a_flyout("compare-under-flyout", true);
+    let saved = objects_in(&path);
+    let checking = io::save::checking(&app, uid);
+    let want = app.session.documents().iter().find(|st| st.uid == uid).map(|st| st.doc.node_count());
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(saved, want, "the save writes the document while the flyout shows");
+    assert!(!checking, "the comparison is used");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    crate::opening::tests::assert_only_the_flyout(&app);
+}
+
+/// A comparison that finds the file changed on disk while a panel shows in its icon column's flyout over another
+/// document asks whether to replace it, over the flyout, and writes nothing before the answer.
+#[test]
+fn a_changed_file_is_asked_about_while_a_panel_shows_in_its_flyout_over_another_document() {
+    let (d, path, before, uid, app, _) = saved_under_a_flyout("changed-under-flyout", false);
+    let asked = app.dialog_has_keys();
+    let checking = io::save::checking(&app, uid);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(asked, "the changed-on-disk question is open");
+    assert!(!checking, "the comparison is used");
+    assert!(unwritten, "nothing is written before the answer");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
 }
 
 /// A context whose first frames have run, so it asks for no more frames of its own.

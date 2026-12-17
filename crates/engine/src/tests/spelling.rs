@@ -14,6 +14,193 @@ fn dictionary_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[test]
+fn dictionary_base64_import_rejects_content_beyond_a_padded_limit() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let mut text = String::from("zqvbase64limit\n");
+    text.push_str(&" ".repeat(usize::try_from(MAX_DICTIONARY_FILE_BYTES).unwrap() - text.len()));
+    let encoded = vectorcraft_format::base64_encode(text.as_bytes());
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "dataBase64": format!(" \n{encoded}\r\n"), "preview": true }));
+    assert_eq!(preview["words"], json!(["zqvbase64limit"]), "a complete encoding at the byte limit remains readable");
+    for oversized in [format!("{encoded}bm90IG9uZSB3b3JkCg=="), vectorcraft_format::base64_encode(format!("{text} ").as_bytes())] {
+        let error = s.execute("text.spelling.importDictionary", &json!({ "dataBase64": oversized })).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+    let error = s.execute("text.spelling.importDictionary", &json!({ "dataBase64": "!!!!" })).unwrap_err();
+    assert!(error.to_string().contains("bad dataBase64"), "{error}");
+    assert_eq!(craft_proof::user_dictionary(), before, "rejected encodings and previews must not save a partial dictionary");
+}
+
+#[test]
+fn dictionary_import_validates_each_source_before_changing_saved_words() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let dir = vectorcraft_testkit::TempDir::new("dictionary-transfer-sources");
+    let path = dir.join("words.txt");
+    std::fs::write(&path, "zqvsourceword\n").unwrap();
+    let from_path = run(&mut s, "text.spelling.importDictionary", json!({ "path": path, "preview": true }));
+    let from_text = run(&mut s, "text.spelling.importDictionary", json!({ "data": "zqvsourceword\n", "preview": true }));
+    assert_eq!(from_path, from_text, "file and inline imports normalize the same complete input");
+    for params in [
+        json!({}),
+        json!({ "data": "word", "path": path }),
+        json!({ "data": null }),
+        json!({ "dataBase64": 3 }),
+        json!({ "path": false }),
+        json!({ "path": dir.join("missing.txt") }),
+        json!({ "data": "word", "preview": "yes" }),
+        json!({ "data": "word\n".repeat(10_001) }),
+        json!({ "data": " ".repeat(usize::try_from(MAX_DICTIONARY_FILE_BYTES).unwrap() + 1) }),
+    ] {
+        assert!(s.execute("text.spelling.importDictionary", &params).is_err(), "refused import: {params}");
+    }
+    for bytes in [vec![0xff], vec![b' '; usize::try_from(MAX_DICTIONARY_FILE_BYTES).unwrap() + 1]] {
+        std::fs::write(&path, bytes).unwrap();
+        assert!(s.execute("text.spelling.importDictionary", &json!({ "path": path })).is_err(), "a file must be readable in full as bounded UTF-8");
+    }
+    assert_eq!(craft_proof::user_dictionary(), before, "source errors and previews leave the saved dictionary untouched");
+}
+
+#[test]
+fn dictionary_transfers_reject_lists_that_cannot_round_trip_within_the_limits() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let words: Vec<String> = (0..10_000).map(|i| format!("zqvbound{i:05}")).collect();
+    let exported = run(&mut s, "text.spelling.exportDictionary", json!({ "words": words }));
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported["data"], "preview": true }));
+    assert_eq!(preview["words"], json!(words), "the maximum word count remains readable without losing entries");
+    let mut too_many = words;
+    too_many.push("zqvboundextra".into());
+    let too_large: Vec<String> = (0..10_000).map(|i| format!("zqv{i:05}{}", "é".repeat(56))).collect();
+    for params in [json!({ "words": too_many }), json!({ "words": too_large }), json!({ "words": null }), json!({ "words": ["not one word"] })] {
+        assert!(s.execute("text.spelling.exportDictionary", &params).is_err(), "invalid or oversized drafts cannot produce a partial export");
+    }
+    assert_eq!(craft_proof::user_dictionary(), before, "validation leaves the saved dictionary unchanged");
+}
+
+#[test]
+fn dictionary_transfers_refuse_overflow_of_the_saved_dictionary() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let words: Vec<String> = (0..10_000)
+        .map(|i| format!("zqvsavedbound{i:05}"))
+        .filter(|word| !before.contains(word))
+        .take(10_000usize.saturating_sub(before.len()))
+        .collect();
+    let extra = (0..).map(|i| format!("zqvsavedextra{i}")).find(|word| !before.contains(word)).unwrap();
+    for word in &words {
+        craft_proof::add_word(word);
+    }
+    let full = craft_proof::user_dictionary();
+    let exported = s.execute("text.spelling.exportDictionary", &json!({}));
+    let imported = s.execute("text.spelling.importDictionary", &json!({ "data": format!("{extra}\n") }));
+    let after_import = craft_proof::user_dictionary();
+    craft_proof::add_word(&extra);
+    let oversized = s.execute("text.spelling.exportDictionary", &json!({}));
+    for word in &words {
+        craft_proof::remove_word(word);
+    }
+    craft_proof::remove_word(&extra);
+    assert_eq!(craft_proof::user_dictionary(), before, "the saved dictionary is restored after the capacity checks");
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported.unwrap()["data"], "preview": true }));
+    assert_eq!(preview["words"], json!(full), "the saved dictionary at capacity exports every word");
+    assert!(imported.unwrap_err().to_string().contains("more than"), "a valid input cannot overflow the saved dictionary");
+    assert_eq!(after_import, full, "a rejected merge leaves every saved word intact");
+    assert!(oversized.unwrap_err().to_string().contains("too many words"), "an oversized saved dictionary cannot produce a partial export");
+}
+
+#[test]
+fn importing_a_dictionary_merges_words_only_after_a_validated_preview() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let words = ["zqvimportold", "zqvimportnew", "zqvimporté"];
+    for word in words {
+        craft_proof::remove_word(word);
+    }
+    run(&mut s, "text.spelling.addWord", json!({ "word": words[0] }));
+    let source = format!("\u{feff}{}\r\n\n{}\n{}\n", words[1].to_uppercase(), words[2], words[1]);
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": source, "preview": true }));
+    assert!(!craft_proof::user_dictionary().contains(&words[1].to_string()), "a preview must not change spelling in other windows");
+    let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": source }));
+    assert_eq!(imported["words"], preview["words"]);
+    let saved = craft_proof::user_dictionary();
+    assert!(saved.contains(&words[0].to_string()), "import keeps the existing word");
+    assert!(saved.contains(&words[1].to_string()) && saved.contains(&words[2].to_string()), "import adds both normalized new words");
+    let again = run(&mut s, "text.spelling.importDictionary", json!({ "data": source }));
+    assert_eq!(again["added"], json!([]), "importing the same words twice does not duplicate them");
+    for word in words {
+        craft_proof::remove_word(word);
+    }
+}
+
+#[test]
+fn a_malformed_late_dictionary_word_keeps_earlier_words_out() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let word = "zqvimportatomic";
+    craft_proof::remove_word(word);
+    let before = craft_proof::user_dictionary();
+    let error = s.execute("text.spelling.importDictionary", &json!({ "data": format!("{word}\nnot one word\n") })).unwrap_err();
+    assert!(error.to_string().contains("valid custom word"));
+    assert_eq!(craft_proof::user_dictionary(), before, "the import must validate every line before adding any");
+}
+
+#[test]
+fn a_dictionary_import_error_names_the_line_in_the_file() {
+    let mut s = Session::new();
+    let error =
+        s.execute("text.spelling.importDictionary", &json!({ "data": "\n\r\nzqvimportline\n \nnot one word\n", "preview": true })).unwrap_err();
+    assert!(error.to_string().contains("line 5 is not one valid custom word"), "blank lines are counted in the line number: {error}");
+    let words: Vec<String> = (0..10_000).map(|i| format!("zqvblankline{i:05}")).collect();
+    let spaced = words.iter().map(|word| format!("\n{word}\n")).collect::<String>();
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": spaced, "preview": true }));
+    assert_eq!(preview["words"], json!(words), "the word limit counts words, not blank lines");
+}
+
+#[test]
+fn exporting_a_dictionary_draft_round_trips_without_saving_it() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let words = ["zqvexportbeta", "zqvexportalpha"];
+    let exported = run(&mut s, "text.spelling.exportDictionary", json!({ "words": [words[0], words[1], words[0]] }));
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported["data"], "preview": true }));
+    let expected = words.into_iter().rev().collect::<Vec<_>>();
+    assert_eq!(preview["words"], json!(expected), "the exported draft is a sorted, deduplicated word list");
+    assert_eq!(craft_proof::user_dictionary(), before, "exporting an unsaved draft must not accept its edits");
+}
+
+#[test]
+fn dictionary_export_refuses_words_that_expand_past_the_readable_length() {
+    let mut s = Session::new();
+    // Lowercasing U+0130 yields i + combining dot. A valid-length input can
+    // therefore normalize to a word a subsequent import must reject.
+    let word = "İ".repeat(craft_proof::MAX_CUSTOM_WORD_CHARS);
+    let error = s.execute("text.spelling.exportDictionary", &json!({ "words": [word] })).unwrap_err();
+    assert!(error.to_string().contains("cannot be read back"), "{error}");
+    assert!(
+        s.execute("text.spelling.importDictionary", &json!({ "data": word, "preview": true })).is_err(),
+        "preview must not offer an unreadable normalized word"
+    );
+}
+
+#[test]
+fn dictionary_export_preserves_a_word_that_begins_with_a_byte_order_mark() {
+    let mut s = Session::new();
+    let word = "\u{feff}example";
+    let exported = run(&mut s, "text.spelling.exportDictionary", json!({ "words": [word] }));
+    let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported["data"], "preview": true }));
+    assert_eq!(imported["words"], json!([word]), "a literal leading mark must not be mistaken for the file's encoding marker");
+    let with_marker = format!("\u{feff}{word}\n");
+    let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": with_marker, "preview": true }));
+    assert_eq!(imported["words"], json!([word]), "only the encoding marker is removed");
+}
+
 /// A session with a new 400 × 400 document.
 fn session() -> Session {
     let mut s = Session::new();
@@ -71,10 +258,9 @@ fn check_goes_through_visible_unlocked_type_in_paint_order_or_the_ids_given() {
     let ids: Vec<u64> = unknown(&mut s, json!({})).iter().map(|w| w.0).collect();
     assert_eq!(ids, [a.0, b.0], "hidden and locked type are left out");
     assert_eq!(unknown(&mut s, json!({"ids": [b.0]})), [(b.0, 7, 12, "wvxzq".to_string())]);
-    assert_eq!(unknown(&mut s, json!({"ids": null})).len(), 2, "null ids is the default");
     let both = [(a.0, 6, 11, "qzxvw".to_string()), (b.0, 7, 12, "wvxzq".to_string())];
     assert_eq!(unknown(&mut s, json!({"ids": [b.0, a.0]})), both, "given ids are listed in paint order too");
-    for ids in [json!(b.0), json!("all"), json!({"id": b.0}), json!([-1]), json!(["x"]), json!([999_999])] {
+    for ids in [json!(b.0), json!("all"), json!({"id": b.0}), json!([-1]), json!(["x"]), json!([999_999]), json!(null)] {
         assert!(s.execute("text.spelling.check", &json!({"ids": ids})).is_err(), "malformed ids {ids} is refused");
     }
 }
