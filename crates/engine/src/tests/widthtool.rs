@@ -733,4 +733,43 @@ fn width_tool_select_on_commit_tracks_surviving_width_preview() {
     s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 220.0), v).unwrap();
     assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
     assert!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.is_some());
+
+    // 3. After an external preview replacement disarms `select_on_commit`, resuming the Width drag
+    //    (both normal width drag and closed-path start-handle drag) re-arms and selects the owner.
+    for realtime in [true, false] {
+        let (mut s, a, _) = circle();
+        s.prefs.real_time_drawing = realtime;
+        let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.select_tool("width", v).unwrap();
+
+        s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 215.0), v).unwrap();
+        s.begin_interaction("Stroke").unwrap();
+        s.preview("stroke.set", &json!({"weight": 30})).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 225.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 225.0), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![b], "realtime={realtime}: resumed width drag selects `b`");
+        assert!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.is_some());
+
+        let (mut s, closed_id, (ux, uy)) = circle();
+        s.prefs.real_time_drawing = realtime;
+        s.execute("stroke.set", &json!({"ids": [closed_id.0], "profile": "lens"})).unwrap();
+        let other = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        s.select_tool("width", v).unwrap();
+        let start = s.doc().unwrap().doc.node(closed_id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+        s.pointer(&PointerEvent::new(PointerKind::Move, start.x, start.y), v).unwrap();
+        let hx = start.x + 14.0 * ux;
+        let hy = start.y + 14.0 * uy;
+        s.pointer(&PointerEvent::new(PointerKind::Down, hx, hy), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0 - 100.0 * uy, 200.0 + 100.0 * ux), v).unwrap();
+        s.begin_interaction("Stroke").unwrap();
+        s.preview("stroke.set", &json!({"weight": 30})).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0 - 100.0 * ux, 200.0 - 100.0 * uy), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 200.0 - 100.0 * ux, 200.0 - 100.0 * uy), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![closed_id], "realtime={realtime}: resumed start-handle drag selects `closed_id`");
+        assert!(s.doc().unwrap().doc.node(closed_id).unwrap().appearance.stroke().unwrap().profile_start_norm() > 0.0);
+    }
 }

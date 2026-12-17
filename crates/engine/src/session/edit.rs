@@ -1549,9 +1549,7 @@ impl Session {
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
             it.clear_preview_commands();
-            if !preserve_select_on_commit {
-                it.select_on_commit = None;
-            } else if r.is_err()
+            if (!preserve_select_on_commit || r.is_err())
                 && let Some((_, armed)) = &mut it.select_on_commit
             {
                 *armed = false;
