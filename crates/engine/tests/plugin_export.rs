@@ -129,10 +129,15 @@ fn the_exporter_is_given_the_native_file_s_json() {
     let mut saved_json: Value = serde_json::from_slice(vectorcraft_format::json_part(&saved)).unwrap();
     assert!(saved_json.get("pdf").is_some(), "a default application save carries a PDF");
     assert_eq!(saved_json["pdfCompatible"], true);
-    assert!(doc.get("pdf").is_none() && doc.get("pdfCompatible").is_none(), "the plug-in input omits optional save members");
+    assert!(saved_json.get("preview").is_some(), "a default application save carries a preview");
+    assert!(
+        doc.get("pdf").is_none() && doc.get("pdfCompatible").is_none() && doc.get("preview").is_none(),
+        "the plug-in input omits optional save members"
+    );
     let saved_members = saved_json.as_object_mut().unwrap();
     saved_members.remove("pdf");
     saved_members.remove("pdfCompatible");
+    saved_members.remove("preview");
     assert_eq!(doc, saved_json, "the native document JSON without optional save members");
     assert!(!given.contains(&b'\n'), "without indentation");
     assert_eq!((&doc["format"], &doc["version"]), (&json!("vectorcraft"), &json!(vectorcraft_format::VERSION)));

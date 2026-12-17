@@ -37,6 +37,8 @@ pub struct Loaded {
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
+    /// The native source carries a preview.
+    pub native_has_preview: bool,
     /// The SVG root declares a physical size beside its native editing data.
     pub svg_physical_size: bool,
     /// A native EPS was explicitly saved with an editing copy for other applications.
@@ -521,6 +523,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut editor_copy = false;
     let mut text_as = opts.text_as;
     let mut native_pdf_compatible = None;
+    let mut native_has_preview = false;
     let mut svg_physical_size = false;
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
@@ -542,6 +545,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let (mut d, info, mut warnings) = decode_native_file(bytes)?;
             warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d));
             native_pdf_compatible = Some(info.pdf_compatible);
+            native_has_preview = info.has_preview;
             converted = info.is_old() || super::extension(name) == vectorcraft_format::LEGACY_EXTENSION;
             (d, warnings, false)
         }
@@ -821,6 +825,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         editor_copy,
         text_as,
         native_pdf_compatible,
+        native_has_preview,
         svg_physical_size,
         native_editable_eps,
     })
@@ -973,6 +978,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
     })
@@ -1194,6 +1200,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
     })
@@ -1251,6 +1258,7 @@ fn open_loaded(
         restored,
         converted,
         native_pdf_compatible,
+        native_has_preview,
         svg_physical_size,
         native_editable_eps,
         editing_data,
@@ -1303,6 +1311,9 @@ fn open_loaded(
     }
     if let Some(pdf) = native_pdf_compatible {
         st.save_options.insert("pdfCompatible".into(), json!(pdf));
+    }
+    if native_has_preview {
+        st.save_options.insert("preview".into(), json!(true));
     }
     if matches!(format.id, "svg" | "svgz") {
         st.svg_open_sizing = opts.svg_sizing;
