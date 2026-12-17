@@ -1389,6 +1389,11 @@ fn type_whose_stroke_trims_inner_lobes_stays_outlines() {
     let (trimmed, kept) = (with_trim_inner_lobes(true, || ops(&d)), with_trim_inner_lobes(false, || ops(&d)));
     assert!(!trimmed.contains("2 Tr") && trimmed.contains("3 Tr"), "a trimmed stroke stays outlines with invisible text");
     assert!(kept.contains("2 Tr"), "the same type without trimming is written as text");
+    // Lobes are found on the page: the same stroke on type set 100 times smaller and scaled up
+    // 100 times stays outlines too.
+    let scaled = fill_under_stroke(vec![unpainted("e", 0.12)], 0.12, 100.0, 4.0);
+    let trimmed = with_trim_inner_lobes(true, || ops(&scaled));
+    assert!(!trimmed.contains("2 Tr") && trimmed.contains("3 Tr"), "a trimmed stroke on scaled type stays outlines");
 }
 
 /// A stroke whose width in text space passes the writer's coordinate limit is not written as text:

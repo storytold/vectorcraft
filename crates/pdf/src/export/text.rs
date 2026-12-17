@@ -633,9 +633,9 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
         && layout.glyphs.iter().all(|g| g.bend.is_none() && g.image.is_none() && g.colour.is_none() && !g.off_path && even(g.xf));
     let eligible = fill_ok && stroke_ok && runs_ok && glyphs_ok && n.appearance.effects.is_empty() && even(t.xf) && in_range(&[width]);
     // With Trim Inner Stroke Lobes on, a stroke whose outline leaves out a glyph's inner lobe is
-    // drawn as that trimmed outline, which text can't paint.
-    let along = StrokeLayer { width, ..st.clone() };
-    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along(&g.outline, &along));
+    // drawn as that trimmed outline, which text can't paint. Lobes are found on the page, where
+    // the outline route strokes the type.
+    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along(&(t.xf * g.outline.clone()), st));
     (eligible && untrimmed() && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
 }
 
