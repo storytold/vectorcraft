@@ -586,15 +586,28 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             };
             text_as = opts.text_as;
             // Restore the preserved document when opening all pages at their original size.
-            let editing = (opts.pages.is_none() && opts.native && !opts.explicit_crop_box)
-                .then(|| opened.as_ref().ok().and_then(|o| o.editing()))
-                .flatten()
-                .map(|e| (e.intact, move || Some(e.data)));
+            let restore_native = opts.pages.is_none() && opts.native && !opts.explicit_crop_box;
+            let native = restore_native.then(|| opened.as_ref().ok().and_then(|o| o.editing())).flatten();
+            let fallback_to_pages =
+                format.id == "pdf" && restore_native && (native.is_some() || opened.as_ref().is_ok_and(vectorcraft_pdf::Opened::has_editing_file));
+            let editing = native
+                .map(|e| (e.intact, Some(e.data)))
+                .or_else(|| fallback_to_pages.then_some((true, None)))
+                .map(|(intact, data)| (intact, move || data));
             let imported = || match &opened {
                 Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
                 Err(e) => Err(err(e)),
             };
             let mut read = restore_or_import(editing, || {
+                // If native restoration failed, its companion editing copy describes the
+                // same saved artwork. Use the PDF page content for this fallback.
+                let fallback;
+                let (opts, recovery_opts) = if fallback_to_pages {
+                    fallback = LoadOptions { editing_data: false, ..opts.clone() };
+                    (&fallback, &fallback)
+                } else {
+                    (opts, recovery_opts)
+                };
                 // The widths the PDF part gives the characters of its fonts, which tell installed
                 // copies of a font apart: read once, when the editing copy is.
                 let page_widths = std::cell::OnceCell::new();
