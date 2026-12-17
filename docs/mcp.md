@@ -10244,7 +10244,9 @@ and `sunflower`. They use `angle` for rotation and `pathOptions` for copy size, 
 rotation, and spacing. The `radialOptions` object accepts partial updates.
 
 - `innerRadius` and `gap` are in points. With `pathOptions.fixedSegmentGap` off, the gap between
-  rings or turns also includes the copy height.
+  rings or turns also includes the copy height. `innerRadius` accepts 0 to 1,000,000 points. The
+  outer radius is half the diagonal of the boundary's bounds, measured in the Repeater's axes after
+  `angle` turns them; an `innerRadius` at or past it gives a layout with no copies.
 - Concentric rings accept `fixedRings` (zero means automatic), `ringShift` in degrees per ring,
   and `insertCenter` for a copy at a zero inner radius.
 - Spirals accept `decay` from −4 to 4 and `clockwise`. Offset Spiral also accepts a circle,

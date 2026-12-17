@@ -918,33 +918,29 @@ fn guide_instances(
         }
         Some(Some(RepeatInstance { transform, color }))
     };
-    let mut visit = |place, work: &mut LayoutWork<'_>| {
+    let visit = |place, work: &mut LayoutWork<'_>| {
         result.extend(instance(place, work)?);
         Some(result.len() < MAX_REPEATER_CELLS)
     };
     if grid.geometry == RepeaterGeometry::Sunflower {
+        // The selection keeps the copies it tested, so no candidate is measured twice.
         let mut exhausted = false;
-        let places = grid.radial_options.sunflower_placements(bounds, p, source.height(), |place| {
+        let mut kept = grid.radial_options.sunflower_select(bounds, p, source.height(), |place| {
             if exhausted {
-                return false;
+                return None;
             }
-            match instance(place, &mut work) {
-                Some(candidate) => candidate.is_some(),
-                None => {
-                    exhausted = true;
-                    false
-                }
-            }
+            instance(place, &mut work).unwrap_or_else(|| {
+                exhausted = true;
+                None
+            })
         });
         if exhausted {
             return None;
         }
-        for place in places {
-            if !visit(place, &mut work)? {
-                break;
-            }
-        }
-    } else if grid.geometry.is_radial() {
+        kept.truncate(MAX_REPEATER_CELLS);
+        return Some(kept);
+    }
+    if grid.geometry.is_radial() {
         grid.radial_options.visit(grid.geometry, bounds, p, source.height(), &mut work, visit)?;
     } else {
         let guide = local_to_guide * local.clone();
@@ -1245,10 +1241,12 @@ mod tests {
         let mut boundary = square(Rect::new(edge, -2.0, 1000.0, 2.0));
         boundary.extend(square(Rect::new(-1000.0, 1.0, -999.0, 2.0)));
         let mut grid = RepeaterGrid { geometry: RepeaterGeometry::SwirlingLines, clipped: false, ..RepeaterGrid::for_source(source) };
-        grid.path_options.spacing = 0.009;
+        // Each rejected candidate's boundary probes are charged to the layout's work allowance, so
+        // the prefix is kept within it; radial_layout's tests cover a prefix past the drawing cap.
+        grid.path_options.spacing = 0.25;
         grid.radial_options.arms = 1;
         grid.radial_options.twirl = 0.0;
-        assert!((edge - source.width() / 2.0) / grid.path_options.spacing > MAX_REPEATER_CELLS as f64);
+        assert!((edge - source.width() / 2.0) / grid.path_options.spacing > 3_000.0);
 
         let whole = checked_repeater_transforms(&grid, source, &boundary, FillRule::NonZero).unwrap();
         grid.clipped = true;

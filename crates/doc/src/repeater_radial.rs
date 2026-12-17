@@ -37,13 +37,16 @@ pub struct RadialExtent {
 
 impl RadialExtent {
     fn is_valid(self) -> bool {
+        self.is_finite() && self.inner >= 0.0 && self.outer > self.inner
+    }
+
+    /// Every number is finite, whether or not the radii leave any span between them.
+    fn is_finite(self) -> bool {
         self.center.x.is_finite()
             && self.center.y.is_finite()
             && self.inner.is_finite()
             && self.outer.is_finite()
             && self.rotation.is_finite()
-            && self.inner >= 0.0
-            && self.outer > self.inner
             && (self.center.x.abs().max(self.center.y.abs()) + self.outer).is_finite()
     }
 
@@ -258,7 +261,9 @@ pub(crate) fn checked_polygonal_guide(extent: RadialExtent, spec: PolygonalSpec,
             extent.at(radius, angle)
         })
         .collect();
-    let bend = spec.bending.clamp(-1.0, 1.0) * 0.5;
+    // A reversed spiral walks each side the other way, so its bend changes sign to keep the
+    // curve on the same side of the guide.
+    let bend = spec.bending.clamp(-1.0, 1.0) * if spec.spiral.reversed { -0.5 } else { 0.5 };
     let mut path = BezPath::new();
     path.move_to(points[0]);
     for (edge, pair) in points.windows(2).enumerate() {
@@ -281,7 +286,8 @@ pub(crate) fn checked_polygonal_guide(extent: RadialExtent, spec: PolygonalSpec,
 }
 
 /// Draw equally spaced arms, curving through `twirl` radians as they move away from the center.
-/// Returns `None` if the geometry is invalid or the arms exceed the guide budget.
+/// Returns no arms when the inner radius is at or past the outer one, and `None` if a number is not
+/// finite, the inner radius is negative or the arms exceed the guide budget.
 pub fn swirling_guides(extent: RadialExtent, arms: usize, twirl: f64, stretch: f64) -> Option<Vec<BezPath>> {
     let mut work = MAX_GUIDE_POINTS;
     let mut guides = Vec::new();
@@ -300,8 +306,12 @@ pub(crate) fn visit_swirling_guides<W: GuideWork>(
     work: &mut W,
     mut visit: impl FnMut(BezPath, &mut W) -> Option<bool>,
 ) -> Option<()> {
-    if !extent.is_valid() || !twirl.is_finite() || !stretch.is_finite() {
+    if !extent.is_finite() || extent.inner < 0.0 || !twirl.is_finite() || !stretch.is_finite() {
         return None;
+    }
+    // An inner radius at or past the outer one leaves no span for an arm.
+    if !extent.is_valid() {
+        return Some(());
     }
     let steps = guide_steps(twirl.abs() / TAU * STEPS_PER_TURN as f64, 16)?;
     for arm in 0..arms {
@@ -549,6 +559,38 @@ mod tests {
         assert!(forward[4].distance(Point::new(0.0, EXTENT.outer)) < 1e-9);
         let reversed = line_points(polygonal_guide(EXTENT, PolygonalSpec { spiral: SpiralSpec { reversed: true, ..spiral }, ..spec }).unwrap());
         assert!(reversed.iter().eq(forward.iter().rev()));
+    }
+
+    #[test]
+    fn a_reversed_polygonal_spiral_walks_the_same_curved_sides_backward() {
+        for corner in [0.0, 0.2] {
+            let spec = |reversed| PolygonalSpec { spiral: SpiralSpec { reversed, ..SPIRAL }, sides: 5, bending: 0.25, spinning: 0.0, corner };
+            let forward = polygonal_guide(EXTENT, spec(false)).unwrap();
+            let backward = polygonal_guide(EXTENT, spec(true)).unwrap();
+            let expected: Vec<_> = forward.segments().map(|segment| segment.reverse()).collect();
+            let found: Vec<_> = backward.segments().collect();
+            assert_eq!(found.len(), expected.len());
+            for (at, (found, expected)) in found.iter().zip(expected.iter().rev()).enumerate() {
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let gap = found.eval(t).distance(expected.eval(t));
+                    assert!(gap < 1e-9, "corner {corner}: segment {at} is {gap} pt off the forward guide at t = {t}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swirling_lines_with_no_radial_span_draw_no_arms() {
+        // An inner radius past the outer one is a valid setting that leaves nothing to draw.
+        let past = RadialExtent { inner: 15.0, outer: 10.0_f64.hypot(10.0), ..EXTENT };
+        assert_eq!(swirling_guides(past, 4, TAU, 0.0).map(|arms| arms.len()), Some(0));
+        let touching = RadialExtent { inner: EXTENT.outer, ..EXTENT };
+        assert_eq!(swirling_guides(touching, 4, TAU, 0.0).map(|arms| arms.len()), Some(0));
+        // A negative inner radius or a number that is not finite is still refused.
+        assert!(swirling_guides(RadialExtent { inner: -1.0, ..EXTENT }, 4, TAU, 0.0).is_none());
+        assert!(swirling_guides(RadialExtent { inner: f64::NAN, ..EXTENT }, 4, TAU, 0.0).is_none());
+        assert!(swirling_guides(RadialExtent { outer: f64::INFINITY, ..EXTENT }, 4, TAU, 0.0).is_none());
+        assert!(swirling_guides(EXTENT, 4, f64::NAN, 0.0).is_none());
     }
 
     #[test]

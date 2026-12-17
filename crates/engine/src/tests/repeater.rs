@@ -467,6 +467,21 @@ fn radial_geometries_generate_live_nondegenerate_layouts() {
 }
 
 #[test]
+fn an_inner_radius_past_the_boundary_leaves_each_radial_layout_empty() {
+    let mut s = session();
+    shapes(&mut s);
+    // The 100 point boundary's bounds reach about 70.7 points from their center.
+    let r = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
+    for geometry in ["concentric", "spiral", "offsetSpiral", "polygonalSpiral", "swirlingLines", "sunflower"] {
+        s.execute("object.repeater.options", &json!({"geometry": geometry, "radialOptions": {"innerRadius": 75}})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(r).unwrap().kind else { panic!("a Repeat") };
+        assert_eq!(spec.transforms(Some(d)).len(), 0, "{geometry} places no copy");
+        assert_eq!(info(&mut s)["copies"], json!(0));
+    }
+}
+
+#[test]
 fn release_gives_back_the_shapes_and_the_boundary() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);
