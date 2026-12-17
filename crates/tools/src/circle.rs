@@ -701,11 +701,12 @@ impl Tool for CircleTool {
                     None => {
                         let mut at = self.snap.press(cx, ev.pos, &[], None);
                         // From Center uses the first point as a center, not a point on the outline.
-                        if self.options.tangent_to_start_path && !self.options.from_center {
-                            if let Some((point, normal)) = start_path_normal(cx, at) {
-                                at = point;
-                                self.start_normal = Some(normal);
-                            }
+                        if self.options.tangent_to_start_path
+                            && !self.options.from_center
+                            && let Some((point, normal)) = start_path_normal(cx, at)
+                        {
+                            at = point;
+                            self.start_normal = Some(normal);
                         }
                         self.first = Some(at);
                         self.centered = self.options.from_center;
