@@ -6218,7 +6218,7 @@ arrowhead	Feather	இறகு
 	Zoom with Mouse Wheel	மவுஸ் சக்கரத்துடன் பெரிதாக்கு
 @id	file.close	கோப்பை மூடு
 @id	language.name	தமிழ்
-@id	pathfinder.add	.சேர்
+@id	pathfinder.add	சேர்
 @msg	“{_1}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	“{_1}” அதிக இயக்க ஒதுக்கீட்டைக் கேட்கிறது (ஒவ்வொரு இயக்கத்துக்கும் அதிகபட்சம் {minutes} நிமிடங்களும் வழக்கத்தைவிட {times} மடங்கு அறிவுறுத்தல்களும்): ஒருவர் அதை கணினிச் செயலியில் அங்கீகரிக்க வேண்டும், அல்லது --allow-plugin-grants உடன் தொடங்கிய அமர்வில் `allowHeavy: true` என அனுப்பவும்
 @msg	"{0}" is not a colour: write it as #rrggbb	"{0}" ஒரு நிறம் அல்ல: இதை #rrggbb வடிவில் எழுதவும்
 @msg	needs approval: it asks for {0}, which the user grants when installing it on its own	ஒப்புதல் தேவை: இது {0} ஐக் கேட்கிறது; பயனர் இதைத் தனியாக நிறுவும்போது அதற்கு அனுமதி வழங்குவார்
