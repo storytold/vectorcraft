@@ -113,6 +113,7 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
 }
 
 /// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
+/// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
         if let Value::Object(m) = p {
@@ -121,6 +122,12 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
                 return;
             }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            if id == "select.all"
+                && let Some(editing) = m.get_mut("editing")
+                && !editing.is_null()
+            {
+                *editing = Value::Bool(true);
+            }
         }
     };
     strip(id, p);
