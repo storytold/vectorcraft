@@ -620,7 +620,7 @@ mod tests {
                 let want = defaults_of(&e.key, p);
                 let got = km.default_bindings(&command_in(&e.key, &snapshot.effects));
                 assert_eq!(got, want, "{p:?} {}", e.key);
-                assert!(want.iter().all(|b| !km.is_reserved(&b.trigger.chord)), "{p:?} {}: a default on a reserved chord", e.key);
+                assert!(want.iter().all(|b| !km.reserves(&b.trigger)), "{p:?} {}: a default on a reserved chord", e.key);
             }
             let clear = km.default_bindings(&command_of("edit.clear"));
             assert!(clear.contains(&vc_binding("Backspace").unwrap()), "{p:?}: Clear has Backspace");

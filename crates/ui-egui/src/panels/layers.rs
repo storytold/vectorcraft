@@ -55,8 +55,9 @@ use std::sync::Arc;
 
 use craft::layers::ui::filter::{FilterBy, LayerFilter};
 use craft::layers::ui::options::LayersSettings;
-use craft::layers::ui::panel::{Groups, LayerRowLook, LayersPanel};
+use craft::layers::ui::panel::{Groups, LayerRowLook, LayersFooter, LayersPanel};
 use craft::layers::ui::thumbs::ThumbContents;
+use craft::layers::ui::tree::LayerRowKey;
 use craft::ui::contract::{Bind, PlainData, Tracked};
 use craft::ui::list::{ThumbPoints, ThumbSize};
 use egui::{Color32, Ui};
@@ -264,16 +265,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .blend_rows(false)
         .deletable(true)
         .takes_drop::<cells::ArtDrag>(cells::accepts_art(&tree))
-        .trailing(|id, info| cells::build(&tree, id, info), |id, shown| cells::output(&mut picks, &mut target_click, &mut art_click, id, shown))
+        .trailing(
+            |row, info| match row {
+                LayerRowKey::Layer(id) => Some(cells::build(&tree, id, info)),
+                _ => None,
+            },
+            |row, shown| cells::output(&mut picks, &mut target_click, &mut art_click, row.layer(), shown),
+        )
         .row_menu(|target| controls::row_menu(&tree, target))
-        .footer(|ui| controls::footer(&tree, ui, &mut footer))
+        .footer(LayersFooter::Host(Box::new(|ui| controls::footer(&tree, ui, &mut footer))))
         // Revert keeps the UID but replaces the drawing that the row edits belonged to.
         .document((uid, st.reverts));
     if let Some(id) = reveal {
         panel = panel.reveal(RowId::Node(id), Groups::Open);
     }
     if let Some(row) = rename {
-        panel = panel.start_rename(row);
+        panel = panel.start_rename(LayerRowKey::Layer(row));
     }
     let output = panel.show(ui);
     // A Shift-click starts at the last circle clicked in this document, else at the targeted row.

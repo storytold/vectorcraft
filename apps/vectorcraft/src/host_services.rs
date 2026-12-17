@@ -535,10 +535,9 @@ fn canvas_paste_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap:
     let platform = Platform::Windows;
     matches!(event, egui::Event::Key { pressed: true, .. })
         && KeyInput::from_egui(event, platform).is_some_and(|input| {
-            bindings.iter().any(|binding| {
-                let chord = &binding.trigger.chord;
-                layout.matches(chord, &input, platform)
-                    || (input.mods.shift && chord.mods.shift && layout.matches(chord, &input.with_shift_needed(false), platform))
+            bindings.iter().filter_map(|binding| binding.trigger.chord()).any(|chord| {
+                layout.matches(&chord, &input, platform)
+                    || (input.mods.shift && chord.mods.shift && layout.matches(&chord, &input.with_shift_needed(false), platform))
             })
         })
 }

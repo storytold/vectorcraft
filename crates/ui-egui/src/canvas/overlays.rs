@@ -474,7 +474,7 @@ fn line_shapes(path: &BezPath, color: [u8; 3], look: LineLook, key: &LinesKey) -
                 if left > 0.0 {
                     shapes.push(egui::Shape::line(run_start(&points, left), egui::Stroke::new(key.dashed_width, color)));
                 }
-                shapes.extend(craft::ui::primitives::dashed(&points, pattern, key.dashed_width, color));
+                shapes.extend(craft::ui::primitives::dashed(&points, pattern, key.dashed_width, color, key.view.rect));
             }
         }
     }

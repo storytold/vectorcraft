@@ -662,7 +662,7 @@ impl LayerTree for LayerRows {
         matches!(id, RowId::Node(id) if self.open.contains(*id))
     }
 
-    fn effects_open(&self, _: &RowId) -> bool {
+    fn sub_rows_open(&self, _: &RowId, _: SubRowGroup) -> bool {
         false
     }
 
