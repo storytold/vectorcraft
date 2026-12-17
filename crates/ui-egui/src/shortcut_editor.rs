@@ -5,16 +5,19 @@
 //! [`crate::keymap::stored`]), over the built-in sets [`BUILTINS`]. The set in use reaches the key
 //! stage as `VectorcraftApp::shortcut_overrides`, from which the runtime builds the window's keymap.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use craft::host::{Host, PickRequest, Picked};
+use craft::i18n::WordSet as _;
 use craft::keymap::{
     AssignError, Binding, CommandDef, CommandKind, ConflictKind, ForeignSet, ImportOptions, Keymap, Overrides, Policy, PressKind, Profiles, Trigger,
 };
-use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutsDialog, summary};
+use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutWords, ShortcutsDialog, summary};
 use craft::ui::contract::CommandSet as _;
 use craft::ui::runtime::commands;
+use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 use serde_json::{Value, json};
 
 use crate::file_asks::{self, Owner};
@@ -291,6 +294,14 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
             shows_key: false,
             english: None,
         }));
+        v.extend((10..=100).step_by(10).map(|percent| Entry {
+            key: craft::keymap::CommandRef::with_params("transparency.set", json!({"opacity": percent})).key(),
+            label: format!("Set Opacity to {percent}%"),
+            group: "Object › Opacity".into(),
+            is_tool: false,
+            shows_key: false,
+            english: None,
+        }));
         // Each effect of the Effect menu comes next, by its own key (#3296): see [`snapshot`].
         let mut tail = vec![];
         for (id, label, sc, params) in menus::UI_COMMANDS {
@@ -438,13 +449,34 @@ fn build_filter_items() -> Vec<FilterItem> {
     out
 }
 
+/// Display a fixed opacity preset using one translatable pattern for all percentages.
+pub(crate) fn opacity_preset_label(key: &str) -> Option<String> {
+    key.strip_prefix("transparency.set ")?;
+    let command = craft::keymap::CommandRef::parse_key(key)?;
+    let percent = command.params.get("opacity")?.as_u64()?;
+    Some(crate::i18n::fmt(opacity_preset_pattern(), &[("percent", &percent.to_string())]))
+}
+
+fn opacity_preset_pattern() -> &'static str {
+    #[cfg(test)]
+    if let Some((language, pattern)) = tests::OPACITY_PATTERN.get()
+        && crate::i18n::current() == language
+    {
+        return pattern;
+    }
+    tl!("Set Opacity to {percent}%")
+}
+
 /// Entry `e`'s label in the UI language. A plug-in's own name and its commands' labels, already in
 /// the UI language from the plug-in's translations, are not translated again.
-pub(crate) fn shown_label(e: &Entry) -> &str {
+fn shown_label(e: &Entry) -> Cow<'_, str> {
+    if let Some(label) = opacity_preset_label(&e.key) {
+        return Cow::Owned(label);
+    }
     let plugin = e.key.starts_with("plugin:")
         || vectorcraft_engine::cmd::plugin::is_command_id(&e.key)
         || e.key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some();
-    if plugin { &e.label } else { tl!(&e.label) }
+    Cow::Borrowed(if plugin { &e.label } else { tl!(&e.label) })
 }
 
 /// A menu path in the UI language, one segment at a time; a plug-in's name after Object › Plug-ins
@@ -456,7 +488,7 @@ pub(crate) fn shown_group(group: &str) -> String {
 /// How Keyboard Shortcuts names entry `e`: a tool by its label, the others after their menu, and
 /// an entry that [`Entry::shows_key`] with its key after the name.
 pub(crate) fn shown_name(e: &Entry) -> String {
-    name_of(e, &shown_group(&e.group), shown_label(e))
+    name_of(e, &shown_group(&e.group), &shown_label(e))
 }
 
 /// [`shown_name`] in English, for a status or error message, which is translated when shown; a
@@ -565,6 +597,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.perspectiveUserPreset2.", "View › Perspective Grid › Two Point Perspective"),
     ("ui.perspectiveUserPreset3.", "View › Perspective Grid › Three Point Perspective"),
     ("ui.placementOptionsDialog", "Window › Links"),
+    ("ui.quickActions.", "Window › Properties"),
     ("ui.rasterEffectsSettingsDialog", "Effect"),
     ("ui.recolorRedo", "Edit › Edit Colors › Recolor Artwork"),
     ("ui.recolorUndo", "Edit › Edit Colors › Recolor Artwork"),
@@ -580,6 +613,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.spotColors", "Window › Swatches"),
     ("ui.symbolOptions", "Window › Symbols"),
     ("ui.tateChuYokoSettings", "Window › Character"),
+    ("ui.transform.", "Window › Transform"),
     ("ui.warichuSettings", "Window › Character"),
 ];
 
@@ -1032,6 +1066,7 @@ pub fn import_json(v: &Value) -> Result<(String, Overrides), String> {
         }
     }
     let mut out = stored::from_value(Value::Object(o.clone()));
+    // A hold on Zoom In expands its old defaults, without the shifted alias the set never had.
     stored::add_holds(&mut out, &v["holds"]);
     Ok((v.get("set").and_then(Value::as_str).map_or(CUSTOM, set_name).to_string(), out))
 }
@@ -1144,7 +1179,7 @@ pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
         let (top, rest) = group.split_once(" › ").unwrap_or((group.as_str(), ""));
         let top = if top.is_empty() { tl!(MENU_COMMANDS) } else { top };
         let label = shown_label(e);
-        let inner = if rest.is_empty() { label.to_string() } else { format!("{rest} › {label}") };
+        let inner = if rest.is_empty() { label.into_owned() } else { format!("{rest} › {label}") };
         let name = if e.shows_key { format!("{inner} ({})", e.key) } else { inner };
         match menus.iter_mut().find(|s| s.title == top) {
             Some(s) => s.rows.push(Row { name, shortcut }),
@@ -1246,7 +1281,11 @@ fn options() -> Options {
     Options::default().with(|o| {
         o.area_tabs = true;
         o.own_areas = true;
-        o.areas = vec![Area::new("tools", "Tools", is_app_tool), Area::new("menu", MENU_COMMANDS, |def| !is_tool(def))];
+        o.areas = vec![
+            Area::new("tools", "Tools", is_app_tool),
+            // VectorCraft has no painting-tool opacity commands. Leave their saved bindings in the set.
+            Area::new("menu", MENU_COMMANDS, |def| !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_")),
+        ];
         o.summary = false;
         o.accept = Some(Box::new(accept));
         o.import_formats = vec![Format::new("kys", "Shortcut set", &["kys"]), Format::new("json", "VectorCraft shortcut set", &["json"])];
@@ -1286,6 +1325,31 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     };
     let options = options();
     let sets = &mut app.ui.shortcut_sets;
+    // A set selected here is used directly (`Profiles::active_overrides`), not through `use_active_set`: pin its
+    // Zoom In once when the set is shown or selected, and say when the set is too full to take the entry.
+    let active = sets.active_name(&BUILTINS).to_string();
+    if app.shortcuts_pinned.as_deref() != Some(active.as_str()) {
+        let mut pinned = sets.active_overrides(&BUILTINS).clone();
+        match pin_zoom(&mut pinned, &snapshot()) {
+            stored::ZoomPin::Added => {
+                let live = pinned.clone();
+                match sets.store(pinned, &BUILTINS, CUSTOM) {
+                    // The picker loaded the unpinned set into the dialog's keymap: both it and the key stage take the
+                    // migrated bindings now, so OK cannot store the old ones back.
+                    Ok(_) => {
+                        keymap.set_overrides(live.clone());
+                        app.shortcut_overrides = Arc::new(live);
+                    }
+                    Err(e) => state.show_error(e.to_string()),
+                }
+            }
+            stored::ZoomPin::Full => state.show_error(crate::i18n::msg(
+                "the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command",
+            )),
+            stored::ZoomPin::Nothing => {}
+        }
+        app.shortcuts_pinned = Some(active);
+    }
     if let Some((set, import)) = pending_review.take() {
         *reviewed = Some(set.clone());
         dialog(keymap, sets, hold, &options).review_import(ui, state, set, import);
@@ -1295,7 +1359,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     {
         state.show_error(e.to_string());
     }
-    let outcome = dialog(keymap, sets, hold, &options).show(ui, state).outcome;
+    let words = ShortcutWords::word("keyboardShortcuts.holdExplanation").map(|word| {
+        WordsOverride::Overlay(WordRows::new().row(word, tl!(
+            "Tap a key to run its usual shortcut. Hold it past the delay to run its Hold assignment once. For example, assign Hold V to Direct Selection and tap V for Selection. Hold assignments take priority over temporary tool shortcuts in Preferences › General."
+        )))
+    });
+    let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
     // An edit, and the OK after it, hand the dialog's keymap to the key stage.
     let edited = matches!(outcome, Some(Outcome::Ok | Outcome::Changed)).then(|| Arc::new(keymap.overrides().clone()));
     let setting = hold.clone();
@@ -1457,11 +1526,35 @@ fn keep(app: &mut VectorcraftApp, keymap: &Keymap) -> Result<(), String> {
     Ok(())
 }
 
+/// Pins Zoom In's primary shortcut in `overrides` with the app's command scopes: a command competes only at
+/// application scope, or as a dynamic menu row (a script, a workspace, a proof setup) that carries params. A panel,
+/// context or dialog command (Keyboard Shortcuts' Rename) does not.
+fn pin_zoom(overrides: &mut Overrides, snapshot: &Snapshot) -> stored::ZoomPin {
+    let p = crate::keymap::platform();
+    let defs = crate::keymap::catalog_defs(p, snapshot);
+    let is_app = |key: &str| {
+        let Some(command) = craft::keymap::CommandRef::parse_key(key) else { return false };
+        if matches!(command.id.split('.').next(), Some("typeEditor" | "canvasView" | "shortcutSets")) {
+            return false;
+        }
+        command.key() != command.id || defs.iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
+    };
+    stored::pin_zoom_primary(overrides, p, &is_app)
+}
+
 /// Hands the set in use to the key stage, each Effect menu item's shortcut under the command its
-/// item runs now.
-pub(crate) fn use_active_set(app: &mut VectorcraftApp) {
+/// item runs now. A set saved before Zoom In gained Cmd+Shift+= is migrated here, with the app's
+/// command scopes: this runs for the active set at startup and for each set selected later.
+pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> stored::ZoomPin {
     let active = app.ui.shortcut_sets.active_overrides(&BUILTINS);
-    app.shortcut_overrides = Arc::new(crate::keymap::effect_keys_in(active, &snapshot().effects));
+    let mut overrides = active.clone();
+    let snapshot = snapshot();
+    let pin = pin_zoom(&mut overrides, &snapshot);
+    if pin == stored::ZoomPin::Full {
+        app.status("the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command");
+    }
+    app.shortcut_overrides = Arc::new(crate::keymap::effect_keys_in(&overrides, &snapshot.effects));
+    pin
 }
 
 /// A chord in VectorCraft's spelling.
@@ -1641,7 +1734,15 @@ fn conflicts(app: &VectorcraftApp) -> Result<Value, String> {
     let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The framework's Select All and Delete run the app's own (`shortcuts::engine_id`): one command, no clash.
     let same = |a: &str, b: &str| crate::shortcuts::engine_id(a) == Some(b) || crate::shortcuts::engine_id(b) == Some(a);
-    for c in keymap.conflicts().into_iter().filter(|c| c.kind == ConflictKind::Clash && !same(&c.a.0.id, &c.b.0.id)) {
+    // Cmd+Shift+= is deliberately shared: Superscript runs it with type selected, Zoom In otherwise. Only that one
+    // chord is exempt, and only when both commands have it among their defaults.
+    let shifted = stored::parse_vc("Cmd+Shift+=").map(|chord| Trigger::single(chord).effective(keymap.platform()));
+    let shared_zoom = |c: &craft::keymap::Conflict| {
+        Some(c.chord) == shifted
+            && matches!((c.a.0.id.as_str(), c.b.0.id.as_str()), ("type.superscript", "view.zoomIn") | ("view.zoomIn", "type.superscript"))
+            && keymap.twins_in(c)
+    };
+    for c in keymap.conflicts().into_iter().filter(|c| c.kind == ConflictKind::Clash && !same(&c.a.0.id, &c.b.0.id) && !shared_zoom(c)) {
         let ids = by.entry(c.chord.to_string()).or_default();
         for k in [entry_key(&c.a.0), entry_key(&c.b.0)] {
             if !ids.contains(&k) {
@@ -1800,8 +1901,12 @@ fn import_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Result<Va
 /// [`import`] of the set `v`.
 fn import_set(app: &mut VectorcraftApp, v: &Value) -> Result<Value, String> {
     let name = app.ui.shortcut_sets.import(&keymap_json(v)?, &BUILTINS).map_err(|e| e.to_string())?;
-    use_active_set(app);
-    Ok(json!({"set": name, "overrides": app.shortcut_overrides.len()}))
+    let pin = use_active_set(app);
+    let mut out = json!({"set": name, "overrides": app.shortcut_overrides.len()});
+    if pin == stored::ZoomPin::Full {
+        out["warning"] = json!("the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command");
+    }
+    Ok(out)
 }
 
 /// `shortcuts.*` UI commands. `None` = not ours.
@@ -1848,6 +1953,7 @@ mod tests {
         /// Run by [`snapshot`] on this thread once, after it reads the plug-in revision and before
         /// it walks the menus.
         pub(super) static WHILE_WALKING: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+        pub(super) static OPACITY_PATTERN: std::cell::Cell<Option<(crate::i18n::Lang, &'static str)>> = const { std::cell::Cell::new(None) };
     }
 
     /// An app whose window has drawn a frame, so the `shortcuts.*` commands have its keymap.
@@ -2259,6 +2365,20 @@ mod tests {
         assert_eq!(app.run("shortcuts.conflicts", json!({})).unwrap(), json!([]));
     }
 
+    /// A native profile saved before Zoom In gained Cmd+Shift+= keeps its saved assignments: Fit All keeps the
+    /// shifted chord, Superscript stays without a shortcut, and Zoom In takes Cmd+=.
+    #[test]
+    fn a_saved_profile_that_gave_the_shifted_chord_to_fit_all_keeps_zoom_in_on_equals() {
+        let (mut app, _ctx) = app();
+        let mut sets = Profiles::default();
+        sets.save_as("Saved on main", overrides(json!({"type.superscript": "", "view.fitAll": "Cmd+Shift+="})), &BUILTINS).unwrap();
+        app.ui.shortcut_sets = sets;
+        use_active_set(&mut app);
+        assert_eq!(app.shortcut_overrides.get("view.zoomIn"), Some(&["Cmd+=".to_string()][..]));
+        assert_eq!(app.shortcut_overrides.get("view.fitAll"), Some(&["Cmd+Shift+=".to_string()][..]));
+        assert_eq!(app.shortcut_overrides.get("type.superscript").map(<[String]>::len), Some(0), "Superscript stays without a shortcut");
+    }
+
     /// Cut, Copy and Paste take F2, F3 and F4 back, with their defaults, once the command that had
     /// the key lets it go: one that took it with `force`, and one a saved set gave it to.
     #[test]
@@ -2389,7 +2509,11 @@ mod tests {
         for _ in 0..3 {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
-        let nodes = crate::testing::app_frame(&mut app, &ctx, raw()).platform_output.accesskit_update.expect("dialog access tree").nodes;
+        let output = crate::testing::app_frame(&mut app, &ctx, raw());
+        let painted = crate::tests_labels::shapes_text(&output);
+        assert!(painted.contains("Hold it past the delay to run its Hold assignment once."));
+        assert!(painted.contains("Hold assignments take priority over temporary tool shortcuts in Preferences › General."));
+        let nodes = output.platform_output.accesskit_update.expect("dialog access tree").nodes;
         let (_, areas) = nodes.iter().find(|(_, n)| n.role() == Role::TabList && n.label() == Some("Show:")).expect("area tabs");
         let labels: Vec<_> = areas
             .children()
@@ -2418,6 +2542,55 @@ mod tests {
         let want: Vec<String> = entries().iter().filter(|e| e.is_tool).map(|e| command_of(&e.key).key()).collect();
         assert_eq!(listed.iter().collect::<HashSet<_>>(), want.iter().collect::<HashSet<_>>());
         assert_eq!(listed.len(), want.len(), "each tool is listed once");
+    }
+
+    #[test]
+    fn the_menu_shortcut_area_lists_object_opacity_instead_of_painting_opacity() {
+        let (mut app, ctx) = app();
+        open(&mut app);
+        dialog_pass(&mut app, &ctx);
+        dialog_pass(&mut app, &ctx);
+        let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+        let options = options();
+        let menu = options.areas.iter().find(|area| area.id == "menu").expect("the Menu Commands area");
+        let visible: Vec<_> = keymap.catalog().iter().filter(|def| (menu.rows)(def)).collect();
+        assert!(visible.iter().all(|def| !def.command.id.starts_with("toolOpacity.opacity_")));
+        let opacity: Vec<_> =
+            visible.into_iter().filter(|def| def.command.id == "transparency.set" && def.command.params.get("opacity").is_some()).collect();
+        assert_eq!(opacity.len(), 10);
+        for (def, percent) in opacity.into_iter().zip((10..=100).step_by(10)) {
+            assert_eq!(def.command.params, json!({"opacity": percent}));
+            assert!(keymap.default_bindings(&def.command).is_empty(), "{} is opt-in", def.label);
+        }
+    }
+
+    #[test]
+    fn an_open_shortcut_dialog_localizes_opacity_presets_without_changing_bindings() {
+        let command = craft::keymap::CommandRef::with_params("transparency.set", json!({"opacity": 40}));
+        let key = command.key();
+        let english = "Set Opacity to 40%";
+        let german = "40% Deckkraft einstellen";
+        let shortcut = "Cmd+Alt+Shift+F10";
+        let displayed_shortcut = parse_chord(shortcut).unwrap().display(crate::keymap::platform());
+        OPACITY_PATTERN.set(Some((crate::i18n::Lang::from_pref("de"), "{percent}% Deckkraft einstellen")));
+        let (mut app, ctx) = app();
+        app.run("shortcuts.set", json!({"id": key, "shortcut": shortcut, "force": true})).unwrap();
+        open(&mut app);
+        for (language, label) in [("en", english), ("de", german), ("en", english)] {
+            app.session.prefs.interface_language = language.into();
+            // The dialog takes the refreshed window catalog on the next full frame.
+            crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+            crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+            assert_eq!(crate::i18n::current().code(), language);
+            let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+            let preset = keymap.bindable(&command).expect("the same parameterized opacity command");
+            assert_eq!(preset.label, label);
+            assert_eq!(preset.paths[0].last().map(String::as_str), Some(label));
+            assert_eq!(shown_bindings(keymap, &key), displayed_shortcut);
+            assert_eq!(row_bindings(keymap, &key), (Some(spelled(shortcut)), None));
+            assert_eq!(entry(&key).unwrap().label, english);
+        }
+        OPACITY_PATTERN.set(None);
     }
 
     /// An open dialog lists a live-effect plug-in installed while it is open, with the shortcut its
@@ -2517,10 +2690,10 @@ mod tests {
         let saved = overrides(json!({"transparency.set": "Cmd+Alt+Shift+F10"}));
         assert!(entry("transparency.set").is_some_and(|e| listed(&saved, &e)));
         let (mut app, _ctx) = app();
-        for id in ["transparency.set", "transparency.setOpacityMask"] {
-            let list = app.run("shortcuts.list", json!({ "query": id })).unwrap();
-            assert_eq!(list, json!([]), "{id}");
-        }
+        // The search also returns runnable opacity presets with their own parameterized IDs.
+        assert!(row(&mut app, "transparency.set").is_none(), "the bare command needs a value");
+        let mask = app.run("shortcuts.list", json!({ "query": "transparency.setOpacityMask" })).unwrap();
+        assert_eq!(mask, json!([]));
         // Commands that work without params stay listed: panel menu commands that act on the
         // selection, toggles, and a menu item that runs with params of its own (Clean Up…).
         for id in [
@@ -2924,15 +3097,20 @@ mod tests {
         assert_eq!(hold(&mut app), Value::Null, "a null hold removes it");
     }
 
-    /// A hold shortcut is a key that types a character, alone or with Shift; other keys, a clash
-    /// without `force` and a hold that is not a string are refused and change nothing.
+    /// A hold shortcut is a key that types a character, alone or with Alt, Shift or both; other keys,
+    /// a clash without `force` and a hold that is not a string are refused and change nothing.
     #[test]
     fn hold_shortcuts_refuse_keys_that_cannot_wait() {
         let (mut app, _ctx) = app();
         let sets = app.ui.shortcut_sets.clone();
-        for bad in ["Space", "Shift+Space", "~", "Shift+~", "Cmd+X", "Alt+X", "Ctrl+X", "Left", "F5", "Enter", "Delete"] {
+        for bad in ["Space", "Shift+Space", "~", "Shift+~", "Cmd+X", "Ctrl+X", "Cmd+Alt+X", "Left", "F5", "Enter", "Delete"] {
             let r = app.run("shortcuts.set", json!({"id": "paint.swap", "hold": bad}));
             assert!(r.is_err(), "{bad}: {r:?}");
+        }
+        for good in ["Alt+X", "Alt+Shift+X"] {
+            let (mut fresh, _ctx) = self::app();
+            let r = fresh.run("shortcuts.set", json!({"id": "paint.swap", "hold": good}));
+            assert!(r.is_ok(), "{good}: {r:?}");
         }
         assert_eq!(app.run("shortcuts.set", json!({"id": "paint.swap", "hold": 5})), Err("`hold` must be a string".to_string()));
         assert_eq!(app.ui.shortcut_sets, sets);
@@ -3042,6 +3220,14 @@ mod tests {
         assert!(!listed(&Overrides::default(), &entry) && listed(&saved, &entry));
         assert!(needs_a_value("document.setUnits"));
         assert!(crate::palette::items().iter().all(|(_, id)| id != "document.setUnits"));
+    }
+
+    #[test]
+    fn percentage_scaling_is_listed_under_the_transform_panel() {
+        let scale = entry(crate::panels::transform::SCALE_PERCENTAGE).expect("percentage scaling has a shortcut entry");
+        assert_eq!(scale.group, "Window › Transform");
+        assert!(listed(&Overrides::default(), &scale));
+        assert_ne!(scale.group, entry("object.scale").unwrap().group, "panel scaling keeps its own reference point");
     }
 
     /// A command no menu holds is grouped under the menu path of the item of the menu bar that runs

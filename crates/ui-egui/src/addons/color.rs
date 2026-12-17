@@ -191,7 +191,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let (id, params) = st.params();
     let (mut command, mut reset) = (None, false);
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         if Button::new(tl!("Add as Effect").to_string()).show(ui).clicked() {
             command = Some("effect.apply");
         }

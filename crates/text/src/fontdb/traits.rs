@@ -425,6 +425,33 @@ pub(super) fn faces_published() {
     }
 }
 
+/// Tests: [`on_file_stamped`]'s hook.
+#[cfg(test)]
+type FileStampedHook = Box<dyn FnMut(&std::path::Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run on this thread with each font file a family lookup takes the stamp of, before it
+    /// reads the file.
+    static ON_FILE_STAMPED: std::cell::RefCell<Option<FileStampedHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: run `hook` with each font file this thread's family lookups take the stamp of, before
+/// they read it.
+#[cfg(test)]
+pub(super) fn on_file_stamped(hook: Option<FileStampedHook>) {
+    ON_FILE_STAMPED.with(|h| *h.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(super) fn file_stamped(path: &std::path::Path) {
+    ON_FILE_STAMPED.with(|h| {
+        if let Some(hook) = h.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
+}
+
 /// How a requested family and style resolved ([`FontDb::resolve`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FontMatch {

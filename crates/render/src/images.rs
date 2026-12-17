@@ -208,13 +208,16 @@ pub(crate) struct ImageKey {
     pub adjust: Option<u64>,
     /// Greyscale (outline mode).
     pub grey: bool,
-    /// Colorized with this display color ([`colorized`]).
-    pub tint: Option<[u8; 3]>,
+    /// Colorized with this tint, including its source conversion and visible plates when opaque
+    /// ([`colorized`]).
+    pub tint: Option<Tint>,
     /// The ink plane painted ([`Ink::Display`]: the colours themselves).
     pub ink: Ink,
     /// Generations of the colour tables the pixels were made with (0 = none): a CMYK image's
     /// display table, and the separation table of ink planes (see `ink`).
     pub luts: (u64, u64),
+    /// Embedded conversion kept alive while any derived pixels are cached.
+    pub source: Option<Arc<crate::ink::SourceProfile>>,
     /// Generation of the Separations Preview table the pixels show the visible plates through
     /// (`proof::PlateLut`; 0 = none).
     pub plates: u64,
@@ -222,6 +225,8 @@ pub(crate) struct ImageKey {
     pub mip: u8,
     /// A [`TILE`]-pixel square of the pixels (column, row), when only part of them is made.
     pub tile: Option<(u16, u16)>,
+    /// Drawn under the images of this hash on its pixel grid ([`stacked`]; 0 = none).
+    pub stack: u64,
 }
 
 /// A blob's content key and whether it holds CMYK inks, worked out once per blob allocation, and
@@ -257,6 +262,10 @@ pub(crate) struct ImageStore {
     ///
     /// [`Undecoded::Unreadable`]: crate::paint::Undecoded::Unreadable
     undecodable: HashMap<Arc<str>, bool>,
+    /// Whether the decoded pixels of a single colorized image, by their key, are black and white
+    /// once colorized ([`bilevel`]): found by the renderer that decoded them, read by every
+    /// renderer, the canvas's quick fill too, which only draws kept pixels.
+    bilevel: HashMap<ImageKey, bool>,
 }
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
@@ -265,7 +274,16 @@ fn pixmap_bytes(pm: &Pixmap) -> usize {
 
 impl ImageStore {
     pub(crate) fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, budget, tick: 0, added: 0, ids: HashMap::new(), undecodable: HashMap::new() }
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            budget,
+            tick: 0,
+            added: 0,
+            ids: HashMap::new(),
+            undecodable: HashMap::new(),
+            bilevel: HashMap::new(),
+        }
     }
 
     /// How many entries and undecodable notes have been added to the store.
@@ -288,6 +306,24 @@ impl ImageStore {
             self.added += 1;
             self.undecodable.insert(content, false);
         }
+    }
+
+    /// Whether the decoded pixels kept as `key` are black and white once colorized, when a
+    /// renderer has found it ([`Self::keep_bilevel`]).
+    pub(crate) fn kept_bilevel(&self, key: &ImageKey) -> Option<bool> {
+        self.bilevel.get(key).copied()
+    }
+
+    /// Keep whether the decoded pixels `key` are black and white once colorized. Past 1024
+    /// answers, those of images the store holds no pixels of go: a frame that only draws kept
+    /// pixels can still read the others.
+    pub(crate) fn keep_bilevel(&mut self, key: ImageKey, bilevel: bool) {
+        if self.bilevel.len() >= 1024 {
+            let Self { entries, bilevel, .. } = self;
+            let held: std::collections::HashSet<&Arc<str>> = entries.keys().map(|k| &k.content).collect();
+            bilevel.retain(|k, _| held.contains(&k.content));
+        }
+        self.bilevel.insert(key, bilevel);
     }
 
     /// The pixels of `key`, marked as just used.
@@ -413,14 +449,14 @@ pub fn image_cache_bytes() -> usize {
     store().bytes()
 }
 
-/// Keep `img`, the decoded pixels of `blob`, in the store as a renderer keeps the pixels it
-/// decodes, so the first render that draws `blob` uses them instead of decoding it. Returns whether
-/// `img` was kept or the store already held `blob`'s pixels. It returns false, without looking at
-/// the store, for a CMYK image and for pixels a renderer would refuse to decode: more than the
-/// decode allowance as RGBA, or more than fits beside the pixels being drawn now. The store then
-/// drops the least recently used entries beyond its budget, as it does whenever a renderer adds
-/// pixels, and returns false when that leaves `img` out: pixels larger than the budget are never
-/// kept.
+/// Keep `img`, the decoded pixels of `blob` in sRGB (as [`ImageBlob::checked_with_pixels`] gives
+/// them), in the store as a renderer keeps the pixels it decodes, so the first render that draws
+/// `blob` uses them instead of decoding it. Returns whether `img` was kept or the store already held
+/// `blob`'s pixels. It returns false, without looking at the store, for a CMYK image and for pixels
+/// a renderer would refuse to decode: more than the decode allowance as RGBA, or more than fits
+/// beside the pixels being drawn now. The store then drops the least recently used entries beyond
+/// its budget, as it does whenever a renderer adds pixels, and returns false when that leaves `img`
+/// out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
     if lut.is_some() || !crate::paint::within_allowance(img.width(), img.height()) {
@@ -514,6 +550,23 @@ pub(crate) fn half_inks(inks: &Inks) -> Option<Inks> {
 /// is short of), and that size.
 fn half_with<T: Copy>(src: &[T], w: usize, h: usize, blank: T, mean: impl Fn([T; 4]) -> T) -> (Vec<T>, usize, usize) {
     let (ow, oh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+    if w != 0
+        && h != 0
+        && let Some(complete) = w.checked_mul(h).and_then(|size| src.get(..size))
+    {
+        let mut data = Vec::with_capacity(ow * oh);
+        let mut rows = complete.chunks_exact(w);
+        while let Some(top) = rows.next() {
+            let bottom = rows.next().unwrap_or(top);
+            let (top_pairs, top_edge) = top.as_chunks::<2>();
+            let (bottom_pairs, bottom_edge) = bottom.as_chunks::<2>();
+            data.extend(top_pairs.iter().zip(bottom_pairs).map(|(&[tl, tr], &[bl, br])| mean([tl, tr, bl, br])));
+            if let Some((&top, &bottom)) = top_edge.first().zip(bottom_edge.first()) {
+                data.push(mean([top, top, bottom, bottom]));
+            }
+        }
+        return (data, ow, oh);
+    }
     let at = |x: usize, y: usize| src.get(y.min(h.saturating_sub(1)) * w + x.min(w.saturating_sub(1))).copied().unwrap_or(blank);
     let data = (0..oh)
         .flat_map(|y| (0..ow).map(move |x| (x, y)))
@@ -538,6 +591,8 @@ pub(crate) fn crop(pm: &Pixmap, x: u32, y: u32, w: u32, h: u32) -> Option<Pixmap
     if w == 0 || h == 0 || x.checked_add(w)? > pw || y.checked_add(h)? > ph {
         return None;
     }
+    #[cfg(test)]
+    CROP_PIXELS.with(|n| n.set(n.get() + w as usize * h as usize));
     let (stride, x, w) = (pw as usize, x as usize, w as usize);
     let rows = pm.data().chunks_exact(stride).skip(y as usize).take(h as usize);
     let data: Vec<PremulRgba8> = rows.flat_map(|row| row.get(x..x + w).unwrap_or_default().iter().copied()).collect();
@@ -557,19 +612,264 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
     }
 }
 
-/// Pixels `pm` colorized with `rgb`: each pixel takes the color, as opaque as the pixel is dark
-/// (255 less its Rec. 709 luma) times its alpha, so white pixels are transparent.
-pub(crate) fn colorized(pm: &Pixmap, [r, g, b]: [u8; 3]) -> Pixmap {
+#[cfg(test)]
+thread_local! {
+    /// Pixels allocated when assembling a complete retained tile window on this thread.
+    pub(crate) static KEPT_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CROP_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TINT_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Pixels `pm` colorized with `tint`: coverage masks use darkness times source alpha;
+/// opaque images tint in the source color model, then convert and keep source alpha.
+pub(crate) fn colorized(pm: &Pixmap, tint: Tint) -> Pixmap {
+    let table = tint.table();
     let mut out = pm.clone();
     for px in out.data_mut() {
-        // The luma of premultiplied components is the premultiplied luma: the alpha less it is
-        // the darkness times the alpha.
-        let luma = 0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32;
-        let a = (px.a as f32 - luma).clamp(0.0, 255.0);
-        let mul = |c: u8| (c as f32 * a / 255.0).round() as u8;
-        *px = PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 };
+        let [r, g, b, a] = tint.rgba(*px, table.as_ref()).map(|v| v.round() as u8);
+        *px = PremulRgba8 { r, g, b, a };
     }
     out
+}
+
+/// Source color components as bits, so image cache keys retain the authoring model exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TintColor {
+    Rgb([u32; 3]),
+    Cmyk([u32; 4]),
+    Gray(u32),
+    Lab([u32; 3]),
+}
+
+impl From<vectorcraft_color::Color> for TintColor {
+    fn from(color: vectorcraft_color::Color) -> Self {
+        use vectorcraft_color::Color;
+        match color {
+            Color::Rgb { r, g, b } => Self::Rgb([r, g, b].map(f32::to_bits)),
+            Color::Cmyk { c, m, y, k } => Self::Cmyk([c, m, y, k].map(f32::to_bits)),
+            Color::Gray { k } => Self::Gray(k.to_bits()),
+            Color::Lab { l, a, b } => Self::Lab([l, a, b].map(f32::to_bits)),
+        }
+    }
+}
+
+impl TintColor {
+    fn color(self) -> vectorcraft_color::Color {
+        use vectorcraft_color::Color;
+        match self {
+            Self::Rgb(v) => {
+                let [r, g, b] = v.map(f32::from_bits);
+                Color::rgb(r, g, b)
+            }
+            Self::Cmyk(v) => {
+                let [c, m, y, k] = v.map(f32::from_bits);
+                Color::cmyk(c, m, y, k)
+            }
+            Self::Gray(k) => Color::gray(f32::from_bits(k)),
+            Self::Lab(v) => {
+                let [l, a, b] = v.map(f32::from_bits);
+                Color::Lab { l, a, b }
+            }
+        }
+    }
+}
+
+/// A retained conversion compares by its stable identity, not its profile contents.
+#[derive(Clone, Debug)]
+pub(crate) struct TintConversion(pub Arc<vectorcraft_color::cms::Cms>, pub u64);
+
+impl PartialEq for TintConversion {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1
+    }
+}
+impl Eq for TintConversion {}
+impl std::hash::Hash for TintConversion {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.1.hash(state);
+    }
+}
+
+/// A colorized image's endpoint, with its source color and conversion identity for opaque tints.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Tint {
+    pub rgb: [u8; 3],
+    /// Keep the captured settings alive until lazy sample conversion finishes.
+    pub conversion: Option<TintConversion>,
+    /// Sampling mode for reduced pixels that already carry this tint. Cleared in cache keys.
+    pub direct: bool,
+    /// Visible-plate colors for each source darkness, in float bits for exact cache identity.
+    pub plates: Option<Arc<[[u32; 3]; 256]>>,
+    /// Opaque tints keep the source model, frame ink, settings and loaded-profile generations.
+    /// `None` retains coverage-mask behavior, with clear white pixels.
+    pub paper: Option<(TintColor, Ink, u64, u64)>,
+}
+
+impl Tint {
+    /// Coverage-only marker in stack keys, independent of the image's displayed color.
+    pub(crate) const OPAQUE: Self =
+        Self { rgb: [0; 3], conversion: None, direct: false, plates: None, paper: Some((TintColor::Gray(0), Ink::Display, 0, 0)) };
+
+    /// Built only when derived pixels are missing from the image cache, then shared by every
+    /// pixel of that image. Each darkness is applied before the frame's color conversion.
+    pub(crate) fn table(&self) -> Option<[[f32; 3]; 256]> {
+        if self.direct {
+            return None;
+        }
+        if let Some(table) = &self.plates {
+            return Some(table.map(|rgb| rgb.map(f32::from_bits)));
+        }
+        let (color, ink, _, _) = self.paper?;
+        let color = color.color();
+        let build = || std::array::from_fn(|dark| ink.rgb(&color.tinted(dark as f32 / 255.0)));
+        Some(match &self.conversion {
+            Some(c) => vectorcraft_color::cms::with_active(c.0.clone(), build),
+            None => build(),
+        })
+    }
+
+    /// Premultiplied channels in byte units. Transparent samples never divide by zero.
+    pub(crate) fn rgba(&self, px: PremulRgba8, table: Option<&[[f32; 3]; 256]>) -> [f64; 4] {
+        #[cfg(test)]
+        TINT_SAMPLES.with(|n| n.set(n.get() + 1));
+        if self.direct {
+            return [px.r, px.g, px.b, px.a].map(f64::from);
+        }
+        let dark = coverage(px);
+        if let Some(table) = table {
+            if px.a == 0 {
+                return [0.0; 4];
+            }
+            let at = (dark * 255.0 / f32::from(px.a)).round().clamp(0.0, 255.0) as usize;
+            let [r, g, b] = table[at].map(|v| f64::from(v.clamp(0.0, 1.0)) * f64::from(px.a));
+            [r, g, b, f64::from(px.a)]
+        } else {
+            let [r, g, b] = self.rgb.map(|v| f64::from(v) * f64::from(dark) / 255.0);
+            [r, g, b, f64::from(dark)]
+        }
+    }
+}
+
+/// How much of pixel `px` colorizing paints ([`colorized`]), from 0 to 255: its darkness (255 less
+/// its Rec. 709 luma) times its alpha.
+fn coverage(px: PremulRgba8) -> f32 {
+    // The luma of premultiplied components is the premultiplied luma: the alpha less it is the
+    // darkness times the alpha.
+    let luma = 0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32;
+    (px.a as f32 - luma).clamp(0.0, 255.0)
+}
+
+/// Whether every pixel of `pm` is either covered by colorizing or not ([`coverage`]: black or
+/// white, within rounding of the luma). With `opaque`, source alpha must also be binary:
+/// a partly transparent white pixel paints paper, even though its darkness is zero.
+pub(crate) fn bilevel(pm: &Pixmap, opaque: bool) -> bool {
+    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)) && (!opaque || px.a == 0 || px.a == 255))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many numbers the last [`stacked`] on this thread kept as scratch.
+    static STACKED_SCRATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pixels of each image of a stack (colorized images on one pixel grid, bottom first, see
+/// [`crate::stacked`]), colorized with its entry of `tints`, as it is drawn under the images above
+/// it, at mip `level` (halved that many times, sized as [`half`] sizes it). `None` when the images
+/// are not all one size or there is not one color for each.
+///
+/// Averaging each image's coverage on its own and compositing the averages lets what is below show
+/// through wherever the images share a pixel: two images covering alternate pixels each cover half
+/// of a pixel of the level, and drawn one over the other they leave a quarter of it uncovered. So
+/// each pixel of the level is as opaque as an image is where the images above leave it showing,
+/// sum(c × t) / sum(t) over its pixels, `c` the alpha of the colorized image and `t` the share of a pixel
+/// the images above leave uncovered: drawn in order, each over the art below it, the images then
+/// paint each pixel of the level as their pixels composited one by one and averaged would. The
+/// premultiplied color channels are weighted by the same open area, including paper colors. The
+/// art below shows only through what none of them covers. Where the images above cover all of a
+/// pixel of the level, what the image paints there doesn't show: it takes its plain mean coverage,
+/// so that smoothing next to it mixes in no more transparency than before.
+///
+/// One pass over the stack from the top, a source row at a time, with `t` carried down from image to
+/// image: the work grows with the pixels times the images, not their square, and the scratch with
+/// a row of the source and a row of the level for each image, plus a fixed tint table per opaque
+/// image, however coarse the level.
+pub(crate) fn stacked(images: &[Arc<Pixmap>], tints: &[Tint], level: u8) -> Option<Vec<Pixmap>> {
+    let first = images.first()?;
+    stacked_region(images, tints, level, (0, 0, u32::from(first.width()), u32::from(first.height())))
+}
+
+/// Average a borrowed source rectangle; no source-sized crop is allocated.
+pub(crate) fn stacked_region(images: &[Arc<Pixmap>], tints: &[Tint], level: u8, region: (u32, u32, u32, u32)) -> Option<Vec<Pixmap>> {
+    let first = images.first()?;
+    if tints.len() != images.len() || images.iter().any(|a| a.width() != first.width() || a.height() != first.height()) {
+        return None;
+    }
+    let (x0, y0, w, h) = region;
+    if w == 0 || h == 0 || x0.checked_add(w)? > u32::from(first.width()) || y0.checked_add(h)? > u32::from(first.height()) {
+        return None;
+    }
+    let (x0, y0, w, h) = (x0 as usize, y0 as usize, w as usize, h as usize);
+    let stride = usize::from(first.width());
+    let (mut ow, mut oh) = (w, h);
+    for _ in 0..level {
+        (ow, oh) = (ow.div_ceil(2).max(1), oh.div_ceil(2).max(1));
+    }
+    let side = 1usize << level.min(16);
+    let mut out: Vec<Vec<PremulRgba8>> = images.iter().map(|_| Vec::with_capacity(ow * oh)).collect();
+    let tables: Vec<_> = tints.iter().map(|t| t.table().map(Box::new)).collect();
+    let mut open = vec![1.0f64; w];
+    // Weighted premultiplied RGBA, unweighted RGBA for fully hidden cells, open area and count.
+    // One source row and one output row per image, plus an opaque image's fixed tint table.
+    let mut sums = vec![[0.0f64; 10]; ow * images.len()];
+    #[cfg(test)]
+    STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len() + tables.iter().flatten().count() * 256 * 3));
+    for oy in 0..oh {
+        sums.fill([0.0; 10]);
+        for y in oy * side..((oy + 1) * side).min(h) {
+            open.fill(1.0);
+            for (((im, tint), table), row_sums) in images.iter().zip(tints).zip(&tables).zip(sums.chunks_mut(ow.max(1))).rev() {
+                let row = im.data().get((y0 + y) * stride + x0..(y0 + y) * stride + x0 + w).unwrap_or_default();
+                for (x, (px, t)) in row.iter().zip(open.iter_mut()).enumerate() {
+                    let rgba = tint.rgba(*px, table.as_deref());
+                    let alpha = rgba[3] / 255.0;
+                    if let Some(s) = row_sums.get_mut(x >> level) {
+                        for (i, v) in rgba.into_iter().enumerate() {
+                            s[i] += v * *t;
+                            s[4 + i] += v;
+                        }
+                        s[8] += *t;
+                        s[9] += 1.0;
+                    }
+                    *t *= 1.0 - alpha;
+                }
+            }
+        }
+        for (pixels, row_sums) in out.iter_mut().zip(sums.chunks(ow.max(1))) {
+            pixels.extend(row_sums.iter().map(|s| {
+                let channel = |i: usize| {
+                    let v = if s[8] > 1e-9 { s[i] / s[8] } else { s[4 + i] / s[9].max(1.0) };
+                    v.clamp(0.0, 255.0).round() as u8
+                };
+                PremulRgba8 { r: channel(0), g: channel(1), b: channel(2), a: channel(3) }
+            }));
+        }
+    }
+    let (ow, oh) = (u16::try_from(ow).ok()?, u16::try_from(oh).ok()?);
+    Some(out.into_iter().map(|data| Pixmap::from_parts(data, ow, oh)).collect())
+}
+
+/// Whether an image drawn with `m` (image pixels → device pixels) is magnified: each of its
+/// pixels covers at least a device pixel every way, rotated or skewed (the smaller singular value
+/// of the linear part is at least 1).
+pub(crate) fn magnified(m: craft_geom::Affine) -> bool {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    let (p, q) = (a * a + b * b + c * c + d * d, a * d - b * c);
+    // The greater singular value, then the smaller from their product |q|: taking the smaller one
+    // as a difference of near-equal values loses it when one way is stretched far more than the other.
+    let greater = ((p + ((p * p - 4.0 * q * q).max(0.0)).sqrt()) / 2.0).sqrt();
+    let s = if greater > 0.0 { q.abs() / greater } else { 0.0 };
+    // Within rounding of 1:1 counts as magnified: nearest and bilinear sampling draw it alike.
+    s.is_finite() && s >= 1.0 - 1e-6
 }
 
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel
@@ -592,7 +892,19 @@ mod tests {
     use super::*;
 
     fn key(content: &str) -> ImageKey {
-        ImageKey { content: content.into(), adjust: None, grey: false, tint: None, ink: Ink::Display, luts: (0, 0), plates: 0, mip: 0, tile: None }
+        ImageKey {
+            content: content.into(),
+            adjust: None,
+            grey: false,
+            tint: None,
+            ink: Ink::Display,
+            source: None,
+            luts: (0, 0),
+            plates: 0,
+            mip: 0,
+            tile: None,
+            stack: 0,
+        }
     }
 
     #[test]
@@ -795,6 +1107,133 @@ mod tests {
         assert_eq!((h.width(), h.height()), (2, 1));
         assert_eq!(h.data()[0].r, 50);
         assert_eq!(h.data()[1].r, 140, "the last column repeats");
+    }
+
+    #[test]
+    fn half_keeps_row_order_and_repeats_both_edges_for_each_channel() {
+        for (w, h) in [(1usize, 1usize), (1, 7), (9, 1), (4, 6), (7, 11), (9, 12), (8, 9)] {
+            let values: Vec<[u8; 4]> = (0..w * h).map(|i| [i as u8, (3 * i + 21) as u8, (2 * i + 15) as u8, (6 * i + 55) as u8]).collect();
+            let inks = Inks::new(w as u32, h as u32, values.clone().into_flattened()).unwrap();
+            let inks = half_inks(&inks).unwrap();
+            assert_eq!((inks.width as usize, inks.height as usize), (w.div_ceil(2), h.div_ceil(2)));
+            for (y, row) in inks.data.as_chunks::<4>().0.chunks_exact(w.div_ceil(2)).enumerate() {
+                for (x, sample) in row.iter().enumerate() {
+                    let expected: [u8; 4] = std::array::from_fn(|channel| {
+                        let mut sum = 0u16;
+                        for sy in [2 * y, (2 * y + 1).min(h - 1)] {
+                            for sx in [2 * x, (2 * x + 1).min(w - 1)] {
+                                sum += u16::from(values[sy * w + sx][channel]);
+                            }
+                        }
+                        ((sum + 2) / 4) as u8
+                    });
+                    assert_eq!(*sample, expected, "image {w}x{h}, output {x},{y}");
+                }
+            }
+        }
+    }
+
+    /// Clear white and translucent paper need different filtering even with identical darkness.
+    #[test]
+    fn bilevel_classification_distinguishes_paper_from_clear_white() {
+        // GUARDS: white pixels with partial source alpha incorrectly took binary stack filtering.
+        for (gray, alpha, mask, opaque) in
+            [(255u8, 96u8, true, false), (255, 255, true, true), (0, 255, true, true), (0, 0, true, true), (127, 255, false, false)]
+        {
+            let v = ((u16::from(gray) * u16::from(alpha) + 127) / 255) as u8;
+            let pm = Pixmap::from_parts(vec![PremulRgba8 { r: v, g: v, b: v, a: alpha }], 1, 1);
+            assert_eq!(bilevel(&pm, false), mask, "mask {gray} at alpha {alpha}");
+            assert_eq!(bilevel(&pm, true), opaque, "paper {gray} at alpha {alpha}");
+        }
+    }
+
+    /// Each image of a stack drawn from its [`stacked`] level over the ones below it paints each
+    /// pixel of the level as the images' own pixels composited one by one and averaged do, at odd
+    /// sizes and with coverages that overlap.
+    #[test]
+    fn stacked_levels_composite_as_their_pixels_do() {
+        let (w, h) = (7u16, 5u16);
+        let mut seed = 12345u32;
+        let mut gray = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let v = (seed >> 16) as u8;
+            // Half the pixels black or white, the rest gray.
+            let v = match v % 4 {
+                0 => 0,
+                1 => 255,
+                _ => v,
+            };
+            PremulRgba8 { r: v, g: v, b: v, a: 255 }
+        };
+        let images: Vec<Arc<Pixmap>> = (0..3).map(|_| Arc::new(Pixmap::from_parts((0..w * h).map(|_| gray()).collect(), w, h))).collect();
+        let colors = [[255u8, 0, 0], [0, 0, 255], [0, 160, 0]];
+        let below = [40.0f64, 200.0, 120.0];
+        for level in 1..=3u8 {
+            let side = 1usize << level;
+            let (ow, oh) = (usize::from(w).div_ceil(side), usize::from(h).div_ceil(side));
+            let levels =
+                stacked(&images, &colors.map(|rgb| Tint { rgb, conversion: None, direct: false, paper: None, plates: None }), level).unwrap();
+            for (oy, ox) in (0..oh).flat_map(|y| (0..ow).map(move |x| (y, x))) {
+                // The pixels composited one by one, then averaged.
+                let mut want = [0.0f64; 3];
+                let mut n = 0.0;
+                for y in oy * side..((oy + 1) * side).min(usize::from(h)) {
+                    for x in ox * side..((ox + 1) * side).min(usize::from(w)) {
+                        let mut out = below;
+                        for (im, col) in images.iter().zip(colors) {
+                            let c = f64::from(coverage(im.data()[y * usize::from(w) + x])) / 255.0;
+                            for k in 0..3 {
+                                out[k] = c * f64::from(col[k]) + (1.0 - c) * out[k];
+                            }
+                        }
+                        for k in 0..3 {
+                            want[k] += out[k];
+                        }
+                        n += 1.0;
+                    }
+                }
+                // The level's pixels composited in order.
+                let mut got = below;
+                for l in &levels {
+                    let p = l.data()[oy * ow + ox];
+                    let a = f64::from(p.a) / 255.0;
+                    for (k, v) in [p.r, p.g, p.b].into_iter().enumerate() {
+                        got[k] = f64::from(v) + (1.0 - a) * got[k];
+                    }
+                }
+                for k in 0..3 {
+                    assert!((got[k] - want[k] / n).abs() <= 3.0, "level {level} ({ox}, {oy}) channel {k}: {got:?} vs {:?}", want.map(|v| v / n));
+                }
+            }
+        }
+    }
+
+    /// Made at a coarse level, a stack keeps no more scratch than at a fine one: none of it grows
+    /// with how many source rows a pixel of the level spans.
+    #[test]
+    fn stacked_scratch_does_not_grow_with_the_level() {
+        let (w, h) = (64u16, 4096u16);
+        let images: Vec<Arc<Pixmap>> = (0..3)
+            .map(|i| {
+                Arc::new(Pixmap::from_parts(
+                    (0..u32::from(w) * u32::from(h))
+                        .map(|p| {
+                            let v = if (p + i) % 3 == 0 { 0 } else { 255 };
+                            PremulRgba8 { r: v, g: v, b: v, a: 255 }
+                        })
+                        .collect(),
+                    w,
+                    h,
+                ))
+            })
+            .collect();
+        let colors = [[255u8, 0, 0], [0, 0, 255], [0, 160, 0]];
+        let scratch = |level: u8| {
+            stacked(&images, &colors.map(|rgb| Tint { rgb, conversion: None, direct: false, paper: None, plates: None }), level).unwrap();
+            STACKED_SCRATCH.with(std::cell::Cell::get)
+        };
+        let (fine, coarse) = (scratch(1), scratch(12));
+        assert!(coarse <= fine, "level 12 keeps {coarse} numbers, level 1 keeps {fine}");
     }
 
     #[test]

@@ -165,7 +165,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Artboard Options…",
             ["Window", "Artboards"],
             None,
-            "{index | artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…] (several artboards in one undo step, each with its own fields; the art inside each before any of them changes goes with it, and an object inside several goes with the first listed that moves or scales its art), name?, color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused: the background color the canvas draws the artboard's paper in, multiplied with the Simulate Colored Paper color while that is on. Supported artboard exports and printing include it by default. This includes raster exports with `selectedOnly: true` when the output area is an artboard. Set `includeArtboardFill: false` on the export or print command to omit it. Exports cropped to selection bounds, artwork bounds, or an explicit raster region leave it out, as do formats that do not support artboard fills) | null (no background color), guideLabel?: name | \"#rrggbb\" | null (the guide label: the canvas draws the artboard's own guides (guide.add with artboard) in this color instead of the guide color preference, selected ones still in the selection color; a layer color's name spelled exactly as Layer Options lists it (\"Light Blue\", \"Red\", …) or #rrggbb; null for none, which new artboards and older files have; screen-only, so exports and print leave it out; it can change on a locked artboard; an invalid value anywhere in the list changes nothing), locked?: bool (the Artboards panel's lock column: a locked artboard keeps its rectangle (a new x, y, width or height is an error unless locked is false), can't be moved, deleted or cut, and Rearrange and Fit to Artwork Bounds leave it as it is; the art on it (each object of a layer or sublayer whose bounds with strokes overlap it, a group as one object) acts as locked art until it is unlocked: clicks, marquees, select.set, select.all and the tools pass over it (art drawn or pasted onto it stays selected and editable until a selection leaves it out or it is moved off the locked artboards), it is deselected, and when another artboard moves or scales it stays unless lockedAndHidden), showCenterMark?: bool (Artboard Options' Show Center Mark: the canvas draws a mark at the artboard's center), showCrossHairs?: bool (Show Cross Hairs: the canvas draws a line from the middle of each side through the center), showVideoSafeAreas?: bool (Show Video Safe Areas: the canvas draws the action-safe area 3.5% and the title-safe area 5% in from each edge, as EBU R 95 sets them; the three are screen-only, as the artboard's edges are: exports and print leave them out), videoRulerPixelAspectRatio?: number 0.1–10 (Video Ruler Pixel Aspect Ratio: the width of one video pixel over its height, which View › Rulers › Show Video Rulers counts the artboard in; default 1, square pixels), x?, y?, width?, height?, moveArt?: bool (default false; a position-only change moves the contained art with its artboard, and the artboard's own screen print marks group wherever it lies, while another artboard's group lying on it stays with its own), scaleArt?: bool (Scale Artwork with Artboard: resized, the artboard takes the art fully inside it (locked and hidden art only with lockedAndHidden?: bool, default prefs moveLockedWithArtboard) and its guides from its old rectangle onto the new one, each side by its own ratio; strokes/corners/patterns as object.scale), strokes?: bool, corners?: bool, patterns?: bool (the three as object.scale, for art that moves or scales with the artboard), lockedAndHidden?: bool (locked and hidden art moves along; default: the preference; recorded in the journal so a replay matches)} → null, or with scaleArt {scaled: the art scaled}; no undo step when nothing changes",
+            "{index | artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…] (several artboards in one undo step, each with its own fields; the art on each before any of them changes (as artboard.move takes it) goes with it, and an object on several goes with the first listed that moves or scales its art), name?, color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused: the background color the canvas draws the artboard's paper in, multiplied with the Simulate Colored Paper color while that is on. Supported artboard exports and printing include it by default. This includes raster exports with `selectedOnly: true` when the output area is an artboard. Set `includeArtboardFill: false` on the export or print command to omit it. Exports cropped to selection bounds, artwork bounds, or an explicit raster region leave it out, as do formats that do not support artboard fills) | null (no background color), guideLabel?: name | \"#rrggbb\" | null (the guide label: the canvas draws the artboard's own guides (guide.add with artboard) in this color instead of the guide color preference, selected ones still in the selection color; a layer color's name spelled exactly as Layer Options lists it (\"Light Blue\", \"Red\", …) or #rrggbb; null for none, which new artboards and older files have; screen-only, so exports and print leave it out; it can change on a locked artboard; an invalid value anywhere in the list changes nothing), locked?: bool (the Artboards panel's lock column: a locked artboard keeps its rectangle (a new x, y, width or height is an error unless locked is false), can't be moved, deleted or cut, and Rearrange and Fit to Artwork Bounds leave it as it is; the art on it (each object of a layer or sublayer whose bounds with strokes overlap it, a group as one object) acts as locked art until it is unlocked: clicks, marquees, select.set, select.all and the tools pass over it (art drawn or pasted onto it stays selected and editable until a selection leaves it out or it is moved off the locked artboards), it is deselected, and when another artboard moves or scales it stays unless lockedAndHidden), showCenterMark?: bool (Artboard Options' Show Center Mark: the canvas draws a mark at the artboard's center), showCrossHairs?: bool (Show Cross Hairs: the canvas draws a line from the middle of each side through the center), showVideoSafeAreas?: bool (Show Video Safe Areas: the canvas draws the action-safe area 3.5% and the title-safe area 5% in from each edge, as EBU R 95 sets them; the three are screen-only, as the artboard's edges are: exports and print leave them out), videoRulerPixelAspectRatio?: number 0.1–10 (Video Ruler Pixel Aspect Ratio: the width of one video pixel over its height, which View › Rulers › Show Video Rulers counts the artboard in; default 1, square pixels), x?, y?, width?, height?, moveArt?: bool (default false; a position-only change moves the art on the artboard, as artboard.move takes it, with its artboard, and the artboard's own screen print marks group wherever it lies, while another artboard's group lying on it stays with its own), scaleArt?: bool (Scale Artwork with Artboard: resized, the artboard takes the art on it, as artboard.move takes it (locked and hidden art only with lockedAndHidden?: bool, default prefs moveLockedWithArtboard) and its guides from its old rectangle onto the new one, each side by its own ratio; strokes/corners/patterns as object.scale), strokes?: bool, corners?: bool, patterns?: bool (the three as object.scale, for art that moves or scales with the artboard), lockedAndHidden?: bool (locked and hidden art moves along; default: the preference; recorded in the journal so a replay matches)} → null, or with scaleArt {scaled: the art scaled}; no undo step when nothing changes",
             has_doc,
             artboard_set
         ),
@@ -201,7 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Target",
             [],
             None,
-            "{id, add?: bool} or {range: [id…], add?: bool} target a layer, group or object as clicking its target circle in the Layers panel does: a layer gets its visible, unlocked art (its sublayers' too) selected and becomes the current layer, and appearance.*, effect.*, transparency.* and the opacity-mask commands without `ids` then act on the layer itself; anything else is selected. `add` (Ctrl/Cmd-click): the item joins the selection, or leaves it when all selected; nothing is targeted. `range` (Shift-click, the rows from the last circle clicked to this one): the art of every listed row that is visible, unlocked and inside the isolated group is selected, or added to the selection with `add` (Shift+Ctrl/Cmd-click); nothing is targeted. Any other selection change ends the targeting (`document.inspect` → target) → {id, selected: [..]} (with `range`: {range, selected})",
+            "{id, add?: bool, preserveSelection?: bool} or {range: [id…], add?: bool} target a layer, group or object as clicking its target circle in the Layers panel does: a layer gets its visible, unlocked art (its sublayers' too) selected and becomes the current layer, and appearance.*, effect.*, transparency.* and the opacity-mask commands without `ids` then act on the layer itself; anything else is selected. `add` (Ctrl/Cmd-click): the item joins the selection, or leaves it when all selected; nothing is targeted. `range` (Shift-click, the rows from the last circle clicked to this one): the art of every listed row that is visible, unlocked and inside the isolated group is selected, or added to the selection with `add` (Shift+Ctrl/Cmd-click); nothing is targeted. With `preserveSelection: true`, target a single layer, keep the selection's objects and points, and end editing of any selected symbol part, Objects on Path member or type path. Cannot be combined with a range or `add: true`. Any other selection change ends the targeting (`document.inspect` → target) → {id, selected: [..]} (with `range`: {range, selected})",
             has_doc,
             target
         ),
@@ -455,7 +455,11 @@ fn paste_remembers_layers(s: &mut Session, p: &Value) -> Result<Value> {
 /// The Layers panel's target circle.
 fn target(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.target";
+    let preserve = switch_or(p, "preserveSelection", false, C)?;
     if let Some(ids) = ids_param(p, "range", C)? {
+        if preserve {
+            return Err(bad(C, "`preserveSelection` needs a single layer id"));
+        }
         return target_range(s, p, ids);
     }
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -469,15 +473,27 @@ fn target(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let layer = n.is_layer();
     let rows = st.layer_rows.clone();
-    if switch_or(p, "add", false, C)? {
+    let add = switch_or(p, "add", false, C)?;
+    if preserve {
+        if !layer || add {
+            return Err(bad(C, "`preserveSelection` needs a layer id with `add` off"));
+        }
+        s.select(|_, sel| {
+            sel.symbol_part = None;
+            sel.on_path_member = None;
+            sel.type_paths.clear();
+            sel.target = Some(id);
+        })?;
+    } else if add {
         s.select(|d, sel| sel.toggle_target(d, id))?;
     } else {
         s.select(|d, sel| sel.set_target(d, id))?;
     }
+    let make_current = layer && !s.restoring_selection;
     let st = s.doc_mut()?;
     // Targeting doesn't change which rows are highlighted.
     st.layer_rows = rows;
-    if layer {
+    if make_current {
         st.active_layer = Some(id);
     }
     Ok(json!({ "id": id.0, "selected": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
@@ -522,7 +538,7 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     // An `id` given is used as given: one that isn't an object id fails (#785).
-    let given = match p.get("id").filter(|v| !v.is_null()) {
+    let given = match crate::cmd::given(p, "id") {
         Some(v) => Some(checked_id(s, v, "layer.clippingMask.toggle")?),
         None => None,
     };
@@ -602,7 +618,7 @@ fn new_sublayer(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let row = st.highlighted_rows().last().and_then(|r| st.doc.layer_containing(*r));
     // A `parent` given is used as given: one that isn't an object id fails (#785).
-    let given = match p.get("parent").filter(|v| !v.is_null()) {
+    let given = match crate::cmd::given(p, "parent") {
         Some(v) => Some(checked_id(s, v, C)?),
         None => None,
     };
@@ -787,7 +803,7 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether `id` lies inside the isolated group or layer (always, outside isolation mode).
-fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
+pub(super) fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
     isolation.is_none_or(|iso| iso != id && doc.ancestry(id).is_some_and(|a| a.contains(&iso)))
 }
 
@@ -1003,7 +1019,11 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "node.move";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
-    let parent = object_param(p, "parent", C)?;
+    // A null `parent` moves the node to the top level, as the params text says.
+    let parent = match p.get("parent") {
+        Some(Value::Null) => None,
+        _ => object_param(p, "parent", C)?,
+    };
     let index = p.get("index").and_then(Value::as_u64).map_or(usize::MAX, index);
     let d = &s.doc()?.doc;
     let n = d.node(id).ok_or(EngineError::NoNode(id))?;
@@ -1136,22 +1156,19 @@ fn artboard_guide_label(p: &Value, cmd: &str) -> Result<Option<Option<LayerColor
     }
 }
 
-/// An artboard command's text param `key`: None when absent or null, else the string. Any other
-/// value, such as 5, is an error: "`{key}` must be a string".
+/// An artboard command's text param `key`, read by [`text_param`](super::text_param): None when
+/// absent, else the string. Any other value, such as null or 5, is an error: "`{key}` must be a
+/// string".
 fn artboard_str<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) => Ok(Some(v)),
-        Some(_) => Err(bad(cmd, format!("`{key}` must be a string"))),
-    }
+    super::text_param(p, key, cmd)
 }
 
-/// An artboard command's `side` param: None when absent or null, else the side it names. Any other
+/// An artboard command's `side` param: None when absent, else the side it names. Any other
 /// value is an error that names the four sides.
 pub(crate) fn artboard_side(p: &Value, cmd: &str) -> Result<Option<ArtboardSide>> {
     let bad_side = || bad(cmd, "`side` must be \"left\", \"right\", \"top\" or \"bottom\"");
-    match p.get("side") {
-        None | Some(Value::Null) => Ok(None),
+    match super::given(p, "side") {
+        None => Ok(None),
         Some(Value::String(v)) => ArtboardSide::parse(v).map(Some).ok_or_else(bad_side),
         Some(_) => Err(bad_side()),
     }
@@ -1170,10 +1187,9 @@ fn video_pixel_aspect(p: &Value, cmd: &str) -> Result<Option<f64>> {
     }
 }
 
-fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
     let d0 = &s.doc()?.doc;
-    let last = d0.artboards.last().map(|a| a.rect).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
-    let def = Rect::new(last.x1 + 20.0, last.y0, last.x1 + 20.0 + last.width(), last.y1);
+    let def = d0.default_new_artboard_rect();
     let color = artboard_color(p, "artboard.new")?.flatten();
     let guide_label = artboard_guide_label(p, "artboard.new")?.flatten();
     check_switches(p, &["showCenterMark", "showCrossHairs", "showVideoSafeAreas"], "artboard.new")?;
@@ -1186,14 +1202,14 @@ fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
             if ["x", "y", "width", "height"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
                 return Err(bad("artboard.new", "`side` places the artboard: leave out x, y, width and height"));
             }
-            let beside = match p.get("beside") {
-                None | Some(Value::Null) => d0.artboards.len().saturating_sub(1),
+            let beside = match super::given(p, "beside") {
+                None => d0.artboards.len().saturating_sub(1),
                 Some(_) => super::appearance::index_param(p, "beside", "artboard.new")?,
             };
             let src = d0.artboards.get(beside).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             src + side.offset(src)
         }
-        None if p.get("beside").is_some_and(|v| !v.is_null()) => return Err(bad("artboard.new", "`beside` needs `side`")),
+        None if super::given(p, "beside").is_some() => return Err(bad("artboard.new", "`beside` needs `side`")),
         None => rect_unclamped(p, def),
     };
     // A size taken from another artboard (`side`, or width or height left out) keeps to the limit too.
@@ -1379,14 +1395,14 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
         check_switches(q, &["locked", "showCenterMark", "showCrossHairs", "showVideoSafeAreas"], "artboard.setProps")?;
         check_numbers(q, &["x", "y", "width", "height"], "artboard.setProps")?;
     }
-    // Scale Artwork with Artboard: resized, an artboard takes the art fully inside it (as Move
-    // Artwork with Artboard gathers it) and its guides from the old rectangle onto the new one.
+    // Scale Artwork with Artboard: resized, an artboard takes the art on it (as Move Artwork with
+    // Artboard gathers it) and its guides from the old rectangle onto the new one.
     let scale_art = bool_or(p, "scaleArt", false);
     // Locked and hidden art too?
     let all = bool_or(p, "lockedAndHidden", s.prefs.move_locked_with_artboard);
     let d = &s.doc()?.doc;
-    // Each artboard's art is the art inside it before any of them changes; an object inside
-    // several of them goes with the first one listed that moves or scales its art.
+    // Each artboard's art is the art on it before any of them changes; an object on several of
+    // them goes with the first one listed that moves or scales its art.
     let mut taken = HashSet::new();
     let mut edits: Vec<ArtboardEdit> = Vec::with_capacity(entries.len());
     for q in entries {
@@ -1470,7 +1486,17 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
         if edits.iter().any(|e| e.fit.is_some_and(|xf| Scaling::factor(xf).is_some())) { super::object::scaling(s, p) } else { Scaling::default() };
     let art: Vec<NodeId> = edits.iter().flat_map(|e| e.art.iter().copied()).collect();
     let patterns = super::object::transform_patterns(s, p, &art)?;
-    s.edit("Artboard Options", |d, _| {
+    let art_scaling = |fit: Option<Affine>| {
+        let mut sc = if fit.is_some_and(|xf| Scaling::factor(xf).is_some()) { scaling } else { Scaling::default() };
+        sc.patterns = patterns;
+        sc
+    };
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        let e = edits.iter().find(|e| e.art.iter().any(|id| ancestors.contains(id)))?;
+        Some((e.transform?, art_scaling(e.fit)))
+    };
+    s.edit_with_mesh_effect("Artboard Options", super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         for e in &edits {
             let a = d.artboards.get_mut(e.index).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = e.now;
@@ -1501,8 +1527,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let id = a.id;
             if let Some(xf) = e.transform {
-                let mut sc = if e.fit.is_some_and(|xf| Scaling::factor(xf).is_some()) { scaling } else { Scaling::default() };
-                sc.patterns = patterns;
+                let sc = art_scaling(e.fit);
                 d.map_artboard_guides(id, xf);
                 for id in &e.art {
                     if let Some(n) = d.node_mut(*id) {
@@ -1607,7 +1632,7 @@ mod tests {
                 NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                     let Some((clip, rest)) = children.split_first() else { return false };
                     let paint = clip.clip_paint();
-                    if (paint.fill.is_some() || paint.stroke.is_some()) && meets(clip.visual_bounds_with(s), rect) {
+                    if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && meets(clip.visual_bounds_with(s), rect) {
                         return true;
                     }
                     let Some(b) = c.visual_bounds_with(s).filter(|b| meets(Some(*b), rect)) else { return false };

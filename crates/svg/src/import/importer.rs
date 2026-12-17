@@ -1,6 +1,6 @@
 use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, is_plain, made_up, rule, uncut, unique_name, without_ids};
 use super::layers::filter_names;
-use super::prepass::link;
+use super::prepass::{Label, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
@@ -9,6 +9,7 @@ use super::{
 use crate::SvgError;
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
+use std::collections::HashSet;
 use vectorcraft_color::GradientSpread;
 
 /// How many clip paths deep (`<clipPath clip-path>`) an object's clip is read.
@@ -125,7 +126,146 @@ impl Importer {
 
     /// The object name for an element id: its label (see [`labels`]), else the id itself.
     pub(super) fn name_of<'a>(&'a self, id: &'a str) -> &'a str {
-        self.labels.get(id).map_or(id, String::as_str)
+        self.labels.get(id).map_or(id, |label| label.name.as_str())
+    }
+
+    /// Store custom IDs independently of the Layers name. IDs generated from that name
+    /// should continue to follow renames.
+    pub(super) fn keep_imported_id(id: &str, label: Option<&Label>, node: &mut Node) {
+        let Some(label) = label.filter(|label| label.explicit_id || label.from_data_name) else { return };
+        if made_up(id) || !crate::source::valid_id(id) {
+            return;
+        }
+        let base = crate::export::sanitize_id(&label.name);
+        // Unique export IDs prepend `u`, ten lowercase hex digits and a hyphen.
+        let matches_name = |candidate: &str| {
+            candidate == base
+                || candidate.strip_prefix('u').and_then(|rest| rest.split_once('-')).is_some_and(|(hex, name)| {
+                    name == base && hex.len() == 10 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        };
+        let generated = matches_name(id) || (label.has_unsuffixed_id && id.rsplit_once('-').is_some_and(|(stem, _)| matches_name(stem)));
+        if label.explicit_id || !generated {
+            node.edit_attrs(|attrs| attrs.svg_id = Some(id.to_owned()));
+        }
+    }
+
+    /// A marked group exposed by folding unnamed single-child wrappers. Track the resulting
+    /// blend mode so two non-normal blends still keep their intervening group.
+    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode)> {
+        if self.filter_clips.contains(&(g as *const usvg::Group as usize)) {
+            return None;
+        }
+        if self.sublayers.contains(g.id()) {
+            return Some((g, g.blend_mode()));
+        }
+        if !(g.id().is_empty() || made_up(g.id()))
+            || g.clip_path().is_some()
+            || g.mask().is_some()
+            || self.text_slot(g).is_some()
+            || self.data.contains_key(g.id())
+            || self.events.contains_key(g.id())
+        {
+            return None;
+        }
+        // Conversion removes empty branches before testing for a single child. Only
+        // reserved destinations and pending guide names can keep empty marked groups.
+        let mut children = g.children().iter().filter(|c| !self.discarded_guide_sibling(c, names));
+        let Some(usvg::Node::Group(child)) = children.next() else { return None };
+        if children.next().is_some() {
+            return None;
+        }
+        let (layer, child_blend) = self.exposed_sublayer(child, names)?;
+        if g.blend_mode() != usvg::BlendMode::Normal && child_blend != usvg::BlendMode::Normal
+            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || layer.mask().is_some())
+        {
+            return None;
+        }
+        Some((layer, if g.blend_mode() == usvg::BlendMode::Normal { child_blend } else { g.blend_mode() }))
+    }
+
+    /// Empty groups disappear unless reserved or still needed by a guide. Clipping
+    /// groups and text placeholders have their own conversion paths, so keep those here.
+    fn discarded_guide_sibling(&self, n: &usvg::Node, names: &HashSet<&str>) -> bool {
+        match n {
+            usvg::Node::Group(g) => {
+                !self.guide_layers.contains(g.id())
+                    && !(self.sublayers.contains(g.id()) && names.contains(self.name_of(g.id())))
+                    && g.clip_path().is_none()
+                    && self.text_slot(g).is_none()
+                    && g.children().iter().all(|c| self.discarded_guide_sibling(c, names))
+            }
+            usvg::Node::Text(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Only direct marked children after wrapper folding become sublayers.
+    pub(super) fn retain_guide_layers(&mut self, parent: &usvg::Group, names: &mut HashSet<&str>, depth: usize, max_depth: usize) {
+        if depth >= max_depth {
+            return;
+        }
+        for child in parent.children() {
+            let usvg::Node::Group(g) = child else { continue };
+            let Some((g, _)) = self.exposed_sublayer(g, names) else { continue };
+            // A container at the depth cap is replaced by its children when nonempty.
+            let survives = depth + 1 < max_depth || g.children().iter().all(|c| self.discarded_guide_sibling(c, names));
+            if survives && names.remove(self.name_of(g.id())) {
+                self.guide_layers.insert(g.id().to_string());
+            }
+            self.retain_guide_layers(g, names, depth + 1, max_depth);
+        }
+    }
+
+    /// Observe filter wrappers through conversion before reserving empty destinations. Empty
+    /// groups have no painted bounds, so retaining them cannot introduce a region clip. Use the
+    /// same conversion and bounds checks as the final pass, including effects and transforms.
+    pub(super) fn discover_filter_clips(
+        &mut self,
+        top: &usvg::Group,
+        base: Affine,
+        names: &HashSet<&str>,
+        is_layer: impl Fn(&Self, &usvg::Node) -> bool,
+    ) -> Result<(), SvgError> {
+        fn needed(im: &Importer, g: &usvg::Group, names: &HashSet<&str>, filtered: bool) -> bool {
+            let filtered = filtered || !g.filters().is_empty();
+            filtered && im.sublayers.contains(g.id()) && names.contains(im.name_of(g.id()))
+                || g.children().iter().any(|c| matches!(c, usvg::Node::Group(g) if needed(im, g, names, filtered)))
+        }
+        // Unrelated filters do not affect destination selection and need no extra conversion.
+        if names.is_empty() || self.filter_sources.is_empty() || !needed(self, top, names, false) {
+            return Ok(());
+        }
+        let doc = self.doc.clone();
+        let warnings = self.warnings.len();
+        let converted_nodes = self.converted_nodes;
+        for c in top.children() {
+            if is_layer(self, c) {
+                if let usvg::Node::Group(g) = c {
+                    drop(self.children(g, base * aff(g.transform())));
+                }
+            } else {
+                drop(self.node(c, base));
+            }
+        }
+        // Only the observed wrappers survive this pass. Restore allocation, assets and naming
+        // so the real import charges each object once and retains its original finding order.
+        self.doc = doc;
+        self.warnings.truncate(warnings);
+        self.converted_nodes = converted_nodes;
+        self.patterns.clear();
+        self.symbols.clear();
+        self.symbol_names.clear();
+        self.symbol_suffixes.clear();
+        self.pattern_suffixes.clear();
+        self.image_keys.clear();
+        self.sublayer_groups.clear();
+        self.found.clear();
+        self.nested_svg_images = 0;
+        match self.error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Allocate a fresh node id within [`Importer::max_nodes`].
@@ -148,6 +288,7 @@ impl Importer {
         let mut n = Node::new(nid, kind);
         if !id.is_empty() && !made_up(id) {
             n.name = Some(self.name_of(id).to_string());
+            Self::keep_imported_id(id, self.labels.get(id), &mut n);
             if self.wanted.contains(id) {
                 self.found.entry(id.to_string()).or_insert(nid);
             }
@@ -352,7 +493,7 @@ impl Importer {
             let children = self.clipped(cp, ts, children, &label)?;
             self.named(id, NodeKind::Group { children, clip: true })?
         } else {
-            if children.is_empty() {
+            if children.is_empty() && !self.guide_layers.contains(g.id()) {
                 return None;
             }
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
@@ -400,8 +541,12 @@ impl Importer {
         if g.filters().is_empty() || !fx::imported(g.filters(), ts, &self.blends, &self.filter_sources).is_some_and(|(_, live)| live) {
             return Some(n);
         }
+        let id = n.id;
         for f in g.filters() {
             n = self.region_clipped(n, f.rect(), ts)?;
+        }
+        if n.id != id {
+            self.filter_clips.insert(g as *const usvg::Group as usize);
         }
         Some(n)
     }
@@ -660,7 +805,7 @@ impl Importer {
             usvg::SpreadMethod::Reflect => GradientSpread::Reflect,
             usvg::SpreadMethod::Repeat => GradientSpread::Repeat,
         };
-        Paint::Gradient(Box::new(GradientPaint { gradient, geom: Some(geom), angle: geom.angle_deg(), swatch: None, freeform: None }))
+        Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), angle: geom.angle_deg(), ..GradientPaint::new(gradient) }))
     }
 
     /// `<pattern>` → a pattern swatch painted with the pattern's tile placement. The swatch art is
@@ -804,7 +949,10 @@ impl Importer {
             NodeKind::Image(Box::new(ImageObject { key, width: pw, height: ph, xf, link, placement: Default::default(), pixels: None })),
         )?;
 
-        if i.rendering_mode() == usvg::ImageRendering::Pixelated {
+        // `pixelated` is the Pixelated setting, and so are `crisp-edges` and `optimizeSpeed`, which
+        // SVG export writes for a 1-bit image mask and the SVG renderer draws with nearest
+        // sampling too.
+        if matches!(i.rendering_mode(), usvg::ImageRendering::Pixelated | usvg::ImageRendering::CrispEdges | usvg::ImageRendering::OptimizeSpeed) {
             node.extras_mut().pixelated = true;
         }
 
@@ -898,6 +1046,8 @@ mod tests {
             foreign: HashMap::new(),
             sublayers: HashSet::new(),
             sublayer_groups: HashSet::new(),
+            guide_layers: HashSet::new(),
+            filter_clips: HashSet::new(),
             ellipses: HashSet::new(),
             screen: 1.0,
             converted_nodes: 0,

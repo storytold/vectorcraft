@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::{JobAnswer, JobProgress};
 use serde_json::json;
 
@@ -19,6 +20,9 @@ use crate::VectorcraftApp;
 
 /// Seconds a job runs before the window opens.
 pub const DELAY: f64 = 0.4;
+
+/// Seconds between count announcements so the live region reads one count at a time.
+const COUNT_ANNOUNCE_EVERY: f64 = 1.0;
 
 /// What a job table shows of its first job in the progress window.
 pub(crate) struct Shown {
@@ -48,7 +52,7 @@ pub(crate) fn now(app: &VectorcraftApp) -> f64 {
 
 /// The window of the first table that has a job it shows. Opening and placing wait for the tables
 /// before them, as the windows never showed together.
-fn first(app: &VectorcraftApp) -> Option<Shown> {
+fn first(app: &mut VectorcraftApp) -> Option<Shown> {
     crate::background::shown(app)
         .or_else(|| crate::plugin_runs::shown(app))
         .or_else(|| crate::trace_runs::shown(app))
@@ -71,7 +75,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if app.asking_dialog_open() {
         return;
     }
-    let Shown { title, step, fraction, counts, queued, cancel, hide, .. } = shown;
+    let Shown { title, step, fraction, counts, queued, started, cancel, hide } = shown;
+    let time = ui.ctx().input(|i| i.time);
+    announce_counts(ui.ctx(), &title, started, counts.as_deref(), time);
     let mut window = JobProgress::new(title, step).fraction(fraction).can_hide(hide.is_some());
     if let Some(counts) = counts {
         window = window.counts(counts);
@@ -92,6 +98,34 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Announces the first count of a job and changed counts at most once per second.
+fn announce_counts(ctx: &egui::Context, title: &str, started: f64, counts: Option<&str>, time: f64) {
+    #[derive(Clone)]
+    struct Announcement {
+        title: String,
+        started: u64,
+        counts: String,
+        time: f64,
+    }
+
+    let Some(counts) = counts else { return };
+    let id = egui::Id::unique("vectorcraft-job-progress-counts");
+    let started = started.to_bits();
+    let due = ctx.data_mut(|d| {
+        let last = d.get_temp_mut_or_default::<Option<Announcement>>(id);
+        let due = last
+            .as_ref()
+            .is_none_or(|last| last.title != title || last.started != started || (last.counts != counts && time - last.time >= COUNT_ANNOUNCE_EVERY));
+        if due {
+            *last = Some(Announcement { title: title.to_string(), started, counts: counts.to_string(), time });
+        }
+        due
+    });
+    if due {
+        announce(ctx, counts, Politeness::Polite);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -102,6 +136,24 @@ mod tests {
 
     use super::DELAY;
     use crate::{Services, VectorcraftApp, background};
+
+    #[test]
+    fn announce_counts_limits_changes_to_one_per_second() {
+        let ctx = crate::testing::ui_context();
+        let frame = |time, title, started, count| {
+            let raw = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| super::announce_counts(ui.ctx(), title, started, Some(count), time));
+            out.textures_delta.clear();
+            craft::ui::runtime::frame::take_output(&ctx).announcements
+        };
+        assert_eq!(frame(0.0, "Opening Pages.pdf", 0.0, "Page 2 of 40"), ["Page 2 of 40"]);
+        assert!(frame(0.125, "Opening Pages.pdf", 0.0, "Page 3 of 40").is_empty());
+        assert!(frame(0.5, "Opening Pages.pdf", 0.0, "Page 4 of 40").is_empty());
+        assert_eq!(frame(1.0, "Opening Pages.pdf", 0.0, "Page 5 of 40"), ["Page 5 of 40"]);
+        assert!(frame(2.0, "Opening Pages.pdf", 0.0, "Page 5 of 40").is_empty());
+        assert_eq!(frame(2.125, "Opening Other.pdf", 0.0, "Page 5 of 40"), ["Page 5 of 40"]);
+        assert_eq!(frame(2.25, "Opening Other.pdf", 2.0, "Page 5 of 40"), ["Page 5 of 40"]);
+    }
 
     /// An app whose background writer waits until `go` is set. Its clock stands still: a job is only
     /// old enough for its window after [`age`].

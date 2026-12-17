@@ -7,6 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
+pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
 pub mod brushlib;
@@ -19,6 +20,7 @@ pub mod colortheme;
 pub mod compositefonts;
 mod compoundshape;
 pub mod conceptvector;
+pub(crate) mod connector;
 pub(crate) mod create;
 mod css;
 mod cut;
@@ -30,7 +32,7 @@ mod docmenu;
 pub(crate) mod docsetup;
 mod draw2;
 mod edit;
-mod effectcmd;
+pub(crate) mod effectcmd;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
@@ -38,7 +40,7 @@ pub mod findfiles;
 pub mod flare;
 pub mod flatten;
 pub mod fontfiles;
-mod fonts;
+pub(crate) mod fonts;
 pub(crate) mod freeform;
 pub mod globaledit;
 pub(crate) mod gradient;
@@ -58,6 +60,7 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
 pub(crate) mod newart;
@@ -73,6 +76,8 @@ mod paint;
 mod panelcmds;
 pub mod params;
 mod path;
+pub use path::can_join_selection;
+pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
 mod patterncmds;
 pub mod patternlib;
@@ -91,6 +96,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
+mod repeater;
 pub mod scripts;
 pub(crate) mod select;
 pub(crate) mod shaper;
@@ -101,6 +107,7 @@ mod stroke;
 mod style;
 pub use style::styled_node;
 pub mod stylelib;
+mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
 mod swatch;
@@ -120,7 +127,9 @@ pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
+pub(crate) mod typepath;
 mod variablecmds;
+pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -131,7 +140,8 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
-use vectorcraft_doc::NodeId;
+pub(crate) use vectorcraft_doc::owns_members_appearance;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::{EngineError, Result, Session};
 
@@ -174,6 +184,54 @@ pub struct CommandInfo {
     /// The same schema in the form an MCP tool's `inputSchema` takes ([`input_schema`]).
     #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
+}
+
+/// Narrows a serialized command catalogue: `filter` (or `query`) on the
+/// id, label and menu path, `menu` on the menu path, `enabledOnly`, and `brief` (no `params`
+/// text, `schema` or `inputSchema`: the full catalogue is too large for many clients, #2173).
+pub fn filter_command_catalog(all: Value, a: &Value) -> Value {
+    let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_lowercase).filter(|s| !s.is_empty());
+    let needle = text("filter").or_else(|| text("query"));
+    let in_menu = text("menu");
+    let enabled_only = a.get("enabledOnly").and_then(Value::as_bool).unwrap_or(false);
+    let brief = a.get("brief").and_then(Value::as_bool).unwrap_or(false);
+    if needle.is_none() && in_menu.is_none() && !enabled_only && !brief {
+        return all;
+    }
+    let Value::Array(list) = all else { return all };
+    let menu_path = |c: &Value, sep: &str| {
+        c.get("menu")
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(sep))
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let hit = |c: &Value| {
+        if enabled_only && c.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        if let Some(m) = &in_menu
+            && !menu_path(c, " > ").contains(m.as_str())
+        {
+            return false;
+        }
+        let Some(n) = &needle else { return true };
+        let field = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_lowercase();
+        field("id").contains(n.as_str()) || field("label").contains(n.as_str()) || menu_path(c, " ").contains(n.as_str())
+    };
+    Value::Array(
+        list.into_iter()
+            .filter(hit)
+            .map(|mut c| {
+                if brief && let Some(o) = c.as_object_mut() {
+                    for key in ["params", "schema", "inputSchema"] {
+                        o.remove(key);
+                    }
+                }
+                c
+            })
+            .collect(),
+    )
 }
 
 /// `schema` as an MCP tool input schema: the root `type` is `"object"`, since the arguments are
@@ -244,6 +302,11 @@ pub fn has_anchors(s: &Session) -> std::result::Result<(), String> {
 pub fn has_multi(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
     if st.selection.len() < 2 { Err("select at least two objects".into()) } else { Ok(()) }
+}
+/// The outermost selected objects in paint order, for commands that act on whole objects.
+/// Returns an empty list when there is no document, no selection, or a selected part of a dynamic symbol instance.
+pub fn selected_root_ids(s: &Session) -> Vec<NodeId> {
+    edit::selected_roots(s).unwrap_or_default()
 }
 /// The isolated group, layer or object in isolation mode. Pattern editing mode, opacity mask
 /// editing and symbol editing mode isolate their own layer, which does not count here; an object
@@ -343,6 +406,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(live::specs());
         v.extend(colorcmds::specs());
         v.extend(colormgmt::specs());
+        v.extend(connector::specs());
         v.extend(typemenu::specs());
         v.extend(textedit::specs());
         v.extend(inline::specs());
@@ -371,6 +435,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(shaper::specs());
         v.extend(brushsym::specs());
         v.extend(patterncmds::specs());
+        v.extend(repeater::specs());
         v.extend(intertwine::specs());
         v.extend(objects_on_path::specs());
         v.extend(prefscmds::specs());
@@ -393,6 +458,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
         v.extend(svgfilter::specs());
+        v.extend(svg_source::specs());
         v.extend(newart::specs());
         v.extend(colortheme::specs());
         v.extend(fileio::pdf::specs());
@@ -455,6 +521,9 @@ pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result
     if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
     }
+    if crate::DRAWS_NEW_ART.contains(&spec.id) {
+        return create::unselected_if_asked(s, p, spec.id, |s| (spec.run)(s, p));
+    }
     if matches!(spec.id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
         return paint::object_only(s, p, spec.id, |s| (spec.run)(s, p));
     }
@@ -470,6 +539,33 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 }
 
 // ---------- param helpers ----------
+
+thread_local! {
+    /// Whether the command running on this thread plays a saved step ([`Session::replaying`]).
+    static SAVED_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with [`given`] reading an explicit null as an omitted value when `saved`, as the readers
+/// below did when steps saved by an older version were recorded, and put the earlier setting back.
+pub(crate) fn reading_saved_step<T>(saved: bool, f: impl FnOnce() -> T) -> T {
+    let outer = SAVED_STEP.replace(saved);
+    let r = f();
+    SAVED_STEP.set(outer);
+    r
+}
+
+/// The value `p` gives for `key`, for the readers below, which take a default or `None` only when
+/// the key is left out: an explicit null is a value of the wrong type, and an error. While a saved
+/// step plays ([`reading_saved_step`]), a null reads as an omitted value.
+fn given<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
+    p.get(key).filter(|v| !(v.is_null() && SAVED_STEP.get()))
+}
+
+/// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
+/// so the other command takes its default.
+pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
+    Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
+}
 
 pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -494,15 +590,15 @@ pub(crate) fn u64_req(p: &Value, key: &str, cmd: &str) -> Result<u64> {
         Some(v) => v.as_u64().ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number"))),
     }
 }
-/// The number `p` gives for `key`, or `default` when `p` leaves it out or gives null. Any other
-/// value, such as `"40"`, is an error: "`{key}` must be a number, not {v}".
+/// The number `p` gives for `key`, or `default` when `p` leaves it out. Any other value, null and
+/// `"40"` included, is an error: "`{key}` must be a number, not {v}".
 pub(crate) fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
+    match given(p, key) {
+        None => Ok(default),
         Some(v) => v.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a number, not {v}"))),
     }
 }
-/// Error unless each of `keys` that `p` gives is a number (or null), as [`number_or`] reads them: an
+/// Error unless each of `keys` that `p` gives is a number, as [`number_or`] reads them: an
 /// optional number read with [`f64_or`] would otherwise fall back to its default for a string such as
 /// `"60 mm"` (#1952).
 pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
@@ -514,16 +610,15 @@ pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
 pub(crate) fn bool_or(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
-/// The true or false `p` gives for `key`, or `default` when `p` leaves it out or gives null. Any
-/// other value, such as `"false"`, is an error: "`{key}` must be true or false".
+/// The true or false `p` gives for `key`, or `default` when `p` leaves it out. Any other value,
+/// null and `"false"` included, is an error: "`{key}` must be true or false".
 pub(crate) fn switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
+    match given(p, key) {
+        None => Ok(default),
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
     }
 }
-/// Error unless each of `keys` that `p` gives is true or false (or null), as [`switch_or`] reads
-/// them.
+/// Error unless each of `keys` that `p` gives is true or false, as [`switch_or`] reads them.
 pub(crate) fn check_switches(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
     for key in keys {
         switch_or(p, key, false, cmd)?;
@@ -533,11 +628,11 @@ pub(crate) fn check_switches(p: &Value, keys: &[&str], cmd: &str) -> Result<()> 
 pub(crate) fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
 }
-/// The string `p` gives for `key`, or `None` when `p` leaves it out or gives null. Any other
-/// value, such as `5`, is an error: "`{key}` must be a string".
+/// The string `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null and `5`
+/// included, is an error: "`{key}` must be a string".
 pub(crate) fn text_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match given(p, key) {
+        None => Ok(None),
         Some(Value::String(v)) => Ok(Some(v)),
         Some(_) => Err(bad(cmd, format!("`{key}` must be a string"))),
     }
@@ -545,13 +640,13 @@ pub(crate) fn text_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Optio
 pub(crate) fn id_param(p: &Value, key: &str) -> Option<NodeId> {
     p.get(key).and_then(Value::as_u64).map(NodeId)
 }
-/// The object ids `p` gives for `key`, or `None` when `p` leaves it out or gives null. A value that
-/// is not an array, or an entry that is not a non-negative integer, is an error with the message
-/// [`checked_ids_param`] gives, so no entry is dropped. Whether each id names an object is left to
-/// the caller.
+/// The object ids `p` gives for `key`, or `None` when `p` leaves it out. A value that is not an
+/// array (null included), or an entry that is not a non-negative integer, is an error with the
+/// message [`checked_ids_param`] gives, so no entry is dropped. Whether each id names an object is
+/// left to the caller.
 pub(crate) fn ids_param(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec<NodeId>>> {
-    let values = match p.get(key) {
-        None | Some(Value::Null) => return Ok(None),
+    let values = match given(p, key) {
+        None => return Ok(None),
         Some(Value::Array(a)) => a,
         Some(_) => return Err(bad(cmd, format!("{key} must be an array of non-negative integer object ids"))),
     };
@@ -564,17 +659,17 @@ fn id_entry(value: &Value, key: &str, index: usize, cmd: &str) -> Result<NodeId>
 }
 /// The objects `p` gives `command`: its `ids`, else its `id` as `ids` of one (as [`targets`] reads
 /// them), each checked ([`checked_id`]): a malformed one, or one naming no object, is an error,
-/// never the selection. `None` when it gives neither (or gives them as `null`).
+/// never the selection. `None` when it gives neither; a null `ids` or `id` is an error.
 pub(crate) fn given_objects(s: &Session, p: &Value, command: &str) -> Result<Option<Vec<NodeId>>> {
     given_nodes(s, p, command, false)
 }
 /// The nodes `p` gives `command`, as [`given_objects`] reads them; ruler guide nodes are taken
 /// too when `guides`, else refused.
 pub(crate) fn given_nodes(s: &Session, p: &Value, command: &str, guides: bool) -> Result<Option<Vec<NodeId>>> {
-    if p.get("ids").is_some_and(|v| !v.is_null()) {
+    if given(p, "ids").is_some() {
         return checked_nodes_param(s, p, "ids", command, guides).map(Some);
     }
-    match p.get("id").filter(|v| !v.is_null()) {
+    match given(p, "id") {
         None => Ok(None),
         // A step reference a batch couldn't resolve, as `targets` reports it, under the command.
         Some(Value::String(r)) if r.starts_with('$') => {
@@ -586,10 +681,10 @@ pub(crate) fn given_nodes(s: &Session, p: &Value, command: &str, guides: bool) -
 /// The objects `p` gives `command`, as [`given_objects`] reads them, checked only for their form:
 /// for a command that looks its objects up itself, outside the document's layers too.
 pub(crate) fn given_object_ids(p: &Value, command: &str) -> Result<Option<Vec<NodeId>>> {
-    if p.get("ids").is_some_and(|v| !v.is_null()) {
+    if given(p, "ids").is_some() {
         return ids_param(p, "ids", command);
     }
-    match p.get("id").filter(|v| !v.is_null()) {
+    match given(p, "id") {
         None => Ok(None),
         Some(Value::String(r)) if r.starts_with('$') => {
             Err(bad(command, format!("`id` is the step reference {r:?}, which only `run` and `command_batch` resolve")))
@@ -605,11 +700,11 @@ pub(crate) fn index(v: u64) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 /// The whole number of 0 or more that `p` gives for `key`, read with [`index`], or `None` when `p`
-/// leaves it out or gives null. Any other value, such as `"3"`, `2.5`, `-1` or `true`, is an error
-/// under `cmd`: "`{key}` must be a whole number".
+/// leaves it out. Any other value, such as null, `"3"`, `2.5`, `-1` or `true`, is an error under
+/// `cmd`: "`{key}` must be a whole number".
 pub(crate) fn index_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match given(p, key) {
+        None => Ok(None),
         Some(v) => v.as_u64().map(|n| Some(index(n))).ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number"))),
     }
 }
@@ -630,13 +725,9 @@ pub(crate) fn checked_nodes_param(s: &Session, p: &Value, key: &str, command: &s
 }
 
 /// The objects a command acts on: `ids` when given (every one checked, and those inside another
-/// given one dropped), else (`ids` left out or null) the selected objects.
+/// given one dropped), else (`ids` left out) the selected objects. A null `ids` is an error.
 pub(crate) fn checked_ids_or_selection(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
-    if p.get("ids").is_some_and(|v| !v.is_null()) {
-        Ok(edit::outermost(&s.doc()?.doc, checked_ids_param(s, p, "ids", command)?))
-    } else {
-        edit::selected_roots(s)
-    }
+    if given(p, "ids").is_some() { Ok(edit::outermost(&s.doc()?.doc, checked_ids_param(s, p, "ids", command)?)) } else { edit::selected_roots(s) }
 }
 
 pub(crate) fn checked_id(s: &Session, value: &Value, command: &str) -> Result<NodeId> {
@@ -742,10 +833,10 @@ pub(crate) fn hex_with_alpha(s: &str) -> bool {
     matches!(h.len(), 4 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// The color `p` gives for `key`, read by [`color_value`]: `None` when `p` leaves it out or gives
-/// null. Any other value that is not a color is an error: "bad color {v}".
+/// The color `p` gives for `key`, read by [`color_value`]: `None` when `p` leaves it out. Any other
+/// value that is not a color, null included, is an error: "bad color {v}".
 pub(crate) fn color_param(p: &Value, key: &str, cmd: &str) -> Result<Option<Color>> {
-    match p.get(key).filter(|v| !v.is_null()) {
+    match given(p, key) {
         None => Ok(None),
         Some(v) => color_value(v).map(Some).ok_or_else(|| bad(cmd, format!("bad color {v}"))),
     }
@@ -763,10 +854,10 @@ fn unresolved_reference(r: &str) -> EngineError {
 
 /// The objects `p` names for a command whose `id` can only be an object id: its `ids`, else its
 /// `id` as `ids` of one. A value that isn't an object id is an error, never the selection (#785).
-/// `None` when `p` gives neither (or gives them as `null`). The ids are not looked up in the
-/// document.
+/// `None` when `p` gives neither; a null `ids` or `id` is an error. The ids are not looked up in
+/// the document.
 pub(crate) fn named_ids(p: &Value) -> Result<Option<Vec<NodeId>>> {
-    match p.get("ids").filter(|v| !v.is_null()) {
+    match given(p, "ids") {
         Some(Value::Array(a)) => return a.iter().map(object_id).collect::<Result<Vec<_>>>().map(Some),
         Some(v) => return Err(EngineError::Other(format!("`ids` must be an array of object ids, not {v}"))),
         None => {}
@@ -775,10 +866,10 @@ pub(crate) fn named_ids(p: &Value) -> Result<Option<Vec<NodeId>>> {
 }
 
 /// The object `p`'s `id` names, for a command whose `id` can only be an object id: a value that
-/// isn't an object id is an error, never the selection (#785). `None` when `p` leaves `id` out (or
-/// gives it as `null`). The id is not looked up in the document.
+/// isn't an object id, null included, is an error, never the selection (#785). `None` when `p`
+/// leaves `id` out. The id is not looked up in the document.
 pub(crate) fn named_id(p: &Value) -> Result<Option<NodeId>> {
-    match p.get("id").filter(|v| !v.is_null()) {
+    match given(p, "id") {
         None => Ok(None),
         Some(Value::String(r)) if r.starts_with('$') => Err(unresolved_reference(r)),
         Some(v) => object_id(v).map(Some),
@@ -786,12 +877,12 @@ pub(crate) fn named_id(p: &Value) -> Result<Option<NodeId>> {
 }
 
 /// The object `p` gives as `key`, for a command that acts on the selection (or makes something new)
-/// without it: `None` when `p` leaves it out or gives null. Any other value that isn't an object id
-/// (`"abc"`, `"5"`, `true`, `{}`, `-1`, `2.5`) is an error under `cmd` that names `key`, never the
+/// without it: `None` when `p` leaves it out. Any other value that isn't an object id (null,
+/// `"abc"`, `"5"`, `true`, `{}`, `-1`, `2.5`) is an error under `cmd` that names `key`, never the
 /// selection. The id is not looked up in the document.
 pub(crate) fn object_param(p: &Value, key: &str, cmd: &str) -> Result<Option<NodeId>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match given(p, key) {
+        None => Ok(None),
         Some(Value::String(r)) if key == "id" && r.starts_with('$') => {
             Err(bad(cmd, format!("`id` is the step reference {r:?}, which only `run` and `command_batch` resolve")))
         }
@@ -817,28 +908,50 @@ pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// A group or layer that a paint command gives to its contents: any but a compound shape.
+fn stands_for_contents(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape()
+}
+
+/// Returns the object whose appearance draws selected or given object `n`: the outermost compound
+/// path (#3692) or compound shape `n` is in, at any depth, else `n` itself, for every kind of object.
+/// The compound draws everything in it, including a Live Paint group, which draws nothing of its own
+/// there. [`leaf_targets`] changes this object's paint, and the proxies and the Stroke panel show it.
+pub(crate) fn appearance_owner<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
+    d.appearance_owner(n)
+}
+
 /// Leaves whose appearance a paint command changes: groups and layers expand to their contents,
 /// and compound paths and compound shapes own their members' appearance, so a member stands for
-/// its compound path (#3692) or compound shape, which is listed once.
+/// its compound path or compound shape ([`appearance_owner`]), which is listed once.
 pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
-    use vectorcraft_doc::NodeKind;
+    leaf_targets_with_contents(s, ids, false)
+}
+
+/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups and
+/// layers in a compound expand to their contents too, and a selected member keeps its own stack.
+pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
+    leaf_targets_with_contents(s, ids, true)
+}
+
+fn leaf_targets_with_contents(s: &Session, ids: &[NodeId], contents: bool) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
-    let owns = |n: &vectorcraft_doc::Node| matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape();
-    let compound = |id: NodeId| d.parent_of(id).filter(|p| d.node(*p).is_some_and(owns));
     let mut out = vec![];
     for id in ids {
         // A ruler guide has no appearance to paint, given or in a layer.
         let Some(n) = d.node(*id).filter(|n| !n.is_ruler_guide()) else { continue };
-        match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => n.walk(&mut |c| {
-                if (!c.is_container() && !c.is_ruler_guide()) || owns(c) {
+        let n = if contents { n } else { appearance_owner(d, n) };
+        if stands_for_contents(n) {
+            n.walk(&mut |c| {
+                if (!c.is_container() && !c.is_ruler_guide()) || owns_members_appearance(c) {
                     out.push(c.id)
                 }
-            }),
-            _ => out.push(compound(*id).unwrap_or(*id)),
+            });
+        } else {
+            out.push(n.id);
         }
     }
-    let comp: std::collections::HashSet<NodeId> = out.iter().filter(|id| d.node(**id).is_some_and(owns)).copied().collect();
+    let comp: std::collections::HashSet<NodeId> = out.iter().filter(|id| d.node(**id).is_some_and(owns_members_appearance)).copied().collect();
     if !comp.is_empty() {
         // A compound shape's members lie at any depth in it.
         out.retain(|id| !d.ancestry(*id).is_some_and(|up| up.iter().rev().skip(1).any(|a| comp.contains(a))));
@@ -881,10 +994,14 @@ pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<
 /// The most presets one presets file imports: each is looked up among the saved ones.
 pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 
+#[cfg(test)]
+pub(crate) use effectcmd::effect_lists_matched;
+
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
-pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop};
+pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
+pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
 /// Document Info's category titles, the Objects category's count labels, and how its image rows
 /// write a resolution and a number of bytes.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
@@ -892,14 +1009,20 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::locked_within;
-pub(crate) use object::bounds_rewrite;
-pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned};
+pub use object::selection_has_clipping_release_target;
+pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
+pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
-pub(crate) use paint::{asks_defaults_only, painting_tool_of};
+pub(crate) use paint::painting_tool_of;
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;
+
+/// Whether the command explicitly requests the default-paint route, before it runs.
+pub(crate) fn asks_defaults_only(id: &str, p: &Value) -> bool {
+    paint::asks_defaults_only(p) || (id == "paint.sampleColor" && xform::sample_has_empty_ids(p))
+}
 
 /// What the fill and stroke proxies read from the selected objects, kept with the selection
 /// ([`crate::doc_state::SelectionRecord`]).
@@ -909,6 +1032,8 @@ pub(crate) use paint::SelectionPaints;
 pub(crate) use paint::live_paint_covered;
 #[cfg(test)]
 pub(crate) use paint::{PAINTS_READ, WEIGHTS_READ};
+#[cfg(test)]
+pub(crate) use stroke::ENCLOSURE_NODES_READ;
 
 /// A date param in Unix seconds that defaults to the clock: `None` when absent (now, see
 /// [`clock_date`]), `Some(None)` for null (no date), else `Some(Some(seconds))`.
@@ -998,6 +1123,10 @@ pub use brushsym::reset_transformation_changes;
 /// Whether an object is a symbol set (the Symbolism Tools Options' Symbol Set Density applies to
 /// the selected ones).
 pub use brushsym::is_symbol_set;
+
+/// The objects the brush commands change, and the brush an object's top stroke draws with (the Brushes
+/// panel and Brush Options read them).
+pub use brushsym::{brush_targets, drawn_brush};
 
 /// The Symbols panel's current symbol, as `symbol.list` answers it (the panel reads it on every
 /// frame without running the command).

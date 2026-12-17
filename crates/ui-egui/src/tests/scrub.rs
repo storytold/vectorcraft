@@ -103,6 +103,19 @@ fn scrubbing_w_in_the_app_is_one_undo_step() {
     assert!(!app.session.doc().unwrap().selection.objects.is_empty(), "Escape didn't deselect");
 }
 
+/// With Escape Deselects on (#11352), an Escape that ends a scrub puts the value back and keeps the selection.
+#[test]
+fn escape_ending_a_scrub_keeps_the_selection_with_escape_deselects_on() {
+    let (mut app, ctx) = app_with_rect();
+    app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
+    drag_w(&mut app, &ctx, 40.0, false);
+    assert!(width(&app) > 100.0, "the scrub changes the width: {}", width(&app));
+    app.run("edit.undo", json!({})).unwrap();
+    drag_w(&mut app, &ctx, 40.0, true);
+    assert!((width(&app) - 100.0).abs() < 1e-6, "Escape: {}", width(&app));
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1, "Escape ended the scrub and kept the selection");
+}
+
 /// A scrub does not close an undo group that is open in another document, and that document keeps its edits, when
 /// Escape ends the drag and when the drag is released.
 #[test]

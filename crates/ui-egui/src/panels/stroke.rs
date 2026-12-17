@@ -9,17 +9,17 @@ use std::sync::LazyLock;
 mod profile_picker;
 use profile_picker::{ProfileAction, ProfileActions, ProfileOption, ProfileSample, ProfileSelect};
 
-use craft::behavior::{ColumnWidth, EditEvent, GestureId, IconId, Mixed};
+use craft::behavior::{Codec, ColumnWidth, EditEvent, GestureId, IconId, Mixed, NumberCodec};
 use craft::draw::ui::stroke::{self as draw, StrokeEditor, StrokeField, StrokeSections};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    Bind, EditResponse, Entry, FieldLabelRole, Inner, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
+    Bind, EditResponse, Entry, FieldLabelRole, Inner, LeastWidth, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
 };
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
-use craft::ui::layout_components::{Grid, Row};
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
@@ -42,7 +42,7 @@ use vectorcraft_tools::PaintDefaults;
 use super::{Live, character, current_stroke, live_run, stroke_mixed};
 use crate::VectorcraftApp;
 // PLAN: assumed `crate::edits::{apply_edits, EditPath}` (wg.A16).
-use crate::edits::{EditPath, apply_edits, apply_event};
+use crate::edits::{EditPath, apply_event, apply_number};
 
 /// The Arrowheads row's columns: the start and end heads share the width, and Swap keeps its own.
 const ARROWHEAD_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0), ColumnWidth::Content];
@@ -79,6 +79,24 @@ pub(crate) struct StrokePanel {
     editor_gesture: FieldGesture,
     /// The arrow scale gesture's starting target and targeting state.
     scale_gesture: FieldGesture,
+}
+
+/// The Stroke panel's settings in a pop-up ([`super::popup_view`]), with the gestures of the fields drawn there: the
+/// panel drops its own while its options are hidden.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopupView {
+    hide_options: bool,
+    editor_gesture: FieldGesture,
+    scale_gesture: FieldGesture,
+}
+
+impl PopupView {
+    /// Exchanges the settings with those of `panel`.
+    pub(crate) fn exchange(&mut self, panel: &mut StrokePanel) {
+        std::mem::swap(&mut self.hide_options, &mut panel.hide_options);
+        std::mem::swap(&mut self.editor_gesture, &mut panel.editor_gesture);
+        std::mem::swap(&mut self.scale_gesture, &mut panel.scale_gesture);
+    }
 }
 
 /// The stroke a weight edit goes to.
@@ -393,7 +411,7 @@ struct Ladder {
 /// Every unit a stroke can show in, with its ladder.
 static LADDERS: LazyLock<Vec<(Unit, Ladder)>> = LazyLock::new(|| {
     use Unit::*;
-    [Millimeters, Centimeters, Inches, Pixels, Picas, Points, FeetInches, Feet, Meters, Yards, Q, Ha]
+    [Millimeters, Centimeters, Inches, Pixels, Picas, Points]
         .into_iter()
         .map(|unit| {
             let stops = weight_presets(unit).to_vec();
@@ -407,11 +425,11 @@ static LADDERS: LazyLock<Vec<(Unit, Ladder)>> = LazyLock::new(|| {
 static BLANK_WEIGHT_STOPS: [f64; 2] = [0.25, 0.5];
 
 /// The weight field (Stroke panel, Control bar, Properties panel): Units > Stroke, the presets list, step arrows and
-/// scrubbing by its label, blank when mixed. A plain step stops at each preset (0.52 pt goes down to 0.5 pt, not to
-/// 0 pt); Shift or Page steps the grid by ten.
+/// scrubbing by its label, blank when mixed. A plain step stops at the next distinct preset or grid point. Shift or
+/// Page steps the grid by ten. The field makes room for the widest weight in the shown unit, such as "352.7778 mm".
 // PLAN: the sheet names `NumberField<'static, f64>`; `NumberField::length` takes `Option<f64>`.
 pub(crate) fn weight_number(app: &VectorcraftApp, weight: Option<f64>, target: &EditTarget) -> NumberField<'static> {
-    let field = steps_weight(app, weight, target);
+    let field = steps_weight(app, weight, target, None).sizing(Sizing::Content);
     match weight_ladder(app) {
         Some(l) => field.presets(&l.rows),
         None => field,
@@ -502,7 +520,7 @@ fn may_edit_new_art(app: &VectorcraftApp) -> bool {
     !st.selection.objects.iter().any(|id| edited_path(*id))
 }
 
-fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
+pub(crate) fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
     use std::fmt::Write as _;
 
     struct HashSink(DefaultHasher);
@@ -518,21 +536,50 @@ fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
     sink.0.finish()
 }
 
-/// [`weight_number`] without the presets list: a plain step still stops at each preset.
-pub(crate) fn steps_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsIdSalt) -> NumberField<'static> {
+/// [`weight_number`] without the presets list. A plain step skips a preset with the current display text. Fine steps
+/// compare the underlying point values.
+pub(crate) fn steps_weight(
+    app: &VectorcraftApp,
+    weight: Option<f64>,
+    target: &impl egui::AsIdSalt,
+    compact_decimals: Option<fn(f64, f64) -> usize>,
+) -> NumberField<'static> {
     let unit = app.session.stroke_unit();
-    let lengths =
-        crate::fields::bare_points(LengthUnits::new(UnitKind::Points, shown_kind(unit), 72.0), app.session.prefs.numbers_without_units_are_points);
+    let shown = shown_kind(unit);
+    let lengths = crate::fields::bare_points(LengthUnits::new(UnitKind::Points, shown, 72.0), app.session.prefs.numbers_without_units_are_points);
     let ladder = weight_ladder(app);
     let field = NumberField::length(tl!("Weight"), Bind::given(weight), lengths)
         .range(0.0..=1000.0)
         .step_arrows(StepArrows::Leading)
         .scrub_by_label()
         .edit_target(target);
+    let step_unit = if shown == UnitKind::Points { Unit::Points } else { unit };
+    let one_point = step_unit.from_pt(1.0);
+    let compact_decimals = compact_decimals.filter(|_| weight.is_some()).map(|decimals| move |shown| decimals(shown, one_point));
+    let field = match (weight, compact_decimals) {
+        (Some(pt), Some(decimals)) => field.max_decimals(decimals(step_unit.from_pt(pt))).scrub_decimals(8),
+        _ => field,
+    };
     // The stepper steps the number the field shows; the ladders are in points.
     let in_points = move |stops: &'static [f64], blank: bool| {
-        let step = crate::fields::stops_stepper(1.0, stops, move |pt| unit.format(pt));
-        move |from: f64, direction: i32, scale: f64| unit.from_pt(step(if blank { stops[0] } else { unit.to_pt(from) }, direction, scale))
+        // The unit and locale are the same for both values, so compare their numbers in the codec's default locale.
+        let step = crate::fields::stops_stepper(1.0, stops, move |pt| {
+            if let Some(decimals) = compact_decimals {
+                let shown = step_unit.from_pt(pt);
+                NumberCodec::new(Default::default(), decimals(shown)).format(&Some(shown))
+            } else {
+                step_unit.format(pt)
+            }
+        });
+        move |from: f64, direction: i32, scale: f64| {
+            let from = if blank { stops[0] } else { step_unit.to_pt(from) };
+            let next = if scale < 1.0 {
+                crate::fields::step_through(from, scale, f64::from(direction), stops, |a, b| (a - b).abs() <= scale * 1e-6)
+            } else {
+                step(from, direction, scale)
+            };
+            step_unit.from_pt(next)
+        }
     };
     match ladder {
         // A blank weight (the selected objects differ) steps in points from 0.25 pt, whatever the unit's ladder: up
@@ -552,19 +599,16 @@ fn weight_ladder(app: &VectorcraftApp) -> Option<&'static Ladder> {
 /// Sends a weight edit of `out` to `target`: a scrub or slider drag is one undo step, a typed, stepped or picked
 /// value commits at once, and while the Type tool edits text the weight goes to the selected characters.
 pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target: WeightTarget) {
-    apply_edits(app, &out.edit, EditPath::Preview, |app, weight: &Option<f64>, phase| {
-        let Some(w) = *weight else { return };
-        match target {
-            WeightTarget::Shown if character::text_editing(app).is_some() => {
-                if matches!(phase, Live::Released) {
-                    set(app, json!({"weight": w}));
-                }
+    apply_number(app, &out.edit, |app, w, phase| match target {
+        WeightTarget::Shown if character::text_editing(app).is_some() => {
+            if matches!(phase, Live::Released) {
+                set(app, json!({"weight": w}));
             }
-            WeightTarget::Shown => live_run(app, tl!("Stroke Weight"), "stroke.set", json!({"weight": w}), phase),
-            WeightTarget::Item(index) => {
-                let params = super::appearance::aligned(app, json!({"index": index, "weight": w}));
-                live_run(app, tl!("Stroke Weight"), "appearance.setItem", params, phase);
-            }
+        }
+        WeightTarget::Shown => live_run(app, tl!("Stroke Weight"), "stroke.set", json!({"weight": w}), phase),
+        WeightTarget::Item(index) => {
+            let params = super::appearance::aligned(app, json!({"index": index, "weight": w}));
+            live_run(app, tl!("Stroke Weight"), "appearance.setItem", params, phase);
         }
     });
 }
@@ -584,8 +628,10 @@ fn weight_row(
 
 /// The weight field whose link side label (`label`: the Control bar's "Stroke:", the Properties panel's "Stroke")
 /// opens the Stroke panel in a popover anchored to it, and whose drag scrubs the weight. The field keeps its name,
-/// Weight: the label beside the Stroke chip says which paint it is the weight of.
-pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) {
+/// Weight: the label beside the Stroke chip says which paint it is the weight of. The popover's body is a dock column
+/// wide, as the docked panel is, so the arrowhead row that fills the width does not widen it (#11320). Returns whether
+/// the popover is open after this pass.
+pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
     let target = edit_target(app, ui.ctx());
     let field = weight_row(app, ui, label, side, weight, &target);
@@ -595,8 +641,11 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
         apply_weight(app, &out, WeightTarget::Shown);
         open ^= out.link;
     }
-    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| show(app, ui));
+    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
+        Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
+    });
     ui.data_mut(|d| d.insert_temp(open_id, open));
+    open
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
@@ -1082,8 +1131,6 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     }
     let brush_tip = tl!("The stroke's brush keeps its own size, so a width profile does not change it. Remove the brush to use a profile.");
-    // While a brush keeps the size of a profiled stroke the select stays on, to its Uniform row, and still says why.
-    let tip = TooltipSpec::new(if brushed == Some(true) { brush_tip } else { tl!("Variable Width Profile") }).disabled_text(brush_tip);
     // A profile no row shows (an unsaved one, or a listed one the brushed list leaves out) is drawn and named on the
     // face without a row of its own.
     let unlisted = match cur {
@@ -1093,6 +1140,16 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         _ => None,
     };
+    // The tooltip names the shown profile, which the Control bar's face draws without its name.
+    let shown_name =
+        entries.iter().find(|e| !picked.is_empty() && e.id == picked).map(|e| e.label.as_str()).or(unlisted.as_ref().map(|u| u.0.as_str()));
+    let named = shown_name.map_or_else(
+        || tl!("Variable Width Profile").to_owned(),
+        |name| crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", name)]),
+    );
+    // The enabled and disabled tooltips for brushed strokes show the brush explanation below the profile name.
+    let brushed_tip = format!("{named}\n{brush_tip}");
+    let tip = TooltipSpec::new(if brushed == Some(true) { brushed_tip.clone() } else { named }).disabled_text(brushed_tip);
     let actions = ProfileActions {
         can_add: cur.is_some() && brushed != Some(true) && crate::menus::enabled(app, "stroke.widthProfile.add"),
         can_delete: cur.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in)
@@ -1200,6 +1257,73 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
 
+    /// The weight field shows its whole value and unit in the Appearance panel's stroke row, the Stroke panel, the
+    /// Properties panel (each at the narrowest panel width) and the Control bar: 1 pt in millimeters (four decimals in
+    /// the full-size fields), the range's widest weight in millimeters and in picas, and an inch weight, at UI scales 1
+    /// and 2.
+    #[test]
+    fn the_weight_field_shows_its_whole_value_and_unit() {
+        use crate::panel_docking::PANEL_MIN_WIDTH;
+        type Draw = fn(&mut VectorcraftApp, &mut Ui);
+        let views: [(&str, Draw, f32); 4] = [
+            ("Appearance", crate::panels::appearance::show, PANEL_MIN_WIDTH),
+            ("Stroke", show, PANEL_MIN_WIDTH),
+            ("Properties", crate::panels::properties::show, PANEL_MIN_WIDTH),
+            ("Control bar", crate::chrome::control_bar, 1600.0),
+        ];
+        for (unit, weight) in [("millimeters", 1.0), ("millimeters", 1000.0), ("picas", 1000.0), ("inches", 1.0)] {
+            for (view, draw, width) in views {
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+                app.run("select.set", json!({ "ids": [id] })).unwrap();
+                app.session.prefs.units_stroke = unit.into();
+                app.run("stroke.set", json!({"weight": weight})).unwrap();
+                let mut panel = Panel::new(app, draw);
+                panel.room(egui::vec2(width, 900.0)).frame();
+                for scale in [1.0, 2.0] {
+                    panel.paint_at(scale);
+                    let role = craft::ui::contract::Role::SPIN_BUTTON;
+                    let value = panel.value_role("Weight", role).unwrap_or_else(|| panic!("{view} shows a weight"));
+                    let field = panel.rect_role("Weight", role);
+                    let runs = panel.painted_runs(&value);
+                    assert!(!runs.is_empty(), "{view} paints {value:?} at scale {scale}");
+                    for (run, clip, elided) in runs {
+                        let at = format!("{view}'s {value:?} at scale {scale}: run {run:?}, clip {clip:?}, field {field:?}");
+                        assert!(!elided, "{at} is not cut to an ellipsis");
+                        assert!(run.right() <= clip.right() + 0.5 && run.left() >= clip.left() - 0.5, "{at} shows whole");
+                        assert!(field.contains_rect(run.shrink(0.5)), "{at} stands inside its field");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_full_weight_field_fine_steps_use_the_point_grid() {
+        for (unit, start, expected) in [("inches", 720.099, 720.1), ("meters", 720.0, 720.1), ("inches", 0.55, Unit::Inches.to_pt(0.0078))] {
+            let (mut app, _) = profiled_line(None);
+            app.session.prefs.units_stroke = unit.into();
+            app.run("stroke.set", json!({"weight": start})).unwrap();
+            let mut panel = Panel::new(app, show);
+            panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::ALT);
+            let up = current_stroke(&panel.app()).unwrap().width;
+            assert!((up - expected).abs() < 1e-9, "the nearest grid step or preset from {start} pt in {unit}: {up} pt");
+        }
+    }
+
+    #[test]
+    fn a_fallback_stroke_unit_steps_through_point_presets() {
+        let (mut app, _) = profiled_line(None);
+        app.session.prefs.units_stroke = "meters".into();
+        app.run("stroke.set", json!({"weight": 0.52})).unwrap();
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.value("Weight").as_deref(), Some("0.52 pt"));
+        panel.click_part("Weight", NumberField::STEP_DOWN, egui::Modifiers::NONE);
+        let down = current_stroke(&panel.app()).unwrap().width;
+        assert!((down - 0.5).abs() < 1e-9, "the next point preset below 0.52 pt: {down} pt");
+    }
+
     #[test]
     fn paint_digest_tracks_stroke_width() {
         let paint = PaintDefaults::default();
@@ -1298,6 +1422,59 @@ mod tests {
         panel.app().run("stroke.set", json!({"startArrow": imported(" ")})).unwrap();
         panel.frame();
         assert_eq!(face(&panel, tl!("Start arrowhead")).as_deref(), Some(tl!("Custom")), "a head with a blank name reads Custom");
+    }
+
+    /// Whether the latest frame paints the Profile select's tooltip.
+    fn shows_profile_tip(panel: &Panel) -> bool {
+        let tip = crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", tl!("Uniform"))]);
+        panel.texts().iter().any(|(text, _)| *text == tip)
+    }
+
+    /// Lets the tooltip delay pass and settles the frames after it.
+    fn rest(panel: &mut Panel) {
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+    }
+
+    /// A click on the Profile select's face opens its list, and the select's tooltip stays hidden over the open list
+    /// while the pointer rests on the face, and after Escape closes the list.
+    #[test]
+    fn a_click_that_opens_the_profile_list_hides_its_tooltip() {
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.hover(tl!("Profile"));
+        rest(&mut panel);
+        assert!(shows_profile_tip(&panel), "a rest on the select shows its tooltip");
+
+        panel.click(tl!("Profile"));
+        rest(&mut panel);
+        assert!(panel.shows(tl!("Lens")), "the click opens the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip stays hidden over the open list");
+
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        rest(&mut panel);
+        assert!(!panel.shows(tl!("Lens")), "Escape closes the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip stays hidden after the list closes while the pointer rests on the face");
+    }
+
+    /// A Profile list opened with Space hides the tooltip the keyboard showed on the focused select.
+    #[test]
+    fn a_profile_list_opened_with_space_hides_its_tooltip() {
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        // Tab away and back, so the focus on the select came from the keyboard.
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
+        assert!(panel.focused(tl!("Profile")), "Shift+Tab brings the focus back to the select");
+        rest(&mut panel);
+        assert!(shows_profile_tip(&panel), "the keyboard on the select shows its tooltip");
+
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        rest(&mut panel);
+        assert!(panel.shows(tl!("Lens")), "Space opens the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip hides while the list is open");
     }
 
     /// A line with weight 6 whose stroke has `profile` (a list of width points, or a profile id), or the uniform one.

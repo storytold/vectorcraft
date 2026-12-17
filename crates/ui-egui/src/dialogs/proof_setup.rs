@@ -137,7 +137,7 @@ fn rows(fields: &DialogFields) -> Vec<Param> {
     // Paper and black ink are a printing press's: an RGB device has neither.
     let cmyk: Vec<String> = devices.iter().filter(|(id, _)| !rgb_device(id)).map(|(id, _)| id.clone()).collect();
     let preserve = if rgb { tl!("Preserve RGB Numbers") } else { tl!("Preserve CMYK Numbers") };
-    let intents = Intent::ALL.iter().map(|i| (i.id().to_string(), i.label().to_string().into())).collect();
+    let intents = Intent::ALL.iter().map(|i| (i.id().to_string(), crate::panels::separations::intent_label(*i).to_string().into())).collect();
     // Simulate Paper Color shows the press black too, so its box shows checked while paper is on.
     let black = Param::new("simulateBlack", tl!("Simulate Black Ink").to_string(), ParamKind::bool(false));
     let black =
@@ -995,5 +995,25 @@ mod tests {
             assert_eq!(&t.id(), id);
             assert!(rgb_device(id) == matches!(t, ProofTarget::Rgb(_)));
         }
+    }
+
+    /// The Rendering intent menu names the intents in the interface language.
+    #[test]
+    fn intent_choices_are_named_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        use craft::ui::patterns::form_dialogs::ParamKind;
+        // The interface language is process-wide.
+        if !crate::testing::in_own_process("dialogs::proof_setup::tests::intent_choices_are_named_in_the_interface_language") {
+            return;
+        }
+        let cs = crate::i18n::Lang::from_code("cs").expect("cs registered");
+        crate::i18n::set_current(cs);
+        let rows = rows(&DialogFields::new());
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let Some(ParamKind::Choice { options, .. }) = rows.iter().find(|p| p.key == "intent").map(|p| &p.kind) else { panic!("no intent row") };
+        let named = |id: &str| options.iter().find(|(value, _)| value == id).map(|(_, label)| label.as_str().to_string());
+        let relative = Intent::RelativeColorimetric;
+        assert_eq!(named(relative.id()).as_deref(), Some(crate::i18n::tr(cs, relative.label())));
+        assert_ne!(named(relative.id()).as_deref(), Some(relative.label()), "the catalog names the intent");
     }
 }

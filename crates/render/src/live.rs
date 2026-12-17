@@ -26,6 +26,7 @@ use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
+use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::DocInputs;
 use crate::lru::{self, FrameCache};
 use crate::{Frame, Renderer};
@@ -43,12 +44,13 @@ type MeshEntry = (Arc<Node>, Quads, Arc<DocInputs>);
 /// the symbols and patterns of.
 type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 
-/// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`]), a
+/// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`], whether a
+/// trimmed stroke fell back to keeping its lobes), a
 /// [`MeshEntry`] per mesh node and subdivision level, and a [`Walk`] per node whose key
 /// [`Renderer::live_found`] found without finding a placed file or an image whose own fills or
 /// strokes follow its pixels.
 pub(crate) struct LiveCache {
-    expanded: FrameCache<usize, (Arc<Node>, Expanded, Found)>,
+    pub(crate) expanded: FrameCache<usize, (Arc<Node>, Expanded, Found, bool)>,
     meshes: FrameCache<(usize, usize), MeshEntry>,
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
@@ -78,6 +80,14 @@ impl Default for LiveCache {
 }
 
 impl LiveCache {
+    /// Drop all kept evaluations.
+    pub(crate) fn clear(&mut self) {
+        self.expanded.clear();
+        self.meshes.clear();
+        self.walks.clear();
+        self.distorted.clear();
+    }
+
     /// End of frame `stamp` (see [`FrameCache::sweep`]).
     pub(crate) fn sweep(&mut self, stamp: u64) {
         self.expanded.sweep(stamp);
@@ -177,8 +187,8 @@ struct Shown {
 /// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
 /// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the fills and strokes of its
 /// objects and of type's characters, the address of each symbol instance's art, and the address of
-/// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art`] shows (none before
-/// the file is read) with whether that art is the crossed box
+/// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
+/// the file is read), its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
@@ -216,8 +226,8 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     }
                 }
                 NodeKind::PlacedDocument(p) => {
-                    let read = vectorcraft_doc::placed_document::read_cached(p);
-                    read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
+                    let (read, scoped_brushes) = p.art_read(Some(doc));
+                    read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
                     // The art is the crossed box instead in some Outline frames.
                     vectorcraft_doc::placed_document::crossed().hash(h);
                     shown.reads.extend(read.as_ref().map(Arc::downgrade));
@@ -505,9 +515,13 @@ impl Renderer {
         (key, inputs, reads)
     }
 
-    fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
+    /// The objects live object `a`, or group or layer `a` with a Pathfinder effect, draws: its
+    /// Pathfinder result, else its evaluation, kept with `cache` while `a` and what it reads from
+    /// outside it stay the same.
+    pub(crate) fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
         let doc = symbols.document();
         let key = Arc::as_ptr(a) as usize;
+        let cache = cache && !crate::effects::requires_complete_outlines();
         // An evaluation the cache does not keep is made without the key, so the copy that
         // `draw_live_node` makes is not walked.
         let resources = cache.then(|| self.live_found(symbols, a));
@@ -516,6 +530,9 @@ impl Renderer {
             && Arc::ptr_eq(&e.0, a)
             && e.2.0 == resources.0
         {
+            if e.3 {
+                note_lobe_fallback();
+            }
             return e.1.clone();
         }
         #[cfg(test)]
@@ -523,13 +540,13 @@ impl Renderer {
             self.live.evaluated += 1;
         }
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
-        let v: Expanded = match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
+        let (v, fallback) = with_lobe_fallback(|| match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
             Some(children) => Arc::new(children),
-            None => Arc::new(crate::effects::expand_live(Some(doc), a).into_iter().map(Arc::new).collect()),
-        };
+            None => Arc::new(crate::effects::expand_live_for_drawing(Some(doc), a).into_iter().map(Arc::new).collect()),
+        });
         if let Some(resources) = resources {
             let bytes = size_of::<Expanded>() + v.iter().map(|n| lru::node_bytes(n)).sum::<usize>();
-            self.live.expanded.insert(key, (a.clone(), v.clone(), resources), bytes, self.stamp);
+            self.live.expanded.insert(key, (a.clone(), v.clone(), resources, fallback), bytes, self.stamp);
         }
         v
     }
@@ -621,6 +638,11 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                let type_outer = self.outline_type_ids.len();
+                // In Outline view, a copy whose converted type is marked as such is made, and
+                // evaluated, again each frame.
+                let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
+                let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
                 let items = self.live_expanded(f.symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.
                 let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
@@ -635,6 +657,7 @@ impl Renderer {
                     }
                 }
                 self.made_again = outer;
+                self.outline_type_ids.truncate(type_outer);
             }
             _ => {}
         }
@@ -726,15 +749,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn placing_the_same_read_with_scoped_brushes_changes_the_live_cache_key() {
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeId, PlacedDocument};
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let placement = PlacedDocument {
+            link: LinkInfo::new("brush-scope.vectorcraft"),
+            key: "live-cache-brush-scope".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        stroke.brush = Some("3 pt. Round".into());
+        let appearance = Appearance { items: vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let art = Node::path(NodeId(1), craft_geom::shapes::rectangle(frame), appearance);
+        let mut doc = Document::new(20.0, 20.0);
+        let blob = ImageBlob::new("application/json", vec![3, 2, 1]);
+        prime(&placement, blob.bytes.clone(), (doc.clone(), art, frame));
+        doc.images.insert(placement.key.clone(), blob);
+        doc.mount_placed_resources([placement.clone()]);
+        let mut scoped = doc.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
+        assert_ne!(resources_key(&doc.symbol_boxes(), 0, 0, &n).0, resources_key(&scoped.symbol_boxes(), 0, 0, &n).0);
+    }
+
+    #[test]
     fn a_mesh_patch_of_slivers_leaves_no_holes_with_hard_edges() {
         // GUARDS: patches that narrow to slivers (here fanning out from nearly one point) draw as many sub-pixel quads;
         // with hard edges each was dropped below half coverage, leaving holes through the mesh.
         use vectorcraft_doc::live::MeshPoint;
-        let point = |x: f64, y: f64, handles: [(f64, f64); 4]| MeshPoint {
-            p: craft_geom::Point::new(x, y),
-            color: vectorcraft_color::Color::rgb(0.7, 0.8, 0.9),
-            opacity: 1.0,
-            handles: handles.map(|(x, y)| Vec2::new(x, y)),
+        let point = |x: f64, y: f64, handles: [(f64, f64); 4]| {
+            let color = vectorcraft_color::Color::rgb(0.7, 0.8, 0.9);
+            MeshPoint::new(craft_geom::Point::new(x, y), color, 1.0, handles.map(|(x, y)| Vec2::new(x, y)))
         };
         let rows = [
             ((100.0, 60.0), (84.0, 46.0)),

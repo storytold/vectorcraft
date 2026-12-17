@@ -1,6 +1,6 @@
-//! Marks on the art: the hidden characters of Show Hidden Characters, Auto Spell Check's waves, Draw
-//! Inside's corner arms, Simplify's original-path band, the print tiling, the slices and the
-//! artboards' fade, bleed and marks. [`marks_of`] gathers what one pass shows; [`show`] puts it on the
+//! Marks on the art: what live-effect plug-ins show besides their geometry, the hidden characters of
+//! Show Hidden Characters, Auto Spell Check's waves, Draw Inside's corner arms, Simplify's
+//! original-path band, the print tiling, the slices and the artboards' fade, bleed and marks. [`marks_of`] gathers what one pass shows; [`show`] puts it on the
 //! canvas through the framework's controls. Threads and Live Paint gaps stay lists of [`Overlay`]s
 //! for the tool adapter's painter.
 
@@ -17,7 +17,7 @@ use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SelectionOutline, path_runs};
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Props, Role, Show as _};
 use craft::ui::fonts::FontRef;
-use craft::ui::primitives::{DocRun, DocText, Draw, PaintShape, StrokeWidth};
+use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use craft_geom::{BezPath, Point, Rect};
@@ -25,6 +25,7 @@ use egui::{Color32, Pos2, Response, Vec2};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
 use vectorcraft_pdf::TilingPage;
+use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
 use vectorcraft_tools::Overlay;
 
 use super::BodyKind;
@@ -140,6 +141,9 @@ pub(crate) struct Tile {
 /// Everything one pass shows on the art, in the order the pass gathers it.
 #[derive(Default)]
 pub(crate) struct Marks {
+    /// What live-effect plug-ins show besides their geometry, for the frame shown, in stacking
+    /// order ([`super::plugin_overlays`]), in document space.
+    pub(crate) plugin: Vec<Arc<PluginOverlay>>,
     /// The hidden-character marks of the type in view, in document space.
     pub(crate) hidden: Vec<PlacedMark>,
     /// The Auto Spell Check segments of the type in view, in document space.
@@ -178,7 +182,7 @@ pub(crate) fn release_text_marks(app: &mut VectorcraftApp) {
 /// The marks of one canvas pass over `view`. The memos of [`crate::CanvasCache`] are kept while their
 /// gate is on and dropped, with the text nodes they hold, when it is off.
 pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
-    let mut m = Marks { original: original_band(app), ..Marks::default() };
+    let mut m = Marks { plugin: plugin_marks(app), original: original_band(app), ..Marks::default() };
     let revolve_edit = super::revolve_editing(app);
     let edges = app.ui.view.edges && !revolve_edit;
     let hidden_gate = edges && app.ui.view.hidden_chars;
@@ -202,7 +206,7 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         return m;
     };
     let key = (st.uid, st.revision);
-    // The link watcher's last scan: nothing here reads files.
+    // Missing-link marks use only the link watcher's last scan.
     m.missing = missing_links(st, view);
     if fades && let Some(shown) = app.view() {
         m.fade = artboards::fade_quads(view, &artboards::frames(app, st, shown, shown.outline));
@@ -230,8 +234,25 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         m.arm_color = st.doc.layer_color(id);
     }
     if tiling_gate {
-        // Settings that can't print have no pages to show.
-        let pages = cached(&mut app.canvas.print_tiling, key, || vectorcraft_engine::cmd::printtiling::pages(&st.doc).unwrap_or_default());
+        // External PPD contents can change without a document revision. Keep failures cached,
+        // retrying once a second, while any changed file stamp refreshes immediately.
+        let ppd = st.doc.print_setup.as_ref().and_then(|s| s["ppd"]["path"].as_str()).map(str::trim).filter(|p| !p.is_empty());
+        let stamp = app.canvas.print_ppd_watch.stamp(ppd.unwrap_or_default());
+        let now = crate::print::PpdInstant::now();
+        if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
+            app.canvas.print_tiling = None;
+        }
+        let trim = vectorcraft_render::effects::stroke::trim_key();
+        let pages = cached(&mut app.canvas.print_tiling, (key, stamp, trim), || {
+            let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
+            app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
+            result.unwrap_or_default()
+        });
+        if ppd.is_some()
+            && let Some(ctx) = &app.ui_ctx
+        {
+            ctx.request_repaint_after(crate::print::PPD_RETRY);
+        }
         m.tiles = tiles_of(&pages, view);
         for page in pages.iter() {
             let boxes = if page.printed { &mut m.tile_boxes } else { &mut m.tile_boxes_dim };
@@ -259,13 +280,38 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
     m
 }
 
+/// What live-effect plug-ins show besides their geometry over the art of the frame shown, when it
+/// is the active document's ([`super::plugin_overlays`]); kept in [`crate::CanvasCache::plugin_overlays`].
+fn plugin_marks(app: &mut VectorcraftApp) -> Vec<Arc<PluginOverlay>> {
+    let uid = app.session.active().map(|st| st.uid as usize);
+    let key = app.canvas.key.as_ref().filter(|key| Some(key.doc) == uid);
+    let Some(((doc, opts), key)) = app.canvas.shown.as_ref().zip(key) else {
+        app.canvas.plugin_overlays = None;
+        return Vec::new();
+    };
+    let o = super::plugin_overlays::PluginOverlays::of_frame(
+        app.canvas.plugin_overlays.take(),
+        doc,
+        opts,
+        key.trim_inner_stroke_lobes,
+        OVERLAY_MAX_ANCHORS,
+    );
+    let shown = o.overlays().cloned().collect();
+    app.canvas.plugin_overlays = Some(o);
+    shown
+}
+
 /// Puts the marks of one pass on the canvas body of `space`, over the art and under the tool's
-/// widgets. Nothing shows in Presentation Mode. The marks follow the active document in every body.
+/// widgets. Presentation Mode shows only what live-effect plug-ins show. The marks follow the active
+/// document in every body.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, _win: Win, _kind: BodyKind) {
+    let view = space.view;
     if app.ui.screen_mode == 3 {
+        // What live-effect plug-ins show belongs with the art, which Presentation Mode shows.
+        let marks = Marks { plugin: plugin_marks(app), ..Marks::default() };
+        ArtMarks::new("Art marks", view, &marks).show_at(ui, ui.max_rect());
         return;
     }
-    let view = space.view;
     let marks = marks_of(app, &view);
     let rect = ui.max_rect();
     ArtMarks::new("Art marks", view, &marks).show_at(ui, rect);
@@ -291,7 +337,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
 }
 
 /// The cached value of `slot` for `key`, made by `make` when the slot holds another key.
-fn cached<T>(slot: &mut Option<((u64, u64), Arc<T>)>, key: (u64, u64), make: impl FnOnce() -> T) -> Arc<T> {
+fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl FnOnce() -> T) -> Arc<T> {
     if let Some((k, v)) = slot
         && *k == key
     {
@@ -558,6 +604,8 @@ pub(crate) struct ArtMarks<'a> {
     common: Common,
     /// The view that maps document points to the screen.
     view: CanvasView,
+    /// What live-effect plug-ins show besides their geometry, in document space.
+    plugin: &'a [Arc<PluginOverlay>],
     /// The fade outside the artboards, the bleed and the artboards' marks.
     fade: &'a [[Pos2; 4]],
     bleed: &'a [BezPath],
@@ -581,6 +629,7 @@ impl<'a> ArtMarks<'a> {
         ArtMarks {
             common: Common::new(),
             view,
+            plugin: &marks.plugin,
             fade: &marks.fade,
             bleed: &marks.bleed,
             artboard_marks: &marks.artboard_marks,
@@ -627,6 +676,7 @@ impl Component for ArtMarks<'_> {
         let draw = ui.draw();
         let pieces: Vec<_> = self.fade.iter().map(|quad| quad.to_vec()).collect();
         draw.data_fill_tiled(&pieces, FADE_OUTSIDE);
+        paint_plugin_lines(&draw, &self.view, self.plugin);
         let bleed = self.bleed.iter().map(|path| (path, style.bleed));
         for (path, color) in bleed.chain(self.artboard_marks.iter().map(|path| (path, style.marks))) {
             for (points, closed) in path_runs(&self.view, path) {
@@ -656,6 +706,22 @@ impl Component for ArtMarks<'_> {
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
         cx.response.clone()
+    }
+}
+
+/// What live-effect plug-ins show besides their geometry, as they draw it: at most
+/// [`OVERLAY_MAX_ANCHORS`] points, in stacking order, as for selection outlines. Widths in points
+/// scale with the zoom, as strokes do, and 0 is one screen point wide at any zoom.
+fn paint_plugin_lines(draw: &Draw<'_>, view: &CanvasView, overlays: &[Arc<PluginOverlay>]) {
+    let mut left = OVERLAY_MAX_ANCHORS;
+    for line in overlays.iter().flat_map(|o| &o.lines) {
+        let Some(rest) = left.checked_sub(line.points.len()) else { break };
+        left = rest;
+        let [r, g, b, a] = line.color;
+        let color = DataColor::new(Color32::from_rgba_unmultiplied(r, g, b, a));
+        let points = PaintShape::Path(line.points.iter().map(|q| view.to_screen(Point::new(f64::from(q[0]), f64::from(q[1])))).collect());
+        let width = if line.width > 0.0 { (f64::from(line.width) * view.zoom).max(1.0) as f32 } else { 1.0 };
+        draw.stroke(&points, DataWidth::points(width), color);
     }
 }
 

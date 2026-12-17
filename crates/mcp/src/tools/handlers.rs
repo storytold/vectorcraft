@@ -439,12 +439,22 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
     if max.is_some() && !window {
         return Err("`max_side` applies to a window capture (`window: true`); size an artboard render with `scale`".into());
     }
+    let viewport = match a.get("viewport") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or("`viewport` must be a string")?),
+    };
+    if viewport.is_some() && !window {
+        return Err("`viewport` applies to a window capture (`window: true`)".into());
+    }
     let trace_views = trace_views(a)?;
     // The backend writes the file, where its automation roots allow, and sends the image back too
     // (`data`): this process writes nothing.
     let mut p = json!({"data": true});
     if let Some(path) = path {
         p["path"] = json!(path);
+    }
+    if let Some(viewport) = viewport {
+        p["viewport"] = json!(viewport);
     }
     let r = if window {
         need_ui(b, "screenshot {window:true}")?;
@@ -466,7 +476,7 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
         // (loopback: the same machine).
         None => match path {
             Some(path) => std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?,
-            None if window => return old_window_capture(b, max),
+            None if window => return old_window_capture(b, max, viewport),
             None => return Err("the renderer returned no image".into()),
         },
     };
@@ -482,11 +492,15 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
 /// The window of an app from before `ui.screenshot {data}`, captured through a temporary file in a
 /// new folder of its own inside the system's temporary folder ([`new_capture_folder`]). The folder
 /// and everything in it are removed once the capture is read, and also when the app or the read
-/// fails.
-fn old_window_capture(b: &mut dyn Backend, max: Option<u32>) -> Result<ToolResult, String> {
+/// fails. `viewport` names the window to capture, as `ui.screenshot` takes it.
+fn old_window_capture(b: &mut dyn Backend, max: Option<u32>, viewport: Option<&str>) -> Result<ToolResult, String> {
     let dir = new_capture_folder(&std::env::temp_dir())?;
     let tmp = dir.join("window.png").to_string_lossy().to_string();
-    let captured = b.call("ui.screenshot", json!({"path": tmp})).and_then(|r| Ok((std::fs::read(&tmp).map_err(|e| format!("read {tmp}: {e}"))?, r)));
+    let mut p = json!({"path": tmp});
+    if let Some(viewport) = viewport {
+        p["viewport"] = json!(viewport);
+    }
+    let captured = b.call("ui.screenshot", p).and_then(|r| Ok((std::fs::read(&tmp).map_err(|e| format!("read {tmp}: {e}"))?, r)));
     // Best effort: a folder that can't be removed holds only this capture, and on unix only its
     // owner can open it.
     let _ = std::fs::remove_dir_all(&dir);

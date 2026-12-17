@@ -576,10 +576,20 @@ impl Recovery {
         self.store = Some(store);
     }
 
+    /// The installed host's clock, also available when the system clock is unavailable in WebAssembly.
+    pub(crate) fn host_time(&self) -> Option<i64> {
+        self.store.as_deref().and_then(RecoveryStore::now)
+    }
+
     /// The folder copies go to while the `recoveryFolder` preference is empty (desktop; `None`:
     /// none, so Data Recovery is off until the preference names one).
     pub fn set_default_folder(&mut self, folder: Option<String>) {
         self.default_folder = folder;
+    }
+
+    /// The folder copies go to while the `recoveryFolder` preference is empty, if the app set one.
+    pub fn default_folder(&self) -> Option<&str> {
+        self.default_folder.as_deref()
     }
 
     /// This session's area, once it has written a copy.
@@ -879,6 +889,10 @@ struct Meta {
     /// inheritance from the current application preference. Older copies did not record a choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     native_pdf_compatible: Option<bool>,
+    /// A document's own native preview choice before the recovery copy omits its preview, kept as
+    /// [`Meta::native_pdf_compatible`] is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_preview: Option<bool>,
     /// When the copy was written (Unix seconds; none without a clock).
     saved: Option<i64>,
     /// The file it was read from when that import left things out of the document, and what
@@ -889,6 +903,13 @@ struct Meta {
     /// [`crate::DocState::links_from`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     links_from: Option<String>,
+    /// The `textAs` the document's file opened with, when it is not the default, and whether it
+    /// was read from a PDF's content ([`crate::DocState::opened_text_as`],
+    /// [`crate::DocState::opened_from_pdf_content`]): File › Revert reads the file again with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_as: Option<vectorcraft_pdf::TextAs>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    from_pdf_content: bool,
     /// The document's images by key, in entries of the area (none in copies written before
     /// images were kept apart: the document entry holds them).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -898,6 +919,15 @@ struct Meta {
     /// one a script opened.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     by_script: bool,
+    /// The tab used Standard SVG Open sizing; older copies keep Legacy sizing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_standard_sizing: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_restored: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_physical: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    svg_save_options: Option<serde_json::Map<String, Value>>,
 }
 
 /// One of a copy's images: its entry in the copy's area.
@@ -1199,7 +1229,10 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             path: st.path.clone(),
             path_given: false,
             format: native,
-            options: serde_json::Map::from_iter([("pdfCompatible".into(), json!(false))]),
+            // A recovery copy is never shown by a file browser: it carries no preview.
+            options: serde_json::Map::from_iter([("pdfCompatible".into(), json!(false)), ("preview".into(), json!(false))]),
+            use_remembered_options: true,
+            remember_compression: true,
             name: format!("{file}{DOC_EXT}"),
             folder: None,
             modified: None,
@@ -1217,13 +1250,24 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             } else {
                 None
             },
+            native_preview: if matches!(st.format, "vectorcraft" | "template") {
+                st.save_options.get("preview").and_then(Value::as_bool)
+            } else {
+                None
+            },
             saved,
             imported_from: st.imported_from.clone(),
             import_losses: st.import_losses.clone(),
             links_from: st.links_from.clone().filter(|_| st.path.is_none()),
+            text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
+            from_pdf_content: st.opened_from_pdf_content,
             // Filled in as the copy is written.
             images: BTreeMap::new(),
             by_script: st.by_script.is_some(),
+            svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
+            svg_open_restored: st.svg_open_restored,
+            svg_open_physical: st.svg_open_physical,
+            svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
         };
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone() });
     }
@@ -1484,7 +1528,9 @@ fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value) -> 
 /// Open copy `file` as a new document: "<name> [Recovered]", modified, with its original path
 /// (for Save As) and format. The copy moves into this session's area (another crash keeps it).
 fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> Result<Value> {
+    vectorcraft_doc::cancel::check()?;
     let bytes = store.read(&format!("{file}{DOC_EXT}")).map_err(EngineError::Other)?;
+    vectorcraft_doc::cancel::check()?;
     // A details entry that is missing or can't be parsed does not say whether a script's command
     // changed the document: the copy restores as one a script opened, and the details written for
     // it say so.
@@ -1505,6 +1551,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     let from = file.split_once('/').map_or("", |(a, _)| a);
     let mut blobs: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
     for (key, r) in &meta.images {
+        vectorcraft_doc::cancel::check()?;
         // Keys sharing an entry share its bytes: each entry is read (and written again) once.
         let read = match blobs.get(&r.blob) {
             Some(data) => Ok(data.clone()),
@@ -1523,6 +1570,11 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
             Err(e) => warnings.push(format!("the image “{key}” of the recovered document couldn't be read: {e}")),
         }
     }
+    // Linked files are looked for from the document's own folder, else from the file it was read from.
+    let links_from = meta.path.clone().or_else(|| meta.links_from.clone());
+    let base = super::links::LinkBase::file(links_from.as_deref());
+    let links = super::links::resolve(&mut doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
     let area = claim(s, store)?;
     let mut taken: Vec<String> = copies_in(&store.list().map_err(EngineError::Other)?).into_iter().map(|(_, f)| f).collect();
     taken.extend(open_copies(s));
@@ -1533,6 +1585,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     };
     {
         let _turn = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        vectorcraft_doc::cancel::check()?;
         for (blob, data) in &blobs {
             store.write(&format!("{area}/{blob}"), data).map_err(EngineError::Other)?;
         }
@@ -1547,10 +1600,6 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     if doc.title.is_empty() {
         doc.title = if meta.title.is_empty() { stem.to_string() } else { meta.title.clone() };
     }
-    // Linked files are looked for from the document's own folder, else from the file it was read from.
-    let links_from = meta.path.clone().or_else(|| meta.links_from.clone());
-    let base = super::links::LinkBase::file(links_from.as_deref());
-    let links = super::links::resolve(&mut doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     // Bind only after the copy's external resources and linked files have been restored.
     warnings.extend(Session::refresh_text_bounds(&mut doc));
     let index = s.add_document(doc, meta.path.clone());
@@ -1559,12 +1608,28 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     st.links_from = links_from;
     st.imported_from = meta.imported_from.clone();
     st.import_losses = meta.import_losses.clone();
+    st.opened_text_as = meta.text_as.unwrap_or_default();
+    st.opened_from_pdf_content = meta.from_pdf_content;
     st.format = SAVE_FORMATS.iter().copied().find(|f| *f == meta.format).unwrap_or("vectorcraft");
+    if meta.svg_open_standard_sizing {
+        st.svg_open_sizing = vectorcraft_svg::ImportSizing::Standard;
+    }
+    st.svg_open_restored = meta.svg_open_restored;
+    st.svg_open_physical = meta.svg_open_physical;
+    if matches!(st.format, "svg" | "svgz")
+        && let Some(options) = meta.svg_save_options
+    {
+        st.save_options = options;
+        st.save_artboards = st.doc.artboards.iter().map(|artboard| artboard.id).collect();
+    }
     if meta.by_script {
         st.by_script = Some(crate::doc_state::ByScript::Opened);
     }
     if let Some(pdf) = meta.native_pdf_compatible {
         st.save_options.insert("pdfCompatible".into(), json!(pdf));
+    }
+    if let Some(preview) = meta.native_preview {
+        st.save_options.insert("preview".into(), json!(preview));
     }
     st.mark_unsaved();
     // The copy stays until the document is saved or closed.
@@ -1585,6 +1650,13 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
         for f in files {
             match restore_one(s, &store, &f) {
                 Ok(r) => restored.push(r),
+                Err(EngineError::Cancelled) => {
+                    tidy(store.as_ref(), &area, hold);
+                    if restored.is_empty() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    return Ok(json!({ "restored": restored, "failed": failed, "cancelled": true }));
+                }
                 Err(e) if one => return Err(e),
                 // A damaged copy doesn't hold the others back.
                 Err(e) => failed.push(json!({ "file": f, "error": e.to_string() })),
@@ -1635,7 +1707,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Restore Recovered Documents",
             [],
             None,
-            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command)}; under automation read roots, path is null when the original file is outside them. The copy moves to this app's area and stays until the document is saved or closed",
+            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command)}; under automation read roots, path is null when the original file is outside them. When cancellation stops a batch after at least one copy opens, the engine result lists those copies with cancelled: true. An MCP request canceled by the client receives no reply. The copy moves to this app's area and stays until the document is saved or closed",
             has_store,
             restore
         ),

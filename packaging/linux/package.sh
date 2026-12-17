@@ -71,6 +71,8 @@ echo "==> VectorCraft $VERSION for Linux $ARCH ($FORMATS, channel=${VECTORCRAFT_
 CARGO_PROFILE=release
 if [[ "$IS_NIGHTLY" = 1 ]]; then
   CARGO_PROFILE=nightly
+  # Nightly programs compile their fonts in and have no font folder.
+  export VECTORCRAFT_EMBED_FONTS=1
 fi
 if [[ "$SKIP_BUILD" = 0 ]]; then
   if [[ -n "${CROSS_TARGET:-}" ]]; then
@@ -109,6 +111,10 @@ mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
 mkdir -p "$STAGE/usr/share/doc/vectorcraft"
 copy_docs "$STAGE/usr/share/doc/vectorcraft"
+if [[ "$IS_NIGHTLY" != 1 ]]; then
+  # The fonts the programs read from ../share/vectorcraft/fonts beside usr/bin.
+  write_font_folder "$STAGE/usr/share/vectorcraft/fonts" "$STAGE/usr/bin/vectorcraft" "$STAGE/usr/bin/vectorcraft-cli"
+fi
 
 if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop"

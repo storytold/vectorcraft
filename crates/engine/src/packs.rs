@@ -17,7 +17,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
 
 pub use craft_font_store::Cancel;
 
@@ -82,8 +83,17 @@ struct Jobs {
     errors: BTreeMap<String, String>,
 }
 
+impl Jobs {
+    /// Whether an install or an index fetch is running.
+    fn busy(&self) -> bool {
+        !self.installing.is_empty() || self.refreshing.is_some()
+    }
+}
+
 static BACKEND: RwLock<Option<Arc<dyn Backend>>> = RwLock::new(None);
 static JOBS: Mutex<Jobs> = Mutex::new(Jobs { installing: BTreeMap::new(), refreshing: None, errors: BTreeMap::new() });
+/// Notified each time an install or an index fetch ends ([`wait_until_idle`]).
+static ENDED: Condvar = Condvar::new();
 static BACKGROUND: AtomicBool = AtomicBool::new(false);
 /// Goes up each time the installed packs change.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -146,8 +156,13 @@ fn changed() {
 
 /// Whether an install or an index fetch is running.
 pub fn busy() -> bool {
-    let j = jobs();
-    !j.installing.is_empty() || j.refreshing.is_some()
+    jobs().busy()
+}
+
+/// Waits until no install or index fetch runs, for at most `limit` → whether none runs.
+pub fn wait_until_idle(limit: Duration) -> bool {
+    let (j, _) = ENDED.wait_timeout_while(jobs(), limit, |j| j.busy()).unwrap_or_else(PoisonError::into_inner);
+    !j.busy()
 }
 
 /// `raw` as a pack locale: trimmed, lower case, `_` read as `-` (`pt_BR` is `pt-br`); a language
@@ -273,9 +288,13 @@ pub fn refresh() -> Result<Outcome, String> {
             if let Err(e) = &r {
                 j.errors.insert(String::new(), e.clone());
             }
+            ENDED.notify_all();
             r
         },
-        || jobs().refreshing = None,
+        || {
+            jobs().refreshing = None;
+            ENDED.notify_all();
+        },
     )
 }
 
@@ -311,10 +330,12 @@ pub fn install(locale: &str) -> Result<Outcome, String> {
             if let Err(e) = &r {
                 j.errors.insert(l, e.clone());
             }
+            ENDED.notify_all();
             r
         },
         || {
             jobs().installing.remove(&locale);
+            ENDED.notify_all();
         },
     )
 }

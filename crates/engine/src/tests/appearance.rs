@@ -37,6 +37,282 @@ fn fill_paint(n: &Node, i: usize) -> &Paint {
     &n.appearance.fill_at(Some(i)).unwrap_or_else(|| panic!("item {i} is not a fill")).paint
 }
 
+/// A Contents edit reaches a selected group's leaves even when a compound owns its visible appearance.
+#[test]
+fn compound_appearance_keeps_a_selected_groups_contents_edit_scoped() {
+    let mut s = session();
+    let (a, b, other) = (rect(&mut s, 10.0), rect(&mut s, 30.0), rect(&mut s, 55.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [group.0, other.0]}));
+    let owner = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    let row_counts = |s: &Session| [a, b, other, owner].map(|id| node(s, id).appearance.items.len());
+    let before = row_counts(&s);
+    run(&mut s, "appearance.addFill", json!({"target": "contents"}));
+    assert_eq!(row_counts(&s), [before[0] + 1, before[1] + 1, before[2], before[3]]);
+}
+
+#[test]
+fn compound_appearance_targets_the_selected_groups_direct_children() {
+    let mut s = session();
+    let (a, b, other) = (rect(&mut s, 10.0), rect(&mut s, 30.0), rect(&mut s, 55.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [group, other.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    assert_eq!(run(&mut s, "appearance.targetContents", json!({}))["ids"], json!([a.0, b.0]));
+}
+
+#[test]
+fn target_displayed_contents_replays_on_the_current_compound() {
+    const C: &str = "appearance.targetContents";
+    let mut s = session();
+    let compound = |s: &mut Session, x| {
+        let (a, b, other) = (rect(s, x), rect(s, x + 20.0), rect(s, x + 40.0));
+        run(s, "select.set", json!({"ids": [a.0, b.0]}));
+        let group = run(s, "object.group", json!({}))["id"].as_u64().unwrap();
+        run(s, "select.set", json!({"ids": [group, other.0]}));
+        run(s, "object.compoundShape.make", json!({}));
+        (group, other.0, [a.0, b.0])
+    };
+    let (first, first_other, children) = compound(&mut s, 10.0);
+    let (second, second_other, _) = compound(&mut s, 200.0);
+    run(&mut s, "select.set", json!({"ids": [first]}));
+    assert_eq!(run(&mut s, C, json!({}))["ids"], json!(children));
+    run(&mut s, "select.set", json!({"ids": [first]}));
+    assert_eq!(run(&mut s, C, json!({"displayed": true}))["ids"], json!([first, first_other]));
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(first), NodeId(first_other)]);
+    let (cmd, params) = s.journal.last().unwrap().clone();
+    assert_eq!(cmd, C);
+    assert_eq!(params, json!({"displayed": true}));
+
+    run(&mut s, "select.set", json!({"ids": [second]}));
+    let selection = s.doc().unwrap().selection.clone();
+    for invalid in [
+        json!({"displayed": "true"}),
+        json!({"displayed": null}),
+        json!({"displayed": true, "ids": [first]}),
+        json!({"displayed": false, "id": first}),
+        json!({"displayed": true, "target": "contents"}),
+    ] {
+        assert!(s.execute(C, &invalid).is_err(), "{invalid}");
+        assert_eq!(s.doc().unwrap().selection, selection);
+    }
+    assert_eq!(s.replay(&cmd, &params).unwrap()["ids"], json!([second, second_other]));
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(second), NodeId(second_other)]);
+}
+
+#[test]
+fn target_displayed_contents_stays_inside_an_isolated_group() {
+    let mut s = session();
+    let (a, b, other) = (rect(&mut s, 10.0), rect(&mut s, 30.0), rect(&mut s, 55.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [group, other.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "object.isolate", json!({"id": group}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+
+    assert_eq!(run(&mut s, "appearance.targetContents", json!({"displayed": true}))["ids"], json!([a.0, b.0]));
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+
+    let doc = s.doc().unwrap().doc.clone();
+    let layer = doc.layer_containing(NodeId(group)).unwrap();
+    for id in [NodeId(group), layer] {
+        for (visible, locked) in [(false, false), (true, true)] {
+            // Keep the selected members so the displayed stack still resolves through isolation.
+            let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+            n.visible = visible;
+            n.locked = locked;
+            let err = s.execute("appearance.targetContents", &json!({"displayed": true})).unwrap_err();
+            assert!(matches!(err, EngineError::BadParams { msg, .. } if msg == "select a container with selectable members"));
+            assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+            s.doc_mut().unwrap().doc = doc.clone();
+        }
+    }
+}
+
+#[test]
+fn target_displayed_contents_stays_inside_an_isolated_compound_path() {
+    const C: &str = "appearance.targetContents";
+    let mut s = session();
+    let (a, b, other) = (rect(&mut s, 10.0), rect(&mut s, 30.0), rect(&mut s, 55.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let path = run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "object.isolate", json!({"id": path}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    assert!(s.execute(C, &json!({"displayed": true})).is_err());
+    run(&mut s, "object.exitIsolation", json!({}));
+
+    run(&mut s, "select.set", json!({"ids": [path, other.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "object.isolate", json!({"id": path}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    assert_eq!(run(&mut s, C, json!({"displayed": true}))["ids"], json!([a.0, b.0]));
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+}
+
+fn compound_with_color_rows(s: &mut Session) -> (NodeId, NodeId) {
+    let (a, b) = (rect(s, 10.0), rect(s, 30.0));
+    run(s, "select.set", json!({"ids": [a.0, b.0]}));
+    let owner = NodeId(run(s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    for (index, color) in [(2, "#ff0000"), (3, "#0000ff")] {
+        run(s, "appearance.addFill", json!({"ids": [owner.0]}));
+        run(s, "appearance.setItem", json!({"ids": [owner.0], "index": index, "color": color}));
+    }
+    (a, owner)
+}
+
+#[test]
+fn compound_appearance_contrast_measures_the_active_fill() {
+    let mut s = session();
+    let (member, _) = compound_with_color_rows(&mut s);
+    run(&mut s, "select.set", json!({"ids": [member.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    let red = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff"}));
+    let active = run(&mut s, "color.contrast", json!({"against": "#ffffff"}));
+    assert!(red["ratio"].is_number());
+    assert_eq!(active["ratio"], red["ratio"]);
+}
+
+#[test]
+fn compound_appearance_matches_the_active_fill_across_stacks() {
+    let mut s = session();
+    let (first, _) = compound_with_color_rows(&mut s);
+    let (second, owner) = compound_with_color_rows(&mut s);
+    run(&mut s, "appearance.addFill", json!({"ids": [owner.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [owner.0], "index": 4, "color": "#00ff00"}));
+    run(&mut s, "appearance.moveItem", json!({"ids": [owner.0], "from": 4, "to": 2}));
+    run(&mut s, "select.set", json!({"ids": [first.0, second.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    assert!(!s.proxy_mixed().0);
+    let red = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff"}));
+    let active = run(&mut s, "color.contrast", json!({"against": "#ffffff"}));
+    assert_eq!(active["ratio"], red["ratio"]);
+}
+
+#[test]
+fn compound_appearance_compares_other_paints_when_no_rows_match() {
+    let mut s = session();
+    let (member, _) = compound_with_color_rows(&mut s);
+    let other = rect(&mut s, 200.0);
+    run(&mut s, "appearance.setItem", json!({"ids": [other.0], "index": 0, "color": "#008000"}));
+    run(&mut s, "select.set", json!({"ids": [member.0, other.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    assert!(s.proxy_mixed().0);
+    let error = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err();
+    assert!(error.to_string().contains("colors differ"), "{error}");
+}
+
+#[test]
+fn compound_appearance_select_same_uses_the_active_fill() {
+    let mut s = session();
+    let (member, _) = compound_with_color_rows(&mut s);
+    let (red, blue) = (rect(&mut s, 210.0), rect(&mut s, 280.0));
+    for (id, color) in [(red, "#ff0000"), (blue, "#0000ff")] {
+        run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": 0, "color": color}));
+    }
+    run(&mut s, "select.set", json!({"ids": [member.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    assert!(s.execute("select.same.appearanceAttribute", &json!({"item": null})).is_err());
+    assert_eq!(s.doc().unwrap().selection.objects, [member]);
+    assert_eq!(s.appearance_item(), Some(2));
+    // The active row and the same row given as `item` name the compound's fill.
+    for (active, params) in [(json!(2), json!({})), (json!(null), json!({"item": 2}))] {
+        run(&mut s, "select.set", json!({"ids": [member.0]}));
+        run(&mut s, "appearance.setActiveItem", json!({"index": active}));
+        run(&mut s, "select.same.appearanceAttribute", params.clone());
+        let selected = &s.doc().unwrap().selection.objects;
+        assert!(selected.contains(&red) && !selected.contains(&blue), "{params}: {selected:?}");
+    }
+}
+
+#[test]
+fn isolated_compound_select_same_uses_the_displayed_active_fill() {
+    const C: &str = "select.same.appearanceAttribute";
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let compound = run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "appearance.setItem", json!({"ids": [compound], "index": 0, "color": "#ff0000"}));
+    run(&mut s, "object.isolate", json!({"id": compound}));
+    for id in [a, b] {
+        assert!(node(&s, id).appearance.items.is_empty());
+    }
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, C, json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+
+    for (id, color) in [(a, "#0000ff"), (b, "#00ff00")] {
+        run(&mut s, "appearance.addFill", json!({"ids": [id.0]}));
+        run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": 0, "color": color}));
+    }
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, C, json!({"item": 0}));
+    assert_eq!(s.doc().unwrap().selection.objects, [a]);
+}
+
+#[test]
+fn isolated_compound_shape_select_same_uses_the_displayed_fill() {
+    const C: &str = "select.same.appearanceAttribute";
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    for id in [a, b] {
+        run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": 0, "color": "#0000ff"}));
+    }
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let compound = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "appearance.setItem", json!({"ids": [compound], "index": 0, "color": "#ff0000"}));
+    run(&mut s, "object.isolate", json!({"id": compound}));
+    assert_eq!(*fill_paint(&node(&s, NodeId(compound)), 0), Paint::solid(Color::from_hex("#ff0000").unwrap()));
+    for id in [a, b] {
+        assert_eq!(*fill_paint(&node(&s, id), 0), Paint::solid(Color::from_hex("#0000ff").unwrap()));
+    }
+    for (active, params) in [(json!(0), json!({})), (json!(null), json!({"item": 0}))] {
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        run(&mut s, "appearance.setActiveItem", json!({"index": active}));
+        run(&mut s, C, params);
+        assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+    }
+}
+
+#[test]
+fn isolated_compound_shape_select_same_uses_the_type_paths_fill() {
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 20, "y": 20, "text": "Hi", "area": {"width": 160, "height": 120}}));
+    let text = text["id"].as_u64().unwrap();
+    let (red, blue) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    for (id, color) in [(red, "#ff0000"), (blue, "#0000ff")] {
+        run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": 0, "color": color}));
+    }
+    run(&mut s, "select.set", json!({"ids": [text, red.0, blue.0]}));
+    let compound = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "appearance.setItem", json!({"ids": [compound], "index": 0, "color": "#0000ff"}));
+    run(&mut s, "object.isolate", json!({"id": compound}));
+    run(&mut s, "select.typePath", json!({"ids": [text]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    for (active, params) in [(json!(0), json!({})), (json!(null), json!({"item": 0}))] {
+        run(&mut s, "select.typePath", json!({"ids": [text]}));
+        run(&mut s, "appearance.setActiveItem", json!({"index": active}));
+        run(&mut s, "select.same.appearanceAttribute", params);
+        assert_eq!(s.doc().unwrap().selection.objects, [red]);
+    }
+}
+
+#[test]
+fn compound_appearance_can_reorder_effects_for_selected_members() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    assert!(s.can_reorder_selected_effects());
+}
+
 #[test]
 fn stroke_set_with_item_changes_only_that_stroke() {
     let mut s = session();
@@ -60,6 +336,85 @@ fn stroke_set_with_item_changes_only_that_stroke() {
     run(&mut s, "stroke.set", json!({"weight": 3}));
     let n = node(&s, id);
     assert_eq!((stroke(&n, 1).width, stroke(&n, 2).width), (6.0, 3.0));
+}
+
+#[test]
+fn stroke_mixed_follows_the_active_stroke_row() {
+    for (lower, top, active_mixed) in [([2, 2], [4, 6], false), ([2, 3], [4, 4], true)] {
+        let mut s = session();
+        let a = rect(&mut s, 50.0);
+        let b = rect(&mut s, 200.0);
+        for (i, id) in [a, b].into_iter().enumerate() {
+            run(&mut s, "appearance.addStroke", json!({"ids": [id.0]}));
+            run(&mut s, "stroke.set", json!({"ids": [id.0], "item": 1, "weight": lower[i]}));
+            run(&mut s, "stroke.set", json!({"ids": [id.0], "item": 2, "weight": top[i]}));
+        }
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+        // In the second case, a's lower weight differs from both strokes on b.
+        assert_eq!(s.stroke_mixed().weight, active_mixed, "the active row uses the strokes stroke.set edits");
+        run(&mut s, "appearance.setActiveItem", json!({"index": null}));
+        assert_eq!(s.stroke_mixed().weight, !active_mixed, "without an active row, compare the top strokes");
+    }
+
+    let mut s = session();
+    let t = run(&mut s, "text.create", json!({"x": 200, "y": 100, "text": "Type"}))["id"].as_u64().unwrap();
+    run(&mut s, "stroke.set", json!({"ids": [t], "weight": 4}));
+    let a = rect(&mut s, 50.0);
+    run(&mut s, "appearance.addStroke", json!({}));
+    run(&mut s, "stroke.set", json!({"item": 1, "weight": 2}));
+    run(&mut s, "stroke.set", json!({"item": 2, "weight": 4}));
+    run(&mut s, "select.set", json!({"ids": [a.0, t]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    assert!(s.stroke_mixed().weight, "the lower stroke differs from the character stroke");
+    run(&mut s, "appearance.setActiveItem", json!({"index": null}));
+    assert!(!s.stroke_mixed().weight, "the top stroke matches the character stroke");
+}
+
+/// Stroke alignment follows the active row's objects, including a compound shape's members.
+#[test]
+fn stroke_mixed_alignment_follows_the_active_stroke_rows_objects() {
+    for compound in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 50.0);
+        let b = NodeId(run(&mut s, "shape.line", json!({"x1": 250, "y1": 100, "x2": 350, "y2": 200}))["id"].as_u64().unwrap());
+        if compound {
+            run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+            run(&mut s, "object.compoundShape.make", json!({}));
+        }
+        for include_open in [true, false] {
+            let ids = if include_open { vec![a.0, b.0] } else { vec![a.0] };
+            run(&mut s, "select.set", json!({"ids": ids}));
+            run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+            assert_eq!(s.stroke_mixed().can_align, !include_open, "alignment follows the active rows, compound: {compound}");
+        }
+    }
+}
+
+#[test]
+fn scaled_character_strokes_match_document_stroke_weights() {
+    let mut s = session();
+    let t = NodeId(run(&mut s, "text.create", json!({"x": 200, "y": 100, "text": "Type"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [t.0]}));
+    run(&mut s, "stroke.set", json!({"weight": 2}));
+    run(&mut s, "object.scale", json!({"sx": 200, "sy": 200, "strokes": true}));
+    let weight = crate::inspect::node_stroke(&node(&s, t)).unwrap().width;
+    assert!(weight > 2.0, "the transform scales the character stroke in document space");
+    let a = rect(&mut s, 50.0);
+    run(&mut s, "stroke.set", json!({"weight": weight}));
+    run(&mut s, "select.none", json!({}));
+    s.paint.stroke_width = 0.5;
+    run(&mut s, "select.add", json!({"ids": [a.0]}));
+    assert_eq!(s.paint.stroke_width, weight);
+    s.paint.stroke_width = 0.5;
+    run(&mut s, "select.add", json!({"ids": [t.0]}));
+    assert_eq!(s.paint.stroke_width, weight, "matching selected weights load the weight for new art");
+    assert!(!s.active().unwrap().stroke_mixed().weight);
+    assert!(!s.stroke_mixed().weight, "the top stroke matches the scaled character stroke");
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    assert!(!s.stroke_mixed().weight, "the active stroke row matches the scaled character stroke");
+    run(&mut s, "appearance.setActiveItem", json!({"index": null}));
+    assert!(!s.stroke_mixed().weight);
 }
 
 #[test]
@@ -242,6 +597,93 @@ fn stroke_options_on_a_group_with_its_own_stroke_edit_that_stroke() {
     run(&mut s, "stroke.set", json!({"ids": [e.0], "weight": 3}));
     let st = node(&s, e).appearance.stroke().cloned().unwrap();
     assert_eq!((st.paint, st.width), (Paint::solid(Color::BLACK), 3.0));
+}
+
+/// A selected group with a stroke of its own shows that stroke in the Stroke panel, and the weight
+/// steps and the arrowhead options edit it too, as `stroke.set` does. `target: "contents"` and a brush
+/// go to the members, and the Stroke proxy, whose paint goes to the members, shows theirs.
+#[test]
+fn the_stroke_panel_shows_and_edits_a_groups_own_stroke() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 100.0), rect(&mut s, 250.0));
+    run(&mut s, "stroke.set", json!({"ids": [a.0, b.0], "weight": 2}));
+    let g = NodeId(run(&mut s, "object.group", json!({"ids": [a.0, b.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addStroke", json!({"ids": [g.0]}));
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    let width = |s: &Session, id: NodeId| node(s, id).appearance.stroke().unwrap().width;
+    run(&mut s, "stroke.set", json!({"weight": 5}));
+    assert_eq!((s.shown_stroke().unwrap().width, width(&s, g), width(&s, a)), (5.0, 5.0, 2.0));
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "weight": 3}));
+    assert!(!s.active().unwrap().stroke_mixed().weight, "one stroke is shown, whatever the members have");
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert_eq!((s.shown_stroke().unwrap().width, width(&s, g), width(&s, a)), (6.0, 6.0, 2.0));
+    run(&mut s, "stroke.weightDown", json!({"ids": [g.0, g.0]}));
+    assert_eq!(width(&s, g), 5.0, "a group given twice takes one step");
+    run(&mut s, "stroke.setAdvanced", json!({"arrowScale": [50, 200]}));
+    assert_eq!(s.shown_stroke().unwrap().arrow_scale, (50.0, 200.0));
+    assert_eq!(node(&s, a).appearance.stroke().unwrap().arrow_scale, (100.0, 100.0));
+    let own = node(&s, g).appearance.stroke().unwrap().clone();
+    run(&mut s, "stroke.setAdvanced", json!({"arrowScale": [75, 150], "target": "contents"}));
+    for id in [a, b] {
+        assert_eq!(node(&s, id).appearance.stroke().unwrap().arrow_scale, (75.0, 150.0));
+    }
+    assert_eq!(node(&s, g).appearance.stroke().unwrap(), &own, "the group's own stroke stays unchanged");
+    run(&mut s, "stroke.set", json!({"weight": 4, "target": "contents"}));
+    assert_eq!((width(&s, g), width(&s, a), width(&s, b)), (5.0, 4.0, 4.0));
+    run(&mut s, "stroke.setAdvanced", json!({"brush": "3 pt. Round"}));
+    assert_eq!(node(&s, a).appearance.stroke().unwrap().brush.as_deref(), Some("3 pt. Round"));
+    assert!(node(&s, g).appearance.stroke().unwrap().brush.is_none());
+    // New art takes the stroke's color and weight from one place: the members, which the proxy shows.
+    run(&mut s, "select.none", json!({}));
+    s.paint.stroke_width = 0.5;
+    run(&mut s, "select.add", json!({"ids": [g.0]}));
+    assert_eq!(s.paint.stroke_width, 4.0);
+    // The group targeted in the Layers panel, with members whose weights differ, leaves it as it is.
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "weight": 3}));
+    run(&mut s, "select.none", json!({}));
+    s.paint.stroke_width = 0.5;
+    run(&mut s, "layer.target", json!({"id": g.0}));
+    assert_eq!((s.active().unwrap().selection.objects.as_slice(), s.paint.stroke_width), (&[g][..], 0.5));
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    run(&mut s, "paint.setStroke", json!({"gradient": {}}));
+    run(&mut s, "paint.editGradient", json!({"stroke": true, "strokeMode": "along"}));
+    assert_eq!(s.proxy_stroke_mode(), Some(vectorcraft_doc::StrokeGradientMode::Along), "the gradient is on the members");
+    assert_eq!(s.shown_stroke().unwrap().gradient_mode, vectorcraft_doc::StrokeGradientMode::Within, "the group's own stroke keeps its mode");
+}
+
+/// A group's own stroke can align inside or outside only when all its painted objects enclose an area.
+#[test]
+fn a_groups_own_stroke_aligns_only_when_its_contents_enclose_an_area() {
+    for open in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 100.0);
+        let b = if open {
+            NodeId(run(&mut s, "shape.line", json!({"x1": 250, "y1": 100, "x2": 350, "y2": 200}))["id"].as_u64().unwrap())
+        } else {
+            rect(&mut s, 250.0)
+        };
+        let g = NodeId(run(&mut s, "object.group", json!({"ids": [a.0, b.0]}))["id"].as_u64().unwrap());
+        run(&mut s, "appearance.addStroke", json!({"ids": [g.0]}));
+        run(&mut s, "select.set", json!({"ids": [g.0]}));
+        assert_eq!(s.active().unwrap().stroke_mixed().can_align, !open);
+    }
+}
+
+/// With nothing selected the Gradient panel's stroke mode is the next object's, and it is none for a
+/// selected object without a stroke.
+#[test]
+fn proxy_stroke_mode_without_a_stroke_on_the_selection() {
+    use vectorcraft_doc::StrokeGradientMode;
+    let mut s = session();
+    let a = rect(&mut s, 100.0);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.setStroke", json!({"gradient": {}}));
+    run(&mut s, "paint.editGradient", json!({"stroke": true, "strokeMode": "across"}));
+    assert_eq!(s.proxy_stroke_mode(), Some(StrokeGradientMode::Across));
+    run(&mut s, "appearance.removeItem", json!({"ids": [a.0], "index": 1}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    assert_eq!(s.proxy_stroke_mode(), None);
+    assert_eq!(Session::new().proxy_stroke_mode(), None, "no document");
 }
 
 /// `brushed_strokes_profiled` reads the strokes `stroke.set` edits: a group's own stroke when it
@@ -623,6 +1065,44 @@ fn set_item_and_remove_item() {
     assert!(n.appearance.fill().is_none() && n.appearance.stroke().is_some());
 }
 
+/// An invalid blend rejects an ordinary row edit before opacity, the document, or history changes.
+#[test]
+fn set_item_refuses_invalid_blends_on_ordinary_objects_atomically() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0);
+    select_with_a_step_to_redo(&mut s, &[id]);
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let steps = history(&s);
+    for blend in [json!("bogus"), json!(42), json!(false), json!([]), json!({})] {
+        let params = json!({"index": 0, "opacity": 40, "blend": blend});
+        let err = s.execute("appearance.setItem", &params).unwrap_err().to_string();
+        assert!(err.contains(&format!("unknown blend mode {blend}")), "{params}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(history(&s), steps);
+    }
+}
+
+/// Null blend leaves an ordinary row's mode unchanged, including an opacity-only transparency edit.
+#[test]
+fn set_item_null_blend_keeps_the_ordinary_row_blend() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0);
+    run(&mut s, "appearance.setItem", json!({"index": 0, "blend": "multiply"}));
+    let before = node(&s, id).appearance;
+    let steps = history(&s);
+    run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 40, "blend": null}));
+    let after = node(&s, id).appearance;
+    assert!(after.items[0].opacity() < before.items[0].opacity());
+    assert_eq!(after.fill().unwrap().blend, before.fill().unwrap().blend);
+    assert_eq!(history(&s).0, steps.0 + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(node(&s, id).appearance, before);
+    run(&mut s, "transparency.set", json!({"item": 0, "opacity": 40}));
+    assert_eq!(node(&s, id).appearance, after);
+}
+
 #[test]
 fn clear_and_reduce_to_basic() {
     let mut s = session();
@@ -793,6 +1273,106 @@ fn removing_an_effect_reaches_each_object_that_has_it() {
     assert!(ids(c).is_empty());
 }
 
+#[test]
+fn aligned_multi_index_effect_edits_match_each_target_once() {
+    use crate::cmd::{appearance::stacks_matched, effect_lists_matched};
+
+    let mut s = session();
+    let (first, other) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
+    run(&mut s, "appearance.setItem", json!({"id": other.0, "index": 0, "color": "#123456"}));
+    for (id, effects) in [(first, &["distort.twist", "distort.roughen"][..]), (other, &["distort.roughen"][..])] {
+        for effect in effects {
+            run(&mut s, "effect.apply", json!({"id": id.0, "item": 0, "effect": effect}));
+        }
+    }
+    run(&mut s, "select.set", json!({"ids": [first.0, other.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    let params = json!({"aligned": true, "indices": [0, 1]});
+    for (cmd, sizes) in [("effect.duplicate", [4, 2]), ("effect.remove", [0, 0])] {
+        let (stacks, effects) = (stacks_matched(), effect_lists_matched());
+        let result = run(&mut s, cmd, params.clone());
+        assert_eq!(stacks_matched() - stacks, 1, "{cmd} aligned the same stacks again");
+        assert_eq!(effect_lists_matched() - effects, 1, "{cmd} aligned the same effect lists again");
+        assert_eq!(result["ids"], json!([first.0, other.0]));
+        for (id, size) in [first, other].into_iter().zip(sizes) {
+            assert_eq!(node(&s, id).appearance.effects_at(Some(0)).unwrap().len(), size);
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    let bad_indices = json!({"aligned": true, "indices": [0, 2]});
+    assert!(s.execute("effect.remove", &bad_indices).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(history(&s), steps);
+
+    let reply = run(&mut s, "effect.duplicate", json!({"ids": [first.0, first.0], "item": 0, "indices": [0, 1]}));
+    assert_eq!(reply["ids"], json!([first.0]));
+    assert_eq!(node(&s, first).appearance.effects_at(Some(0)).unwrap().len(), 4);
+}
+
+#[test]
+fn aligned_active_row_edits_match_effects_within_the_resolved_row() {
+    let mut s = session();
+    let [shifted, first, different, missing] = [rect(&mut s, 10.0), rect(&mut s, 130.0), rect(&mut s, 250.0), rect(&mut s, 370.0)];
+    run(&mut s, "appearance.addFill", json!({"ids": [first.0, shifted.0, different.0]}));
+    run(&mut s, "effect.apply", json!({"ids": [shifted.0, different.0], "item": 2, "effect": "stylize.feather"}));
+    run(&mut s, "effect.apply", json!({"ids": [first.0, shifted.0], "item": 2, "effect": "distort.twist"}));
+    run(&mut s, "effect.apply", json!({"ids": [missing.0], "item": null, "effect": "distort.twist"}));
+    run(&mut s, "select.set", json!({"ids": [first.0, shifted.0, different.0, missing.0]}));
+
+    for (command, params) in [
+        ("effect.setParams", json!({"index": 0, "visible": false, "aligned": true})),
+        ("effect.duplicate", json!({"index": 0, "aligned": true})),
+        ("effect.remove", json!({"index": 0, "aligned": true})),
+    ] {
+        run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+        let before = [first, shifted, different, missing].map(|id| node(&s, id).appearance);
+        let reply = run(&mut s, command, params);
+        for (id, original, index) in [(first, &before[0], 0), (shifted, &before[1], 1)] {
+            let mut expected = original.clone();
+            let effects = expected.effects_mut(Some(2)).unwrap();
+            match command {
+                "effect.setParams" => effects[index].visible = false,
+                "effect.duplicate" => effects.insert(index + 1, effects[index].clone()),
+                "effect.remove" => {
+                    effects.remove(index);
+                }
+                _ => panic!("unexpected command {command}"),
+            }
+            assert_eq!(node(&s, id).appearance, expected, "{command} on {id:?}");
+        }
+        assert_eq!(reply["ids"], json!([shifted.0, first.0]), "{command}");
+        assert_eq!(node(&s, different).appearance, before[2], "{command} on a different effect");
+        assert_eq!(node(&s, missing).appearance, before[3], "{command} on an object without the row");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn an_aligned_effect_edit_uses_the_reference_index_above_the_alignment_limit() {
+    let mut s = session();
+    let id = rect(&mut s, 10.0);
+    run(&mut s, "effect.apply", json!({"item": null, "effect": "distort.twist"}));
+    s.edit("Seed a large effect stack", |d, _| {
+        let effects = &mut d.node_mut(id).unwrap().appearance.effects;
+        effects[0].visible = false;
+        effects.resize(1025, effects[0].clone());
+        effects[1024].visible = true;
+        Ok(())
+    })
+    .unwrap();
+    let before = node(&s, id).appearance;
+    let err = s.execute("effect.remove", &json!({"index": 1025, "item": null, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains("no effect at index 1025"));
+    assert_eq!(node(&s, id).appearance, before);
+
+    let reply = run(&mut s, "effect.remove", json!({"index": 1024, "item": null, "aligned": true}));
+    assert_eq!(reply["ids"], json!([id.0]));
+    assert_eq!(node(&s, id).appearance.effects, before.effects[..1024]);
+}
+
 /// b `[Fill red, Fill white, Stroke]` above a `[Fill white, Stroke]`, selected b first: b's rows 1
 /// and 2 equal a's rows 0 and 1.
 fn reversed_pair(s: &mut Session) -> (NodeId, NodeId) {
@@ -848,21 +1428,491 @@ fn edits_change_the_active_row_of_the_first_selected_object() {
 #[test]
 fn aligned_remove_and_duplicate_keep_the_active_row_of_the_first_selected_object() {
     let mut s = session();
-    let (_, b) = reversed_pair(&mut s);
-    run(&mut s, "appearance.setActiveItem", json!({"index": 0})); // b's red fill
-    // a's row 0 is b's white fill, row 1, so b's red fill stays at row 0.
-    run(&mut s, "appearance.removeItem", json!({"indices": [0], "aligned": true}));
-    assert_eq!(node(&s, b).appearance.items.len(), 2);
-    assert_eq!(s.appearance_item(), Some(0));
+    let (a, b) = reversed_pair(&mut s);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2})); // b's stroke
+    // b's white fill, row 1, is a's row 0. The stroke moves down to row 1 in b.
+    run(&mut s, "appearance.removeItem", json!({"indices": [1], "aligned": true}));
+    assert_eq!((node(&s, a).appearance.items.len(), node(&s, b).appearance.items.len()), (1, 2));
+    assert_eq!(s.appearance_item(), Some(1));
     assert_eq!(fill_paint(&node(&s, b), 0).color().unwrap().to_hex(), "#ff0000");
 
     let mut s = session();
-    let (_, b) = reversed_pair(&mut s);
+    let (a, b) = reversed_pair(&mut s);
     run(&mut s, "appearance.setActiveItem", json!({"index": 1})); // b's white fill, a's row 0
     // The copy goes above b's white fill, at 2; the active row stays on the original.
-    run(&mut s, "appearance.duplicateItem", json!({"indices": [0], "aligned": true}));
-    assert_eq!(node(&s, b).appearance.items.len(), 4);
+    run(&mut s, "appearance.duplicateItem", json!({"indices": [1], "aligned": true}));
+    assert_eq!((node(&s, a).appearance.items.len(), node(&s, b).appearance.items.len()), (3, 4));
     assert_eq!(s.appearance_item(), Some(1));
+}
+
+/// An aligned row of the selection is a row of the first selected object's stack, which the panel lists, also when that
+/// object paints above the others: the white fill, row 1 of b and row 0 of a, changes in both, and no other row does.
+#[test]
+fn aligned_rows_are_rows_of_the_first_selected_object() {
+    let edits = [
+        ("appearance.setItem", json!({"index": 1, "visible": false})),
+        ("appearance.setItem", json!({"index": 1, "color": "#00ff00"})),
+        ("paint.setFill", json!({"item": 1, "color": "#00ff00"})),
+        ("paint.editGradient", json!({"item": 1, "kind": "radial"})),
+        ("transparency.set", json!({"item": 1, "opacity": 40})),
+        ("effect.apply", json!({"item": 1, "effect": "distort.twist"})),
+    ];
+    for (command, mut params) in edits {
+        let mut s = session();
+        let (a, b) = reversed_pair(&mut s);
+        let rows = |s: &Session| [a, b].map(|id| node(s, id).appearance.items.clone());
+        let [a_was, b_was] = rows(&s);
+        params["aligned"] = json!(true);
+        run(&mut s, command, params.clone());
+        let [a_now, b_now] = rows(&s);
+        assert_eq!(a_now[0], b_now[1], "{command} {params} changes the shared fill alike");
+        assert_ne!(b_now[1], b_was[1], "{command} {params} changes the row the panel lists");
+        assert_eq!((&b_now[0], &b_now[2], &a_now[1]), (&b_was[0], &b_was[2], &a_was[1]), "{command} {params} leaves the other rows");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(rows(&s), [a_was, b_was], "{command} {params} is one undo step");
+    }
+}
+
+/// Ids given with an aligned row keep their order: the row is in the first one's stack, whatever is selected first.
+#[test]
+fn aligned_rows_of_given_ids_are_rows_of_the_first_id() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    run(&mut s, "appearance.removeItem", json!({"ids": [a.0, b.0], "index": 0, "aligned": true}));
+    assert_eq!((node(&s, a).appearance.items.len(), node(&s, b).appearance.items.len()), (1, 2));
+    assert_eq!(fill_paint(&node(&s, b), 0).color().unwrap().to_hex(), "#ff0000", "b loses the white fill");
+}
+
+/// An aligned stroke row changes the stroke of both objects, and the same index names a fill in the other one.
+#[test]
+fn an_aligned_stroke_row_is_a_row_of_the_first_selected_object() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    run(&mut s, "stroke.set", json!({"item": 2, "weight": 9, "aligned": true}));
+    assert_eq!((stroke(&node(&s, a), 1).width, stroke(&node(&s, b), 2).width), (9.0, 9.0));
+}
+
+/// The active row's opacity changes in the equal row of each object when the first selected one paints above the others.
+#[test]
+fn the_active_rows_opacity_reaches_the_equal_row_of_the_objects_below() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "transparency.set", json!({"opacity": 40}));
+    let opacities = |id| node(&s, id).appearance.items.iter().map(AppearanceItem::opacity).collect::<Vec<_>>();
+    assert_eq!((opacities(a), opacities(b)), (vec![0.4, 1.0], vec![1.0, 0.4, 1.0]));
+}
+
+/// An aligned effect of the objects themselves is an effect of the first selected object's list.
+#[test]
+fn an_aligned_object_effect_is_one_of_the_first_selected_object() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    run(&mut s, "effect.apply", json!({"ids": [a.0, b.0], "effect": "distort.twist", "item": null}));
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "distort.roughen", "item": null}));
+    // b lists [feather, twist] and a has [twist, roughen]: effect 1 is the twist of both.
+    run(&mut s, "effect.remove", json!({"index": 1, "item": null, "aligned": true}));
+    let effects = |id| node(&s, id).appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    assert_eq!((effects(a), effects(b)), (vec!["distort.roughen".to_string()], vec!["stylize.feather".to_string()]));
+}
+
+/// The index an aligned `effect.apply` on the selection replies with names the new effect in the next aligned command,
+/// also when the first selected object paints above the others and has more effects.
+#[test]
+fn an_aligned_effect_apply_replies_with_an_index_aligned_commands_take() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    let reply = run(&mut s, "effect.apply", json!({"effect": "distort.twist", "item": null, "aligned": true}));
+    assert_eq!(reply["ids"], json!([b.0, a.0]));
+    assert_eq!(reply["index"], json!(1));
+    run(&mut s, "effect.remove", json!({"ids": reply["ids"], "item": reply["item"], "index": reply["index"], "aligned": true}));
+    let effects = |id| node(&s, id).appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    assert_eq!((effects(a), effects(b)), (vec![], vec!["stylize.feather".to_string()]));
+}
+
+#[test]
+fn an_aligned_effect_move_replies_with_a_row_aligned_commands_take() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    for (id, item) in [(a, 1), (b, 2)] {
+        for effect in ["distort.twist", "distort.roughen"] {
+            run(&mut s, "effect.apply", json!({"ids": [id.0], "item": item, "effect": effect}));
+        }
+    }
+    let reply = run(&mut s, "effect.move", json!({"fromItem": 2, "from": 1, "to": 0, "aligned": true}));
+    assert_eq!(reply["ids"], json!([b.0, a.0]));
+    assert_eq!(reply["item"], json!(2));
+    assert_eq!(reply["index"], json!(0));
+    run(&mut s, "effect.remove", json!({"ids": reply["ids"], "item": reply["item"], "index": reply["index"], "aligned": true}));
+    for (id, item) in [(a, 1), (b, 2)] {
+        let n = node(&s, id);
+        let effects: Vec<_> = n.appearance.items[item].effects().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(effects, ["distort.twist"]);
+    }
+}
+
+#[test]
+fn aligned_row_edits_reject_a_row_missing_from_the_first_selected_object() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    select_with_a_step_to_redo(&mut s, &[a, b]);
+    assert!(node(&s, a).appearance.items.get(2).is_none());
+    assert!(node(&s, b).appearance.items.get(2).is_some());
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    for (command, params) in [
+        ("transparency.set", json!({"item": 2, "opacity": 40, "aligned": true})),
+        ("appearance.setItem", json!({"index": 2, "opacity": 40, "aligned": true})),
+        ("appearance.removeItem", json!({"index": 2, "aligned": true})),
+        ("appearance.duplicateItem", json!({"indices": [0, 2], "aligned": true})),
+    ] {
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("no appearance item 2"), "{command}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
+        assert_eq!(history(&s), steps, "{command} changed history");
+    }
+}
+
+#[test]
+fn aligned_effect_edits_reject_an_index_missing_from_the_first_selected_object() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    for item in [Value::Null, json!(0)] {
+        run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "distort.twist", "item": item}));
+    }
+    select_with_a_step_to_redo(&mut s, &[b, a]);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    for item in [Value::Null, json!(0)] {
+        for (command, params) in [
+            ("effect.remove", json!({"index": 0, "item": item, "aligned": true})),
+            ("effect.setParams", json!({"index": 0, "item": item, "visible": false, "aligned": true})),
+            ("effect.duplicate", json!({"index": 0, "item": item, "aligned": true})),
+            ("effect.move", json!({"from": 0, "fromItem": item, "to": 0, "aligned": true})),
+        ] {
+            let err = s.execute(command, &params).unwrap_err();
+            assert!(err.to_string().contains("no effect at index 0"), "{command}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
+            assert_eq!(history(&s), steps, "{command} changed history");
+        }
+    }
+}
+
+fn select_child_before_group() -> (Session, NodeId, NodeId, NodeId) {
+    let mut s = session();
+    let (other, child, sibling) = (rect(&mut s, 10.0), rect(&mut s, 130.0), rect(&mut s, 250.0));
+    run(&mut s, "select.set", json!({"ids": [child.0, sibling.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"ids": [other.0], "effect": "distort.twist", "item": null}));
+    select_with_a_step_to_redo(&mut s, &[child, group, other]);
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[child, group, other]);
+    (s, child, group, other)
+}
+
+#[test]
+fn aligned_edits_reject_a_first_selected_child_dropped_from_the_targets() {
+    let (mut s, child, group, other) = select_child_before_group();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    for (command, params) in [
+        ("appearance.removeItem", json!({"index": 0, "aligned": true})),
+        ("appearance.setItem", json!({"index": 0, "opacity": 40, "aligned": true})),
+        ("effect.apply", json!({"effect": "distort.twist", "item": null, "aligned": true})),
+        ("effect.remove", json!({"index": 0, "item": null, "aligned": true})),
+        ("paint.setFill", json!({"item": 0, "color": "#ff0000", "aligned": true})),
+        ("transparency.set", json!({"item": 0, "opacity": 40, "aligned": true})),
+    ] {
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("first selected appearance object"), "{command}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
+        assert_eq!(history(&s), steps, "{command} changed history");
+    }
+
+    run(&mut s, "select.set", json!({"ids": [group.0, other.0]}));
+    run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 60, "target": "contents", "aligned": true}));
+    assert_eq!(node(&s, child).appearance.fill_at(Some(0)).unwrap().opacity, 0.6);
+}
+
+#[test]
+fn aligned_active_paint_requires_the_listed_anchor() {
+    let (mut s, child, _, other) = select_child_before_group();
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    for (command, params) in [
+        ("paint.setFill", json!({"color": "#ff0000"})),
+        ("paint.editGradient", json!({"kind": "linear", "stroke": false})),
+        ("paint.setGradientGeom", json!({"start": [10, 30], "end": [60, 30], "stroke": false})),
+        ("paint.invert", json!({"stroke": false})),
+        ("paint.complement", json!({"stroke": false})),
+    ] {
+        let mut aligned = params.clone();
+        aligned["aligned"] = json!(true);
+        let err = s.execute(command, &aligned).unwrap_err();
+        assert!(err.to_string().contains("first selected appearance object"), "{command}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
+        assert_eq!(history(&s), steps, "{command} changed history");
+    }
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    assert_eq!(node(&s, other).appearance.fill_paint(), Paint::solid(Color::rgb8(255, 0, 0)));
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00", "item": null, "aligned": true}));
+    assert_eq!(node(&s, child).appearance.fill_paint(), Paint::solid(Color::rgb8(0, 255, 0)));
+}
+
+#[test]
+fn aligned_active_transparency_requires_the_listed_anchor() {
+    let (mut s, _, _, other) = select_child_before_group();
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    let err = s.execute("transparency.set", &json!({"opacity": 40, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains("first selected appearance object"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(history(&s), steps);
+    // Isolation is object-level and does not read the active row.
+    run(&mut s, "transparency.set", json!({"isolate": true, "aligned": true}));
+    assert!(node(&s, other).isolate);
+    run(&mut s, "transparency.set", json!({"opacity": 40}));
+    assert_eq!(node(&s, other).appearance.fill_at(Some(0)).unwrap().opacity, 0.4);
+}
+
+#[test]
+fn aligned_active_transparency_treats_null_opacity_and_blend_as_omitted() {
+    for params in [
+        json!({"aligned": true, "isolate": true}),
+        json!({"opacity": null, "aligned": true, "isolate": true}),
+        json!({"blend": null, "aligned": true, "isolate": true}),
+    ] {
+        let (mut s, _, group, other) = select_child_before_group();
+        run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+        let rows = [group, other].map(|id| node(&s, id).appearance);
+        let steps = history(&s).0;
+        run(&mut s, "transparency.set", params);
+        assert!(node(&s, group).isolate);
+        assert!(node(&s, other).isolate);
+        assert_eq!([group, other].map(|id| node(&s, id).appearance), rows);
+        assert_eq!(history(&s).0, steps + 1);
+    }
+}
+
+#[test]
+fn aligned_explicit_transparency_flags_do_not_require_the_listed_anchor() {
+    let (mut s, child, _, other) = select_child_before_group();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("transparency.set", &json!({"item": 0, "opacity": 40, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains("first selected appearance object"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    // Isolation and knockout are object-level, so an explicit row does not need the listed anchor.
+    run(&mut s, "transparency.set", json!({"item": 0, "isolate": true, "aligned": true}));
+    assert!(node(&s, other).isolate);
+    run(&mut s, "transparency.set", json!({"item": 0, "knockout": "on", "aligned": true}));
+    assert_eq!(node(&s, other).knockout, vectorcraft_doc::Knockout::On);
+
+    let index = node(&s, child).appearance.items.len();
+    run(&mut s, "appearance.addFill", json!({"id": child.0}));
+    run(&mut s, "transparency.set", json!({"item": index, "knockoutShape": true, "aligned": true}));
+    assert!(node(&s, other).knockout_shape);
+    let err = s.execute("transparency.set", &json!({"item": index + 1, "knockoutShape": false, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains(&format!("no appearance item {}", index + 1)), "{err}");
+    assert!(node(&s, other).knockout_shape);
+}
+
+#[test]
+fn unaligned_effect_lookup_uses_the_remaining_target_when_the_listed_child_is_dropped() {
+    let mut s = session();
+    let (child, sibling) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
+    run(&mut s, "select.set", json!({"ids": [child.0, sibling.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addFill", json!({"id": group.0}));
+    run(&mut s, "effect.apply", json!({"id": group.0, "item": 0, "effect": "distort.twist"}));
+    run(&mut s, "select.set", json!({"ids": [child.0, group.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[child, group]);
+    assert_eq!(s.appearance_item(), Some(0));
+    let before = s.doc().unwrap().doc.clone();
+
+    assert!(s.appearance_effect_target(&json!({"aligned": true})).is_none());
+    let err = s.execute("effect.setParams", &json!({"index": 0, "aligned": true, "visible": false})).unwrap_err();
+    assert!(err.to_string().contains("first selected appearance object"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    let result = run(&mut s, "effect.setParams", json!({"index": 0, "aligned": false, "visible": false}));
+    assert_eq!(result["ids"], json!([group.0]));
+    for params in [json!({}), json!({"aligned": false})] {
+        let (target, effects) = s.appearance_effect_target(&params).expect("the remaining target has an effect on the active row");
+        assert_eq!(target["ids"], json!([group.0]));
+        assert_eq!(target["item"], json!(0));
+        assert_eq!(effects[0].id, "distort.twist");
+        assert!(!effects[0].visible);
+    }
+}
+
+#[test]
+fn effect_dialog_with_a_missing_captured_row_keeps_object_effects_untouched() {
+    let mut s = session();
+    let id = rect(&mut s, 10.0);
+    for item in [json!(0), Value::Null] {
+        run(&mut s, "effect.apply", json!({"item": item, "effect": "distort.twist"}));
+    }
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    let (mut target, _) = s.appearance_effect_target(&json!({})).unwrap();
+    run(&mut s, "appearance.removeItem", json!({"id": id.0, "indices": [0, 1]}));
+    assert!(node(&s, id).appearance.items.is_empty());
+    assert!(s.appearance_effect_target(&target).is_none());
+    target["index"] = json!(0);
+    target["visible"] = json!(false);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    let err = s.execute("effect.setParams", &target).unwrap_err();
+    assert!(err.to_string().contains("no appearance item"), "{err}");
+    target["aligned"] = json!(false);
+    let err = s.execute("effect.setParams", &target).unwrap_err();
+    assert!(err.to_string().contains("itemFallback"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(history(&s), steps);
+}
+
+#[test]
+fn aligned_remove_item_rejects_an_index_outside_the_graph_design_stack() {
+    let mut s = session();
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    let graph = run(&mut s, "graph.create", json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv}));
+    let graph = NodeId(graph["id"].as_u64().unwrap());
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "graph.design", json!({"new": "Square"}));
+    run(&mut s, "graph.column", json!({"id": graph.0, "seriesIndexes": [0], "design": "Square"}));
+
+    let graph = node(&s, graph);
+    let series = |index| graph.children().unwrap().iter().find(|n| n.extras().series_index == Some(index)).unwrap();
+    let copy = &series(0).children().unwrap()[0];
+    let mut paths = Vec::new();
+    copy.walk(&mut |n| {
+        if n.path_data().is_some() {
+            paths.push(n.id);
+        }
+    });
+    let art = paths[0];
+    let mark = series(1).children().unwrap()[0].id;
+    run(&mut s, "select.set", json!({"ids": [art.0, mark.0]}));
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[art, mark]);
+    let index = node(&s, art).appearance.items.len();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("appearance.removeItem", &json!({"index": index, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains(&format!("no appearance item {index}")), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn aligned_contents_edits_use_the_backmost_child_when_a_graph_is_present() {
+    let mut s = session();
+    run(&mut s, "graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 100, "height": 80, "rows": [[1], [2]]}));
+    let (front, back) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
+    run(&mut s, "select.set", json!({"ids": [front.0, back.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [back.0]}));
+    run(&mut s, "object.arrange.sendToBack", json!({}));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    s.edit("Add Fill", |d, _| {
+        let items = &mut d.node_mut(back).unwrap().appearance.items;
+        let mut fill = items[0].clone();
+        *fill.paint_mut() = red.clone();
+        items.insert(0, fill);
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(front < back && d.index_path(back).unwrap() < d.index_path(front).unwrap());
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+
+    for (command, key) in [("paint.setFill", "item"), ("appearance.setItem", "index")] {
+        let mut params = json!({"target": "contents", "aligned": true, "color": "#00ff00"});
+        params[key] = json!(1);
+        run(&mut s, command, params);
+        assert_eq!(fill_paint(&node(&s, back), 0), &red, "{command}");
+        assert_eq!(fill_paint(&node(&s, back), 1), &green, "{command}");
+        assert_eq!(fill_paint(&node(&s, front), 0), &green, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn aligned_topmost_edits_reach_the_painted_leaves_when_the_first_selected_child_is_dropped() {
+    let mut s = session();
+    let (child, sibling) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
+    run(&mut s, "appearance.addFill", json!({"id": child.0}));
+    run(&mut s, "select.set", json!({"ids": [child.0, sibling.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [child.0, group.0]}));
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[child, group]);
+
+    run(&mut s, "paint.setFill", json!({"item": null, "aligned": true, "color": "#ff0000"}));
+    for id in [child, sibling] {
+        assert_eq!(node(&s, id).appearance.fill_at(None).unwrap().paint.color().unwrap().to_hex(), "#ff0000");
+    }
+    assert_eq!(*fill_paint(&node(&s, child), 0), Paint::solid(Color::WHITE));
+    run(&mut s, "stroke.set", json!({"item": null, "aligned": true, "weight": 4}));
+    run(&mut s, "paint.editGradient", json!({"item": null, "aligned": true, "stroke": false, "kind": "radial"}));
+    for id in [child, sibling] {
+        let n = node(&s, id);
+        assert_eq!(n.appearance.stroke_at(None).unwrap().width, 4.0);
+        let Paint::Gradient(g) = &n.appearance.fill_at(None).unwrap().paint else { panic!("top fill is not a gradient") };
+        assert_eq!(g.gradient.kind, GradientKind::Radial);
+    }
+}
+
+#[test]
+fn aligned_fill_item_rejects_a_first_selected_live_paint_group_without_faces() {
+    let mut s = session();
+    let other = rect(&mut s, 130.0);
+    let line = run(&mut s, "shape.line", json!({"x1": 0, "y1": 0, "x2": 100, "y2": 0}))["id"].as_u64().unwrap();
+    let group = NodeId(run(&mut s, "livePaint.make", json!({"ids": [line]}))["id"].as_u64().unwrap());
+    select_with_a_step_to_redo(&mut s, &[group, other]);
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[group, other]);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+
+    let params = json!({"item": 0, "target": "contents", "aligned": true, "color": "#ff0000"});
+    let err = s.execute("paint.setFill", &params).unwrap_err();
+    assert!(err.to_string().contains("first selected appearance object"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(history(&s), steps);
+}
+
+/// Selected members of two compounds: an aligned row is a row of the compound that draws the first selected member.
+#[test]
+fn aligned_rows_of_compound_members_are_rows_of_the_first_members_compound() {
+    let mut s = session();
+    let (below, below_owner) = compound_with_color_rows(&mut s);
+    let (above, above_owner) = compound_with_color_rows(&mut s);
+    run(&mut s, "appearance.removeItem", json!({"ids": [above_owner.0], "index": 2}));
+    let colors =
+        |s: &Session, id| node(s, id).appearance.items.iter().skip(2).filter_map(|it| it.paint().color().map(|c| c.to_hex())).collect::<Vec<_>>();
+    assert_eq!((colors(&s, below_owner), colors(&s, above_owner)), (vec!["#ff0000".into(), "#0000ff".into()], vec!["#0000ff".to_string()]));
+    run(&mut s, "select.set", json!({"ids": [above.0, below.0]}));
+    // Row 2 is the blue fill of the compound above and the red fill of the one below, whose blue fill is row 3.
+    run(&mut s, "appearance.removeItem", json!({"index": 2, "aligned": true}));
+    assert_eq!((colors(&s, below_owner), colors(&s, above_owner)), (vec!["#ff0000".to_string()], vec![]));
+}
+
+#[test]
+fn aligned_contents_rows_use_the_first_selected_compound_members_stack() {
+    let mut s = session();
+    let (back, front) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    for (id, color) in [(back, "#ff0000"), (front, "#0000ff")] {
+        run(&mut s, "appearance.setItem", json!({"id": id.0, "target": "contents", "index": 0, "color": color}));
+    }
+    run(&mut s, "select.set", json!({"ids": [front.0, back.0]}));
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[front, back]);
+    run(&mut s, "appearance.setItem", json!({"target": "contents", "aligned": true, "index": 0, "visible": false}));
+    assert!(!node(&s, front).appearance.items[0].visible());
+    assert!(node(&s, back).appearance.items[0].visible());
 }
 
 /// `effect.apply`'s reply names the new effect by its index in the object whose row `item` is,
@@ -898,10 +1948,10 @@ fn aligned_effect_move_uses_the_shared_fill_or_stroke_in_each_target() {
     run(&mut s, "select.set", json!({"ids": [b.0, a.0]}));
     let appearances = |s: &Session| [a, b].map(|id| node(s, id).appearance.clone());
     let before = appearances(&s);
-    for (params, reply_item) in [(json!({"from": 1, "to": 0, "aligned": true}), 2), (json!({"from": 1, "to": 0, "toItem": 1, "aligned": true}), 1)] {
+    for params in [json!({"from": 1, "to": 0, "aligned": true}), json!({"from": 1, "to": 0, "toItem": 2, "aligned": true})] {
         run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
         let moved = run(&mut s, "effect.move", params);
-        assert_eq!(moved["item"], json!(reply_item), "the reply addresses the destination's anchor");
+        assert_eq!(moved["item"], json!(2), "the reply names the row of the first selected object");
         assert_eq!(moved["index"], json!(0));
         for (appearance, item) in appearances(&s).iter().zip([1, 2]) {
             let ids: Vec<_> = appearance.effects_at(Some(item)).unwrap().iter().map(|e| e.id.as_str()).collect();
@@ -913,7 +1963,7 @@ fn aligned_effect_move_uses_the_shared_fill_or_stroke_in_each_target() {
     }
 
     run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
-    for destination in [0, 2] {
+    for destination in [0, 1] {
         assert!(s.execute("effect.move", &json!({"from": 1, "to": 0, "toItem":destination, "aligned":true})).is_err());
         assert_eq!(appearances(&s), before, "a different or invalid destination must not change either list");
     }
@@ -1051,7 +2101,8 @@ fn appearance_commands_that_change_nothing_record_no_undo_step() {
 
 /// The Appearance panel's commands refuse a weight or opacity that is not a number and an on/off
 /// option that is not true or false, given as text or as another value of the wrong kind; the
-/// objects and the undo history stay as they were. Numbers, true, false and null still work.
+/// objects and the undo history stay as they were. A null is refused the same way. Numbers, true
+/// and false still work.
 #[test]
 fn appearance_commands_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -1064,13 +2115,14 @@ fn appearance_commands_refuse_a_number_or_boolean_given_as_text() {
         not_a_number("appearance.setItem", json!({"index": 1, "weight": "3"}), "weight"),
         not_a_number("appearance.setItem", json!({"index": 0, "opacity": "50"}), "opacity"),
         not_a_switch("appearance.setItem", json!({"index": 0, "visible": "false"}), "visible"),
+        not_a_switch("appearance.setItem", json!({"index": 1, "weight": 3, "visible": null}), "visible"),
         not_a_switch("appearance.transfer", json!({"source": b.0, "target": a.0, "copy": "true"}), "copy"),
         not_a_switch("appearance.copyFrom", json!({"source": b.0, "ids": [a.0], "reverse": "true"}), "reverse"),
         not_a_switch("appearance.copyFrom", json!({"source": b.0, "ids": [a.0], "append": 1}), "append"),
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    run(&mut s, "appearance.setItem", json!({"index": 1, "weight": 3, "visible": null}));
+    run(&mut s, "appearance.setItem", json!({"index": 1, "weight": 3}));
     run(&mut s, "appearance.transfer", json!({"source": b.0, "target": a.0, "copy": true}));
     assert_eq!((stroke(&node(&s, a), 1).width, fill_paint(&node(&s, a), 0)), (stroke(&node(&s, b), 1).width, fill_paint(&node(&s, b), 0)));
 }
@@ -1173,6 +2225,25 @@ fn mixed_circles(s: &mut Session, extra_fill: bool) -> (NodeId, NodeId) {
     }
     run(s, "select.set", json!({"ids": [a.0, b.0]}));
     (a, b)
+}
+
+#[test]
+fn overprint_uses_the_equal_active_stroke_without_editing_an_unmatched_stroke() {
+    let mut s = session();
+    let (a, b) = mixed_circles(&mut s, true);
+    run(&mut s, "appearance.addStroke", json!({"ids": [b.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [b.0], "index": 3, "weight": 13}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    for (command, params) in [("object.setOverprint", json!({"stroke": true})), ("attributes.set", json!({"overprintStroke": true}))] {
+        run(&mut s, command, params);
+        assert!(stroke(&node(&s, a), 1).overprint, "{command}");
+        assert!(stroke(&node(&s, b), 2).overprint, "{command}");
+        assert!(!stroke(&node(&s, b), 3).overprint, "{command} must leave the unmatched stroke alone");
+        assert_eq!(run(&mut s, "attributes.info", json!({}))["overprintStroke"], true, "reads and writes must address the same shared row");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(!stroke(&node(&s, a), 1).overprint);
+        assert!(!stroke(&node(&s, b), 2).overprint);
+    }
 }
 
 /// The shared stroke row edits the stroke of both circles, whatever its index in each, as one undo
@@ -1284,8 +2355,10 @@ fn invalid_aligned_flags_leave_the_appearance_alone() {
         assert_eq!(node(&s, id), before, "{command} changed the object");
         assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "{command} recorded an undo step");
     }
-    // Null, as for every command, is the same as leaving `aligned` out.
-    run(&mut s, "appearance.removeItem", json!({"index": 0, "aligned": null}));
+    // Null is refused too; leaving `aligned` out removes the item.
+    assert!(s.execute("appearance.removeItem", &json!({"index": 0, "aligned": null})).is_err());
+    assert_eq!(node(&s, id), before);
+    run(&mut s, "appearance.removeItem", json!({"index": 0}));
     assert_eq!(node(&s, id).appearance.items.len(), before.appearance.items.len() - 1);
     // A Pathfinder effect on loose objects groups them first: the flag is checked before that.
     let other = rect(&mut s, 250.0);
@@ -1293,4 +2366,261 @@ fn invalid_aligned_flags_leave_the_appearance_alone() {
     let before_undo = s.doc().unwrap().history.undo.len();
     assert!(s.execute("effect.apply", &json!({"effect": "pathfinder.add", "aligned": "true"})).is_err());
     assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "grouped the objects");
+}
+
+#[test]
+fn review_aligned_explicit_rows_skip_unmatched_targets() {
+    for (cmd, mut params) in [
+        ("paint.setFill", json!({"color": "#00ff00"})),
+        ("paint.editGradient", json!({"kind": "radial"})),
+        ("transparency.set", json!({"opacity": 40})),
+        ("effect.apply", json!({"effect": "distort.twist"})),
+    ] {
+        let mut s = session();
+        let (a, b) = reversed_pair(&mut s);
+        let before = [node(&s, a), node(&s, b)];
+        params["aligned"] = json!(true);
+        params["item"] = json!(99);
+        assert!(s.execute(cmd, &params).is_err(), "{cmd}");
+        assert_eq!([node(&s, a), node(&s, b)], before, "{cmd}");
+        params["item"] = json!(0);
+        run(&mut s, cmd, params);
+        assert_eq!(node(&s, a).appearance, before[0].appearance, "{cmd} changed an unmatched object");
+        assert_ne!(node(&s, b).appearance.items[0], before[1].appearance.items[0], "{cmd}");
+    }
+}
+
+#[test]
+fn review_aligned_object_effects_skip_unmatched_targets() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    for (id, effect) in [(a, "distort.roughen"), (b, "distort.twist")] {
+        run(&mut s, "effect.apply", json!({"id": id.0, "effect": effect}));
+    }
+    let params = |index| json!({"item": null, "index": index, "aligned": true, "visible": false});
+    assert!(s.execute("effect.setParams", &params(1)).is_err());
+    run(&mut s, "effect.setParams", params(0));
+    assert!(node(&s, a).appearance.effects[0].visible);
+    assert!(!node(&s, b).appearance.effects[0].visible);
+}
+
+#[test]
+fn aligned_effect_params_keep_a_shifted_exact_match_available() {
+    let mut s = session();
+    let (first, other) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
+    for (id, detail) in [(first, 3), (first, 8), (other, 8)] {
+        run(&mut s, "effect.apply", json!({"id": id.0, "effect": "distort.roughen", "params": {"detail": detail}}));
+    }
+
+    let before = node(&s, other).appearance;
+    let targets = json!({"ids": [first.0, other.0], "item": null, "aligned": true, "index": 0, "visible": false});
+    run(&mut s, "effect.setParams", targets.clone());
+    assert_eq!(node(&s, other).appearance, before);
+    assert!(!node(&s, first).appearance.effects[0].visible);
+
+    let mut targets = targets;
+    targets["index"] = json!(1);
+    run(&mut s, "effect.setParams", targets);
+    assert!(!node(&s, other).appearance.effects[0].visible);
+    assert!(!node(&s, first).appearance.effects[1].visible);
+}
+
+#[test]
+fn review_contents_rejects_ineligible_members_before_replacing_selection() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    run(&mut s, "select.set", json!({"ids": [a.0,b.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    let outside = rect(&mut s, 250.0);
+    run(&mut s, "artboard.new", json!({"x": 0, "y": 90, "width": 150, "height": 130}));
+    let lock = |s: &mut Session, locked| run(s, "artboard.setProps", json!({"index": 1, "locked": locked}));
+    lock(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [outside.0]}));
+    let before = s.doc().unwrap().selection.clone();
+    let params = json!({"id": group});
+    assert!(s.execute("appearance.targetContents", &params).is_err());
+    assert_eq!(s.doc().unwrap().selection, before);
+    lock(&mut s, false);
+    run(&mut s, "object.setProps", json!({"ids": [a.0], "visible": false}));
+    assert_eq!(run(&mut s, "appearance.targetContents", params.clone())["ids"], json!([b.0]));
+    run(&mut s, "view.guides.make", json!({}));
+    run(&mut s, "view.guides.lock", json!({"locked": true}));
+    run(&mut s, "select.set", json!({"ids": [outside.0]}));
+    assert!(s.execute("appearance.targetContents", &params).is_err());
+    assert_eq!(s.doc().unwrap().selection.objects, [outside]);
+    run(&mut s, "view.guides.lock", json!({"locked": false}));
+    assert_eq!(run(&mut s, "appearance.targetContents", params)["ids"], json!([b.0]));
+}
+
+#[test]
+fn displayed_target_contents_selects_members_of_a_selected_layer() {
+    let mut s = session();
+    let layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    let child = rect(&mut s, 10.0);
+    run(&mut s, "select.set", json!({"ids": [layer.0]}));
+    assert_eq!(s.doc().unwrap().selection.target, None);
+
+    run(&mut s, "appearance.targetContents", json!({"displayed": true}));
+    assert_eq!(s.doc().unwrap().selection.objects, [child]);
+}
+
+#[test]
+fn displayed_target_contents_selects_only_direct_members_of_the_outermost_selected_layer() {
+    let mut s = session();
+    let layer = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    let child = rect(&mut s, 10.0);
+    let sublayer = NodeId(run(&mut s, "layer.newSublayer", json!({"parent": layer}))["id"].as_u64().unwrap());
+    let nested = rect(&mut s, 30.0);
+    assert_eq!(node(&s, sublayer).children().unwrap()[0].id, nested);
+    run(&mut s, "select.set", json!({"ids": [layer, sublayer.0]}));
+
+    run(&mut s, "appearance.targetContents", json!({"displayed": true}));
+    let selected = &s.doc().unwrap().selection.objects;
+    assert_eq!(selected.len(), 2);
+    assert!(selected.contains(&child));
+    assert!(selected.contains(&sublayer));
+}
+
+#[test]
+fn contents_paint_keeps_a_layer_selected_by_id() {
+    let mut s = session();
+    let outside = rect(&mut s, 250.0);
+    let layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    let outside_paint = node(&s, outside).appearance.fill_paint();
+    let layer_appearance = node(&s, layer).appearance;
+
+    run(&mut s, "select.set", json!({"ids": [layer.0]}));
+    assert_eq!(s.doc().unwrap().selection.objects, [layer]);
+    let result = run(&mut s, "paint.setFill", json!({"target": "contents", "color": "#123456"}));
+    assert_eq!(result["objects"], 2);
+    for id in [a, b] {
+        assert_eq!(node(&s, id).appearance.fill_paint(), Paint::solid(Color::rgb8(0x12, 0x34, 0x56)));
+    }
+    assert_eq!(node(&s, outside).appearance.fill_paint(), outside_paint);
+    assert_eq!(node(&s, layer).appearance, layer_appearance);
+}
+
+#[test]
+fn contents_paint_on_a_targeted_layer_leaves_hidden_and_locked_art_untouched() {
+    let mut s = session();
+    let layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    let (editable, locked, hidden, nested) = (rect(&mut s, 10.0), rect(&mut s, 120.0), rect(&mut s, 230.0), rect(&mut s, 50.0));
+    let group = run(&mut s, "object.group", json!({"ids": [editable.0, nested.0]}))["id"].as_u64().unwrap();
+    run(&mut s, "object.lock", json!({"ids": [locked.0, nested.0]}));
+    run(&mut s, "object.hide", json!({"ids": [hidden.0]}));
+    let protected = [locked, hidden, nested].map(|id| (id, node(&s, id).appearance));
+    let targeted = run(&mut s, "layer.target", json!({"id": layer.0}));
+    assert_eq!(targeted["selected"], json!([group]));
+
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        let reply = run(&mut s, cmd, json!({"target": "contents", "color": "#123456"}));
+        assert_eq!(reply["objects"], 1, "{cmd}");
+        for (id, appearance) in &protected {
+            assert_eq!(&node(&s, *id).appearance, appearance, "{cmd} changed protected art");
+        }
+    }
+    let appearance = node(&s, editable).appearance;
+    let color = Paint::solid(Color::rgb8(0x12, 0x34, 0x56));
+    assert_eq!(appearance.fill_paint(), color);
+    assert_eq!(appearance.stroke().unwrap().paint, color);
+
+    let reply = run(&mut s, "paint.invert", json!({"target": "contents", "stroke": false}));
+    assert_eq!(reply["changed"], 1);
+    assert_ne!(node(&s, editable).appearance.fill_paint(), color);
+    for (id, appearance) in &protected {
+        assert_eq!(&node(&s, *id).appearance, appearance, "invert changed protected art");
+    }
+    run(&mut s, "object.lock", json!({"ids": [group]}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    let before = s.doc().unwrap().doc.clone();
+    let default = s.paint.fill.clone();
+    let reply = run(&mut s, "paint.invert", json!({"target": "contents", "stroke": false}));
+    assert_eq!(reply["changed"], 0);
+    assert_eq!(s.paint.fill, default);
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn layer_contents_recolor_honors_defaults_only() {
+    let mut s = session();
+    let layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    let _id = rect(&mut s, 10.0);
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    for command in ["paint.invert", "paint.complement"] {
+        let original = Paint::solid(Color::rgb8(0x12, 0x34, 0x56));
+        s.paint.fill = original.clone();
+        let params = json!({"target": "contents", "stroke": false, "defaultsOnly": true});
+        let reply = run(&mut s, command, params.clone());
+        assert_eq!(reply["changed"], 1, "{command}");
+        let recolored = s.paint.fill.clone();
+        assert_ne!(recolored, original, "{command}");
+        let mut invalid = params;
+        invalid["aligned"] = json!("yes");
+        assert!(s.execute(command, &invalid).is_err());
+        assert_eq!(s.paint.fill, recolored);
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(history(&s), steps);
+    }
+}
+
+#[test]
+fn gradient_contents_geometry_rejects_invalid_explicit_ids_before_editing() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 60}));
+    let guide = s.doc().unwrap().doc.ruler_guides()[0].id.unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    let mut params = json!({"target": "contents", "stroke": false, "start": [10, 100], "end": [100, 100]});
+
+    for (invalid, message) in [(u64::MAX, "no such object id"), (guide.0, "is a ruler guide")] {
+        params["ids"] = json!([group.0, invalid]);
+        let err = s.execute("paint.setGradientGeom", &params).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(history(&s), steps);
+    }
+
+    params["ids"] = json!([group.0]);
+    let result = run(&mut s, "paint.setGradientGeom", params);
+    assert_eq!(result["ids"].as_array().unwrap().len(), 2);
+    for id in [a, b] {
+        assert_ne!(node(&s, id).appearance.fill_paint(), before.node(id).unwrap().appearance.fill_paint());
+    }
+    assert_eq!(node(&s, group).appearance, before.node(group).unwrap().appearance);
+}
+
+#[test]
+fn review_explicit_contents_keeps_compound_members_as_edit_targets() {
+    for kind in ["object.compoundPath.make", "object.compoundShape.make"] {
+        for named in [false, true] {
+            let mut s = session();
+            let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+            run(&mut s, "select.set", json!({"ids": [a.0,b.0]}));
+            let owner = NodeId(run(&mut s, kind, json!({}))["id"].as_u64().unwrap());
+            run(&mut s, "select.set", json!({"ids": [a.0]}));
+            let mut params = json!({"target": "contents"});
+            if named {
+                params["ids"] = json!([a.0]);
+            }
+            let before = [a, b, owner].map(|id| node(&s, id).appearance.items.len());
+            run(&mut s, "appearance.addFill", params.clone());
+            assert_eq!([a, b, owner].map(|id| node(&s, id).appearance.items.len()), [before[0] + 1, before[1], before[2]], "{kind}, named={named}");
+            run(&mut s, "appearance.setItem", json!({"id": a.0, "index": before[0], "color": "#123456"}));
+            let before = [a, b, owner].map(|id| node(&s, id).appearance);
+            params["stroke"] = json!(false);
+            run(&mut s, "paint.invert", params);
+            assert_ne!(node(&s, a).appearance, before[0]);
+            assert_eq!(node(&s, b).appearance, before[1]);
+            assert_eq!(node(&s, owner).appearance, before[2]);
+            let rows = before[2].items.len();
+            run(&mut s, "appearance.addFill", json!({}));
+            assert_eq!(node(&s, owner).appearance.items.len(), rows + 1);
+        }
+    }
 }
