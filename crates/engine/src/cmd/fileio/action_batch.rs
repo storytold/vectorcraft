@@ -421,13 +421,11 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], stem: &str, defa
     let result = s.execute_with("command.batch", &params, |s, _, p| {
         batch_with(s, p, |step| match step {
             Step::Prepare(s, step) => {
-                let Some(folder) = run.dest_folder else { return };
+                if run.dest_folder.is_none() {
+                    return;
+                }
                 assigned = s.active().and_then(|st| {
-                    let mut taken = None;
-                    if let Some(name) = open_font_source(step, st.path.as_deref().map(Path::new), folder) {
-                        taken.insert(written.clone()).insert(name);
-                    }
-                    rewrite_paths(run, &st.doc, folder, stem, output_extension(default_ext), step, taken.as_ref().unwrap_or(&*written))
+                    rewrite_paths(run, &st.doc, stem, output_extension(default_ext), step, written, st.path.as_deref().map(Path::new))
                 });
             }
             Step::Completed(result) => {
@@ -870,29 +868,37 @@ fn open_font_source(step: &Value, source: Option<&Path>, folder: &str) -> Option
     if !matches!(step["command"].as_str(), Some("document.exportFont" | crate::font_specimen::COMMAND)) {
         return None;
     }
-    let folder = normalized_absolute_path(Path::new(folder))?;
-    let source = normalized_absolute_path(source?)?;
-    (source.parent() == Some(folder.as_path())).then(|| source.file_name().map(|name| name.to_string_lossy().to_lowercase())).flatten()
+    let resolve_folder = |path: &Path| std::fs::canonicalize(path).ok().or_else(|| normalized_absolute_path(path));
+    let folder = resolve_folder(Path::new(folder))?;
+    let source = source?;
+    let parent = source.parent()?;
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let parent = resolve_folder(parent)?;
+    (parent == folder).then(|| source.file_name().map(|name| name.to_string_lossy().to_lowercase())).flatten()
 }
 
 /// Number a redirected export against current artboard names, reserved saves, prior writes, and existing files.
+/// A font or specimen export also skips the name of the open source file when it is in the destination folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn rewrite_paths(
     run: &Run<'_>,
     doc: &vectorcraft_doc::Document,
-    folder: &str,
     stem: &str,
     ext: &str,
     step: &mut Value,
     written: &HashSet<String>,
+    source: Option<&Path>,
 ) -> Option<PathBuf> {
+    let folder = run.dest_folder?;
     let mut output = redirected_output(run, step, doc, ext)?;
     if !output.folder && !is_save(step) {
         let saves = run.steps.iter().filter(|step| is_save(step)).filter_map(|step| redirected_output(run, step, doc, ext));
         let reserved: Vec<_> = destination_output(run, ext).into_iter().chain(saves).collect();
         let parts = if output.artboards || reserved.iter().any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
         let reserved: HashSet<_> = reserved.iter().flat_map(|output| output.file_names(stem, &parts)).collect();
-        let _ = output.number_export(stem, &parts, Some(folder), |name| reserved.contains(name) || written.contains(name));
+        let open = open_font_source(step, source, folder);
+        let _ = output
+            .number_export(stem, &parts, Some(folder), |name| reserved.contains(name) || written.contains(name) || open.as_deref() == Some(name));
     }
     set_output_path(step, folder, stem, &output)
 }
@@ -1104,6 +1110,34 @@ mod tests {
             .unwrap();
         assert_eq!(result["failed"], 0, "{result}");
         assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dir.join("A-2.svg"))), "{result}");
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    /// A linked destination folder gets a numbered font export and preserves the source drawing.
+    #[cfg(unix)]
+    #[test]
+    fn batch_numbers_a_font_export_through_a_linked_destination_folder() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-font-linked-source");
+        let source = write_svg(&dir, "A.svg", "#f00");
+        let before = std::fs::read(&source).unwrap();
+        let link_dir = vectorcraft_testkit::TempDir::new("batch-font-linked-destination");
+        let link = link_dir.join("linked");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+
+        let result = Session::new()
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": (dir.to_string_lossy()),
+                    "destination": "none",
+                    "destinationFolder": (link.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [{"command": "document.exportFont", "params": {"format": "svg", "family": "Proof", "sequence": "A"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((link.join("A-2.svg"))), "{result}");
         assert_eq!(std::fs::read(&source).unwrap(), before);
     }
 
