@@ -41,6 +41,8 @@ pub(super) struct Assets {
     /// The objects with each `artId`.
     ids: HashMap<u64, Vec<NodeId>>,
     tagged: usize,
+    /// Whether a collection was found: only the first `/Document` dictionary's is read, empty or not.
+    present: bool,
 }
 
 /// A whole, non-negative id.
@@ -51,10 +53,11 @@ fn id_of(v: f64) -> Option<u64> {
 impl Reader<'_> {
     /// The Asset Export collection of the `/Document` dictionary `o` (the first one read).
     pub(super) fn asset_data(&mut self, o: &Obj) {
-        if !self.assets.records.is_empty() {
+        if self.assets.present {
             return;
         }
         let Some(list) = super::document::find_entry(o, ASSETS_KEY, 0) else { return };
+        self.assets.present = true;
         let mut cut = list.entries.len() > MAX_ASSETS;
         for (key, vals) in list.entries.iter().take(MAX_ASSETS) {
             let Some(asset) = vals.iter().find_map(super::V::obj) else { continue };

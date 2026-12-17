@@ -594,6 +594,7 @@ pub(super) fn build_weighing(
     // A live envelope's type is the text object it took the place of, under an id of its own: a
     // variable bound to that text object binds the type in the envelope instead.
     let retyped_ids: std::collections::HashMap<NodeId, NodeId> = retyped.iter().copied().collect();
+    assets_follow(&mut doc, &retyped_ids);
     let made_ids: std::collections::HashMap<NodeId, (u32, usize)> = made.iter().map(|(story, frame, id)| (*id, (*story, *frame))).collect();
     made.extend(retyped.into_iter().filter_map(|(old, new)| made_ids.get(&old).map(|(story, frame)| (*story, *frame, new))));
     // Each live envelope of type's place among the envelopes of type, by its id.
@@ -703,6 +704,9 @@ pub(super) fn build_weighing(
         let own_scales = crate::import::ate::linked_own_scales(kept);
         doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
+    // Later steps take objects out (a blank point-type slot merged away, type the page doesn't
+    // draw, art the page replaces): an asset keeps what is left of its art, or goes.
+    doc.prune_assets();
     Ok((doc, notes))
 }
 
@@ -715,6 +719,19 @@ fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<No
         }
         let mut seen = std::collections::HashSet::new();
         let nodes = a.nodes.iter().flat_map(|id| filled.get(id).map_or_else(|| vec![*id], |f| f.objects.clone()));
+        a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
+    }
+}
+
+/// The Asset Export assets holding a text object a live envelope's type took the place of
+/// ([`settle_warped_type`]) hold that type instead.
+fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId, NodeId>) {
+    for a in &mut doc.assets {
+        if !a.nodes.iter().any(|id| retyped.contains_key(id)) {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let nodes = a.nodes.iter().map(|id| retyped.get(id).copied().unwrap_or(*id));
         a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
     }
 }

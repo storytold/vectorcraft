@@ -13995,3 +13995,13 @@ fn the_asset_export_collection_opens_with_its_assets_and_their_art() {
     // Without the collection, there are no assets.
     assert!(read_ok(&asset_art()).doc.assets.is_empty());
 }
+
+/// Only the first `/Document` dictionary's Asset Export collection is read: when it has no assets,
+/// a later dictionary's collection doesn't supply them.
+#[test]
+fn an_empty_first_asset_export_collection_is_the_one_read() {
+    let later = asset_record(&[("1", "Later", &[2])]);
+    assert_eq!(asset_lefts(&read_ok(&format!("{later}{later}{}", asset_art())).doc), [("Later".to_string(), vec![10.0])]);
+    let doc = read_ok(&format!("{}{later}{}", asset_record(&[]), asset_art())).doc;
+    assert!(doc.assets.is_empty(), "{:?}", asset_lefts(&doc));
+}
