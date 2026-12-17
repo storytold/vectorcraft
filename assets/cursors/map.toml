@@ -1,0 +1,437 @@
+# The cursor art table: which `Cursor` (crates/tools/src/cursor.rs) wears which icon, where its
+# hotspot sits in the icon's 24-unit box, and which badge rides beside it. `cargo xtask
+# cursors-import` upserts rows here as polished art lands; a cursor with no row keeps the look
+# `tool_cursor` (crates/ui-egui/src/cursors.rs) draws.
+#
+#   id       the variation's design id (`PenAdd`; `RotateToward3` for a rotate octant)
+#   icon     an icon name: a catalog icon (pen-tool, pipette) or an app `cursor-*` asset
+#   hotspot  [x, y] in the icon's 24-unit box; required without `pointer`
+#   badge    Add Subtract Intersect Copy NotAllowed Scissors Close Move Arrow Target Continue
+#            CountAdd CountMove CountDelete Corner
+#   pointer  "Arrow" or "Crosshair": the painted pointer the icon rides beside (no hotspot)
+
+[[cursor]]
+id = "ReshapeSegment"
+icon = "cursor-reshape-segment"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "GroupSelection"
+badge = "Add"
+
+[[cursor]]
+id = "SelectByPath"
+icon = "cursor-select-by-path"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "SelectionCopy"
+badge = "Copy"
+
+[[cursor]]
+id = "SelectionMove"
+badge = "Move"
+
+[[cursor]]
+id = "Move"
+icon = "cursor-move"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "ResizeH"
+icon = "cursor-resize-h"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "ResizeV"
+icon = "cursor-resize-v"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "ResizeNwSe"
+icon = "cursor-resize-nwse"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "ResizeNeSw"
+icon = "cursor-resize-nesw"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "CornerRadius"
+badge = "Corner"
+
+[[cursor]]
+id = "Pen"
+icon = "cursor-pen-new"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "PenDrawing"
+icon = "pen-tool"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "PenAdd"
+icon = "pen-tool"
+hotspot = [2.0, 2.0]
+badge = "Add"
+
+[[cursor]]
+id = "PenDelete"
+icon = "pen-tool"
+hotspot = [2.0, 2.0]
+badge = "Subtract"
+
+[[cursor]]
+id = "PenClose"
+icon = "pen-tool"
+hotspot = [2.0, 2.0]
+badge = "Close"
+
+[[cursor]]
+id = "PenContinue"
+icon = "pen-tool"
+hotspot = [2.0, 2.0]
+badge = "Continue"
+
+[[cursor]]
+id = "AnchorPoint"
+icon = "cursor-anchor-point"
+hotspot = [12.0, 6.0]
+
+[[cursor]]
+id = "Curvature"
+icon = "cursor-pen-curvature"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "PenJoin"
+icon = "cursor-pen-join"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "PenConvert"
+icon = "cursor-pen-convert"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "Eyedropper"
+icon = "pipette"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "NotAllowed"
+icon = "cursor-not-allowed"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "AddStop"
+badge = "Add"
+
+[[cursor]]
+id = "RemoveStop"
+badge = "Subtract"
+
+[[cursor]]
+id = "Slice"
+icon = "slice"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SliceSelect"
+icon = "slice"
+pointer = "Arrow"
+
+[[cursor]]
+id = "Width"
+icon = "cursor-width"
+pointer = "Arrow"
+
+[[cursor]]
+id = "WidthAdd"
+icon = "cursor-width-add"
+pointer = "Arrow"
+
+[[cursor]]
+id = "WidthPoint"
+icon = "cursor-width-point"
+pointer = "Arrow"
+
+[[cursor]]
+id = "Blend"
+icon = "square"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "BlendObject"
+icon = "cursor-mark-square"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "BlendAnchor"
+icon = "circle"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "ObjectsOnPath"
+icon = "dc-objects-on-path"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "PathBracket"
+icon = "cursor-mark-bracket"
+pointer = "Arrow"
+
+[[cursor]]
+id = "TypeWidget"
+icon = "type"
+pointer = "Arrow"
+
+[[cursor]]
+id = "LoadedText"
+icon = "cursor-loaded-text"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "LoadedTextLink"
+icon = "cursor-loaded-text-link"
+hotspot = [2.0, 2.0]
+
+[[cursor]]
+id = "ShapeBuilder"
+icon = "plus"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "ShapeBuilderErase"
+icon = "minus"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "Lasso"
+icon = "dc-lasso"
+hotspot = [4.3, 21.4]
+
+[[cursor]]
+id = "MagicWand"
+icon = "cursor-magic-wand"
+hotspot = [2.5, 2.5]
+
+[[cursor]]
+id = "Pencil"
+icon = "cursor-pencil"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "PencilNew"
+icon = "cursor-pencil-new"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "PencilClose"
+icon = "cursor-pencil-close"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "PencilStraight"
+icon = "cursor-pencil-straight"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "PencilContinue"
+icon = "cursor-pencil-continue"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "Paintbrush"
+icon = "cursor-paintbrush"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "PaintbrushClose"
+icon = "cursor-paintbrush-close"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "Smooth"
+icon = "cursor-smooth"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "PathEraser"
+icon = "cursor-path-eraser"
+hotspot = [4.0, 20.0]
+
+[[cursor]]
+id = "Join"
+icon = "dc-join"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "Knife"
+icon = "dc-knife"
+hotspot = [20.0, 4.0]
+
+[[cursor]]
+id = "Shaper"
+icon = "cursor-shaper"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "LivePaintBucket"
+icon = "paint-bucket"
+hotspot = [20.0, 22.0]
+
+[[cursor]]
+id = "LivePaintBucketFace"
+icon = "dc-live-bucket"
+hotspot = [20.0, 18.0]
+
+[[cursor]]
+id = "LivePaintBucketEdge"
+icon = "paintbrush"
+hotspot = [6.0, 17.5]
+
+[[cursor]]
+id = "LivePaintSelectFace"
+icon = "cursor-mark-square"
+pointer = "Arrow"
+
+[[cursor]]
+id = "LivePaintSelectEdge"
+icon = "cursor-mark-edge"
+pointer = "Arrow"
+
+[[cursor]]
+id = "LivePaintSelectOutside"
+icon = "x"
+pointer = "Arrow"
+
+[[cursor]]
+id = "Measure"
+icon = "dc-measure"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "PrintTiling"
+icon = "dc-print-tiling"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SymbolSprayer"
+icon = "dc-symbol-sprayer"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SymbolShifter"
+icon = "dc-symbol-shifter"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SymbolScruncher"
+icon = "dc-symbol-scruncher"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SymbolSizer"
+icon = "dc-symbol-sizer"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SymbolSpinner"
+icon = "dc-symbol-spinner"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SymbolStainer"
+icon = "dc-symbol-stainer"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SymbolScreener"
+icon = "dc-symbol-screener"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SymbolStyler"
+icon = "dc-symbol-styler"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "TypeVertical"
+icon = "cursor-type-vertical"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "TypeAreaVertical"
+icon = "cursor-type-vertical"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "TypeOnPathVertical"
+icon = "cursor-type-vertical"
+hotspot = [12.0, 12.0]
+
+[[cursor]]
+id = "Scissors"
+icon = "cursor-scissors"
+hotspot = [9.5, 9.5]
+
+[[cursor]]
+id = "ScissorsNotAllowed"
+icon = "cursor-scissors"
+hotspot = [9.5, 9.5]
+badge = "NotAllowed"
+
+[[cursor]]
+id = "MeshAdd"
+icon = "dc-mesh"
+badge = "Add"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "PuppetPin"
+icon = "cursor-puppet-pin"
+hotspot = [2.0, 22.0]
+
+[[cursor]]
+id = "AnchorEraser"
+icon = "dc-remove-brush"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "ExtendPath"
+icon = "dc-arrow-extend"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "MeasureInspect"
+icon = "dc-measure-inspect"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "ParametricShape"
+icon = "dc-parametric-shape"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "CornerTool"
+icon = "dc-corner-tool"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SlideAnchor"
+icon = "dc-slide-anchor"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SharedEdge"
+icon = "dc-shared-edge"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "SmartPen"
+icon = "cursor-pen-smart"
+hotspot = [2.0, 2.0]
+

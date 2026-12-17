@@ -14,7 +14,7 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
             let env = Env::of(ui);
             // The tool marks are black; their white halo is not a part of the glyph a click lands on.
             let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
-            for c in GLYPHS {
+            for c in Cursor::ALL {
                 let cb::Cursor::Painted(painted @ PaintedCursor::Tool { .. }) = tool_cursor(c) else { continue };
                 let Some(image) = painted_image(&env, &painted, 2.0) else {
                     missed.push(format!("{c:?}: no image"));
@@ -335,7 +335,7 @@ fn a_tools_states_keep_its_point_and_change_its_badge() {
 fn every_cursor_icon_the_app_names_is_in_its_set() {
     crate::icons::register();
     craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
-    for c in GLYPHS {
+    for c in Cursor::ALL {
         let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. }) = tool_cursor(c) else { continue };
         assert!(craft::ui::primitives::has_icon(&icon), "{c:?} names {}", icon.name());
     }
@@ -456,7 +456,7 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
     crate::testing::ui_context()
         .run_ui(Default::default(), |ui| {
             let env = Env::of(ui);
-            for c in GLYPHS {
+            for c in Cursor::ALL {
                 let cb::Cursor::Painted(painted) = tool_cursor(c) else { continue };
                 if matches!(painted, PaintedCursor::Badged { .. }) {
                     continue;
@@ -539,4 +539,53 @@ fn the_app_trims_its_windows_cursor_images() {
     let output = crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
     let image = output.platform_output.cursor_image.unwrap_or_else(|| panic!("the window gets an image"));
     assert!(is_cut_down(&image), "the window's cursor image is cut down: {image:?}");
+}
+
+/// A map row's id must name a variation the enum has, or a stale or mistyped row silently wins
+/// nothing.
+#[test]
+fn every_map_id_names_a_variation() {
+    let ids: Vec<String> = Cursor::all_variations().iter().map(|c| c.design_id()).collect();
+    for (id, _) in map::entries() {
+        assert!(ids.iter().any(|known| known == id), "map.toml names {id}, which no Cursor variation has");
+    }
+}
+
+/// A cursor the map draws wears the map's art — the row wins over every look the code would
+/// have picked for it.
+#[test]
+fn the_map_row_wins_over_the_codes_look() {
+    let variations = Cursor::all_variations();
+    for (id, art) in map::entries() {
+        let Some(c) = variations.iter().find(|c| c.design_id() == *id) else { continue };
+        match (*art, tool_cursor(*c)) {
+            (map::Art::Tool { icon, hotspot, badge }, cb::Cursor::Painted(PaintedCursor::Tool { icon: i, hotspot: h, badge: b, .. })) => {
+                assert!((i.name(), h, b) == (icon, hotspot, badge), "{id}")
+            }
+            (map::Art::Pointer { pointer, icon, badge }, cb::Cursor::Painted(PaintedCursor::PointerTool { pointer: p, icon: i, badge: b, .. })) => {
+                assert!((pointer, i.name(), b) == (p, icon, badge), "{id}")
+            }
+            (map::Art::Badged { badge }, cb::Cursor::Painted(PaintedCursor::Badged { badge: b, .. })) => {
+                assert!(badge == b, "{id}")
+            }
+            _ => panic!("{id}: the map row did not reach tool_cursor"),
+        }
+    }
+}
+
+/// `Cursor::ALL` drives the design sheet: the manifest and the array must list the same
+/// variations, or a new cursor silently goes missing from the sheet.
+#[test]
+fn all_variations_matches_the_manifest() {
+    let manifest = include_str!("../../../tools/src/cursors.toml");
+    let manifest_ids: std::collections::BTreeSet<String> = manifest
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("id = \""))
+        .filter_map(|rest| rest.strip_suffix('"'))
+        .map(str::to_string)
+        .collect();
+    let all: std::collections::BTreeSet<String> =
+        Cursor::ALL.iter().map(|c| format!("{c:?}").chars().take_while(|ch| ch.is_ascii_alphanumeric()).collect()).collect();
+    assert_eq!(all.len(), Cursor::ALL.len(), "Cursor::ALL lists a variation twice");
+    assert_eq!(all, manifest_ids);
 }
