@@ -1236,6 +1236,10 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             glyph_artboards(&st.doc, text("sequence")?.unwrap_or("")).map_err(|e| bad(cmd, e))?.into_iter().map(|(ch, _)| ch).collect();
         features.glyph_metrics.retain(|ch, _| mapped.contains(ch));
     }
+    if suggest {
+        // Suggestions check the font metrics as Save Settings and export check them.
+        features.font_metrics.validate(baseline as i16).map_err(|e| bad(cmd, e))?;
+    }
     let requested = if suggest { Some(text("sample")?.unwrap_or("")) } else { None };
     let use_for = requested.map_or(OutlineUse::Output(format), OutlineUse::Kerning);
     let mut letters = collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, use_for, &features)
@@ -2523,8 +2527,13 @@ mod tests {
         let command = "document.exportFont";
         let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
         let mut session = crate::Session::new();
-        session.add_document(metric_artboards([('A', block)])?, None);
+        let low = Rect::new(0., 0., 200., 100.).to_path(0.1);
+        session.add_document(metric_artboards([('A', block.clone()), ('H', block), ('x', low)])?, None);
         let metrics = json!({"ascent":950,"descent":-250,"lineGap":90,"spaceAdvance":420});
+        assert!(
+            session.execute("document.suggestKerning", &json!({"features":{"fontMetrics":{"ascent":-1}}})).is_err(),
+            "suggestions reject the metrics that saving rejects"
+        );
         assert!(
             session.execute("document.setFontSettings", &json!({"family":"Saved","features":{"fontMetrics":{"ascent":-1}}})).is_err(),
             "an ascent below zero is rejected"
@@ -2541,6 +2550,9 @@ mod tests {
         let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
         assert_eq!((face.ascender(), face.descender(), face.line_gap()), (950, -250, 90));
         assert_eq!(face.glyph_index(' ').and_then(|id| face.glyph_hor_advance(id)), Some(420));
+        let top = |ch: char| face.glyph_index(ch).and_then(|id| face.glyph_bounding_box(id)).map(|b| b.y_max);
+        assert!(top('x') < top('H'), "the x glyph is shorter than the H glyph");
+        assert_eq!((face.capital_height(), face.x_height()), (top('H'), top('x')), "unset heights take the H and x glyph tops");
         let suggested = session.execute("document.suggestKerning", &json!({"sample":"A\u{a0}A B"}))?;
         assert_eq!(suggested["unmapped"], "B", "both spaces export with the space glyph");
 

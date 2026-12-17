@@ -428,6 +428,7 @@ impl Studio {
             let style = self.features.style.label().replace(' ', "");
             PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
         };
+        let uid = app.session.active().map(|st| st.uid);
         if app.files_host().files().browser_saves() {
             let (bytes, warnings) = if ext == "png" {
                 let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
@@ -438,7 +439,7 @@ impl Studio {
                 vectorcraft_engine::font_export::export_with_warnings(letters, &self.family, &self.pairs, ext)?
             };
             file_asks::save(app, request, bytes, Owner::Document, move |app, _| {
-                show_export_warnings(app, warnings);
+                show_export_warnings(app, uid, warnings);
                 Ok(serde_json::Value::Null)
             });
         } else {
@@ -462,7 +463,7 @@ impl Studio {
                 params["path"] = path.to_str().ok_or("Choose a Unicode file name.")?.into();
                 let result = app.run("document.exportFont", params)?;
                 let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
-                show_export_warnings(app, warnings.iter().filter_map(serde_json::Value::as_str));
+                show_export_warnings(app, uid, warnings.iter().filter_map(serde_json::Value::as_str));
                 Ok(result)
             });
         }
@@ -558,14 +559,19 @@ fn show_in_panel(app: &mut VectorcraftApp, error: &str) {
     }
 }
 
-/// Shows what a saved export left out in the status bar and keeps it for the Create Font panel. A
-/// save without warnings clears the panel's earlier export warnings.
-fn show_export_warnings<'a>(app: &mut VectorcraftApp, warnings: impl IntoIterator<Item = &'a str>) {
+/// Shows what a saved export left out in the status bar and keeps it for the exporting drawing's
+/// Create Font panel. A save without warnings clears that drawing's earlier export warnings.
+fn show_export_warnings<'a>(app: &mut VectorcraftApp, uid: Option<u64>, warnings: impl IntoIterator<Item = &'a str>) {
     let warnings: Vec<_> = warnings.into_iter().collect();
     if !warnings.is_empty() {
         app.status_with_command_warnings(&warnings);
     }
-    app.ui.font_export_warnings = warnings.into_iter().map(str::to_owned).collect();
+    let Some(uid) = uid else { return };
+    if warnings.is_empty() {
+        app.ui.font_export_warnings.remove(&uid);
+    } else {
+        app.ui.font_export_warnings.insert(uid, warnings.into_iter().map(str::to_owned).collect());
+    }
 }
 
 fn spacing_csv_request() -> PickRequest {
@@ -941,6 +947,9 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
 pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
+    }
+    if !app.ui.font_export_warnings.is_empty() {
+        app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
         return;
@@ -1408,8 +1417,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if !s.error.is_empty() {
             show_error(ui, lang, &s.error);
         }
-        if !app.ui.font_export_warnings.is_empty() {
-            let warnings: Vec<_> = app.ui.font_export_warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
+        if let Some(warnings) = uid.and_then(|uid| app.ui.font_export_warnings.get(&uid)) {
+            let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
             Notice::new(Tone::Warn, warnings.join(" ")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         }
     });
@@ -1754,7 +1763,12 @@ mod tests {
         picker.answer_saved("Tall-Regular.ufoz", None);
         file_asks::poll(&mut app);
         assert!(picker.file("Tall-Regular.ufoz").is_some());
-        assert_eq!(app.ui.font_export_warnings, ["UFOZ omits Windows ascent above 65,535 font units."]);
+        let uid = app.session.active().map(|st| st.uid).ok_or("Missing document")?;
+        assert_eq!(
+            app.ui.font_export_warnings.get(&uid).map(Vec::as_slice),
+            Some(&["UFOZ omits Windows ascent above 65,535 font units.".to_owned()][..]),
+            "the warning belongs to the exporting drawing"
+        );
         assert!(app.ui.font_import_error.is_none(), "an export warning is not an import error");
 
         // A later save that omits nothing clears the warning.
@@ -1768,7 +1782,7 @@ mod tests {
         picker.answer_saved("Short-Regular.ufoz", None);
         file_asks::poll(&mut app);
         assert!(picker.file("Short-Regular.ufoz").is_some());
-        assert!(app.ui.font_export_warnings.is_empty(), "a clean save clears the earlier warning");
+        assert!(!app.ui.font_export_warnings.contains_key(&uid), "a clean save clears the earlier warning");
         Ok(())
     }
 

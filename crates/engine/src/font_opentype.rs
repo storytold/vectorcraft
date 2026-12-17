@@ -104,7 +104,7 @@ impl FontMetrics {
         (self.ascent.unwrap_or(baseline), self.descent.unwrap_or(baseline - 1000))
     }
 
-    fn validate(self, baseline: i16) -> Result<(), String> {
+    pub(crate) fn validate(self, baseline: i16) -> Result<(), String> {
         let (ascent, descent) = self.vertical(baseline);
         if !(0..=16000).contains(&ascent) || !(-16000..=0).contains(&descent) || ascent == descent {
             return Err("Use an ascent from 0 to 16,000 and a descent from -16,000 to 0, with a positive total height.".into());

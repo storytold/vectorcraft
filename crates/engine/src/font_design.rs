@@ -413,6 +413,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let mut contours = 2;
     let mut right = 600 - bounds.x_max;
     let mut cff_glyphs = Vec::new();
+    let (mut cap_top, mut x_top) = (None, None);
     for (&ch, (path, width)) in letters.iter() {
         let offset = letters.plan.bearing_offset(ch);
         let bbox = if cff {
@@ -427,6 +428,12 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
             g.bbox
         };
         bounds = bounds.union(bbox);
+        // Unset cap and x-heights take the tops of the H and x glyphs.
+        match ch {
+            'H' if bbox.y_max > 0 => cap_top = Some(bbox.y_max),
+            'x' if bbox.y_max > 0 => x_top = Some(bbox.y_max),
+            _ => {}
+        }
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         ids.insert(ch, metrics.len() as u16);
         metrics.push(LongMetric::new(*width, bbox.x_min));
@@ -537,8 +544,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         us_win_descent: bounds.y_min.min(descent).unsigned_abs(),
         ul_code_page_range_1: (extended || code_pages != 0).then_some(code_pages),
         ul_code_page_range_2: (extended || code_pages != 0).then_some(0),
-        sx_height: extended.then_some(authored.x_height.unwrap_or(0)),
-        s_cap_height: extended.then_some(authored.cap_height.unwrap_or(0)),
+        sx_height: extended.then_some(authored.x_height.or(x_top).unwrap_or(0)),
+        s_cap_height: extended.then_some(authored.cap_height.or(cap_top).unwrap_or(0)),
         us_default_char: extended.then_some(0),
         us_break_char: extended.then_some(32),
         us_max_context: extended.then_some(letters.plan.max_context().max(kern_context).min(usize::from(u16::MAX)) as u16),

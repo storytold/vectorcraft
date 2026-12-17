@@ -184,12 +184,15 @@ baseline and the remaining artboard height. These settings change the font
 metrics while the baseline places the outlines. The line height equals the
 ascender minus the descender plus the line gap.
 
-Automation accepts `features.fontMetrics` in `document.setFontSettings`
-and `document.exportFont`. The object accepts `ascent` from 0 to 16,000,
+Automation accepts `features.fontMetrics` in `document.setFontSettings`,
+`document.suggestKerning` and `document.exportFont`, and each command rejects
+values outside these ranges. The object accepts `ascent` from 0 to 16,000,
 `descent` from -16,000 to 0, `lineGap` and `spaceAdvance` from 0 to 16,000,
 and optional `capHeight` and `xHeight` from 1 to 16,000. Set `ascent`,
 `descent`, `capHeight`, or `xHeight` to null to clear the override.
 The resolved ascender minus descender must be greater than zero.
+When binary fonts store cap height and x-height and those values are not
+set, they use the tops of the `H` and `x` glyphs.
 Binary fonts give regular and nonbreaking spaces the same advance.
 Line gap defaults to zero. TTF, OTF, WOFF, WOFF2, and UFOZ store line gap.
 UFOZ omits a Windows ascent or descent value above 65,535 font units.
