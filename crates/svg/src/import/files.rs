@@ -236,7 +236,7 @@ pub(in crate::import) struct Linked {
 }
 
 /// `s` with `%XX` escapes decoded (an href is a URL).
-fn percent_decoded(s: &str) -> String {
+pub(crate) fn percent_decoded(s: &str) -> String {
     if !s.contains('%') {
         return s.to_string();
     }

@@ -2131,7 +2131,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} → {printers: [{name, default}] (the system's printers), service (printing is available; else Print saves a PDF), setup (print.printerSetup can open the printer settings)}",
     ),
-    ("print.printerSetup", "Printer Setup…", "", "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop)"),
+    (
+        "print.printerSetup",
+        "Printer Setup…",
+        "",
+        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs)",
+    ),
     (
         "ui.printPresetsDialog",
         "Print Presets…",
