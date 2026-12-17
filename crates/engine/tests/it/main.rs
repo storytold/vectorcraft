@@ -29,6 +29,7 @@ mod find_replace_paras;
 mod gradient_mesh;
 mod graph_design_patterns;
 mod group3_reference;
+mod import_fuzz;
 mod inline_text;
 mod interaction_paints;
 mod js_lexer_vs_scriptcheck;
