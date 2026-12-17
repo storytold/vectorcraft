@@ -300,6 +300,8 @@ color layers require separate authoring.
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
 WOFF data may expand to at most 32 MiB.
+In the web build, **Choose TTF, OTF, or WOFF** checks the chosen file's
+size before reading it and refuses a file over 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
 import stores no source path. An import from `path` requires
