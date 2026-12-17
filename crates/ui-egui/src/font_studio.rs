@@ -328,9 +328,7 @@ impl Studio {
             // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
             file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Document, |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
-                if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
-                    app.ui.font_import_error = Some(error.clone());
-                }
+                show_in_panel(app, "document.exportFont", &error);
                 Err(error)
             });
             return Ok(());
@@ -1770,6 +1768,7 @@ mod tests {
         file_asks::poll(&mut app);
         assert_eq!(app.ui.status, "Could not save spacing.csv");
         assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save spacing.csv"));
+        assert!(app.ui.scroll_to_font_import_error, "a failed CSV save scrolls to its error");
         assert!(studio.spacing.is_some());
 
         studio.build(&mut app, "csv")?;
