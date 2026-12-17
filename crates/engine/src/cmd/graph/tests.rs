@@ -11537,3 +11537,108 @@ fn line_width_null_rejects_other_options_before_editing_and_replays_as_omitted()
     s.replay("graph.setType", &params).unwrap();
     s.execute("graph.setType", &json!({"lineWidth": 2})).unwrap();
 }
+
+/// `aligned_design_art()` with a Warp that the art and series 1's first mark share, and a Roughen in its place on the
+/// series' second mark: the session, the art, the mark and the other mark.
+fn design_art_sharing_a_warp() -> (Session, NodeId, NodeId, NodeId) {
+    let (mut s, id, art, mark) = aligned_design_art();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let other = series(&n, 1).children().unwrap()[1].id;
+    s.execute("effect.apply", &json!({"effect": "warp.arc", "ids": [mark.0], "item": null})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [other.0], "item": null})).unwrap();
+    s.edit("Warp", |d, _| {
+        let fx = d.node(mark).unwrap().appearance.effects.clone();
+        d.node_mut(art).unwrap().appearance.effects = fx;
+        Ok(())
+    })
+    .unwrap();
+    (s, art, mark, other)
+}
+
+/// The reply of an aligned effect edit that changed only `mark` and left `other` as it was: `skipped` lists `other`
+/// once, and the two numbers in the first sentence of `warning` are the one object changed and the two objects given, the art not among them.
+fn assert_lists_the_other_mark(reply: &serde_json::Value, mark: NodeId, other: NodeId, context: &str) {
+    assert!(reply["ids"].as_array().is_some_and(|done| !done.is_empty() && done.iter().all(|id| *id == json!(mark.0))), "{context}: {reply}");
+    assert_eq!(reply["skipped"], json!([other.0]), "{context}: {reply}");
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    // The edit's own sentence comes first; another warning may follow it after a semicolon.
+    let own = warning.split(';').next().unwrap_or_default();
+    let counts: Vec<usize> = own.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    assert_eq!(counts, [1, 2], "{context}: {reply}");
+}
+
+/// #10993: an aligned effect edit given a graph design's art first says which objects it left out, as the same edit
+/// without the art does. The art is the reference, not a target: it is neither edited nor listed.
+#[test]
+fn an_aligned_edit_given_a_designs_art_first_lists_the_object_it_left_out() {
+    let effects = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.effects.clone();
+    let (mut s, art, mark, other) = design_art_sharing_a_warp();
+    let before = [art, mark, other].map(|id| effects(&s, id));
+    // The mark's Warp hidden and nothing else about it changed; the art and the Roughen as they were.
+    let mut after = before.clone();
+    after[1][0].visible = false;
+    assert_ne!(after, before);
+    let hide = |ids: serde_json::Value| json!({"ids": ids, "item": null, "index": 0, "visible": false, "aligned": true});
+    for ids in [json!([art.0, mark.0, other.0]), json!([mark.0, other.0])] {
+        let reply = s.execute("effect.setParams", &hide(ids.clone())).unwrap();
+        assert_eq!([art, mark, other].map(|id| effects(&s, id)), after, "{ids}");
+        assert_lists_the_other_mark(&reply, mark, other, &ids.to_string());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!([art, mark, other].map(|id| effects(&s, id)), before, "{ids}: undone");
+    }
+}
+
+/// A new Warp style given with the art first still restyles the mark that shares the art's Warp, keeping its settings:
+/// the mark left out is listed, and its Roughen does not refuse the call as another effect among the targets would.
+#[test]
+fn a_warp_style_given_a_designs_art_first_still_restyles_the_mark_that_shares_it() {
+    let effects = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.effects.clone();
+    let (mut s, art, mark, other) = design_art_sharing_a_warp();
+    let before = [art, mark, other].map(|id| effects(&s, id));
+    assert_eq!(before[1][0].id, "warp.arc");
+    let mut after = before.clone();
+    after[1][0].id = "warp.flag".into();
+    let reply = s
+        .execute("effect.setParams", &json!({"ids": [art.0, mark.0, other.0], "item": null, "index": 0, "warpStyle": "flag", "aligned": true}))
+        .unwrap();
+    assert_eq!([art, mark, other].map(|id| effects(&s, id)), after, "only the mark's style changes");
+    assert_lists_the_other_mark(&reply, mark, other, "warpStyle");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!([art, mark, other].map(|id| effects(&s, id)), before, "undone");
+}
+
+/// An effect of a fill row of the art (`item: 1`, its blue fill): a mark with no fill equal to it is left out and listed.
+#[test]
+fn an_aligned_edit_of_a_row_of_a_designs_art_lists_the_object_without_the_row() {
+    let look = |s: &Session, id: NodeId| (*s.doc().unwrap().doc.node(id).unwrap().appearance).clone();
+    let (mut s, id, art, mark) = aligned_design_art();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let other = series(&n, 1).children().unwrap()[1].id;
+    // The other mark's fill is green; the mark's blue fill and the art's row 1 get the same Drop Shadow.
+    let mut green = look(&s, mark);
+    *green.items[0].paint_mut() = Paint::solid(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
+    s.edit("Look", |d, _| {
+        d.node_mut(other).unwrap().appearance = vectorcraft_doc::Shared::new(green.clone());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [mark.0], "item": 0})).unwrap();
+    s.edit("Shadow", |d, _| {
+        let row = d.node(mark).unwrap().appearance.items[0].clone();
+        d.node_mut(art).unwrap().appearance.items[1] = row;
+        Ok(())
+    })
+    .unwrap();
+    let before = [art, mark, other].map(|id| look(&s, id));
+    // The Drop Shadow of the mark's fill hidden and nothing else changed.
+    let mut after = before.clone();
+    let shadow = after[1].effects_mut(Some(0)).and_then(|fx| fx.first_mut()).unwrap();
+    assert!(shadow.visible);
+    shadow.visible = false;
+    let reply =
+        s.execute("effect.setParams", &json!({"ids": [art.0, mark.0, other.0], "item": 1, "index": 0, "visible": false, "aligned": true})).unwrap();
+    assert_eq!([art, mark, other].map(|id| look(&s, id)), after, "only the mark's Drop Shadow changes");
+    assert_lists_the_other_mark(&reply, mark, other, "item 1");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!([art, mark, other].map(|id| look(&s, id)), before, "undone");
+}

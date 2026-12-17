@@ -2605,3 +2605,149 @@ fn review_explicit_contents_keeps_compound_members_as_edit_targets() {
         }
     }
 }
+
+/// The reply of an aligned effect edit that left `left_out` as they were: `skipped` lists each of them once, and the
+/// two numbers in the first sentence of `warning` are the objects it changed and all the objects it was given.
+fn assert_lists_left_out(reply: &Value, left_out: &[NodeId], context: &str) {
+    let ids = |key: &str| reply[key].as_array().into_iter().flatten().filter_map(Value::as_u64).collect::<Vec<_>>();
+    let changed: std::collections::BTreeSet<u64> = ids("ids").into_iter().collect();
+    let mut expected: Vec<u64> = left_out.iter().map(|id| id.0).collect();
+    expected.sort_unstable();
+    let mut skipped = ids("skipped");
+    skipped.sort_unstable();
+    assert_eq!(skipped, expected, "{context}: {reply}");
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    // The edit's own sentence comes first; another warning may follow it after a semicolon.
+    let own = warning.split(';').next().unwrap_or_default();
+    let counts: Vec<usize> = own.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    assert_eq!(counts, [changed.len(), changed.len() + skipped.len()], "{context}: {reply}");
+}
+
+/// An object without the fill or stroke row at all has no effect of it to edit: it is left out
+/// like one with another effect there, the edit of the others goes through, and the reply lists it.
+#[test]
+fn an_aligned_edit_of_a_rows_effect_leaves_out_an_object_without_the_row() {
+    let mut s = session();
+    let [a, b] = [rect(&mut s, 50.0), rect(&mut s, 200.0)];
+    run(&mut s, "appearance.addFill", json!({"ids": [a.0]}));
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "blur.gaussian", "item": 2}));
+    assert!(node(&s, a).appearance.items.len() > node(&s, b).appearance.items.len());
+    let before = node(&s, b);
+    let reply = run(&mut s, "effect.setParams", json!({"ids": [a.0, b.0], "index": 0, "item": 2, "aligned": true, "params": {"radius": 12}}));
+    assert_eq!(node(&s, a).appearance.items[2].effects()[0].params["radius"].as_f64(), Some(12.0));
+    assert_eq!(node(&s, b), before);
+    assert_eq!(reply["ids"], json!([a.0]), "{reply}");
+    assert_lists_left_out(&reply, &[b], "b has no third row");
+}
+
+/// Several indices at once: every one of them is removed where the object has them, and a target
+/// left out of each of them is as it was, listed once, and counted once in the warning.
+#[test]
+fn an_aligned_remove_of_several_effects_lists_each_object_left_out_once() {
+    let mut s = session();
+    let [a, b, c] = [rect(&mut s, 50.0), rect(&mut s, 200.0), rect(&mut s, 300.0)];
+    for effect in ["blur.gaussian", "distort.twist"] {
+        run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": effect, "item": null}));
+    }
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    run(&mut s, "effect.apply", json!({"ids": [c.0], "effect": "distort.roughen", "item": null}));
+    let effects = |s: &Session, id: NodeId| node(s, id).appearance.effects.clone();
+    let before = [b, c].map(|id| effects(&s, id));
+    let reply = run(&mut s, "effect.remove", json!({"ids": [a.0, b.0, c.0], "indices": [0, 1], "item": null, "aligned": true}));
+    assert!(effects(&s, a).is_empty(), "a loses its blur and its twist: {:?}", effects(&s, a));
+    assert_eq!([b, c].map(|id| effects(&s, id)), before, "a feather and a roughen are neither");
+    assert_eq!(reply["ids"], json!([a.0]), "{reply}");
+    assert_lists_left_out(&reply, &[b, c], "two indices, three objects");
+}
+
+/// The objects inside groups count one by one, and each once however it was reached: through a group, through a group
+/// in a group, beside its own group, or by an id given twice. A call that leaves nothing out, and a call without
+/// `aligned`, answer with their `ids` alone.
+#[test]
+fn an_aligned_effect_edit_counts_each_object_once_through_groups_and_repeated_ids() {
+    for (command, edit) in [("effect.setParams", json!({"visible": false})), ("effect.remove", json!({})), ("effect.duplicate", json!({}))] {
+        let mut s = session();
+        let [a, b, c, d, e] = [0.0, 60.0, 120.0, 180.0, 240.0].map(|x| rect(&mut s, x));
+        run(&mut s, "effect.apply", json!({"ids": [a.0, b.0, e.0], "effect": "blur.gaussian", "item": null}));
+        run(&mut s, "effect.apply", json!({"ids": [c.0], "effect": "stylize.feather", "item": null}));
+        run(&mut s, "effect.apply", json!({"ids": [d.0], "effect": "distort.roughen", "item": null}));
+        // a [blur] and d [roughen] are loose; the outer group holds e [blur] and the inner group of b [blur] and c [feather].
+        run(&mut s, "select.set", json!({"ids": [b.0, c.0]}));
+        let inner = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+        run(&mut s, "select.set", json!({"ids": [inner, e.0]}));
+        let outer = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+        run(&mut s, "select.set", json!({"ids": []}));
+        let effects = |s: &Session| [a, b, c, d, e].map(|id| node(s, id).appearance.effects.clone());
+        let before = effects(&s);
+        let call = |ids: Value, aligned: bool| {
+            let mut p = edit.clone();
+            p["ids"] = ids;
+            p["target"] = json!("contents");
+            p["index"] = json!(0);
+            p["item"] = Value::Null;
+            if aligned {
+                p["aligned"] = json!(true);
+            }
+            p
+        };
+        let reply = run(&mut s, command, call(json!([a.0, outer, inner, c.0, d.0, d.0]), true));
+        let after = effects(&s);
+        for k in [0, 1, 4] {
+            assert_ne!(after[k], before[k], "{command}: object {k} has a's blur");
+        }
+        assert_eq!((&after[2], &after[3]), (&before[2], &before[3]), "{command}: the feather and the roughen stay");
+        assert_lists_left_out(&reply, &[c, d], command);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(effects(&s), before, "{command}: undone");
+        let only = |reply: &Value| reply.as_object().is_some_and(|o| o.keys().all(|key| key == "ids"));
+        let reply = run(&mut s, command, call(json!([a.0, b.0, e.0]), true));
+        assert!(only(&reply), "{command}: every object has a's blur: {reply}");
+        run(&mut s, "edit.undo", json!({}));
+        let reply = run(&mut s, command, call(json!([a.0, outer, d.0]), false));
+        assert!(only(&reply), "{command}: without aligned each object is edited at the index: {reply}");
+    }
+}
+
+/// A partial aligned `effect.setParams` of a rendered 3D effect says both things: its own sentence about the object left
+/// out, then the rendered effect's warning, which the same edit of that object alone gives.
+#[test]
+fn a_partial_aligned_edit_keeps_the_rendered_3d_warning_after_its_own() {
+    let mut s = session();
+    let [a, b] = [rect(&mut s, 50.0), rect(&mut s, 250.0)];
+    let stops = json!([{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]);
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered"}}}));
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    let edit =
+        |ids: Value| json!({"ids": ids, "index": 0, "item": null, "aligned": true, "params": {"render": {"mode": "rendered", "quality": "low"}}});
+    let alone = run(&mut s, "effect.setParams", edit(json!([a.0])));
+    let rendered = alone["warning"].as_str().expect("a rendered 3D effect over a gradient warns").to_owned();
+    assert!(alone.get("skipped").is_none(), "{alone}");
+    run(&mut s, "edit.undo", json!({}));
+    let reply = run(&mut s, "effect.setParams", edit(json!([a.0, b.0])));
+    assert_eq!(reply["ids"], json!([a.0]), "{reply}");
+    assert_lists_left_out(&reply, &[b], "b has a feather");
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.len() > rendered.len() && warning.ends_with(&rendered), "the rendered effect's warning follows: {reply}");
+}
+
+/// An aligned `effect.setParams` that changes nothing answers as it did, with no object changed and none listed as left
+/// out: the 3D effect's current values change nothing in the one object that has it.
+#[test]
+fn an_aligned_edit_that_changes_nothing_lists_no_object_as_left_out() {
+    let mut s = session();
+    let [a, b] = [rect(&mut s, 50.0), rect(&mut s, 250.0)];
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "threeD.extrude", "item": null}));
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    let current = node(&s, a).appearance.effects[0].params.clone();
+    let before = [node(&s, a), node(&s, b)];
+    let edit = |params: Value| json!({"ids": [a.0, b.0], "index": 0, "item": null, "aligned": true, "params": params});
+    let reply = run(&mut s, "effect.setParams", edit(current));
+    assert_eq!([node(&s, a), node(&s, b)], before);
+    assert_eq!(reply, json!({"ids": []}));
+    // The same call with a new value is an edit, and lists b.
+    let reply = run(&mut s, "effect.setParams", edit(json!({"render": {"quality": "low"}})));
+    assert_ne!(node(&s, a), before[0]);
+    assert_lists_left_out(&reply, &[b], "b has a feather");
+}

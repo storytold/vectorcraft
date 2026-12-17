@@ -1727,6 +1727,12 @@ Explicit aligned rows apply only to matching rows on other targets.
 An aligned effect index selects the effect directly on the reference and matches it in stacking order in each
 other target's resolved effect list. An omitted item can use the active row and fall back to the same row index,
 but an aligned effect edit skips a target whose row is missing or whose list lacks the matching effect.
+When an aligned `effect.setParams`, `effect.remove` or `effect.duplicate` changes an object and skips other targets,
+its answer also has `skipped`, the ids of the skipped targets, each once however often it was given or reached, and a
+`warning` that counts the targets not skipped among all of them. A graph design's art is not a target and is not
+listed, given as the reference or elsewhere in `ids`, and neither is an id inside another given one. A call that skips
+no target, changes nothing or has no `aligned: true` answers without `skipped`. An aligned `effect.apply` does not list
+the targets it skips.
 For object-level parameter edits, a target can also use the same index when it holds the same effect ID
 and that position fits between the exact matches. Captured active rows use the dialog rule below. Graph design
 references require equal effects.
@@ -8707,8 +8713,9 @@ or falls back to the same row index. This captured edit uses `effect.setParams` 
 and `itemFallback: true`. For captured rows, the matching effect can also be the effect with the same ID
 at the original index if that position fits between exact matches. With `aligned: true`, `effect.lightingPreset`
 returns an error without changing any target if any target lacks a matching 3D effect. Other aligned row edits outside
-a captured dialog skip targets whose lists lack a matching effect. With `aligned: false`, `effect.setParams` uses the
-requested index on each target without matching effects.
+a captured dialog skip targets whose lists lack a matching effect. Aligned `effect.setParams`, `effect.remove` and
+`effect.duplicate` list the targets they skip in `skipped`, each once, with a `warning`, when they change another
+object. With `aligned: false`, `effect.setParams` uses the requested index on each target without matching effects.
 Dialogs with Map Art require a
 selected object to supply surfaces. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply

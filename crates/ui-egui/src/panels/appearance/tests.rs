@@ -1659,3 +1659,22 @@ fn review_type_path_eyes_use_frame_rows_when_the_text_stacks_differ() {
         assert!(!node(&app).appearance.items[0].visible());
     }
 }
+
+/// An aligned effect edit run in the window that leaves a selected object out says so in the status bar: the Gaussian
+/// Blur of the first rectangle is hidden, the second rectangle's Feather is not, and the status bar holds the reply's
+/// warning.
+#[test]
+fn an_aligned_effect_edit_that_leaves_an_object_out_says_so_in_the_status_bar() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = app.session.doc().unwrap().selection.subjects()[0].0;
+    let second = app.run("shape.rectangle", json!({"x": 40, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"ids": [first], "effect": "blur.gaussian", "item": null})).unwrap();
+    app.run("effect.apply", json!({"ids": [second], "effect": "stylize.feather", "item": null})).unwrap();
+    app.run("select.set", json!({"ids": [first, second]})).unwrap();
+    app.ui.status.clear();
+    let reply = app.run("effect.setParams", json!({"ids": [first, second], "index": 0, "item": null, "aligned": true, "visible": false})).unwrap();
+    let visible = |id: u64| app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.effects[0].visible;
+    assert_eq!((visible(first), visible(second)), (false, true));
+    assert_eq!(reply["skipped"], json!([second]), "{reply}");
+    assert_eq!(Some(app.ui.status.as_str()), reply["warning"].as_str(), "the status bar says what the reply warns of: {reply}");
+}
