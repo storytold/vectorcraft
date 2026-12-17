@@ -11897,6 +11897,8 @@ default except `fromCenter`, `roundSizes` and `tangentToStartPath`, which are of
   tolerance and constrains the diameter to the normal there. The circle touches the path at that point, on either side.
   A start away from a path uses the usual Circle behavior. From Center retains its usual behavior because its first
   point is the center. Alt still rounds the diameter. The setting is taken when the first point is placed.
+  A typed diameter keeps its size. The angle chooses the side of the normal; if it points along the path,
+  the pointer chooses the side, with the path's normal as the tie-break.
 - `centerSize` (Size, in the Control bar while From Center is on) is the size the box shows and takes for a circle drawn
   from its center: `"radius"` or `"diameter"`. Changing it while a size is typed empties the size cell and keeps the angle.
 - `roundSizes` (Round Sizes, a checkbox in the Control bar) on steps the diameter to the rulers' ticks at the current

@@ -43,7 +43,9 @@
 //! With Tangent to Start Path on, a press on an editable path starts the circle at the nearest
 //! point on that path. The other end of the diameter follows the normal there, on either side.
 //! A start away from a path behaves normally. From Center still places a center rather than an
-//! outline point, so it retains its usual behavior. Alt continues to round the diameter.
+//! outline point, so it retains its usual behavior. Alt continues to round the diameter. A typed
+//! diameter stays exact. A typed angle chooses the side of the normal; an angle parallel to the
+//! path leaves the pointer to choose the side, or the normal's positive side when it is on the path.
 //!
 //! The tool's options (Circle Tool Options, `tool.setOption`; kept with the preferences):
 //! `center`, `radii` and `diameter` show or hide the center cross, the radius lines and the
@@ -387,16 +389,30 @@ impl CircleTool {
     /// The second point `aim` gives a circle from `first`: at the typed diameter or angle, else at
     /// `aim` with the diameter rounded where Alt or Round Sizes rounds it. Typed text that gives no
     /// size or angle gives `first` itself, through which no circle is drawn.
-    fn second_at(&self, cx: &ToolContext, first: Point, mut aim: Aim) -> Point {
+    fn second_at(&self, cx: &ToolContext, first: Point, aim: Aim) -> Point {
         if let Some(normal) = self.start_normal {
-            aim.at = first + normal * (aim.at - first).dot(normal);
-            let p = self.unconstrained_second_at(cx, first, aim);
-            return first + normal * (p - first).dot(normal);
+            let (size, angle) = (self.values.typed(cx, SIZE), self.values.typed(cx, ANGLE));
+            let along = (aim.at - first).dot(normal);
+            // The angle can choose a side, but cannot rotate the normal. A parallel angle
+            // leaves the pointer in charge, with the normal's positive side as the tie-break.
+            let side = match angle {
+                Typed::Value(degrees) => {
+                    let projection = direction(degrees).dot(normal);
+                    if projection.abs() > 1e-9 { projection } else { along }
+                }
+                Typed::Unreadable => return first,
+                Typed::Nothing => along,
+            };
+            let sign = if side < 0.0 { -1.0 } else { 1.0 };
+            return match size {
+                Typed::Value(v) if v > 0.0 => first + normal * (sign * v),
+                Typed::Value(_) | Typed::Unreadable => first,
+                Typed::Nothing => {
+                    let p = first + normal * (sign * along.abs());
+                    if aim.alt || (self.options.round_sizes && !aim.snapped) { round_diameter(cx, first, p, false) } else { p }
+                }
+            };
         }
-        self.unconstrained_second_at(cx, first, aim)
-    }
-
-    fn unconstrained_second_at(&self, cx: &ToolContext, first: Point, aim: Aim) -> Point {
         let toward = aim.at - first;
         let distance = toward.hypot();
         let (size, angle) = (self.values.typed(cx, SIZE), self.values.typed(cx, ANGLE));
@@ -490,6 +506,11 @@ impl CircleTool {
                 (format!("{angle:.1}°"), !readable || (circle.is_none() && self.values.typed(cx, SIZE) != Typed::Unreadable))
             }
         });
+        if self.start_normal.is_some()
+            && let Some(cell) = cells.get_mut(ANGLE)
+        {
+            cell.name = "Angle (side)";
+        }
         if radius && let Some(cell) = cells.get_mut(SIZE) {
             cell.name = "Radius";
         }

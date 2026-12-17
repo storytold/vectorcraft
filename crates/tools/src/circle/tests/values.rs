@@ -992,3 +992,43 @@ fn circle_shift_snap_hits_describe_the_constrained_endpoint() {
         }
     }
 }
+
+/// A typed diameter remains exact when the path fixes the direction. A parallel angle falls
+/// back to the pointer's side; an angle pointing across the path selects its side.
+#[test]
+fn tangent_diameter_keeps_its_size_with_a_conflicting_angle() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let a = Point::new(150.0, 100.0);
+    for (angle, pointer, expected) in [
+        ("0", (150.0, 170.0), Point::new(150.0, 140.0)),
+        ("90", (150.0, 170.0), Point::new(150.0, 60.0)),
+        ("270", (150.0, 70.0), Point::new(150.0, 140.0)),
+    ] {
+        let mut t = CircleTool::default();
+        t.set_option("tangentToStartPath", &json!(true));
+        click(&mut t, &cx, (a.x, a.y));
+        step(&mut t, &cx, pointer);
+        keys(&mut t, &cx, &["40", "Tab", angle]);
+        let o = t.overlays(&cx);
+        assert!(preview(&o).is_some(), "{angle}: {o:?}");
+        assert_eq!(cells(&o).unwrap()[ANGLE].name, "Angle (side)");
+        let (from, to) = ends(&keys(&mut t, &cx, &["Enter"]));
+        assert!(close(from, a) && close(to, expected), "{angle}: {from:?} {to:?}");
+        assert!(!t.busy());
+    }
+    // With the option off, the same angle still gives the ordinary horizontal diameter.
+    let mut t = CircleTool::default();
+    click(&mut t, &cx, (a.x, a.y));
+    step(&mut t, &cx, (150.0, 170.0));
+    keys(&mut t, &cx, &["40", "Tab", "0"]);
+    let (from, to) = ends(&keys(&mut t, &cx, &["Enter"]));
+    assert!(close(from, a) && close(to, Point::new(190.0, 100.0)));
+    // Canceling a typed tangent circle emits no drawing action.
+    t.set_option("tangentToStartPath", &json!(true));
+    click(&mut t, &cx, (a.x, a.y));
+    keys(&mut t, &cx, &["40", "Tab", "0"]);
+    assert!(keys(&mut t, &cx, &["Escape", "Escape"]).is_empty());
+    assert!(!t.busy());
+}
