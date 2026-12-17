@@ -141,6 +141,47 @@ fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_reade
 }
 
 #[test]
+fn the_perspective_hide_grid_button_takes_no_press_under_a_modal_window() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let visible =
+        |app: &VectorcraftApp| vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&app.session.active().unwrap().doc).visible;
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default()
+    };
+    let button = |nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>| {
+        nodes.into_iter().find(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Hide Grid"))
+    };
+    frame(&mut app, vec![]);
+    let (id, _) = button(frame(&mut app, vec![])).expect("the Hide Grid button is in the accessibility tree");
+    let click = || {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_node: id,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    // Under the Command Palette.
+    app.ui.palette_open = true;
+    let (_, node) = button(frame(&mut app, vec![])).expect("the button stays in the tree under the palette");
+    assert!(node.is_disabled() && !node.supports_action(egui::accesskit::Action::Click));
+    frame(&mut app, vec![click()]);
+    assert!(visible(&app), "a screen reader's click under the Command Palette leaves the grid shown");
+    app.ui.palette_open = false;
+    // Under Preferences.
+    crate::prefs_dialog::open(&mut app, None);
+    frame(&mut app, vec![]);
+    assert!(crate::panel_docking::modal_window_up(&app));
+    frame(&mut app, vec![click()]);
+    assert!(visible(&app), "a screen reader's click under Preferences leaves the grid shown");
+}
+
+#[test]
 fn hide_gradient_annotator_keeps_the_perspective_widget_and_its_hide_grid_button() {
     let ctx = crate::testing::ui_context();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
