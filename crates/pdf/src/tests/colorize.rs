@@ -2527,3 +2527,140 @@ fn a_pattern_first_encountered_at_the_depth_limit_is_scanned_when_painted_direct
         }
     }
 }
+
+/// A DeviceN image of `names` (a Type 4 tint transform `program` into DeviceCMYK) drawn once,
+/// `w` × 1 pixels of `hex` samples, with dictionary entries `more` and the objects `extra` after
+/// its tint transform.
+fn inks_report(names: &str, program: &str, w: u32, hex: &str, more: &str, extra: &[&str]) -> ImportReport {
+    let inputs = names.split_whitespace().count();
+    let space = format!("[/DeviceN [{names}] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let tint = type4(program, inputs);
+    let mut objects = vec![tint.as_str()];
+    objects.extend_from_slice(extra);
+    separation_report(&space, w, 8, more, hex, &objects, "q 80 0 0 10 10 20 cm /Im1 Do Q")
+}
+
+/// A DeviceN image of three or four inks whose tint transform copies each ink into process
+/// channels of its own keeps one plate per ink in source order, as a duotone does: each plate
+/// holds that ink's samples, the composite shows what the tint transform shows, and each spot ink
+/// becomes a global spot swatch of the channels it prints in. Process plates and spot inks mix in
+/// any order, with or without process plates.
+#[test]
+fn a_devicen_image_of_three_or_four_inks_keeps_its_plates() {
+    struct Case {
+        names: &'static str,
+        program: &'static str,
+        hex: &'static str,
+        plates: Vec<(&'static str, Vec<u8>)>,
+        spots: Vec<(&'static str, [f32; 4])>,
+        composite: Vec<u8>,
+    }
+    let cases = [
+        // (black, red, blue) → (blue, red, red, black).
+        Case {
+            names: "/Black /SpotRed /SpotBlue",
+            program: "{ exch dup 4 -1 roll }",
+            hex: "FF000000FF000000FF4080C0",
+            plates: vec![("Black", vec![255, 0, 0, 64]), ("SpotRed", vec![0, 255, 0, 128]), ("SpotBlue", vec![0, 0, 255, 192])],
+            spots: vec![("SpotRed", [0.0, 1.0, 1.0, 0.0]), ("SpotBlue", [1.0, 0.0, 0.0, 0.0])],
+            composite: vec![0, 0, 0, 255, 0, 255, 255, 0, 255, 0, 0, 0, 192, 128, 128, 64],
+        },
+        // Three process plates and a spot ink in the yellow channel: (c, m, k, s) → (c, m, s, k).
+        Case {
+            names: "/Cyan /Magenta /Black /SpotYellow",
+            program: "{ exch }",
+            hex: "10203040FF0080FF",
+            plates: vec![("Cyan", vec![16, 255]), ("Magenta", vec![32, 0]), ("Black", vec![48, 128]), ("SpotYellow", vec![64, 255])],
+            spots: vec![("SpotYellow", [0.0, 0.0, 1.0, 0.0])],
+            composite: vec![16, 32, 64, 48, 255, 0, 255, 128],
+        },
+        // Spot inks only: (a, b, c) → (a, b, c, c).
+        Case {
+            names: "/SpotA /SpotB /SpotC",
+            program: "{ dup }",
+            hex: "FF00000000FF",
+            plates: vec![("SpotA", vec![255, 0]), ("SpotB", vec![0, 0]), ("SpotC", vec![0, 255])],
+            spots: vec![("SpotA", [1.0, 0.0, 0.0, 0.0]), ("SpotB", [0.0, 1.0, 0.0, 0.0]), ("SpotC", [0.0, 0.0, 1.0, 1.0])],
+            composite: vec![255, 0, 0, 0, 0, 0, 255, 255],
+        },
+    ];
+    for case in cases {
+        let names = case.names;
+        let w = u32::try_from(case.hex.len() / 2 / case.plates.len()).unwrap();
+        let r = inks_report(names, case.program, w, case.hex, "", &[]);
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{names}");
+        let (blob, colorized) = &blobs[0];
+        let separated = blob.separated().unwrap_or_else(|| panic!("{names}: one native separated raster, {:?}", r.warnings));
+        assert!(!colorized, "{names}: the raster carries its own inks");
+        let plates: Vec<_> = separated.plates.iter().map(|p| (p.name.as_str(), p.data.clone())).collect();
+        assert_eq!(plates, case.plates, "{names}: a plate per ink, in source order, with its samples");
+        for (name, cmyk) in &case.spots {
+            let plate = separated.plates.iter().find(|p| p.name == *name).unwrap();
+            assert_eq!(plate.cmyk, *cmyk, "{names}: {name}");
+        }
+        assert_eq!(blob.cmyk().unwrap().data, case.composite, "{names}: the composite is what the tint transform shows");
+        let mut spots: Vec<_> = r.document.swatches_iter().filter(|s| s.spot).map(|s| (s.name.clone(), s.global, s.paint.clone())).collect();
+        spots.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut want: Vec<_> = case.spots.iter().map(|(n, [c, m, y, k])| (n.to_string(), true, Paint::solid(Color::cmyk(*c, *m, *y, *k)))).collect();
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(spots, want, "{names}: a global spot swatch per spot ink");
+        r.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                assert_eq!(n.opacity, 1.0, "{names}");
+                assert!(n.extras().mask.is_none() && !n.extras().colorize_overprint, "{names}");
+            }
+        });
+        assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{names}: {:?}", r.warnings);
+    }
+}
+
+/// A gray soft mask on an image of three inks becomes the raster's opacity mask, its plates kept.
+#[test]
+fn a_devicen_image_of_three_inks_keeps_its_soft_mask() {
+    let mask = "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 5 >>\nstream\n0080>\nendstream";
+    let more = format!("/SMask {} 0 R", first_extra(1) + 2);
+    let r = inks_report("/Black /SpotRed /SpotBlue", "{ exch dup 4 -1 roll }", 2, "FF000000FF80", &more, &[mask]);
+    let d = &r.document;
+    let mut placed = 0;
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            let separated = d.images[&im.key].separated().expect("one native separated raster");
+            assert_eq!(separated.plates.iter().map(|p| p.data.clone()).collect::<Vec<_>>(), [vec![255, 0], vec![0, 255], vec![0, 128]]);
+            let mask = n.extras().mask.as_ref().expect("an opacity mask");
+            let NodeKind::Image(alpha) = &mask.art.kind else { panic!("raster opacity mask") };
+            assert_eq!(alpha.xf, im.xf);
+            assert_eq!(image::load_from_memory(&d.images[&alpha.key].bytes).unwrap().into_luma8().into_raw(), [0, 128]);
+            placed += 1;
+        }
+    });
+    assert_eq!(placed, 1);
+    assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{:?}", r.warnings);
+}
+
+/// Images of several inks whose plates can't be kept exactly open in RGB with a warning and add no
+/// spot swatch: five inks (more than the four process channels a tint transform can copy them
+/// into), two inks in one channel, a process ink in another plate's channel, a tint transform that
+/// copies each ink alone but not the samples together, a spot ink the file defines a second way,
+/// and two spot inks without a process plate, which two-ink images don't keep.
+#[test]
+fn a_devicen_image_of_several_inks_whose_plates_cant_be_kept_uses_its_alternate() {
+    let three = "/Black /SpotRed /SpotBlue";
+    let other_blue = "[/Separation /SpotBlue /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 1 0 0] /N 1 >>]";
+    for (case, names, program, w, hex, extra) in [
+        ("five inks", "/Cyan /Magenta /Yellow /Black /SpotRed", "{ pop }", 1, "1020304050", vec![]),
+        ("two inks in one channel", three, "{ dup 2 index add 3 -1 roll 4 -1 roll }", 2, "00FF0000FF00", vec![]),
+        ("black in the cyan channel", three, "{ exch dup 4 -1 roll 4 1 roll }", 2, "FF000000FF00", vec![]),
+        ("inks that copy alone but not together", three, "{ exch dup 4 -1 roll 1 index 1 exch sub mul }", 2, "FF0000FFFF00", vec![]),
+        ("conflicting spot definition", three, "{ exch dup 4 -1 roll }", 2, "FF000000FF00", vec![other_blue]),
+        ("two spot inks", "/SpotRed /SpotBlue", "{ exch dup 0 }", 2, "FF0000FF", vec![]),
+    ] {
+        let r = inks_report(names, program, w, hex, "", &extra);
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{case}");
+        let (blob, colorized) = &blobs[0];
+        assert!(!blob.is_separated() && !blob.is_cmyk() && !colorized, "{case}");
+        assert!(r.document.swatches_iter().all(|s| !s.spot), "{case}");
+        assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN images with unsupported ink definitions")), "{case}: {:?}", r.warnings);
+    }
+}

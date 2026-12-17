@@ -2555,7 +2555,13 @@ the decoded path, leaving color unpreblending to the decoder. Ordinary masks sti
 A DeviceN image of one process plate and one spot ink can open as one separated image. The plates follow the file's order,
 the spot ink becomes a global spot swatch, and a supported gray soft mask becomes an opacity mask.
 Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
-each ink into its own CMYK channels. Images can have up to 4,194,304 pixels with unfiltered or ASCIIHex-encoded 8-bit
+each ink into its own CMYK channels.
+A DeviceN image of three or four inks, process plates and spot inks in any order with at least one spot ink, opens the
+same way, with a swatch for each spot ink. Its calculator function must show no ink as no color and each ink alone at
+100 % in CMYK channels no other ink uses, a process plate in its own channel only. The importer evaluates the function
+once for each distinct pixel of the image and keeps the plates only when it copies each ink into its channels there.
+Its program can be up to 512 bytes. Five or more inks, and two spot inks without a process plate, use the alternate
+appearance. Images can have up to 4,194,304 pixels with unfiltered or ASCIIHex-encoded 8-bit
 samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
 entries such as Decode, Interpolate, and Intent. The draw needs full fill opacity, normal blending, and no graphics-state
 soft mask, fill overprint, or isolated or knockout group.

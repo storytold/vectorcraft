@@ -34,7 +34,7 @@ const MAX_RASTER_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RASTER_SCAN_ITEMS: usize = 16 * 1024;
 const MAX_RASTER_SPACE_BYTES: usize = 16 * 1024;
 type RasterInkSources<'p> = HashMap<String, Option<RasterInkSpace<'p>>>;
-type RasterInkSignature<'p> = ([Name<'p>; 2], ObjectIdentifier);
+type RasterInkSignature<'p> = (Vec<Name<'p>>, ObjectIdentifier);
 
 struct RasterInkSpace<'p> {
     array: Array<'p>,
@@ -43,6 +43,51 @@ struct RasterInkSpace<'p> {
 
 /// DeviceN (and Separation) colorants that are process plates, in CMYK channel order.
 const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+/// The longest tint transform program evaluated for an image of three or more inks: the limit of
+/// the two-ink proof (`Function::unit_2_to_4_projection`).
+const MAX_PROJECTION_PROGRAM: usize = 512;
+
+/// The plates of a mixed-ink raster in source order, before their samples are read.
+pub(crate) struct RasterInks {
+    pub plates: Vec<InkPlate>,
+    /// Each spot ink's name in the file and its color at 100 %, marked used once the raster is
+    /// stored.
+    pub spots: Vec<(String, Color)>,
+    /// For three or more inks: the tint transform and the ink each CMYK channel copies, which
+    /// every pixel of the image must agree with ([`RasterInks::shows`]).
+    check: Option<(Function, [Option<usize>; 4])>,
+}
+
+impl RasterInks {
+    /// Does the tint transform show every pixel of `samples` (a byte per ink, interleaved) as the
+    /// plates' composite does? Always for a duotone, whose transform is proven a projection. For
+    /// more inks, each distinct pixel is evaluated once: the transform must copy each ink into its
+    /// channels there and leave the other channels empty.
+    pub fn shows(&self, samples: &[u8]) -> bool {
+        let Some((function, projection)) = &self.check else { return true };
+        let n = self.plates.len();
+        if !(1..=PROCESS.len()).contains(&n) {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        samples.chunks_exact(n).all(|px| {
+            let key = px.iter().fold(0u32, |k, &v| (k << 8) | u32::from(v));
+            if !seen.insert(key) {
+                return true;
+            }
+            let input: SmallVec<[f32; 4]> = px.iter().map(|&v| f32::from(v) / 255.0).collect();
+            eval_cmyk(function, &input).is_some_and(|out| out.iter().zip(projection).all(|(&v, input)| v == input.map_or(0, |i| px[i])))
+        })
+    }
+}
+
+/// The CMYK a tint transform gives `input`, in 8-bit steps; `None` when it gives other than four
+/// components.
+fn eval_cmyk(function: &Function, input: &[f32]) -> Option<[u8; 4]> {
+    let out = function.eval(input.iter().copied().collect())?;
+    let out: [f32; 4] = out.as_slice().try_into().ok()?;
+    Some(out.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+}
 
 fn round3(v: f32) -> f32 {
     (v * 1000.0).round() / 1000.0
@@ -296,11 +341,17 @@ impl<'p> Colors<'p> {
         }
     }
 
-    /// The plates in source order, and the spot to mark used once the raster is stored.
-    pub fn mixed_raster_inks(&mut self, a: &Array<'_>, names: &[String]) -> Option<([InkPlate; 2], usize, Color)> {
+    /// The plates of DeviceN space `a` of inks `names` in source order, and the spots to mark used
+    /// once the raster is stored: a process plate and a spot ink whose tint transform is proven to
+    /// copy each into channels of its own, or three or more inks of which at least one is a spot,
+    /// whose transform does the same at every pixel ([`RasterInks::shows`]).
+    pub fn mixed_raster_inks(&mut self, a: &Array<'_>, names: &[String]) -> Option<RasterInks> {
         // raw_data borrows the backing bytes only when there is no decryption to do.
         if self.pdf.is_encrypted() || a.data().len() > MAX_RASTER_SPACE_BYTES {
             return None;
+        }
+        if names.len() > 2 {
+            return self.projected_raster_inks(a, names);
         }
         let [first, second] = names else { return None };
         if first == second || names.iter().any(|n| n.is_empty() || n.len() > MAX_NAME || n == "None" || n == "All") {
@@ -314,37 +365,12 @@ impl<'p> Colors<'p> {
         };
         let spot_input = 1 - process_input;
         let source = &names[spot_input];
-        self.scan_raster_ink_sources();
-        let sources = self.raster_ink_sources.as_ref()?.as_ref()?;
-        let definition = sources.get(source)?.as_ref()?;
-        let agrees = definition.array == *a
-            || definition.signature.as_ref().is_some_and(|signature| {
-                let actual = raster_ink_signature(a, |value| match value {
-                    MaybeRef::NotRef(object) => Some(object.clone()),
-                    MaybeRef::Ref(id) => self.pdf.xref().get::<Object<'_>>((*id).into()),
-                });
-                actual.as_ref() == Some(signature)
-            });
-        if !agrees || items(a).count() != 4 {
+        if !self.raster_ink_agrees(source, a) {
             return None;
         }
-        let mut it = a.flex_iter();
-        it.next::<Name<'_>>()?;
-        let names_array = it.next::<Array<'_>>()?;
-        if items(&names_array).count() != 2 || names_array.iter::<Name<'_>>().any(|n| std::str::from_utf8(n.as_ref()).is_err()) {
-            return None;
-        }
-        if it.next::<Name<'_>>()?.as_ref() != b"DeviceCMYK" {
-            return None;
-        }
-        let tint = it.next::<Object<'_>>()?;
+        let (tint, program) = raster_tint(a, 2)?;
         let Object::Stream(function) = &tint else { return None };
-        let dict = function.dict();
-        if !matches!(dict.get_raw::<u8>(b"FunctionType"), Some(MaybeRef::NotRef(4))) || dict.contains_key(b"Filter") || dict.contains_key(b"F") {
-            return None;
-        }
-        let std::borrow::Cow::Borrowed(program) = function.raw_data() else { return None };
-        let projection = Function::unit_2_to_4_projection(dict, program)?;
+        let projection = Function::unit_2_to_4_projection(function.dict(), program)?;
         if projection[channel] != Some(process_input)
             || projection.iter().enumerate().any(|(ch, input)| ch != channel && *input == Some(process_input))
             || !projection.contains(&Some(spot_input))
@@ -354,19 +380,102 @@ impl<'p> Colors<'p> {
         let spot_cmyk = projection.map(|input| if input == Some(spot_input) { 1.0 } else { 0.0 });
         let [c, m, y, k] = spot_cmyk;
         let color = Color::cmyk(c, m, y, k);
-        // Propose a name without reserving it. Decoding and encoding can still fail.
-        let name = match self.inks.iter().find(|ink| ink.source == *source) {
-            Some(ink) if ink.color == color => ink.name.clone(),
-            Some(_) => return None,
-            None => self.swatch_name(source),
-        };
+        let name = self.raster_spot_name(source, color)?;
         let mut process_cmyk = [0.0; 4];
         process_cmyk[channel] = 1.0;
-        let plates = std::array::from_fn(|i| {
-            let (name, cmyk) = if i == spot_input { (name.clone(), spot_cmyk) } else { (names[i].clone(), process_cmyk) };
-            InkPlate { name, cmyk, data: Vec::new() }
-        });
-        Some((plates, spot_input, color))
+        let plates = (0..2)
+            .map(|i| {
+                let (name, cmyk) = if i == spot_input { (name.clone(), spot_cmyk) } else { (names[i].clone(), process_cmyk) };
+                InkPlate { name, cmyk, data: Vec::new() }
+            })
+            .collect();
+        Some(RasterInks { plates, spots: vec![(source.clone(), color)], check: None })
+    }
+
+    /// [`Colors::mixed_raster_inks`] for three or four inks (each needs a process channel of its
+    /// own): process plates and spot inks in any order, at least one a spot. The tint transform
+    /// (a small Type 4 function into DeviceCMYK) shows no ink as no color and each ink alone, at
+    /// 100 %, in channels that no other ink prints in, a process plate in its own channel only;
+    /// a spot ink's channels make its color. The image's own pixels are checked later.
+    fn projected_raster_inks(&mut self, a: &Array<'_>, names: &[String]) -> Option<RasterInks> {
+        let mut unique = HashSet::new();
+        if names.len() > PROCESS.len()
+            || names.iter().any(|n| n.is_empty() || n.len() > MAX_NAME || n == "None" || n == "All" || !unique.insert(n.as_str()))
+        {
+            return None;
+        }
+        let process: Vec<Option<usize>> = names.iter().map(|n| PROCESS.iter().position(|p| *p == n.as_str())).collect();
+        for (source, _) in names.iter().zip(&process).filter(|(_, p)| p.is_none()) {
+            if !self.raster_ink_agrees(source, a) {
+                return None;
+            }
+        }
+        let (tint, program) = raster_tint(a, names.len())?;
+        if program.len() > MAX_PROJECTION_PROGRAM {
+            return None;
+        }
+        let function = Function::new(&tint)?;
+        if eval_cmyk(&function, &vec![0.0; names.len()])? != [0; 4] {
+            return None;
+        }
+        let mut projection = [None; 4];
+        for i in 0..names.len() {
+            let mut alone = vec![0.0; names.len()];
+            alone[i] = 1.0;
+            for (channel, v) in eval_cmyk(&function, &alone)?.into_iter().enumerate() {
+                match (v, projection[channel]) {
+                    (0, _) => {}
+                    (255, None) => projection[channel] = Some(i),
+                    _ => return None,
+                }
+            }
+        }
+        let mut plates = Vec::with_capacity(names.len());
+        let mut spots = Vec::new();
+        for (i, (source, process)) in names.iter().zip(&process).enumerate() {
+            let cmyk = projection.map(|input| if input == Some(i) { 1.0 } else { 0.0 });
+            let name = match process {
+                Some(channel) if projection.iter().enumerate().all(|(ch, input)| (*input == Some(i)) == (ch == *channel)) => source.clone(),
+                Some(_) => return None,
+                None if cmyk.contains(&1.0) => {
+                    let [c, m, y, k] = cmyk;
+                    let color = Color::cmyk(c, m, y, k);
+                    let name = self.raster_spot_name(source, color)?;
+                    spots.push((source.clone(), color));
+                    name
+                }
+                None => return None,
+            };
+            plates.push(InkPlate { name, cmyk, data: Vec::new() });
+        }
+        Some(RasterInks { plates, spots, check: Some((function, projection)) })
+    }
+
+    /// Is the file's one definition of spot ink `source` the raster's space `a` (the same array, or
+    /// the same colorants, alternate and tint transform object)?
+    fn raster_ink_agrees(&mut self, source: &str, a: &Array<'_>) -> bool {
+        self.scan_raster_ink_sources();
+        let Some(Some(sources)) = self.raster_ink_sources.as_ref() else { return false };
+        let Some(Some(definition)) = sources.get(source) else { return false };
+        definition.array == *a
+            || definition.signature.as_ref().is_some_and(|signature| {
+                let actual = raster_ink_signature(a, |value| match value {
+                    MaybeRef::NotRef(object) => Some(object.clone()),
+                    MaybeRef::Ref(id) => self.pdf.xref().get::<Object<'_>>((*id).into()),
+                });
+                actual.as_ref() == Some(signature)
+            })
+    }
+
+    /// The swatch name a raster's spot ink `source` of color `color` would get, proposed without
+    /// reserving it (decoding and encoding can still fail); `None` when the ink already has a
+    /// swatch of another color.
+    fn raster_spot_name(&self, source: &str, color: Color) -> Option<String> {
+        match self.inks.iter().find(|ink| ink.source == *source) {
+            Some(ink) if ink.color == color => Some(ink.name.clone()),
+            Some(_) => None,
+            None => Some(self.swatch_name(source)),
+        }
     }
 
     pub fn mark_raster_ink(&mut self, source: &str, color: Color) {
@@ -869,7 +978,33 @@ impl<'p> RasterSourceScan<'_, 'p> {
     }
 }
 
-/// The ordered colorants and tint function of a two-colorant DeviceN definition with
+/// The tint transform of a raster's DeviceN space `a` of `n` colorants, and its program: the space
+/// has no attributes, readable names and a DeviceCMYK alternate, and the transform is an
+/// unfiltered Type 4 function whose bytes are borrowed from the file.
+fn raster_tint<'a>(a: &Array<'a>, n: usize) -> Option<(Object<'a>, &'a [u8])> {
+    if items(a).count() != 4 {
+        return None;
+    }
+    let mut it = a.flex_iter();
+    it.next::<Name<'_>>()?;
+    let names_array = it.next::<Array<'_>>()?;
+    if items(&names_array).count() != n || names_array.iter::<Name<'_>>().any(|n| std::str::from_utf8(n.as_ref()).is_err()) {
+        return None;
+    }
+    if it.next::<Name<'_>>()?.as_ref() != b"DeviceCMYK" {
+        return None;
+    }
+    let tint = it.next::<Object<'a>>()?;
+    let Object::Stream(function) = &tint else { return None };
+    let dict = function.dict();
+    if !matches!(dict.get_raw::<u8>(b"FunctionType"), Some(MaybeRef::NotRef(4))) || dict.contains_key(b"Filter") || dict.contains_key(b"F") {
+        return None;
+    }
+    let std::borrow::Cow::Borrowed(program) = function.raw_data() else { return None };
+    Some((tint, program))
+}
+
+/// The ordered colorants and tint function of a DeviceN definition of two or more colorants with
 /// a DeviceCMYK alternate. The proof scanner resolves references through its bounded snapshot.
 fn raster_ink_signature<'a>(space: &Array<'a>, resolve: impl Fn(&MaybeRef<Object<'a>>) -> Option<Object<'a>>) -> Option<RasterInkSignature<'a>> {
     if space.data().len() > MAX_RASTER_SPACE_BYTES {
@@ -884,9 +1019,14 @@ fn raster_ink_signature<'a>(space: &Array<'a>, resolve: impl Fn(&MaybeRef<Object
     if names.data().len() > MAX_RASTER_SPACE_BYTES {
         return None;
     }
-    let colors: Vec<_> = items(&names).take(3).collect();
-    let [MaybeRef::NotRef(Object::Name(first)), MaybeRef::NotRef(Object::Name(second))] = colors.as_slice() else { return None };
-    Some(([first.clone(), second.clone()], (*tint).into()))
+    let colors = items(&names)
+        .take(MAX_COLORANTS + 1)
+        .map(|item| match item {
+            MaybeRef::NotRef(Object::Name(name)) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (2..=MAX_COLORANTS).contains(&colors.len()).then(|| (colors, (*tint).into()))
 }
 
 /// The colorant names of a `[/Separation name …]` or `[/DeviceN [names] …]` color space, read from
