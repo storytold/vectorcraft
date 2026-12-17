@@ -511,11 +511,11 @@ pub(super) fn finish_brushes(drafts: Vec<BrushDraft>, art: &HashMap<String, Node
 }
 
 /// What copying `art` costs: its nodes, the art of their opacity masks, and what each node holds that
-/// a copy holds anew ([`held`]).
+/// a copy clones in full ([`held`]).
 pub(crate) fn art_weight(art: &Node) -> usize {
     let mut weight = 0usize;
     art.walk(&mut |n| {
-        weight = weight.saturating_add(1 + held(n));
+        weight = weight.saturating_add(1).saturating_add(held(n));
         if let Some(m) = &n.extras().mask {
             weight = weight.saturating_add(art_weight(&m.art));
         }
@@ -523,20 +523,56 @@ pub(crate) fn art_weight(art: &Node) -> usize {
     weight
 }
 
-/// What `n` holds that a copy of it holds anew rather than shares: its path's anchors, a gradient
-/// mesh's points, an envelope's grid points and their handles or its outline's anchors, and type's
-/// runs and the bytes of their text. An image's pixels are shared, and cost nothing here.
+/// Bytes of text that cost as much as one anchor (an anchor is about that size) in [`held`].
+const BYTES_PER_UNIT: usize = 64;
+
+/// `bytes` in [`BYTES_PER_UNIT`]s, rounded up.
+fn byte_units(bytes: usize) -> usize {
+    bytes.div_ceil(BYTES_PER_UNIT)
+}
+
+/// What a copy of `n` clones in full, beyond the node itself, in anchors or their like. Counted:
+/// a path's anchors; type's runs, its text in [`BYTES_PER_UNIT`]s, and its area frame's or its
+/// path's anchors; a gradient mesh's points; an envelope's grid points and handles, or its
+/// outline's anchors; a blend's spine anchors, key anchors and starts; object tags (URL, data,
+/// events and classes) in [`BYTES_PER_UNIT`]s; and a graph's cells, series and categories. Not
+/// counted, as copies share it (an image's pixels, appearances) or it is small and bounded (a
+/// node's name and note, a symbol's name and overrides, swatch names, a warp's or a repeat's
+/// numbers, a placed document's link). Children and masks' art are nodes of their own.
 fn held(n: &Node) -> usize {
-    match &n.kind {
+    let kind = match &n.kind {
+        NodeKind::Path { path, .. } => path.anchor_count(),
+        NodeKind::Text(t) => {
+            let shape = match &t.kind {
+                vectorcraft_doc::TextKind::Point => 0,
+                vectorcraft_doc::TextKind::Area { frame } => frame.anchor_count(),
+                vectorcraft_doc::TextKind::OnPath { path, .. } => path.anchor_count(),
+            };
+            let bytes = t.runs.iter().fold(0usize, |b, r| b.saturating_add(r.text.len()));
+            t.runs.len().saturating_add(byte_units(bytes)).saturating_add(shape)
+        }
         NodeKind::Mesh(m) => m.points.len(),
         NodeKind::Envelope { kind, .. } => match kind.as_ref() {
             vectorcraft_doc::EnvelopeKind::Mesh { points, handles, .. } => points.len().saturating_add(handles.len()),
             vectorcraft_doc::EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
-            _ => 0,
+            vectorcraft_doc::EnvelopeKind::Warp { .. } => 0,
         },
-        NodeKind::Text(t) => t.runs.iter().fold(t.runs.len(), |w, r| w.saturating_add(r.text.len())),
-        _ => n.path_data().map_or(0, |p| p.anchor_count()),
-    }
+        NodeKind::Blend { spec, .. } => {
+            spec.spine.as_ref().map_or(0, |p| p.anchor_count()).saturating_add(spec.key_anchors.len()).saturating_add(spec.starts.len())
+        }
+        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => 0,
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::RulerGuide { .. } => 0,
+    };
+    let extras = n.extras();
+    let tags = extras.attrs.as_deref().map_or(0, |a| {
+        let pairs = a.data.iter().chain(&a.events).fold(0usize, |b, (k, v)| b.saturating_add(k.len()).saturating_add(v.len()));
+        byte_units(a.classes.iter().fold(a.url.len().saturating_add(pairs), |b, c| b.saturating_add(c.len())))
+    });
+    let graph = extras
+        .graph
+        .as_deref()
+        .map_or(0, |g| g.rows.iter().fold(g.series.len().saturating_add(g.categories.len()), |c, r| c.saturating_add(r.len())));
+    kind.saturating_add(tags).saturating_add(graph)
 }
 
 /// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art.

@@ -56,8 +56,8 @@ pub(super) const MAX_PAIRS: usize = 4_000_000;
 /// object's words, which [`MAX_PAIRS`] limits).
 pub(super) const MAX_PLACE_PAIRS: usize = 4 * MAX_PAIRS;
 
-/// Most [`ai::art_weight`] (objects, and the points of their paths, which each copy holds anew)
-/// copied into opacity masks of the page's parts of masked type in one import: where a text object's
+/// Most [`ai::art_weight`] (objects, and what each holds that a copy clones in full, such as its
+/// path's anchors or a mesh's points) copied into opacity masks of the page's parts of masked type in one import: where a text object's
 /// mask is copied onto each of its parts without one of their own ([`mask_plain_parts`]), and where
 /// the page's objects that share one mask's art each get a copy of it ([`reid_counted`]). It is the
 /// limit the reader charges a multi-layer mask's copies against, by the same measure
@@ -1113,10 +1113,34 @@ mod tests {
             .collect();
         let mut budget = MaskCopies::new(3 * points);
         let done = mask_plain_parts(&mut doc, &mut parts, Some(&mask), &mut budget);
-        assert!(points > 500 && done.is_err(), "{done:?}");
+        assert!(points > 500, "{points} points");
+        assert!(done.is_err(), "{done:?}");
         // The first copy is free; the next ones take a mesh's points each, so fewer than three fit.
         let masked = parts[1..].iter().filter(|p| p.extras().mask.is_some()).count();
         assert!((2..=3).contains(&masked), "{masked} plain parts masked");
+    }
+
+    /// What a copy clones in full weighs in: an object with large tags, and area type in a frame of
+    /// many anchors, each cost more than the same object without them.
+    #[test]
+    fn large_tags_and_a_text_frame_weigh_in() {
+        let mut doc = Document::new(100.0, 100.0);
+        let plain = Node::group(doc.alloc_id(), vec![]);
+        let mut tagged = plain.clone();
+        tagged.edit_attrs(|a| a.data.push(("Tag".into(), "x".repeat(64 * 1024))));
+        assert!(ai::art_weight(&tagged) > ai::art_weight(&plain) + 500);
+        let text = vectorcraft_doc::TextObject::point(Point::new(0.0, 50.0), "SCHOOL", Default::default());
+        let mut zigzag = kurbo::BezPath::new();
+        zigzag.move_to((0.0, 0.0));
+        for i in 1..1000 {
+            zigzag.line_to((f64::from(i) * 0.1, f64::from(i % 2)));
+        }
+        zigzag.close_path();
+        let mut area = text.clone();
+        area.kind = vectorcraft_doc::TextKind::Area { frame: PathData::from_bezpath(&zigzag) };
+        let weight = |t: vectorcraft_doc::TextObject, doc: &mut Document| ai::art_weight(&Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))));
+        let (point, framed) = (weight(text, &mut doc), weight(area, &mut doc));
+        assert!(framed > point + 500, "{framed} against {point}");
     }
 
     /// The slots in a group count toward the same budget for their masks' copies as those beside
