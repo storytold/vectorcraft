@@ -12,6 +12,8 @@
 //! drawn first and then converted like any other frame.
 
 use std::sync::{Arc, RwLock};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use std::sync::{Mutex, PoisonError};
 
 use craft::cms::Profile;
 use craft::color_ui::display::{DisplayTransform, check_monitor};
@@ -273,23 +275,63 @@ fn apply8(t: &DisplayTransform, [r, g, b]: [u8; 3]) -> [u8; 3] {
     [px[0], px[1], px[2]]
 }
 
-/// `pixels` (premultiplied RGBA8) through `t`, using every processor the process may run on, up to 16,
-/// for a large frame.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+struct ConversionWorkers {
+    requested: usize,
+    pool: Option<rayon_core::ThreadPool>,
+}
+
+/// The Windows and X11 conversion paths share a pool for their large frames. It only borrows the
+/// pixel buffer until the frame finishes, and a change to its worker count waits for that scope.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+struct ConversionPool(Mutex<ConversionWorkers>);
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl ConversionPool {
+    const fn new() -> Self {
+        Self(Mutex::new(ConversionWorkers { requested: 0, pool: None }))
+    }
+
+    fn process(&self, pixels: &mut [u8], unit: usize, threads: usize, convert: impl Fn(usize, &mut [u8]) + Sync) -> bool {
+        const MIN_PARALLEL_BYTES: usize = 256 * 1024 * 4;
+        if pixels.len() <= MIN_PARALLEL_BYTES {
+            return false;
+        }
+        let mut workers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if workers.requested != threads {
+            workers.pool = None;
+            workers.requested = threads;
+            if threads > 1 {
+                // Remember an unavailable pool until the setting changes, and convert on the caller.
+                workers.pool =
+                    rayon_core::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("monitor-conversion-{i}")).build().ok();
+            }
+        }
+        let Some(pool) = workers.pool.as_ref() else { return false };
+        let units_per_task = pixels.len().div_ceil(unit).div_ceil(threads);
+        let convert = &convert;
+        pool.in_place_scope(|scope| {
+            for (i, chunk) in pixels.chunks_mut(units_per_task * unit).enumerate() {
+                scope.spawn(move |_| convert(i * units_per_task, chunk));
+            }
+        });
+        true
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn convert_in_parallel(pixels: &mut [u8], unit: usize, convert: impl Fn(usize, &mut [u8]) + Sync) -> bool {
+    static POOL: ConversionPool = ConversionPool::new();
+    let threads = usize::from(vectorcraft_render::default_threads()).min(vectorcraft_render::usable_threads());
+    POOL.process(pixels, unit, threads, convert)
+}
+
+/// `pixels` (premultiplied RGBA8) through `t`.
 pub(crate) fn convert(t: Option<&DisplayTransform>, pixels: &mut [u8]) {
     let Some(t) = t else { return };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        const PIECE: usize = 256 * 1024 * 4;
-        let threads = vectorcraft_render::usable_threads().min(16);
-        if threads > 1 && pixels.len() > PIECE {
-            let per = pixels.len().div_ceil(threads).div_ceil(4) * 4;
-            std::thread::scope(|scope| {
-                for piece in pixels.chunks_mut(per) {
-                    scope.spawn(move || t.apply_premultiplied_rgba8(piece));
-                }
-            });
-            return;
-        }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if convert_in_parallel(pixels, 4, |_, piece| t.apply_premultiplied_rgba8(piece)) {
+        return;
     }
     t.apply_premultiplied_rgba8(pixels);
 }
@@ -558,20 +600,9 @@ pub(crate) fn convert_over(t: Option<&DisplayTransform>, pixels: &mut [u8], widt
         .filter(|_| width > 0 && pixels.len().is_multiple_of(width * 4))
         .and_then(|(b, zoom)| Over::new(t, b, view, zoom, (width, pixels.len() / (width * 4))));
     let Some(over) = over else { return convert(Some(t), pixels) };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        const PIECE: usize = 256 * 1024 * 4;
-        let threads = vectorcraft_render::usable_threads().min(16);
-        if threads > 1 && pixels.len() > PIECE {
-            let rows = (pixels.len() / (width * 4)).div_ceil(threads);
-            let over = &over;
-            std::thread::scope(|scope| {
-                for (k, piece) in pixels.chunks_mut(rows * width * 4).enumerate() {
-                    scope.spawn(move || over.rows(piece, k * rows, width));
-                }
-            });
-            return;
-        }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if convert_in_parallel(pixels, width * 4, |row, piece| over.rows(piece, row, width)) {
+        return;
     }
     over.rows(pixels, 0, width);
 }
@@ -587,6 +618,56 @@ pub(crate) fn color32(t: Option<&DisplayTransform>, c: egui::Color32) -> egui::C
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn monitor_frames_reuse_one_worker_set_for_direct_and_backdrop_conversion() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+        use std::thread;
+
+        let pool = ConversionPool::new();
+        let transform = transform();
+        let backdrop = Backdrop { everywhere: Some([230, 235, 240]), artboards: vec![], grid: None };
+        let (width, height) = (1024, 513);
+        let over = Over::new(&transform, &backdrop, Affine::IDENTITY, 1.0, (width, height)).unwrap();
+        let source = [32, 64, 96, 128].repeat(width * height);
+        let workers = Mutex::new(HashSet::new());
+        let two_chunks_started = Barrier::new(2);
+        let observe = || {
+            workers.lock().unwrap().insert(thread::current().id());
+            // Both chunks of the frame must visit a worker before either can continue.
+            two_chunks_started.wait();
+        };
+        let mut want_direct = source.clone();
+        transform.apply_premultiplied_rgba8(&mut want_direct);
+        let mut want_backdrop = source.clone();
+        over.rows(&mut want_backdrop, 0, width);
+        for _ in 0..3 {
+            let mut direct = source.clone();
+            assert!(pool.process(&mut direct, 4, 2, |_, piece| {
+                observe();
+                transform.apply_premultiplied_rgba8(piece);
+            }));
+            assert_eq!(direct, want_direct);
+
+            let mut composited = source.clone();
+            assert!(pool.process(&mut composited, width * 4, 2, |row, piece| {
+                observe();
+                over.rows(piece, row, width);
+            }));
+            assert_eq!(composited, want_backdrop);
+        }
+        assert_eq!(workers.lock().unwrap().len(), 2, "both paths reuse the same two workers");
+
+        let mut small = [32, 64, 96, 128];
+        assert!(!pool.process(&mut small, 4, 2, |_, _| panic!("small frames convert inline")));
+        let mut inline = source;
+        for threads in [0, 1] {
+            assert!(!pool.process(&mut inline, 4, threads, |_, _| panic!("at most one worker converts inline")));
+            assert!(pool.0.lock().unwrap().pool.is_none(), "inline frames retire the old pool");
+        }
+    }
 
     /// Display P3's ICC file as a display profile.
     pub(crate) fn p3() -> Vec<u8> {
