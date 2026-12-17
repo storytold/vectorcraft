@@ -9,7 +9,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Font Outlines",
             [],
             None,
-            "{path, characters} or {name, dataBase64, characters} opens an editable drawing with the selected characters from one TTF, OTF, or WOFF 1.0 font. WOFF data may expand to at most 32 MiB. Enter 1 to 256 distinct characters with outlines. The drawing saves the normalized advances and left bearings. A TrueType composite with inherited metrics saves its inherited advance and the positioned outline's left bearing. Inline data records no source path. Export to a different file to preserve the original font.",
+            "{path, characters} or {name, dataBase64, characters} opens an editable drawing with the selected characters from one TTF, OTF, WOFF 1.0, or WOFF2 font. WOFF and WOFF2 data may expand to at most 32 MiB; a WOFF2 font collection is rejected. Enter 1 to 256 distinct characters with outlines. The drawing saves the normalized advances and left bearings. A TrueType composite with inherited metrics saves its inherited advance and the positioned outline's left bearing. Inline data records no source path. Export to a different file to preserve the original font.",
             always,
             crate::font_import::command
         ),

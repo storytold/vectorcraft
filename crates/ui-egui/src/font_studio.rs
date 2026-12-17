@@ -318,7 +318,7 @@ impl Studio {
             if !file_asks::can(app, PickKind::Open) {
                 return Err("No file picker is available.".into());
             }
-            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
+            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff", "woff2"]);
             let pending = file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
                 let result = import_picked_font(app, &characters, picked);
                 if let Err(error) = &result
@@ -715,7 +715,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let label = tr("Characters to import");
                 ui.label(label);
                 TextField::new(label, Bind::bound(&mut s.import_characters)).show(ui);
-                if Button::new(tr("Choose TTF, OTF, or WOFF")).show(ui).clicked() {
+                if Button::new(tr("Choose TTF, OTF, WOFF, or WOFF2")).show(ui).clicked() {
                     action = Some("import");
                 }
             });
@@ -1866,7 +1866,7 @@ mod tests {
         let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
         panel.room(egui::vec2(800., 800.));
         panel.type_into("Characters to import", "A");
-        let choose = "Choose TTF, OTF, or WOFF";
+        let choose = "Choose TTF, OTF, WOFF, or WOFF2";
         panel.focus(choose);
         for picked in [
             Picked::Failed("Test font read failed.".into()),
@@ -1915,24 +1915,25 @@ mod tests {
         panel.room(egui::vec2(800., 800.));
         assert!(!panel.shows("Save Settings"));
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
-        panel.focus("Choose TTF, OTF, or WOFF");
-        assert!(panel.focused("Choose TTF, OTF, or WOFF"));
+        panel.focus("Choose TTF, OTF, WOFF, or WOFF2");
+        assert!(panel.focused("Choose TTF, OTF, WOFF, or WOFF2"));
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert!(picker.requests().is_empty());
         assert!(panel.shows_role("Enter 1 to 256 characters to import.", Role::ALERT));
 
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
+        assert_eq!(picker.requests()[0].filters[0].extensions, ["ttf", "otf", "woff", "woff2"]);
         picker.cancel();
         file_asks::poll(&mut panel.app());
         assert!(panel.app().session.documents().is_empty());
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         picker.fail("Test font read failed.");
         file_asks::poll(&mut panel.app());
         assert!(panel.app().ui.status.contains("Test font read failed."));
         assert!(panel.app().session.documents().is_empty());
 
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         picker.answer_contents(&[("proof.ttf", &font)]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -1942,7 +1943,7 @@ mod tests {
         panel.click("Import font outlines");
         panel.advance(1.);
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF, OTF, or WOFF");
+        panel.click("Choose TTF, OTF, WOFF, or WOFF2");
         assert!(panel.app().session.close_document(0));
         panel.frame();
         assert!(panel.shows("Import font outlines"));
