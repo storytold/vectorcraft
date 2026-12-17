@@ -443,11 +443,13 @@ impl Studio {
         Ok(())
     }
 
-    /// Whether the editor's settings match the settings saved in the drawing.
+    /// Whether the editor's settings that the exported faces use match the settings saved in the
+    /// drawing. The proof sample text is not compared.
     fn draft_saved(&self) -> bool {
         let normalized = |studio: &Studio| {
             serde_json::to_value(studio).ok().map(|mut value| {
                 value["baseline"] = studio.baseline.unwrap_or(800).into();
+                value["sample"] = serde_json::Value::Null;
                 value
             })
         };
@@ -459,6 +461,16 @@ impl Studio {
     fn save_collection(&self, app: &mut VectorcraftApp, ext: &str) -> Result<(), String> {
         if !self.draft_saved() {
             return Err("Save Settings before exporting a family collection.".into());
+        }
+        let (documents, styles) = collection_documents(&app.session, ext, None)?;
+        // The other members keep their editor settings in drafts while another drawing is active.
+        for (&index, &style) in documents.iter().zip(&styles) {
+            let Some(st) = app.session.documents().get(index) else { continue };
+            let unsaved =
+                app.ui.font_drafts.get(&st.uid).is_some_and(|draft| draft.saved.as_ref() == st.doc.unknown.get(KEY) && !draft.draft_saved());
+            if unsaved {
+                return Err(format!("Save Settings before exporting a family collection.\n{}", face_detail(style)));
+            }
         }
         let request = PickRequest::save("font collection")
             .file_name(format!("{}.{ext}", vectorcraft_engine::cmd::library::file_stem_for(&self.family)))
@@ -476,7 +488,6 @@ impl Studio {
             return Ok(());
         }
         // The command compiles the faces once the destination is chosen.
-        let (documents, _) = collection_documents(&app.session, ext, None)?;
         // Each member by UID, with its Revert counter and revision, so closing another tab does not
         // cancel the export and closing, reverting or editing a member does.
         let opened: Vec<_> =
@@ -1618,6 +1629,32 @@ mod tests {
         picker.fail("Could not save Poster.ttc");
         file_asks::poll(&mut app);
         assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save Poster.ttc"));
+        Ok(())
+    }
+
+    #[test]
+    fn family_collection_asks_to_save_another_members_draft() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut bold = family_drawing(&mut app, "bold")?;
+        let bold_uid = app.session.active().map(|st| st.uid).ok_or("Missing Bold drawing")?;
+        let mut studio = family_drawing(&mut app, "regular")?;
+        let picker = crate::tests::picks::scripted(&mut app);
+
+        // Bold's kerning was edited and not saved before Regular became the active drawing.
+        bold.pairs = "AA -20".into();
+        app.ui.font_drafts.insert(bold_uid, bold.clone());
+        studio.perform_action(&mut app, "ttc");
+        assert_eq!(studio.error, "Save Settings before exporting a family collection.\n(Bold drawing)");
+        assert!(picker.requests().is_empty());
+
+        // A draft that differs from its saved settings only in the proof sample does not stop the export.
+        bold.pairs.clear();
+        bold.sample = "Proof".into();
+        app.ui.font_drafts.insert(bold_uid, bold);
+        studio.sample = "Proof".into();
+        studio.perform_action(&mut app, "ttc");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
         Ok(())
     }
 
