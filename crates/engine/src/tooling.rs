@@ -871,7 +871,10 @@ impl Session {
     /// Objects on Path selected, or with multiple objects selected, since a preview can change other
     /// paths or their eligibility for joins. Every preview is also applied with New Art Has Basic
     /// Appearance off when the interaction began with a selection, since previews then carry the
-    /// inherited new-art paints forward. The decision is made again after each event that is not a drag.
+    /// inherited new-art paints forward. None of these apply while the selection tool moves or copies
+    /// the selection ([`Self::tool_moves_selection`]): only the last preview of the run is applied.
+    /// The drag that opens the move or copy is recognized as soon as it is fed, so later drags
+    /// in the batch hold their previews. The decision is made again after each event that is not a drag.
     /// Feeding stops after a sample that fails, that asks the frontend for more than a status
     /// message, or that leaves the tool computing an edit on another thread, so the frontend acts
     /// on it before the samples after it.
@@ -881,7 +884,7 @@ impl Session {
         let mut ui = vec![];
         let mut failed = None;
         let mut fed = 0;
-        let mut holds = self.holds_previews || !self.preview_affects_later_samples();
+        let mut holds = self.holds_previews || self.sampled_previews_held();
         let outer = std::mem::replace(&mut self.holds_previews, holds);
         for ev in evs {
             fed += 1;
@@ -897,8 +900,11 @@ impl Session {
             }
             let result = self.pointer(ev, view);
             if ev.kind != PointerKind::Drag {
-                holds = outer || !self.preview_affects_later_samples();
+                holds = outer || self.sampled_previews_held();
                 self.holds_previews = holds;
+            } else if !holds && self.tool_moves_selection() {
+                holds = true;
+                self.holds_previews = true;
             }
             match result {
                 Ok(asks) => {
@@ -924,6 +930,20 @@ impl Session {
             }
         };
         (fed, r)
+    }
+
+    /// Whether [`Self::pointer_samples`] applies only the last of a run of previews.
+    fn sampled_previews_held(&self) -> bool {
+        self.tool_moves_selection() || !self.preview_affects_later_samples()
+    }
+
+    /// Whether the selection tool's Move or Copy drag is open, its own or lent by Cmd. Each of its
+    /// previews comes from the pointer and the snap targets gathered when the move began, not from
+    /// the document the preview before it left, so the samples of one frame need only the last
+    /// preview applied, however many objects are selected.
+    pub fn tool_moves_selection(&self) -> bool {
+        self.tool.id() == "selection"
+            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_joined && matches!(it.label.as_str(), "Move" | "Copy"))
     }
 
     /// Whether each preview must run because it can change other paths, their eligibility for joins,
