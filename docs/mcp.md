@@ -10235,19 +10235,39 @@ the cell at the boundary's center. With `fixedTileCount` on, each row and column
 moves its cells along it. With `clipped: true` (the default) the copies are clipped to the boundary, and a
 cell is drawn when its center, a corner or the middle of an edge is inside it, or its box meets the bounds of a boundary
 segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole.
+With `scaling: "backdropContent"`, each copy samples the boundary artwork at its center. White gives
+`scaleMin` (default 20 percent) and black gives `scaleMax` (default 100 percent), with intermediate
+tones scaled in between. The two percentages are clamped to 0–1000 and the minimum must be at most
+the maximum. `rotateByTone: true` adds rotation from zero for white to `toneRotation` for black
+(positive degrees turn clockwise, 45 by default, clamped to −360–360). `colorizer: "backdropContent"` gives each vector
+copy the color it reads. Direct copies and symbol copies both replace gradient paints and paint on type paths.
+`scaling: "none"` and `colorizer: "none"` are the defaults. The boundary is
+sampled over white using the document's color profiles. Release keeps the boundary's appearance.
 A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. `object.repeater.make` rejects a boundary with no filled area, and a supplied
 `boundary: null` is invalid. These are VectorCraft's own rules and defaults.
 `object.repeater.options` sets the same options on the selected Repeaters (or `ids`) as one undo step and returns
-`{changed}`; duplicate IDs count once, and a call that changes nothing records no undo step. The panel edits only the displayed Repeater. Release is required before removing a Repeater's boundary. Both commands reject a param of the wrong type, an
+`{changed}`; duplicate IDs count once, and a call that changes nothing records no undo step. The panel edits only the displayed Repeater.
+Release is required to remove the whole boundary. Edits to compound boundaries must leave a path in place.
+Both commands reject a param of the wrong type, an
 `extentW` or `extentH` that is not above 0, a `spaceX` or `spaceY` that leaves no step between cells, and a `content`
 outside 0 to 1000 or a `shiftX` or `shiftY` outside -1000 to 1000, and change nothing. Options that produce non-finite copy transforms or exceed 1,000,000 units of layout work, including rows, candidates, index node visits, segment box tests and sorting, are also refused; stored layouts over that work limit draw no copies. Boundary validation uses the same accounting for its witness probes and index queries and refuses geometry that exhausts its 1,000,000-work budget. Layouts whose cell indices cannot be represented exactly in floating-point coordinates are refused. `object.repeater.info` reports the
 selected Repeaters' options, boundary id, shape count and copy count. `object.repeater.tool` chooses the Repeater tool:
 with the shapes selected, a click on a
 path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
-without one). `object.repeat.release` gives the shapes and the boundary back, and `object.repeat.expand` and Object ›
-Expand turn a Repeater into a clip group only with Clipped Content on; otherwise they give a group of whole copies.
+without one). `object.repeat.release` gives the shapes and the boundary back. `object.repeat.expand` and Object ›
+Expand replace the Repeater with a group that keeps its id. With Clipped Content on, the group itself clips the
+copies to its first child, the boundary. With Clipped Content off, the group holds whole copies. A Repeater with no
+copies expands to an empty group.
+Object › Expand lays out nested Repeats before turning their sampled symbol copies into editable art.
+Repeat Expand leaves nested Repeats live and keeps their placed samples through unrelated edits to other layer objects.
+If the edit's automatic Text Wrap passes exceed their shared work limit, the edit is refused and the previous artwork is restored.
+Symbol copies with sampled colors become editable artwork, including nested symbol art. Sampled copies in perspective
+or with visible effects on their own fills or strokes stay linked. Both commands return their IDs, including copies
+in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
+final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
+Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
-`object.repeat.options` and the Radial, Grid and Mirror commands refuse a selected Repeater.
+`object.repeat.options` refuses a selected Repeater. With `ids` absent, Radial, Grid and Mirror refuse a Repeater only when it is the sole selected Repeat. An explicit target list or multiple selected Repeats instead produces a new Repeat around the targets, including any Repeaters.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
 mode moves the tile by the same offset: `object.move`, `object.nudge`, `object.transform` with a translation, and drags
