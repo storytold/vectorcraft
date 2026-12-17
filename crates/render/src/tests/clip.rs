@@ -2372,6 +2372,58 @@ fn an_outline_view_draws_the_moved_art_of_a_template_layer_in_a_symbols_art() {
     assert!(view.pixel(15, 10)[3] > 0, "the moved rectangle draws at x 525");
 }
 
+/// The same when a Transform effect on the group that holds the template layer moves the art 500
+/// points left: Outline view draws the group without its effect, so the rectangle still draws at x
+/// 500, although in Preview the two effects leave it at x 0.
+#[test]
+fn an_outline_view_draws_a_template_layers_moved_art_in_a_symbol_whose_group_moves_it_back() {
+    let mut d = Document::new(600.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 500}), visible: true });
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        children.push(Arc::new(art));
+        *template = true;
+    }
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(template)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": -500}),
+        visible: true,
+    });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Kept".into(), art: Arc::new(group) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Kept".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let view = Renderer::new().render(&d, 20, 20, Affine::translate((-510.0, -40.0)), &opts);
+    assert!(view.pixel(15, 10)[3] > 0, "the moved rectangle draws at x 525");
+}
+
+/// The same in an instance scaled to 10%, whose art also holds a rectangle at x 500 to 550 outside
+/// the template layer: the instance places the template's rectangle at x 0 to 5 before its effect
+/// moves it 500 points right, past the instance's visual bounds, which end at x 55.
+#[test]
+fn an_outline_view_draws_a_template_layers_moved_art_in_a_scaled_symbol_instance() {
+    let mut d = Document::new(600.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 500}), visible: true });
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        children.push(Arc::new(art));
+        *template = true;
+    }
+    let fixed = Node::path(d.alloc_id(), rect(Rect::new(500.0, 0.0, 550.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(template), Arc::new(fixed)]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Kept".into(), art: Arc::new(group) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Kept".into(), xf: Affine::scale(0.1) });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let view = Renderer::new().render(&d, 20, 20, Affine::translate((-495.0, -5.0)), &opts);
+    assert!((5..=10).any(|x| view.pixel(x, 2)[3] > 0), "the moved rectangle draws at x 500 to 505");
+}
+
 /// The same when the template layer is in the art of a symbol whose instance is in the art of the
 /// symbol the outlined instance shows.
 #[test]

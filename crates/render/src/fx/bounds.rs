@@ -1320,29 +1320,39 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
     if !symbols.has_effects(symbol) {
         return 0.0;
     }
+    let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
     // Outline view draws no effects in a symbol's art, so they reach nowhere there, except in a
     // template layer in the art or in the art of a symbol an instance in it shows, which stays in
-    // Preview. `symbols` keeps only reaches measured in Preview, which an instance in a template
-    // layer is drawn in.
-    let outline = crate::placed_document::LayerMode::now().is_some_and(|m| m.outline);
-    if outline && !baked && !art_holds_template(symbols, symbol) {
-        return 0.0;
+    // Preview. That art is measured in Outline view, where the effects of the groups that hold a
+    // template layer are not drawn, once for each symbol and linear part. These reaches are kept
+    // apart from the ones [`SymbolBoxes::effects_reach`] keeps, which are measured in Preview, the
+    // mode an instance in a template layer is drawn in.
+    if crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) && !baked {
+        if !art_holds_template(symbols, symbol) {
+            return 0.0;
+        }
+        let key = [m0, m1, m2, m3].map(f64::to_bits);
+        let key = format!("{symbol}\u{0}{:x}:{:x}:{:x}:{:x}", key[0], key[1], key[2], key[3]);
+        let placed = || symbols.measure_art(symbol, |art| art_reach_past(symbols, art, [m0, m1, m2, m3]));
+        return symbols.measured_width("outline effects reach", &key, placed).unwrap_or(0.0);
     }
-    let measure = |[m0, m1, m2, m3]: [f64; 4]| {
+    let measure = |linear: [f64; 4]| {
         let _preview =
             crate::placed_document::LayerMode::now().filter(|m| m.outline).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
-        let past = |art: &Arc<Node>| {
-            let mut placed = (**art).clone();
-            placed.transform(Affine::new([m0, m1, m2, m3, 0.0, 0.0]), false);
-            match (cull_bounds(symbols, &placed), placed.visual_bounds_with(symbols)) {
-                (Some(c), Some(v)) => [v.x0 - c.x0, v.y0 - c.y0, c.x1 - v.x1, c.y1 - v.y1].into_iter().fold(0.0, f64::max),
-                _ => 0.0,
-            }
-        };
-        symbols.measure_art(symbol, past).unwrap_or(0.0)
+        symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear)).unwrap_or(0.0)
     };
-    let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
     symbols.effects_reach(symbol, [m0, m1, m2, m3], &measure)
+}
+
+/// How far the effects in symbol art `art`, placed by the linear part `[m0, m1, m2, m3]`, paint past
+/// its visual bounds, on its farthest side, measured in the current layer mode.
+fn art_reach_past(symbols: &SymbolBoxes, art: &Arc<Node>, [m0, m1, m2, m3]: [f64; 4]) -> f64 {
+    let mut placed = (**art).clone();
+    placed.transform(Affine::new([m0, m1, m2, m3, 0.0, 0.0]), false);
+    match (cull_bounds(symbols, &placed), placed.visual_bounds_with(symbols)) {
+        (Some(c), Some(v)) => [v.x0 - c.x0, v.y0 - c.y0, c.x1 - v.x1, c.y1 - v.y1].into_iter().fold(0.0, f64::max),
+        _ => 0.0,
+    }
 }
 
 /// Whether the art of the symbol named `name`, or the art of a symbol an instance in it shows, at

@@ -672,7 +672,7 @@ fn an_edit_in_outline_mode_redraws_the_box_where_it_is_not_where_its_effects_mov
     r.render(&old, 100, 100, Affine::IDENTITY, &opts);
     match r.changed(&old, &new, &opts) {
         crate::changed::Changed::Area(a) => {
-            assert!(a.y0 <= 10.0 && a.x1 >= 110.0, "the area holds the box before and after the move: {a:?}");
+            assert!(a.x0 <= 10.0 && a.y0 <= 10.0 && a.x1 >= 110.0 && a.y1 >= 50.0, "the area holds the box before and after the move: {a:?}");
             assert!(a.y1 < 89.0, "and not where the effect moves it: {a:?}");
         }
         other => panic!("an area, not {other:?}"),
