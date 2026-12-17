@@ -45,7 +45,6 @@ mod legacy;
 mod stream;
 mod unpack;
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Write;
@@ -545,7 +544,7 @@ pub struct FileInfo {
     /// The saved `pdfCompatible` preference, or the presence of a non-null `pdf` member in
     /// files without a boolean preference. The PDF payload is not read or validated.
     pub pdf_compatible: bool,
-    /// A non-null `preview` member before `document`. The preview payload is not decoded.
+    /// The envelope carries a preview image, before or after `document`. Its bytes are not decoded.
     pub has_preview: bool,
 }
 
@@ -617,7 +616,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         }
         Err(e) => return Err(read_error(e)),
     };
-    let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: header_has_preview(file.json()) };
+    let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: envelope_has_preview(file.json()) };
     // A version 1 document saved before VectorCraft 0.21.0, or for an app before it (an older file
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
     // before the data after it is taken; the walk's depth is bounded by the JSON reader's nesting
@@ -822,32 +821,24 @@ fn pdf_members(json: &[u8]) -> Result<(Option<bool>, bool), serde_json::Error> {
     serde_json::Deserializer::from_slice(json).deserialize_any(PdfMember)
 }
 
-/// Whether a non-null preview appears before the document in the file envelope.
-fn header_has_preview(json: &[u8]) -> bool {
-    struct PreviewMember<'a>(&'a Cell<bool>);
-    impl<'de> Visitor<'de> for PreviewMember<'_> {
-        type Value = ();
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a native file envelope")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            while let Some(key) = map.next_key::<String>()? {
-                match key.as_str() {
-                    "document" => return Err(serde::de::Error::custom("end of native file header")),
-                    "preview" => self.0.set(map.next_value::<Option<IgnoredAny>>()?.is_some()),
-                    _ => {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-            }
-            Ok(())
-        }
+/// Whether the file envelope carries the preview [`preview_checked`] reads: the last `preview`
+/// member, before or after the document, that is an image. Its members are checked as [`Image`]
+/// reads them, borrowed, so the preview's base64 is neither copied nor decoded.
+fn envelope_has_preview(json: &[u8]) -> bool {
+    use std::borrow::Cow;
+    #[derive(serde::Deserialize)]
+    struct ImageShape<'a> {
+        #[serde(borrow, rename = "mime")]
+        _mime: Cow<'a, str>,
+        #[serde(borrow, default, rename = "data")]
+        _data: Cow<'a, str>,
+        #[serde(default, rename = "blob")]
+        _blob: Option<[u64; 2]>,
+        #[serde(default, rename = "proxy")]
+        _proxy: bool,
     }
-    let present = Cell::new(false);
-    let _ = serde_json::Deserializer::from_slice(json).deserialize_map(PreviewMember(&present));
-    present.get()
+    let Ok(Some(preview)) = last_preview_member(json) else { return false };
+    serde_json::from_str::<ImageShape>(preview.get()).is_ok()
 }
 
 /// A `pdfCompatible` value: `Some` for a boolean, `None` for null or any other value, which is
@@ -1041,6 +1032,11 @@ pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec
 /// Scan just the envelope and preview member. Like the document reader, accept either envelope
 /// layout and use the last preview, treating an incompatible preview value as absent.
 fn checked_preview_member(json: &[u8]) -> Result<Option<Image>, FormatError> {
+    Ok(last_preview_member(json)?.and_then(|value| serde_json::from_str(value.get()).ok()))
+}
+
+/// The JSON of the last `preview` member of the envelope [`checked_preview_member`] reads, unparsed.
+fn last_preview_member(json: &[u8]) -> Result<Option<&serde_json::value::RawValue>, FormatError> {
     use serde::de::{Error as _, value::SeqAccessDeserializer};
     use serde_json::value::RawValue;
 
@@ -1103,7 +1099,7 @@ fn checked_preview_member(json: &[u8]) -> Result<Option<Image>, FormatError> {
     let (format, version, preview) = de.deserialize_any(Envelope).map_err(invalid)?;
     de.end().map_err(invalid)?;
     craft_vectorcraft_format::check(&format, version)?;
-    Ok(preview.and_then(|value| serde_json::from_str(value.get()).ok()))
+    Ok(preview)
 }
 
 /// The PDF a native file saved with Create PDF-Compatible File carries (`None`: it has none, or
@@ -1411,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn file_info_reports_a_preview_in_the_header() {
+    fn file_info_reports_a_preview_in_the_envelope() {
         let d = Document::new(10.0, 10.0);
         for compress in [false, true] {
             let options = SaveOptions { compress, preview: Some(vec![7; 100]), ..SaveOptions::default() };
@@ -1420,9 +1416,30 @@ mod tests {
             let bytes = save_with(&d, &SaveOptions { preview: None, ..options }).unwrap();
             assert!(!load_info(&bytes).unwrap().1.has_preview);
         }
-        assert!(!header_has_preview(br#"{"preview":null,"document":{}}"#));
-        // The scan stops at the document key before reading its value.
-        assert!(!header_has_preview(br#"{"document":{},"preview":{}}"#));
+        // A preview after the document, where a JSON round trip can move it, counts as well.
+        let bytes = save_with(&d, &SaveOptions { preview: Some(vec![7; 100]), ..SaveOptions::default() }).unwrap();
+        let mut envelope: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes.split(|&b| b == 0).next().unwrap()).unwrap();
+        let preview = envelope.remove("preview").unwrap();
+        envelope.insert("preview".into(), preview);
+        let moved = serde_json::to_vec(&envelope).unwrap();
+        let at = |key: &[u8]| moved.windows(key.len()).position(|w| w == key);
+        assert!(at(b"\"document\"") < at(b"\"preview\""));
+        assert!(load_info(&moved).unwrap().1.has_preview);
+        // A null preview, or one that isn't an image, is none, as `preview_checked` reads it.
+        let with = |preview: &str| format!(r#"{{"format":"vectorcraft","version":{VERSION},"document":{{}},"preview":{preview}}}"#);
+        for (preview, image) in [
+            ("null", false),
+            ("{}", false),
+            (r#"{"mime":1,"data":"Bw=="}"#, false),
+            (r#"{"mime":"image/png","data":null}"#, false),
+            (r#"{"mime":"image/png","blob":[0]}"#, false),
+            (r#"{"mime":"image/png","data":"Bw=="}"#, true),
+            (r#"{"mime":"image/png","blob":[0,1],"proxy":false,"other":2}"#, true),
+        ] {
+            let json = with(preview);
+            assert_eq!(envelope_has_preview(json.as_bytes()), image, "{preview}");
+            assert_eq!(checked_preview_member(json.as_bytes()).unwrap().is_some(), image, "{preview}");
+        }
     }
 
     /// A file is native when its top-level `format` member names VectorCraft, read as JSON reads
