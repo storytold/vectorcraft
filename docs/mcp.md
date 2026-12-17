@@ -123,6 +123,13 @@ after rounding to CFF coordinates. With TrueType bearings and custom metrics
 on any mapped glyph, suggestions measure the outlines in TrueType coordinates.
 A weight source without custom metrics or masters of its own can use its
 source outline for kerning if rounding collapses a contour.
+With TrueType bearings and custom metrics, suggestions check weight master
+rules the way export does: a rule with more than one character on either
+side, a glyph listed twice or mapped to itself, and an intermediate master for
+a glyph without a heavy master or listed twice at one weight are rejected.
+Export also requires both glyphs of each rule to be mapped. With TrueType
+bearings, the initial metrics for one glyph need every rule in input=output
+form and apply the other checks to that glyph's rules only.
 CFF suggestions with custom metrics use complete weight rules in draft settings
 and enforce the 4,096-byte limit per weight field. You can save spacing settings
 while glyphs are blank or paths are open. Saving rechecks the current artboard
@@ -197,6 +204,50 @@ visual bounds, including strokes, of artwork eligible for glyph assignment
 during font export, including sources that would cause an export error.
 Placement also avoids the painted bounds of visible groups and layers with
 effects that extend their bounds.
+
+Choose a **Character set** in **Glyph coverage** to check one of the built-in
+sets or a custom set. The built-in sets are:
+
+| Set | Characters |
+|-----|------------|
+| Basic Latin | `A` to `Z` and `a` to `z` (52) |
+| Western European | U+00C0 to U+00FF without U+00D7 and U+00F7 (62) |
+| Central European | U+0100 to U+017F (128) |
+| Greek | U+0386, U+0388 to U+038A, U+038C, U+038E to U+03A1 and U+03A3 to U+03CE (69) |
+| Cyrillic | U+0400 to U+045F (96) |
+| Digits | `0` to `9` (10) |
+
+To make a custom set, enter its characters, type a **Character set name** and
+click **Save as character set**. **Remove character set** deletes the selected
+custom set. The picker lists each custom set with "(custom)" after its name,
+and the panel shows a message when a set is saved, replaced or removed. Click
+**Save Settings** to keep custom sets with the document.
+**Add all missing artboards** adds an artboard for every missing character in
+one undo step and opens the first one. It adds at most 1,000 artboards at a
+time. **Character set coverage** lists, for each built-in and custom set, how
+many of its characters have artboards and how many are missing.
+
+`document.fontCoverage` also accepts `characterSet`, the name of a built-in set
+or a saved custom set, in place of `characters`. Passing both is an error, and
+an unknown name is an error. `document.addGlyphArtboards` accepts `characters`
+or `characterSet` and the optional `autoSpace`. It adds an artboard named by its
+`U+` code for each supported character that no artboard maps, sized and placed
+as `document.addGlyphArtboard` places one, in one undo step. It returns the new
+artboards' zero-based `indices` and the `unsupported` characters it skipped,
+including spaces and line breaks.
+When nothing is missing, `indices` is empty and the document does not change.
+It reports an error for more than 1,000 missing characters, when glyphs are
+not mapped by artboard name, or when the result would map more than 65,000
+glyphs. `document.fontCharacterSetCoverage` accepts an optional `sequence` and
+returns `sets`, one entry per built-in set and then per saved custom set, each
+with `name`, `custom`, `total` (distinct characters), `mapped` and `missing`.
+`document.setFontSettings` saves custom sets as `characterSets`, an object of
+up to 32 names to their characters. A name has 1 to 64 characters,
+no leading or trailing spaces, and is not a built-in set name; each set has 1
+to 4,096 characters, and every character can have a glyph artboard, so a set
+holds no spaces, line breaks or control characters. Omitting `characterSets`
+clears the saved sets. Click **Replace character set** to save new characters
+under a custom set's name.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
@@ -2569,8 +2620,16 @@ the decoded path, leaving color unpreblending to the decoder. Ordinary masks sti
 A DeviceN image of one process plate and one spot ink can open as one separated image. The plates follow the file's order,
 the spot ink becomes a global spot swatch, and a supported gray soft mask becomes an opacity mask.
 Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
-each ink into its own CMYK channels. Images can have up to 4,194,304 pixels with unfiltered or ASCIIHex-encoded 8-bit
-samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
+each ink into its own CMYK channels.
+A DeviceN image of three or four inks, process plates and spot inks in any order with at least one spot ink, opens the
+same way, with a swatch for each spot ink. Its calculator function has the form the two-ink check reads: a Domain of
+unit intervals and a Range of four, written in place, a dictionary of up to 4,096 bytes, and a program of up to 512
+bytes and 32 tokens that uses only `dup`, `exch`, `roll` and whole numbers, each operator and each number counting
+as a token. It must show no ink as no color and each ink alone at 100 % in CMYK channels no other ink uses, a process
+plate in its own channel only. The importer evaluates the function for each distinct pixel of the image and keeps the plates only when it copies each ink into its
+channels there. Five or more inks, and two spot inks without a process plate, use the alternate appearance.
+Images can have up to 4,194,304 pixels with two inks (3,355,443 with three and 2,796,202 with four), with unfiltered
+or ASCIIHex-encoded 8-bit samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
 entries such as Decode, Interpolate, and Intent. The draw needs full fill opacity, normal blending, and no graphics-state
 soft mask, fill overprint, or isolated or knockout group.
 The file must be unencrypted, with a classic cross-reference table of up to 1,024 entries and a file size of up to 8 MiB.
@@ -3460,9 +3519,12 @@ The Transform box for a selected group uses its visible members, including when 
 placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
 An unclipped group with all art hidden can still be sized when selected through Layers, and so can a clip group whose
 art is all hidden. A clip group inside a selected group adds its frame if the clip shows art or a
-containing group's own fill or stroke paints the frame.
+containing group's own fill or stroke paints the frame. A fill or stroke at 0% opacity paints no frame. With Use
+Preview Bounds, when a member's effect makes the group draw its fills and strokes as art, the box measures that art,
+which can include the frame.
 For placed SVG art, `file.place` reports the geometric size of the visible art. A clip containing only hidden
-art adds no size unless its clipping path paints or a containing group's own fill or stroke paints the frame.
+art adds no size unless its clipping path paints or a containing group's own fill or stroke above 0% opacity
+paints the frame.
 A clip holding shown art adds its whole clipping frame, so the
 reported size can be larger than the visible art. An explicit crop reports its frame. The Transform box of the
 placed art follows the same rule.
@@ -8456,7 +8518,8 @@ already walks Image Trace. Short agent entry points:
   stroke also a weight above 0). An unpainted top row can sit over a lower row that draws, so `fill`, `stroke` and
   `width` alone may not describe what the part draws.
   With `detect: true`, paint stops at the gaps that run
-  from a loose end of a path to the nearest path, up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
+  from a loose end of a path to the nearest path, or across the narrowest place between two closed paths that nearly
+  touch (one gap for each such pair), up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
   number of points up to 72); `closeGaps: true` adds an unpainted path across each of them. `color` (the Gap Preview
   Color) is `#rrggbb` or a layer color's name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error and
   changes nothing. The options are saved with the group, and the reply
@@ -10352,7 +10415,10 @@ unless Precision is set.
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
 ```
 
-Compound shapes (the Pathfinder panel menu, and Alt-clicking a Shape Mode button): `object.compoundShape.make
+Compound shapes (the Pathfinder panel menu, and Alt-clicking a Shape Mode button on the Pathfinder panel, in the Properties
+panel's Pathfinder section, the Properties panel's Unite Quick Action or the Contextual Task Bar's Unite; with `window.pathfinder.compoundShapes` on, a plain click makes
+one there and Alt-click gives the permanent result; with members of a compound shape selected, a plain click sets their mode
+and Alt-click makes a compound shape of the two or more selected objects, whether the setting is on or off): `object.compoundShape.make
 {mode?, ids?}` makes the two or more selected objects (paths, compound paths, groups, compound shapes, type, blends,
 envelopes) the members of one live compound shape, each in shape mode `mode` (`"add"`, the default, `"subtract"`,
 `"intersect"` or `"exclude"`). It draws, prints and exports as the area its members make from the backmost up (a blend
@@ -11508,8 +11574,8 @@ pixels divided by the zoom, kept within the ranges. The `radius` and `tolerance`
 
 These commands refuse a string, a number or another value that is not true or false with
 `` `closed` must be true or false ``, naming the key; the document does not change and no undo step is recorded:
-`independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected` and
-`fill` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
+`independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
+`fill` and `dot` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
 in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
 `merge` in `path.blob`. An explicit null is refused; omit the key to keep its default.
 
@@ -11520,6 +11586,23 @@ in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegmen
 `connect needs extend`, and checks a `connect` given with `extend` (its `id`, a path other than the one extended with
 an open end, and an `end` of "start" or "end") before a stroke of one point returns, so a bad `connect` is refused
 there too and a `brush.freehand` call does not change the path's brush or the selection.
+
+`path.freehand` with `dot: true` draws a dot: its one point becomes a new open path of one zero-length segment (two
+corner anchors at the point), with the current stroke. So that the dot shows, a butt cap becomes round, and the dot
+takes none of the dashes, width profile, arrowheads or named brush of the new-art appearance; it is one undo step. With
+New Art Has Basic Appearance off, new art takes its appearance from the first selected object (the first id of
+`select.set`), and it does not take it from a dot in that place (a path of one open zero-length segment without handles
+whose strokes have a round or square cap and no dashes, width profile, arrowheads or brush), however the dot came to be
+selected, so the next stroke keeps what the dot dropped. A dot later in the selection does not count: after
+`select.set {ids: [rectangle, dot]}` new art takes the rectangle's appearance. A path of the
+same shape with a butt cap, dashes, a profile, arrowheads or a brush still gives new art its appearance, and so does a
+dot after its stroke gets dashes. A stroke canceled while a dot is selected leaves the new-art appearance as it was
+before the stroke. A Paintbrush click that does not drag sends it while the `paintbrushClickDrawsDot` preference is
+on. A `style` other than "pencil" or "brush" is checked first and refused with `style must be "pencil" or "brush"`,
+with `dot` set or not. Otherwise a
+`dot` with more than one point, without `style: "brush"`, with `closed`, `preview`, `extend` or `redraw`, or from
+`brush.freehand` with a `brush` is refused with `dot needs one point and style "brush", without a named brush, closed,
+preview, extend or redraw`, and the document does not change.
 
 A `pointer_gesture` with `mods: {cmd: true}` held at the press, with any tool but the selection tools (Command on
 macOS, Ctrl elsewhere), drags with the selection tool chosen last (`select_tool`), or Direct Selection with the Pen,
@@ -13037,7 +13120,11 @@ template, AI or AIT format counts artboard file names when the document has any 
 counts them when the document has several artboards.
 Under Data Set Name, VectorCraft makes Windows device names safe (`CON` becomes `CON-`). This is
 VectorCraft's naming behavior. Caps: 500
-files or data sets, 8 folder levels, 256 steps. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
+files or data sets, 8 folder levels, 256 steps. The resolved values captured for journal replay, together
+with the values a replayed entry already holds, have a 32 MiB estimated memory limit across all sources in
+one batch, checked after each step. Exceeding it stops the entire batch with an
+error even with `stopOnError: false`. Source edits or files may already have changed. The failed batch has
+no outer replay entry. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
 `overrideSave`, `overrideExport` or `stopOnError` given as anything but true or false, such as `"false"`, with
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
 `datasetFileNaming` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
@@ -13355,6 +13442,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for a negative slope) blended with the straight chord between its ends, so a narrow or shallow arc turns less sharply at
   its ends and a thick stroke shows less of a hook there. A closed arc, and a slope of ±100 or 0, draw the same arc either
   way. Off, each end leaves along its base axis.
+- `paintbrushClickDrawsDot` (General › Paintbrush Click Draws a Dot, off by default): on, a Paintbrush click that does
+  not drag draws a dot at the press (`path.freehand` with `dot: true`) with the current stroke, as one undo step, while
+  no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
+  one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
 - `hideCornerWidgetAbove` (177° by default): corners wider than this show no Live Corners widget (a rectangle's right
   angles hide below 90°).
 - `transformPatternTiles` (off by default): the default of the transforms' `patterns` param (`object.transform`,
@@ -13483,7 +13574,9 @@ Exports, `ui.render`, the document, panels and thumbnails are not converted; wit
 first and then converted. Translucent art and the antialiased edges of art over an artboard's paper or the
 transparency grid are blended with it in sRGB, and the blend is converted; over the pasteboard and in Outline the art
 is converted on its own. In Overprint Preview the white canvas around the artboards is paper too, and the art there is
-blended with it.
+blended with it. On Windows and X11, large canvas frames reuse conversion workers within the Render Threads limit.
+Small frames, frames with at most one available conversion worker, and frames arriving while the pool is busy
+convert on the calling thread.
 `ui.inspect` returns `displayProfile`: `{enabled, display, source, profile, from, applied, reason,
 osManaged, readRequested}`, where `source` is `profile`, `srgbProfile` (a profile that shows sRGB unchanged), `system`, `none`,
 `pending` or `unsupported`, `applied` says whether the canvas is converted, `reason` says why not, and `readRequested`
@@ -13777,7 +13870,8 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   Character panel, Control bar, Properties panel, Glyphs panel, the Composite Fonts and Dimension Tool Options dialogs, and Type → Font
   in the in-window menu bar) draws each family's sample in dark type on a white area in every interface brightness. In
   a menu row the white area leaves 2 pt above and below it, where a highlighted row's color shows; the names and the
-  rest of the menu keep the interface's colors. It has an effect only while `fontPreview` is on, and Preferences dims
+  rest of the menu keep the interface's colors. A sample appears once its face is ready, while the menu remains usable.
+  It has an effect only while `fontPreview` is on, and Preferences dims
   its checkbox while previews are off. It is VectorCraft's own option. `prefs.set` refuses a value that is not a
   boolean.
 - `hyphenationExceptions` (empty by default): Preferences › Hyphenation › Exceptions. A comma-separated list of words,
@@ -13917,7 +14011,9 @@ the link to the style; `add: true` stacks it) set that template instead of editi
 Appearance on (the default), a `select.*` command or `layer.target` that changes the selection loads the proxies and
 the weight from it: only a paint or weight the selected objects share, and art without paint (a placed image that isn't
 colorized) changes nothing. With the option off (`appearance.setNewArtBasic {on: false}`, the preference `newArtBasic`) new art takes the
-whole appearance of the last selected object. `appearance.newArt` reports what the next object gets; `paint.default`
+whole appearance of the first selected object (the first id of `select.set`), except when that object is a dot (a path of one open zero-length segment
+without handles and with a round or square cap and a plain stroke, as `path.freehand` with `dot: true` draws), which leaves it as it was; a dot later in
+the selection does not count, so after `select.set {ids: [rectangle, dot]}` new art takes the rectangle's appearance. `appearance.newArt` reports what the next object gets; `paint.default`
 resets it.
 New type (`text.create`) takes the template's fills, strokes and effects when the template is more than one plain fill
 and stroke or comes from a graphic style; otherwise it has no fills or strokes of its own and its characters keep their
@@ -14082,8 +14178,11 @@ and small caps proportions, SVG text export), the background contents (white: ra
 art) and Align New Objects to Pixel Grid (see [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
 `outlineImages` is Show Images in Outline Mode. While it is off, Outline mode draws a linked image's frame crossed
 from corner to corner, and a placed document as its box crossed the same way without its art; an embedded image
-shows its frame alone. Effects that change geometry, a placed document's own or its group's, reshape the crossed box
-instead of the file's art, and an envelope holding a placed document distorts its crossed box. Each step of a blend
+shows its frame alone. Outline mode draws no effects, so a placed document's crossed box stays where it is whatever
+its own or its group's effects do in Preview, and an envelope holding a placed document distorts its crossed box. A
+template layer stays in Preview in Outline mode, so a placed document on one is drawn with its file's art where its
+effects move it, and an envelope with Distort Appearance on draws its paths with the geometry effects of symbol art it
+holds baked in. Each step of a blend
 of placed documents is crossed too. While it is on, images show their pixels in gray and
 placed documents show their art.
 Pass any of these keys to change them in one undo step; `document.setUnits` stays as an alias for `units`.
@@ -17429,10 +17528,13 @@ point type in the font the file names (embedded Type 1 and Type 42 fonts' charac
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`
 (else `%%BoundingBox`; a letter page without one). A program the interpreter can't run (an operator it doesn't know,
 an error, a runaway loop) or that draws nothing comes in as its TIFF preview (palette previews with an alpha channel
-too) with a warning; without a preview, the art drawn up to the error is kept with a warning, and a file with none is
-refused with a message saying why. A PostScript error is named as PostScript spells it, followed by what it means:
-``a PostScript error (typecheck in `add`; a value has the wrong type for the operator)``. The status bar shows
-the meaning in the interface language, and the name stays as it is.
+too; a preview with several image directories shows its first full-size page, turned upright by that page's
+orientation; when the image decoder can't read that page for a reason other than its size, an uncompressed 8-bit
+palette image without a predictor on that page is read and turned the same way, else one in the first directory as
+stored, each only within the decoder's size limits) with a warning; without a preview, the art drawn up to the error
+is kept with a warning, and a file with none is refused with a message saying why. A PostScript error is named as
+PostScript spells it, followed by what it means: ``a PostScript error (typecheck in `add`; a value has the wrong
+type for the operator)``. The status bar shows the meaning in the interface language, and the name stays as it is.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/logo.eps"}}}
@@ -17562,7 +17664,15 @@ While the Type tool edits text (a click into type, `pointer_gesture` with `"tool
 `press_key {key: "A", mods: {cmd: true}}`) selects all of that text instead of the art, as in the reference app, and
 returns `{editing, start, end}` (the text's id and the selected byte range, which `text.getRange` and
 `text.setRangeStyle` take); the art selection stays as it is. Without text being edited it selects every object and
-returns `{count}`. In a frame of threaded text, `select.all` selects the whole story: the Type tool then edits the
+returns `{count}`. A Select All of the text being edited has a journal entry with `editing: true`, or the frame's id
+when it selected a frame of threaded text. A replay, where no text is being edited, leaves the selection as it is for
+`editing: true` and selects that frame for an id; an action recorded from it has `editing: true`. While the Typing
+step still holds typed text that is not committed, a Select All of that text has no journal entry, so the typed text
+stays pending and an action recorded then has no Select All step. A Select All of the
+objects has a journal entry and an action with `{}`, and its replay selects every object. `editing: null` is the same
+as leaving it out. Any other value, including an id that is not a type object, is an error, also while text is being
+edited, and the selection stays as it was.
+In a frame of threaded text, `select.all` selects the whole story: the Type tool then edits the
 thread's first frame that holds text (which is selected when it was not) with the text of every frame selected, and the reply adds
 `story`, the frames in thread order. `text.getRange {id, story: true}` returns the story's text and runs, which Copy
 and Cut take. Typing, Delete and Cut replace the whole story as one undo step (`text.editRange` with `clear`, the other
@@ -20625,9 +20735,20 @@ keeps one axis), the left and right extents (separate: `extent` and `extentRight
 whole cells), the vertical extent and the cell size widget (on the line where the planes meet, a cell up, or more
 cells while they're small) reshape the grid; Lock Grid stops them. `press_key` Escape during a drag of one of them,
 or of a plane widget, cancels it and puts the grid back. The Plane Switching Widget stays put in a corner
-of the document window (headless: the first artboard's top-left corner); a press on it picks the plane with any tool
+of the document window, inside its scroll bars (headless: the same corner of the first artboard); a press on it picks the plane with any tool
 while the grid shows (choosing a perspective tool shows it, and `perspective.grid.show` hides it again with the tool
-still chosen), and the keys 1–4 (`key` with `"1"`…`"4"`) pick the left, horizontal, right and no plane.
+still chosen), and the keys 1–4 (`key` with `"1"`…`"4"`) pick the left, horizontal, right and no plane. The dot
+beside the cube picks no plane and leaves the grid showing; the Hide Grid button (an X in a square, beside the cube
+past the dot) hides the grid as `perspective.grid.show {visible: false}` does, without an undo step, with any tool. On the
+app's canvas, Hand, Zoom and Rotate View take the press instead; a `pointer_gesture` press with Hand or Zoom reaches
+the button and the widget.
+A press anywhere in the 24-pixel square around the X counts as a press on the button, and a document window too
+narrow or too short to hold that square inside its scroll bars shows no button. In the app, the button is a focusable
+canvas button named Hide Grid that Enter, Space or a screen reader's click presses (the canvas then takes the focus
+back), and with the Gradient tool, View › Hide Gradient Annotator keeps the perspective grid, the widget and the button
+drawn, since their presses still count
+([the help page](https://helpx.adobe.com/illustrator/using/perspective-drawing.html) lists a Hide Grid widget separate
+from the active plane widget).
 `perspective.widget.options {show?, position?, anchorPoint?, gridlineIntersection?}` (Perspective Grid Options,
 double-click the tool) hides it or moves it to `topLeft`, `topRight`, `bottomLeft` or `bottomRight`, and turns the
 two targets of Automatic Plane Positioning on or off (`anchorPoint`: Anchor Point of Perspective Artwork;
@@ -20642,8 +20763,9 @@ within 6 screen pixels; with a button down, Shift constrains the move as before.
 the plane it makes active through the same point. The plane goes back to its place, and the other planes show
 again, when an object is drawn on it or attached to it (`perspective.draw`, `perspective.attach`, or an object
 brought into perspective by `perspective.move` or `perspective.transform`; a drag keeps the plane held until it is
-committed), when `perspective.plane.matchObject` moves a plane, when the grid hides, when no plane is active, when
-the file is opened again, and with `clear` (Escape with the Perspective Selection tool). `perspective.plane.move`
+committed, and a point `perspective.plane.infer` finds while a panel's preview is open, the held point included,
+stays held once the preview is kept), when `perspective.plane.matchObject` moves a plane, when the grid hides, when
+no plane is active, when the file is opened again, and with `clear` (Escape with the Perspective Selection tool). `perspective.plane.move`
 moves the held plane from where it is held and leaves it at its new place, and the other planes show again.
 The held point is view state, not an undo step: `perspective.grid.get` reports it as `grid.inferred` (x, y and z
 in the grid's frame). `perspective.grid.set`, `perspective.grid.define` and `perspective.grid.preset` keep it
@@ -22380,7 +22502,10 @@ Edit `d` on an ordinary path with no object-level effects that carries `data-vc-
 marked `data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs
 a group. The marked path updates the geometry of the whole object. Use the canvas for paths with object-level
 effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
-wedges or images. SVG Source does not mark synthetic text outlines as editable paths. The draft and the
+wedges or images. SVG Source does not mark synthetic text outlines as editable paths. A `d` value that
+changes only whitespace, separators or the spelling of its numbers (`10`, `10.0` or `1e1`) leaves the native path
+unchanged and adds no undo step. Any other change, including a coordinate past seven decimal places or a rewrite into
+other path commands, is a path edit. The draft and the
 resulting SVG source can each be up to 1 MiB.
 Actions record SVG Source edits only when the document changes. They replay the edits on the original objects
 in their original open drawing.

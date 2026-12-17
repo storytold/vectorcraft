@@ -1486,7 +1486,7 @@ impl Session {
             isolation: st.isolation,
             isolation_changes: st.isolation_changes,
             perspective_again: None,
-            plane_placed: false,
+            plane_placed: None,
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
@@ -1564,7 +1564,7 @@ impl Session {
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
-            it.plane_placed = false;
+            it.plane_placed = None;
             // The effect and row remaps belong to this preview, not the discarded one.
             it.effect = None;
             it.appearance_rows_changed = false;
@@ -1719,7 +1719,9 @@ impl Session {
             return Ok(());
         };
         if it.preview_commands.iter().any(|(id, params)| match id.as_str() {
-            "select.set" | "select.storedPath" | "select.none" | "select.all" | "select.allOnArtboard" => true,
+            "select.set" | "select.storedPath" | "select.none" | "select.allOnArtboard" => true,
+            // Select All of the text being edited, `editing: true`, leaves the art selection as it is.
+            "select.all" => params["editing"] != true,
             "select.typePath" | "select.anchors" | "select.segments" => params["mode"].is_null() || params["mode"] == "set",
             "select.anchorsMany" => {
                 params["mode"] == "set"
@@ -1827,7 +1829,8 @@ impl Session {
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
         // held: the plane is back in its place now, as view state (undoing the drag holds it again).
-        if plane_placed && vectorcraft_tools::distort::perspective::PerspectiveGrid::positioning(&st.doc) {
+        // A point held again by an inference during the drag stays held.
+        if plane_placed.is_some() && vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&st.doc).inferred == plane_placed {
             vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
             st.revision += 1;
         }

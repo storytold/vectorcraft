@@ -497,6 +497,37 @@ fn thousands_of_cut_lines_on_top_of_each_other_are_too_complex_before_the_gap_se
 }
 
 #[test]
+fn closed_cuts_past_the_closed_gap_search_limit_still_make_blanks() {
+    // Every pair of rectangles is within the tolerance, so the gap search between closed paths
+    // stops at its work limit. Blanks use only the gaps from open ends, so each rectangle is still
+    // a blank, and the distant open cut's two ends are loose.
+    let mut lines: Vec<_> = (0..48)
+        .map(|i| {
+            let y = f64::from(i) / 2.0;
+            cut(&[(0.0, y), (10.0, y), (10.0, y + 0.25), (0.0, y + 0.25)], i as u64)
+        })
+        .collect();
+    lines.push(line(LineKind::Cut, &[(100.0, 0.0), (110.0, 0.0)], false, 48));
+    let (b, issues) = blanks(&lines, 24.0);
+    assert_eq!(b.len(), 48, "{issues:?}");
+    assert_eq!(codes(&issues), ["looseEnd", "looseEnd"]);
+}
+
+#[test]
+fn closed_cuts_within_the_joined_distance_stay_separate_blanks() {
+    // At a 10 pt tolerance, two squares 0.0005 pt apart, closer than 1/10,000 of the tolerance,
+    // where ends count as joined, and an open Cut line far from both, whose ends are loose.
+    let lines = vec![
+        cut(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], 1),
+        cut(&[(100.0005, 0.0), (200.0, 0.0), (200.0, 100.0), (100.0005, 100.0)], 2),
+        line(LineKind::Cut, &[(0.0, 300.0), (50.0, 300.0)], false, 3),
+    ];
+    let (b, issues) = blanks(&lines, 10.0);
+    assert_eq!(b.len(), 2, "{issues:?}");
+    assert_eq!(codes(&issues), ["looseEnd", "looseEnd"]);
+}
+
+#[test]
 fn cut_lines_that_cross_an_outline_of_open_lines_leave_every_cell_material() {
     // A 90 pt square whose sides are open lines ending every 30 pt, and four cut lines right across
     // it: nine pieces of material, as with a closed outline.
@@ -581,6 +612,39 @@ fn open_cut_lines_far_from_the_origin_are_checked_without_overflow() {
     ];
     let (b, issues) = check(&lines);
     assert!(b.len() <= 1, "{issues:?}");
+}
+
+#[test]
+fn closed_cuts_closer_than_the_tolerance_stay_separate_blanks() {
+    // Two squares 0.05 pt apart, inside the 0.1 pt tolerance, and two circles of four curves that
+    // come within about 0.03 pt of each other.
+    let circle = |cx: f64, key| {
+        let c = craft_geom::shapes::ellipse(Rect::new(cx - 10.0, 200.0, cx + 10.0, 220.0));
+        FoldLine { path: c, kind: LineKind::Cut, key, angle: None }
+    };
+    let lines = vec![
+        cut(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], 1),
+        cut(&[(100.05, 0.0), (200.0, 0.0), (200.0, 100.0), (100.05, 100.0)], 2),
+        circle(10.0, 3),
+        circle(30.03, 4),
+    ];
+    let (b, issues) = check(&lines);
+    assert_eq!(b.len(), 4, "{issues:?}");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn an_open_cut_ending_where_closed_cuts_nearly_touch_does_not_join_them() {
+    // Two diamonds whose tips are 0.05 pt apart, and an open Cut line that ends on the left tip,
+    // where the two come closest. Its other end is loose.
+    let lines = vec![
+        cut(&[(0.0, 210.0), (10.0, 200.0), (20.0, 210.0), (10.0, 220.0)], 1),
+        cut(&[(20.05, 210.0), (30.05, 200.0), (40.05, 210.0), (30.05, 220.0)], 2),
+        line(LineKind::Cut, &[(20.0, 210.0), (20.0, 260.0)], false, 3),
+    ];
+    let (b, issues) = check(&lines);
+    assert_eq!(b.len(), 2, "{issues:?}");
+    assert_eq!(codes(&issues), ["looseEnd"]);
 }
 
 #[test]

@@ -205,6 +205,103 @@ fn placing_an_editable_svg_measures_an_empty_clip_painted_by_its_group() {
 }
 
 #[test]
+fn a_group_fill_or_stroke_at_zero_opacity_paints_no_empty_clip_frame() {
+    // A shown fill or stroke paints the clipping frame, so the box reaches from the mark at
+    // (10, 10) to the frame's far corner at (260, 80). At 0% opacity it paints nothing.
+    let cases = [("fill", 0, (20.0, 30.0)), ("fill", 50, (250.0, 70.0)), ("stroke", 0, (20.0, 30.0)), ("stroke", 50, (250.0, 70.0))];
+    for (paint, opacity, size) in cases {
+        let mut s = session();
+        let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+        let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+        let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+        let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+        let group = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+        let mut item = json!({"ids": [group.0], "index": 0, "color": "#ff0000", "opacity": opacity});
+        if paint == "fill" {
+            s.execute("appearance.addFill", &json!({"ids": [group.0]})).unwrap();
+        } else {
+            s.execute("appearance.addStroke", &json!({"ids": [group.0]})).unwrap();
+            item["weight"] = json!(4);
+        }
+        s.execute("appearance.setItem", &item).unwrap();
+        s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+        let shown = s.transform_box(&[group]).unwrap().rect;
+        assert_eq!((shown.width(), shown.height()), size, "{paint} at {opacity}%: {shown:?}");
+
+        let exported = s.execute("document.export", &json!({"format": "svg", "preserveEditing": true})).unwrap();
+        let placed = session().execute("file.place", &json!({"name": "group-paint.svg", "dataBase64": exported["dataBase64"]})).unwrap();
+        assert_eq!((placed["width"].as_f64(), placed["height"].as_f64()), (Some(size.0), Some(size.1)), "{paint} at {opacity}%: {placed}");
+    }
+
+    // With Use Preview Bounds, a stroke on an outer group reaches along the members of a nested
+    // group, and the empty clip in it only when the stroke draws.
+    for (opacity, frame) in [(0, false), (50, true)] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+        let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+        let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+        let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+        let inner = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+        let outer = NodeId(s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()["id"].as_u64().unwrap());
+        s.execute("appearance.addStroke", &json!({"ids": [outer.0]})).unwrap();
+        s.execute("appearance.setItem", &json!({"ids": [outer.0], "index": 0, "color": "#ff0000", "weight": 4, "opacity": opacity})).unwrap();
+        s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+        let shown = s.transform_box(&[outer]).unwrap().rect;
+        assert_eq!(shown.x1 > 200.0, frame, "stroke at {opacity}%: {shown:?}");
+        assert!(shown.x1 > 30.0, "stroke at {opacity}%: the mark stays in the box: {shown:?}");
+    }
+}
+
+#[test]
+fn resizing_by_preview_bounds_leaves_out_an_empty_clip_a_zero_opacity_group_stroke_reaches() {
+    // A group with an opacity mask is measured as one part of the fit, with the outer group's
+    // stroke measured along its members. At 0% opacity the stroke paints no frame for the clip.
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+    let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+    let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let inner = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+    let cover = rect(&mut s, 0.0, 0.0, 300.0, 120.0);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [inner.0, cover.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [outer.0], "index": 0, "color": "#ff0000", "weight": 4, "opacity": 0})).unwrap();
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    let shown = s.transform_box(&[outer]).unwrap().rect;
+    assert!(shown.x1 < 200.0, "the empty clip stays out of the box: {shown:?}");
+
+    let width = shown.width() * 2.0;
+    s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": width, "height": shown.height(), "proportional": false})).unwrap();
+    let resized = s.transform_box(&[outer]).unwrap().rect;
+    assert!((resized.width() - width).abs() < 1e-6, "the resized preview box is {resized:?}, asked for width {width}");
+
+    // A masked group holding only the empty clip is measured by its editing bounds, and so is the
+    // stroke along it.
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+    let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let inner = NodeId(s.execute("object.group", &json!({"ids": [clip.0]})).unwrap()["id"].as_u64().unwrap());
+    let cover = rect(&mut s, 0.0, 0.0, 300.0, 120.0);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [inner.0, cover.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [outer.0], "index": 0, "color": "#ff0000", "weight": 4, "opacity": 0})).unwrap();
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    let shown = s.transform_box(&[outer]).unwrap().rect;
+    let width = shown.width() * 2.0;
+    s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": width, "height": shown.height(), "proportional": false, "strokes": false})).unwrap();
+    let resized = s.transform_box(&[outer]).unwrap().rect;
+    assert!((resized.width() - width).abs() < 1e-6, "all hidden: the resized preview box is {resized:?}, asked for width {width} from {shown:?}");
+}
+
+#[test]
 fn preview_bounds_include_a_clip_with_art_from_a_nested_group_stroke() {
     let mut s = session();
     s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();

@@ -72,6 +72,10 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
+    /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
+    /// the click draws nothing.
+    pub paintbrush_click_draws_dot: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -695,6 +699,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            paintbrush_click_draws_dot: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
