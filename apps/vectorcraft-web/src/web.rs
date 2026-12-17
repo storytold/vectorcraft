@@ -162,6 +162,11 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 let pen = host.pointers.borrow().pen();
                 let mut services = services(host.inbox.clone(), host.place_inbox.clone(), host.locks.clone(), ctx.clone());
                 services.host_bridge = host.bridge.is_some();
+                if services.host_bridge {
+                    services.document_download = Some(Arc::new(|name, bytes, save_as| {
+                        download_with_intent(name, bytes, save_as).inspect_err(|e| log::error!("couldn't save {name}: {e}"))
+                    }));
+                }
                 let spec =
                     vectorcraft_ui_egui::stylus::share_pen(InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows)), &mut services, Some(pen));
                 // The interface faces the page serves are fetched by the stack as text needs them.
@@ -633,7 +638,12 @@ fn page_save(path: &str, bytes: &[u8], save_as: bool) -> Option<Result<(), Strin
 /// ([`page_save`]: the page script's captured downloads, else the page hosting the app), and
 /// downloaded by the browser only when no page takes it.
 fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
-    if let Some(saved) = page_save(path, bytes, false) {
+    download_with_intent(path, bytes, false)
+}
+
+/// Deliver a document's save intent to the host, retaining the browser fallback.
+fn download_with_intent(path: &str, bytes: &[u8], save_as: bool) -> Result<(), String> {
+    if let Some(saved) = page_save(path, bytes, save_as) {
         return saved;
     }
     let js = |e: wasm_bindgen::JsValue| format!("{e:?}");

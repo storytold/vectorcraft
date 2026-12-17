@@ -2019,6 +2019,10 @@ fn write_plan(
         e.to_string()
     })?;
     let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
+    // The first Save can adopt the destination chosen in the Save As dialog. Compare
+    // the document's actual file binding, before completion changes it.
+    let save_as = job.plan().mode == SaveMode::SaveAs || app.session.active().is_some_and(|st| st.converted || st.recovered || st.path != target);
+    let document_download = app.services.document_download.clone().filter(|_| retargets && is_web(app));
     let format = job.plan().format.id;
     let warnings: Vec<_> = draft_note.into_iter().map(str::to_owned).chain(job.known_warnings()).collect();
     // Only writes to a file can be played again. Fixed destinations keep the resolved format and
@@ -2119,7 +2123,11 @@ fn write_plan(
             }),
             _ => job.write_unless_with_content_names(check, |p, b| {
                 note(p, Some(content_digest(b)));
-                write(p, b).map_err(writer_error)
+                let r = match &document_download {
+                    Some(download) if own_path.as_deref() == Some(p) => download(&fileio::file_name(p), b, save_as),
+                    _ => write(p, b),
+                };
+                r.map_err(writer_error)
             }),
         };
         if let Some(error) = name_error {

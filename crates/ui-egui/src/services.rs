@@ -33,6 +33,9 @@ pub type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 /// (the save or export then fails as a refused write does: #1693).
 pub type DownloadFn = Box<dyn FnMut(&str, &[u8]) -> Result<(), String>>;
 
+/// A hosting page's document writer. `save_as` signals a newly adopted destination.
+pub type DocumentDownloadFn = std::sync::Arc<dyn Fn(&str, &[u8], bool) -> Result<(), String> + Send + Sync>;
+
 /// Whether a URL from a document may open in the browser: an `http:`, `https:` or `mailto:` URL
 /// without control characters. The system hands other schemes (`file:`, application schemes) to
 /// other programs.
@@ -93,6 +96,8 @@ pub struct Services {
     pub page_inbox: Option<Inbox>,
     /// Web: trigger a browser download instead of writing a path.
     pub download: Option<DownloadFn>,
+    /// Optional hosted document writer. Other downloads continue through `download`.
+    pub document_download: Option<DocumentDownloadFn>,
     /// Web: saves go to a hosting page that keeps files by name.
     pub host_bridge: bool,
     /// Files that arrived asynchronously to be placed (web: dropped on the canvas).

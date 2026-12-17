@@ -35,7 +35,7 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
 |---|---|---|---|
 | `vectorcraft:ready` | app → host | `version`, `appVersion`, `file: false` | the app runs: send a file now |
 | `vectorcraft:open` | host → app | `name`, `bytes` | open this file |
-| `vectorcraft:save` | app → host | `name`, `bytes`, `saveAs: false` | a file the app would download: store it |
+| `vectorcraft:save` | app → host | `name`, `bytes`, `saveAs` | a file the app would download: store it |
 | `vectorcraft:dirty` | app → host | `dirty` | whether any open document has unsaved changes |
 | `vectorcraft:failed` | app → host | `error` | the app couldn't start or gave up on its graphics, or a message from the host was refused |
 
@@ -70,9 +70,10 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   The app compares names as received by the host. It takes the last path component, removes
   control characters, trims surrounding whitespace, and keeps up to 255 characters. Save As
   and Save a Copy still ask. A PDF's pages never open linked in the web build.
-- **Saving.** Every file the app would otherwise download comes as `vectorcraft:save`: Save,
-  Save As, Save a Copy and exports alike, each under its own name (`logo.vectorcraft`,
-  `logo.png`), with `saveAs: false`; the host tells them apart by name. A save is done once it is
+- **Saving.** Every file the app would otherwise download comes as `vectorcraft:save`, under its
+  own name (`logo.vectorcraft`, `logo.png`). `saveAs` is true for the primary document when Save As
+  or a Save dialog adopts a destination, and false for in-place Save, copies, templates, exports
+  and companion files. A save is done once it is
   posted: VectorCraft sends no `id` and waits for no `saved`, so the document counts as saved
   even if the host later fails to store it. With `?host=parent` the bytes come as a transferred
   `ArrayBuffer`. A page script that turns on `window.vectorcraft.captureDownloads(true)` takes

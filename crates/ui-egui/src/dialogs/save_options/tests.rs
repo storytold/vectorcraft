@@ -462,6 +462,40 @@ fn a_file_the_page_opened_asks_on_save_when_host_save_in_place_is_off_or_cannot_
     }
 }
 
+#[test]
+fn hosted_save_messages_distinguish_adopted_files_from_copies_and_in_place_saves() {
+    let (mut app, downloads, page) = hosted(false);
+    let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent = messages.clone();
+    app.services.document_download = Some(std::sync::Arc::new(move |name, bytes, save_as| {
+        sent.lock().unwrap().push((name.to_string(), save_as, bytes.len()));
+        Ok(())
+    }));
+    host_opens(&mut app, &page, "original.svg", HOSTED_SVG);
+    assert_eq!(app.session.active().unwrap().path, None);
+    save_as(&mut app, "file.save");
+    assert!(messages.lock().unwrap().is_empty(), "the dialog has not been accepted");
+    set(&mut app, "path", json!("first.svg"));
+    ok(&mut app);
+    ok(&mut app);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some("first.svg"));
+    app.run("file.save", json!({})).unwrap();
+    app.run("file.saveAs", json!({"path": "second.svg"})).unwrap();
+    frame(&mut app);
+    ok(&mut app);
+    app.run("file.saveCopy", json!({"path": "copy.svg"})).unwrap();
+    frame(&mut app);
+    ok(&mut app);
+    let sent = messages.lock().unwrap();
+    assert_eq!(
+        sent.iter().map(|(name, flag, _)| (name.as_str(), *flag)).collect::<Vec<_>>(),
+        [("first.svg", true), ("first.svg", false), ("second.svg", true)]
+    );
+    assert!(sent.iter().all(|(_, _, len)| *len > 0));
+    assert!(downloads.borrow().iter().any(|(name, _)| name == "copy.svg"));
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some("second.svg"));
+}
+
 /// With `hostSaveInPlace` on, a second copy of a file the page opened while the first is still
 /// open opens untitled: its Save asks rather than writing over the first document's file. Names
 /// compare as the page receives them, so a folder or surrounding space makes no other name.
@@ -700,6 +734,12 @@ fn an_automatic_host_save_checks_companions_of_other_open_documents() {
 #[test]
 fn automatic_host_saves_share_identical_linked_images() {
     let (mut app, written, page) = hosted(true);
+    let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent = messages.clone();
+    app.services.document_download = Some(std::sync::Arc::new(move |name, _, save_as| {
+        sent.lock().unwrap().push((name.to_string(), save_as));
+        Ok(())
+    }));
     // Reuse the one-pixel PNG from the SVG import tests.
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
         <image width="20" height="20" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="/>
@@ -715,6 +755,7 @@ fn automatic_host_saves_share_identical_linked_images() {
     assert_eq!(second["path"], "second.svg");
     assert_eq!(first["linked"], second["linked"]);
     let linked = first["linked"][0].as_str().unwrap();
+    assert_eq!(*messages.lock().unwrap(), [(String::from("first.svg"), false), (String::from("second.svg"), false)]);
     let written = written.borrow();
     let mut images = written.iter().filter(|(name, _)| name == linked);
     assert_eq!(images.next().unwrap(), images.next().unwrap());
