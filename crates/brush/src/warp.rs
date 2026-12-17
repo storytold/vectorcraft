@@ -424,7 +424,7 @@ fn resolve_tile(n: &Node, doc: &Document, budget: &mut BrushSymbolBudget<'_>, st
             *child = Arc::new(resolve_tile(child, doc, budget, stack)?);
         }
     }
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_ref()).filter(|m| m.linked) {
+    if let Some(mask) = n.extras().mask.as_ref().filter(|m| m.linked) {
         let art = resolve_tile(&mask.art, doc, budget, stack)?;
         map_mask(&mut out, |_| Some(art));
     }
