@@ -1737,9 +1737,8 @@ fn aligned_explicit_transparency_flags_do_not_require_the_listed_anchor() {
     run(&mut s, "transparency.set", json!({"item": 0, "knockout": "on", "aligned": true}));
     assert_eq!(node(&s, other).knockout, vectorcraft_doc::Knockout::On);
 
-    let index = node(&s, child).appearance.items.len();
+    let index = node(&s, group).appearance.items.len();
     run(&mut s, "appearance.addFill", json!({"id": child.0}));
-    run(&mut s, "appearance.addFill", json!({"id": group.0}));
     run(&mut s, "appearance.addFill", json!({"id": group.0}));
     run(&mut s, "transparency.set", json!({"item": index, "knockoutShape": true, "aligned": true}));
     assert!(node(&s, other).knockout_shape);
