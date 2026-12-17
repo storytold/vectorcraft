@@ -1269,3 +1269,111 @@ fn a_3d_rows_reset_mark_stands_off_its_labels_colon() {
         h.cancel();
     }
 }
+
+/// Rotation X, Y and Z keep a typed angle to a thousandth of a degree in every 3D effect's dialog, and OK applies it
+/// as typed.
+#[test]
+fn a_typed_rotation_keeps_its_thousandths_in_every_3d_dialog() {
+    use craft::ui::contract::Role;
+    const ROWS: [(&str, &str); 3] = [("rotationX", "Rotation X"), ("rotationY", "Rotation Y"), ("rotationZ", "Rotation Z")];
+    for effect in [REVOLVE, EXTRUDE, INFLATE, ROTATE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, CLASSIC_ROTATE] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("rotation"));
+        for (key, name) in ROWS {
+            let field = |h: &ThreeD| {
+                let tree = h.fixture.tree();
+                h.fixture
+                    .by_role(Role::SPIN_BUTTON)
+                    .into_iter()
+                    .find(|t| tree.name_of(t.node) == Some(name))
+                    .unwrap_or_else(|| panic!("{effect}: no {name} field"))
+            };
+            let target = field(&h);
+            h.fixture.click(&target);
+            // Tab commits the field and leaves the dialog open (Enter would press OK).
+            h.fixture.key(Key::A, Modifiers::COMMAND).type_text(&crate::tests::regional_text("35.264")).key(Key::Tab, Modifiers::NONE);
+            h.settle();
+            let typed = h.json(key).as_f64();
+            assert!(typed.is_some_and(|v| (v - 35.264).abs() < 1e-9), "{effect} {key}: 35.264 is kept as typed: {typed:?}");
+        }
+        h.ok();
+        let applied = stored(&h, effect);
+        for (key, _) in ROWS {
+            let v = applied[key].as_f64();
+            assert!(v.is_some_and(|v| (v - 35.264).abs() < 1e-9), "{effect} {key}: OK applies 35.264: {v:?}");
+        }
+    }
+}
+
+/// The Up arrow in Rotation X, Y and Z steps by a tenth of a degree in Revolve and by a hundredth in the other 3D
+/// effects, from a typed 35.264° to the next step.
+#[test]
+fn the_up_arrow_steps_a_rotation_by_its_old_step_in_every_3d_dialog() {
+    use craft::ui::contract::Role;
+    const ROWS: [(&str, &str); 3] = [("rotationX", "Rotation X"), ("rotationY", "Rotation Y"), ("rotationZ", "Rotation Z")];
+    for (effect, expected) in [
+        (REVOLVE, 35.3),
+        (EXTRUDE, 35.27),
+        (INFLATE, 35.27),
+        (ROTATE, 35.27),
+        (CLASSIC_EXTRUDE, 35.27),
+        (CLASSIC_REVOLVE, 35.27),
+        (CLASSIC_ROTATE, 35.27),
+    ] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("rotation"));
+        for (key, name) in ROWS {
+            let field = |h: &ThreeD| {
+                let tree = h.fixture.tree();
+                h.fixture
+                    .by_role(Role::SPIN_BUTTON)
+                    .into_iter()
+                    .find(|t| tree.name_of(t.node) == Some(name))
+                    .unwrap_or_else(|| panic!("{effect}: no {name} field"))
+            };
+            let target = field(&h);
+            h.fixture.click(&target);
+            h.fixture.key(Key::A, Modifiers::COMMAND).type_text(&crate::tests::regional_text("35.264")).key(Key::Tab, Modifiers::NONE);
+            h.settle();
+            let target = field(&h);
+            h.fixture.click(&target);
+            h.fixture.key(Key::ArrowUp, Modifiers::NONE);
+            h.settle();
+            let stepped = h.json(key).as_f64();
+            assert!(stepped.is_some_and(|v| (v - expected).abs() < 1e-9), "{effect} {key}: Up moves 35.264 to {expected}: {stepped:?}");
+        }
+        h.cancel();
+    }
+}
+
+/// Choosing an isometric preset applies its exact tilt, atan(1/√2), and opening the dialog again and pressing OK
+/// leaves it unrounded. A document saved with a tilt of 35.26° still shows the preset's name.
+#[test]
+fn isometric_presets_keep_their_exact_tilt_and_their_name() {
+    let tilt = 0.5f64.sqrt().atan().to_degrees();
+    let mut app = app_with(SQUARE);
+    app.run("effect.apply", json!({"effect": EXTRUDE, "item": null, "params": {"rotationX": 45.0, "rotationY": -35.26, "rotationZ": 30.0}})).unwrap();
+    let mut h = opened(app, json!({"effect": EXTRUDE, "index": 0, "item": null}));
+    h.set("__page", json!("rotation"));
+    assert_eq!(h.shown("Presets").as_deref(), Some("Isometric Top"), "35.26° still matches Isometric Top");
+
+    h.press("Presets");
+    // The long popup scrolls. Reach the isometric entries before pointing at one.
+    for _ in 0..ROTATION_PRESETS.len() {
+        if h.fixture.by_label("Isometric Right").is_some() {
+            break;
+        }
+        h.fixture.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    h.press("Isometric Right");
+    h.settle();
+    h.ok();
+    let applied = stored(&h, EXTRUDE);
+    assert_eq!(applied["rotationY"].as_f64().map(|y| (y - tilt).abs() < 1e-12), Some(true), "Isometric Right tilts by atan(1/√2): {applied}");
+
+    reopen(&mut h, json!({"effect": EXTRUDE, "index": 0, "item": null}));
+    h.set("__page", json!("rotation"));
+    assert_eq!(h.shown("Presets").as_deref(), Some("Isometric Right"));
+    h.ok();
+    assert_eq!(stored(&h, EXTRUDE), applied, "an untouched dialog keeps the exact angles");
+}

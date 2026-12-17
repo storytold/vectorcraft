@@ -23,10 +23,12 @@ use craft::ui::fonts::{FaceBytes, FaceState};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacePaint, FacesCx as _};
 use craft::ui::runtime::env::Label;
+use craft::ui::runtime::memory::Remember;
+use craft::ui::runtime::pending::{Job, Pending};
 use craft::ui::style::DataColor;
 use egui::{Color32, Rect, Ui, vec2};
 use serde_json::json;
-use vectorcraft_text::FontDb;
+use vectorcraft_text::{FontDb, FontFace};
 
 use crate::VectorcraftApp;
 use crate::caches::FontsKey;
@@ -426,14 +428,47 @@ pub(crate) fn recently_added_set(app: &mut VectorcraftApp, now: SystemTime) -> A
     families
 }
 
-/// `text` (or [`FALLBACK_SAMPLE`] when the family lacks some of its characters) set in `family`'s
-/// `style`, filling `rect`'s height: black on white paper with `on_white`, else in the interface's text
-/// colour. Its glyphs are centered in `rect` whatever the face's vertical metrics, and clipped to it. Nothing is
-/// painted while the face loads or when it cannot be loaded.
+#[cfg(test)]
+thread_local! {
+    static SAMPLE_DB_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SAMPLE_COVERAGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn sample_db_face(db: &FontDb, family: &str, style: &str) -> Option<Arc<FontFace>> {
+    #[cfg(test)]
+    SAMPLE_DB_LOOKUPS.with(|count| count.set(count.get() + 1));
+    db.face(family, style)
+}
+
+/// Chooses custom sample text using the document face's coverage. The visible row keeps the
+/// result of its job and asks again only when the font database or requested text changes.
+pub(crate) fn covered_sample<'a>(row: &mut impl Remember, family: &str, style: &str, text: Option<&'a str>) -> Option<&'a str> {
+    let text = text.filter(|text| !text.trim().is_empty())?;
+    let db = FontDb::global();
+    let key = (db.generation(), family, style, text);
+    let result = row.pending(key, || {
+        let (family, style, text) = (family.to_owned(), style.to_owned(), text.to_owned());
+        Job::new(move |_, _| Ok::<_, ()>(sample_covers(sample_db_face(db, &family, &style).as_deref(), &text)))
+    });
+    matches!(result, Pending::Ready(true)).then_some(text)
+}
+
+fn sample_covers(face: Option<&FontFace>, text: &str) -> bool {
+    #[cfg(test)]
+    SAMPLE_COVERAGE_CHECKS.with(|count| count.set(count.get() + 1));
+    face.is_some_and(|face| text.chars().filter(|c| !c.is_whitespace()).all(|c| face.covers(c)))
+}
+
+fn sample_face_bytes(face: &FontFace) -> FaceBytes {
+    FaceBytes::new(Arc::from(face.file_data()), face.face_index()).coords(face.variations().iter().copied())
+}
+
+/// A sample of `text` approved by [`covered_sample`], or the generic sample, set in `family`'s
+/// `style`. Its glyphs are centered and clipped to `rect`, on white paper or in the interface's text
+/// colour. Nothing is painted until the face is ready.
 pub(crate) fn paint_family_sample(cx: &ContentPainterCx, rect: Rect, family: &str, style: &str, text: Option<&str>, on_white: bool) {
     let db = FontDb::global();
     let catalog = db.catalog();
-    let loaded = db.face(family, style);
     let state = match catalog.resolve(family, style) {
         Some((face, _)) => cx.document_face(&format!("font-sample/{}/{}", face.family, face.style), || {
             let catalog = Arc::clone(catalog);
@@ -442,18 +477,13 @@ pub(crate) fn paint_family_sample(cx: &ContentPainterCx, rect: Rect, family: &st
                 Some(FaceBytes::new(data.bytes, data.index).coords(face.variations.iter().copied()))
             }
         }),
-        // The catalog finds the installed fonts only: a bundled family is drawn from the database's own face.
-        None => {
-            let Some(face) = loaded.as_ref() else { return };
-            cx.document_face(&format!("font-sample/{}/{}", face.family, face.style), || {
-                let face = Arc::clone(face);
-                move || Some(FaceBytes::new(Arc::from(face.file_data()), face.face_index()).coords(face.variations().iter().copied()))
-            })
-        }
+        None => cx.document_face(&format!("font-sample/fallback/{}/{family}/{style}", db.generation()), || {
+            let (family, style) = (family.to_owned(), style.to_owned());
+            move || sample_db_face(db, &family, &style).as_deref().map(sample_face_bytes)
+        }),
     };
     let FaceState::Ready(font) = state else { return };
-    let covers = |s: &str| !s.trim().is_empty() && loaded.as_ref().is_some_and(|f| s.chars().filter(|c| !c.is_whitespace()).all(|c| f.covers(c)));
-    let text = text.filter(|t| covers(t)).unwrap_or(FALLBACK_SAMPLE);
+    let text = text.unwrap_or(FALLBACK_SAMPLE);
     let area = if on_white {
         let paper = rect.shrink2(vec2(0.0, PAPER_INSET));
         if paper.is_positive() {

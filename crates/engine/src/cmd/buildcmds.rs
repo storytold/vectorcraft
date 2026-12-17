@@ -695,6 +695,7 @@ fn fit_to_edge(row: &mut AppearanceItem, run: Option<(f64, bool, bool, bool)>) {
             d.align_corners = false;
         }
         s.profile = None;
+        s.profile_start = 0.0;
         s.brush = None;
         s.brush_options.clear();
     }
@@ -852,4 +853,22 @@ fn fit_to_old_edge(n: &mut Node, old: &PathData) {
         fit_to_edge(r, run);
     }
     n.appearance = a.into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::{StrokeLayer, WidthProfile};
+
+    #[test]
+    fn partial_edge_clears_profile_and_profile_start() {
+        let mut st = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 6.0);
+        st.profile = Some(WidthProfile::lens());
+        st.profile_start = 0.35;
+        let mut row = AppearanceItem::Stroke(st);
+        fit_to_edge(&mut row, Some((10.0, true, false, false)));
+        let AppearanceItem::Stroke(s) = row else { panic!("expected stroke item") };
+        assert!(s.profile.is_none());
+        assert_eq!(s.profile_start, 0.0);
+    }
 }

@@ -414,7 +414,6 @@ impl Session {
             }
             if stroke { n.appearance.stroke_at(item).map(|s| s.opacity) } else { n.appearance.fill_at(item).map(|f| f.opacity) }
         };
-        let subjects = st.selection.subjects();
         // The command leaves out the art of a graph design in a series, which the graph draws again
         // from the design, and a series group stands for the paths directly in it
         // (graph::paint_targets).
@@ -424,7 +423,7 @@ impl Session {
         // else the topmost one of the painted leaves of the selected objects (a group's
         // contents; for a targeted layer, its editable art, ItemTarget::targets). A row of a
         // graph design's art selected first stands for nothing (item_target_at).
-        let first = subjects.first().filter(editable).and_then(|id| self.appearance_subject(*id));
+        let first = self.first_appearance_subject().filter(|node| !super::graph::is_design_art(&st.doc, node.id));
         let active = item.filter(|i| first.and_then(|n| n.appearance.items.get(*i)).is_some_and(|it| it.is_fill() == !stroke));
         if let Some(index) = active {
             // The objects whose own stacks the command edits (appearance_targets: a selected
@@ -837,12 +836,12 @@ impl DocState {
             };
             return (differ(false), differ(true));
         }
-        // Looking the first object up builds the id cache when there is none.
-        let first =
-            self.selection.subjects().first().and_then(|id| self.doc.node(*id)).map(|node| super::appearance::selected_appearance_owner(self, node));
+        let mut subjects = item.into_iter().flat_map(|_| self.appearance_selection());
+        let first = subjects.next();
         let active = |stroke: bool| first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
         let (active_fill, active_stroke) = (active(false), active(true));
         let targeted = self.selection.target.is_some();
+        let owners: std::collections::HashSet<_> = first.into_iter().chain(subjects).map(|node| node.id).collect();
         let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
         // The faces and edges of the selected Live Paint groups (or of those inside selected groups): selected as well,
         // they count with their group's.
@@ -853,7 +852,10 @@ impl DocState {
             #[cfg(test)]
             tests::note_gathered();
             if !targeted && (active_fill.is_some() || active_stroke.is_some()) {
-                selected.push(n);
+                let owner = super::appearance::selected_appearance_owner(self, n);
+                if owners.contains(&owner.id) {
+                    selected.push(owner);
+                }
             }
             if covered.contains(&n.id) {
                 continue;

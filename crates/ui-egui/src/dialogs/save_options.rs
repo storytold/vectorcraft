@@ -669,6 +669,13 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         .filter(|o| fileio::file_reads(f, legacy, o.name))
         .filter_map(|o| d.get(o.name).filter(|v| !v.is_null() && v.as_str() != Some("")).map(|v| (o.name.to_string(), typed(o, v.clone()))))
         .collect();
+    // The native Preview checkbox shares its key with the dialogs' live-preview switch, which
+    // `form::json_of` leaves out.
+    if fileio::file_reads(f, legacy, "preview")
+        && let Some(preview) = flag(fields, "preview")
+    {
+        options.insert("preview".into(), json!(preview));
+    }
     if uncompressed(fields) {
         // Use Compression shows off there, whatever it held before.
         options.remove("compress");

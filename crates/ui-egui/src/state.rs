@@ -892,6 +892,9 @@ pub struct UiState {
     /// with the UI preferences under its old key; the rest lasts the session.
     #[serde(rename = "action_button_mode", default, with = "crate::panels::actions::prefs::button_mode")]
     pub actions_panel: craft::automation::ui::actions::ActionsPanelState,
+    /// Inclusion flags saved while an Alt sweep is held in the Actions panel.
+    #[serde(skip)]
+    pub(crate) action_include_preview: Option<crate::panels::actions::IncludePreview>,
     /// The Script Console's selected entries. Not saved.
     #[serde(skip)]
     pub script_console_selection: Selection<u64>,
@@ -1740,6 +1743,7 @@ impl Default for UiState {
             actions: crate::panels::actions::default_list(),
             action_set: None,
             actions_panel: Default::default(),
+            action_include_preview: None,
             script_console_selection: Selection::default(),
             recording: None,
             recording_id: 0,
