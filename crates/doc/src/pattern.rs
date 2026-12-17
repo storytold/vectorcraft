@@ -1157,6 +1157,11 @@ impl RepeatSpec {
         match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
                 let mut clip = (**b).clone();
+                // Clip with the raw path and fill rule that placed the copies: a compound's members
+                // would keep their own appearances, live effects included, inside the clip.
+                if let (NodeKind::Compound { .. }, Some((path, rule, _))) = (&clip.kind, crate::blend::node_path(b)) {
+                    clip.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+                }
                 zero_ids(&mut clip);
                 clip.appearance = crate::Appearance::basic(Paint::None, Paint::None, 0.0).into();
                 if let NodeKind::Path { clipping, .. } = &mut clip.kind {
@@ -1795,6 +1800,23 @@ mod tests {
             g.clipped = clipped;
         }
         r
+    }
+
+    #[test]
+    fn an_expanded_compound_boundary_clips_with_its_raw_path() {
+        let mut r = repeater(true);
+        let member = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut boundary = Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(member)], rule: craft_geom::FillRule::EvenOdd });
+        boundary.name = Some("Edge".into());
+        let (raw, _, _) = crate::blend::node_path(&boundary).unwrap();
+        *r.source.last_mut().unwrap() = Arc::new(boundary);
+        let out = r.expand(None);
+        let NodeKind::Group { children, clip: true } = &out[0].kind else { panic!("a clip group") };
+        let NodeKind::Path { path, rule, clipping, .. } = &children[0].kind else { panic!("the clip is one path, not {:?}", children[0].kind) };
+        assert!(*clipping);
+        assert_eq!((path, *rule), (&raw, craft_geom::FillRule::EvenOdd));
+        assert_eq!(children[0].name.as_deref(), Some("Edge"));
+        assert_eq!(children[0].id, NodeId(0));
     }
 
     #[test]

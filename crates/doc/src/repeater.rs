@@ -588,7 +588,8 @@ fn cells_indexed(
                 (fitted, -half + fitted / 2.0, 0, n - 1)
             }
         } else {
-            let k = ((half / step).ceil() + (extent / 2.0 / step).ceil() + (shift.abs() / 100.0).ceil()).min(1e6) as i64;
+            // Keep indices exact as offsets; component intersections and the work budget limit the traversal.
+            let k = ((half / step).ceil() + (extent / 2.0 / step).ceil() + (shift.abs() / 100.0).ceil()).min((1_u64 << 53) as f64) as i64;
             (step, 0.0, -k, k)
         }
     };
@@ -617,6 +618,13 @@ fn cells_indexed(
         index
             .components
             .iter()
+            // Unclipped cells need their center inside, so skip a component that holds no
+            // center along the inner axis before charging its rows.
+            .filter(|r| {
+                let (lo, hi) = if grid.vertical_first { (r.y0, r.y1) } else { (r.x0, r.x1) };
+                let (center, half) = (lo / 2.0 + hi / 2.0, (hi - lo) / 2.0);
+                grid.clipped || [interval(inner, b0 - center, bs, half), interval(inner, b0 + bd - center, bs, half)].iter().any(|(a, b)| a <= b)
+            })
             .flat_map(|r| {
                 let (lo, hi, pad) = if grid.vertical_first { (r.x0, r.x1, hw) } else { (r.y0, r.y1, hh) };
                 let center = lo / 2.0 + hi / 2.0;
@@ -1370,6 +1378,24 @@ mod tests {
             assert_eq!(v.len(), 200);
             assert!(centers(&v, src).iter().any(|p| p.x > 1990.0));
         }
+        // Components further from the center than a million steps keep their cells too.
+        let mut far = square(Rect::new(-1_500_005.0, 0.0, -1_499_995.0, 10.0));
+        far.extend(square(Rect::new(1_499_995.0, 0.0, 1_500_005.0, 10.0)));
+        for vertical_first in [false, true] {
+            let g = RepeaterGrid { clipped: false, vertical_first, ..grid(1.0, 0.0) };
+            let v = repeater_transforms(&g, src, &far, FillRule::NonZero);
+            assert_eq!(v.len(), 200);
+            let centers = centers(&v, src);
+            assert!(centers.iter().any(|p| p.x < -1_499_000.0) && centers.iter().any(|p| p.x > 1_499_000.0));
+        }
+        // Long strips between two columns hold no cell center and do not use up the work limit.
+        let mut strips = square(Rect::new(0.0, 0.0, 10.0, 10.0));
+        strips.extend(square(Rect::new(5.2, -3_000_000.0, 5.8, -1_500_000.0)));
+        strips.extend(square(Rect::new(5.2, 1_500_000.0, 5.8, 3_000_000.0)));
+        let g = RepeaterGrid { clipped: false, ..grid(1.0, 0.0) };
+        let v = repeater_transforms(&g, src, &strips, FillRule::NonZero);
+        assert!(!v.is_empty());
+        assert!(centers(&v, src).iter().all(|p| (0.0..=10.0).contains(&p.y)));
     }
 
     #[test]
