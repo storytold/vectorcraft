@@ -13892,8 +13892,8 @@ first; no spaces), stored back as the object name.
 `typeSizeIncrement`, `baselineShiftIncrement`) with `measure: "general"|"type"`; they are kept in points and also take
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
-`renderThreads` is -1 for automatic (one worker thread fewer than the cores VectorCraft may use, at most 8, or the count
-`VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
+`renderThreads` is -1 for automatic (one worker thread for each processor thread VectorCraft may use, at most 64 and
+none when it may use only one, or the count `VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
 shows -1 as Performance › Automatic Render Threads, a box over the field. Preferences reads the automatic count when
 the dialog opens and again when you clear the box to set a manual count. Clearing the box and checking it again before
 OK or Apply leaves Render Threads as it was, including any count set by a command while the dialog was open, unless you
