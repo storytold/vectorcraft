@@ -8708,8 +8708,11 @@ and `itemFallback: true`. An effect the dialog found itself (no `index`) is edit
 `aligned: true` too. Only a row named by `item` adds `itemFallback: true`, and only when the caller did not give
 `aligned: true`; the objects' own effects (`item` null) never take it. Warp Options that found its Warp itself (no
 `index`), unless `aligned` is true or `item` is omitted and a row is active, sends the index without `aligned` and names
-only the targets that have a Warp there, so that Warps of different styles are edited together. Opened with `index`, it
-sends what its caller asked for. For captured rows, the
+only the targets that have a Warp there, so that Warps of different styles are edited together. A dialog opened with
+`index`, Warp Options and the 3D dialogs included, adds none of `aligned`, `itemFallback` and that filter: it sends
+that index with named targets and the `item` and `aligned` its caller gave. When `item` is omitted and a row is active,
+it sends the captured row edit above instead (`aligned: true` and `itemFallback: true`), whatever `aligned` its caller
+gave. For captured rows, the
 matching effect can also be the effect with the same ID
 at the original index if that position fits between exact matches. With `aligned: true`, `effect.lightingPreset`
 returns an error without changing any target if any target lacks a matching 3D effect. Other aligned row edits outside

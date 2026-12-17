@@ -258,8 +258,11 @@ and, without `index`, the applied effect's dialog edits the effect found and its
 `effect.setParams` with `aligned: true` does, and not another effect at the same place in their lists. Warp Options
 without `index`, unless `aligned` is true or `item` is omitted and a row is active, keeps the index of the Warp found
 instead and names only the objects that have a Warp there, of whatever style: Warps of different styles are edited
-together, and an object with another effect there is left out. A dialog opened with `index` sends what its caller
-asked for.
+together, and an object with another effect there is left out. A dialog opened with `index`, Warp Options and the 3D
+dialogs included, adds neither the match nor that filter: it sends that index with the `item` and `aligned` its
+caller gave. When `item` is omitted and a row is active, it edits the effect in that row instead, and its match in
+each other object's equal row, else in its row at the same index (`aligned: true` and `itemFallback: true`), whatever
+`aligned` its caller gave.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders
 for `scaleH`, `scaleV` (%) and `moveH`, `moveV` (pt), an angle dial for `rotate`, then `copies`, `reflectX`,
 `reflectY`, `reference` (0–8, the 9-point grid) and `random` (each object varies its own way, the same on every redraw).
