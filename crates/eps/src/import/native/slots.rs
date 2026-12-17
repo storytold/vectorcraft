@@ -1089,6 +1089,36 @@ mod tests {
         assert!(matches!(&past, Err(e) if e.contains("opacity masks")), "{past:?}");
     }
 
+    /// A copy of mask art that is one gradient mesh costs its points, which each copy holds anew: a
+    /// budget of a few meshes' points runs out after about that many copies, however few objects
+    /// the art has.
+    #[test]
+    fn copies_of_mesh_mask_art_count_its_points() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mesh =
+            vectorcraft_doc::GradientMesh::from_surface(31, 31, &|u, v| Point::new(u * 100.0, v * 100.0), &|_, _| vectorcraft_color::Color::WHITE);
+        let points = mesh.points.len();
+        let mask = vectorcraft_doc::OpacityMask::new(Node::new(doc.alloc_id(), NodeKind::Mesh(mesh)), true);
+        // A part with a mask of its own and ten plain parts, with room for three meshes' points.
+        let own = vectorcraft_doc::OpacityMask::new(Node::group(doc.alloc_id(), vec![]), false);
+        let mut parts: Vec<Arc<Node>> = (0..11)
+            .map(|i| {
+                let t = vectorcraft_doc::TextObject::point(Point::new(f64::from(i) * 8.0, 50.0), "SCHOOL", Default::default());
+                let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+                if i == 0 {
+                    n.extras_mut().mask = Some(Box::new(own.clone()));
+                }
+                Arc::new(n)
+            })
+            .collect();
+        let mut budget = MaskCopies::new(3 * points);
+        let done = mask_plain_parts(&mut doc, &mut parts, Some(&mask), &mut budget);
+        assert!(points > 500 && done.is_err(), "{done:?}");
+        // The first copy is free; the next ones take a mesh's points each, so fewer than three fit.
+        let masked = parts[1..].iter().filter(|p| p.extras().mask.is_some()).count();
+        assert!((2..=3).contains(&masked), "{masked} plain parts masked");
+    }
+
     /// The slots in a group count toward the same budget for their masks' copies as those beside
     /// it: past it, filling them is an error.
     #[test]

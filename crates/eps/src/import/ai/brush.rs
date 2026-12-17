@@ -510,16 +510,33 @@ pub(super) fn finish_brushes(drafts: Vec<BrushDraft>, art: &HashMap<String, Node
     finish_brushes_within(drafts, art, order, MAX_BRUSH_ART_NODES)
 }
 
-/// What copying `art` costs: its nodes, the art of their opacity masks, and the anchors of their paths.
+/// What copying `art` costs: its nodes, the art of their opacity masks, and what each node holds that
+/// a copy holds anew ([`held`]).
 pub(crate) fn art_weight(art: &Node) -> usize {
     let mut weight = 0usize;
     art.walk(&mut |n| {
-        weight = weight.saturating_add(1 + n.path_data().map_or(0, |p| p.anchor_count()));
+        weight = weight.saturating_add(1 + held(n));
         if let Some(m) = &n.extras().mask {
             weight = weight.saturating_add(art_weight(&m.art));
         }
     });
     weight
+}
+
+/// What `n` holds that a copy of it holds anew rather than shares: its path's anchors, a gradient
+/// mesh's points, an envelope's grid points and their handles or its outline's anchors, and type's
+/// runs and the bytes of their text. An image's pixels are shared, and cost nothing here.
+fn held(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Mesh(m) => m.points.len(),
+        NodeKind::Envelope { kind, .. } => match kind.as_ref() {
+            vectorcraft_doc::EnvelopeKind::Mesh { points, handles, .. } => points.len().saturating_add(handles.len()),
+            vectorcraft_doc::EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+            _ => 0,
+        },
+        NodeKind::Text(t) => t.runs.iter().fold(t.runs.len(), |w, r| w.saturating_add(r.text.len())),
+        _ => n.path_data().map_or(0, |p| p.anchor_count()),
+    }
 }
 
 /// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art.
