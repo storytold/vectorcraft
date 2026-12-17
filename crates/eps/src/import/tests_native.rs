@@ -6320,6 +6320,85 @@ fn a_hidden_text_object_that_cant_be_made_takes_the_pages_hidden_type() {
     }
 }
 
+/// A text object with the grey opacity mask over the page whose type the text document can't make
+/// (the file's editing data), and a page that draws its type as three parts, the first with the same
+/// grey mask of its own.
+fn masked_text_object_and_page() -> (String, Document) {
+    let doc = last_frame_unread(&text_document(&[("Hi\rthere\rnow\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]));
+    let grey = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_0.5 g\n%_-10 -10 m\n%_-10 110 L\n%_110 110 L\n%_110 -10 L\n%_f\n%_X+\n\
+                %_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n";
+    let art = native_with_text(&layer("Art", true, &format!("{}{grey}", text_object(0))), &doc);
+    // The page draws the story's three lines as three parts, the first with the same grey mask of its
+    // own.
+    let mut page = Document::new(100.0, 100.0);
+    let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
+    let first = page.layers[0].id;
+    for (i, (s, y)) in [("Hi", 38.5), ("there", 53.0), ("now", 67.5)].into_iter().enumerate() {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(58.5, y), s, style.clone());
+        let mut n = Node::new(page.alloc_id(), NodeKind::Text(Box::new(t)));
+        if i == 0 {
+            let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(
+                vectorcraft_color::Color::rgb(0.5, 0.5, 0.5),
+            )));
+            let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(-10.0, -10.0, 110.0, 110.0));
+            let mask_art = Node::path(page.alloc_id(), rect, vectorcraft_doc::Appearance { items: vec![fill], ..Default::default() });
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+        }
+        page.insert(Some(first), i, n).unwrap();
+    }
+    (art, page)
+}
+
+/// A text object with an opacity mask whose type the text document can't make takes the page's
+/// parts of it, and each part is masked once, as drawn: a part the page draws with a mask of its
+/// own keeps that one (the text object's on it too would mask it twice), and a plain part beside it
+/// takes the text object's (each with mask art of its own ids). The mask is a 50% grey over the
+/// page, so a part masked once shows at about half its ink and one masked twice at about a quarter.
+#[test]
+fn a_masked_text_object_masks_each_of_its_page_parts_once() {
+    let (art, page) = masked_text_object_and_page();
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{w:?}");
+    let mut parts = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            parts.push((t.plain_text(), n.visual_bounds(), n.extras().mask.as_ref().map(|m| m.art.id)));
+        }
+    });
+    assert_eq!(parts.iter().map(|(s, ..)| s.as_str()).collect::<Vec<_>>(), ["Hi", "there", "now"], "{w:?}");
+    // The two plain parts' copies of the text object's mask don't share their art's id.
+    assert!(matches!(parts.as_slice(), [_, (.., Some(a)), (.., Some(b))] if a != b), "{parts:?}");
+    // The ink of each part, drawn as imported and with no mask anywhere.
+    let mut plain = d.clone();
+    for l in &mut plain.layers {
+        fn unmask(n: &mut std::sync::Arc<Node>) {
+            let n = std::sync::Arc::make_mut(n);
+            n.extras_mut().mask = None;
+            n.children_mut().into_iter().flatten().for_each(unmask);
+        }
+        unmask(l);
+    }
+    let ink = |doc: &Document, r: craft_geom::Rect| -> f64 {
+        let px = vectorcraft_render::Renderer::new().render_region(doc, r, 4.0, true);
+        px.pixels.chunks(4).map(|p| f64::from(255 - p[1])).sum()
+    };
+    for (s, bounds, _) in &parts {
+        let r = bounds.expect("a part draws").inflate(1.0, 1.0);
+        let share = ink(&d, r) / ink(&plain, r).max(1.0);
+        assert!((0.35..0.7).contains(&share), "{s}: {share} of its ink");
+    }
+}
+
+/// Past the budget for copies of text objects' masks, the layers aren't used: the file comes in as
+/// its PDF part, with the note that says why.
+#[test]
+fn masked_type_past_the_budget_for_mask_copies_comes_from_the_pdf_part() {
+    let (art, page) = masked_text_object_and_page();
+    let (_, w, read) = super::native::with_mask_copies(0, || crate::layered_ai(&private(&art), page, vec![], false, false, 1.0)).unwrap();
+    assert!(!read, "{w:?}");
+    assert!(w.iter().any(|n| n.contains("layers weren't read") && n.contains("opacity masks") && crate::is_loss(n)), "{w:?}");
+}
+
 /// A small label the page draws where no text object of the layers has type differs too little to
 /// send the file to its page: the import says it is left out. Type the page draws of a hidden
 /// text object isn't counted.
