@@ -546,3 +546,24 @@ fn halftone_edits_of_stored_cmyk_with_every_ink_hidden_show_the_inks_left_out() 
         assert_eq!(inks.map(|i| i.visible), want, "{edit}");
     }
 }
+
+/// `effect.setParams` with `params: {}` and a `visible` across several effects keeps the stored inks
+/// of an effect whose visibility it leaves as it was, while it shows another one.
+#[test]
+fn halftone_visibility_edit_of_several_effects_keeps_inks_of_an_effect_it_leaves_as_it_was() {
+    let hidden = json!({"mode": "cmyk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    let mut s = session();
+    let shown = red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+    let off = red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+    {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(shown).unwrap().appearance.effects[0].params = hidden.clone();
+        doc.node_mut(off).unwrap().appearance.effects[0].visible = false;
+    }
+    s.execute("select.set", &json!({"ids": [shown.0, off.0]})).unwrap();
+    s.execute("effect.setParams", &json!({"index": 0, "visible": true, "params": {}})).unwrap();
+    assert!(node(&s, off).appearance.effects[0].visible, "the hidden effect is shown");
+    assert_eq!(node(&s, shown).appearance.effects[0].params, hidden, "the stored inks of the effect already shown changed");
+}

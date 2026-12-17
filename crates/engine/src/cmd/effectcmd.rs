@@ -1126,7 +1126,10 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
                 e.params = effects::three_d_params_as(&e.id, &e.params, to);
                 e.id = to.to_string();
             }
-            let shows_all = e.id == vectorcraft_render::effects::addons::halftone::HALFTONE && halftone_hides_every_cmyk_ink(&e.params);
+            // `params: {}` with the effect's own visibility leaves this effect as it is, even when
+            // another target's visibility changes.
+            let unchanged = params.as_object().is_some_and(serde_json::Map::is_empty) && visible.is_none_or(|v| v == e.visible);
+            let shows_all = !unchanged && e.id == vectorcraft_render::effects::addons::halftone::HALFTONE && halftone_hides_every_cmyk_ink(&e.params);
             if let (Value::Object(new), cur) = (effects::upgrade_params(&e.id, &params), &mut e.params) {
                 if !cur.is_object() {
                     *cur = effects::merged_params(&e.id, &Value::Null);
