@@ -816,6 +816,47 @@ fn a_set_renamed_while_it_records_is_measured_again() {
     assert!(files::read_set(&set_file(&app, 0), "Test").is_ok());
 }
 
+/// Escape on an Alt press of an action's include cell puts its exclusions back, and the next
+/// recorded command measures the set's file with them: a step that fit only while the press
+/// included every step does not run.
+#[test]
+fn a_canceled_alt_include_is_measured_again_while_recording() {
+    use egui::{Key, Modifiers};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut app, x) = app_with_three_moves();
+    let moved = recorded_move(&mut app);
+    let added = files::step_bytes("object.move", &moved);
+    edit_set(&mut app, 0, |actions| actions[0].disabled = BTreeSet::from([0, 1, 2]));
+    pad_set_to(&mut app, 0, 2 * added - 1);
+    let into = set_actions(&app, 0).len() - 1;
+    app.run(START_RECORDING, json!({"set": 0, "action": into})).unwrap();
+
+    let app = Rc::new(RefCell::new(app));
+    let drawn = Rc::clone(&app);
+    let mut fixture = craft::ui::testing::Fixture::new(move |ui| show(&mut drawn.borrow_mut(), ui));
+    fixture.room(egui::vec2(520.0, 520.0));
+    app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
+    fixture.settle();
+    let cell =
+        |row: &str| fixture.by_label(&format!("Include in playback: {row}")).unwrap_or_else(|| panic!("missing include cell for {row}")).center();
+    let (from, to) = (cell("Three Moves"), cell("Pad"));
+
+    fixture.hold(Modifiers::ALT).drag_hold_at(from, to - from);
+    assert!(set_actions(&app.borrow(), 0)[0].disabled.is_empty(), "the Alt press includes every step of the action");
+    app.borrow_mut().run("object.move", moved.clone()).unwrap();
+    fixture.key(Key::Escape, Modifiers::ALT).idle(2);
+    fixture.release_at(to);
+    assert_eq!(set_actions(&app.borrow(), 0)[0].disabled, BTreeSet::from([0, 1, 2]), "Escape puts the exclusions back");
+
+    let mut app = app.borrow_mut();
+    assert_eq!(app.run("object.move", moved).unwrap_err(), "the action set would be larger than 8 MiB");
+    assert_eq!(x(&app), 1.0, "only the first move ran");
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(set_file(&app, 0).len() <= files::MAX_SET_FILE);
+}
+
 /// Steps recorded into an action are included in playback, also when the action holds an
 /// exclusion past its last step, as saved preferences can; the set's file stays within 8 MiB.
 #[test]

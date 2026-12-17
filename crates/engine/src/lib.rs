@@ -215,6 +215,9 @@ pub struct Session {
     pub draw_mode: DrawMode,
     /// The path new art is drawn inside (Draw Inside).
     pub draw_inside: Option<NodeId>,
+    /// How many times `view.drawMode` picked a drawing mode. A document left in Draw Inside gets
+    /// it back when it is current again only while this is unchanged ([`DocState::draw_inside_left`]).
+    pub(crate) draw_mode_picks: u64,
     untitled_counter: u32,
     /// Session-level state of the menu commands (saved selections, guide lock).
     pub(crate) menu: cmd::menucmds::MenuState,

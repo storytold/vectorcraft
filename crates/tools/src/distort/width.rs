@@ -33,15 +33,18 @@
 //! edit. Its width points selected before it took the brush show no handles, and Delete,
 //! Backspace and Escape do what they do with no width points selected.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Point, Vec2};
+use craft_geom::hit::fill_contains;
+use craft_geom::kurbo::{Line, ParamCurve, ParamCurveArclen, ParamCurveNearest, PathSeg, Shape};
+use craft_geom::{BezPath, FillRule, Point, Rect, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
-use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer, normalize_profile_start};
 
-use super::pathutil::{eval_fraction, left_normal, nearest_fraction};
+use super::pathutil::{eval_fraction, eval_fraction_side, fraction_at, left_normal, nearest_fraction, seg_lengths, tangent};
 use super::{BLUE, diamond};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -118,6 +121,13 @@ struct Drag {
     left: f64,
     right: f64,
     t: f64,
+    /// Unwrapped cumulative displacement (`t` - `spot.t`) for `Mode::Move` on closed paths, so
+    /// grouped moves crossing `profile_start` (or the seam) do not jump by `+-1.0`.
+    move_dt: f64,
+    /// Last raw subpath fraction `0..1` and point along `sp`, so opposite-edge jumps do not
+    /// masquerade as seam crossings even after clamping `spot.p`.
+    path_t: f64,
+    path_p: Point,
     group: Option<Group>,
     /// The other width points of the subpath when the drag began, which a slid point snaps onto.
     others: Vec<WPoint>,
@@ -136,7 +146,7 @@ impl Drag {
     /// The planned group profile, shared by the preview and release selection.
     fn group_points(&self) -> Option<Vec<(f64, f64, f64)>> {
         let g = self.group.as_ref()?;
-        let (dt, dl, dr) = (self.t - self.spot.t, (self.left - self.spot.left) / g.half, (self.right - self.spot.right) / g.half);
+        let (dt, dl, dr) = (self.move_dt, (self.left - self.spot.left) / g.half, (self.right - self.spot.right) / g.half);
         let mut pts: Vec<(f64, f64, f64)> = g
             .points
             .iter()
@@ -164,10 +174,501 @@ impl Drag {
     }
 }
 
+/// The draggable starting-point indicator of a closed stroked path's width profile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StartHandle {
+    owner: NodeId,
+    id: NodeId,
+    sub: usize,
+    /// Current starting fraction `0..1` along the closed subpath.
+    start: f64,
+    /// Point on the subpath at `start`.
+    p: Point,
+    /// Unit tangent pointing along the subpath direction at `start`.
+    tan: Vec2,
+    /// Left normal at `start`.
+    n: Vec2,
+    /// Left side half-width (points) at profile `t = 0.0`.
+    left: f64,
+}
+
+impl StartHandle {
+    /// Triangle tip, placed just outside the left stroke edge pointing at `self.p`.
+    fn tip(&self, cx: &ToolContext) -> Point {
+        self.p + self.n * (self.left + cx.tol(7.0))
+    }
+
+    /// Visual centre of the elongated triangle, used for hit testing.
+    fn center(&self, cx: &ToolContext) -> Point {
+        self.tip(cx) + self.n * cx.tol(6.5)
+    }
+
+    /// Triangle vertices `[tip, base_back, base_front]`, placed just outside the left stroke edge
+    /// pointing at `self.p`.
+    fn triangle(&self, cx: &ToolContext) -> [Point; 3] {
+        let tip = self.tip(cx);
+        let base = tip + self.n * cx.tol(13.0);
+        let half_w = cx.tol(4.0);
+        [tip, base - self.tan * half_w, base + self.tan * half_w]
+    }
+
+    /// Push the elongated starting-point triangle (and, while hovered/dragged, a dashed guide to
+    /// `self.p` and two opposite arrows along the path).
+    fn push_overlays(&self, cx: &ToolContext, hovered: bool, dragging: bool, out: &mut Vec<Overlay>) {
+        let [tip, b1, b2] = self.triangle(cx);
+        let fill = if hovered || dragging { [BLUE[0], BLUE[1], BLUE[2], 235] } else { [255, 255, 255, 235] };
+        out.push(Overlay::Highlight { quad: [tip, b1, b2, b2], color: fill });
+        let mut tri = BezPath::new();
+        tri.move_to(tip);
+        tri.line_to(b1);
+        tri.line_to(b2);
+        tri.close_path();
+        out.push(Overlay::Path { path: tri, color: BLUE, width: if hovered || dragging { 1.8 } else { 1.0 }, dashed: false });
+        if hovered || dragging {
+            out.push(Overlay::Line { a: self.p, b: tip, color: BLUE, dashed: true });
+            let mid = tip + self.n * cx.tol(8.5);
+            for dir in [-1.0_f64, 1.0_f64] {
+                let u = self.tan * dir;
+                let a = mid + u * cx.tol(6.5);
+                let b = mid + u * cx.tol(15.5);
+                out.push(Overlay::Line { a, b, color: BLUE, dashed: false });
+                let mut head = BezPath::new();
+                head.move_to(b - u * cx.tol(3.5) + self.n * cx.tol(3.0));
+                head.line_to(b);
+                head.line_to(b - u * cx.tol(3.5) - self.n * cx.tol(3.0));
+                out.push(Overlay::Path { path: head, color: BLUE, width: 1.6, dashed: false });
+            }
+            if !dragging {
+                out.push(Overlay::HoverText { center: self.center(cx), radius: cx.tol(10.0), text: "Drag to move width profile start point" });
+            }
+        }
+    }
+}
+
+fn unit_vec(v: Vec2) -> Vec2 {
+    let len = v.hypot();
+    if len > 1e-12 && len.is_finite() { v / len } else { Vec2::new(1.0, 0.0) }
+}
+
+fn nearest_fraction_continued(
+    sp: &SubPath,
+    target: Point,
+    prior_start: f64,
+    prior_p: Point,
+    branch_tol: f64,
+) -> Option<(usize, f64, Point, Vec2, f64)> {
+    let global = nearest_fraction(&craft_geom::PathData::single(sp.clone()), target)?;
+    let lens = seg_lengths(sp);
+    let total: f64 = lens.iter().sum();
+    if total <= 1e-12 {
+        return Some(global);
+    }
+    let arc_dist = |a: f64, b: f64| {
+        let d = (a - b).abs();
+        (if sp.closed { d.min(1.0 - d) } else { d }) * total
+    };
+    let step = prior_p.distance(target);
+    let max_arc = (step * 2.0 + branch_tol).min(0.25 * total);
+    if arc_dist(prior_start, global.1) <= max_arc {
+        return Some(global);
+    }
+    let center = prior_start.rem_euclid(1.0) * total;
+    let mut best: Option<(f64, Point, Vec2, f64)> = None;
+    let mut walked = 0.0;
+    for (i, &len) in lens.iter().enumerate() {
+        if len <= 1e-12 {
+            continue;
+        }
+        let seg_start = walked;
+        let seg_end = walked + len;
+        walked = seg_end;
+        let seg = sp.segment(i);
+        let closed_shifts = [-total, 0.0, total];
+        let open_shifts = [0.0];
+        let shifts: &[f64] = if sp.closed { &closed_shifts } else { &open_shifts };
+        for &shift in shifts {
+            let win_lo = center - max_arc + shift;
+            let win_hi = center + max_arc + shift;
+            let lo = seg_start.max(win_lo);
+            let hi = seg_end.min(win_hi);
+            if hi <= lo + 1e-12 {
+                continue;
+            }
+            let t0 = seg.inv_arclen((lo - seg_start).clamp(0.0, len), 1e-4);
+            let t1 = seg.inv_arclen((hi - seg_start).clamp(0.0, len), 1e-4);
+            if t1 <= t0 + 1e-12 {
+                continue;
+            }
+            let sub = seg.subsegment(t0..t1);
+            let nr = sub.nearest(target, 1e-9);
+            let seg_t = (t0 + (t1 - t0) * nr.t).clamp(0.0, 1.0);
+            let q = seg.eval(seg_t);
+            let d = q.distance(target);
+            if d <= branch_tol && best.is_none_or(|b| d < b.3) {
+                let t = fraction_at(sp, i, seg_t);
+                best = Some((t, q, tangent(&seg, seg_t), d));
+            }
+        }
+    }
+    if let Some((t, q, tan, d)) = best {
+        return Some((0, t, q, tan, d));
+    }
+    Some(global)
+}
+
+fn endpoint_side(closed: bool, t: f64) -> Option<bool> {
+    if !closed {
+        None
+    } else if t <= 1e-9 {
+        Some(false)
+    } else if t >= 1.0 - 1e-9 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn seg_index_at_fraction(lens: &[f64], total: f64, frac: f64) -> usize {
+    let mut target = frac.rem_euclid(1.0) * total;
+    for (i, &len) in lens.iter().enumerate() {
+        if target <= len || i + 1 == lens.len() {
+            return i;
+        }
+        target -= len;
+    }
+    0
+}
+
+/// True only when a `> 0.5` fraction step moves across the closed path's `0`/`1` seam (adjacent
+/// opening/closing segments whose wrapped arc matches the chord distance) rather than jumping
+/// straight across a thin shape to a nonadjacent opposite edge.
+fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bool {
+    let lens = seg_lengths(sp);
+    let total: f64 = lens.iter().sum();
+    if total <= 1e-12 || lens.is_empty() {
+        return false;
+    }
+    let seg_n = lens.len();
+    let mut edge_of = vec![0usize; seg_n];
+    let mut last_live: Option<usize> = None;
+    let mut cur_edge = 0usize;
+    for k in 0..seg_n {
+        if lens[k] <= 1e-12 {
+            edge_of[k] = cur_edge;
+            continue;
+        }
+        if let Some(prev) = last_live {
+            let prev_tan = unit_vec(tangent(&sp.segment(prev), 1.0));
+            let next_tan = unit_vec(tangent(&sp.segment(k), 0.0));
+            if prev_tan.dot(next_tan) < 1.0 - 1e-4 {
+                cur_edge += 1;
+            }
+        }
+        edge_of[k] = cur_edge;
+        last_live = Some(k);
+    }
+    let (s0, s1) = (seg_index_at_fraction(&lens, total, prev_t), seg_index_at_fraction(&lens, total, next_t));
+    let (e0, e1) = (edge_of[s0], edge_of[s1]);
+    let edge_sum = |range: std::ops::Range<usize>| range.filter(|&k| edge_of[k] != e0 && edge_of[k] != e1).map(|k| lens[k]).sum::<f64>();
+    let between_len: f64 = if s0 == s1 || e0 == e1 || (s0 == 0 && s1 + 1 == seg_n) || (s1 == 0 && s0 + 1 == seg_n) {
+        0.0
+    } else if prev_t > next_t {
+        edge_sum(s0 + 1..seg_n) + edge_sum(0..s1)
+    } else {
+        edge_sum(0..s0) + edge_sum(s1 + 1..seg_n)
+    };
+    let adjacent = seg_n <= 2 || between_len <= 0.5 * chord + 1e-6;
+    let wrap_arc = (1.0 - (next_t - prev_t).abs()) * total;
+    adjacent && wrap_arc <= 4.5 * chord + 1e-6
+}
+
+fn point_to_seg_dist(p: Point, a: Point, b: Point) -> f64 {
+    let ab = b - a;
+    let len2 = ab.hypot2();
+    if len2 <= 1e-12 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn point_to_tri_dist(p: Point, [a, b, c]: [Point; 3]) -> f64 {
+    let cross = |o: Point, u: Point, v: Point| (u - o).cross(v - o);
+    let (c0, c1, c2) = (cross(a, b, p), cross(b, c, p), cross(c, a, p));
+    let inside = (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0);
+    if inside {
+        return 0.0;
+    }
+    point_to_seg_dist(p, a, b).min(point_to_seg_dist(p, b, c)).min(point_to_seg_dist(p, c, a))
+}
+
+fn snap_start_fraction(sp: &SubPath, t: f64) -> f64 {
+    let circ = |a: f64, b: f64| {
+        let d = (a - b).abs();
+        d.min(1.0 - d)
+    };
+    let lens = seg_lengths(sp);
+    let total: f64 = lens.iter().sum();
+    let mut best = 0.0;
+    let mut best_d = circ(t, 0.0);
+    let mut consider = |c: f64| {
+        let d = circ(t, c);
+        if d < best_d {
+            best = c;
+            best_d = d;
+        }
+    };
+    if total > 1e-12 {
+        let mut acc = 0.0;
+        for len in &lens {
+            consider((acc / total).clamp(0.0, 1.0));
+            acc += len;
+        }
+    }
+    for k in 0..8 {
+        consider(k as f64 / 8.0);
+    }
+    best
+}
+
+fn subpath_control_bounds(sp: &SubPath) -> Option<Rect> {
+    let mut r: Option<Rect> = None;
+    for a in &sp.anchors {
+        for pt in [a.p, a.h_in, a.h_out] {
+            let b = Rect::from_points(pt, pt);
+            r = Some(r.map_or(b, |acc| acc.union(b)));
+        }
+    }
+    r
+}
+
+fn rect_holds(r: Rect, q: Point) -> bool {
+    r.x0 <= q.x && q.x <= r.x1 && r.y0 <= q.y && q.y <= r.y1
+}
+
+enum ShapeBvh {
+    Leaf(usize, usize),
+    Split { bounds: Rect, left: Box<ShapeBvh>, right: Box<ShapeBvh> },
+}
+
+fn build_shape_bvh(items: &mut [(Rect, &SubPath)], start: usize, end: usize) -> ShapeBvh {
+    let bounds = items[start..end].iter().map(|(r, _)| *r).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
+    if end - start <= 8 {
+        return ShapeBvh::Leaf(start, end);
+    }
+    let mid = start + (end - start) / 2;
+    let x_axis = bounds.width() >= bounds.height();
+    items[start..end].select_nth_unstable_by(mid - start, |a, b| {
+        let ca = if x_axis { a.0.x0 + a.0.x1 } else { a.0.y0 + a.0.y1 };
+        let cb = if x_axis { b.0.x0 + b.0.x1 } else { b.0.y0 + b.0.y1 };
+        ca.total_cmp(&cb)
+    });
+    let left = Box::new(build_shape_bvh(items, start, mid));
+    let right = Box::new(build_shape_bvh(items, mid, end));
+    ShapeBvh::Split { bounds, left, right }
+}
+
+/// BVH-indexed owner shape so Inside/Outside left-reach probes touch only enclosing subpaths.
+struct OwnerFillIndex<'a> {
+    rule: FillRule,
+    items: Vec<(Rect, &'a SubPath)>,
+    root: ShapeBvh,
+}
+
+impl<'a> OwnerFillIndex<'a> {
+    fn new(doc: &'a Document, owner: NodeId) -> Option<Self> {
+        let n = doc.node(owner)?;
+        let (rule, mut items) = match &n.kind {
+            NodeKind::Path { path, rule, .. } => {
+                let items = path.subpaths.iter().filter_map(|sp| subpath_control_bounds(sp).map(|r| (r, sp))).collect();
+                (*rule, items)
+            }
+            NodeKind::Compound { children, rule } => {
+                let mut items = Vec::new();
+                for c in children {
+                    if let Some(p) = c.path_data() {
+                        items.extend(p.subpaths.iter().filter_map(|sp| subpath_control_bounds(sp).map(|r| (r, sp))));
+                    }
+                }
+                (*rule, items)
+            }
+            _ => return None,
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let len = items.len();
+        let root = build_shape_bvh(&mut items, 0, len);
+        Some(Self { rule, items, root })
+    }
+
+    fn collect(&self, node: &ShapeBvh, q: Point, out: &mut BezPath) {
+        match node {
+            ShapeBvh::Leaf(start, end) => {
+                for (r, sp) in &self.items[*start..*end] {
+                    if rect_holds(*r, q) {
+                        sp.to_bezpath_into(out);
+                    }
+                }
+            }
+            ShapeBvh::Split { bounds, left, right } => {
+                if rect_holds(*bounds, q) {
+                    self.collect(left, q, out);
+                    self.collect(right, q, out);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, q: Point, scratch: &mut BezPath) -> bool {
+        scratch.truncate(0);
+        self.collect(&self.root, q, scratch);
+        !scratch.elements().is_empty() && fill_contains(scratch, self.rule, q)
+    }
+
+    fn collect_ray_cuts(&self, node: &ShapeBvh, ray: Line, ray_box: Rect, (guide_p, guide_n, max_reach): (Point, Vec2, f64), cuts: &mut Vec<f64>) {
+        let overlaps = |b: Rect| b.x1 >= ray_box.x0 && b.x0 <= ray_box.x1 && b.y1 >= ray_box.y0 && b.y0 <= ray_box.y1;
+        match node {
+            ShapeBvh::Leaf(start, end) => {
+                let perp = Vec2::new(-guide_n.y, guide_n.x);
+                for (r, sp) in &self.items[*start..*end] {
+                    if !overlaps(*r) {
+                        continue;
+                    }
+                    for i in 0..sp.segment_count() {
+                        let seg = sp.segment(i);
+                        for hit in PathSeg::Cubic(seg).intersect_line(ray) {
+                            if (-1e-7..=1.0 + 1e-7).contains(&hit.line_t) {
+                                cuts.push((hit.line_t * max_reach).clamp(0.0, max_reach));
+                            }
+                        }
+                        for end_pt in [seg.p0, seg.p3] {
+                            let delta = end_pt - guide_p;
+                            if delta.dot(perp).abs() <= 1e-5 {
+                                let along = delta.dot(guide_n);
+                                if (-1e-7..=max_reach + 1e-7).contains(&along) {
+                                    cuts.push(along.clamp(0.0, max_reach));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ShapeBvh::Split { bounds, left, right } => {
+                if overlaps(*bounds) {
+                    self.collect_ray_cuts(left, ray, ray_box, (guide_p, guide_n, max_reach), cuts);
+                    self.collect_ray_cuts(right, ray, ray_box, (guide_p, guide_n, max_reach), cuts);
+                }
+            }
+        }
+    }
+
+    fn outer_painted_reach(&self, guide_p: Point, guide_n: Vec2, max_reach: f64, want_inside: bool, scratch: &mut BezPath) -> f64 {
+        if max_reach <= 0.0 {
+            return 0.0;
+        }
+        let ray = Line::new(guide_p, guide_p + guide_n * max_reach);
+        let ray_box = Rect::from_points(ray.p0, ray.p1).inflate(1e-5, 1e-5);
+        let mut cuts = vec![0.0, max_reach];
+        self.collect_ray_cuts(&self.root, ray, ray_box, (guide_p, guide_n, max_reach), &mut cuts);
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        for w in cuts.windows(2).rev() {
+            let mid = 0.5 * (w[0] + w[1]);
+            if self.contains(guide_p + guide_n * mid, scratch) == want_inside {
+                return w[1];
+            }
+        }
+        0.0
+    }
+}
+
+/// Outer painted left-side reach along the triangle guide at `(guide_p, guide_n)`, respecting
+/// discontinuous seam steps and closed-path stroke alignment against the complete owner fill.
+fn start_left_reach(
+    st: &StrokeLayer,
+    sp: &SubPath,
+    _start: f64,
+    guide_p: Point,
+    guide_n: Vec2,
+    shape: Option<&OwnerFillIndex<'_>>,
+    scratch: &mut BezPath,
+) -> f64 {
+    let seam_left = st.profile.as_ref().map_or(1.0, |pr| {
+        let (b, a) = pr.seam_limits();
+        b.0.max(a.0).max(0.0)
+    });
+    if st.align == StrokeAlign::Center || seam_left <= 0.0 || st.width <= 0.0 {
+        return seam_left * if st.align == StrokeAlign::Center { st.width / 2.0 } else { 0.0 };
+    }
+    let max_reach = seam_left * st.width;
+    if let Some(idx) = shape {
+        let want_inside = st.align == StrokeAlign::Inside;
+        idx.outer_painted_reach(guide_p, guide_n, max_reach, want_inside, scratch)
+    } else {
+        let outside_left = craft_geom::PathData::single(sp.clone()).to_bezpath().area() >= 0.0;
+        max_reach
+            * match st.align {
+                StrokeAlign::Outside if outside_left => 1.0,
+                StrokeAlign::Inside if !outside_left => 1.0,
+                _ => 0.0,
+            }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PathGeomSig {
+    id: NodeId,
+    editable: bool,
+    subpaths: usize,
+    hash: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StartHandleKey {
+    owner: NodeId,
+    revision: (u64, u64),
+    profile_start: u64,
+    width: u64,
+    align: u8,
+    seam_left: u64,
+    geom_sig: Vec<PathGeomSig>,
+}
+
+struct CachedStartHandles {
+    key: StartHandleKey,
+    handles: Vec<StartHandle>,
+}
+
+fn path_geom_hash(sp_list: &[SubPath]) -> u64 {
+    let mut h = sp_list.len() as u64;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc = acc.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
+    };
+    for sp in sp_list {
+        mix(&mut h, u64::from(sp.closed));
+        mix(&mut h, sp.anchors.len() as u64);
+        if let Some(a) = sp.anchors.first() {
+            mix(&mut h, a.p.x.to_bits());
+            mix(&mut h, a.p.y.to_bits());
+        }
+        if let Some(a) = sp.anchors.last() {
+            mix(&mut h, a.p.x.to_bits());
+            mix(&mut h, a.p.y.to_bits());
+        }
+    }
+    h
+}
+
 #[derive(Default)]
 pub struct WidthTool {
     hover: Option<Spot>,
+    hover_start: Option<(StartHandle, Point)>,
+    /// Owner kept visible while the pointer crosses the narrow gap between an unselected stroke
+    /// and its starting-point triangle.
+    hover_start_owner: Option<NodeId>,
     drag: Option<Drag>,
+    start_drag: Option<(StartHandle, Vec2)>,
     /// Selected width points: the stroke's owner and their positions t.
     selected: Option<(NodeId, Vec<f64>)>,
     /// The selected width points when the button went down: a dropped press puts them back.
@@ -178,6 +679,12 @@ pub struct WidthTool {
     /// The document's brush library as it was at a revision, so pointer moves and overlays do not
     /// parse it again ([`Self::keeps_size`]).
     brushes: Cell<Option<BrushesAt>>,
+    /// Document revision for [`Self::start_cache`], cleared when the revision changes.
+    start_cache_rev: Cell<(u64, u64)>,
+    /// Cached per-owner start handles for the current document revision, keyed by owner without cap.
+    start_cache: RefCell<HashMap<NodeId, CachedStartHandles>>,
+    #[cfg(test)]
+    start_builds: Cell<usize>,
 }
 
 /// A document revision and its brush library ([`WidthTool::keeps_size`]).
@@ -219,6 +726,15 @@ pub fn closed_stroke(doc: &Document, owner: NodeId) -> bool {
         _ => true,
     });
     all && any
+}
+
+/// Whether `owner` (a path or compound path) has at least one closed subpath: `profile_start`
+/// applies to its closed subpaths and open subpaths ignore it.
+pub fn has_closed_subpath(doc: &Document, owner: NodeId) -> bool {
+    paths_of(doc, owner).into_iter().any(|id| match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Path { path, .. }) => path.subpaths.iter().any(|sp| sp.closed),
+        _ => false,
+    })
 }
 
 /// The status message for a press on a stroke the tool leaves alone ([`WidthTool::keeps_size`]).
@@ -293,8 +809,10 @@ impl WidthTool {
             if d > reach || skip(owner) {
                 return None;
             }
-            let (left, right) = sides_at(st, t);
-            Some((d, Spot { owner, id, sub, t, p: q, n: left_normal(tan), left, right }))
+            let closed = path.subpaths.get(sub).is_some_and(|sp| sp.closed);
+            let prof_t = st.profile_t(t, closed);
+            let (left, right) = sides_at(st, prof_t);
+            Some((d, Spot { owner, id, sub, t: prof_t, p: q, n: left_normal(tan), left, right }))
         };
         let best_of = |ids: &mut dyn Iterator<Item = NodeId>| ids.filter_map(consider).min_by(|a, b| a.0.total_cmp(&b.0));
         // The selected paths first (a selected compound path: its members).
@@ -326,8 +844,16 @@ impl WidthTool {
         [at_weight.then_some(a), Some(b)]
     }
 
-    /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`.
-    fn points_of(cx: &ToolContext, owner: NodeId, id: NodeId, sub: usize, hidden: [Option<usize>; 2]) -> Vec<WPoint> {
+    /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`, optionally
+    /// previewing an active start-handle offset `start_override`.
+    fn points_of_at_start(
+        cx: &ToolContext,
+        owner: NodeId,
+        id: NodeId,
+        sub: usize,
+        hidden: [Option<usize>; 2],
+        start_override: Option<f64>,
+    ) -> Vec<WPoint> {
         let Some(st) = stroke_of(cx.doc, owner) else { return vec![] };
         let Some(pr) = &st.profile else { return vec![] };
         let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { return vec![] };
@@ -337,14 +863,23 @@ impl WidthTool {
             .enumerate()
             .filter(|(index, _)| !hidden.contains(&Some(*index)))
             .filter_map(|(index, (t, l, r))| {
-                let (p, tan) = eval_fraction(sp, *t)?;
+                let path_t = match start_override {
+                    Some(s) if sp.closed => StrokeLayer::shift_path_t(*t, s),
+                    _ => st.path_t(*t, sp.closed),
+                };
+                let (p, tan) = eval_fraction_side(sp, path_t, endpoint_side(sp.closed, *t))?;
                 Some(WPoint { index, t: *t, p, n: left_normal(tan), left: l * st.width / 2.0, right: r * st.width / 2.0 })
             })
             .collect()
     }
 
+    /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`.
+    fn points_of(cx: &ToolContext, owner: NodeId, id: NodeId, sub: usize, hidden: [Option<usize>; 2]) -> Vec<WPoint> {
+        Self::points_of_at_start(cx, owner, id, sub, hidden, None)
+    }
+
     /// Width points of `owner`'s stroke on every subpath it draws.
-    fn all_points(cx: &ToolContext, owner: NodeId) -> Vec<WPoint> {
+    fn all_points_at_start(cx: &ToolContext, owner: NodeId, start_override: Option<f64>) -> Vec<WPoint> {
         let subpaths = |id: NodeId| match cx.doc.node(id).map(|n| &n.kind) {
             Some(NodeKind::Path { path, .. }) => path.subpaths.len(),
             _ => 0,
@@ -352,21 +887,184 @@ impl WidthTool {
         let hidden = Self::hidden_seam(cx, owner);
         paths_of(cx.doc, owner)
             .into_iter()
-            .flat_map(|id| (0..subpaths(id)).flat_map(move |sub| Self::points_of(cx, owner, id, sub, hidden)))
+            .flat_map(|id| (0..subpaths(id)).flat_map(move |sub| Self::points_of_at_start(cx, owner, id, sub, hidden, start_override)))
             .collect()
     }
 
-    /// The width point part nearest to `p` within a few pixels: a centre (`None`) or the end of a
-    /// left (`Some(true)`) or right (`Some(false)`) handle.
-    fn hit(cx: &ToolContext, spot: &Spot, p: Point) -> Option<(WPoint, Option<bool>)> {
-        let tol = cx.tol(5.0);
-        Self::points_of(cx, spot.owner, spot.id, spot.sub, Self::hidden_seam(cx, spot.owner))
+    fn all_points(cx: &ToolContext, owner: NodeId) -> Vec<WPoint> {
+        Self::all_points_at_start(cx, owner, None)
+    }
+
+    fn build_start_handles(cx: &ToolContext, owner: NodeId, st: &StrokeLayer) -> Vec<StartHandle> {
+        let editable = cx.editable_in_isolation();
+        let start = st.profile_start_norm();
+        let shape = (st.align != StrokeAlign::Center).then(|| OwnerFillIndex::new(cx.doc, owner)).flatten();
+        let mut scratch = BezPath::new();
+        let mut out = vec![];
+        for id in paths_of(cx.doc, owner) {
+            if !editable(id) {
+                continue;
+            }
+            let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { continue };
+            for (sub, sp) in path.subpaths.iter().enumerate() {
+                if !sp.closed || sp.segment_count() == 0 || seg_lengths(sp).into_iter().sum::<f64>() <= 1e-12 {
+                    continue;
+                }
+                if let Some((p, tan)) = eval_fraction(sp, start) {
+                    let u = unit_vec(tan);
+                    let n = left_normal(u);
+                    let left = start_left_reach(st, sp, start, p, n, shape.as_ref(), &mut scratch);
+                    out.push(StartHandle { owner, id, sub, start, p, tan: u, n: left_normal(u), left });
+                }
+            }
+        }
+        out
+    }
+
+    /// Starting-point handles for every closed subpath of `owner`'s profiled stroke.
+    fn start_handles_for(&self, cx: &ToolContext, owner: NodeId) -> Vec<StartHandle> {
+        let editable = cx.editable_in_isolation();
+        if !editable(owner) || self.keeps_size(cx, owner) || !has_closed_subpath(cx.doc, owner) {
+            return vec![];
+        }
+        let Some(st) = stroke_of(cx.doc, owner).filter(|s| s.profile.is_some()) else { return vec![] };
+        if self.start_cache_rev.get() != cx.revision {
+            self.start_cache.borrow_mut().clear();
+            self.start_cache_rev.set(cx.revision);
+        }
+        let start = st.profile_start_norm();
+        let seam_left = st.profile.as_ref().map_or(1.0, |pr| {
+            let (b, a) = pr.seam_limits();
+            b.0.max(a.0).max(0.0)
+        });
+        let align = match st.align {
+            StrokeAlign::Center => 0,
+            StrokeAlign::Inside => 1,
+            StrokeAlign::Outside => 2,
+        };
+        let geom_sig: Vec<PathGeomSig> = paths_of(cx.doc, owner)
             .into_iter()
+            .map(|id| {
+                let (subpaths, hash) = match cx.doc.node(id).map(|n| &n.kind) {
+                    Some(NodeKind::Path { path, .. }) => (path.subpaths.len(), path_geom_hash(&path.subpaths)),
+                    _ => (0, 0),
+                };
+                PathGeomSig { id, editable: editable(id), subpaths, hash }
+            })
+            .collect();
+        let key = StartHandleKey {
+            owner,
+            revision: cx.revision,
+            profile_start: start.to_bits(),
+            width: st.width.to_bits(),
+            align,
+            seam_left: seam_left.to_bits(),
+            geom_sig,
+        };
+        if let Some(hit) = self.start_cache.borrow().get(&owner).filter(|c| c.key == key) {
+            return hit.handles.clone();
+        }
+        #[cfg(test)]
+        self.start_builds.set(self.start_builds.get() + 1);
+        let handles = Self::build_start_handles(cx, owner, st);
+        self.start_cache.borrow_mut().insert(owner, CachedStartHandles { key, handles: handles.clone() });
+        handles
+    }
+
+    /// The hovered starting-point handle while its stroke still shows it and the pointer still
+    /// lies within its hit area (revalidated against isolation, brush state, and Undo).
+    fn live_hover_start(&self, cx: &ToolContext) -> Option<StartHandle> {
+        let (h, p) = self.hover_start?;
+        let cur = self.start_handles_for(cx, h.owner).into_iter().find(|cur| cur.id == h.id && cur.sub == h.sub)?;
+        if point_to_tri_dist(p, cur.triangle(cx)) > cx.tol(3.5) {
+            return None;
+        }
+        if self.has_visible_width_hit(cx, p) {
+            return None;
+        }
+        Some(cur)
+    }
+
+    /// All currently shown starting-point handles (selected closed profiled strokes, plus hovered).
+    fn visible_start_handles(&self, cx: &ToolContext) -> Vec<StartHandle> {
+        let mut owners = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_owner = |owner: NodeId| {
+            if seen.insert(owner) {
+                owners.push(owner);
+            }
+        };
+        for &id in &cx.selection.objects {
+            push_owner(stroke_owner(cx.doc, id));
+        }
+        if let Some(s) = self.live_hover(cx) {
+            push_owner(s.owner);
+        }
+        if let Some((owner, _)) = &self.selected {
+            push_owner(*owner);
+        }
+        if let Some(h) = self.live_hover_start(cx) {
+            push_owner(h.owner);
+        }
+        if let Some(owner) = self.hover_start_owner {
+            push_owner(owner);
+        }
+        owners.into_iter().flat_map(|owner| self.start_handles_for(cx, owner)).collect()
+    }
+
+    /// The visible starting-point handle under `p`, if within reach of its triangle and not
+    /// directly over an existing width point or handle end (which keeps priority).
+    fn start_handle_at(&self, cx: &ToolContext, p: Point) -> Option<StartHandle> {
+        let tol = cx.tol(3.5);
+        let handle = self
+            .visible_start_handles(cx)
+            .into_iter()
+            .map(|h| (point_to_tri_dist(p, h.triangle(cx)), h))
+            .filter(|(d, _)| *d <= tol)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, h)| h)?;
+        if self.has_visible_width_hit(cx, p) {
+            return None;
+        }
+        Some(handle)
+    }
+
+    fn hit_in_points(cx: &ToolContext, pts: impl IntoIterator<Item = WPoint>, p: Point) -> Option<(WPoint, Option<bool>)> {
+        let tol = cx.tol(5.0);
+        pts.into_iter()
             .flat_map(|w| [(w, None, w.p), (w, Some(true), w.p + w.n * w.left), (w, Some(false), w.p - w.n * w.right)])
             .map(|(w, part, q)| (q.distance(p), w, part))
             .filter(|h| h.0 <= tol)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, w, part)| (w, part))
+    }
+
+    /// True when `p` hits any visible width-point centre or handle end (across `selected`,
+    /// `live_hover`, and `edit_spot_at`), so it takes priority over a start-point triangle.
+    fn has_visible_width_hit(&self, cx: &ToolContext, p: Point) -> bool {
+        let editable = cx.editable_in_isolation();
+        let mut owners = Vec::with_capacity(3);
+        let mut push_owner = |owner: NodeId| {
+            if editable(owner) && !self.keeps_size(cx, owner) && !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        };
+        if let Some((owner, _)) = &self.selected {
+            push_owner(*owner);
+        }
+        if let Some(spot) = self.live_hover(cx) {
+            push_owner(spot.owner);
+        }
+        if let Ok(spot) = self.edit_spot_at(cx, p) {
+            push_owner(spot.owner);
+        }
+        owners.into_iter().any(|owner| Self::hit_in_points(cx, Self::all_points(cx, owner), p).is_some())
+    }
+
+    /// The width point part nearest to `p` within a few pixels: a centre (`None`) or the end of a
+    /// left (`Some(true)`) or right (`Some(false)`) handle.
+    fn hit(cx: &ToolContext, spot: &Spot, p: Point) -> Option<(WPoint, Option<bool>)> {
+        Self::hit_in_points(cx, Self::points_of(cx, spot.owner, spot.id, spot.sub, Self::hidden_seam(cx, spot.owner)), p)
     }
 
     fn is_selected(&self, id: NodeId, t: f64, seam: bool) -> bool {
@@ -446,7 +1144,7 @@ impl WidthTool {
                     self.selected = Some((d.spot.owner, vec![d.t]));
                     return vec![Self::preview(&d), Action::Commit];
                 }
-                let dt = d.t - d.spot.t;
+                let dt = d.move_dt;
                 self.selected = match (d.group.is_some(), d.moved, self.selected.take()) {
                     // A click on one of several selected points selects just that one, even
                     // if there is only one movable point.
@@ -541,12 +1239,33 @@ impl Tool for WidthTool {
         let p = ev.pos;
         match ev.kind {
             PointerKind::Move => {
-                // A brushed stroke takes no width points, so the cursor offers no edit over it.
-                self.hover = self.edit_spot_at(cx, p).ok();
+                if let Some(h) = self.start_handle_at(cx, p) {
+                    self.hover_start = Some((h, p));
+                    self.hover_start_owner = Some(h.owner);
+                    self.hover = None;
+                } else {
+                    self.hover_start = None;
+                    // A brushed stroke takes no width points, so the cursor offers no edit over it.
+                    self.hover = self.edit_spot_at(cx, p).ok();
+                    if let Some(s) = self.hover {
+                        self.hover_start_owner = Some(s.owner);
+                    } else if let Some(owner) = self.hover_start_owner {
+                        let keep = self
+                            .start_handles_for(cx, owner)
+                            .iter()
+                            .any(|h| point_to_seg_dist(p, h.p, h.tip(cx)) <= cx.tol(8.0) || point_to_tri_dist(p, h.triangle(cx)) <= cx.tol(12.0));
+                        if !keep {
+                            self.hover_start_owner = None;
+                        }
+                    }
+                }
                 vec![]
             }
             PointerKind::TripleClick => vec![],
             PointerKind::DoubleClick => {
+                if self.start_handle_at(cx, p).is_some() {
+                    return vec![];
+                }
                 // The double-click's first click selected just the point under it: the points
                 // selected before it are selected again.
                 let before_click = self.before_click.take().and_then(|(sel, pressed)| pressed.then_some(sel));
@@ -606,6 +1325,13 @@ impl Tool for WidthTool {
                 vec![Action::Dialog("widthPoint".into(), params)]
             }
             PointerKind::Down => {
+                if let Some(h) = self.start_handle_at(cx, p) {
+                    self.start_drag = Some((h, p - h.p));
+                    self.hover_start = Some((h, p));
+                    self.hover_start_owner = Some(h.owner);
+                    self.hover = None;
+                    return vec![Action::Begin("Width Profile Start".into())];
+                }
                 self.before_press = Some(self.selected.clone());
                 // Only the press right after the click counts as the double-click's second one.
                 self.before_click = self.before_click.take().filter(|(_, pressed)| !pressed).map(|(sel, _)| (sel, true));
@@ -638,6 +1364,9 @@ impl Tool for WidthTool {
                         let group = self.group(cx, spot.owner, mode);
                         let fixed = mode == Mode::Move && seam.is_some_and(|(a, _)| a == w.index);
                         let spot = Spot { t: w.t, p: w.p, n: w.n, left: w.left, right: w.right, ..spot };
+                        let closed =
+                            cx.doc.node(spot.id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(spot.sub)).is_some_and(|sp| sp.closed);
+                        let path_t = stroke_of(cx.doc, spot.owner).map_or(w.t, |st| st.path_t(w.t, closed));
                         Drag {
                             spot,
                             index: Some(w.index),
@@ -645,6 +1374,9 @@ impl Tool for WidthTool {
                             left: w.left,
                             right: w.right,
                             t: w.t,
+                            move_dt: 0.0,
+                            path_t,
+                            path_p: w.p,
                             group,
                             others,
                             press: p,
@@ -667,6 +1399,9 @@ impl Tool for WidthTool {
                             left: spot.left,
                             right: spot.right,
                             t: spot.t,
+                            move_dt: 0.0,
+                            path_t: 0.0,
+                            path_p: spot.p,
                             group: None,
                             others: vec![],
                             press: p,
@@ -681,6 +1416,34 @@ impl Tool for WidthTool {
                 vec![Action::Begin(label.into())]
             }
             PointerKind::Drag => {
+                if let Some((h, grab_offset)) = &mut self.start_drag {
+                    let Some(NodeKind::Path { path, .. }) = cx.doc.node(h.id).map(|n| &n.kind) else { return vec![] };
+                    let Some(sp) = path.subpaths.get(h.sub) else { return vec![] };
+                    let target = p - *grab_offset;
+                    let Some((_, mut t, mut q, mut tan, _)) = nearest_fraction_continued(sp, target, h.start, h.p, cx.tol(12.0)) else {
+                        return vec![];
+                    };
+                    if ev.mods.shift {
+                        let snapped = snap_start_fraction(sp, t);
+                        if (snapped - t).abs() > 1e-12
+                            && let Some((sq, stan)) = eval_fraction(sp, snapped)
+                        {
+                            (t, q, tan) = (snapped, sq, stan);
+                        }
+                    }
+                    let start = normalize_profile_start(t);
+                    let u = unit_vec(tan);
+                    let n = left_normal(u);
+                    let left = stroke_of(cx.doc, h.owner)
+                        .map(|st| {
+                            let shape = (st.align != StrokeAlign::Center).then(|| OwnerFillIndex::new(cx.doc, h.owner)).flatten();
+                            let mut scratch = BezPath::new();
+                            start_left_reach(st, sp, start, q, n, shape.as_ref(), &mut scratch)
+                        })
+                        .unwrap_or(h.left);
+                    (h.start, h.p, h.tan, h.n, h.left) = (start, q, u, n, left);
+                    return vec![Action::Preview("stroke.widthProfile.setStart".into(), json!({"id": h.owner.0, "start": start}))];
+                }
                 let Some(d) = &mut self.drag else { return vec![] };
                 if d.add_on_click && !d.moved && p.distance(d.press) < cx.tol(2.0) {
                     return vec![];
@@ -692,21 +1455,54 @@ impl Tool for WidthTool {
                     Mode::Move | Mode::Copy => {
                         let Some(NodeKind::Path { path, .. }) = cx.doc.node(d.spot.id).map(|n| &n.kind) else { return vec![] };
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
-                        let Some((_, t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
-                        (d.t, d.spot.p, d.spot.n) = (t, q, left_normal(tan));
+                        let Some((_, mut raw_t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
+                        let mut raw_p = q;
+                        let prof_t = stroke_of(cx.doc, d.spot.owner).map_or(raw_t, |st| st.profile_t(raw_t, sp.closed));
+                        let mut next_t = prof_t;
+                        let (mut nq, mut nn) = (q, left_normal(tan));
                         // Dropped onto another width point (a single point only): it lands exactly
                         // there, making a discontinuous point.
                         let tol = cx.tol(5.0);
                         if d.group.is_none()
                             && let Some(o) = d.others.iter().find(|o| o.p.distance(q) <= tol)
                         {
-                            (d.t, d.spot.p, d.spot.n) = (o.t, o.p, o.n);
+                            (next_t, nq, nn) = (o.t, o.p, o.n);
+                            raw_t = stroke_of(cx.doc, d.spot.owner).map_or(o.t, |st| st.path_t(o.t, sp.closed));
+                            raw_p = o.p;
                         }
+                        if sp.closed {
+                            let mut step = raw_t - d.path_t;
+                            if step.abs() > 0.5 && crosses_closed_seam(sp, d.path_t, raw_t, d.path_p.distance(raw_p)) {
+                                step -= step.signum();
+                            }
+                            d.move_dt += step;
+                            d.path_t = raw_t;
+                            d.path_p = raw_p;
+                        } else {
+                            d.move_dt = next_t - d.spot.t;
+                        }
+                        if d.mode == Mode::Move && d.group.is_some() {
+                            let unclamped = d.spot.t + d.move_dt;
+                            if unclamped <= 0.0 || unclamped >= 1.0 {
+                                let clamped = unclamped.clamp(0.0, 1.0);
+                                let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
+                                if let Some((cp, ctan)) = eval_fraction_side(sp, cp_t, endpoint_side(sp.closed, clamped)) {
+                                    (next_t, nq, nn) = (clamped, cp, left_normal(ctan));
+                                }
+                            }
+                        }
+                        (d.t, d.spot.p, d.spot.n) = (next_t, nq, nn);
                     }
                 }
                 vec![Self::preview(d)]
             }
-            PointerKind::Up => self.release(cx, ev),
+            PointerKind::Up => {
+                if let Some((h, _)) = self.start_drag.take() {
+                    self.hover_start = Some((h, p));
+                    return vec![Action::Commit];
+                }
+                self.release(cx, ev)
+            }
         }
     }
     /// Escape cancels a drag. Between drags Delete/Backspace remove the selected width points and
@@ -716,12 +1512,16 @@ impl Tool for WidthTool {
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         matches!(key, ToolKey::Delete | ToolKey::Backspace | ToolKey::Escape)
             && self.drag.is_none()
+            && self.start_drag.is_none()
             && self.selected.as_ref().is_some_and(|(id, _)| !self.selected_indices(cx, *id).is_empty() && !self.keeps_size(cx, *id))
     }
     /// A dropped press ends the drag, and the width points selected when the button went down are
     /// selected again.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drag = None;
+        if self.start_drag.take().is_some() {
+            self.hover_start = None;
+        }
         if let Some(selected) = self.before_press.take() {
             self.selected = selected;
         }
@@ -730,6 +1530,10 @@ impl Tool for WidthTool {
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
         if key == ToolKey::Escape {
             // During a drag: the stroke and the selected width points go back.
+            if self.start_drag.take().is_some() {
+                self.hover_start = None;
+                return vec![Action::Cancel];
+            }
             if self.drag.take().is_some() {
                 self.selected = self.before_press.take().flatten();
                 return vec![Action::Cancel];
@@ -756,10 +1560,12 @@ impl Tool for WidthTool {
         let r = cx.tol(4.0);
         let hover = self.live_hover(cx);
         let focus = self.drag.as_ref().map(|d| d.spot).or(hover);
+        let drag_start = self.start_drag.as_ref().map(|(h, _)| (h.owner, h.start));
         // Every subpath's width points of the stroke under the pointer, and of the selected ones'.
         let show = |owner: NodeId, out: &mut Vec<Overlay>| {
             let seam = Self::merged_seam(cx, owner).is_some();
-            for w in Self::all_points(cx, owner) {
+            let start_override = drag_start.filter(|(o, _)| *o == owner).map(|(_, s)| s);
+            for w in Self::all_points_at_start(cx, owner, start_override) {
                 let sel = self.is_selected(owner, w.t, seam);
                 out.push(Overlay::Line { a: w.p + w.n * w.left, b: w.p - w.n * w.right, color: BLUE, dashed: false });
                 out.push(Overlay::Path { path: diamond(w.p, r), color: BLUE, width: if sel { 2.5 } else { 1.0 }, dashed: false });
@@ -790,10 +1596,41 @@ impl Tool for WidthTool {
             out.push(Overlay::Line { a: h.p + h.n * h.left, b: h.p - h.n * h.right, color: BLUE, dashed: true });
             out.push(Overlay::Path { path: diamond(h.p, r), color: BLUE, width: 1.0, dashed: false });
         }
+        if let Some((h, _)) = &self.start_drag {
+            let st_drag = stroke_of(cx.doc, h.owner);
+            let shape_drag = st_drag.filter(|s| s.align != StrokeAlign::Center).and_then(|_| OwnerFillIndex::new(cx.doc, h.owner));
+            let mut scratch = BezPath::new();
+            for mut other in self.visible_start_handles(cx) {
+                if other.id != h.id || other.sub != h.sub {
+                    if other.owner == h.owner
+                        && let Some(st) = st_drag
+                        && let Some(NodeKind::Path { path, .. }) = cx.doc.node(other.id).map(|n| &n.kind)
+                        && let Some(sp) = path.subpaths.get(other.sub)
+                        && let Some((qp, tan)) = eval_fraction(sp, h.start)
+                    {
+                        let u = unit_vec(tan);
+                        let n = left_normal(u);
+                        let left = start_left_reach(st, sp, h.start, qp, n, shape_drag.as_ref(), &mut scratch);
+                        other = StartHandle { owner: other.owner, id: other.id, sub: other.sub, start: h.start, p: qp, tan: u, n, left };
+                    }
+                    other.push_overlays(cx, false, false, &mut out);
+                }
+            }
+            h.push_overlays(cx, true, true, &mut out);
+            if cx.measurement_labels {
+                out.push(Overlay::Measure { p: h.center(cx) + h.n * cx.tol(10.0), text: format!("Start: {:.0}%", h.start * 100.0) });
+            }
+        } else {
+            let live_hs = self.live_hover_start(cx);
+            for h in self.visible_start_handles(cx) {
+                let hovered = live_hs.is_some_and(|hs| hs.id == h.id && hs.sub == h.sub);
+                h.push_overlays(cx, hovered, false, &mut out);
+            }
+        }
         out
     }
     fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.start_drag.is_some() || self.live_hover_start(cx).is_some() {
             return Cursor::WidthPoint;
         }
         // The stroke under the pointer, as the last move found it (no search every frame).
@@ -804,11 +1641,13 @@ impl Tool for WidthTool {
         }
     }
     fn busy(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.start_drag.is_some()
     }
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.hover = None;
-        if self.drag.take().is_some() { vec![Action::Commit] } else { vec![] }
+        self.hover_start = None;
+        self.hover_start_owner = None;
+        if self.drag.take().is_some() || self.start_drag.take().is_some() { vec![Action::Commit] } else { vec![] }
     }
 }
 
@@ -1723,5 +2562,871 @@ mod tests {
         assert!(t.pointer(&c3, &ev(PointerKind::Up, 150.0, 200.0, alt_shift)).is_empty());
         assert!(t.pointer(&c3, &ev(PointerKind::DoubleClick, 150.0, 200.0, alt_shift)).is_empty());
         assert_eq!(t.selected_indices(&c3, id3), vec![1]);
+    }
+
+    #[test]
+    fn closed_path_start_triangle_shows_arrows_on_hover_and_drags_start() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        {
+            let st = ap.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile = Some(WidthProfile::lens());
+        }
+        let sq = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0), Point::new(100.0, 200.0)],
+            true,
+        ));
+        d.insert(Some(l), 0, Node::path(id, sq, ap)).unwrap();
+        let mut s = Selection::default();
+        s.objects.push(id);
+        let p = paint();
+        let c = cx(&d, &s, &p);
+
+        // Selected closed profiled path shows the starting-point triangle right away, without arrows.
+        let mut t = WidthTool::default();
+        let idle = t.overlays(&c);
+        assert!(idle.iter().any(|o| matches!(o, Overlay::Highlight { .. })), "idle start triangle fill");
+        assert_eq!(idle.iter().filter(|o| matches!(o, Overlay::Line { .. })).count(), 0, "no arrows before hover");
+
+        // Hovering the triangle reveals the dashed guide line, two opposite arrows, and HoverText.
+        let handle = t.visible_start_handles(&c)[0];
+        let mid = handle.center(&c);
+        t.pointer(&c, &ev(PointerKind::Move, mid.x, mid.y, Mods::default()));
+        let hovered = t.overlays(&c);
+        assert_eq!(hovered.iter().filter(|o| matches!(o, Overlay::Line { dashed: false, .. })).count(), 2, "two opposite arrow shafts");
+        assert_eq!(hovered.iter().filter(|o| matches!(o, Overlay::Line { dashed: true, .. })).count(), 1, "dashed guide to path start");
+        assert!(hovered.iter().any(|o| matches!(o, Overlay::HoverText { .. })), "hover tooltip");
+        assert_eq!(t.cursor(&c, mid, Mods::default()), Cursor::WidthPoint);
+
+        // Clicking directly on the starting point's VSW marker still edits the width point, not the start handle.
+        assert!(t.start_handle_at(&c, handle.p).is_none(), "width point marker has priority over start triangle");
+
+        // Dragging the triangle preserves the grab offset, previews `stroke.widthProfile.setStart`, and commits on release.
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Down, mid.x, mid.y, Mods::default())), vec![Action::Begin("Width Profile Start".into())]);
+        let dragged = t.pointer(&c, &ev(PointerKind::Drag, mid.x + 100.0, mid.y, Mods::default()));
+        let [Action::Preview(cmd, val)] = dragged.as_slice() else { panic!("expected preview: {dragged:?}") };
+        assert_eq!(cmd, "stroke.widthProfile.setStart");
+        assert_eq!(val["id"], json!(id.0));
+        assert!((val["start"].as_f64().unwrap() - 0.25).abs() < 1e-3, "{val}");
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Up, mid.x + 100.0, mid.y, Mods::default())), vec![Action::Commit]);
+
+        // Revalidating cursor when isolation hides the hovered start handle clears Cursor::WidthPoint.
+        let mut c_iso = cx(&d, &s, &p);
+        c_iso.isolation = Some(NodeId(999));
+        assert_eq!(t.cursor(&c_iso, mid, Mods::default()), Cursor::Width);
+
+        // Moving the cursor to the opposite side of the path keeps the triangle on its original side,
+        // leaving the opposite side of the starting width marker completely open to edit.
+        t.pointer(&c, &ev(PointerKind::Move, 150.0, 150.0, Mods::default()));
+        let after_move = t.visible_start_handles(&c)[0];
+        assert_eq!(after_move.center(&c), handle.center(&c), "triangle stays on its fixed side");
+
+        // On a narrow closed path, a 1 pt drag on the triangle preserves grab offset instead of jumping to the opposite edge.
+        let mut d_narrow = Document::new(500.0, 500.0);
+        let ln = d_narrow.layers[0].id;
+        let nid = d_narrow.alloc_id();
+        let mut nap = Appearance::default_art();
+        {
+            let st = nap.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile = Some(WidthProfile::lens());
+            st.profile_start = 0.125;
+        }
+        let rect = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(100.0, 200.0), Point::new(120.0, 200.0), Point::new(120.0, 100.0)],
+            true,
+        ));
+        d_narrow.insert(Some(ln), 0, Node::path(nid, rect, nap)).unwrap();
+        let mut sn = Selection::default();
+        sn.objects.push(nid);
+        let cn = cx(&d_narrow, &sn, &p);
+        let mut tn = WidthTool::default();
+        let nh = tn.visible_start_handles(&cn)[0];
+        let nc = nh.center(&cn);
+        tn.pointer(&cn, &ev(PointerKind::Down, nc.x, nc.y, Mods::default()));
+        let nd = tn.pointer(&cn, &ev(PointerKind::Drag, nc.x, nc.y + 1.0, Mods::default()));
+        let [Action::Preview(_, nval)] = nd.as_slice() else { panic!("expected preview: {nd:?}") };
+        assert!((nval["start"].as_f64().unwrap() - 0.125).abs() < 0.02, "small drag must stay near 0.125: {nval}");
+
+        // Hovering an unselected closed stroke keeps its triangle reachable across the gap from stroke to triangle.
+        let s_empty = Selection::default();
+        let c_unsel = cx(&d, &s_empty, &p);
+        let mut tu = WidthTool::default();
+        tu.pointer(&c_unsel, &ev(PointerKind::Move, 100.0, 100.0, Mods::default()));
+        let uh = tu.visible_start_handles(&c_unsel)[0];
+        let gap = uh.p.lerp(uh.center(&c_unsel), 0.45);
+        tu.pointer(&c_unsel, &ev(PointerKind::Move, gap.x, gap.y, Mods::default()));
+        assert!(!tu.visible_start_handles(&c_unsel).is_empty(), "triangle remains visible while crossing gap");
+        // Moving onto a triangle base corner still hits and preserves unselected hover.
+        let [_, b1, _] = uh.triangle(&c_unsel);
+        tu.pointer(&c_unsel, &ev(PointerKind::Move, b1.x, b1.y, Mods::default()));
+        assert!(tu.start_handle_at(&c_unsel, b1).is_some(), "triangle base corner hits");
+        assert!(!tu.visible_start_handles(&c_unsel).is_empty(), "base corner keeps unselected hover");
+
+        // Seam reach uses incoming width (Taper Start), Outside alignment uses full stroke width,
+        // 1-anchor closed paths show no handle, and Shift-dragging snaps to eighths/anchors.
+        let mut d_edge = Document::new(500.0, 500.0);
+        let le = d_edge.layers[0].id;
+        let eid = d_edge.alloc_id();
+        let mut eap = Appearance::default_art();
+        {
+            let st = eap.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile = Some(WidthProfile::taper_start());
+        }
+        let sq_edge = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0), Point::new(100.0, 200.0)],
+            true,
+        ));
+        d_edge.insert(Some(le), 0, Node::path(eid, sq_edge, eap)).unwrap();
+        let one_id = d_edge.alloc_id();
+        let mut oap = Appearance::default_art();
+        oap.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        d_edge
+            .insert(
+                Some(le),
+                1,
+                Node::path(one_id, PathData::single(SubPath::new(vec![craft_geom::Anchor::corner(Point::new(50.0, 50.0))], true)), oap),
+            )
+            .unwrap();
+        let se = Selection { objects: vec![eid, one_id], ..Default::default() };
+        let ce = cx(&d_edge, &se, &p);
+        let mut te = WidthTool::default();
+        let ehs = te.visible_start_handles(&ce);
+        assert_eq!(ehs.len(), 1, "1-anchor closed subpath produces no start handle");
+        assert!((ehs[0].left - 20.0).abs() < 1e-6, "Taper Start + Outside uses full incoming outer reach: {}", ehs[0].left);
+        let ec = ehs[0].center(&ce);
+        te.pointer(&ce, &ev(PointerKind::Down, ec.x, ec.y, Mods::default()));
+        let sdrag = te.pointer(&ce, &ev(PointerKind::Drag, ec.x + 12.0, ec.y, Mods { shift: true, ..Default::default() }));
+        let [Action::Preview(_, sval)] = sdrag.as_slice() else { panic!("expected preview: {sdrag:?}") };
+        assert!((sval["start"].as_f64().unwrap() - 0.0).abs() < 1e-6, "Shift-drag near 0.03 snaps to 0.0: {sval}");
+        te.pointer(&ce, &ev(PointerKind::Up, ec.x + 12.0, ec.y, Mods { shift: true, ..Default::default() }));
+
+        // Grouped move across a shifted profile_start keeps continuous displacement instead of wrapping by +1.0.
+        let mut d_grp = Document::new(500.0, 500.0);
+        let lg = d_grp.layers[0].id;
+        let gid = d_grp.alloc_id();
+        let mut gap = Appearance::default_art();
+        {
+            let st = gap.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0125, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+            st.profile_start = 0.125;
+        }
+        let sq2 = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_grp.insert(Some(lg), 0, Node::path(gid, sq2, gap)).unwrap();
+        let sg = Selection::default();
+        let cg = cx(&d_grp, &sg, &p);
+        let mut tg = WidthTool { selected: Some((gid, vec![0.0125, 0.5])), ..Default::default() };
+        assert!(!tg.pointer(&cg, &ev(PointerKind::Down, 210.0, 100.0, Mods::default())).is_empty());
+        let gdrag = tg.pointer(&cg, &ev(PointerKind::Drag, 190.0, 100.0, Mods::default()));
+        let [Action::Preview(gcmd, gval)] = gdrag.as_slice() else { panic!("expected group preview: {gdrag:?}") };
+        assert_eq!(gcmd, "stroke.widthProfile.set");
+        let pts: Vec<Vec<f64>> = serde_json::from_value(gval["points"].clone()).unwrap();
+        assert!(pts.iter().any(|pt| (pt[0] - 0.475).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6), "second point moves to 0.475: {pts:?}");
+        // Clamped active diamond snaps cleanly to the same (200, 100) seam coordinate as `group_points`.
+        assert!(
+            tg.drag.as_ref().unwrap().spot.p.distance(Point::new(200.0, 100.0)) < 1e-3,
+            "clamped diamond sits at (200, 100): {:?}",
+            tg.drag.as_ref().unwrap().spot.p
+        );
+
+        // Exact half-circuit reversal (0.25 -> 0.75 -> 0.25) returns move_dt back to 0.0 instead of +1.0.
+        let mut t_half = WidthTool { selected: Some((gid, vec![0.25, 0.375])), ..Default::default() };
+        let mut d_half = Document::new(500.0, 500.0);
+        let lh = d_half.layers[0].id;
+        let hid = d_half.alloc_id();
+        let mut hap = Appearance::default_art();
+        {
+            let st = hap.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.375, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let sq3 = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_half.insert(Some(lh), 0, Node::path(hid, sq3, hap)).unwrap();
+        let ch = cx(&d_half, &sg, &p);
+        t_half.selected = Some((hid, vec![0.25, 0.375]));
+        assert!(!t_half.pointer(&ch, &ev(PointerKind::Down, 300.0, 100.0, Mods::default())).is_empty());
+        assert!(!t_half.pointer(&ch, &ev(PointerKind::Drag, 100.0, 300.0, Mods::default())).is_empty());
+        let back = t_half.pointer(&ch, &ev(PointerKind::Drag, 300.0, 100.0, Mods::default()));
+        let [Action::Preview(_, bval)] = back.as_slice() else { panic!("expected group preview: {back:?}") };
+        let bpts: Vec<Vec<f64>> = serde_json::from_value(bval["points"].clone()).unwrap();
+        assert!(bpts.iter().any(|pt| (pt[0] - 0.375).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6), "returns to 0.375: {bpts:?}");
+
+        // Open profiled path shows no starting-point triangle.
+        let (mut d_open, oid) = doc_line();
+        d_open.node_mut(oid).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        let mut s_open = Selection::default();
+        s_open.objects.push(oid);
+        let c_open = cx(&d_open, &s_open, &p);
+        let t_open = WidthTool::default();
+        assert!(t_open.visible_start_handles(&c_open).is_empty());
+    }
+
+    #[test]
+    fn start_drag_keeps_the_grabbed_diagonal_at_a_crossing() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let bow_sp =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0), Point::new(300.0, 100.0)], true);
+        // Place the start at (196, 196) on segment 0 (~14.06% of perimeter), just before the crossing at (200, 200).
+        let start_t0 = bow_sp.segment(0).nearest(Point::new(196.0, 196.0), 1e-12).t;
+        let start_at = fraction_at(&bow_sp, 0, start_t0);
+        let mut ap = Appearance::default_art();
+        ap.stroke_mut().unwrap().width = 10.0;
+        ap.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        ap.stroke_mut().unwrap().profile_start = start_at;
+        d.insert(Some(l), 0, Node::path(id, PathData::single(bow_sp.clone()), ap)).unwrap();
+        let mut sel = Selection::default();
+        sel.objects.push(id);
+        let p = paint();
+        let c = cx(&d, &sel, &p);
+        let mut t = WidthTool::default();
+        let h = t.visible_start_handles(&c)[0];
+        assert!(h.p.distance(Point::new(196.0, 196.0)) < 1e-3);
+        let center = h.center(&c);
+        let down = t.pointer(&c, &ev(PointerKind::Down, center.x, center.y, Mods::default()));
+        assert_eq!(down, vec![Action::Begin("Width Profile Start".into())]);
+        // Dragging by (7, 1) makes the target (203, 197), closer to the crossing diagonal (~65.1%),
+        // but must advance only to (200, 200) on the grabbed diagonal.
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, center.x + 7.0, center.y + 1.0, Mods::default()));
+        let [Action::Preview(cmd, val)] = drag.as_slice() else { panic!("expected preview: {drag:?}") };
+        assert_eq!(cmd, "stroke.widthProfile.setStart");
+        let start_mid = val["start"].as_f64().unwrap();
+        let expected_mid = fraction_at(&bow_sp, 0, 0.5);
+        assert!((start_mid - expected_mid).abs() < 1e-3, "stays on grabbed diagonal at crossing: got {start_mid}, want {expected_mid}");
+        assert!(t.start_drag.as_ref().unwrap().0.p.distance(Point::new(200.0, 200.0)) < 1e-2);
+        // Pulling far away onto the crossing diagonal ((196,196) + (44,-36) = (240,160)) falls back to ordinary projection.
+        let away = t.pointer(&c, &ev(PointerKind::Drag, center.x + 44.0, center.y - 36.0, Mods::default()));
+        let [Action::Preview(_, away_val)] = away.as_slice() else { panic!("expected preview: {away:?}") };
+        let start_away = away_val["start"].as_f64().unwrap();
+        assert!((start_away - 0.65).abs() < 0.08, "moving away switches to global projection: got {start_away}");
+    }
+
+    #[test]
+    fn closed_path_start_handle_hole_and_hover_revalidation() {
+        let p = paint();
+
+        // Compound donut hole (outer CW + inner CCW) with Outside alignment detects the hole side.
+        let mut d_hole = Document::new(500.0, 500.0);
+        let lh = d_hole.layers[0].id;
+        let hole_id = d_hole.alloc_id();
+        let mut hap = Appearance::default_art();
+        {
+            let st = hap.stroke_mut().unwrap();
+            st.width = 40.0;
+            st.align = StrokeAlign::Outside;
+            st.profile = Some(WidthProfile::taper_end());
+            st.profile_start = 0.125;
+        }
+        let outer = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)], true);
+        let inner = SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(20.0, 80.0), Point::new(80.0, 80.0), Point::new(80.0, 20.0)], true);
+        d_hole.insert(Some(lh), 0, Node::path(hole_id, PathData::new(vec![outer, inner]), hap)).unwrap();
+        let sh = Selection { objects: vec![hole_id], ..Default::default() };
+        let ch = cx(&d_hole, &sh, &p);
+        let hhs = WidthTool::default().visible_start_handles(&ch);
+        assert_eq!(hhs.len(), 2);
+        assert!((hhs[1].left - 40.0).abs() < 1e-6, "inner hole Outside stroke reaches +40 into hole: {}", hhs[1].left);
+
+        // Moving profile_start away (e.g. via Undo) while pointer stays still drops hover state.
+        let mut d_mv = Document::new(500.0, 500.0);
+        let lm = d_mv.layers[0].id;
+        let mid_id = d_mv.alloc_id();
+        let mut map = Appearance::default_art();
+        map.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        let msq = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0), Point::new(100.0, 200.0)],
+            true,
+        ));
+        d_mv.insert(Some(lm), 0, Node::path(mid_id, msq, map)).unwrap();
+        let sm = Selection { objects: vec![mid_id], ..Default::default() };
+        let cm0 = cx(&d_mv, &sm, &p);
+        let mut tm = WidthTool::default();
+        let mh0 = tm.visible_start_handles(&cm0)[0];
+        let mc0 = mh0.center(&cm0);
+        tm.pointer(&cm0, &ev(PointerKind::Move, mc0.x, mc0.y, Mods::default()));
+        assert_eq!(tm.cursor(&cm0, mc0, Mods::default()), Cursor::WidthPoint);
+        d_mv.node_mut(mid_id).unwrap().appearance.stroke_mut().unwrap().profile_start = 0.5;
+        let cm1 = cx(&d_mv, &sm, &p);
+        assert_eq!(tm.cursor(&cm1, mc0, Mods::default()), Cursor::Width, "relocated start handle clears hover cursor");
+        assert_eq!(
+            tm.overlays(&cm1).iter().filter(|o| matches!(o, Overlay::HoverText { .. })).count(),
+            0,
+            "relocated start handle clears hover arrows/tooltip"
+        );
+
+        // Dragging start_handle from an overlapped interior edge (.625) to an exposed outside edge (.125)
+        // updates h.left live during the drag for Outside alignment.
+        let mut d_ov = Document::new(500.0, 500.0);
+        let lo = d_ov.layers[0].id;
+        let ov_id = d_ov.alloc_id();
+        let mut oap = Appearance::default_art();
+        {
+            let st = oap.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile = Some(WidthProfile::taper_end());
+            st.profile_start = 0.625;
+        }
+        let r1 = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)], true);
+        let r2 = SubPath::polyline(&[Point::new(0.0, 200.0), Point::new(250.0, 200.0), Point::new(250.0, 400.0), Point::new(0.0, 400.0)], true);
+        d_ov.insert(Some(lo), 0, Node::path(ov_id, PathData::new(vec![r1, r2]), oap)).unwrap();
+        let so = Selection { objects: vec![ov_id], ..Default::default() };
+        let co = cx(&d_ov, &so, &p);
+        let mut to = WidthTool::default();
+        let h0 = to.visible_start_handles(&co)[0];
+        assert_eq!(h0.left, 0.0, "overlapped bottom edge starts with 0 outer reach");
+        let hc0 = h0.tip(&co) + h0.n * co.tol(12.0);
+        to.pointer(&co, &ev(PointerKind::Down, hc0.x, hc0.y, Mods::default()));
+        // Drag from bottom edge (200, 300) to exposed top edge (200, 100).
+        to.pointer(&co, &ev(PointerKind::Drag, hc0.x, hc0.y - 200.0, Mods::default()));
+        let active_h = to.start_drag.as_ref().unwrap().0;
+        assert!((active_h.left - 20.0).abs() < 1e-6, "exposed top edge recomputes h.left to 20: {}", active_h.left);
+        to.pointer(&co, &ev(PointerKind::Up, hc0.x, hc0.y - 200.0, Mods::default()));
+    }
+
+    #[test]
+    fn start_probe_stays_local_near_overlap() {
+        let p = paint();
+        // Long edge (10,000 pt) with start at 1/8500 stays clear of an overlapping sibling contour
+        // starting just 5 pt past x = 100.
+        let mut d = Document::new(11000.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        {
+            let st = ap.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile = Some(WidthProfile::taper_end());
+            st.profile_start = 1.0 / 8500.0;
+        }
+        let main_rect =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(10100.0, 100.0), Point::new(10100.0, 200.0), Point::new(100.0, 200.0)], true);
+        let sibling =
+            SubPath::polyline(&[Point::new(105.0, 50.0), Point::new(500.0, 50.0), Point::new(500.0, 200.0), Point::new(105.0, 200.0)], true);
+        d.insert(Some(l), 0, Node::path(id, PathData::new(vec![main_rect, sibling]), ap)).unwrap();
+        let sel = Selection { objects: vec![id], ..Default::default() };
+        let c = cx(&d, &sel, &p);
+        let hs = WidthTool::default().visible_start_handles(&c);
+        assert!((hs[0].left - 20.0).abs() < 1e-6, "start near x=102.4 stays outside sibling overlap: {}", hs[0].left);
+    }
+
+    #[test]
+    fn visible_width_handle_beats_start_triangle() {
+        let p = paint();
+        let mut d2 = Document::new(500.0, 500.0);
+        let l2 = d2.layers[0].id;
+        let owner_b = d2.alloc_id();
+        let mut ap_b = Appearance::default_art();
+        {
+            let st = ap_b.stroke_mut().unwrap();
+            st.width = 40.0;
+            // Start at t=0 has narrow half-width 4 pt (so tri_center is 11 pt off centerline: within
+            // `edit_spot_at` reach=24, yet outside `owner_b`'s own width handle tol=5).
+            st.profile = Some(WidthProfile { points: vec![(0.0, 0.2, 0.2), (0.5, 1.0, 1.0), (1.0, 0.2, 0.2)] });
+        }
+        let path_b = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 180.0), Point::new(200.0, 180.0), Point::new(200.0, 240.0), Point::new(100.0, 240.0)],
+            true,
+        ));
+        d2.insert(Some(l2), 0, Node::path(owner_b, path_b, ap_b)).unwrap();
+        let sel_b = Selection { objects: vec![owner_b], ..Default::default() };
+        let c_tri = cx(&d2, &sel_b, &p);
+        let tri_h = WidthTool::default().visible_start_handles(&c_tri)[0];
+        let tri_center = tri_h.center(&c_tri);
+
+        let owner_a = d2.alloc_id();
+        let mut ap_a = Appearance::default_art();
+        {
+            let st = ap_a.stroke_mut().unwrap();
+            st.width = 40.0;
+            st.profile = Some(WidthProfile::lens());
+        }
+        let path_a = PathData::single(SubPath::polyline(
+            &[Point::new(tri_center.x - 50.0, tri_center.y - 20.0), Point::new(tri_center.x + 50.0, tri_center.y - 20.0)],
+            false,
+        ));
+        d2.insert(Some(l2), 1, Node::path(owner_a, path_a, ap_a)).unwrap();
+        let mut t2 = WidthTool { selected: Some((owner_a, vec![0.5])), hover_start: Some((tri_h, tri_center)), ..Default::default() };
+        let c2 = cx(&d2, &sel_b, &p);
+        assert!(t2.live_hover_start(&c2).is_none(), "selected visible handle end clears live_hover_start");
+        assert!(t2.start_handle_at(&c2, tri_center).is_none(), "selected visible handle end beats start triangle");
+        t2.pointer(&c2, &ev(PointerKind::Move, tri_center.x, tri_center.y, Mods::default()));
+        assert!(t2.hover_start.is_none(), "Move must not hover start triangle over selected width handle");
+        assert!(!t2.overlays(&c2).iter().any(|o| matches!(o, Overlay::HoverText { .. })), "start hover text must stay hidden");
+        t2.pointer(&c2, &ev(PointerKind::Down, tri_center.x, tri_center.y, Mods::default()));
+        assert!(t2.start_drag.is_none(), "Down must not drag start triangle over selected width handle");
+    }
+
+    #[test]
+    fn indexed_start_handles_scale_to_many_subpaths_and_cache() {
+        let p = paint();
+        let mut d = Document::new(20_000.0, 20_000.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        {
+            let st = ap.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile = Some(WidthProfile::taper_end());
+        }
+        // 400 disjoint rectangles plus an enclosing outer + inner hole compound check.
+        let mut subs: Vec<SubPath> = (0..400)
+            .map(|i| {
+                let x = (i % 20) as f64 * 200.0 + 10.0;
+                let y = (i / 20) as f64 * 200.0 + 10.0;
+                SubPath::polyline(&[Point::new(x, y), Point::new(x + 80.0, y), Point::new(x + 80.0, y + 80.0), Point::new(x, y + 80.0)], true)
+            })
+            .collect();
+        subs.push(SubPath::polyline(
+            &[Point::new(5000.0, 5000.0), Point::new(5200.0, 5000.0), Point::new(5200.0, 5200.0), Point::new(5000.0, 5200.0)],
+            true,
+        ));
+        subs.push(SubPath::polyline(
+            &[Point::new(5040.0, 5040.0), Point::new(5040.0, 5160.0), Point::new(5160.0, 5160.0), Point::new(5160.0, 5040.0)],
+            true,
+        ));
+        d.insert(Some(l), 0, Node::path(id, PathData::new(subs), ap)).unwrap();
+        let sel = Selection { objects: vec![id], ..Default::default() };
+        let c = cx(&d, &sel, &p);
+        let tool = WidthTool::default();
+        let hs = tool.start_handles_for(&c, id);
+        assert_eq!(hs.len(), 402);
+        assert!((hs[0].left - 20.0).abs() < 1e-6);
+        assert!((hs[401].left - 20.0).abs() < 1e-6, "inner hole keeps +20 outer reach: {}", hs[401].left);
+        assert_eq!(tool.start_cache.borrow().len(), 1);
+        let hs_again = tool.start_handles_for(&c, id);
+        assert_eq!(hs_again.len(), 402);
+        assert!((hs_again[401].left - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn group_jump_to_opposite_edge_does_not_unwrap_and_compound_drag_updates_sibling_triangles() {
+        let p = paint();
+        // 200 x 4 thin rectangle: jumping 4 pt from top edge (50/408) to bottom edge (354/408)
+        // must move forward by +304/408 (not unwrap -104/408 across the nonadjacent seam).
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        {
+            let st = ap.stroke_mut().unwrap();
+            st.width = 2.0;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (50.0 / 408.0, 1.5, 1.5), (0.25, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let thin =
+            PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(200.0, 0.0), Point::new(200.0, 4.0), Point::new(0.0, 4.0)], true));
+        d.insert(Some(l), 0, Node::path(id, thin, ap)).unwrap();
+        let mut t = WidthTool { selected: Some((id, vec![50.0 / 408.0, 0.25])), ..Default::default() };
+        let s = Selection::default();
+        let c = cx(&d, &s, &p);
+        assert!(!t.pointer(&c, &ev(PointerKind::Down, 50.0, 0.0, Mods::default())).is_empty());
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, 50.0, 4.0, Mods::default()));
+        let [Action::Preview(_, val)] = drag.as_slice() else { panic!("expected group preview: {drag:?}") };
+        let pts: Vec<Vec<f64>> = serde_json::from_value(val["points"].clone()).unwrap();
+        assert!(
+            pts.iter().any(|pt| (pt[0] - 354.0 / 408.0).abs() < 1e-3 && (pt[1] - 1.5).abs() < 1e-6),
+            "opposite-edge jump stays positive (+304/408): {pts:?}"
+        );
+
+        // Compound path with 2 members: dragging one member's start triangle previews both at new offset.
+        let mut dc = Document::new(500.0, 500.0);
+        let lc = dc.layers[0].id;
+        let m1 = dc.alloc_id();
+        let m2 = dc.alloc_id();
+        let cid = dc.alloc_id();
+        let s1 = PathData::single(SubPath::polyline(
+            &[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)],
+            true,
+        ));
+        let s2 = PathData::single(SubPath::polyline(
+            &[Point::new(200.0, 0.0), Point::new(300.0, 0.0), Point::new(300.0, 100.0), Point::new(200.0, 100.0)],
+            true,
+        ));
+        let mut cap = Appearance::default_art();
+        {
+            let st = cap.stroke_mut().unwrap();
+            st.profile = Some(WidthProfile::lens());
+            st.profile_start = 0.125;
+        }
+        let mut compound = Node::new(
+            cid,
+            NodeKind::Compound {
+                children: vec![Arc::new(Node::path(m1, s1, Appearance::default())), Arc::new(Node::path(m2, s2, Appearance::default()))],
+                rule: FillRule::NonZero,
+            },
+        );
+        compound.appearance = cap.into();
+        dc.insert(Some(lc), 0, compound).unwrap();
+        let sc = Selection { objects: vec![cid], ..Default::default() };
+        let cc = cx(&dc, &sc, &p);
+        let mut tc = WidthTool::default();
+        let hs0 = tc.visible_start_handles(&cc);
+        let center0 = hs0[0].center(&cc);
+        tc.pointer(&cc, &ev(PointerKind::Down, center0.x, center0.y, Mods::default()));
+        // Drag from x=50 (0.125) on member 1 to bottom-right side x=100, y=50 (0.375).
+        tc.pointer(&cc, &ev(PointerKind::Drag, 100.0, 50.0, Mods::default()));
+        let handles_after: Vec<Point> = tc
+            .overlays(&cc)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::Path { path, .. } => Some(path.bounding_box().center()),
+                _ => None,
+            })
+            .collect();
+        // Sibling triangle on member 2 (x = 200..300) at 0.375 sits on right edge (x > 300, y ~ 50), not top edge (x ~ 250, y < 0).
+        assert!(handles_after.iter().any(|q| q.x > 300.0 && (q.y - 50.0).abs() < 15.0), "sibling triangle moves to 0.375: {handles_after:?}");
+
+        // Short grouped drag across a redundant anchor near the 0/1 seam unwraps normally (+0.025, not -0.975).
+        let mut d_sub = Document::new(500.0, 500.0);
+        let l_sub = d_sub.layers[0].id;
+        let id_sub = d_sub.alloc_id();
+        let mut ap_sub = Appearance::default_art();
+        {
+            let st = ap_sub.stroke_mut().unwrap();
+            st.width = 4.0;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.8625, 1.5, 1.5), (1.0, 1.0, 1.0)] });
+        }
+        let sub_poly = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(101.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_sub.insert(Some(l_sub), 0, Node::path(id_sub, sub_poly, ap_sub)).unwrap();
+        let mut t_sub = WidthTool { selected: Some((id_sub, vec![0.8625, 0.5])), ..Default::default() };
+        let c_sub = cx(&d_sub, &s, &p);
+        assert!(!t_sub.pointer(&c_sub, &ev(PointerKind::Down, 100.0, 110.0, Mods::default())).is_empty());
+        let drag_sub = t_sub.pointer(&c_sub, &ev(PointerKind::Drag, 110.0, 100.0, Mods::default()));
+        let [Action::Preview(_, val_sub)] = drag_sub.as_slice() else { panic!("expected group preview: {drag_sub:?}") };
+        let pts_sub: Vec<Vec<f64>> = serde_json::from_value(val_sub["points"].clone()).unwrap();
+        assert!(
+            pts_sub.iter().any(|pt| (pt[0] - 0.8875).abs() < 1e-3 && (pt[1] - 1.5).abs() < 1e-6)
+                && pts_sub.iter().any(|pt| (pt[0] - 0.525).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6),
+            "subdivided seam crossing stays short (+0.025): {pts_sub:?}"
+        );
+
+        // After a clamped grouped move, the next opposite-edge jump uses the prior raw point for the chord test.
+        let mut d_tri = Document::new(500.0, 500.0);
+        let l_tri = d_tri.layers[0].id;
+        let id_tri = d_tri.alloc_id();
+        let mut ap_tri = Appearance::default_art();
+        {
+            let st = ap_tri.stroke_mut().unwrap();
+            st.width = 4.0;
+            st.profile_start = 0.5;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.01, 1.5, 1.5), (0.2, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let tri_sp = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 104.0)], true);
+        let p_press = eval_fraction(&tri_sp, 0.51).unwrap().0;
+        let p_clamp = eval_fraction(&tri_sp, 0.125).unwrap().0;
+        let p_jump = eval_fraction(&tri_sp, 0.875).unwrap().0;
+        d_tri.insert(Some(l_tri), 0, Node::path(id_tri, PathData::single(tri_sp), ap_tri)).unwrap();
+        let mut t_tri = WidthTool { selected: Some((id_tri, vec![0.01, 0.2])), ..Default::default() };
+        let c_tri = cx(&d_tri, &s, &p);
+        assert!(!t_tri.pointer(&c_tri, &ev(PointerKind::Down, p_press.x, p_press.y, Mods::default())).is_empty());
+        assert!(!t_tri.pointer(&c_tri, &ev(PointerKind::Drag, p_clamp.x, p_clamp.y, Mods::default())).is_empty());
+        let drag_tri = t_tri.pointer(&c_tri, &ev(PointerKind::Drag, p_jump.x, p_jump.y, Mods::default()));
+        let [Action::Preview(_, val_tri)] = drag_tri.as_slice() else { panic!("expected group preview: {drag_tri:?}") };
+        let pts_tri: Vec<Vec<f64>> = serde_json::from_value(val_tri["points"].clone()).unwrap();
+        assert!(
+            pts_tri.iter().any(|pt| (pt[0] - 0.375).abs() < 1e-3 && (pt[1] - 1.5).abs() < 1e-6)
+                && pts_tri.iter().any(|pt| (pt[0] - 0.565).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6),
+            "opposite-edge jump after clamp keeps raw chord check: {pts_tri:?}"
+        );
+    }
+
+    #[test]
+    fn shifted_corner_seam_normals_and_escape_clearing() {
+        let p = paint();
+        let s = Selection::default();
+        // Shifted corner seam (0.25 at (300, 100)) preserves outgoing tangent for t=0 and incoming tangent for t=1.
+        let mut d_corner = Document::new(500.0, 500.0);
+        let l_corner = d_corner.layers[0].id;
+        let id_corner = d_corner.alloc_id();
+        let mut ap_corner = Appearance::default_art();
+        {
+            let st = ap_corner.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile_start = 0.25;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 3.0, 3.0)] });
+        }
+        let sq_corner = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_corner.insert(Some(l_corner), 0, Node::path(id_corner, sq_corner, ap_corner)).unwrap();
+        let c_corner = cx(&d_corner, &s, &p);
+        let wpts = WidthTool::points_of(&c_corner, id_corner, id_corner, 0, [None, None]);
+        // t=0 outgoing handle along right edge sits at (305, 100); dragging right to (310, 100) doubles width factor 1 -> 2.
+        assert!((wpts[0].p + wpts[0].n * wpts[0].left).distance(Point::new(305.0, 100.0)) < 1e-6, "outgoing handle at (305, 100): {:?}", wpts[0]);
+        assert!((wpts[1].p + wpts[1].n * wpts[1].left).distance(Point::new(300.0, 85.0)) < 1e-6, "incoming handle at (300, 85): {:?}", wpts[1]);
+        let mut t_corner = WidthTool::default();
+        assert!(!t_corner.pointer(&c_corner, &ev(PointerKind::Down, 305.0, 100.0, Mods::default())).is_empty());
+        let drag_c = t_corner.pointer(&c_corner, &ev(PointerKind::Drag, 310.0, 100.0, Mods::default()));
+        let [Action::Preview(_, val_c)] = drag_c.as_slice() else { panic!("expected width preview: {drag_c:?}") };
+        assert!((val_c["left"].as_f64().unwrap() - 10.0).abs() < 1e-6, "horizontal drag updates outgoing corner width to 10 pt: {val_c}");
+
+        // Grouped Move landing exactly on t=0.0 updates d.spot.n to outgoing edge normal and Escape/drop_press clear hover_start.
+        let mut t_zero = WidthTool::default();
+        assert!(!t_zero.pointer(&c_corner, &ev(PointerKind::Down, 300.0, 200.0, Mods::default())).is_empty());
+        // Dragging from t=0.25 (300, 200) relative to start=0.25 (300, 100) upward to corner (300, 100) lands at unclamped=0.0.
+        let mut d_g = Document::new(500.0, 500.0);
+        let l_g = d_g.layers[0].id;
+        let id_g = d_g.alloc_id();
+        let mut ap_g = Appearance::default_art();
+        {
+            let st = ap_g.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile_start = 0.25;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.125, 2.0, 2.0), (0.5, 1.5, 1.5), (1.0, 1.0, 1.0)] });
+        }
+        let sq_g = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_g.insert(Some(l_g), 0, Node::path(id_g, sq_g, ap_g)).unwrap();
+        let c_g = cx(&d_g, &s, &p);
+        let mut tg = WidthTool { selected: Some((id_g, vec![0.125, 0.5])), ..Default::default() };
+        assert!(!tg.pointer(&c_g, &ev(PointerKind::Down, 300.0, 200.0, Mods::default())).is_empty());
+        // Drag by -0.125 along right edge so selected 0.125 lands at exact 0.0 -> (300, 100), outgoing edge goes down so left_normal is (+1, 0).
+        let _ = tg.pointer(&c_g, &ev(PointerKind::Drag, 300.0, 100.0, Mods::default()));
+        let drag_spot = tg.drag.as_ref().unwrap().spot;
+        assert!((drag_spot.n.x - 1.0).abs() < 1e-6 && drag_spot.n.y.abs() < 1e-6, "exact 0.0 grouped endpoint uses outgoing normal: {:?}", drag_spot);
+
+        // Escape and drop_press clear hover_start when cancelling start_drag.
+        let h_dummy = StartHandle {
+            owner: id_g,
+            id: id_g,
+            sub: 0,
+            start: 0.25,
+            p: Point::new(300.0, 100.0),
+            tan: Vec2::new(0.0, 1.0),
+            n: Vec2::new(1.0, 0.0),
+            left: 5.0,
+        };
+        let mut t_esc =
+            WidthTool { start_drag: Some((h_dummy, Vec2::ZERO)), hover_start: Some((h_dummy, Point::new(300.0, 100.0))), ..Default::default() };
+        assert_eq!(t_esc.key(&c_g, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+        assert!(t_esc.hover_start.is_none());
+        let mut t_drop =
+            WidthTool { start_drag: Some((h_dummy, Vec2::ZERO)), hover_start: Some((h_dummy, Point::new(300.0, 100.0))), ..Default::default() };
+        let _ = t_drop.drop_press(&c_g);
+        assert!(t_drop.hover_start.is_none());
+
+        // Subdivided straight edge with collinear anchor at (115, 100) still wraps across the seam (moves to .895, .535).
+        let mut d_sub2 = Document::new(500.0, 500.0);
+        let l_sub2 = d_sub2.layers[0].id;
+        let id_sub2 = d_sub2.alloc_id();
+        let mut ap_sub2 = Appearance::default_art();
+        {
+            let st = ap_sub2.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.86, 1.5, 1.5), (1.0, 1.0, 1.0)] });
+        }
+        let sub2_poly = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(115.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_sub2.insert(Some(l_sub2), 0, Node::path(id_sub2, sub2_poly, ap_sub2)).unwrap();
+        let c_sub2 = cx(&d_sub2, &s, &p);
+        let mut t_sub2 = WidthTool { selected: Some((id_sub2, vec![0.86, 0.5])), ..Default::default() };
+        assert!(!t_sub2.pointer(&c_sub2, &ev(PointerKind::Down, 100.0, 112.0, Mods::default())).is_empty());
+        let drag_sub2 = t_sub2.pointer(&c_sub2, &ev(PointerKind::Drag, 116.0, 100.0, Mods::default()));
+        let [Action::Preview(_, val_sub2)] = drag_sub2.as_slice() else { panic!("expected group preview: {drag_sub2:?}") };
+        let pts_sub2: Vec<Vec<f64>> = serde_json::from_value(val_sub2["points"].clone()).unwrap();
+        assert!(
+            pts_sub2.iter().any(|pt| (pt[0] - 0.895).abs() < 1e-3 && (pt[1] - 1.5).abs() < 1e-6)
+                && pts_sub2.iter().any(|pt| (pt[0] - 0.535).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6),
+            "collinear subdivision keeps grouped seam crossing (.895, .535): {pts_sub2:?}"
+        );
+
+        // Overlapping inner fill rect (y=99..110) on Outside stroke still places start triangle outside y=80.
+        let mut d_out = Document::new(500.0, 500.0);
+        let l_out = d_out.layers[0].id;
+        let id_out = d_out.alloc_id();
+        let mut ap_out = Appearance::default_art();
+        {
+            let st = ap_out.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let sq_cw =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)], true);
+        let rect_cut =
+            SubPath::polyline(&[Point::new(150.0, 99.0), Point::new(250.0, 99.0), Point::new(250.0, 110.0), Point::new(150.0, 110.0)], true);
+        d_out.insert(Some(l_out), 0, Node::path(id_out, PathData::new(vec![sq_cw, rect_cut]), ap_out)).unwrap();
+        let mut c_out = cx(&d_out, &s, &p);
+        c_out.zoom = 1.0;
+        let t_out = WidthTool { hover_start_owner: Some(id_out), ..Default::default() };
+        let hs = t_out.visible_start_handles(&c_out);
+        assert!(hs[0].left >= 19.5, "Outside start handle clears outer painted edge past y=80: {:?}", hs[0]);
+
+        // Start drag previews width-point markers at h.start while document keeps old offset.
+        let mut d_ov = Document::new(500.0, 500.0);
+        let l_ov = d_ov.layers[0].id;
+        let id_ov = d_ov.alloc_id();
+        let mut ap_ov = Appearance::default_art();
+        {
+            let st = ap_ov.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let sq_ov =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)], true);
+        let p_mid = eval_fraction(&sq_ov, 0.875).unwrap().0; // 0.375 + 0.5 = 0.875
+        d_ov.insert(Some(l_ov), 0, Node::path(id_ov, PathData::single(sq_ov), ap_ov)).unwrap();
+        let c_ov = cx(&d_ov, &s, &p);
+        let h_ov = StartHandle {
+            owner: id_ov,
+            id: id_ov,
+            sub: 0,
+            start: 0.375,
+            p: Point::new(300.0, 200.0),
+            tan: Vec2::new(0.0, 1.0),
+            n: Vec2::new(1.0, 0.0),
+            left: 5.0,
+        };
+        let t_ov = WidthTool { selected: Some((id_ov, vec![0.5])), start_drag: Some((h_ov, Vec2::ZERO)), ..Default::default() };
+        let ovs = t_ov.overlays(&c_ov);
+        let has_preview_line = ovs.iter().any(|ov| matches!(ov, Overlay::Line { a, b, .. } if a.midpoint(*b).distance(p_mid) < 1e-6));
+        assert!(has_preview_line, "start drag overlays move width markers to h.start (0.875)");
+
+        // eval_fraction_side(0.2500000005, None/Some(true)) stays on the second edge of a 200 pt square (vertical tangent).
+        let sq200 =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)], true);
+        let (_, tan_none) = eval_fraction_side(&sq200, 0.2500000005, None).unwrap();
+        let (_, tan_in) = eval_fraction_side(&sq200, 0.2500000005, Some(true)).unwrap();
+        assert!(tan_none.x.abs() < 1e-6 && (tan_none.y - 1.0).abs() < 1e-6, "strict None selects second edge: {tan_none:?}");
+        assert!(tan_in.x.abs() < 1e-6 && (tan_in.y - 1.0).abs() < 1e-6, "rounding-scale Some(true) selects second edge: {tan_in:?}");
+
+        // Coincident duplicate anchor at (115, 100) still wraps grouped seam drag across top edge.
+        let dup_sp = SubPath::polyline(
+            &[
+                Point::new(100.0, 100.0),
+                Point::new(115.0, 100.0),
+                Point::new(115.0, 100.0),
+                Point::new(300.0, 100.0),
+                Point::new(300.0, 300.0),
+                Point::new(100.0, 300.0),
+            ],
+            true,
+        );
+        assert!(crosses_closed_seam(&dup_sp, 0.985, 0.02, 20.0), "zero-length segment does not split collinear top edge");
+
+        let sharp_sp = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 215.47)], true);
+        let sharp_chord = eval_fraction(&sharp_sp, 0.95).unwrap().0.distance(eval_fraction(&sharp_sp, 0.05).unwrap().0);
+        assert!(crosses_closed_seam(&sharp_sp, 0.95, 0.05, sharp_chord), "short drag across a sharp closed seam corner must retain wrap");
+
+        // NonZero three clockwise rectangles leaving an un-probed outside painted band y=281..289 clear it.
+        let mut d_band = Document::new(1200.0, 1400.0);
+        let lb = d_band.layers[0].id;
+        let ib = d_band.alloc_id();
+        let mut apb = Appearance::basic(
+            vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE),
+            vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+            160.0,
+        );
+        {
+            let st = apb.stroke_mut().unwrap();
+            st.align = StrokeAlign::Outside;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        }
+        let main_cw =
+            SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(1100.0, 300.0), Point::new(1100.0, 1300.0), Point::new(100.0, 1300.0)], true);
+        let band_top =
+            SubPath::polyline(&[Point::new(400.0, 130.0), Point::new(800.0, 130.0), Point::new(800.0, 281.0), Point::new(400.0, 281.0)], true);
+        let band_bot =
+            SubPath::polyline(&[Point::new(400.0, 289.0), Point::new(800.0, 289.0), Point::new(800.0, 301.0), Point::new(400.0, 301.0)], true);
+        d_band.insert(Some(lb), 0, Node::path(ib, PathData::new(vec![main_cw, band_top, band_bot]), apb)).unwrap();
+        let mut sb = Selection::default();
+        sb.objects.push(ib);
+        let cb = cx(&d_band, &sb, &p);
+        let tb = WidthTool::default();
+        let hb = tb.visible_start_handles(&cb).into_iter().find(|h| h.sub == 0).unwrap();
+        assert!((hb.left - 19.0).abs() < 1e-4, "outer painted band y=281..289 gives reach 19.0, got {}", hb.left);
+
+        // Zero-length closed contour gets no start triangle while valid sibling contour keeps one.
+        let mut d_zero = Document::new(500.0, 500.0);
+        let l_zero = d_zero.layers[0].id;
+        let id_zero = d_zero.alloc_id();
+        let mut ap_zero = Appearance::default_art();
+        ap_zero.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        let deg_sp = SubPath::polyline(&[Point::new(50.0, 50.0), Point::new(50.0, 50.0), Point::new(50.0, 50.0)], true);
+        d_zero.insert(Some(l_zero), 0, Node::path(id_zero, PathData::new(vec![deg_sp, sq200.clone()]), ap_zero)).unwrap();
+        let c_zero = cx(&d_zero, &s, &p);
+        let t_zero_h = WidthTool { hover_start_owner: Some(id_zero), ..Default::default() };
+        let zhs = t_zero_h.visible_start_handles(&c_zero);
+        assert_eq!(zhs.len(), 1);
+        assert_eq!(zhs[0].sub, 1, "only nonzero sibling contour gets a start triangle");
+
+        // Mixed open + closed compound path shows a start triangle on its closed subpath only.
+        let mut d_mix = Document::new(500.0, 500.0);
+        let l_mix = d_mix.layers[0].id;
+        let closed_id = d_mix.alloc_id();
+        let open_id = d_mix.alloc_id();
+        let comp_id = d_mix.alloc_id();
+        let mut ap_mix = Appearance::default_art();
+        ap_mix.stroke_mut().unwrap().width = 8.0;
+        ap_mix.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        ap_mix.stroke_mut().unwrap().profile_start = 0.25;
+        let closed_child = Arc::new(Node::path(closed_id, PathData::single(sq200.clone()), Appearance::default()));
+        let open_child = Arc::new(Node::path(
+            open_id,
+            PathData::single(SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(80.0, 10.0)], false)),
+            Appearance::default(),
+        ));
+        let mut comp = Node::new(comp_id, NodeKind::Compound { children: vec![closed_child, open_child], rule: FillRule::NonZero });
+        comp.appearance = ap_mix.into();
+        d_mix.insert(Some(l_mix), 0, comp).unwrap();
+        let s_mix = Selection { objects: vec![comp_id], ..Default::default() };
+        let c_mix = cx(&d_mix, &s_mix, &p);
+        let t_mix = WidthTool::default();
+        let mhs = t_mix.visible_start_handles(&c_mix);
+        assert_eq!(mhs.len(), 1);
+        assert_eq!(mhs[0].id, closed_id, "mixed compound shows start triangle on closed subpath only");
+
+        // Cache keyed by owner without a 64-entry cap does not thrash with 120 selected profiled paths
+        // across repeated overlays, pointer moves, and cursor queries.
+        let mut d_many = Document::new(2000.0, 2000.0);
+        let l_many = d_many.layers[0].id;
+        let mut s_many = Selection::default();
+        for k in 0..120 {
+            let id = d_many.alloc_id();
+            let x = (k % 12) as f64 * 120.0 + 20.0;
+            let y = (k / 12) as f64 * 120.0 + 20.0;
+            let sp = SubPath::polyline(&[Point::new(x, y), Point::new(x + 80.0, y), Point::new(x + 80.0, y + 80.0), Point::new(x, y + 80.0)], true);
+            let mut ap = Appearance::default_art();
+            ap.stroke_mut().unwrap().width = 6.0;
+            ap.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+            d_many.insert(Some(l_many), k, Node::path(id, PathData::single(sp), ap)).unwrap();
+            s_many.objects.push(id);
+        }
+        let c_many = cx(&d_many, &s_many, &p);
+        let mut t_many = WidthTool::default();
+        for frame in 0..3 {
+            let pt = Point::new(50.0 + frame as f64 * 10.0, 50.0);
+            t_many.pointer(&c_many, &ev(PointerKind::Move, pt.x, pt.y, Mods::default()));
+            let _ = t_many.overlays(&c_many);
+            let _ = t_many.cursor(&c_many, pt, Mods::default());
+        }
+        assert_eq!(t_many.start_builds.get(), 120, "120 selected paths build start handles once per revision without thrashing");
     }
 }
