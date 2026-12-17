@@ -1129,6 +1129,10 @@ pub struct UiState {
     /// panel's eye button is held down ([`vectorcraft_render::RenderOptions::trace_source`]).
     #[serde(skip)]
     pub trace_hold_source: Option<std::sync::Arc<Vec<vectorcraft_doc::NodeId>>>,
+    /// The window whose pointer holds the eye button down: the main window, or the floating
+    /// window of the Image Trace panel. The hold ends when that window's pointer is released.
+    #[serde(skip)]
+    pub trace_hold_viewport: egui::ViewportId,
     /// Ignore Color's one-shot canvas sampler; independent of the eye button's press lifetime.
     #[serde(skip)]
     pub trace_ignore_sampler: Option<TraceIgnoreSampler>,
@@ -1804,6 +1808,7 @@ impl Default for UiState {
             psd_import: Value::Null,
             home: None,
             trace_hold_source: None,
+            trace_hold_viewport: egui::ViewportId::ROOT,
             trace_ignore_sampler: None,
             layers_panel: Default::default(),
             navigator_panel: Default::default(),

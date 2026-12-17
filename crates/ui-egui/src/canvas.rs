@@ -109,11 +109,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // passes the tool host gives it in.
     let ended = crate::panels::image_trace::refresh_ignore_sampler(app);
     app.ui.trace_pick_stale = (ended || app.ui.trace_pick_stale) && ui.input(|i| i.pointer.primary_pressed());
-    // A release ends the Image Trace panel's eye-button hold, also when the panel is no longer
-    // drawn, so a later press elsewhere does not show the source image.
-    if app.ui.trace_hold_source.is_some() && !ui.input(|i| i.pointer.any_down()) {
-        app.ui.trace_hold_source = None;
-    }
+    end_released_trace_hold(app, ui.ctx());
     // A document that opened, closed or became active since Home was chosen replaces it.
     if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
         app.ui.home = None;
@@ -141,6 +137,17 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     show_document(app, ui, win, BodyKind::Live);
+}
+
+/// End the Image Trace panel's eye-button hold once the primary button is up, also when the panel
+/// is no longer drawn, so a later press elsewhere does not show the source image. The button is
+/// read in the window the hold started in ([`crate::state::UiState::trace_hold_viewport`]): a
+/// floating panel's window has a pointer of its own, which the main window does not see. The
+/// document area calls it every frame, tiled and floating documents included.
+pub(crate) fn end_released_trace_hold(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.ui.trace_hold_source.is_some() && !ctx.input_for(app.ui.trace_hold_viewport, |i| i.pointer.primary_down()) {
+        app.ui.trace_hold_source = None;
+    }
 }
 
 /// What the body of one pass hands back to the host.
