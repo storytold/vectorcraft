@@ -22357,7 +22357,10 @@ Edit `d` on an ordinary path with no object-level effects that carries `data-vc-
 marked `data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs
 a group. The marked path updates the geometry of the whole object. Use the canvas for paths with object-level
 effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
-wedges or images. SVG Source does not mark synthetic text outlines as editable paths. The draft and the
+wedges or images. SVG Source does not mark synthetic text outlines as editable paths. A `d` value that
+changes only whitespace, separators or the spelling of its numbers (`10`, `10.0` or `1e1`) leaves the native path
+unchanged and adds no undo step. Any other change, including a coordinate past seven decimal places or a rewrite into
+other path commands, is a path edit. The draft and the
 resulting SVG source can each be up to 1 MiB.
 Actions record SVG Source edits only when the document changes. They replay the edits on the original objects
 in their original open drawing.

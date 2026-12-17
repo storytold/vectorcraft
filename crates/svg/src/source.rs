@@ -218,6 +218,150 @@ fn parse_path(data: &str, remaining: &mut usize) -> Result<BezPath, String> {
     Ok(path)
 }
 
+/// A command letter or a number in path data. A number holds its exact decimal value: the sign, the
+/// significant digits (split at the decimal point) and the power of ten.
+#[derive(Clone, Copy)]
+enum PathToken<'a> {
+    Command(char),
+    Number { negative: bool, whole: &'a str, fraction: &'a str, power: i64 },
+}
+
+impl PartialEq for PathToken<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Command(a), Self::Command(b)) => a == b,
+            (Self::Number { negative, whole, fraction, power }, Self::Number { negative: n, whole: w, fraction: f, power: p }) => {
+                negative == n && power == p && whole.bytes().chain(fraction.bytes()).eq(w.bytes().chain(f.bytes()))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A decimal number's exact value, so `10`, `10.0` and `1e1` give the same result while `10` and
+/// `10.0000000000000001` do not. Returns `None` for text that is not a number.
+fn decimal_token(text: &str) -> Option<PathToken<'_>> {
+    let (negative, rest) = match text.as_bytes().first()? {
+        b'-' => (true, text.get(1..)?),
+        b'+' => (false, text.get(1..)?),
+        _ => (false, text),
+    };
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(index) => (rest.get(..index)?, Some(rest.get(index + 1..)?)),
+        None => (rest, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let exponent_digits = exponent.map(|exponent| exponent.strip_prefix(['+', '-']).unwrap_or(exponent));
+    if (whole.is_empty() && fraction.is_empty())
+        || !digits(whole)
+        || !digits(fraction)
+        || exponent_digits.is_some_and(|exponent| exponent.is_empty() || !digits(exponent))
+    {
+        return None;
+    }
+    // Leading zeros come off the whole digits first, then the fraction; trailing zeros the other way round.
+    let whole_start = whole.trim_start_matches('0');
+    let fraction_start = if whole_start.is_empty() { fraction.trim_start_matches('0') } else { fraction };
+    let fraction_end = fraction_start.trim_end_matches('0');
+    let whole_end = if fraction_end.is_empty() { whole_start.trim_end_matches('0') } else { whole_start };
+    if whole_end.is_empty() && fraction_end.is_empty() {
+        // Zero, whatever its sign or exponent.
+        return Some(PathToken::Number { negative: false, whole: "", fraction: "", power: 0 });
+    }
+    let trailing_zeros = (fraction_start.len() - fraction_end.len()) + (whole_start.len() - whole_end.len());
+    let exponent = exponent.map_or(Some(0), |exponent| exponent.parse::<i64>().ok())?;
+    let power = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?.checked_add(i64::try_from(trailing_zeros).ok()?)?;
+    Some(PathToken::Number { negative, whole: whole_end, fraction: fraction_end, power })
+}
+
+/// Path data's commands and numbers in order. Text this reader does not take apart yields `None` once, and
+/// the tokens stop there. Whitespace, separators and the spelling of a number do not appear in the result.
+/// A comma must stand alone between two numbers.
+struct PathTokens<'a> {
+    data: &'a str,
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    after_number: bool,
+    comma: bool,
+    done: bool,
+}
+
+impl<'a> PathTokens<'a> {
+    fn new(data: &'a str) -> Self {
+        Self { data, chars: data.char_indices().peekable(), after_number: false, comma: false, done: false }
+    }
+
+    fn token(&mut self) -> Option<Option<PathToken<'a>>> {
+        while let Some(&(start, ch)) = self.chars.peek() {
+            if ch.is_ascii_whitespace() {
+                self.chars.next();
+            } else if ch == ',' {
+                if self.comma || !self.after_number {
+                    return Some(None);
+                }
+                self.comma = true;
+                self.chars.next();
+            } else if ch.is_ascii_alphabetic() && !matches!(ch, 'e' | 'E') {
+                if self.comma {
+                    return Some(None);
+                }
+                self.chars.next();
+                self.after_number = false;
+                return Some(Some(PathToken::Command(ch)));
+            } else {
+                self.comma = false;
+                let mut end = start;
+                let mut previous = None;
+                let mut seen_point = false;
+                let mut seen_exponent = false;
+                while let Some(&(index, ch)) = self.chars.peek() {
+                    let sign = matches!(ch, '+' | '-') && (index == start || matches!(previous, Some('e' | 'E')));
+                    let point = ch == '.' && !seen_point && !seen_exponent;
+                    let exponent = matches!(ch, 'e' | 'E') && !seen_exponent && index != start;
+                    if !(ch.is_ascii_digit() || sign || point || exponent) {
+                        break;
+                    }
+                    seen_point |= point;
+                    seen_exponent |= exponent;
+                    previous = Some(ch);
+                    end = index + ch.len_utf8();
+                    self.chars.next();
+                }
+                self.after_number = true;
+                return Some(self.data.get(start..end).and_then(decimal_token));
+            }
+        }
+        self.comma.then_some(None)
+    }
+}
+
+impl<'a> Iterator for PathTokens<'a> {
+    type Item = Option<PathToken<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let token = self.token();
+        self.done = !matches!(token, Some(Some(_)));
+        token
+    }
+}
+
+/// Whether a draft's path data differs from the projection only in whitespace, separators or number spelling.
+/// Any other change, including a coordinate past SVG Source's precision or a rewrite into other commands, is an edit.
+/// The comparison stops at the first difference.
+fn only_formatting_changed(projected: &str, draft: &str) -> bool {
+    let mut draft = PathTokens::new(draft);
+    for projected in PathTokens::new(projected) {
+        match (projected, draft.next()) {
+            (Some(a), Some(Some(b))) if a == b => {}
+            _ => return false,
+        }
+    }
+    draft.next().is_none()
+}
+
 /// An edit may change the ID, CSS class list and path data of an existing object. Structure and
 /// other attributes must match the projection, so an unsupported edit cannot silently lose native art.
 pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
@@ -295,6 +439,8 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
             return Err("SVG Source classes must use characters that SVG export can preserve".into());
         }
         let path = different("d")
+            // A change of path formatting alone keeps the native path, which can hold more precision than the projection.
+            .filter(|value| a.tag_name().name() != "path" || !only_formatting_changed(a.attribute("d").unwrap_or_default(), value))
             .map(|value| -> Result<SourcePathEdit, String> {
                 let bezier = parse_path(value, &mut remaining_path_elements)?;
                 let path = PathData::from_bezpath(&bezier);
@@ -643,6 +789,57 @@ mod tests {
         assert!(!edit.matches_native(&path("M0 0 L5 5")));
         let outside = SOURCE.replace("L10 10", &format!("L{} 10", MAX_COORD * 2.0));
         assert!(changes(SOURCE, &outside).is_err());
+    }
+
+    #[test]
+    fn path_formatting_changes_keep_the_native_path() {
+        let projected = source_path_data(&PathData::from_bezpath(&BezPath::from_svg("M0 0 C1 2 3 4 10 10").unwrap()));
+        let original = SOURCE.replace("M0 0 L10 10", &projected);
+        let reformatted = format!(" {} ", projected.replace(' ', "  ").replace('C', "\nC "));
+        assert_ne!(reformatted, projected);
+        let kept = changes_with_ids(&original, &original.replace(&projected, &reformatted)).unwrap();
+        assert!(kept.edits.is_empty());
+        assert!(kept.patches.is_empty());
+        // 10.0000000000000001 and 10 read as the same f64, but the draft names a different decimal value.
+        for end in ["10  11", "10  10.00000001", "10  10.0000000000000001"] {
+            let moved = original.replace(&projected, &reformatted.replace("10  10", end));
+            assert!(changes_with_ids(&original, &moved).unwrap().edits[0].path.is_some(), "{end}");
+        }
+        let spelled = SOURCE.replace("M0 0 L10 10", "M0,0L1e1+10.0");
+        assert!(changes(SOURCE, &spelled).unwrap().is_empty());
+        assert!(only_formatting_changed("M0 0 L10 10", "M0,0 L10 , 10"));
+        // Zero is zero whatever its sign or exponent, even one outside the i64 range.
+        assert!(only_formatting_changed("M0 0 L10 10", "M-0.0 0e9223372036854775808 L10 10"));
+        assert!(only_formatting_changed("M0.5 0 L10 10", "M50e-2 0 L1000.000e-2 10"));
+        assert!(!only_formatting_changed("M0 0 L10 10", "M0e 0 L10 10"));
+        assert!(!only_formatting_changed("M0 0 L10 10", "M0 0 L10 10 L"));
+        for misplaced in [",M0 0 L10 10", "M,0 0 L10 10", "M0 0,L10 10", "M0,,0 L10 10", "M0 0 L10 10,"] {
+            assert!(!only_formatting_changed("M0 0 L10 10", misplaced), "{misplaced}");
+        }
+        let relative = SOURCE.replace("M0 0 L10 10", "M0.1 0 L0.3 0");
+        assert!(changes(&relative, &relative.replace("L0.3 0", "l0.2 0")).unwrap()[0].path.is_some());
+        let far = SOURCE.replace("L10 10", "L1000000 10");
+        assert!(changes(&far, &far.replace("L1000000", "L1000000.000000001")).unwrap()[0].path.is_some());
+        // A handle may reach past the drawing range on valid artwork. Reformatting does not reject it.
+        let outside = SOURCE.replace("L10 10", &format!("C{} 0 10 10 10 10", MAX_COORD * 2.0));
+        assert!(changes(&outside, &outside.replace(" C", "  C")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn path_formatting_changes_do_not_use_the_path_edit_budget() {
+        // More elements than one edit may apply, and more than the path parsers read.
+        let long = format!("M0 0{}", " L1 1".repeat(100_010));
+        let short = r#"<path data-vc-source-node="43" d="M0 0 L5 5"/>"#;
+        let long_first = SOURCE.replace("M0 0 L10 10", &long).replace("</svg>", &format!("{short}</svg>"));
+        let short_first = SOURCE.replace("M0 0 L10 10", &long).replace("<path", &format!("{short}<path"));
+        for original in [long_first, short_first] {
+            let draft = original.replace(&long, &long.replace(" L", "  L")).replace("L5 5", "L6 6");
+            let edits = changes(&original, &draft).unwrap();
+            let [edit] = edits.as_slice() else { panic!("expected only the moved path") };
+            assert_eq!(edit.node, NodeId(43));
+            // A misplaced comma is not formatting, so the long path still goes through the path reader and fails.
+            assert!(changes(&original, &draft.replace(&long.replace(" L", "  L"), &format!(",{long}"))).is_err());
+        }
     }
 
     #[test]
