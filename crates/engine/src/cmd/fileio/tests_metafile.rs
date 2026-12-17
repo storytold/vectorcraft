@@ -95,6 +95,26 @@ fn raster_effects_are_written_as_images() {
     assert!(kinds.contains(&114), "the shadow is an image with transparency");
 }
 
+#[test]
+fn cropped_pdf_and_emf_keep_overlapping_opaque_raster_padding() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    for (x, trim, expected) in [(110, false, true), (110, true, true), (700, true, false)] {
+        let mut s = session(100.0, 100.0, 1);
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 30, "width": 12, "height": 12})).unwrap()["id"].clone();
+        s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}, "ids": [id]})).unwrap();
+        s.execute("document.rasterEffectsSettings", &json!({"resolution": 72, "background": "white", "clippingMask": false, "addAround": 20}))
+            .unwrap();
+        with_trim_inner_lobes(trim, || {
+            let pdf = b64(&s.execute("document.serialize", &json!({"format": "pdf", "artboard": 0, "preserveEditing": false})).unwrap());
+            let emf = b64(&s.execute("document.serialize", &json!({"format": "emf", "artboard": 0})).unwrap());
+            let pdf_has_image = String::from_utf8_lossy(&pdf).contains("/Subtype/Image");
+            let emf_has_image = emf_kinds(&emf).iter().any(|k| matches!(k, 81 | 114));
+            assert_eq!((pdf_has_image, emf_has_image), (expected, expected), "PDF and EMF, source x={x}, trim={trim}");
+        });
+    }
+}
+
 /// An export refused for an empty or non-finite artboard among the chosen ones, or for no
 /// artboard, gives the same error as before and turns no raster effect into an image; an export
 /// that goes ahead does so once, and writes what `document.export` writes.

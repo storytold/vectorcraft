@@ -36,6 +36,7 @@ mod paintedlook;
 pub(crate) mod placed_document;
 mod rasterize;
 mod setup;
+mod sourceicc;
 mod stackedmasks;
 mod strokegradient;
 mod strokeunion;

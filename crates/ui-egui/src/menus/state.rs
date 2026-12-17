@@ -1,4 +1,4 @@
-use super::run::{normalize_panel, toolbar_double, toolbar_panel};
+use super::run::{normalize_panel, opt_bool, toolbar_double, toolbar_panel};
 use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
@@ -82,7 +82,14 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .and_then(Value::as_str)
             .is_some_and(|g| crate::chrome::CONTROL_BAR_GROUPS.contains(&g) && !app.ui.control_bar_hidden_groups.contains(g)),
         "window.toolbar" => crate::toolbar::shown(&app.ui),
-        "window.toolbarAdvanced" => app.ui.toolbar_advanced,
+        // With an `advanced` param the item picks that layout (the Edit Toolbar drawer's Basic and Advanced rows), and
+        // is checked while the Tools panel has it; omitted or null, it turns Advanced on and off. Any other `advanced`,
+        // which the command rejects, is never checked.
+        "window.toolbarAdvanced" => match opt_bool(p, "advanced") {
+            Ok(None) => app.ui.toolbar_advanced,
+            Ok(Some(advanced)) => advanced == app.ui.toolbar_advanced,
+            Err(_) => false,
+        },
         "window.toolbarCompact" => app.ui.toolbar_compact,
         "window.toolbarColumns" => toolbar_panel(&app.ui, p).is_ok_and(|panel| toolbar_double(&app.ui, &panel)),
         "window.editToolbar" => {
@@ -376,7 +383,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         // Presentation Mode shows no panel.
         "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
-        "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || d.is_dirty()),
+        "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
         "type.bold"
         | "type.italic"
         | "type.underline"
@@ -441,7 +448,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "ui.importSvgFilter" => app.session.active().is_some(),
         crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::summary_open(app),
         "ui.missingFontsDialog" => !cfg!(target_arch = "wasm32") && app.session.active().is_some(),
-        "ui.findFontsInFolder" | "type.createFont" => app.session.active().is_some(),
+        "ui.findFontsInFolder" => app.session.active().is_some(),
         "ui.swatchOptions" | "ui.newSwatch" | "ui.newColorGroup" | "ui.colorGroupOptions" => app.session.active().is_some(),
         "ui.graphicStyleOptions" | "ui.charStyleOptions" | "ui.paraStyleOptions" | "ui.newCharStyle" | "ui.newParaStyle" => {
             app.session.active().is_some()

@@ -11,6 +11,19 @@ use super::*;
 use crate::tests::panel_harness::{Place, Shown, floated};
 
 #[test]
+fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
+    let mut rig = Rig::new(app(json!({"gradient": {}})));
+    assert!(rig.fixture.by_label("Contour Gradient").is_none());
+    rig.app().run("prefs.set", json!({"key":"showContourGradient", "value":true})).unwrap();
+    rig.fixture.settle();
+    rig.click("Contour Gradient");
+    rig.click("Outward");
+    let paint = current(&rig.app()).unwrap().contour().unwrap();
+    assert_eq!(paint.direction, ContourDirection::Outward);
+    assert!(rig.number("Distance").is_some());
+}
+
+#[test]
 fn text_range_fill_drafts_use_only_selected_characters() {
     for (start, end) in [(0, 2), (2, 4), (1, 3)] {
         let mut app = app(json!({"gradient": {"stops": [
@@ -319,6 +332,35 @@ fn text_run_fill_drafts_compare_every_run() {
             rig.app().run("edit.undo", json!({})).unwrap();
             assert_eq!(rig.app().session.doc().unwrap().doc, before);
         }
+    }
+}
+
+#[test]
+fn freeform_text_shows_draw_and_point_controls_with_an_empty_solid_run() {
+    let solid = Paint::solid(Color::WHITE);
+    for insertion in [false, true] {
+        let mut app = app(json!({"gradient": {"kind": "freeform"}}));
+        let gradient = active_paint(&app);
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session
+            .edit("Text fixture", |doc, _| {
+                let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+                let mut unused = text.runs[0].clone();
+                unused.text.clear();
+                unused.style.fill = solid.clone();
+                text.runs[0].style.fill = gradient.clone();
+                if insertion {
+                    text.runs[0].text.clear();
+                }
+                text.runs.insert(usize::from(insertion), unused);
+                Ok(())
+            })
+            .unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+        let rig = Rig::new(app);
+        let _ = rig.target("Draw");
+        assert!(!rig.disabled("Delete Point"), "the selected point is editable for insertion={insertion}");
     }
 }
 

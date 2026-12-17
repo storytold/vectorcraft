@@ -495,6 +495,42 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     }
 }
 
+#[test]
+fn a_gradient_picker_rejects_a_change_to_solid_character_paint() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AAAA BBBB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    let pick = |app: &mut VectorcraftApp, anchor, caret| {
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+    };
+    pick(&mut app, 5, 9);
+    app.run("paint.setFill", json!({"color": "#8030c0"})).unwrap();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    let owner = app.session.proxy_source_id(false);
+    assert!(matches!(target, Target::GradientStop { .. }));
+    assert!(target.paint_row_problem(&app).is_none());
+
+    pick(&mut app, 0, 4);
+    assert!(target.paint_row_problem(&app).is_none(), "the original gradient still shows");
+
+    pick(&mut app, 5, 9);
+    assert_eq!(app.session.proxy_source_id(false), owner, "the object and row stay the same");
+    assert_eq!(fill_hex(&app), "#8030c0");
+    assert!(target.paint_row_problem(&app).is_some());
+    let before = app.session.active().unwrap().doc.clone();
+    let steps = undo_len(&app);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(undo_len(&app), steps);
+    assert_eq!(app.ui.status, "The gradient changed while the Color Picker was open. Reopen this dialog to continue.");
+}
+
 /// The paint shown by the fill (or stroke) proxy.
 fn paint_of(app: &VectorcraftApp, stroke: bool) -> Paint {
     let (fill, line) = crate::panels::current_paints(app);
@@ -1603,7 +1639,7 @@ fn the_canvas_stays_open_under_the_picker() {
         step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel.clone()]);
     }
     assert_ne!(app.canvas_view().unwrap().center, before, "the wheel over the canvas scrolls the view under the picker");
-    // A click on the canvas stays blocked: it does not reach the tool and clear the selection.
+    // The dialog owns clicks on the canvas, so they do not clear the selection.
     let selected = app.session.doc().unwrap().selection.clone();
     let press =
         |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
@@ -1611,6 +1647,152 @@ fn the_canvas_stays_open_under_the_picker() {
     step(&mut app, &ctx, vec![press(false)]);
     step(&mut app, &ctx, vec![]);
     assert_eq!(app.session.doc().unwrap().selection, selected, "the click under the picker leaves the selection");
+}
+
+#[test]
+fn the_color_picker_samples_exposed_artboard_paper_without_screen_capture() {
+    let (mut app, ctx) = app();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#336699"})).unwrap();
+    app.run("view.setZoom", json!({"zoom": 1200, "center": [100, 100]})).unwrap();
+    let step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let before = fill_hex(&app);
+    assert_ne!(before, "#336699");
+    let selected = app.session.doc().unwrap().selection.clone();
+    let canvas = app.canvas_view().unwrap();
+    let at = canvas.rect.left_bottom() + egui::vec2(30.0, -40.0);
+    let on_art = at + egui::vec2(72.0, 0.0);
+    let point = canvas.to_doc(on_art);
+    app.run("shape.rectangle", json!({"x": point.x - 2.0, "y": point.y - 2.0, "width": 4, "height": 4})).unwrap();
+    app.run("paint.setFill", json!({"color": "#bf5544"})).unwrap();
+    let ids: Vec<_> = selected.objects.iter().map(|id| id.0).collect();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let point = canvas.to_doc(at);
+    assert!(app.session.doc().unwrap().doc.artboards[0].rect.contains(point) && point.y > 60.0, "on blank paper: {point:?}");
+    let click = |app: &mut VectorcraftApp, pos| {
+        let press =
+            |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        step(app, vec![egui::Event::PointerMoved(pos)]);
+        step(app, vec![press(true)]);
+        step(app, vec![press(false)]);
+        step(app, vec![]);
+    };
+    click(&mut app, at);
+    assert_eq!(fill_hex(&app), "#336699", "the selected fill previews the sampled paper");
+    click(&mut app, on_art);
+    assert_eq!(fill_hex(&app), "#bf5544", "art takes precedence over the paper under it");
+    assert_eq!(app.session.doc().unwrap().selection, selected);
+    cancel(&mut app, &ctx);
+    assert_eq!(fill_hex(&app), before);
+}
+
+fn canvas_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+}
+
+#[test]
+fn only_web_colors_keeps_the_fill_picker_preview_after_pointer_release() {
+    let (mut app, ctx) = app();
+    ctx.enable_accesskit();
+    app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    let picker = id(&app);
+    app.dialogs().unwrap().with(|host| {
+        host.set_json_field(&ctx, picker, "mode", json!("s")).unwrap();
+        host.set_json_field(&ctx, picker, "webColors", json!(true)).unwrap();
+    });
+    for _ in 0..3 {
+        canvas_frame(&mut app, &ctx, vec![]);
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    let output = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+    let field = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Hue and brightness"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("the Saturation mode color field");
+    let pos = egui::pos2((field.x0 + 0.09 * (field.x1 - field.x0)) as f32, (field.y0 + 0.27 * (field.y1 - field.y0)) as f32);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let before = fill_hex(&app);
+    canvas_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos), button(true)]);
+    let preview = fill_hex(&app);
+    assert_ne!(preview, before, "the selected fill previews the chosen color");
+    let rgb = u32::from_str_radix(preview.strip_prefix('#').unwrap(), 16).unwrap();
+    assert!([16, 8, 0].into_iter().all(|shift| ((rgb >> shift) & 255).is_multiple_of(51)));
+    for _ in 0..2 {
+        canvas_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(fill_hex(&app), preview, "the preview survives the web-safe snap while held");
+    canvas_frame(&mut app, &ctx, vec![button(false)]);
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert_eq!(fill_hex(&app), preview, "the preview survives pointer release");
+    ok(&mut app, &ctx);
+    assert_eq!(fill_hex(&app), preview, "confirmation keeps the preview on the selected fill");
+}
+
+fn click_canvas(app: &mut VectorcraftApp, ctx: &egui::Context, pos: egui::Pos2) {
+    let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+    canvas_frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+    canvas_frame(app, ctx, vec![press(true)]);
+    canvas_frame(app, ctx, vec![press(false)]);
+    canvas_frame(app, ctx, vec![]);
+}
+
+#[test]
+fn the_color_picker_samples_screen_checker_cells_with_pixel_preview() {
+    for (angle, colors) in [(0, ["#884422", "#cceeff"]), (90, ["#cceeff", "#884422"])] {
+        let (mut app, ctx) = app();
+        app.run(
+            "prefs.set",
+            json!({"values": {
+                "canvasColor": "darkGray",
+                "displayPrintSize": false,
+                "transparencyGridOverride": true, "transparencyGridSize": "medium",
+                "transparencyGridColor1": "#cceeff", "transparencyGridColor2": "#884422"
+            }}),
+        )
+        .unwrap();
+        app.run("view.transparencyGrid", json!({"on": true})).unwrap();
+        app.run("view.pixelPreview", json!({})).unwrap();
+        app.run("view.rotate", json!({"angle": angle})).unwrap();
+        app.run("view.setZoom", json!({"zoom": 1200})).unwrap();
+        canvas_frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let origin = app.session.doc().unwrap().doc.artboards[0].rect.abs().origin();
+        let exposed = view.rect.left_center() + egui::vec2(90.0, 0.0);
+        let center = origin + view.unmap_vec(view.rect.center() - exposed);
+        app.run("view.setZoom", json!({"zoom": 1200, "center": [center.x, center.y]})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+        for _ in 0..3 {
+            canvas_frame(&mut app, &ctx, vec![]);
+        }
+        let view = app.canvas_view().unwrap();
+        // Both clicks lie in the same document pixel but on opposite sides of a screen checker edge.
+        for (x, expected) in [1.05, 1.5].into_iter().zip(colors) {
+            let pos = view.to_screen(origin + craft_geom::Vec2::new(x, 1.4));
+            assert!(view.rect.contains(pos), "the checker cell is visible at {angle} degrees");
+            click_canvas(&mut app, &ctx, pos);
+            assert_eq!(fill_hex(&app), expected, "checker cell at x={x}, view rotation {angle}");
+        }
+        let outside = view.to_screen(origin + craft_geom::Vec2::new(-0.25, 1.4));
+        click_canvas(&mut app, &ctx, outside);
+        assert_eq!(fill_hex(&app), "#5a5a5a", "the checker stops at the artboard edge");
+    }
 }
 
 #[test]

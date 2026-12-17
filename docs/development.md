@@ -35,6 +35,11 @@ craft-fonts checkout adds the fonts the site serves beside the wasm: Trunk's `po
 
 Any static file server works for `dist/web`, for example `python3 -m http.server 8766` inside that directory. The release `.wasm` is about 17.5 MB, or 7.1 MB gzipped, so serve it with compression.
 
+On `wasm32-unknown-unknown`, the binary selects the random source for PDF encryption and the
+script engine. The web app, its separately built plug-in worker and the web panels enable
+`getrandom/wasm_js`. An engine embedder can supply its own [getrandom backend](https://docs.rs/getrandom/0.4.3/getrandom/#custom-backend)
+instead. Encrypted export fails if secure randomness is unavailable.
+
 URL flag: `?webgl` forces the WebGL2 backend.
 
 How the web shell (`apps/vectorcraft-web/src/web.rs`) differs from desktop:
@@ -158,12 +163,41 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo run --release -p vectorcraft
 CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-glyph tests
 ```
 
-- `crates/text/build.rs` reads the checkout's `fonts/manifest.txt` and embeds every font it lists as
+- `crates/text/build.rs` reads the checkout's `fonts/manifest.txt` and lists every font in it as
   `vectorcraft_text::CRAFT_FONTS` (empty without `CRAFT_FONTS_DIR`). Give it an absolute path:
   build scripts run in the crate's directory (a relative path is taken from the workspace root
   as a convenience, but CI and the docs always use absolute paths). Nothing is downloaded, and
   craft-fonts is never a `Cargo.toml` dependency. A bad path is a build warning, or an error with
   `CRAFT_FONTS_REQUIRED=1` (release builds).
+- Desktop builds compile in only the tab-title face (below) and Source Sans 3 Regular. The program
+  reads the other craft-fonts faces and the other `assets/fonts` faces from a `fonts` folder at run
+  time. `build.rs` assembles the folder in its `OUT_DIR/font-folder`, and
+  `cargo xtask font-folder <dest> <program>...` writes the same folder for a package and fails when
+  a program was built for another folder. The build computes an id from the folder's file paths and
+  sizes, the SHA-256 hashes in the craft-fonts manifest, and an FNV-1a hash of the bytes of each
+  `assets/fonts` file and of each craft-fonts file whose manifest row has no valid SHA-256 hash. It
+  compiles the id into the program. The folder holds the same id in `id.txt`, and the program logs a
+  warning when the ids differ. The program uses `VECTORCRAFT_FONTS_DIR` when it is
+  set. Otherwise it uses the first of `fonts` beside the executable, `../Resources/fonts` (macOS
+  app bundle), `../share/vectorcraft/fonts` (Linux and FreeBSD) and the build's own folder that
+  holds the listed files, so `cargo run` finds the folder without a copy. `VECTORCRAFT_PACKAGED=1`,
+  or a nonempty `VECTORCRAFT_BUILD_SHA` when `VECTORCRAFT_PACKAGED` is unset, makes a packaged build
+  and omits the build's own folder from lookup. Any other explicit `VECTORCRAFT_PACKAGED` value,
+  including `0`, keeps the build's own folder in lookup. `cargo xtask font-folder --packaged`
+  requires a packaged build. On first use, files in the installed folders are memory-mapped, and files
+  in the build's own folder or the folder selected by `VECTORCRAFT_FONTS_DIR` are read into memory.
+  A missing file, or one whose size differs from the build's, is skipped with a warning in the log,
+  and text uses the other fonts. The desktop app shows each warning once in the status bar.
+  `vectorcraft-cli` prints these warnings to stderr
+  after each command (except `mcp`). The headless MCP server returns each warning once in its next
+  tool result, and `text.fontList` returns them in `warnings`.
+- `VECTORCRAFT_EMBED_FONTS=1` at build time compiles every face into a desktop build, which then
+  has no font folder. The nightly builds use it, and so should `cargo install`, whose program
+  otherwise reads the fonts from the checkout's build folder.
+- The test archives that CI's shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
+  `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS` in CI's build
+  job. The text library tests read the build's font folder, and the CLI test checks that a missing
+  folder is reported in JSON and on stderr.
 - Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
@@ -184,17 +218,21 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   language's at once and the others the first time text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
-  The interface font stack draws document tab titles in it, scaled to the x-height of the
-  semibold face; the document font list leaves it out. Without `CRAFT_FONTS_DIR`, on the web, or
-  with a checkout that lacks the row (a build warning), tab titles draw in the semibold face.
+  By default, standard-size document tab titles use this face, scaled to the x-height of the
+  semibold face. The document font list omits the condensed face. Without `CRAFT_FONTS_DIR`, on the web, or
+  with a checkout that lacks the row (a build warning), these titles use the semibold face.
+  Preferences › User Interface › Document Tabs › Regular-Width Tab Titles (`regularWidthTabTitles`, off by default)
+  draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide the row.
+  `prefs.set` still stores the value without changing tab titles.
 - Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
   packages carry each embedded font's `OFL-<family>.txt`.
 
 ### Leaving out the bundled fonts (embedders)
 
-The Latin fonts in `assets/fonts/` are compiled into `vectorcraft-text` by its `bundled-fonts`
-feature (3.4 MB of the binary). It is on by default, and `vectorcraft-engine`'s default
+The Latin fonts in `assets/fonts/` are loaded by `vectorcraft-text`'s `bundled-fonts` feature. Web
+builds compile them in (3.4 MB of the binary); desktop builds compile in Source Sans 3 Regular and
+read the others from the font folder. The feature is on by default, and `vectorcraft-engine`'s default
 `bundled-fonts` feature turns it on, so the apps and anything built on the engine with its default
 features have them. An
 embedder that brings every font itself at run time (`FontDb::add_font`, say a web app serving its
@@ -334,7 +372,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   message literals the scan finds, and the phrases a parameter schema's error builds at run time
   (`SCHEMA_PHRASES`), that one of them has no row for. The scan covers the crates in `MESSAGE_CRATES`, the
   effects and the crates whose errors the engine passes on included. It reads `Err("…")`, `Other(…)`,
-  `#[error(…)]` and `status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
+  `#[error(…)]` and `status(…)` messages, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
   in `EngineError::Disabled(id, …)`), to the engine's `bad(cmd, …)`, `err(…)` or `error(…)`, and to the PDF writer's
   `bad(…)` or `failed(…)`, and the messages a `.map_err(|e| …)` closure returns (from each `if` branch,
   `match` arm and statement of a block) or the handler a `.map_err(name)` names returns (a closure bound with `let name = |e| …;` or a
@@ -363,7 +401,9 @@ The app decides which cursors exist; whoever draws them works from the list. For
 
 ## Test lint
 
-`cargo xtask test-lint` (part of `cargo xtask ci`) checks tests that a wrong result can pass, in the lines and tests changed since a base. It fails on a hit of any of its rules: an `assert_eq!` or `assert_ne!` of an expression with itself, such as `assert_eq!(x, x)` (`self-compare`), `#[ignore]` without a reason (`ignore-without-reason`), `thread::sleep` in test code (`sleep`), an assertion in test code that compares a clock reading such as `start.elapsed()` or `Instant::now()`, or that passes when a `recv_timeout`, `wait_timeout` or `timeout` wait runs out (`wall-clock`), test code that reads Rust source outside the audits listed in `SOURCE_AUDITS` (`reads-source`), a test that a `cfg` on it or on a `mod` above it excludes from every CI target that builds the crate (`never-run`), a test whose only checks are that a value exists or a collection is not empty (`is_ok`, `is_some`, `!is_empty`, `len() > 0`: `only-weak`), `assert!(….all(…))` on a collection the test does not show to be non-empty (`all-unguarded`), a process test that checks only the exit status (`exit-status-only`), a test with no assertion and no asserting helper (`no-assertion`), a silent early `return` on a value from the code under test (`early-return`), an environment variable that no CI leg sets (`env-gate-unset`), a save test that sets `held_from_thread` and rewrites the file without giving it a later modification time (`stamp-race`: on Windows the rewrite can keep the file's stamp and prevent the comparison from starting), and the hits of `census`, `mirror`, `constant-echo`, `fixture-only`, `exact-pixel`, `path-text`, `path-format` and `verbatim-path` ([Paths in tests](#paths-in-tests)). `never-run` reports a test only when it can evaluate the `cfg` on every such target; a predicate it does not evaluate, such as a `feature`, counts as unknown, so `#[cfg(all(feature = "gpu", not(feature = "gpu")))]` is not reported. A `never-run` test that still builds on macOS or Windows, such as a test of a macOS-only module, is listed without failing; run it locally on that platform. The base is `--base <rev>` or `TEST_LINT_BASE`; in CI it is the first parent of the checked-out commit, and elsewhere the merge base with `upstream/main` or `origin/main`. Hits on unchanged lines are counted but do not fail it, except a `never-run` test in an unchanged file whose last CI route the change takes away: a changed `mod` declaration or `cfg` in a file that loads it, or a removed `mod` or `#[path]` declaration that was the last one loading it, and a `stamp-race` rewrite on an unchanged line when the change touches the `held_from_thread` assignment or a call that leads to the rewrite. `stamp-race` leaves out writes inside closure bodies. A `// test-lint: allow <rule> <reason>` comment exempts its own line and the line below it; `xtask/src/test_lint.rs` lists the rules and their ids. `cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
+`cargo xtask test-lint` (part of `cargo xtask ci`) checks tests that a wrong result can pass, in the lines and tests changed since a base. It fails on a hit of any of its rules: an `assert_eq!` or `assert_ne!` of an expression with itself, such as `assert_eq!(x, x)` (`self-compare`), `#[ignore]` without a reason (`ignore-without-reason`), `thread::sleep` in test code (`sleep`), an assertion in test code that compares a clock reading such as `start.elapsed()` or `Instant::now()`, or that passes when a `recv_timeout`, `wait_timeout` or `timeout` wait runs out (`wall-clock`), test code that reads Rust source outside the audits listed in `SOURCE_AUDITS` (`reads-source`), a test that a `cfg` on it or on a `mod` above it excludes from every CI target that builds the crate (`never-run`), a test whose only checks are that a value exists or a collection is not empty (`is_ok`, `is_some`, `!is_empty`, `len() > 0`: `only-weak`), `assert!(….all(…))` on a collection the test does not show to be non-empty (`all-unguarded`), a process test that checks only the exit status (`exit-status-only`), a test with no assertion and no asserting helper (`no-assertion`), a silent early `return` on a value from the code under test (`early-return`), an environment variable that no CI leg sets (`env-gate-unset`), a save test that sets `held_from_thread` and rewrites the file without giving it a later modification time (`stamp-race`: on Windows the rewrite can keep the file's stamp and prevent the comparison from starting), and the hits of `census`, `mirror`, `constant-echo`, `fixture-only`, `exact-pixel`, `path-text`, `path-format` and `verbatim-path` ([Paths in tests](#paths-in-tests)). `never-run` reports a test only when it can evaluate the `cfg` on every such target; a predicate it does not evaluate, such as a `feature`, counts as unknown, so `#[cfg(all(feature = "gpu", not(feature = "gpu")))]` is not reported. A `never-run` test that still builds on macOS or Windows, such as a test of a macOS-only module, is listed without failing; run it locally on that platform. The base is `--base <rev>` or `TEST_LINT_BASE`; in CI it is the first parent of the checked-out commit, and elsewhere the merge base with `upstream/main` or `origin/main`. Hits on unchanged lines are counted but do not fail it, except a `never-run` test in an unchanged file whose last CI route the change takes away: a changed `mod` declaration or `cfg` in a file that loads it, or a removed `mod` or `#[path]` declaration that was the last one loading it, and a `stamp-race` rewrite on an unchanged line when the change touches the `held_from_thread` assignment, a call that leads to the rewrite, the places that run the closures around such a call (including async polling sites and the closures around those sites), or any line of the function that rewrites the file, such as a deleted `set_modified` call.
+
+`stamp-race` follows the rewritten file through ordered renames. It tracks both locations when a rename can be skipped or its error can be ignored. A check of an unchanged rename result establishes success only for operations that must follow the check. This includes a caller checking the result a closure returns directly. Standard assertions count when their checked operands require the rename to succeed. A checked rename can establish a move through a complete `if`/`else` or a `match` with a wildcard arm when each branch checks that the file moved. Rewrites in match arms also count when the arm expression has no braces. It preserves separate invocations and their operation order across repeated and nested closure calls within a bounded analysis. If invocation expansion, future-transfer tracking or returned-handle tracking exceeds its limit, it reports incomplete analysis instead of accepting timestamp coverage. A setter on the old destination, including through a handle opened before replacement, does not cover the replacement. A handle opened before a path is vacated does not cover a new file written there; in-place rewrites preserve existing handles. Definite handle reassignments use the new opening only when both the assignment and its invocation chain reach the setter; uncertain reassignments cannot establish coverage. Assignments in unused closures or unpolled async blocks do not change handle provenance. A provably empty or access-time-only `FileTimes` argument and a setter on a `FileTimes` builder do not count. A local timestamp value is provably empty only while its initializer and the aliases leading to it have not been reassigned at a reachable execution site before the use. A setter whose file cannot be identified covers rewrites in the same function on build paths that include the setter. It compares path arguments through the tail expressions of plain blocks, without grouping parentheses or a leading `&` and without trailing calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`. It resolves simple local path aliases using the bindings in scope at each use. Separate evaluations of an unknown path call have distinct identities; a local initialized once retains its identity. An empty block tail has an unknown identity and cannot establish timestamp coverage. An unresolved closure parameter has its own identity for each tracked invocation, including calls made through a wrapper. Captures use the identity of the outer binding. A reassigned path has an unknown identity at that use and cannot establish timestamp coverage from its initializer. It leaves out writes, time setters and helper calls in closures given to other code; in a closure the test calls itself, or passes to a recognized execution API, they count. Recognized APIs are qualified standard thread functions or standard thread functions imported into the call site's scope, `spawn` on a scope parameter, `for_each` and `try_for_each` directly after `iter()`, `iter_mut()` or `into_iter()`, and `unwrap_or_else` on an explicit `None` or `Err` constructor, including when the result is assigned or returned. Provably empty array receivers do not run iterator callbacks. Unknown receivers are excluded because a method with the same name may only store the callback. An immediate or bound async closure call counts when its future is awaited or passed to `block_on`, including through simple local future bindings, definite assignments and aliases. Converging future transfers share a search and retain change evidence from each arm. Passing an async closure to a synchronous callback runner does not poll its future. Operations and calls inside async blocks use the same polling rules. Polling sites inside unused closures do not activate those operations or helper calls. Bound callbacks accept a trailing comma and retain both the callee and callback argument as changed-line gates. Statically false guards and short-circuited operands such as the right side of `false && expr` exclude operations, invocations and polls. Short-circuit operators govern their operands within a condition or match guard. The match arm arrow separates the guard from the arm expression. A statically false guard excludes the arm expression while the guard itself can still run. Synchronous closure bodies run after their arguments are evaluated, and rewrites and timestamp setters take effect after their arguments. Enclosing guards, controlling short-circuit operands and conditional attributes on the call or the selected helper count as change evidence for helper invocations. Timestamp coverage excludes mutually exclusive branches of the same invocation, except when a shared loop can execute both across iterations. Assignments to handles, paths, and timestamp values take effect after their right-hand sides finish, including block tails without semicolons. The rule checks handle assignment guards at the original write site. Handle initializers follow the returned value through block tails, unchanged local aliases and standard `File::try_clone` chains. The rule evaluates `cfg(test)` as true and gives equivalent predicates such as `unix` and `target_family = "unix"` the same value. It excludes conflicting values for single-valued target properties and applies known relationships between target operating systems and families, such as Linux requiring `unix`. Feature flags can vary independently. For each comparison claim, it checks conditional code along potential call paths to a rewrite and the thread bindings used there, on build paths that satisfy the file’s inherited module predicates. It resolves thread imports on each build path, including explicit and glob imports from a parent module. Different setters or checked joins can provide coverage on different paths, as long as every build that can run the rewrite gives it a timestamp. Exceeding the configuration limit for a claim reports incomplete analysis. The diagnostic uses evidence from the claim, its potential rewrites and their call paths, and the corresponding conditional code and imports. A parent-thread setter covers a worker rewrite only after a checked join or scope return; checked joins in guaranteed operands of standard assertions also count, including assertions that require `join().is_ok()` or reject `join().is_err()`, while joins in operands that can short-circuit and joins in assertion failure messages do not count. Tail-expression joins retain the execution order of their enclosing closure or block. Operations inside a shared worker retain their local order, including a parent setter after a checked join of a nested rewriting worker. A worker setter covers a parent rewrite only when the rewrite precedes the spawn; joining does not order the setter after parent writes between spawn and join. Between distinct workers, a checked completion of the rewrite before the timestamp worker is spawned establishes coverage; overlapping workers do not. Thread imports that resolve execution APIs and the conditional attributes that cover those imports count as change evidence. When a setter supplies coverage on some builds, the imports that select its runner also count on builds where coverage is missing. A `// test-lint: allow <rule> <reason>` comment exempts its own line and the line below it; `xtask/src/test_lint.rs` lists the rules and their ids. `cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
 
 ### Paths in tests
 
@@ -377,6 +417,8 @@ The tests run on Linux, macOS and Windows. On Windows, paths are written with `\
 `cargo xtask test-lint` checks these three rules in tests, and in production code only in the files that `FILE_ACCESS` in `xtask/src/test_lint/os_paths.rs` lists. Code that a `cfg` keeps off Windows is left out.
 
 ## Tests
+
+Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
 
 - `cargo xtask test` runs the workspace's unit and integration tests with
   [cargo-nextest](https://nexte.st) when it is installed (`cargo install cargo-nextest --locked`),
@@ -395,7 +437,8 @@ The tests run on Linux, macOS and Windows. On Windows, paths are written with `\
   other tests would see, because `cargo test` runs a binary's tests as threads of one process (nextest
   runs each test in its own process). In `crates/engine/tests`: the Color Settings
   (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
-  `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), the working
+  `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
+  Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
   directory (`open_relative_path.rs`) and every command run with junk parameters
   (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
   fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so

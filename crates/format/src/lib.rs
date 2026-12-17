@@ -59,7 +59,9 @@ use vectorcraft_doc::{Document, ImageBlob};
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
-pub use atomic::{keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_with};
+pub use atomic::{
+    keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
+};
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
@@ -320,6 +322,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < LIVE_STAR_SINCE {
         d.live_stars_to_paths();
     }
+    d.prune_svg_source_ids();
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;
         legacy::anchors_to_v1(&mut v);
@@ -689,8 +692,13 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
-    doc.walk(|n| dimensions |= n.extras().dimension.is_some());
+    let mut connectors = false;
+    doc.walk(|n| {
+        dimensions |= n.extras().dimension.is_some();
+        connectors |= n.extras().connector.is_some();
+    });
     doc.dimensions = dimensions;
+    doc.connectors = connectors;
     // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
     doc.fix_ruby();
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
@@ -920,6 +928,66 @@ pub fn preview(bytes: &[u8]) -> Option<Vec<u8>> {
 /// are missing. The document itself is not read (Finder's thumbnails, #663).
 pub fn preview_checked(bytes: &[u8]) -> Result<Option<Vec<u8>>, FormatError> {
     preview_checked_within(bytes, ReadCaps::default())
+}
+
+/// Read the preview from a plain or gzip stream within the given decoded byte limits.
+/// The stream is consumed only through the JSON and, for a blob-backed preview, through that
+/// entry. Callers can also cap the input stream to bound bytes read from disk.
+pub fn preview_from_reader(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    use std::io::{BufReader, Cursor, Read as _};
+
+    let mut magic = [0; 2];
+    source.read_exact(&mut magic).map_err(preview_read_error)?;
+    let compressed = is_compressed(&magic);
+    let source = Cursor::new(magic).chain(source);
+    if compressed {
+        scan_preview(BufReader::new(flate2::bufread::GzDecoder::new(source)), caps.within_defaults())
+    } else {
+        scan_preview(source, caps.within_defaults())
+    }
+}
+
+fn preview_read_error(e: std::io::Error) -> FormatError {
+    FormatError::NotVectorcraft(format!("incomplete preview data: {e}"))
+}
+
+fn scan_preview(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    use std::io::{BufRead as _, Read as _};
+
+    // A literal NUL is illegal in JSON. The writer puts the first one in the trailer marker.
+    let mut json = Vec::new();
+    source.by_ref().take(caps.json + 2).read_until(0, &mut json).map_err(preview_read_error)?;
+    let has_tail = json.last() == Some(&0);
+    if has_tail {
+        let n = json.len();
+        if !json.ends_with(&BLOB_MAGIC[..2]) {
+            return Err(FormatError::NotVectorcraft("invalid blob marker".into()));
+        }
+        json.truncate(n - 2);
+        let mut marker = [0; BLOB_MAGIC.len() - 2];
+        source.read_exact(&mut marker).map_err(preview_read_error)?;
+        if marker != BLOB_MAGIC[2..] {
+            return Err(FormatError::NotVectorcraft("invalid blob marker".into()));
+        }
+    }
+    if json.len() as u64 > caps.json {
+        return Err(FormatError::TooBig);
+    }
+    let Some(img) = checked_preview_member(&json)? else { return Ok(None) };
+    let png = if let Some([offset, length]) = img.blob {
+        if offset.saturating_add(length) > caps.blobs || length > MAX_BLOB {
+            return Err(FormatError::TooBig);
+        }
+        if !has_tail || std::io::copy(&mut source.by_ref().take(offset), &mut std::io::sink()).map_err(preview_read_error)? != offset {
+            return Err(FormatError::BadImage("preview".into()));
+        }
+        let mut bytes = Vec::new();
+        source.take(length).read_to_end(&mut bytes).map_err(preview_read_error)?;
+        (bytes.len() as u64 == length).then_some(bytes)
+    } else {
+        base64_decode(&img.data)
+    };
+    png.map(Some).ok_or_else(|| FormatError::BadImage("preview".into()))
 }
 
 /// [`preview_checked`] unpacking no more than `caps` allow ([`FormatError::TooBig`] past them):
@@ -1588,6 +1656,25 @@ mod tests {
         };
         assert!(why.contains(&format!("more than {} objects", n - 1)), "{why}");
         assert_eq!(load(&bytes).unwrap().node_count(), n, "the real budget opens ordinary documents");
+    }
+
+    #[test]
+    fn svg_source_ids_fit_alongside_a_full_node_budget() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.default_layer().unwrap();
+        let id = doc.alloc_id();
+        let mut path = Node::path(id, shapes::ellipse(Rect::new(0., 0., 10., 10.)), Appearance::default_art());
+        path.visible = false;
+        doc.insert(Some(layer), 0, path).unwrap();
+        doc.retain_svg_source_ids(vec![vectorcraft_doc::SvgSourceId { node: id, base: "shape".into(), id: "shape-2".into() }]);
+
+        let n = doc.node_count();
+        let bytes = save_with(&doc, &SaveOptions { compress: true, ..SaveOptions::default() }).unwrap();
+        let read = |limit| load_file_within(&bytes, limit, vectorcraft_doc::node::MAX_BUFFERED_VALUES);
+        let opened = read(n).unwrap().doc;
+        assert!(!opened.node(id).unwrap().visible);
+        assert_eq!(opened.svg_source_id(id, "shape"), Some("shape-2"));
+        assert!(read(n - 1).is_err(), "the object limit still applies");
     }
 
     /// The saved ruler guides become objects when read, so each counts against the same budget.

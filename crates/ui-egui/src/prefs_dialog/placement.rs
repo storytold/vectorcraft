@@ -33,7 +33,8 @@ const fn section(title: &'static str, keys: &'static [&'static str]) -> Section 
 
 /// The window's preference pages in the order of the categories, each setting on exactly one of them. Rows that are
 /// not preferences: `__smartGuides`, `__snapToGrid` and `__taskBar` (the UI-only rows), `prefsFile`,
-/// `resetWarningDialogs`, `scriptAccess`, `editOriginal` and `transparencyGridPreview`.
+/// `resetWarningDialogs`, `scriptAccess`, `editOriginal`, `transparencyGridPreview`, `renderThreadsAutomatic` and the
+/// rows that open an options dialog (`open…Options`).
 pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "General",
@@ -42,10 +43,24 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Increments", &["keyboardIncrement", "constrainAngle", "cornerRadius", "pasteOffset"]),
             section(
                 "Drawing and Editing Paths",
-                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints"],
+                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints", "easeArcEnds"],
             ),
-            section("Objects and Transform", &["usePreviewBounds", "transformPatternTiles", "scaleCorners", "scaleStrokes", "doubleClickToIsolate"]),
+            section(
+                "Objects and Transform",
+                &[
+                    "usePreviewBounds",
+                    "alignOpticalCenters",
+                    "transformPatternTiles",
+                    "scaleCorners",
+                    "scaleStrokes",
+                    "trimInnerStrokeLobes",
+                    "doubleClickToIsolate",
+                    "openEyedropperOptions",
+                    "openPathfinderOptions",
+                ],
+            ),
             section("Crop Marks", &["japaneseCropMarks"]),
+            section("Gradients", &["showContourGradient"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -65,6 +80,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "zoomWithMouseWheel",
                     "ctrlWheelScrollsSideways",
                     "trackpadRotateView",
+                    "panWithSpaceWithoutClick",
                     "scrubNumericFields",
                     "altSelectsMenuBar",
                     "escapeDeselects",
@@ -91,8 +107,11 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
+                    "selectNewlyDrawnObjects",
+                    "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
+                    "keepDrawingToolDuringSelectionHold",
                     "zoomToSelection",
                     "reshapeKeepsHandleAngles",
                     "selectSameTintPercent",
@@ -137,6 +156,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 &["__snapToGrid", "forceSnapToGrid", "gridColor", "gridStyle", "gridlineEvery", "gridSubdivisions", "gridsInBack", "showPixelGrid"],
             ),
             section("Pattern Editing", &["patternTileEdgeColor"]),
+            section("Perspective Grid", &["openPerspectiveGridOptions"]),
             section(
                 "Transparency Grid",
                 &["transparencyGridOverride", "transparencyGridSize", "transparencyGridColor1", "transparencyGridColor2", "transparencyGridPreview"],
@@ -149,10 +169,21 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("", &["__smartGuides"]),
             section(
                 "Guides",
-                &["alignmentGuides", "transformToolsGuides", "spacingGuides", "distanceGuides", "constructionGuides", "constructionAngles"],
+                &[
+                    "alignmentGuides",
+                    "transformToolsGuides",
+                    "spacingGuides",
+                    "distanceGuides",
+                    "constructionGuides",
+                    "constructionAngles",
+                    "typePathAngleTicks",
+                ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
-            section("Snapping", &["snapToLastLocation", "snappingTolerance", "snapTangent", "snapPerpendicular"]),
+            section(
+                "Snapping",
+                &["snapToLastLocation", "snappingTolerance", "snapTangent", "snapPerpendicular", "openPixelSnapOptions", "openGlyphSnapOptions"],
+            ),
         ],
     },
     Page { id: "Slices", sections: &[section("", &["showSliceNumbers", "sliceLineColor"])] },
@@ -170,7 +201,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Appearance", &["uiBrightness", "uiColorScheme", "uiAccent"]),
             section("Canvas", &["canvasColor", "showArtboardShadows", "monitorProfileDisplay", "smoothBitmaps", "antiAliasedBitmaps"]),
             section("Panels and Tools", &["autoCollapseIconPanels", "toolGroupLabels", "uiToolIcons", "__taskBar"]),
-            section("Document Tabs", &["openDocumentsAsTabs", "largeTabs"]),
+            section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
             section("Window", &["systemTitleBar", "appTitleBar", "linuxDisplayServer"]),
             section("UI Scaling", &["uiScaling", "scaleCursorWithUi"]),
             section("Language", &["interfaceLanguage", "uiDirection"]),
@@ -180,14 +211,14 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
         id: "Performance",
         sections: &[
             section("GPU Performance", &["gpuPerformance", "animatedZoom", "gpuPreference"]),
-            section("Drawing", &["lowLatencyDrawing", "realTimeDrawing", "renderThreads"]),
+            section("Drawing", &["lowLatencyDrawing", "realTimeDrawing", super::controls::AUTO_THREADS_KEY, "renderThreads"]),
             section("Memory", &["historyStates"]),
         ],
     },
     Page {
         id: "File Handling",
         sections: &[
-            section("Saving", &["backgroundSave", "backgroundExport", "useCompression"]),
+            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression", "hostSaveInPlace"]),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),
@@ -204,6 +235,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
 
 /// Other words people search for a setting by, in English.
 const SYNONYMS: &[(&str, &str)] = &[
+    ("doubleClickToIsolate", "double click"),
     ("linuxDisplayServer", "Wayland X11 XWayland"),
     ("historyStates", "undo redo memory"),
     ("snapToPointTolerance", "snap snapping"),
@@ -220,6 +252,7 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("uiBrightness", "theme dark light"),
     ("uiColorScheme", "theme"),
     ("renderThreads", "CPU cores"),
+    (super::controls::AUTO_THREADS_KEY, "CPU cores"),
     ("interfaceLanguage", "locale"),
 ];
 

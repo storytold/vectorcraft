@@ -47,6 +47,9 @@ impl Serialize for Node {
             is_default(&self.bbox_angle),
             e.perspective.is_none(),
             e.dimension.is_none(),
+            e.connector.is_none(),
+            e.port_frame.is_none(),
+            e.port_segment_delta.is_none(),
             e.flare.is_none(),
             e.intertwine.is_none(),
             e.intertwine_tiers.is_empty(),
@@ -113,6 +116,9 @@ impl Serialize for Node {
         field!("bbox_angle", &self.bbox_angle);
         field!("perspective", &e.perspective);
         field!("dimension", &e.dimension);
+        field!("connector", &e.connector);
+        field!("port_frame", &e.port_frame);
+        field!("port_segment_delta", &e.port_segment_delta);
         field!("flare", &e.flare);
         field!("intertwine", &e.intertwine);
         field!("intertwine_tiers", &e.intertwine_tiers);
@@ -161,6 +167,12 @@ pub fn with_node_budget<T>(max: usize, f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(NODES_LEFT.replace(Some((max, max))));
     f()
+}
+
+/// Give retained object metadata its own budget, with the same limit as the object list.
+pub(crate) fn with_separate_node_budget<T>(read: impl FnOnce() -> T) -> T {
+    let max = NODES_LEFT.get().map_or(MAX_READ_NODES, |(_, max)| max);
+    with_node_budget(max, read)
 }
 
 /// A node's id, counting the node against [`with_node_budget`]. Every node has exactly one id, so
@@ -259,6 +271,12 @@ pub(super) struct NodeWire {
     perspective: Option<Box<crate::PerspectiveAttachment>>,
     #[serde(default)]
     dimension: Option<Box<crate::dimension::Dimension>>,
+    #[serde(default)]
+    connector: Option<crate::connector::Connector>,
+    #[serde(default)]
+    port_frame: Option<craft_geom::Affine>,
+    #[serde(default)]
+    port_segment_delta: Option<craft_geom::Vec2>,
     #[serde(default)]
     flare: Option<Box<crate::flare::FlareSpec>>,
     #[serde(default)]
@@ -507,6 +525,9 @@ impl From<NodeWire> for Node {
         let extras = NodeExtras {
             exclude_effect_paint: false,
             mesh_ink_sources: None,
+            baked_stroke_lobes: false,
+            mesh_grid: None,
+            expanded_mesh_session: None,
             mask: w.mask,
             trace: w.trace,
             wrap: w.wrap,
@@ -514,6 +535,7 @@ impl From<NodeWire> for Node {
             series_index: w.series_index,
             graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
+            outlined_text_stroke: false,
             converted_type: false,
             pixelated: w.pixelated,
             shaper: w.shaper,
@@ -522,6 +544,9 @@ impl From<NodeWire> for Node {
             slice: w.slice,
             perspective: w.perspective,
             dimension: w.dimension,
+            connector: w.connector,
+            port_frame: w.port_frame,
+            port_segment_delta: w.port_segment_delta,
             flare: w.flare,
             intertwine: w.intertwine,
             intertwine_tiers: w.intertwine_tiers,
@@ -533,17 +558,21 @@ impl From<NodeWire> for Node {
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,
+            plate_override_strokes: None,
+            plate_stain: None,
+            mounted_stroke_path: None,
+            mounted_source_xf: None,
+            mounted_live_source: None,
             envelope_edit_margin: w.envelope_edit_margin,
             pixel_aligned: w.pixel_aligned,
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
             clip_pieces: w.clip_pieces,
-            // Only a plain group clips by its members' overlap, and only a clip group is taken
-            // apart by Release.
-            clip_intersect: w.clip_intersect && matches!(w.kind, NodeKind::Group { clip: false, .. }),
-            clip_wrapper: w.clip_wrapper && matches!(w.kind, NodeKind::Group { clip: true, .. }),
+            // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
+            clip_intersect: w.clip_intersect,
+            clip_wrapper: w.clip_wrapper,
             image_quad,
-            embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
+            embedded_profile: w.embedded_profile,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
             // Non-path clipping marks are restored by the containing mask on read.
             clipping: false,
@@ -554,7 +583,7 @@ impl From<NodeWire> for Node {
         {
             std::sync::Arc::make_mut(mask).set_clipping_path(true);
         }
-        Node {
+        let mut node = Node {
             id: w.id,
             name: w.name,
             visible: w.visible,
@@ -568,6 +597,8 @@ impl From<NodeWire> for Node {
             kind: w.kind,
             bbox_angle: w.bbox_angle,
             extras: Extras((extras != NO_EXTRAS).then(|| Box::new(extras))),
-        }
+        };
+        node.drop_marks_of_other_kinds();
+        node
     }
 }

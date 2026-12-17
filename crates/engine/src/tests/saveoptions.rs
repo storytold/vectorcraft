@@ -370,9 +370,12 @@ fn ai_option_errors_name_a_file_saved_without_pdf_content() {
     }
     let e = s.execute("document.export", &json!({"format": "ai", "pdfCompatible": false, "artboard": "2"})).unwrap_err().to_string();
     assert!(e.contains("`document.export`") && e.contains("non-PDF-compatible .ai options: invalid type"), "{e}");
-    let p = json!({"format": "ait", "pdfCompatible": false, "includeLinked": "yes"});
-    let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
-    assert!(e.contains("non-PDF-compatible .ait template options: invalid type"), "{e}");
+    for (key, value) in [("artboard", json!("2")), ("artboards", json!(["2"])), ("range", json!(2)), ("includeLinked", json!("yes"))] {
+        let mut p = json!({"format": "ait", "pdfCompatible": false});
+        p[key] = value;
+        let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
+        assert!(e.contains("non-PDF-compatible .ait template options: invalid type"), "{p}: {e}");
+    }
     // A template saved without PDF content is written.
     let r = s.execute("file.saveAsTemplate", &json!({"format": "ait", "pdfCompatible": false})).unwrap();
     assert!(r["warnings"].to_string().contains("without PDF content"), "{r}");
@@ -392,6 +395,14 @@ fn refusal(s: &mut Session, cmd: &str, p: &Value) -> String {
         Err(EngineError::BadParams { cmd: c, msg }) if c == cmd => msg,
         other => panic!("{cmd} {p}: {:?}", other.map(|r| r["bytes"].clone())),
     }
+}
+
+#[test]
+fn legacy_ai_save_options_errors_name_the_save_command() {
+    let mut s = three_boards();
+    let params = json!({"format": "ai", "aiVersion": "7", "artboard": "2"});
+    let error = refusal(&mut s, "file.saveCopy", &params);
+    assert!(error.contains("invalid type"), "{error}");
 }
 
 #[test]

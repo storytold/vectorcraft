@@ -39,8 +39,13 @@ use std::path::PathBuf;
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
 use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, EPS, FILE_HEAD, Flavour, PDF, PNG, SVG, TEXT, file_flavour};
+#[cfg(any(windows, test, target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+use vectorcraft_ui_egui::sysclip::ClipboardReadError;
 #[cfg(any(windows, test))]
-use vectorcraft_ui_egui::sysclip::{ClipboardReadError, DeferredClipboardRead};
+use vectorcraft_ui_egui::sysclip::DeferredClipboardRead;
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+const TEXT_VERIFICATION_FAILED: &str = "the clipboard's text could not be verified";
 
 /// Does this platform's system clipboard carry enhanced metafiles, so Copy offers one
 /// ([`Session::clipboard_metafile`](vectorcraft_engine::Session::clipboard_metafile))? Windows only.
@@ -59,6 +64,9 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
     cb
 }
 
+/// The macOS general pasteboard's change count (`Services::clipboard_changes`).
+#[cfg(target_os = "macos")]
+pub(crate) use mac::change_count;
 #[cfg(windows)]
 pub(crate) use win::{
     capture_native_offer, capture_offer, prepare_shortcut_paste, publish_editor_clipboard, publish_editor_clipboard_owner, shortcut_text,
@@ -584,23 +592,48 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
         };
         // A paste sent by automation reads only what its roots allow.
         match path.to_str() {
-            Some(p) => vectorcraft_engine::file_access::check_read(p).ok()?,
+            Some(p) => {
+                if vectorcraft_engine::file_access::check_read(p).is_err() {
+                    log::debug!("clipboard: reading a copied file failed: refused by the file access rules");
+                    return None;
+                }
+            }
             // A lossy name would check another file than the one opened.
             None if vectorcraft_engine::file_access::current().is_none() => {}
             None => return None,
         }
         // A device or pipe may never end: only a regular file is read whole.
-        if !std::fs::metadata(&path).ok()?.is_file() {
-            return None;
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return None,
+            Err(e) => {
+                log::debug!("clipboard: looking up a copied file failed: {:?}", e.kind());
+                return None;
+            }
         }
-        let mut file = std::fs::File::open(&path).ok()?;
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                log::debug!("clipboard: opening a copied file failed: {:?}", e.kind());
+                return None;
+            }
+        };
         // The file opened may not be the one looked at: its size is checked before any read.
-        let meta = file.metadata().ok()?;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                log::debug!("clipboard: reading a copied file's size failed: {:?}", e.kind());
+                return None;
+            }
+        };
         if !meta.is_file() || meta.len() > limit as u64 {
             return None;
         }
         let mut head = Vec::with_capacity(FILE_HEAD);
-        (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head).ok()?;
+        if let Err(e) = (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head) {
+            log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+            return None;
+        }
         let mime = file_flavour(&path.to_string_lossy(), &head, mimes)?;
         let data = read_rest(file, head, limit)?;
         (!data.is_empty()).then_some(Flavour { mime, data })
@@ -612,7 +645,10 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
 /// past `limit` is read.
 fn read_rest(file: impl Read, mut data: Vec<u8>, limit: usize) -> Option<Vec<u8>> {
     let more = (limit + 1).saturating_sub(data.len());
-    file.take(more as u64).read_to_end(&mut data).ok()?;
+    if let Err(e) = file.take(more as u64).read_to_end(&mut data) {
+        log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+        return None;
+    }
     (data.len() <= limit).then_some(data)
 }
 
@@ -1436,7 +1472,7 @@ mod win {
 )]
 mod loads {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
     use std::time::{Duration, Instant};
 
     /// The longest a read waits for the clipboard's owner to send its data.
@@ -1448,6 +1484,48 @@ mod loads {
     pub(super) const IMAGE_WAIT: Duration = Duration::from_secs(10);
     /// What a read says once its worker has stopped.
     pub(super) const GONE: &str = "the clipboard's reader stopped";
+
+    /// `mutex` locked, even after a thread holding it panicked.
+    pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A read kept for the next paste and the generation of reads that can be kept.
+    pub(super) struct UnansweredSlot<T> {
+        /// The last read kept after a timeout.
+        pub(super) kept: Option<T>,
+        /// Changes when a copy invalidates pending reads.
+        generation: u64,
+    }
+
+    impl<T> Default for UnansweredSlot<T> {
+        fn default() -> Self {
+            Self { kept: None, generation: 0 }
+        }
+    }
+
+    impl<T> UnansweredSlot<T> {
+        /// Sends a read, drops the previously kept read, and returns the answer, send time, and generation.
+        pub(super) fn ask<A>(&mut self, send: impl FnOnce() -> Result<A, String>) -> Result<(A, Instant, u64), String> {
+            let sent = Instant::now();
+            let answer = send()?;
+            self.kept = None;
+            Ok((answer, sent, self.generation))
+        }
+
+        /// Keeps a timed-out read if it is current and no newer read is already kept.
+        pub(super) fn keep(&mut self, read: T, sent: Instant, generation: u64, sent_at: impl FnOnce(&T) -> Instant) {
+            if self.generation == generation && self.kept.as_ref().is_none_or(|kept| sent_at(kept) <= sent) {
+                self.kept = Some(read);
+            }
+        }
+
+        /// Drops the kept read and invalidates any reads still waiting.
+        pub(super) fn forget(&mut self) {
+            self.kept = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
 
     /// How long the reads of a [`Loads`] wait for the clipboard's owner.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1546,6 +1624,12 @@ mod loads {
     /// Sends requests to a [`Loads`] worker from another thread while the `Loads` is open.
     pub(super) struct Asker<R, A>(Weak<Line<R, A>>);
 
+    impl<R, A> Clone for Asker<R, A> {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
     impl<R, A> Asker<R, A> {
         /// [`Loads::ask`]; Err also once the `Loads` has been dropped.
         pub(super) fn ask(&self, request: R) -> Result<mpsc::Receiver<A>, String> {
@@ -1581,7 +1665,11 @@ mod loads {
                 drop(load);
                 drop(alive);
             };
-            std::thread::Builder::new().name(name.into()).spawn(work).ok()?;
+            if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+                // `Backend::open` retries after a failure, and `Reopen` warns once per outage: debug here.
+                log::debug!("clipboard: couldn't start the {name} worker: {e}");
+                return None;
+            }
             Some(Self { line: Arc::new(Line { requests, open, sent: Mutex::default() }), done, finish, waits })
         }
 
@@ -1775,19 +1863,25 @@ mod loads {
 #[cfg_attr(windows, allow(dead_code))]
 mod portable {
     use std::borrow::Cow;
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+    use std::ops::ControlFlow;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+    use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
-    use super::loads::Waits;
+    use super::loads::{UnansweredSlot, Waits, lock};
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Flavor, Flavour, LaterFlavor, PNG, TEXT, TryLaterFlavor,
         copied_file, decode_png, engine_mimes, png_flavour, read_flavor, read_image_flavor, read_later_flavor, takes_files, try_read_later_flavor,
     };
     #[cfg(any(test, target_os = "linux"))]
     use super::{PDF, SVG};
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+    use craft::platform::clipboard::{FlavorWithText, TryLaterReadWithText};
 
     /// What our last write put on the clipboard, for a read answered late ([`Unanswered::paste`]): a
     /// paste does not take what this app copied. Whether the clipboard still holds a copy is
@@ -1950,9 +2044,9 @@ mod portable {
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         reads: super::loads::Loads<Request, Answer>,
         /// The last read that got no answer in its wait, until a paste takes it or the next read
-        /// is sent.
+        /// is sent. A vector paste can keep it again.
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
-        unanswered: Option<Unanswered>,
+        unanswered: Arc<Mutex<UnansweredSlot<Unanswered>>>,
         /// Writes, and elsewhere reads.
         cb: C,
     }
@@ -1963,16 +2057,35 @@ mod portable {
         request: Request,
         answer: std::sync::mpsc::Receiver<Answer>,
         sent: Instant,
+        /// Time earlier pastes spent reading offered SVG or PDF while this read was kept, which
+        /// does not count toward its wait.
+        excluded: Duration,
+        /// The read generation at send time.
+        generation: u64,
         /// The worker, for the paste's other reads.
         reads: super::loads::Asker<Request, Answer>,
         /// How long the worker's reads wait.
         waits: Waits,
         /// Whether the clipboard offers a type ([`offers`]).
         offers: fn(&'static str) -> bool,
+        /// Where a pending read is kept for the next deferred paste after a vector read or a
+        /// picture text check ([`Arboard::unanswered`]).
+        kept_in: std::sync::Weak<Mutex<UnansweredSlot<Unanswered>>>,
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
     impl Unanswered {
+        /// This read's answer, waiting `wait` at most. A read with no answer in that time is kept
+        /// in `unanswered` for the next paste if it is still current.
+        fn wait(self, wait: Duration, unanswered: &Mutex<UnansweredSlot<Self>>) -> Result<Answer, String> {
+            super::loads::wait_for_answer(&self.answer, wait).inspect_err(|why| {
+                if why != super::loads::GONE {
+                    let (sent, generation) = (self.sent, self.generation);
+                    lock(unanswered).keep(self, sent, generation, |read| read.sent);
+                }
+            })
+        }
+
         /// Whether a paste of one of `mimes` can take this read's answer: files paste as any of
         /// them.
         fn fits(&self, mimes: &[&'static str]) -> bool {
@@ -1985,37 +2098,138 @@ mod portable {
 
         /// What a paste of one of `mimes` takes, once this read's answer comes, waiting for it until
         /// `waits.image` ([`IMAGE_WAIT`](super::loads::IMAGE_WAIT)) after it was sent, as long as a
-        /// paste's bitmap read waits. Once the answer comes, the paste repeats the read unless it
-        /// was for copied files and none of `mimes` can take them.
+        /// paste's bitmap read waits. Once the answer comes, the paste reads the current clipboard.
         /// An error when that answer doesn't come: the app that copied never sent its data. `None`,
         /// so the paste takes the internal clipboard, when the
         /// clipboard, read as `ours` was written (its text or its bitmap), holds what `ours` put
         /// there; when that takes a read of its own, the paste reads any requested files first.
-        /// It also reads any requested text before a bitmap check. Otherwise
+        /// It also reads any requested text before a bitmap check. Recovery from a late bitmap
+        /// read caches a fresh bitmap first in case a later request stalls the reader. When text
+        /// names a picture, the paste reads the bitmap after that text and verifies the text before
+        /// either pasting the bitmap or using it to fall back to the internal clipboard; a text read
+        /// for that check with no answer in its wait is kept for the next deferred paste.
+        /// Otherwise
         /// the clipboard is read as
-        /// [`Clipboard::read_now_or_later`] and the paste read it, the new answer standing in for
-        /// the read it answers: copied files, else
+        /// [`Clipboard::read_now_or_later`] and the paste read it: copied files, else
         /// text, else the bitmap, and the bitmap when it is asked for and the text is blank or only
         /// names a picture (`adopt_system_clipboard_or_defer` in `vectorcraft-ui-egui`). Those reads
         /// wait as [`follow_up_wait`] says.
+        #[cfg(any(test, not(target_os = "linux")))]
         fn paste(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
-            let wait = super::loads::left(self.sent, self.waits.image, Instant::now());
-            super::loads::wait_for_answer(&self.answer, wait)?;
-            self.paste_answered(ours, mimes)
+            self.paste_with(ours, mimes, || None)
         }
 
-        /// [`Self::paste`] once the answer has come. If nothing is pasted, report the first
-        /// failed read. A clipboard with no requested content pastes nothing.
-        fn paste_answered(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
+        /// With no local Copy, the paste reads offered formats as a fresh paste would when SVG or
+        /// PDF is offered, and waits for the earlier answer if the first read finds nothing or
+        /// fails to transfer data.
+        /// If the first read finds no work, the paste retries the offered formats after the
+        /// earlier answer arrives.
+        /// On success or a verification error it returns the result and keeps the earlier read if
+        /// its answer is still pending. The wait ends [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after
+        /// the earlier read was sent. With a local Copy, it waits for the earlier answer and checks
+        /// the Copy before trying the offered formats. Time spent reading the offered formats, in
+        /// this paste and in earlier pastes that kept the read, does not count toward the earlier
+        /// answer or follow-up read deadlines.
+        fn paste_with(
+            self,
+            ours: Option<&Ours>,
+            mimes: &[&'static str],
+            read: impl Fn() -> Option<ClipboardRead>,
+        ) -> Result<Option<Flavour>, String> {
+            self.paste_timed(ours, mimes, read, Instant::now)
+        }
+
+        /// When the waits for this read's answer and a paste's follow-up reads start: the send time,
+        /// moved later by `spent` (this paste's SVG and PDF reads) and by the time earlier pastes
+        /// that kept the read spent on theirs.
+        fn counted_from(&self, spent: Duration) -> Instant {
+            self.sent.checked_add(self.excluded.saturating_add(spent)).unwrap_or(self.sent)
+        }
+
+        /// How long a paste that spent `spent` reading SVG or PDF waits at `now` for this read's
+        /// answer: until `waits.image` after [`Self::counted_from`].
+        fn answer_wait(&self, spent: Duration, now: Instant) -> Duration {
+            super::loads::left(self.counted_from(spent), self.waits.image, now)
+        }
+
+        /// [`Self::paste_with`], with `now` reading the clock.
+        fn paste_timed(
+            mut self,
+            ours: Option<&Ours>,
+            mimes: &[&'static str],
+            read: impl Fn() -> Option<ClipboardRead>,
+            now: impl Fn() -> Instant,
+        ) -> Result<Option<Flavour>, String> {
+            let spent = std::cell::Cell::new(Duration::ZERO);
+            let vector_error = if ours.is_none() {
+                let start = now();
+                let outcome = vector_outcome(read());
+                spent.set(now().saturating_duration_since(start));
+                match outcome {
+                    ControlFlow::Break(result) => {
+                        if matches!(self.answer.try_recv(), Err(mpsc::TryRecvError::Empty))
+                            && let Some(slot) = self.kept_in.upgrade()
+                        {
+                            self.excluded = self.excluded.saturating_add(spent.get());
+                            let (sent, generation) = (self.sent, self.generation);
+                            lock(&slot).keep(self, sent, generation, |read| read.sent);
+                        }
+                        return result;
+                    }
+                    ControlFlow::Continue(why) => why,
+                }
+            } else {
+                None
+            };
+            let sent = || self.counted_from(spent.get());
+            super::loads::wait_for_answer(&self.answer, self.answer_wait(spent.get(), now()))?;
+            let vector = || {
+                if let Some(why) = vector_error {
+                    return Some(ClipboardRead::Later(Box::new(move || Err(why))));
+                }
+                let start = now();
+                let made = read().map(|read| {
+                    let result = read.flavour();
+                    ClipboardRead::Later(Box::new(move || result))
+                });
+                spent.set(spent.get().saturating_add(now().saturating_duration_since(start)));
+                made
+            };
+            self.paste_answered(ours, mimes, vector, |request| follow_up_wait(self.waits, request, sent(), now()))
+        }
+
+        /// After the earlier answer arrives, the paste checks for a local Copy before trying the
+        /// vector read. With no local Copy, it checks the vector result before sending fresh
+        /// arboard requests. It returns a successful vector result or a verification error. After
+        /// a vector transfer error, it uses arboard and reports the vector error if arboard finds
+        /// nothing to paste or report.
+        fn paste_answered(
+            &self,
+            ours: Option<&Ours>,
+            mimes: &[&'static str],
+            vector: impl FnOnce() -> Option<ClipboardRead>,
+            wait: impl Fn(Request) -> Duration,
+        ) -> Result<Option<Flavour>, String> {
             let fresh = |request: Request| {
                 self.reads
                     .ask(request)
-                    .and_then(|a| super::loads::wait_for_answer(&a, follow_up_wait(self.waits, request, self.sent, Instant::now())))
+                    .and_then(|a| super::loads::wait_for_answer(&a, wait(request)))
                     .unwrap_or_else(|why| Answer::failed(request, why))
             };
             let take_files = takes_files(mimes);
+            let mut vector = Some(vector);
+            let mut vector_error = None;
+            if ours.is_none() {
+                match vector_outcome(vector.take().and_then(|read| read())) {
+                    ControlFlow::Break(result) => return result,
+                    ControlFlow::Continue(why) => vector_error = why,
+                }
+            }
             // The late answer may come from an app that lost the clipboard while it was awaited.
-            let mut answer = (self.request != Request::Files || take_files).then(|| fresh(self.request));
+            // A file or text request can leave the only reader busy. Keep a fresh bitmap for
+            // fallback, but only a transfer after the text can replace a picture address.
+            let mut early_bitmap = (self.request == Request::Image && mimes.contains(&BITMAP)).then(|| fresh(Request::Image));
+            let mut answer = (self.request == Request::Text || (self.request == Request::Files && take_files)).then(|| fresh(self.request));
             // The Copy made here is read as it was written, whatever the late read was: a Copy's
             // text read that answers late leaves a bitmap Copy with no text to compare.
             let written = match ours {
@@ -2025,6 +2239,7 @@ mod portable {
             };
             let mut check = None;
             let mut text_first = None;
+            let mut picture_text = None;
             let mut files_read = false;
             let mut failed = None;
             let mut paste_files = |files: Answer| match files.files() {
@@ -2049,7 +2264,11 @@ mod portable {
                 if written == Request::Image && mimes.contains(&TEXT) && !answer.as_ref().is_some_and(|a| a.request() == Request::Text) {
                     text_first = Some(fresh(Request::Text));
                 }
-                check = Some(fresh(written));
+                picture_text = match text_first.as_ref().or(answer.as_ref()) {
+                    Some(Answer::Text(Ok(t))) if picture_stand_in(t) => Some(t.as_str()),
+                    _ => None,
+                };
+                check = Some(early_bitmap.take_if(|_| written == Request::Image && picture_text.is_none()).unwrap_or_else(|| fresh(written)));
             }
             let held = match (check.as_ref().or(answer.as_ref()), ours) {
                 (Some(Answer::Text(Ok(now))), Some(Ours::Text(t))) => now == t,
@@ -2057,7 +2276,16 @@ mod portable {
                 _ => false,
             };
             if held {
+                if let Some(text) = picture_text {
+                    verify_late_picture_text(text, self.text_to_verify(wait(Request::Text)), self.offers)?;
+                }
                 return Ok(None);
+            }
+            if let Some(read) = vector.take() {
+                match vector_outcome(read()) {
+                    ControlFlow::Break(result) => return result,
+                    ControlFlow::Continue(why) => vector_error = why,
+                }
             }
             let mut read = |request: Request| match answer
                 .take_if(|a| a.request() == request)
@@ -2079,28 +2307,90 @@ mod portable {
             } else {
                 None
             };
-            let bitmap = |read: &mut dyn FnMut(Request) -> Answer, failed: &mut Option<String>| {
-                let flavour = image_flavour(held_or_failed(read(Request::Image).image(), BITMAP, offers, failed)?);
+            let mut bitmap = |replaces_text: bool| {
+                let answer = early_bitmap.take_if(|_| !replaces_text).unwrap_or_else(|| read(Request::Image));
+                let flavour = image_flavour(held_or_failed(answer.image(), BITMAP, offers, &mut failed)?);
                 if flavour.is_none() {
                     failed.get_or_insert_with(|| NOT_PNG.to_string());
                 }
                 flavour
             };
             let pasted = match text {
-                Some(t) if mimes.contains(&BITMAP) && (t.trim().is_empty() || vectorcraft_engine::cmd::clipboard::names_a_picture(&t)) => {
-                    bitmap(&mut read, &mut failed).or(Some(Flavour { mime: TEXT, data: t.into_bytes() }))
+                Some(t) if mimes.contains(&BITMAP) && picture_stand_in(&t) => {
+                    if let Some(picture) = bitmap(true) {
+                        verify_late_picture_text(&t, self.text_to_verify(wait(Request::Text)), offers)?;
+                        Some(picture)
+                    } else {
+                        Some(Flavour { mime: TEXT, data: t.into_bytes() })
+                    }
                 }
                 Some(t) => Some(Flavour { mime: TEXT, data: t.into_bytes() }),
-                None if mimes.contains(&BITMAP) => bitmap(&mut read, &mut failed),
+                None if mimes.contains(&BITMAP) => bitmap(false),
                 None => None,
             };
-            match (pasted, failed) {
+            match (pasted, failed.or(vector_error)) {
                 (Some(f), _) => Ok(Some(f)),
                 (None, Some(why)) => Err(why),
                 (None, None) => Ok(None),
             }
         }
+
+        /// The current text, read on the worker to check a recovered picture and waiting `wait` at
+        /// most. A read with no answer in that time is kept for the next deferred paste, as
+        /// [`Arboard::observe_text`] keeps its read.
+        fn text_to_verify(&self, wait: Duration) -> Result<String, String> {
+            let request = Request::Text;
+            let slot = self.kept_in.upgrade().ok_or_else(|| super::loads::GONE.to_string())?;
+            // Kept only while no Copy has invalidated the read this paste waited for.
+            let (answer, sent, _) = lock(&slot).ask(|| self.reads.ask(request))?;
+            let read = Unanswered {
+                request,
+                answer,
+                sent,
+                excluded: Duration::ZERO,
+                generation: self.generation,
+                reads: self.reads.clone(),
+                waits: self.waits,
+                offers: self.offers,
+                kept_in: self.kept_in.clone(),
+            };
+            read.wait(wait, &slot)?.text()
+        }
     }
+
+    /// What a late paste does with its vector read `read` ([`Unanswered::paste_with`]): it
+    /// returns what the read gave, a changed offer or a text check that failed (`Break`). With no
+    /// work or a transfer error the paste goes on to arboard (`Continue`), keeping that error to
+    /// report when arboard finds nothing.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+    fn vector_outcome(read: Option<ClipboardRead>) -> ControlFlow<Result<Option<Flavour>, String>, Option<String>> {
+        match read.map(ClipboardRead::flavour) {
+            Some(Err(why)) if why != super::ClipboardReadError::OfferChanged.to_string() && why != super::TEXT_VERIFICATION_FAILED => {
+                ControlFlow::Continue(Some(why))
+            }
+            Some(result) => ControlFlow::Break(result),
+            None => ControlFlow::Continue(None),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+    fn picture_stand_in(text: &str) -> bool {
+        !text.is_empty() && (text.trim().is_empty() || vectorcraft_engine::cmd::clipboard::names_a_picture(text))
+    }
+
+    /// Check the text after an image transfer made while recovering from an unanswered read.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+    fn verify_late_picture_text(text: &str, now: Result<String, String>, offers: fn(&'static str) -> bool) -> Result<(), String> {
+        match now {
+            Ok(now) if now == text => Ok(()),
+            Err(why) if !not_held(&why, TEXT, offers) => Err(why),
+            _ => Err(super::ClipboardReadError::OfferChanged.to_string()),
+        }
+    }
+
+    /// Text observed once a deferred bitmap transfer has completed.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+    pub(super) type TextObservation = Box<dyn FnOnce() -> Result<Vec<u8>, super::ClipboardReadError> + Send>;
 
     /// A read that got no answer in its wait, for a paste to wait for off the UI thread.
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
@@ -2113,13 +2403,20 @@ mod portable {
 
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
     impl Late {
-        /// What a paste of one of `mimes` takes once the answer comes ([`Unanswered::paste`]). The
-        /// core protocol's answer is waited for as long, until
-        /// [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after its read was sent; then the clipboard is
-        /// read again and pasted as at once, unless it holds the Copy made here
-        /// ([`super::wayland::Unanswered::paste`]).
+        /// On Linux with no local Copy, [`read_together`] reads offered formats as a fresh paste would
+        /// when SVG or PDF is offered, and the paste waits for the earlier answer before reading
+        /// through arboard only if that read finds nothing or fails to transfer data.
+        /// With a local Copy, the paste waits for the answer and checks that Copy first.
+        /// A verification error stops the paste ([`Unanswered::paste_with`]).
+        /// The wait for the pending answer ends [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after
+        /// the read was sent, excluding time spent reading the offered formats.
+        /// A core Wayland paste reads the current clipboard when the answer arrives, unless the
+        /// clipboard holds a local Copy ([`super::wayland::Unanswered::paste`]).
         fn paste(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             match self {
+                #[cfg(target_os = "linux")]
+                Self::Arboard(unanswered) => unanswered.paste_with(ours, mimes, || read_together(mimes)),
+                #[cfg(not(target_os = "linux"))]
                 Self::Arboard(unanswered) => unanswered.paste(ours, mimes),
                 #[cfg(target_os = "linux")]
                 Self::Wayland(unanswered) => unanswered.paste(mimes),
@@ -2304,7 +2601,7 @@ mod portable {
                 let reads =
                     super::loads::Loads::spawn("clipboard-read", finish(on_data_control()), Waits::APP, move |request| answer(&mut reader, request))
                         .ok_or("the clipboard's reader didn't start")?;
-                Ok(Self { reads, unanswered: None, cb })
+                Ok(Self { reads, unanswered: Arc::default(), cb })
             }
             #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")))]
             Ok(Self { cb })
@@ -2332,28 +2629,28 @@ mod portable {
         /// `request` read on the worker, waiting `wait` at most. A read that gets no answer in that
         /// time is kept ([`Self::unanswered`]) for a paste to wait for off the UI thread.
         fn read_waiting(&mut self, request: Request, wait: Duration) -> Answer {
-            let sent = Instant::now();
-            let answer = match self.ask(request) {
+            let (answer, sent, generation) = match self.ask(request) {
                 Ok(answer) => answer,
                 Err(why) => return Answer::failed(request, why),
             };
-            match super::loads::wait_for_answer(&answer, wait) {
-                Ok(answer) => answer,
-                Err(why) => {
-                    if why != super::loads::GONE {
-                        self.unanswered = Some(Unanswered { request, answer, sent, reads: self.reads.asker(), waits: self.reads.waits(), offers });
-                    }
-                    Answer::failed(request, why)
-                }
-            }
+            let read = Unanswered {
+                request,
+                answer,
+                sent,
+                excluded: Duration::ZERO,
+                generation,
+                reads: self.reads.asker(),
+                waits: self.reads.waits(),
+                offers,
+                kept_in: Arc::downgrade(&self.unanswered),
+            };
+            read.wait(wait, &self.unanswered).unwrap_or_else(|why| Answer::failed(request, why))
         }
 
         /// `request` sent to the worker. A read sent means the one kept unanswered has been
         /// answered, and its answer is dropped.
-        fn ask(&mut self, request: Request) -> Result<std::sync::mpsc::Receiver<Answer>, String> {
-            let answer = self.reads.ask(request)?;
-            self.unanswered = None;
-            Ok(answer)
+        fn ask(&mut self, request: Request) -> Result<(mpsc::Receiver<Answer>, Instant, u64), String> {
+            lock(&self.unanswered).ask(|| self.reads.ask(request))
         }
 
         /// A bitmap read sent to the worker now; the work returned waits
@@ -2361,16 +2658,43 @@ mod portable {
         /// thread. Err when the read can't be sent.
         fn image_later(&mut self) -> Result<ImageWork, String> {
             let wait = self.reads.waits().image;
-            let answer = self.ask(Request::Image)?;
+            let (answer, _, _) = self.ask(Request::Image)?;
             Ok(Box::new(move || super::loads::wait_for_answer(&answer, wait).and_then(Answer::image)))
+        }
+
+        /// Read the current text on the same worker after the pending bitmap transfer. A read
+        /// with no answer in its wait is kept for the next paste ([`Self::unanswered`]).
+        fn observe_text(&self) -> TextObservation {
+            self.observe_text_with_wait(std::convert::identity)
+        }
+
+        /// Verifies text with a wait duration selected after sending the read.
+        fn observe_text_with_wait(&self, wait: impl FnOnce(Duration) -> Duration + Send + 'static) -> TextObservation {
+            let (reads, waits, unanswered) = (self.reads.asker(), self.reads.waits(), self.unanswered.clone());
+            Box::new(move || {
+                let request = Request::Text;
+                let (answer, sent, generation) = lock(&unanswered).ask(|| reads.ask(request))?;
+                let kept_in = Arc::downgrade(&unanswered);
+                let read = Unanswered { request, answer, sent, excluded: Duration::ZERO, generation, reads, waits, offers, kept_in };
+                match read.wait(wait(waits.load), &unanswered)?.text() {
+                    Ok(text) => Ok(text.into_bytes()),
+                    Err(why) if not_held(&why, TEXT, offers) => Err(super::ClipboardReadError::OfferChanged),
+                    Err(why) => Err(why.into()),
+                }
+            })
         }
 
         /// The read that got no answer in its wait, while its answer has still not come and a paste
         /// of one of `mimes` can take it: what the clipboard holds is not known until it comes. Once
         /// it has come the answer may be old, and it is dropped: a new read is made.
         fn unanswered(&mut self, mimes: &[&'static str]) -> Option<Unanswered> {
-            let unanswered = self.unanswered.take_if(|u| u.fits(mimes))?;
-            self.reads.waiting().then_some(unanswered)
+            let unanswered = lock(&self.unanswered).kept.take_if(|u| u.fits(mimes))?;
+            (self.reads.waiting() && matches!(unanswered.answer.try_recv(), Err(mpsc::TryRecvError::Empty))).then_some(unanswered)
+        }
+
+        /// Invalidates reads from before a successful copy.
+        fn forget_unanswered(&mut self) {
+            lock(&self.unanswered).forget();
         }
     }
 
@@ -2491,11 +2815,11 @@ mod portable {
             }
         }
 
-        /// Drops the read that got no answer in its wait: a paste no longer takes its answer.
+        /// Invalidates reads from before a successful copy.
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         fn forget_unanswered(&mut self) {
             match self {
-                Self::Arboard(cb) => cb.unanswered = None,
+                Self::Arboard(cb) => cb.forget_unanswered(),
                 #[cfg(target_os = "linux")]
                 Self::Wayland(cb) => cb.forget_unanswered(),
             }
@@ -2651,7 +2975,7 @@ mod portable {
         flavours.iter().filter(|f| !f.data.is_empty() && matches!(f.mime, TEXT | SVG | PDF | PNG)).count() > 1
     }
 
-    /// How a read answered late recognizes a Copy offered together ([`Unanswered::paste`]): by its
+    /// How a read answered late recognizes a Copy offered together ([`Unanswered::paste_answered`]): by its
     /// text, else by its PNG's size, as when arboard writes one of them.
     #[cfg(any(test, target_os = "linux"))]
     fn ours_of(flavours: &[Flavour]) -> Option<Ours> {
@@ -2724,8 +3048,8 @@ mod portable {
             // Each type read is one the clipboard offers: no data is a transfer that failed.
             let read = |wire: &str| offered.data(wire, end).ok_or_else(|| format!("the clipboard's {wire} can't be read"));
             match offered.x11 {
-                Some(_) => super::wayland::picked_or_failed(|read| super::wayland::pick_pasted_x11(&offered.types, &mimes, read), read),
-                None => super::wayland::picked_or_failed(|read| super::wayland::pick_pasted(&offered.types, &mimes, read), read),
+                Some(_) => super::wayland::picked_or_failed(|read| super::wayland::pick_pasted_x11(&offered.types, &mimes, read), read, None),
+                None => super::wayland::picked_or_failed(|read| super::wayland::pick_pasted(&offered.types, &mimes, read), read, None),
             }
         })))
     }
@@ -2901,6 +3225,31 @@ mod portable {
 
         fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterFlavor>, ClipboardError> {
             try_read_later_flavor(mimes, limit, |m| Ok(self.read_deferred(m)))
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        fn try_read_later_with_text(&mut self, mimes: &[&str], limit: u64, text_limit: u64) -> Result<Option<TryLaterReadWithText>, ClipboardError> {
+            let Ok(cb) = self.cb(Asker::User) else { return Ok(None) };
+            let observe = match cb {
+                Backend::Arboard(cb) => cb.observe_text(),
+                #[cfg(target_os = "linux")]
+                Backend::Wayland(cb) => cb.observe_text(),
+            };
+            let Some(read) = self.try_read_later(mimes, limit)? else { return Ok(None) };
+            Ok(Some(Box::new(move || {
+                let Some(flavor) = read()? else { return Ok(None) };
+                // A failed text observation leaves an unverified bitmap. Keep it separate from
+                // a failed bitmap read so Paste can report the missing verification.
+                let text = match observe() {
+                    Ok(text) => Some(text).filter(|text| text.len() as u64 <= text_limit),
+                    Err(error @ super::ClipboardReadError::OfferChanged) => return Err(error.into_platform()),
+                    Err(super::ClipboardReadError::Read(why)) => {
+                        log::debug!("couldn't verify the bitmap's accompanying clipboard text: {why}");
+                        None
+                    }
+                };
+                Ok(Some(FlavorWithText { flavor, text }))
+            })))
         }
 
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
@@ -3244,7 +3593,7 @@ mod portable {
             })
             .unwrap();
             // `()` for writes: a read made through the write handle wouldn't build.
-            let mut cb = Arboard { reads, unanswered: None, cb: () };
+            let mut cb = Arboard { reads, unanswered: Arc::default(), cb: () };
             assert_eq!(cb.read(Request::Text).text(), Ok("read on the worker".to_string()));
             let app = Waits::APP;
             assert_eq!(wait_for(app, Request::Text), super::super::loads::LOAD_WAIT);
@@ -3286,7 +3635,7 @@ mod portable {
                 _ => Answer::failed(request, "not asked".into()),
             })
             .unwrap();
-            let mut cb = Arboard { reads, unanswered: None, cb: () };
+            let mut cb = Arboard { reads, unanswered: Arc::default(), cb: () };
             // The read is sent and the UI thread goes on without its answer.
             let work = cb.image_later().unwrap();
             // A check on the UI thread meanwhile fails at once instead of waiting behind it.
@@ -3307,7 +3656,330 @@ mod portable {
                 answer(request)
             })
             .unwrap();
-            (Arboard { reads, unanswered: None, cb: () }, release)
+            (Arboard { reads, unanswered: Arc::default(), cb: () }, release)
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_unanswered_bitmap_verification_waits_for_the_text_read() {
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let mut first_text = true;
+            let reads = Loads::spawn("test", Duration::ZERO, Waits { load: Duration::ZERO, image: Duration::MAX }, move |request| match request {
+                Request::Image => Answer::Image(Ok(arboard::ImageData { width: 1, height: 1, bytes: Cow::Owned(vec![0; 4]) })),
+                Request::Text if std::mem::take(&mut first_text) => {
+                    let _ = blocked.recv();
+                    Answer::Text(Ok("https://example.com/art.png".into()))
+                }
+                Request::Text => Answer::Text(Ok("current text".into())),
+                Request::Files => Answer::Files(Ok(vec![])),
+            })
+            .unwrap();
+            let mut cb = Arboard { reads, unanswered: Arc::default(), cb: () };
+            let observe = cb.observe_text();
+            cb.image_later().unwrap()().unwrap();
+            let error = observe().unwrap_err();
+            assert!(error.to_string().contains("the clipboard's owner didn't send its data"));
+
+            let late = cb.unanswered(&[TEXT]).expect("the verification read is kept for the next paste");
+            let paste = std::thread::spawn(move || late.paste(None, &[TEXT]));
+            drop(release);
+            let pasted = paste.join().unwrap().unwrap().expect("the current text is pasted");
+            assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, b"current text".as_slice()));
+        }
+
+        /// A late paste that recovers a picture and gets no answer to the text read that checks it
+        /// keeps that read, so the next paste waits for it instead of finding the reader busy. A Copy
+        /// made while the recovery waited is not followed by a kept read.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_an_unanswered_late_verification_waits_for_the_text_read() {
+            const ADDRESS: &str = "https://example.com/art.png";
+            for (ours, copied) in [(None, false), (Some(Ours::Image(1, 1)), false), (None, true), (Some(Ours::Image(1, 1)), true)] {
+                let (first, first_blocked) = mpsc::channel::<()>();
+                let (check, check_blocked) = mpsc::channel::<()>();
+                let mut texts = 0;
+                let reads = Loads::spawn("test", Duration::ZERO, Waits::UNTIL_ANSWERED, move |request| match request {
+                    Request::Image => Answer::Image(Ok(arboard::ImageData { width: 1, height: 1, bytes: Cow::Owned(vec![0; 4]) })),
+                    Request::Text => {
+                        texts += 1;
+                        match texts {
+                            1 => {
+                                let _ = first_blocked.recv();
+                                Answer::Text(Ok(ADDRESS.into()))
+                            }
+                            2 => Answer::Text(Ok(ADDRESS.into())),
+                            3 => {
+                                let _ = check_blocked.recv();
+                                Answer::Text(Ok("current text".into()))
+                            }
+                            _ => Answer::Text(Ok("current text".into())),
+                        }
+                    }
+                    Request::Files => Answer::Files(Ok(vec![])),
+                })
+                .unwrap();
+                let mut cb = Arboard { reads, unanswered: Arc::default(), cb: () };
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let mimes = &[TEXT, BITMAP];
+                let mut late = cb.unanswered(mimes).expect("a retained text read");
+                late.offers = |_| false;
+                drop(first);
+                super::super::loads::wait_for_answer(&late.answer, Duration::MAX).unwrap();
+                if copied {
+                    cb.forget_unanswered();
+                }
+                // The text read that checks the recovered picture is the paste's second text read.
+                let text_reads = std::cell::Cell::new(0);
+                let wait = |request| {
+                    if request != Request::Text {
+                        return Duration::MAX;
+                    }
+                    text_reads.set(text_reads.get() + 1);
+                    if text_reads.get() == 2 { Duration::ZERO } else { Duration::MAX }
+                };
+                late.paste_answered(ours.as_ref(), mimes, || None, wait).expect_err("the picture's text is not checked");
+                if copied {
+                    assert!(cb.unanswered(&[TEXT]).is_none(), "a Copy invalidates the check's text read");
+                    drop(check);
+                    continue;
+                }
+
+                let retry = cb.unanswered(&[TEXT]).expect("the check's text read is kept for the next paste");
+                let paste = std::thread::spawn(move || retry.paste(None, &[TEXT]));
+                drop(check);
+                let pasted = paste.join().unwrap().unwrap().expect("the current text is pasted");
+                assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, b"current text".as_slice()));
+            }
+        }
+
+        /// A late paste uses the internal clipboard for the Copy made here. Otherwise, it tries the
+        /// vector reader before falling back to arboard.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_paste_takes_the_vector_read_before_arboards() {
+            for (vector, local_copy) in [(true, false), (false, false), (true, true)] {
+                let (mut cb, release) = slow_owner(|request| match request {
+                    Request::Text => Answer::Text(Ok("current text".into())),
+                    Request::Image => Answer::Image(Err(arboard::Error::ContentNotAvailable.to_string())),
+                    Request::Files => Answer::Files(Ok(vec![])),
+                });
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let mimes = &[SVG, TEXT];
+                let late = cb.unanswered(mimes).expect("a retained text read");
+                drop(release);
+                let ours = local_copy.then(|| Ours::Text("current text".into()));
+                let vector_called = Cell::new(false);
+                let svg = || {
+                    vector_called.set(true);
+                    vector.then(|| ClipboardRead::Now(Flavour { mime: SVG, data: b"<svg/>".to_vec() }))
+                };
+                let pasted = late.paste_with(ours.as_ref(), mimes, svg).unwrap();
+                if local_copy {
+                    assert!(pasted.is_none(), "the local copy uses the internal clipboard");
+                    assert!(!vector_called.get());
+                    continue;
+                }
+                let pasted = pasted.expect("something is pasted");
+                if vector {
+                    assert_eq!((pasted.mime, pasted.data.as_slice()), (SVG, b"<svg/>".as_slice()));
+                } else {
+                    assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, b"current text".as_slice()));
+                }
+            }
+        }
+
+        /// A late paste whose vector read fails to transfer pastes arboard's text, and reports the
+        /// vector error when arboard has nothing to paste. A vector read that fails verification
+        /// stops the paste.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_paste_falls_back_to_arboard_after_a_vector_transfer_error() {
+            let transfer_error = "the clipboard's image/svg+xml can't be read";
+            let offer_changed = super::super::ClipboardReadError::OfferChanged.to_string();
+            let verification_failed = super::super::TEXT_VERIFICATION_FAILED;
+            let arboard_error = "arboard couldn't read the text";
+            for (vector_error, text, expected) in [
+                (transfer_error, Ok("current text"), Ok("current text")),
+                (offer_changed.as_str(), Ok("current text"), Err(offer_changed.as_str())),
+                (verification_failed, Ok("current text"), Err(verification_failed)),
+                (transfer_error, Ok(""), Err(transfer_error)),
+                (transfer_error, Err(arboard_error), Err(arboard_error)),
+            ] {
+                let (mut cb, release) = slow_owner(move |request| match request {
+                    Request::Text => Answer::Text(text.map(str::to_owned).map_err(str::to_owned)),
+                    Request::Image => Answer::Image(Err(arboard::Error::ContentNotAvailable.to_string())),
+                    Request::Files => Answer::Files(Ok(vec![])),
+                });
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let mimes = &[SVG, TEXT];
+                let late = cb.unanswered(mimes).expect("a retained text read");
+                drop(release);
+                let vector_error = vector_error.to_owned();
+                let pasted = late.paste_with(None, mimes, || {
+                    let vector_error = vector_error.clone();
+                    Some(ClipboardRead::Later(Box::new(move || Err(vector_error))))
+                });
+                match expected {
+                    Ok(text) => {
+                        let pasted = pasted.unwrap().expect("the arboard text is pasted");
+                        assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, text.as_bytes()));
+                    }
+                    Err(why) => assert_eq!(pasted.err().as_deref(), Some(why)),
+                }
+            }
+        }
+
+        /// If the vector transfer fails, the paste waits for the earlier read and pastes fresh
+        /// text or a bitmap from arboard.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_paste_waits_for_the_pending_read_after_a_vector_transfer_error() {
+            for (request, mimes) in [(Request::Text, &[SVG, TEXT][..]), (Request::Image, &[SVG, BITMAP][..])] {
+                let (release, gate) = mpsc::channel();
+                let mut gate = Some(gate);
+                let reads = Loads::spawn("test", Duration::ZERO, Waits::UNTIL_ANSWERED, move |request| {
+                    if let Some(gate) = gate.take() {
+                        gate.recv().unwrap();
+                        return Answer::failed(request, "earlier read".into());
+                    }
+                    match request {
+                        Request::Text => Answer::Text(Ok("current text".into())),
+                        Request::Image => Answer::Image(Ok(arboard::ImageData { width: 1, height: 1, bytes: Cow::Owned(vec![0; 4]) })),
+                        Request::Files => Answer::Files(Ok(vec![])),
+                    }
+                })
+                .unwrap();
+                let mut cb = Arboard { reads, unanswered: Arc::default(), cb: () };
+                let _ = cb.read_waiting(request, Duration::ZERO);
+                let late = cb.unanswered(mimes).expect("a retained read");
+                release.send(()).unwrap();
+                let vector = || Some(ClipboardRead::Later(Box::new(|| Err("the clipboard's image/svg+xml can't be read".to_string()))));
+                let pasted = late.paste_with(None, mimes, vector).unwrap().expect("arboard's fallback is pasted");
+                if request == Request::Text {
+                    assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, b"current text".as_slice()));
+                } else {
+                    assert_eq!(pasted.mime, PNG);
+                    assert_eq!(decode_png(&pasted.data).map(|image| image.dimensions()), Some((1, 1)));
+                }
+            }
+        }
+
+        /// Repeated SVG pastes keep the same arboard read while its owner is still blocked. The
+        /// pastes give no time to the earlier read's answer, so each one takes the SVG without
+        /// waiting for that answer.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn repeated_svg_pastes_keep_the_pending_arboard_read() {
+            for (request, mimes) in [(Request::Text, &[SVG, TEXT][..]), (Request::Image, &[SVG, BITMAP][..])] {
+                let (release, gate) = mpsc::channel::<()>();
+                let waits = Waits { load: Duration::MAX, image: Duration::ZERO };
+                let reads = Loads::spawn("test", Duration::ZERO, waits, move |request| {
+                    let _ = gate.recv();
+                    Answer::failed(request, "earlier read".into())
+                })
+                .unwrap();
+                let mut cb = Arboard { reads, unanswered: Arc::default(), cb: () };
+                let _ = cb.read_waiting(request, Duration::ZERO);
+                let vector = || Some(ClipboardRead::Now(Flavour { mime: SVG, data: b"<svg/>".to_vec() }));
+                for _ in 0..2 {
+                    let kept = cb.unanswered(mimes).expect("the earlier read is kept for the next paste");
+                    let pasted = kept.paste_with(None, mimes, vector).unwrap().expect("the SVG is pasted");
+                    assert_eq!((pasted.mime, pasted.data.as_slice()), (SVG, b"<svg/>".as_slice()));
+                }
+                let kept = cb.unanswered(mimes).expect("the earlier read is still kept");
+                drop(release);
+                assert_eq!(kept.answer.recv().unwrap().request(), request);
+            }
+        }
+
+        /// A read kept by SVG pastes carries the time those pastes spent reading the SVG, so a later
+        /// paste whose SVG transfer fails waits for the earlier answer until the end of the whole
+        /// window: 10 s after the read was sent, plus every SVG read.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_kept_read_carries_the_svg_time_of_earlier_pastes() {
+            let (mut cb, release) = slow_owner(|_| Answer::Text(Ok("current text".into())));
+            let _ = cb.read_waiting(Request::Text, Duration::ZERO);
+            let mimes = &[SVG, TEXT];
+            let sent = Instant::now();
+            let clock = Cell::new(sent);
+            let now = || clock.get();
+            let at = |secs: u64| sent + Duration::from_secs(secs);
+            // The first paste starts when the read was sent and spends 8 s reading the SVG; the
+            // second starts at 9 s and spends 1 s.
+            for (start, took, excluded_before) in [(0, 8, 0), (9, 1, 8)] {
+                let mut kept = cb.unanswered(mimes).expect("the earlier read is kept");
+                if start == 0 {
+                    kept.sent = sent;
+                    kept.waits = Waits { load: Duration::MAX, image: Duration::from_secs(10) };
+                }
+                assert_eq!(kept.excluded, Duration::from_secs(excluded_before));
+                clock.set(at(start));
+                let svg = || {
+                    clock.set(clock.get() + Duration::from_secs(took));
+                    Some(ClipboardRead::Now(Flavour { mime: SVG, data: b"<svg/>".to_vec() }))
+                };
+                let pasted = kept.paste_timed(None, mimes, svg, now).unwrap().expect("the SVG is pasted");
+                assert_eq!((pasted.mime, pasted.data.as_slice()), (SVG, b"<svg/>".as_slice()));
+            }
+            let kept = cb.unanswered(mimes).expect("the earlier read is still kept");
+            assert_eq!(kept.excluded, Duration::from_secs(9));
+            // A third paste at 11 s spends 1 s on an SVG transfer that fails. 2 s of the window
+            // went by outside SVG reads, so at 12 s the paste waits 8 s more for the earlier
+            // answer, and the answer comes while it waits.
+            assert_eq!(kept.answer_wait(Duration::from_secs(1), at(12)), Duration::from_secs(8));
+            clock.set(at(11));
+            let release = Cell::new(Some(release));
+            let failed = || {
+                clock.set(clock.get() + Duration::from_secs(1));
+                drop(release.take());
+                Some(ClipboardRead::Later(Box::new(|| Err("the clipboard's image/svg+xml can't be read".to_string()))))
+            };
+            let pasted = kept.paste_timed(None, mimes, failed, now).unwrap().expect("arboard's fallback is pasted");
+            assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, b"current text".as_slice()));
+        }
+
+        /// A late paste retries the offered formats after the earlier arboard read answers.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_paste_retries_svg_when_the_first_read_finds_nothing() {
+            let (mut cb, release) = slow_owner(|_| Answer::Text(Ok("current text".into())));
+            let _ = cb.read_waiting(Request::Text, Duration::ZERO);
+            let mimes = &[SVG, TEXT];
+            let late = cb.unanswered(mimes).expect("a retained text read");
+            drop(release);
+
+            let calls = Cell::new(0);
+            let vector = || {
+                let call = calls.get() + 1;
+                calls.set(call);
+                (call == 2).then(|| ClipboardRead::Now(Flavour { mime: SVG, data: b"<svg/>".to_vec() }))
+            };
+            let pasted = late.paste_with(None, mimes, vector).unwrap().expect("the SVG is pasted");
+            assert_eq!((pasted.mime, pasted.data.as_slice()), (SVG, b"<svg/>".as_slice()));
+            assert_eq!(calls.get(), 2);
+        }
+
+        /// A verification that times out after a copy cannot be kept for the next paste.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn copy_invalidates_pending_bitmap_verification() {
+            let (mut cb, release) = slow_owner(|_| Answer::Text(Ok("https://example.com/art.png".into())));
+            let (sent, pending) = mpsc::channel();
+            let (copied, resume) = mpsc::channel();
+            let observe = cb.observe_text_with_wait(move |_| {
+                sent.send(()).unwrap();
+                resume.recv().unwrap();
+                Duration::ZERO
+            });
+            let verify = std::thread::spawn(observe);
+            pending.recv().unwrap();
+            cb.forget_unanswered();
+            copied.send(()).unwrap();
+            let error = verify.join().unwrap().unwrap_err();
+            assert!(error.to_string().contains("the clipboard's owner didn't send its data"));
+            assert!(cb.unanswered(&[TEXT]).is_none());
+            drop(release);
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
@@ -3349,7 +4021,7 @@ mod portable {
                 Answer::failed(request, "none".into())
             })
             .unwrap();
-            let mut cb = Arboard { reads, unanswered: None, cb: () };
+            let mut cb = Arboard { reads, unanswered: Arc::default(), cb: () };
             assert!(cb.read_waiting(Request::Image, Duration::ZERO).image().is_err());
             let unanswered = cb.unanswered(&[BITMAP]).expect("the read is kept for the paste");
             assert!(unanswered.paste(None, &[BITMAP]).is_err(), "the paste says the clipboard can't be read");
@@ -3561,6 +4233,121 @@ mod portable {
             assert_eq!(paste.join().unwrap().unwrap().map(|f| (f.mime, f.data)), Some((TEXT, b"copied elsewhere".to_vec())));
             // The text was read before the bitmap read that could leave the worker busy.
             assert_eq!(*asked.lock().unwrap(), [Request::Files, Request::Files, Request::Text, Request::Image]);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_bitmap_checks_the_text_after_the_transfer() {
+            const ADDRESS: &str = "https://example.com/cat.png";
+            let paste = |ours: Option<&Ours>, after: Result<&'static str, String>| {
+                let transferred = std::cell::Cell::new(false);
+                let (mut cb, release) = slow_owner(move |request| match request {
+                    Request::Text if transferred.get() => Answer::Text(after.clone().map(str::to_string)),
+                    Request::Text => Answer::Text(Ok(ADDRESS.into())),
+                    Request::Image => {
+                        transferred.set(true);
+                        Answer::Image(Ok(arboard::ImageData { width: 3, height: 1, bytes: Cow::Owned(vec![0; 12]) }))
+                    }
+                    Request::Files => Answer::Files(Ok(vec![])),
+                });
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let mimes = &[TEXT, BITMAP];
+                let mut late = cb.unanswered(mimes).expect("a retained text read");
+                late.offers = |_| false;
+                drop(release);
+                late.paste(ours, mimes)
+            };
+
+            let matching_size = Ours::Image(3, 1);
+            assert_eq!(paste(None, Ok(ADDRESS)).unwrap().expect("matching picture").mime, PNG);
+            assert!(paste(Some(&matching_size), Ok(ADDRESS)).unwrap().is_none(), "verified text allows the local-copy fallback");
+            for ours in [Some(&matching_size), None] {
+                for after in [Ok("https://example.com/dog.png"), Ok(""), Err(arboard::Error::ContentNotAvailable.to_string())] {
+                    assert_eq!(paste(ours, after).unwrap_err(), super::super::ClipboardReadError::OfferChanged.to_string());
+                }
+                assert_eq!(paste(ours, Err("the text transfer failed".into())).unwrap_err(), "the text transfer failed");
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_bitmap_answer_does_not_predate_its_address() {
+            const ADDRESS: &str = "https://example.com/new.png";
+            for (ours, replaces_address) in [(None, true), (Some(Ours::Image(2, 1)), true), (Some(Ours::Image(3, 1)), true), (None, false)] {
+                let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let seen = asked.clone();
+                let (mut cb, release) = slow_owner(move |request| {
+                    let mut seen = seen.lock().unwrap();
+                    let read_text = seen.contains(&Request::Text);
+                    seen.push(request);
+                    match request {
+                        Request::Text => Answer::Text(Ok(ADDRESS.into())),
+                        Request::Image if read_text && !replaces_address => Answer::Image(Err("couldn't read the replacement bitmap".into())),
+                        Request::Image => {
+                            let width = if read_text { 3 } else { 2 };
+                            Answer::Image(Ok(arboard::ImageData { width, height: 1, bytes: Cow::Owned(vec![0; width * 4]) }))
+                        }
+                        Request::Files => Answer::Files(Ok(vec![])),
+                    }
+                });
+                assert!(cb.read_waiting(Request::Image, Duration::ZERO).image().is_err());
+                let mimes = &[TEXT, BITMAP];
+                let late = cb.unanswered(mimes).expect("a retained image read");
+                drop(release);
+
+                let pasted = late.paste(ours.as_ref(), mimes).unwrap();
+                let requests = asked.lock().unwrap();
+                if !replaces_address {
+                    let text = pasted.expect("the address survives a failed replacement");
+                    assert_eq!((text.mime, text.data.as_slice()), (TEXT, ADDRESS.as_bytes()));
+                    assert_eq!(*requests, [Request::Image, Request::Image, Request::Files, Request::Text, Request::Image]);
+                } else if matches!(ours, Some(Ours::Image(3, 1))) {
+                    assert!(pasted.is_none(), "the local copy uses the internal clipboard");
+                    assert_eq!(*requests, [Request::Image, Request::Image, Request::Files, Request::Text, Request::Image, Request::Text]);
+                } else {
+                    let picture = pasted.expect("the picture matching the address");
+                    assert_eq!(decode_png(&picture.data).map(|i| i.dimensions()), Some((3, 1)));
+                    assert_eq!(*requests, [Request::Image, Request::Image, Request::Files, Request::Text, Request::Image, Request::Text]);
+                }
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_bitmap_recovery_survives_a_stalled_file_or_text_transfer() {
+            for stalled in [Request::Files, Request::Text] {
+                for ours in [None, Some(Ours::Image(3, 1)), Some(Ours::Image(2, 1))] {
+                    let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+                    let width = std::cell::Cell::new(1);
+                    let (mut cb, release) = slow_owner(move |request| {
+                        if request == stalled {
+                            let _ = blocked.recv();
+                        }
+                        match request {
+                            Request::Files => Answer::Files(Ok(vec![])),
+                            Request::Text => Answer::Text(Ok(String::new())),
+                            Request::Image => {
+                                let width = width.replace(3);
+                                Answer::Image(Ok(arboard::ImageData { width, height: 1, bytes: Cow::Owned(vec![0; width * 4]) }))
+                            }
+                        }
+                    });
+                    assert!(cb.read_waiting(Request::Image, Duration::ZERO).image().is_err());
+                    let mimes = &[TEXT, BITMAP];
+                    let late = cb.unanswered(mimes).expect("a retained image read");
+                    drop(release);
+                    super::super::loads::wait_for_answer(&late.answer, Duration::MAX).unwrap();
+                    let wait = |request| if request == stalled { Duration::ZERO } else { Duration::MAX };
+                    let pasted = late.paste_answered(ours.as_ref(), mimes, || None, wait);
+                    drop(unblock);
+                    if matches!(ours, Some(Ours::Image(3, 1))) {
+                        assert!(pasted.unwrap().is_none(), "the local copy uses the internal clipboard");
+                    } else {
+                        let picture = pasted.unwrap().expect("the fresh bitmap is available during the stalled read");
+                        assert_eq!(decode_png(&picture.data).map(|i| i.dimensions()), Some((3, 1)));
+                    }
+                }
+            }
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
@@ -3780,7 +4567,7 @@ mod wayland {
     use std::io::{ErrorKind, Read, Write};
     use std::os::fd::{AsFd, BorrowedFd};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     use super::ClipboardRead;
@@ -3799,7 +4586,7 @@ mod wayland {
     use wayland_client::protocol::wl_seat::{self, WlSeat};
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
-    use super::loads::{Asker, GONE, LOAD_WAIT, Loads, Waits, left, wait_for_answer};
+    use super::loads::{Asker, GONE, LOAD_WAIT, Loads, UnansweredSlot, Waits, left, lock, wait_for_answer};
     use super::{BITMAP, FILE_LIST, Flavour, MAX_BYTES, PDF, PNG, PathBuf, SVG, TEXT, copied_file, gnome_copied_paths, takes_files, uri_list_paths};
 
     /// The types text is offered under and read from, best first: `text/plain;charset=utf-8` (GTK
@@ -3823,10 +4610,6 @@ mod wayland {
 
     /// What a read gives: the bytes, or why there are none.
     type Got = Result<Vec<u8>, String>;
-
-    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 
     /// The types a Copy of `flavours` offers, each with its data: SVG as `image/svg+xml`, PDF as
     /// `application/pdf`, PNG as `image/png` and text under each of [`TEXT_TYPES`]. Flavours with no
@@ -3883,26 +4666,38 @@ mod wayland {
     /// offer's type for each one tried: the first of `mimes` offered with data, except that text
     /// that is blank or only names a picture gives way to the PNG when `mimes` has a bitmap
     /// (`adopt_system_clipboard_or_defer` in `vectorcraft-ui-egui`).
-    fn pick(offered: &[String], mimes: &[&'static str], read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+    fn pick(offered: &[String], mimes: &[&'static str], read: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Option<Flavour>, String> {
         pick_with(offered, mimes, read, false)
     }
 
     /// [`pick`] that, with `string`, reads text an X11 owner offers only as `STRING` at the
     /// text's place in `mimes` ([`string_text`]).
-    fn pick_with(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>, string: bool) -> Option<Flavour> {
+    fn pick_with(
+        offered: &[String],
+        mimes: &[&'static str],
+        mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+        string: bool,
+    ) -> Result<Option<Flavour>, String> {
+        // None when the type is not offered or its transfer fails; Some(None) when the data is empty.
         let mut take = |mime: &'static str| match wire_type(mime, offered) {
-            Some(wire) => flavour(mime, read(wire)?),
+            Some(wire) => read(wire).map(|data| flavour(mime, data)),
             None if string && mime == TEXT => string_text(offered, &mut read),
             None => None,
         };
-        let first = mimes.iter().find_map(|&m| take(m))?;
+        let Some(first) = mimes.iter().find_map(|&m| take(m).flatten()) else { return Ok(None) };
         if first.mime == TEXT && mimes.contains(&BITMAP) {
             let text = String::from_utf8_lossy(&first.data);
-            if text.trim().is_empty() || names_a_picture(&text) {
-                return take(BITMAP).or(Some(first));
+            if (text.trim().is_empty() || names_a_picture(&text))
+                && let Some(picture) = take(BITMAP).flatten()
+            {
+                let now = take(TEXT).ok_or(super::TEXT_VERIFICATION_FAILED)?;
+                if now.is_none_or(|now| now.data != first.data) {
+                    return Err(super::ClipboardReadError::OfferChanged.to_string());
+                }
+                return Ok(Some(picture));
             }
         }
-        Some(first)
+        Ok(Some(first))
     }
 
     /// The first type among `offered` that lists copied files ([`FILE_LISTS`]), in any letter case.
@@ -3925,23 +4720,40 @@ mod wayland {
 
     /// What a paste of one of `mimes` takes: the first copied file that is art ([`copied`]), else
     /// what [`pick`] takes.
-    pub(super) fn pick_pasted(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
-        copied(offered, mimes, &mut read).or_else(|| pick(offered, mimes, read))
+    pub(super) fn pick_pasted(
+        offered: &[String],
+        mimes: &[&'static str],
+        mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Option<Flavour>, String> {
+        match copied(offered, mimes, &mut read) {
+            Some(file) => Ok(Some(file)),
+            None => pick(offered, mimes, read),
+        }
     }
 
     /// [`pick_pasted`] for an X11 owner: text it offers only as `STRING` is read at the text's
     /// place in `mimes` ([`string_text`]).
-    pub(super) fn pick_pasted_x11(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
-        copied(offered, mimes, &mut read).or_else(|| pick_with(offered, mimes, read, true))
+    pub(super) fn pick_pasted_x11(
+        offered: &[String],
+        mimes: &[&'static str],
+        mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Option<Flavour>, String> {
+        match copied(offered, mimes, &mut read) {
+            Some(file) => Ok(Some(file)),
+            None => pick_with(offered, mimes, read, true),
+        }
     }
 
     /// What `pick` takes, `read` reading each type it tries: an error, the first read that
     /// failed, when it takes nothing and a read failed, since the clipboard offered that type.
     /// An SVG, PDF or PNG that comes empty counts as a read that failed. Text or a file list that
     /// pastes nothing (empty, or naming no file that is art) leaves the others to be tried.
+    /// When `seen` shows a local Copy, ordinary transfer failures allow an internal paste.
+    /// Verification errors from `pick` always stop the paste.
     pub(super) fn picked_or_failed(
-        pick: impl FnOnce(&mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour>,
+        pick: impl FnOnce(&mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Option<Flavour>, String>,
         mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        seen: Option<&Mutex<Seen>>,
     ) -> Result<Option<Flavour>, String> {
         let mut failed = None;
         let picked = pick(&mut |wire: &str| match read(wire) {
@@ -3954,20 +4766,21 @@ mod wayland {
                 failed.get_or_insert(why);
                 None
             }
-        });
+        })?;
         match (picked, failed) {
             (Some(f), _) => Ok(Some(f)),
-            (None, Some(why)) => Err(why),
-            (None, None) => Ok(None),
+            (None, Some(why)) if !seen.is_some_and(|seen| lock(seen).ours) => Err(why),
+            (None, _) => Ok(None),
         }
     }
 
     /// The text of an X11 owner's `STRING` offer: its bytes read as ISO Latin-1, as arboard reads
-    /// them, with line ends as `\n`. None when `offered` has no `STRING` or its data is empty.
-    fn string_text(offered: &[String], read: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+    /// them, with line ends as `\n`. None when `offered` has no `STRING` or its read fails, and
+    /// Some(None) when its data is empty.
+    fn string_text(offered: &[String], read: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Option<Flavour>> {
         let wire = offered.iter().find(|o| o.as_str() == "STRING")?;
         let text: String = read(wire)?.into_iter().map(char::from).collect();
-        flavour(TEXT, text.into_bytes())
+        Some(flavour(TEXT, text.into_bytes()))
     }
 
     /// The time `idle` from now; None when that is past the clock's range (no limit).
@@ -4086,10 +4899,13 @@ mod wayland {
             }
             let (count, idle) = (self.running.clone(), self.idle);
             let work = move || {
-                let _ = send(to, &data, idle);
+                if let Err(e) = send(to, &data, idle) {
+                    log::debug!("clipboard: sending data to a paste target failed: {:?}", e.kind());
+                }
                 count.fetch_sub(1, Ordering::SeqCst);
             };
-            if std::thread::Builder::new().name("wayland-clipboard-send".into()).spawn(work).is_err() {
+            if let Err(e) = std::thread::Builder::new().name("wayland-clipboard-send".into()).spawn(work) {
+                log::warn!("clipboard: couldn't start the wayland-clipboard-send worker: {e}");
                 self.running.fetch_sub(1, Ordering::SeqCst);
                 return false;
             }
@@ -4150,31 +4966,53 @@ mod wayland {
         seen: Arc<Mutex<Seen>>,
         /// The last text read that got no answer in its wait, until a paste takes it or the next
         /// read is sent.
-        unanswered: Option<Unanswered>,
+        unanswered: Arc<Mutex<UnansweredSlot<Unanswered>>>,
     }
 
     /// A text read that got no answer in its wait.
     pub(super) struct Unanswered {
         answer: mpsc::Receiver<Got>,
         sent: Instant,
+        /// The read generation at send time.
+        generation: u64,
         /// The worker, for the reads made once the answer comes.
         reads: Asker<String, Got>,
         seen: Arc<Mutex<Seen>>,
         /// How long the worker's reads wait.
         waits: Waits,
+        /// Where a text read made once the answer comes is kept for the next paste when it gets no
+        /// answer in its wait ([`Reads::unanswered`]).
+        kept_in: std::sync::Weak<Mutex<UnansweredSlot<Unanswered>>>,
     }
 
     impl Unanswered {
+        /// This read's answer, waiting `wait` at most. A read with no answer in that time is kept
+        /// in `unanswered` for the next paste if it is still current.
+        fn wait(self, wait: Duration, unanswered: &Mutex<UnansweredSlot<Self>>) -> Got {
+            wait_for_answer(&self.answer, wait).inspect_err(|why| {
+                if why != GONE {
+                    let (sent, generation) = (self.sent, self.generation);
+                    lock(unanswered).keep(self, sent, generation, |read| read.sent);
+                }
+            })?
+        }
+
         /// What a paste of one of `mimes` takes once this read's answer comes, waiting for it until
         /// `waits.image` after the read was sent: the clipboard read again as [`pick_pasted`] reads
         /// it, each read waiting as long, `waits.load` ([`LOAD_WAIT`]) at least, since the app that
         /// answers late may have lost the clipboard meanwhile. An error when the answer doesn't
         /// come: the app that copied never sent its data; and when nothing is pasted and one of
-        /// those reads fails ([`picked_or_failed`]). None when the clipboard holds this
-        /// connection's Copy.
+        /// those reads fails ([`picked_or_failed`]). A local Copy can take the place of
+        /// an ordinary transfer failure. An offer that fails verification still stops the paste.
+        /// A text read with no answer in its wait is kept for the next paste.
         pub(super) fn paste(self, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             let left = |now: Instant| left(self.sent, self.waits.image, now);
             let _late = wait_for_answer(&self.answer, left(Instant::now()))?;
+            self.paste_answered(mimes, |_| self.waits.load.max(left(Instant::now())))
+        }
+
+        /// [`Self::paste`] once the answer has come, each read of a type waiting as `wait` says.
+        fn paste_answered(&self, mimes: &[&'static str], wait: impl Fn(&str) -> Duration) -> Result<Option<Flavour>, String> {
             let offered = {
                 let seen = lock(&self.seen);
                 if seen.ours {
@@ -4182,20 +5020,35 @@ mod wayland {
                 }
                 seen.offered.clone()
             };
-            let pasted = picked_or_failed(
-                |read| pick_pasted(&offered, mimes, read),
-                |wire| wait_for_answer(&self.reads.ask(wire.to_string())?, self.waits.load.max(left(Instant::now())))?,
-            );
-            match pasted {
-                Err(_) if lock(&self.seen).ours => Ok(None),
-                pasted => pasted,
-            }
+            let text = wire_type(TEXT, &offered);
+            picked_or_failed(|read| pick_pasted(&offered, mimes, read), |wire| self.read(wire, text == Some(wire), wait(wire)), Some(&self.seen))
+        }
+
+        /// The offer's `wire` read on the worker, waiting `wait` at most. A read of the offer's
+        /// text with no answer in that time is kept for the next paste, as
+        /// [`Reads::observe_text`] keeps its read.
+        fn read(&self, wire: &str, is_text: bool, wait: Duration) -> Got {
+            let Some(slot) = self.kept_in.upgrade().filter(|_| is_text) else {
+                return wait_for_answer(&self.reads.ask(wire.to_string())?, wait)?;
+            };
+            // Kept only while no Copy has invalidated the read this paste waited for.
+            let (answer, sent, _) = lock(&slot).ask(|| self.reads.ask(wire.to_string()))?;
+            let read = Unanswered {
+                answer,
+                sent,
+                generation: self.generation,
+                reads: self.reads.clone(),
+                seen: self.seen.clone(),
+                waits: self.waits,
+                kept_in: self.kept_in.clone(),
+            };
+            read.wait(wait, &slot)
         }
     }
 
     impl Reads {
         pub(super) fn new(loads: Loads<String, Got>, seen: Arc<Mutex<Seen>>) -> Self {
-            Self { loads, seen, unanswered: None }
+            Self { loads, seen, unanswered: Arc::default() }
         }
 
         /// The offer's type for `mime`, when it has one.
@@ -4203,24 +5056,49 @@ mod wayland {
             wire_type(mime, &lock(&self.seen).offered).map(str::to_string)
         }
 
+        /// A read of `wire` sent to the worker. A read sent means the one kept unanswered has
+        /// been answered, and its answer is dropped.
+        fn ask(&mut self, wire: String) -> Result<(mpsc::Receiver<Got>, Instant, u64), String> {
+            lock(&self.unanswered).ask(|| self.loads.ask(wire))
+        }
+
         /// The text, waiting `wait` at most; empty when the clipboard has none. A read that gets no
         /// answer in that time is kept ([`Self::unanswered`]) for a paste to wait for off the UI
         /// thread; a read sent means the one kept has been answered, and its answer is dropped.
         pub(super) fn text(&mut self, wait: Duration) -> Result<String, String> {
             let Some(wire) = self.wire(TEXT) else { return Ok(String::new()) };
-            let sent = Instant::now();
-            let answer = self.loads.ask(wire)?;
-            self.unanswered = None;
-            match wait_for_answer(&answer, wait) {
-                Ok(got) => Ok(flavour(TEXT, got?).map(|f| String::from_utf8_lossy(&f.data).into_owned()).unwrap_or_default()),
-                Err(why) => {
-                    if why != GONE {
-                        self.unanswered =
-                            Some(Unanswered { answer, sent, reads: self.loads.asker(), seen: self.seen.clone(), waits: self.loads.waits() });
-                    }
-                    Err(why)
-                }
-            }
+            let (answer, sent, generation) = self.ask(wire)?;
+            let read = Unanswered {
+                answer,
+                sent,
+                generation,
+                reads: self.loads.asker(),
+                seen: self.seen.clone(),
+                waits: self.loads.waits(),
+                kept_in: Arc::downgrade(&self.unanswered),
+            };
+            let data = read.wait(wait, &self.unanswered)?;
+            Ok(flavour(TEXT, data).map(|f| String::from_utf8_lossy(&f.data).into_owned()).unwrap_or_default())
+        }
+
+        /// Text from the current offer, read once a pending bitmap read has finished. A read
+        /// with no answer in its wait is kept for the next paste ([`Self::unanswered`]).
+        fn observe_text(&self) -> super::portable::TextObservation {
+            self.observe_text_with_wait(std::convert::identity)
+        }
+
+        /// Verifies text with a wait duration selected after sending the read.
+        fn observe_text_with_wait(&self, wait: impl FnOnce(Duration) -> Duration + Send + 'static) -> super::portable::TextObservation {
+            let (reads, seen, waits, unanswered) = (self.loads.asker(), self.seen.clone(), self.loads.waits(), self.unanswered.clone());
+            Box::new(move || {
+                let wire = wire_type(TEXT, &lock(&seen).offered).map(str::to_string);
+                let Some(wire) = wire else { return Err(super::ClipboardReadError::OfferChanged) };
+                let (answer, sent, generation) = lock(&unanswered).ask(|| reads.ask(wire))?;
+                let kept_in = Arc::downgrade(&unanswered);
+                let read = Unanswered { answer, sent, generation, reads, seen, waits, kept_in };
+                let data = read.wait(wait(waits.load), &unanswered)?;
+                Ok(flavour(TEXT, data).map(|f| f.data).unwrap_or_default())
+            })
         }
 
         /// What a paste of one of `mimes` reads: the files a file manager copied, else the first of
@@ -4238,15 +5116,13 @@ mod wayland {
             if takes_files(mimes) {
                 let offered = lock(&self.seen).offered.clone();
                 if let Some(list) = file_list_type(&offered).map(str::to_string) {
-                    let sent = Instant::now();
-                    let answer = self.loads.ask(list.clone())?;
-                    self.unanswered = None;
+                    let (answer, sent, _) = self.ask(list.clone())?;
                     let (reads, seen, mimes) = (self.loads.asker(), self.seen.clone(), mimes.to_vec());
                     return Ok(Some(ClipboardRead::Later(Box::new(move || {
                         let left = || load.max(left(sent, wait, Instant::now()));
                         // The list asked for here is read from its answer, every other type anew.
                         let mut first = Some((list, answer));
-                        let pasted = picked_or_failed(
+                        picked_or_failed(
                             |read| pick_pasted(&offered, &mimes, read),
                             |wire| {
                                 let answer = match first.take_if(|(list, _)| list.as_str() == wire) {
@@ -4255,13 +5131,8 @@ mod wayland {
                                 };
                                 wait_for_answer(&answer, left())?
                             },
-                        );
-                        // A type offered that can't be read, and nothing else pasted, can't be read,
-                        // unless the clipboard holds this connection's Copy by now.
-                        match pasted {
-                            Err(_) if lock(&seen).ours => Ok(None),
-                            pasted => pasted,
-                        }
+                            Some(&seen),
+                        )
                     }))));
                 }
             }
@@ -4271,9 +5142,7 @@ mod wayland {
                     let text = self.text(load)?;
                     return Ok((!text.is_empty()).then(|| ClipboardRead::Now(Flavour { mime: TEXT, data: text.into_bytes() })));
                 }
-                let sent = Instant::now();
-                let answer = self.loads.ask(wire)?;
-                self.unanswered = None;
+                let (answer, sent, _) = self.ask(wire)?;
                 let (reads, seen, rest) = (self.loads.asker(), self.seen.clone(), mimes.get(i + 1..).unwrap_or_default().to_vec());
                 Ok(Some(ClipboardRead::Later(Box::new(move || {
                     if let Some(f) = wait_for_answer(&answer, wait).ok().and_then(Result::ok).and_then(|data| flavour(mime, data)) {
@@ -4283,7 +5152,7 @@ mod wayland {
                     let left = || load.max(left(sent, wait, Instant::now()));
                     // The clipboard offered `mime`: when neither it nor the rest of `mimes` can be
                     // read, it can't be read, unless the clipboard holds this connection's Copy by now.
-                    match pick(&offered, &rest, |wire| wait_for_answer(&reads.ask(wire.to_string()).ok()?, left()).ok()?.ok()) {
+                    match pick(&offered, &rest, |wire| wait_for_answer(&reads.ask(wire.to_string()).ok()?, left()).ok()?.ok())? {
                         Some(f) => Ok(Some(f)),
                         None if lock(&seen).ours => Ok(None),
                         None => Err(format!("the clipboard's {mime} can't be read")),
@@ -4303,13 +5172,13 @@ mod wayland {
         /// paste of one of `mimes` can take text. Once it has come the answer may be old, and it is
         /// dropped: a new read is made.
         pub(super) fn unanswered(&mut self, mimes: &[&'static str]) -> Option<Unanswered> {
-            let unanswered = self.unanswered.take_if(|_| mimes.contains(&TEXT))?;
-            self.loads.waiting().then_some(unanswered)
+            let unanswered = lock(&self.unanswered).kept.take_if(|_| mimes.contains(&TEXT))?;
+            (self.loads.waiting() && matches!(unanswered.answer.try_recv(), Err(mpsc::TryRecvError::Empty))).then_some(unanswered)
         }
 
-        /// Drops the read that got no answer in its wait: a paste no longer takes its answer.
+        /// Invalidates reads from before a successful copy.
         pub(super) fn forget_unanswered(&mut self) {
-            self.unanswered = None;
+            lock(&self.unanswered).forget();
         }
 
         /// Whether a read sent is still unanswered.
@@ -4561,7 +5430,11 @@ mod wayland {
                 let _ = queue.flush();
                 drop(held);
             };
-            std::thread::Builder::new().name("wayland-clipboard".into()).spawn(work).ok()?;
+            if let Err(e) = std::thread::Builder::new().name("wayland-clipboard".into()).spawn(work) {
+                // `Backend::open` retries after a failure, and `Reopen` warns once per outage: debug here.
+                log::debug!("clipboard: couldn't start the wayland worker: {e}");
+                return None;
+            }
             Some(Self { reads: Reads::new(loads, seen), objects, manager, conn, qh, stop, _window: window })
         }
 
@@ -4593,6 +5466,11 @@ mod wayland {
         pub fn text(&mut self) -> Result<String, String> {
             let wait = self.reads.loads.waits().load;
             self.reads.text(wait)
+        }
+
+        /// Text from the current offer, once a pending bitmap read has finished.
+        pub(super) fn observe_text(&self) -> super::portable::TextObservation {
+            self.reads.observe_text()
         }
 
         /// What a paste of one of `mimes` reads ([`Reads::read`]), SVG and PNG waited for
@@ -4687,6 +5565,122 @@ mod wayland {
             assert_eq!(wire_type(SVG, &[]), None);
         }
 
+        #[test]
+        fn a_paste_after_unanswered_bitmap_verification_waits_for_the_text_read() {
+            let (release, blocked) = mpsc::channel::<()>();
+            let mut first_text = true;
+            let loads = Loads::spawn("test", Duration::ZERO, Waits { load: Duration::ZERO, image: Duration::MAX }, move |wire: String| {
+                if wire == PNG {
+                    Ok(b"\x89PNG".to_vec())
+                } else if std::mem::take(&mut first_text) {
+                    let _ = blocked.recv();
+                    Ok(b"https://example.com/art.png".to_vec())
+                } else {
+                    Ok(b"current text".to_vec())
+                }
+            })
+            .unwrap();
+            let mut reads = Reads::new(loads, Arc::new(Mutex::new(Seen::offering(&["text/plain", PNG]))));
+            let observe = reads.observe_text();
+            assert!(reads.read(&[BITMAP]).unwrap().unwrap().flavour().unwrap().is_some());
+            let error = observe().unwrap_err();
+            assert!(error.to_string().contains("the clipboard's owner didn't send its data"));
+
+            let late = reads.unanswered(&[TEXT]).expect("the verification read is kept for the next paste");
+            let paste = std::thread::spawn(move || late.paste(&[TEXT]));
+            drop(release);
+            let pasted = paste.join().unwrap().unwrap().expect("the current text is pasted");
+            assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, b"current text".as_slice()));
+        }
+
+        /// A late paste that reads a picture its text names and gets no answer to the text read that
+        /// checks it keeps that read, so the next paste waits for it instead of finding the reader
+        /// busy. A Copy made while the paste waited is not followed by a kept read.
+        #[test]
+        fn a_paste_after_an_unanswered_late_verification_waits_for_the_text_read() {
+            for copied in [false, true] {
+                let (first, first_blocked) = mpsc::channel::<()>();
+                let (check, check_blocked) = mpsc::channel::<()>();
+                let mut texts = 0;
+                let loads = Loads::spawn("test", Duration::ZERO, Waits::UNTIL_ANSWERED, move |wire: String| {
+                    if wire == PNG {
+                        return Ok(b"\x89PNG".to_vec());
+                    }
+                    texts += 1;
+                    match texts {
+                        1 => {
+                            let _ = first_blocked.recv();
+                            Ok(b"https://example.com/art.png".to_vec())
+                        }
+                        2 => Ok(b"https://example.com/art.png".to_vec()),
+                        3 => {
+                            let _ = check_blocked.recv();
+                            Ok(b"current text".to_vec())
+                        }
+                        _ => Ok(b"current text".to_vec()),
+                    }
+                })
+                .unwrap();
+                let mut reads = Reads::new(loads, Arc::new(Mutex::new(Seen::offering(&["text/plain", PNG]))));
+                assert!(reads.text(Duration::ZERO).is_err());
+                let mimes = &[TEXT, BITMAP];
+                let late = reads.unanswered(mimes).expect("the text read is kept for the paste");
+                drop(first);
+                wait_for_answer(&late.answer, Duration::MAX).unwrap().unwrap();
+                if copied {
+                    reads.forget_unanswered();
+                }
+                // The text read that checks the picture is the paste's second text read.
+                let text_reads = std::cell::Cell::new(0);
+                let wait = |wire: &str| {
+                    if wire != "text/plain" {
+                        return Duration::MAX;
+                    }
+                    text_reads.set(text_reads.get() + 1);
+                    if text_reads.get() == 2 { Duration::ZERO } else { Duration::MAX }
+                };
+                late.paste_answered(mimes, wait).expect_err("the picture's text is not checked");
+                if copied {
+                    assert!(reads.unanswered(&[TEXT]).is_none(), "a Copy invalidates the check's text read");
+                    drop(check);
+                    continue;
+                }
+
+                let retry = reads.unanswered(&[TEXT]).expect("the check's text read is kept for the next paste");
+                let paste = std::thread::spawn(move || retry.paste(&[TEXT]));
+                drop(check);
+                let pasted = paste.join().unwrap().unwrap().expect("the current text is pasted");
+                assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, b"current text".as_slice()));
+            }
+        }
+
+        /// A verification that times out after a copy cannot be kept for the next paste.
+        #[test]
+        fn copy_invalidates_pending_bitmap_verification() {
+            let (release, blocked) = mpsc::channel::<()>();
+            let loads = Loads::spawn("test", Duration::ZERO, Waits::UNTIL_ANSWERED, move |_: String| {
+                let _ = blocked.recv();
+                Ok(b"https://example.com/art.png".to_vec())
+            })
+            .unwrap();
+            let mut reads = Reads::new(loads, Arc::new(Mutex::new(Seen::offering(&["text/plain", PNG]))));
+            let (sent, pending) = mpsc::channel();
+            let (copied, resume) = mpsc::channel();
+            let observe = reads.observe_text_with_wait(move |_| {
+                sent.send(()).unwrap();
+                resume.recv().unwrap();
+                Duration::ZERO
+            });
+            let verify = std::thread::spawn(observe);
+            pending.recv().unwrap();
+            reads.forget_unanswered();
+            copied.send(()).unwrap();
+            let error = verify.join().unwrap().unwrap_err();
+            assert!(error.to_string().contains("the clipboard's owner didn't send its data"));
+            assert!(reads.unanswered(&[TEXT]).is_none());
+            drop(release);
+        }
+
         /// What a paste of `mimes` takes from a clipboard holding `data` by type, and the types read.
         fn pasted(data: &[(&str, &[u8])], mimes: &[&'static str]) -> (Option<Flavour>, Vec<String>) {
             let types: Vec<String> = data.iter().map(|(t, _)| t.to_string()).collect();
@@ -4695,7 +5689,7 @@ mod wayland {
                 read.push(wire.to_string());
                 data.iter().find(|(t, _)| *t == wire).map(|(_, d)| d.to_vec())
             });
-            (f, read)
+            (f.unwrap(), read)
         }
 
         #[test]
@@ -4703,7 +5697,9 @@ mod wayland {
             // The PDF gives no data; STRING text comes before the PNG, and UTF8_STRING before STRING.
             let x11 = |data: &[(&str, &[u8])], mimes: &[&'static str]| {
                 let types: Vec<String> = data.iter().map(|(t, _)| t.to_string()).collect();
-                pick_pasted_x11(&types, mimes, |wire| data.iter().find(|(t, _)| *t == wire).map(|(_, d)| d.to_vec())).map(|f| (f.mime, f.data))
+                pick_pasted_x11(&types, mimes, |wire| data.iter().find(|(t, _)| *t == wire).map(|(_, d)| d.to_vec()))
+                    .unwrap()
+                    .map(|f| (f.mime, f.data))
             };
             let pdf: (&str, &[u8]) = (PDF, b"");
             let png: (&str, &[u8]) = (PNG, b"\x89PNG");
@@ -4740,7 +5736,7 @@ mod wayland {
             for beside in [&b" \n"[..], b"https://example.com/art.png", b"<img src=\"art.png\">"] {
                 let (f, read) = pasted(&[("UTF8_STRING", beside), png], &PASTE_ORDER);
                 assert_eq!(f.map(|f| f.mime), Some(PNG));
-                assert_eq!(read, ["UTF8_STRING", PNG]);
+                assert_eq!(read, ["UTF8_STRING", PNG, "UTF8_STRING"]);
             }
             // With no picture, or a paste of text alone, the text is what there is.
             assert_eq!(pasted(&[("text/plain", &b"https://example.com/art.png"[..])], &PASTE_ORDER).0.map(|f| f.mime), Some(TEXT));
@@ -4750,7 +5746,30 @@ mod wayland {
             assert_eq!(pasted(&[("application/x-other", &b"x"[..])], &PASTE_ORDER).0, None);
             assert_eq!(pasted(&[(PNG, &b""[..])], &PASTE_ORDER).0, None);
             let types = offered(&[PNG]);
-            assert_eq!(pick(&types, &PASTE_ORDER, |_| None), None);
+            assert_eq!(pick(&types, &PASTE_ORDER, |_| None).unwrap(), None);
+        }
+
+        #[test]
+        fn a_fallback_bitmap_checks_the_text_after_the_transfer() {
+            for wire in ["UTF8_STRING", "STRING"] {
+                let offered = offered(&[wire, PNG]);
+                let first = b"https://example.com/cat.png";
+                let paste = |after: Option<&[u8]>| {
+                    let mut transferred = false;
+                    pick_pasted_x11(&offered, &[TEXT, BITMAP], |ty| {
+                        if ty == PNG {
+                            transferred = true;
+                            return Some(b"png".to_vec());
+                        }
+                        if transferred { after.map(<[u8]>::to_vec) } else { Some(first.to_vec()) }
+                    })
+                };
+                assert_eq!(paste(Some(first)).unwrap().expect("matching picture").mime, PNG);
+                for after in [&b"new text"[..], b""] {
+                    assert_eq!(paste(Some(after)).unwrap_err(), super::super::ClipboardReadError::OfferChanged.to_string());
+                }
+                assert_eq!(paste(None).unwrap_err(), "the clipboard's text could not be verified");
+            }
         }
 
         #[test]
@@ -5005,21 +6024,21 @@ mod wayland {
             use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
             let fail = |_: &str| Err::<Vec<u8>, _>("the transfer failed".to_string());
             let both = offered(&[SVG, PNG]);
-            assert_eq!(picked_or_failed(|read| pick_pasted(&both, &PASTE_ORDER, read), fail).err(), Some("the transfer failed".to_string()));
-            assert!(picked_or_failed(|read| pick_pasted_x11(&both, &PASTE_ORDER, read), fail).is_err());
+            assert_eq!(picked_or_failed(|read| pick_pasted(&both, &PASTE_ORDER, read), fail, None).err(), Some("the transfer failed".to_string()));
+            assert!(picked_or_failed(|read| pick_pasted_x11(&both, &PASTE_ORDER, read), fail, None).is_err());
             let with_text = offered(&[SVG, "text/plain", PNG]);
             let read = |wire: &str| if wire == "text/plain" { Ok(b"words".to_vec()) } else { Err("the transfer failed".to_string()) };
-            let f = picked_or_failed(|r| pick_pasted(&with_text, &PASTE_ORDER, r), read).unwrap().expect("the text is pasted");
+            let f = picked_or_failed(|r| pick_pasted(&with_text, &PASTE_ORDER, r), read, None).unwrap().expect("the text is pasted");
             assert_eq!((f.mime, f.data), (TEXT, b"words".to_vec()));
             // Nothing offered that a paste reads, and no read made: nothing to paste.
             let other = offered(&["application/x-other"]);
-            assert!(matches!(picked_or_failed(|r| pick_pasted(&other, &PASTE_ORDER, r), fail), Ok(None)));
+            assert!(matches!(picked_or_failed(|r| pick_pasted(&other, &PASTE_ORDER, r), fail, None), Ok(None)));
             // A PNG that comes empty can't be read; an empty file list and empty text are nothing.
             let empty = |_: &str| Ok::<_, String>(vec![]);
             let list_and_png = offered(&["text/uri-list", PNG]);
-            assert!(picked_or_failed(|r| pick_pasted(&list_and_png, &PASTE_ORDER, r), empty).is_err());
+            assert!(picked_or_failed(|r| pick_pasted(&list_and_png, &PASTE_ORDER, r), empty, None).is_err());
             let list_and_text = offered(&["text/uri-list", "text/plain"]);
-            assert!(matches!(picked_or_failed(|r| pick_pasted(&list_and_text, &PASTE_ORDER, r), empty), Ok(None)));
+            assert!(matches!(picked_or_failed(|r| pick_pasted(&list_and_text, &PASTE_ORDER, r), empty, None), Ok(None)));
         }
 
         /// A clipboard offering `types` whose PNG read fails, its text reads "words" and every other
@@ -5063,6 +6082,69 @@ mod wayland {
             let paste = std::thread::spawn(move || late.paste(&PASTE_ORDER));
             drop(release);
             assert!(paste.join().unwrap().is_err(), "the paste says the picture can't be read");
+        }
+
+        fn pasted_with_copy_during_bitmap(file_list: bool, text: &[u8], picture: Got, after: Got) -> Result<Option<Flavour>, String> {
+            use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
+            let mut types = vec!["text/plain", PNG];
+            if file_list {
+                types.push(FILE_LIST);
+            }
+            let seen = Arc::new(Mutex::new(Seen::offering(&types)));
+            let clipboard = seen.clone();
+            let (release, gate) = mpsc::channel();
+            let mut gate = (!file_list).then_some(gate);
+            let mut transferred = false;
+            let text = text.to_vec();
+            let loads = Loads::spawn("test", Duration::ZERO, Waits::UNTIL_ANSWERED, move |wire: String| match wire.as_str() {
+                FILE_LIST => Ok(vec![]),
+                PNG => {
+                    lock(&clipboard).copy(vec![SVG]);
+                    transferred = true;
+                    picture.clone()
+                }
+                "text/plain" if transferred => after.clone(),
+                "text/plain" => {
+                    if let Some(gate) = gate.take() {
+                        gate.recv().unwrap();
+                    }
+                    Ok(text.clone())
+                }
+                _ => panic!("unexpected clipboard type: {wire}"),
+            })
+            .unwrap();
+            let mut reads = Reads::new(loads, seen);
+            if file_list {
+                let Some(ClipboardRead::Later(paste)) = reads.read(&PASTE_ORDER)? else { panic!("the file list is asked for") };
+                paste()
+            } else {
+                assert!(reads.text(Duration::ZERO).is_err());
+                let late = reads.unanswered(&PASTE_ORDER).expect("the text read is kept for the paste");
+                release.send(()).unwrap();
+                late.paste(&PASTE_ORDER)
+            }
+        }
+
+        fn check_verification_after_local_copy(file_list: bool) {
+            let text = b"https://example.com/art.png";
+            let paste = |after| pasted_with_copy_during_bitmap(file_list, text, Ok(b"png".to_vec()), after);
+            for after in [b"new text".to_vec(), vec![]] {
+                assert_eq!(paste(Ok(after)).unwrap_err(), super::super::ClipboardReadError::OfferChanged.to_string());
+            }
+            assert_eq!(paste(Err("the text transfer failed".to_string())).unwrap_err(), "the clipboard's text could not be verified");
+            assert_eq!(paste(Ok(text.to_vec())).unwrap().unwrap().mime, PNG);
+            let failed = pasted_with_copy_during_bitmap(file_list, b"", Err("the bitmap transfer failed".to_string()), Ok(vec![]));
+            assert!(matches!(failed, Ok(None)));
+        }
+
+        #[test]
+        fn a_late_wayland_paste_keeps_verification_errors_after_a_local_copy() {
+            check_verification_after_local_copy(false);
+        }
+
+        #[test]
+        fn a_wayland_file_list_paste_keeps_verification_errors_after_a_local_copy() {
+            check_verification_after_local_copy(true);
         }
 
         /// Reads of a clipboard holding `data` by type, answered at once; each read waits for its
@@ -5141,7 +6223,7 @@ mod wayland {
                 asked.push(wire.to_string());
                 (wire == "text/plain").then(|| b"words".to_vec())
             });
-            assert_eq!(f.map(|f| (f.mime, f.data)), Some((TEXT, b"words".to_vec())));
+            assert_eq!(f.unwrap().map(|f| (f.mime, f.data)), Some((TEXT, b"words".to_vec())));
             assert_eq!(asked, ["text/uri-list", "text/plain"]);
         }
     }
@@ -5156,6 +6238,11 @@ mod mac {
     use objc2_foundation::{NSArray, NSData, NSString};
 
     use super::{Flavour, MAX_BYTES, copy_within, pasteboard_types};
+
+    /// The general pasteboard's change count.
+    pub(crate) fn change_count() -> Option<u64> {
+        autoreleasepool(|_| u64::try_from(NSPasteboard::generalPasteboard().changeCount()).ok())
+    }
 
     /// Adds `types` ([`super::pasteboard_additions`]: each pasteboard type with its data) to the
     /// item arboard just wrote. A type that can't be added is logged, and what arboard wrote still

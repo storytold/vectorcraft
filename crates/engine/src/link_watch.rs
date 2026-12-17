@@ -4,7 +4,7 @@
 //! (`links.update`, an undo step), Ask When Modified offers to, Manually leaves them modified in
 //! the Links panel.
 //!
-//! The active document's linked files are compared by size and modification time with what they
+//! The active document's linked files are compared by metadata and content with what they
 //! were when last seen. The desktop app takes the stamps every two seconds and when its window
 //! comes back to the front, on a worker thread so a file on a slow network share never holds up
 //! the interface ([`Session::start_link_scan`], [`Session::poll_link_scan`]);
@@ -19,13 +19,53 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::cmd::links::{LinkBase, PlateChecks, PlateLink};
+use crate::cmd::place::dcs::PlateFingerprints;
 use crate::{Result, Session};
 
-/// A file's size and modification time (nanoseconds since 1970).
-pub type Stamp = (u64, u128);
+/// A file's last observed metadata and content.
+#[derive(Clone, Copy)]
+pub struct Stamp {
+    size: u64,
+    modified: u128,
+    content: Option<u64>,
+    #[cfg(windows)]
+    hashed_at: Option<std::time::Instant>,
+    #[cfg(unix)]
+    change: Option<(u64, u64, i64, i64)>,
+}
+
+impl Stamp {
+    fn changed_from(self, before: Self) -> bool {
+        if self.size != before.size || self.modified != before.modified {
+            return true;
+        }
+        if let (Some(new), Some(old)) = (self.content, before.content) {
+            return new != old;
+        }
+        #[cfg(unix)]
+        return self.change.zip(before.change).is_some_and(|(new, old)| new != old);
+        #[cfg(not(unix))]
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn metadata_only(size: u64, modified: u128) -> Self {
+        Self {
+            size,
+            modified,
+            content: None,
+            #[cfg(windows)]
+            hashed_at: None,
+            #[cfg(unix)]
+            change: None,
+        }
+    }
+}
 
 /// A document's linked-file scan, the condition the worker signals when it ends, and whether
 /// it has. Includes missing-link marker ids when their view toggle is enabled.
@@ -36,13 +76,64 @@ pub struct LinkScanResult {
     uid: u64,
     stamps: Vec<(String, Vec<u64>, Option<Stamp>)>,
     markers: Option<(Arc<vectorcraft_doc::Document>, Vec<vectorcraft_doc::NodeId>)>,
+    plates: Option<PlateScan>,
+}
+
+/// The worker's content check, tied to the exact document snapshot used to locate its plate files.
+pub(crate) struct PlateScan {
+    uid: u64,
+    document: std::sync::Weak<vectorcraft_doc::Document>,
+    path: Option<String>,
+    links_from: Option<String>,
+    /// When the contents were last checked, preserved when the scan reuses them.
+    checked_at: Instant,
+    content: Arc<PlateContent>,
+}
+
+/// The fingerprint result can be reused across snapshots with identical external links.
+struct PlateContent {
+    links: Vec<PlateLink>,
+    checks: PlateChecks,
+    read_bytes: u64,
+    fingerprints: PlateFingerprints,
+}
+
+impl PlateScan {
+    fn same_origin(&self, state: &crate::DocState) -> bool {
+        self.uid == state.uid && self.path == state.path && self.links_from == state.links_from
+    }
+
+    fn matches(&self, state: &crate::DocState) -> bool {
+        self.same_origin(state) && std::ptr::eq(self.document.as_ptr(), Arc::as_ptr(&state.doc))
+    }
+}
+
+impl PlateContent {
+    fn due(&self, age: Duration) -> bool {
+        !self.checks.pending.is_empty() || (!self.links.is_empty() && !self.in_cooldown(age))
+    }
+
+    fn in_cooldown(&self, age: Duration) -> bool {
+        self.read_bytes >= 8 * 1024 * 1024 && age < Duration::from_secs(30)
+    }
+
+    fn reusable(&self, links: &[PlateLink], age: Duration) -> bool {
+        self.links.as_slice() == links && self.in_cooldown(age)
+    }
+
+    fn read(links: Vec<PlateLink>, base: LinkBase, mut fingerprints: PlateFingerprints) -> Arc<Self> {
+        let read_bytes =
+            links.iter().flat_map(|link| &link.files).filter(|file| file.hash.is_some()).map(|file| file.size).fold(0u64, u64::saturating_add);
+        let checks = crate::cmd::links::check_plate_links(&links, base, (read_bytes >= 8 * 1024 * 1024).then_some(&mut fingerprints));
+        Arc::new(Self { links, checks, read_bytes, fingerprints })
+    }
 }
 
 #[cfg(test)]
 impl LinkScanResult {
     /// A look's stamps of document `uid`'s linked files, with no missing-link scan.
     pub(crate) fn stamps(uid: u64, stamps: Vec<(String, Vec<u64>, Option<Stamp>)>) -> Self {
-        Self { uid, stamps, markers: None }
+        Self { uid, stamps, markers: None, plates: None }
     }
 }
 
@@ -71,15 +162,56 @@ pub(crate) fn ended_without_stamps(scan: &LinkScan, read_ended: impl FnOnce(&Ato
 /// there is no file, its path isn't followed ([`crate::cmd::fileio::document_path`]) or
 /// automation may not read it.
 #[cfg(not(target_arch = "wasm32"))]
-fn stamp(path: &str, doc_path: Option<&str>) -> Option<Stamp> {
+fn stamp(path: &str, doc_path: Option<&str>, previous: Option<Stamp>, force: bool) -> Option<Stamp> {
+    const HASH_LIMIT: u64 = 1 << 30;
     let path = crate::cmd::fileio::document_path(path, doc_path).ok()?;
-    let meta = crate::cmd::fileio::file_metadata(&path)?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some((meta.len(), modified.as_nanos()))
+    let meta = crate::cmd::fileio::file_metadata(&path).filter(|m| m.is_file())?;
+    let size = meta.len();
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    #[cfg(unix)]
+    let change = {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    };
+    #[cfg(unix)]
+    if let Some(old) = previous.filter(|o| o.size == size && o.modified == modified && o.change == change && o.content.is_some()) {
+        return Some(old);
+    }
+    #[cfg(windows)]
+    if let Some(old) = previous.filter(|o| {
+        // Windows timestamps alone miss in-place rewrites. Rehash large, apparently unchanged resources less
+        // often so that polling a large linked image on a network share does not keep it continuously busy.
+        o.size == size
+            && o.modified == modified
+            && size >= 8 * 1024 * 1024
+            && !force
+            && o.hashed_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
+    }) {
+        return Some(old);
+    }
+    #[cfg(not(windows))]
+    let _ = force;
+    #[cfg(not(any(unix, windows)))]
+    let _ = previous;
+    let content = if size <= HASH_LIMIT && crate::cmd::fileio::hash_read_allowed(size) {
+        let hash = crate::cmd::fileio::hash_file_from_metadata(&path, &meta)?;
+        hash.strip_prefix("img").and_then(|value| u64::from_str_radix(value, 16).ok())
+    } else {
+        None
+    };
+    Some(Stamp {
+        size,
+        modified,
+        content,
+        #[cfg(windows)]
+        hashed_at: content.map(|_| std::time::Instant::now()),
+        #[cfg(unix)]
+        change,
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
-fn stamp(_: &str, _: Option<&str>) -> Option<Stamp> {
+fn stamp(_: &str, _: Option<&str>, _: Option<Stamp>, _: bool) -> Option<Stamp> {
     None
 }
 
@@ -93,8 +225,27 @@ pub fn linked_files(d: &vectorcraft_doc::Document) -> Vec<(String, Vec<u64>)> {
 pub(crate) fn update_changed(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let (uid, files) = (st.uid, crate::cmd::links::linked_groups(&st.doc));
-    let now = files.into_iter().map(|(p, ids)| (p.clone(), ids, stamp(&p, st.path.as_deref()))).collect();
+    let now = collect_stamps(files, st.path.as_deref(), &document_stamps(s, uid), true);
     s.apply_link_stamps(uid, now, true)
+}
+
+fn document_stamps(session: &Session, uid: u64) -> HashMap<String, Stamp> {
+    session.link_stamps.iter().filter(|((doc, _), _)| *doc == uid).map(|((_, path), stamp)| (path.clone(), *stamp)).collect()
+}
+
+fn collect_stamps(
+    files: Vec<(String, Vec<u64>)>,
+    doc_path: Option<&str>,
+    previous: &HashMap<String, Stamp>,
+    force: bool,
+) -> Vec<(String, Vec<u64>, Option<Stamp>)> {
+    files
+        .into_iter()
+        .map(|(path, ids)| {
+            let seen = stamp(&path, doc_path, previous.get(&path).copied(), force);
+            (path, ids, seen)
+        })
+        .collect()
 }
 
 impl Session {
@@ -134,6 +285,14 @@ impl Session {
         let opened_by = st.opened_by.clone();
         let marker_doc = st.show_missing_links.then(|| st.doc.clone());
         let links_from = st.links_from.clone();
+        let plate_doc = (self.plate_scan_requested
+            && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(scan.checked_at.elapsed())))
+        .then(|| {
+            let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
+            (Arc::clone(&st.doc), previous)
+        });
+        self.plate_scan_requested = false;
+        let previous = document_stamps(self, uid);
         if files.is_empty() {
             // Nothing linked, so nothing missing: an empty scan, which also ends
             // [`Session::missing_link_scan_due`] without starting a worker.
@@ -148,18 +307,41 @@ impl Session {
         let spawned = std::thread::Builder::new().name("link-watch".into()).spawn(move || {
             // Marks the look as ended when the worker returns or unwinds.
             let _ended = Ended(out.clone());
-            let (stamps, markers) = scope.run(|| {
+            let (stamps, markers, plates) = scope.run(|| {
                 crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
-                    let stamps = files.into_iter().map(|(p, ids)| (p.clone(), ids, stamp(&p, doc_path.as_deref()))).collect();
+                    let stamps = collect_stamps(files, doc_path.as_deref(), &previous, false);
                     let markers = marker_doc.map(|doc| {
                         let base = crate::cmd::links::LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
                         let ids = crate::cmd::links::missing_markers(&doc, base);
                         (doc, ids)
                     });
-                    (stamps, markers)
+                    let plates = plate_doc.map(|(document, previous)| {
+                        let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
+                        let links = crate::cmd::links::plate_links(&document);
+                        let (content, checked_at) = match previous {
+                            Some((previous, checked_at)) if previous.reusable(&links, checked_at.elapsed()) => {
+                                let content = if previous.checks.pending.is_empty() {
+                                    previous
+                                } else {
+                                    PlateContent::read(links, base, previous.fingerprints.clone())
+                                };
+                                (content, checked_at)
+                            }
+                            _ => (PlateContent::read(links, base, PlateFingerprints::new()), Instant::now()),
+                        };
+                        PlateScan {
+                            uid,
+                            document: Arc::downgrade(&document),
+                            path: doc_path.clone(),
+                            links_from: links_from.clone(),
+                            checked_at,
+                            content,
+                        }
+                    });
+                    (stamps, markers, plates)
                 })
             });
-            *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(LinkScanResult { uid, stamps, markers });
+            *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(LinkScanResult { uid, stamps, markers, plates });
         });
         if spawned.is_ok() {
             self.link_scan = Some(slot);
@@ -174,7 +356,7 @@ impl Session {
             return None;
         }
         self.link_scan.take_if(|scan| ended_without_stamps(scan, |ended| ended.load(Ordering::SeqCst)));
-        let LinkScanResult { uid, stamps, markers } = self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let LinkScanResult { uid, stamps, markers, plates } = self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         self.link_scan = None;
         if let Some(st) = self.docs.iter_mut().find(|st| st.uid == uid)
             && st.show_missing_links
@@ -183,7 +365,25 @@ impl Session {
         {
             st.missing_link_markers = Some((doc, ids));
         }
+        if let Some(plates) = plates
+            && self.active().is_some_and(|st| plates.matches(st))
+        {
+            self.plate_scan_requested |= !plates.content.checks.pending.is_empty();
+            self.plate_scan = Some(plates);
+        }
         Some(self.apply_link_stamps(uid, stamps, false))
+    }
+
+    /// A completed DCS check is reusable only for the document that supplied its link paths and plate hashes.
+    pub(crate) fn scanned_plate_links(&self) -> Option<&PlateChecks> {
+        let scan = self.plate_scan.as_ref()?;
+        self.active().filter(|st| scan.matches(st)).map(|_| &scan.content.checks)
+    }
+
+    /// Reuse the last result across edits that leave the external plate links unchanged.
+    pub(crate) fn scanned_plate_links_after_edit(&self, links: &[PlateLink]) -> Option<&PlateChecks> {
+        let scan = self.plate_scan.as_ref()?;
+        self.active().filter(|st| scan.same_origin(st) && scan.content.links.as_slice() == links).map(|_| &scan.content.checks)
     }
 
     /// Block until the look in flight has ended (at once when none is running), so that the next
@@ -231,7 +431,7 @@ impl Session {
                     self.link_stamps.insert((uid, path), *old);
                 }
                 (old, Some(new)) => {
-                    if old.is_some_and(|o| *o != new) {
+                    if old.is_some_and(|o| new.changed_from(*o)) {
                         changed.push((path.clone(), ids));
                     }
                     self.link_stamps.insert((uid, path), new);
@@ -268,5 +468,32 @@ impl Session {
             "askWhenModified" => Ok(json!({"updated": [], "ask": ids, "modified": []})),
             _ => Ok(json!({"updated": [], "ask": [], "modified": ids})),
         }
+    }
+}
+
+#[cfg(test)]
+mod plate_cache_tests {
+    use super::*;
+    use vectorcraft_doc::{NodeId, links::LinkInfo, separated::PlateFile};
+
+    #[test]
+    fn large_plate_scan_reuse_depends_on_links_and_scan_age() {
+        let links = |hash: &str| {
+            vec![PlateLink {
+                ids: vec![NodeId(1)],
+                link: LinkInfo::new("drawing.eps"),
+                files: vec![PlateFile { name: "plate.C".into(), size: 8 * 1024 * 1024, modified: 0, hash: Some(hash.into()) }],
+            }]
+        };
+        let cached = PlateContent {
+            links: links("img0000000000000001"),
+            checks: PlateChecks::default(),
+            read_bytes: 8 * 1024 * 1024,
+            fingerprints: PlateFingerprints::new(),
+        };
+        let during_cooldown = Duration::from_secs(29);
+        assert!(cached.reusable(&links("img0000000000000001"), during_cooldown));
+        assert!(!cached.reusable(&links("img0000000000000002"), during_cooldown));
+        assert!(!cached.reusable(&links("img0000000000000001"), Duration::from_secs(30)));
     }
 }
