@@ -271,14 +271,37 @@ pub(crate) fn add_glyph_artboards(session: &mut crate::Session, p: &Value) -> cr
     let doc = &session.doc()?.doc;
     let characters = requested_characters(doc, p, CMD)?;
     let auto_space = glyph_auto_space(doc, p, CMD)?;
+    let unsupported = listed_unsupported(&characters);
+    let mut planned = plan_glyph_artboards(doc, &characters, auto_space)?;
+    // Nothing to add is never an error, even on a drawing already past the glyph limit.
+    if planned.is_empty() {
+        return Ok(json!({"indices": [], "unsupported": unsupported}));
+    }
+    // A typing session ends here as `session.edit` would end it, so that the places avoid what was typed.
+    if !session.previewing && crate::cmd::typing_in_progress(session) {
+        crate::cmd::settle_interaction(session)?;
+        planned = plan_glyph_artboards(&session.doc()?.doc, &characters, auto_space)?;
+    }
+    let indices = session.edit("Add Glyph Artboards", move |d, _| {
+        let first = d.artboards.len();
+        for mut board in planned {
+            board.id = d.next_artboard_id();
+            d.artboards.push(board);
+        }
+        Ok((first..d.artboards.len()).collect::<Vec<_>>())
+    })?;
+    Ok(json!({"indices": indices, "unsupported": unsupported}))
+}
+
+/// The artboards that map the characters of `characters` that no artboard maps yet, placed in order.
+fn plan_glyph_artboards(doc: &Document, characters: &str, auto_space: bool) -> crate::Result<Vec<vectorcraft_doc::Artboard>> {
+    const CMD: &str = "document.addGlyphArtboards";
     let mut scratch = doc.without_edit_modes().into_owned();
     require_saved_artboard_name_mapping(&scratch).map_err(|error| bad(CMD, error))?;
     let mut mapped = glyph_artboards(&scratch, "").map_err(|error| bad(CMD, error))?;
-    let missing = glyph_coverage(&mapped, &characters).missing;
-    let unsupported = listed_unsupported(&characters);
-    // Nothing to add is never an error, even on a drawing already past the glyph limit.
+    let missing = glyph_coverage(&mapped, characters).missing;
     if missing.is_empty() {
-        return Ok(json!({"indices": [], "unsupported": unsupported}));
+        return Ok(Vec::new());
     }
     if missing.len() > MAX_ADDED_GLYPH_ARTBOARDS {
         return Err(bad(CMD, "Add at most 1,000 glyph artboards at a time."));
@@ -300,15 +323,7 @@ pub(crate) fn add_glyph_artboards(session: &mut crate::Session, p: &Value) -> cr
         scratch.artboards.push(board.clone());
         planned.push(board);
     }
-    let indices = session.edit("Add Glyph Artboards", move |d, _| {
-        let first = d.artboards.len();
-        for mut board in planned {
-            board.id = d.next_artboard_id();
-            d.artboards.push(board);
-        }
-        Ok((first..d.artboards.len()).collect::<Vec<_>>())
-    })?;
-    Ok(json!({"indices": indices, "unsupported": unsupported}))
+    Ok(planned)
 }
 
 fn new_glyph_artboard(id: u32, ch: char, rect: Rect) -> vectorcraft_doc::Artboard {
@@ -339,7 +354,12 @@ pub(crate) fn add_glyph_artboard(session: &mut crate::Session, p: &Value) -> cra
         chars.next().filter(|&ch| supported_glyph(ch) && chars.next().is_none()).ok_or_else(|| bad(CMD, "Enter one supported glyph character."))?;
     let doc = &session.doc()?.doc;
     let auto_space = glyph_auto_space(doc, p, CMD)?;
-    let params = plan_glyph_artboard(doc, ch, auto_space)?;
+    let mut params = plan_glyph_artboard(doc, ch, auto_space)?;
+    // A typing session ends here as artboard.new would end it, so that the place avoids what was typed.
+    if !session.previewing && crate::cmd::typing_in_progress(session) {
+        crate::cmd::settle_interaction(session)?;
+        params = plan_glyph_artboard(&session.doc()?.doc, ch, auto_space)?;
+    }
     crate::cmd::layer::artboard_new(session, &params)
 }
 
@@ -383,7 +403,9 @@ fn glyph_artboard_place(
 ) -> crate::Result<(f64, f64, f64)> {
     let rect = glyph_artboard_room(doc, source, artwork_bounds)?;
     let width = glyph_copy_width(doc, source, rect, artwork_bounds);
-    if !auto_space && !GLYPH_ADVANCE_RANGE.contains(&rounded_advance(width, source.height())) {
+    // Check the rectangle the artboard is stored with, which can round away from the requested size far from the origin.
+    let stored = Rect::new(rect.x0, rect.y0, rect.x0 + width, rect.y0 + source.height());
+    if !auto_space && !GLYPH_ADVANCE_RANGE.contains(&rounded_advance(stored.width(), stored.height())) {
         return Err(bad(cmd, "Resize the source glyph artboard or turn on Fit margins to visible outlines."));
     }
     Ok((rect.x0, rect.y0, width))
@@ -4068,6 +4090,61 @@ mod tests {
         assert_eq!(session.journal.len(), saved_steps);
         assert_eq!(saved_steps, undo_steps + 1);
         assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
+    }
+
+    #[test]
+    fn glyph_artboards_avoid_typing_that_real_time_drawing_left_unapplied() {
+        for command in ["document.addGlyphArtboard", "document.addGlyphArtboards"] {
+            let mut doc = Document::new(100., 100.);
+            doc.artboards[0].name = "A".into();
+            let mut session = crate::Session::new();
+            session.prefs.real_time_drawing = false;
+            session.add_document(doc, None);
+            let text_x = 100. + ARTBOARD_GAP - 40.;
+            let id = session.execute("text.create", &json!({"x": text_x, "y": 50, "text": "I"})).unwrap()["id"].as_u64().unwrap();
+            let id = vectorcraft_doc::NodeId(id);
+            let view = crate::ViewInfo::default();
+            session.select_tool("type", view).unwrap();
+            session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 1, "caret": 1}));
+            session.tool_text(&"W".repeat(48), view).unwrap();
+            let artwork = |session: &crate::Session| session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+            let short = artwork(&session);
+            assert!(crate::cmd::typing_in_progress(&session), "{command}: still typing");
+            let params = if command == "document.addGlyphArtboard" { json!({"character": "B"}) } else { json!({"characters": "B"}) };
+            session.execute(command, &params).unwrap();
+            let grown = artwork(&session);
+            assert!(grown.x1 > short.x1 + 100., "{command}: the typing is kept: {short:?} {grown:?}");
+            let board = session.doc().unwrap().doc.artboards[1].rect;
+            assert!(board.intersect(grown).area() <= 0., "{command}: {board:?} overlaps {grown:?}");
+        }
+    }
+
+    #[test]
+    fn glyph_artboards_check_the_advance_of_the_stored_rectangle() {
+        // Far from the origin, the stored height rounds away from the source's, and with it the advance.
+        for command in ["document.addGlyphArtboard", "document.addGlyphArtboards"] {
+            let mut doc = Document::new(100., 100.);
+            doc.artboards = vec![
+                new_glyph_artboard(1, 'R', Rect::new(0., 131_172., 100., 131_173.)),
+                new_glyph_artboard(2, 'A', Rect::new(0., 0., 0.000_05, 0.1)),
+                new_glyph_artboard(3, 'R', Rect::new(144., 0., 4_000_000., 100.)),
+            ];
+            doc.artboards[0].name = "Reference".into();
+            doc.artboards[2].name = "Blocker".into();
+            let mut session = crate::Session::new();
+            session.add_document(doc, None);
+            let params = if command == "document.addGlyphArtboard" {
+                json!({"character": "B", "autoSpace": false})
+            } else {
+                json!({"characters": "B", "autoSpace": false})
+            };
+            let result = session.execute(command, &params);
+            let boards = &session.doc().unwrap().doc.artboards;
+            let added: Vec<_> = boards[3..].iter().map(|board| (board.rect, rounded_advance(board.rect.width(), board.rect.height()))).collect();
+            let error = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+            assert!(error.contains("Resize the source glyph artboard"), "{command}: {result:?} stored {added:?}");
+            assert!(added.is_empty(), "{command}: the rejected command adds nothing: {added:?}");
+        }
     }
 
     #[test]
