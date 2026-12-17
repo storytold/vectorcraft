@@ -530,6 +530,12 @@ impl Panel {
         })
     }
 
+    /// Whether a drawn node named `name` is a live region of any politeness in the latest accessibility tree. The
+    /// frame's status node has no bounds, so it does not count; a notice of role status that is drawn does.
+    pub(crate) fn is_live(&self, name: &str) -> bool {
+        self.fixture.tree().update().nodes.iter().any(|(_, node)| node.bounds().is_some() && node.label() == Some(name) && node.live().is_some())
+    }
+
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the
     /// window.
     pub(crate) fn in_view(&self, name: &str) -> bool {

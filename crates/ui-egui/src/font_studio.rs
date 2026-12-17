@@ -6,7 +6,9 @@ use craft::behavior::{ColumnKey, ColumnWidth, keyed};
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{
+    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, announce,
+};
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -94,9 +96,13 @@ pub(crate) struct Studio {
     #[serde(skip)]
     character_set_name: String,
     /// The last custom set change, in English, with the characters it applied to. It shows until
-    /// another set is picked or the characters change, so a later change is announced again.
+    /// another set is picked or the characters change.
     #[serde(skip)]
     character_set_notice: Option<(&'static str, String)>,
+    /// Whether the next frame announces the notice: each save, replace and remove is announced, also when the
+    /// notice already shows the same text.
+    #[serde(skip)]
+    character_set_announce: bool,
     #[serde(skip)]
     add_all_missing: bool,
 }
@@ -593,6 +599,7 @@ fn pick_character_set(studio: &mut Studio, picked: usize) {
     };
     studio.character_set = picked;
     studio.character_set_notice = None;
+    studio.character_set_announce = false;
     studio.character_set_name =
         picked.checked_sub(CHARACTER_SETS.len() + 1).and_then(|index| studio.character_sets.keys().nth(index)).cloned().unwrap_or_default();
     if let Some(characters) = characters {
@@ -609,6 +616,7 @@ fn save_character_set(studio: &mut Studio) {
     studio.character_set = CHARACTER_SETS.len() + 1 + position;
     let message = if replaced { "Character set replaced." } else { "Character set saved." };
     studio.character_set_notice = Some((message, studio.coverage.clone()));
+    studio.character_set_announce = true;
 }
 
 /// Removes the selected custom set and selects the typed characters.
@@ -616,6 +624,7 @@ fn remove_character_set(studio: &mut Studio) {
     if let Some(key) = studio.character_set.checked_sub(CHARACTER_SETS.len() + 1).and_then(|index| studio.character_sets.keys().nth(index)).cloned() {
         studio.character_sets.remove(&key);
         studio.character_set_notice = Some(("Character set removed.", studio.coverage.clone()));
+        studio.character_set_announce = true;
     }
     studio.character_set = 0;
 }
@@ -664,9 +673,16 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     });
     if studio.character_set_notice.as_ref().is_some_and(|(_, characters)| *characters != studio.coverage) {
         studio.character_set_notice = None;
+        studio.character_set_announce = false;
     }
     if let Some((message, _)) = &studio.character_set_notice {
-        Notice::new(Tone::Good, tr(message)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        // The notice is not a live region: a live region speaks only when its text changes, so a second save
+        // with the same message would be silent. Each change is announced once instead, by the pass that shows it.
+        if studio.character_set_announce && !craft::ui::runtime::measure::active(ui.ctx()) {
+            studio.character_set_announce = false;
+            announce(ui.ctx(), tr(message), Politeness::Polite);
+        }
+        Notice::new(Tone::Good, tr(message)).layout(NoticeLayout::Inline).show(ui);
     }
     let saved = studio.saved.as_ref().and_then(|settings| settings.get("characterSets")).cloned().unwrap_or_else(|| serde_json::json!({}));
     if serde_json::to_value(&studio.character_sets).ok().as_ref() != Some(&saved) {
@@ -1716,6 +1732,40 @@ mod tests {
         harness.run();
         assert!(disabled(&harness, "Save as character set"));
         harness.get_by_label("Use only characters that can have glyph artboards in a character set. Spaced");
+    }
+
+    /// A second save with the same message, while the first notice still shows, is announced again.
+    #[test]
+    fn every_character_set_save_is_announced() {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio { coverage: "xyz".into(), character_set_name: "One".into(), ..Default::default() });
+        let doc = Document::new(275., 275.);
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if let Some(studio) = app.ui.font_studio.as_mut() {
+                coverage_ui(ui, studio, &doc, crate::i18n::Lang::EN);
+            }
+        });
+        panel.click("Glyph coverage");
+        panel.take_said();
+        panel.click("Save as character set");
+        panel.frame();
+        assert_eq!(panel.take_said(), ["Character set saved."]);
+        assert!(!panel.is_live("Character set saved."), "the notice is not a second live region");
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.character_set_name = "Two".into();
+        }
+        panel.frame();
+        assert!(panel.shows("Character set saved."), "the first notice still shows");
+        panel.take_said();
+        panel.click("Save as character set");
+        panel.frame();
+        assert_eq!(panel.take_said(), ["Character set saved."], "the second save is announced");
+        assert!(panel.statuses().iter().any(|status| status.contains("Character set saved.")), "the status node carries the second save");
+        panel.click("Remove character set");
+        panel.frame();
+        assert_eq!(panel.take_said(), ["Character set removed."]);
     }
 
     #[test]
