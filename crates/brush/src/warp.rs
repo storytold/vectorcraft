@@ -1582,7 +1582,7 @@ pub(crate) fn pattern(
                     a += w;
                 }
             }
-            if !t.closed && ri + 1 == nruns && tiles.prepare(PatternTiles::END) {
+            if !out.full() && !t.closed && ri + 1 == nruns && tiles.prepare(PatternTiles::END) {
                 let en = tiles.get(PatternTiles::END).unwrap();
                 let breaks: Option<Vec<f64>> = marks.as_ref().map(|m| m.iter().map(|&m| 2.0 * (b - m)).collect());
                 let w = end_tile_length(en.1.width(), b - a, &|w| ks(b - w / 2.0), breaks.as_deref());
