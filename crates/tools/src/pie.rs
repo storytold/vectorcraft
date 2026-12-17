@@ -11,6 +11,7 @@ use craft_geom::{Affine, Point};
 use serde_json::json;
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, Selection};
 
+use crate::angle_ticks::{Oval, turn};
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 
 /// A widget's center sits this far (screen px) outside the outline, on the line from the
@@ -20,29 +21,6 @@ const OFFSET_PX: f64 = 12.0;
 pub const RADIUS_PX: f32 = 3.5;
 /// How near (screen px) the pointer must be to hit a widget.
 const HIT_PX: f64 = 5.0;
-/// While a widget is dragged with Smart Guides on, a tick marks each multiple of this many degrees
-/// around the outline.
-const TICK_DEG: u32 = 5;
-/// The ticks start this far (screen px) outside the outline.
-const TICK_GAP_PX: f64 = 3.0;
-
-/// The length (screen px) of the tick at `deg` degrees.
-fn tick_length(deg: u32) -> f64 {
-    if deg.is_multiple_of(90) {
-        18.0
-    } else if deg.is_multiple_of(45) {
-        14.0
-    } else if deg.is_multiple_of(10) {
-        10.0
-    } else {
-        5.0
-    }
-}
-
-/// The turn from angle `from` to angle `to` the shorter way (-180 to 180 degrees).
-fn turn(from: f64, to: f64) -> f64 {
-    (to - from + 180.0).rem_euclid(360.0) - 180.0
-}
 
 /// Which of a pie's two angles a widget sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,19 +77,23 @@ impl Ellipse {
         self.xf * Point::new(self.w / 2.0, self.h / 2.0)
     }
 
-    /// The outline's point at pie angle `deg` (degrees counterclockwise from the right, as
-    /// `shapes::ellipse_pie` measures them), in the document. 360° gives the very point 0° does.
+    /// The ellipse in the document, with its pie angles (degrees counterclockwise from the right,
+    /// as `shapes::ellipse_pie` measures them).
+    fn oval(&self) -> Oval {
+        let (rx, ry) = self.radii();
+        let [a, b, c, d, _, _] = self.xf.as_coeffs();
+        Oval { center: self.center(), axes: Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::scale_non_uniform(rx, -ry) }
+    }
+
+    /// The outline's point at pie angle `deg`, in the document. 360° gives the very point 0° does.
     fn point_at(&self, deg: f64) -> Point {
-        let ((rx, ry), t) = (self.radii(), deg.rem_euclid(360.0).to_radians());
-        self.xf * Point::new(self.w / 2.0 + rx * t.cos(), self.h / 2.0 - ry * t.sin())
+        self.oval().point_at(deg)
     }
 
     /// The pie angle (0 to 360 degrees) whose outline point lies on the ray from the center
     /// toward `p` (0 when `p` is the center).
     fn angle_toward(&self, p: Point) -> f64 {
-        let ((rx, ry), q) = (self.radii(), self.xf.inverse() * p);
-        let a = (-(q.y - self.h / 2.0) / ry).atan2((q.x - self.w / 2.0) / rx).to_degrees();
-        if a.is_finite() { a.rem_euclid(360.0) + 0.0 } else { 0.0 }
+        self.oval().angle_toward(p)
     }
 
     /// The tick of this ellipse nearest the angle toward `p`, when their points on the outline lie
@@ -119,27 +101,12 @@ impl Ellipse {
     /// to the tick reaches the pie's other angle, `other`: a snap onto it makes a slice a whole
     /// ellipse, and one past it makes a thin slice almost a whole ellipse, or the reverse.
     fn snap_tick(&self, p: Point, tol: f64, other: f64) -> Option<f64> {
-        let here = self.angle_toward(p);
-        let tick = (here / f64::from(TICK_DEG)).round() * f64::from(TICK_DEG);
-        let (to_tick, to_other) = (turn(here, tick), turn(here, other));
-        let reaches = to_other.abs() <= 1e-9 || (to_tick * to_other > 0.0 && to_other.abs() <= to_tick.abs() + 1e-9);
-        (tol > 0.0 && !reaches && self.point_at(tick).distance(self.point_at(here)) <= tol).then(|| tick.rem_euclid(360.0))
+        self.oval().snap(self.angle_toward(p), tol, &[other])
     }
 
-    /// The angle ticks, from 0° on: each lies just outside the outline on the ray from the center
-    /// through the outline's point at its angle.
+    /// The angle ticks, from 0° on, just outside the outline.
     fn ticks(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let c = self.center();
-        (0..360)
-            .step_by(TICK_DEG as usize)
-            .filter_map(|deg| {
-                let out = self.point_at(f64::from(deg)) - c;
-                let len = out.hypot();
-                let at = |px: f64| c + out * (1.0 + cx.tol(px) / len);
-                let (a, b) = (at(TICK_GAP_PX), at(TICK_GAP_PX + tick_length(deg)));
-                (len > 1e-9).then_some(Overlay::Line { a, b, color: cx.smart_guide_color, dashed: false })
-            })
-            .collect()
+        self.oval().ticks(cx)
     }
 }
 

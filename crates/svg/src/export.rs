@@ -31,10 +31,10 @@ mod paint;
 mod text;
 mod variables;
 
-use nodes::SymbolDef;
 pub(crate) use nodes::{MASK_FLAGS, Reuse};
-pub(crate) use output::sanitize_id;
+use nodes::{SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
+pub(crate) use output::{object_id_name, sanitize_id};
 use text::FontUse;
 
 /// The space in which a stroke's weight and turns are measured.
@@ -60,16 +60,32 @@ pub enum ImageSource<'a> {
 /// A callback receiving the drawing document, image key and emitted source.
 pub type ImageSourceObserver<'a> = dyn Fn(&Document, &str, ImageSource<'_>) + 'a;
 
+/// Format native path data at SVG Source precision.
+pub fn source_path_data(path: &PathData) -> String {
+    Writer::write_path_data(path, Affine::IDENTITY, crate::source::DECIMALS)
+}
+
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
     let (mut out, fallback) =
-        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe)));
+        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe).0));
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
     }
     out
 }
 
-fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
+pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions) -> crate::source::Projection {
+    let _lent = FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let (output, assigned_ids) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, None));
+    crate::source::Projection { source: output.svg, assigned_ids }
+}
+
+fn export_scoped(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+) -> (Output, HashMap<NodeId, String>) {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -84,13 +100,13 @@ fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, ob
     }
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let mut out = write(doc, opts, native, UNIQUE_PLACEHOLDER, observe);
+    let (mut out, ids) = write(doc, opts, native, UNIQUE_PLACEHOLDER, observe);
     let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
     out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
     if opts.preserve_editing && native.is_some() {
         update_editing_hash(&mut out.svg);
     }
-    out
+    (out, ids)
 }
 
 /// After replacing the unique placeholder prefix, recompute the editing body hash so that
@@ -132,7 +148,13 @@ fn physical_num(v: f64) -> String {
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
 /// ids starting with `id_prefix`.
-fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str, observe_image: Option<&ImageSourceObserver<'_>>) -> Output {
+fn write(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    id_prefix: &str,
+    observe_image: Option<&ImageSourceObserver<'_>>,
+) -> (Output, HashMap<NodeId, String>) {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -144,11 +166,12 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         doc,
         opts,
         decimals: opts.decimals,
-        xf: Affine::translate((-rect.x0, -rect.y0)),
+        xf: if opts.editor_markers { Affine::IDENTITY } else { Affine::translate((-rect.x0, -rect.y0)) },
         body: String::new(),
         defs: String::new(),
         classes: Vec::new(),
         class_ids: HashMap::new(),
+        user_class_prefixes: HashSet::new(),
         used_ids: HashSet::new(),
         next_suffix: HashMap::new(),
         next_fresh: HashMap::new(),
@@ -175,6 +198,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
         symbols: HashMap::new(),
+        symbol_has_placements: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
         symbol_nodes: 0,
@@ -212,6 +236,11 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
 
     // Include Variable Data, once the body has written the bound objects' ids.
     let variables = w.variable_sets();
+    let class_prefix = (opts.styling == Styling::InternalCss && !w.classes.is_empty()).then(|| w.class_prefix());
+    if let Some(prefix) = &class_prefix {
+        w.defs = w.defs.replace(CLASS_PREFIX_SLOT, prefix);
+        w.body = w.body.replace(CLASS_PREFIX_SLOT, prefix);
+    }
     // XML names cannot use character references. Preserve names that Latin-1 cannot encode.
     let encoding = if opts.encoding == Encoding::Latin1 && w.non_latin1_names {
         w.note_setting("Unicode data attribute names require UTF-8; SVG was written in UTF-8");
@@ -239,6 +268,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     let nonzero = |v: f64, s: String| if v > 0.0 && s == "0" { physical_num(v) } else { s };
     let (ww, hh) = (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())));
     let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
+    if let Some(prefix) = &class_prefix {
+        root = root.attr(GENERATED_CLASSES, format_args!("{prefix}:{}", w.classes.len()));
+    }
     for (ns, prefix) in &w.foreign_ns {
         root = root.attr(&format!("xmlns:{prefix}"), ns);
     }
@@ -260,18 +292,19 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
             root = root.attr("width", &ww).attr("height", &hh);
         }
     }
-    root.attr("viewBox", format_args!("0 0 {ww} {hh}")).open();
+    let (x, y) = if opts.editor_markers { (rect.x0, rect.y0) } else { (0.0, 0.0) };
+    root.attr("viewBox", format_args!("{x} {y} {ww} {hh}")).open();
     let mut out = svg.as_str().to_string();
     out.push_str(nl);
-    let css = opts.styling == Styling::InternalCss && !w.classes.is_empty();
     let fonts = w.font_faces();
-    if !w.defs.is_empty() || css || !fonts.is_empty() {
+    if !w.defs.is_empty() || class_prefix.is_some() || !fonts.is_empty() {
         out.push_str(&w.indent(1));
         out.push_str(&format!("<defs>{nl}"));
-        if css || !fonts.is_empty() {
+        if class_prefix.is_some() || !fonts.is_empty() {
             out.push_str(&w.indent(2));
             out.push_str("<style>");
-            let classes = w.classes.iter().enumerate().filter(|_| css).map(|(i, c)| format!(".{id_prefix}cls-{}{{{c}}}", i + 1));
+            let classes =
+                class_prefix.iter().flat_map(|prefix| w.classes.iter().enumerate().map(move |(i, c)| format!(".{prefix}-{}{{{c}}}", i + 1)));
             for rule in classes.chain(fonts) {
                 out.push_str(&format!("{nl}{}{}", w.indent(3), xml_escape(&rule)));
             }
@@ -321,7 +354,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     out.push_str("</svg>");
     out.push_str(nl);
     w.warn_converted_colors();
-    Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }
+    (Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }, w.names)
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
@@ -332,6 +365,9 @@ type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 // Shared external images must carry the same saved source identity to the observer.
 type SharedImageLink = (String, Option<String>, BTreeMap<String, String>);
 type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
+
+pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
+const CLASS_PREFIX_SLOT: &str = "\0vc-css-class\0";
 
 #[derive(Clone, Copy, Default)]
 struct FilterContext {
@@ -366,6 +402,7 @@ struct Writer<'a> {
     classes: Vec<String>,
     /// 1-based class/entity number by declaration; avoids a linear scan for each style.
     class_ids: HashMap<String, usize>,
+    user_class_prefixes: HashSet<String>,
     used_ids: HashSet<String>,
     /// The next suffix to try for a base name, so a repeated name doesn't probe the ones taken again.
     next_suffix: HashMap<String, usize>,
@@ -412,8 +449,10 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
-    /// What each symbol's instances can share, by symbol name (see [`Writer::symbol_use`]).
-    symbols: HashMap<String, SymbolDef>,
+    /// What each symbol's instances can share, by name, sampled Lab paint and applicable depth.
+    symbols: HashMap<SymbolKey, SymbolDef>,
+    /// Whether a sampled definition can write another symbol and is therefore depth-sensitive.
+    symbol_has_placements: HashMap<String, bool>,
     /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time
     /// independent of how many symbols the document holds.
     symbol_lookup: vectorcraft_doc::SymbolBoxes<'a>,
@@ -430,9 +469,10 @@ struct Writer<'a> {
     fonts: Vec<FontUse>,
     /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
     shared_images: HashMap<SharedImageKey, String>,
-    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB.
+    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB, each
+    /// href with whether its coverage is black and white ([`vectorcraft_doc::bilevel_coverage`]).
     colorized_counts: HashMap<ColorizedKey, usize>,
-    colorized_hrefs: HashMap<ColorizedKey, String>,
+    colorized_hrefs: HashMap<ColorizedKey, (String, bool)>,
     shared_colorized: HashMap<ColorizedKey, String>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,

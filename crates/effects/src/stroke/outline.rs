@@ -2,23 +2,24 @@
 //!
 //! - [`for_writer`]: what a file format whose strokes only have a weight, caps, joins, a miter
 //!   limit and a dash array (SVG, PDF) writes so a stroke looks as it does on the canvas: a plain
-//!   stroke where that is exact, else the canvas's filled outlines (arrowheads, width profiles,
-//!   dashes fitted to corners, dots);
-//! - [`outline_region`]: the area a stroke paints as one clean path (Outline Stroke and the live
-//!   Outline Stroke effect). A body that exceeds the union limit retries with its lobes.
+//!   stroke where that is exact, else the filled path that Outline Stroke makes (arrowheads,
+//!   width profiles, dashes fitted to corners, dots, and trimmed inner lobes);
+//! - [`outline_region`]: the area a stroke paints as one clean path, used by the live Outline
+//!   Stroke effect. The Outline Stroke command uses [`try_outline_region`]. A trimmed body that
+//!   exceeds the union limit retries with its lobes.
 
 use std::cell::{OnceCell, RefCell};
 
 use craft_geom::hit::{fill_contains, stroke_contains};
-use craft_geom::{FillRule, PathData, Point};
+use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
 use kurbo::{BezPath, Line, ParamCurve, PathEl, Rect, Shape};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
 use super::expand::expand_lobes;
 use super::{
-    StrokePieces, aligned_width, is_closed, line_outline, line_outline_untrimmed, lobe_outline, note_lobe_fallback, note_trimmed_outline, outline_by,
-    plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
+    StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, line_outline_untrimmed, lobe_outline, note_lobe_fallback,
+    note_trimmed_outline, outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
 };
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
@@ -28,8 +29,9 @@ pub const OUTLINE_TOL: f64 = 0.01;
 #[derive(Clone, Debug)]
 pub struct Written {
     pub shape: WrittenShape,
-    /// `Some` for an inside or outside stroke of a closed path: the shape is drawn twice as wide
-    /// and clipped to the path's interior (inside) or has the interior removed (outside).
+    /// `Some` for an inside or outside stroke of a closed path drawn twice as wide: the shape is
+    /// clipped to the path's interior (inside) or has the interior removed (outside). `None` when
+    /// the shape is the outline that [`try_outline_region`] already keeps on its side.
     pub side: Option<StrokeAlign>,
 }
 
@@ -39,10 +41,11 @@ pub enum WrittenShape {
     /// A plain stroke of the path itself at `width`, with the layer's caps, joins, miter limit
     /// and dash pattern.
     Stroke { width: f64 },
-    /// Filled outlines (non-zero rule): the line, then each arrowhead. They overlap, so they take
-    /// the stroke's opacity once, as a group. A gradient along or across the stroke
-    /// ([`StrokeLayer::path_gradient`]) paints its [`gradient_slices`](super::gradient_slices)
-    /// clipped to them instead.
+    /// Filled outlines (non-zero rule): the one path of [`try_outline_region`], already on its
+    /// side of an aligned stroke's path. A stroke whose line and arrowheads can't be united, or
+    /// whose line is too thin to keep there, has the line's own outline followed by each arrowhead.
+    /// The outlines can overlap and take the stroke's opacity as a group. A gradient along or across the stroke ([`StrokeLayer::path_gradient`])
+    /// paints its [`gradient_slices`](super::gradient_slices) clipped to the outlines instead.
     Fill(Vec<BezPath>),
 }
 
@@ -257,32 +260,31 @@ fn hit_outline(st: &StrokeLayer, bp: &BezPath, width: f64, probe: impl FnOnce(&H
     })
 }
 
-/// How a writer draws stroke `st` along `bp` (brushes aside) to match the canvas.
-pub fn for_writer(bp: &BezPath, st: &StrokeLayer) -> Written {
-    let plain = Written { shape: WrittenShape::Stroke { width: st.width }, side: None };
+/// How a writer draws stroke `st` along `bp` (fill rule `rule`, brushes aside).
+/// A filled stroke uses the same clean region as [`try_outline_region`] ([`written_region`]).
+/// Otherwise it uses the line's own outline and each arrowhead, clipped to its side.
+pub fn for_writer(bp: &BezPath, rule: FillRule, st: &StrokeLayer) -> Written {
     let trim = trims_inner_lobes();
     if is_plain(st) && !trim {
-        return plain;
+        return Written { shape: WrittenShape::Stroke { width: st.width }, side: None };
     }
     let closed = is_closed(bp);
     let side = (st.align != StrokeAlign::Center && closed).then_some(st.align);
     let width = aligned_width(st, closed);
     let pieces = stroke_pieces(bp, st);
-    // Width profiles are always filled. Other strokes need a fill when trimming removes a lobe.
+    // Width profiles already need a fill. A removed lobe also requires a fill.
     let trimmed = if trim && st.profile.is_none() { lobe_outline(&pieces.line, st, width, OUTLINE_TOL) } else { None };
-    if is_plain(st) && trimmed.is_none() {
-        return plain;
+    if trimmed.is_none() && !needs_outline(&pieces, st) {
+        return Written { shape: WrittenShape::Stroke { width }, side };
     }
-    let shape = if trimmed.is_some() || needs_outline(&pieces, st) {
-        let line = trimmed.unwrap_or_else(|| line_outline(&pieces.line, st, width, OUTLINE_TOL));
-        let mut fills = vec![line];
-        fills.extend(pieces.heads.into_iter().map(|h| h.outline));
-        fills.retain(|f| !f.elements().is_empty());
-        WrittenShape::Fill(fills)
-    } else {
-        WrittenShape::Stroke { width }
-    };
-    Written { shape, side }
+    if let Some(region) = written_region(&PathData::from_bezpath(bp), rule, st) {
+        return Written { shape: WrittenShape::Fill(vec![region.to_bezpath()]), side: None };
+    }
+    let line = trimmed.unwrap_or_else(|| line_outline(&pieces.line, st, width, OUTLINE_TOL));
+    let mut fills = vec![line];
+    fills.extend(pieces.heads.into_iter().map(|head| head.outline));
+    fills.retain(|fill| !fill.elements().is_empty());
+    Written { shape: WrittenShape::Fill(fills), side }
 }
 
 impl Written {
@@ -301,18 +303,33 @@ impl Written {
     }
 }
 
-/// The area stroke `st` paints along `path` (fill rule `rule`) as one clean path, with the line and
-/// arrowheads united and clipped for inside or outside alignment. Brushes are left out.
-/// If the trimmed body cannot be united or clipped, retry with the untrimmed stroke. A constant-width
-/// untrimmed body that exceeds the union limit retries with a simpler outline.
+/// The area stroke `st` paints along `path` (fill rule `rule`) as one clean path, as on the
+/// canvas: the line (width profile, dashes, caps, joins) united with the arrowheads, and kept
+/// inside or outside a closed path for inside or outside alignment. Brushes are not drawn.
+/// Clean the body and each arrowhead as separate parts, then unite the parts that could be cleaned.
+/// If the trimmed body cannot be cleaned, united or clipped, retry with the untrimmed stroke.
+/// If a piece of the body cannot be cleaned in the fallback, drop the entire body. If uniting the
+/// body with the arrowheads fails, return the body alone. A failed alignment leaves an empty outline.
+/// [`try_outline_region`] reports these failures instead.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    region_by(path, rule, st, trims_inner_lobes(), &craft_pathops::stroke_region, &clip_region).0
+    region_by(path, rule, st, trims_inner_lobes(), true, &clean, &clip_region).map(|(region, _)| region).unwrap_or_default()
 }
 
 /// [`outline_region`] with the inner lobes of tight turns kept, including for width profiles,
 /// regardless of [`super::trims_inner_lobes`]. Use for geometry a file defines, such as arrowhead art.
 pub fn outline_region_untrimmed(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    region_by(path, rule, st, false, &craft_pathops::stroke_region, &clip_region).0
+    region_by(path, rule, st, false, true, &clean, &clip_region).map(|(region, _)| region).unwrap_or_default()
+}
+
+/// A path operation failed, cleanup erased a nonempty piece of a cut outline, or a union of nonempty regions came back empty.
+/// A whole stroke that cleans to nothing paints no area and yields an empty path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooComplex;
+
+/// The same stroke area as [`outline_region`], with an error if cleanup or a path operation fails and the outline
+/// cannot be completed. A stroke that paints no area returns an empty path.
+pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, TooComplex> {
+    region_by(path, rule, st, trims_inner_lobes(), false, &clean, &clip_region).map(|(region, _)| region)
 }
 
 /// Apply the alignment Boolean, preserving the distinction between failure and an empty region.
@@ -320,85 +337,162 @@ fn clip_region(region: &PathData, path: &PathData, rule: FillRule, op: BoolOp) -
     craft_pathops::try_boolean(region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION)
 }
 
-/// Build the stroke region with the requested trimming and return whether its body survived.
-/// Report a fallback when retrying without trimming preserves the body.
+/// [`clip_region`] that fails when precision cleanup removes a contour of the result.
+fn checked_clip_region(region: &PathData, path: &PathData, rule: FillRule, op: BoolOp) -> Result<PathData, PathOpsError> {
+    craft_pathops::try_boolean_checked(region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION)
+}
+
+/// The clean region a writer fills for stroke `st` along `path` (fill rule `rule`), already on its
+/// side of an aligned stroke's path: [`try_outline_region`] when it keeps the line. `None` when the
+/// line is lost, the outline fails, or the side Boolean drops a contour of the region; the writer
+/// then draws the line's own outline clipped to its side.
+pub fn written_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Option<PathData> {
+    match region_by(path, rule, st, trims_inner_lobes(), false, &clean, &checked_clip_region) {
+        Ok((region, true)) => Some(region),
+        _ => None,
+    }
+}
+
+/// The outline behind [`outline_region`] (`allow_partial`) and [`try_outline_region`], with the
+/// requested trimming, and whether its body survived. `clean` cleans one outline ([`clean`]) and
+/// `clip` applies the alignment Boolean ([`clip_region`]). Report a fallback when retrying without
+/// trimming preserves the body. An untrimmed body without a width profile whose cleanup fails or
+/// returns an empty path is tried again as kurbo's compact outline, then as outlines of short runs
+/// ([`line_outline_pieces`], [`united`]). If the compact outline cleans to nothing and the fallback
+/// produces one piece, clean it as a whole outline.
 fn region_by(
     path: &PathData,
     rule: FillRule,
     st: &StrokeLayer,
     trim: bool,
-    union: &impl Fn(&[BezPath]) -> PathData,
+    allow_partial: bool,
+    clean: &impl Fn(&BezPath) -> Result<PathData, TooComplex>,
     clip: &impl Fn(&PathData, &PathData, FillRule, BoolOp) -> Result<PathData, PathOpsError>,
-) -> (PathData, bool) {
+) -> Result<(PathData, bool), TooComplex> {
     if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
-        return (PathData::default(), false);
+        return Ok((PathData::default(), false));
     }
-    let bp = path.to_bezpath();
-    let closed = is_closed(&bp);
-    let pieces = stroke_pieces(&bp, st);
+    let bez = path.to_bezpath();
+    let closed = is_closed(&bez);
     let width = aligned_width(st, closed);
+    let pieces = stroke_pieces(&bez, st);
+    let keep = |result: Result<PathData, TooComplex>| if allow_partial { Ok(result.unwrap_or_default()) } else { result };
+    // The whole region without trimming, when it is not empty, and whether it kept the body.
+    let untrimmed = || match region_by(path, rule, st, false, allow_partial, clean, clip) {
+        Ok((region, kept_body)) if !region.is_empty() => Some((region, kept_body)),
+        _ => None,
+    };
     let mut had_lobes = false;
     let stroker = |line: &BezPath, style: &kurbo::Stroke, tol| {
         let (outline, lobes) = expand_lobes(line, style, tol, trim);
         had_lobes = lobes;
         outline
     };
-    let mut body = [if let Some(profile) = &st.profile {
-        let (outline, lobes) = profile_outline(&pieces.line, profile, st, width, OUTLINE_TOL, trim);
-        had_lobes = lobes;
-        outline
-    } else {
-        outline_by(stroker, &pieces.line, st, width, OUTLINE_TOL, trim)
-    }];
-    let has_body = !body[0].elements().is_empty();
-    let mut region = union(&body);
-    let trimmed_body = trim && had_lobes && !region.is_empty();
-    if region.is_empty() && st.profile.is_none() && has_body && !(trim && had_lobes) {
-        // The simpler outline needs fewer points, keeps the lobes of tight turns and leaves out
-        // a closed loop's inner contour when the stroke is wider than the loop.
-        body[0] = outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL, false);
-        region = union(&body);
-    }
-    let body_failed = region.is_empty();
-    let heads: Vec<BezPath> = pieces.heads.into_iter().map(|h| h.outline).collect();
-    if !heads.is_empty() {
-        if region.is_empty() {
-            region = union(&heads);
-        } else {
-            // The body is already one clean region: unite that with the heads, not its raw outline.
-            let mut parts = vec![region.to_bezpath()];
-            parts.extend(heads);
-            region = union(&parts);
+    let body = match &st.profile {
+        Some(_) if st.profile_max() == 0.0 => BezPath::new(),
+        Some(profile) => {
+            let (outline, lobes) = profile_outline(&pieces.line, profile, st, width, OUTLINE_TOL, trim);
+            had_lobes = lobes;
+            outline
         }
-    }
-    let retry_union = trim && had_lobes && (body_failed || region.is_empty());
-    if retry_union {
-        let (untrimmed, kept_body) = region_by(path, rule, st, false, union, clip);
-        if !untrimmed.is_empty() {
-            if kept_body {
-                note_lobe_fallback();
-            }
-            return (untrimmed, kept_body);
-        }
-    }
-    let clipped = match st.align {
-        StrokeAlign::Inside if closed => clip(&region, path, rule, BoolOp::Intersect),
-        StrokeAlign::Outside if closed => clip(&region, path, rule, BoolOp::Difference),
-        _ => Ok(region),
+        None => outline_by(stroker, &pieces.line, st, width, OUTLINE_TOL, trim),
     };
-    if clipped.is_err() && trimmed_body && !retry_union {
-        let (untrimmed, kept_body) = region_by(path, rule, st, false, union, clip);
+    let trimmed_lobes = trim && had_lobes;
+    let mut region = clean(&body);
+    let mut recovered_in_pieces = false;
+    if !region.as_ref().is_ok_and(|r| !r.is_empty()) && st.profile.is_none() && !body.elements().is_empty() && !trimmed_lobes {
+        let whole = region;
+        // After a failed or empty cleanup, try kurbo's compact outline, which needs fewer points, keeps
+        // the lobes of tight turns and leaves out a closed loop's inner contour when the stroke is wider
+        // than the loop, then unite outlines of short runs.
+        region = clean(&outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL, false));
+        if !region.as_ref().is_ok_and(|r| !r.is_empty())
+            && let Some(runs) = line_outline_pieces(&pieces.line, st, width, OUTLINE_TOL, PIECE_SEGMENTS)
+        {
+            region = match runs.as_slice() {
+                [run] if region.is_ok() => clean(run),
+                _ => united(runs),
+            };
+            recovered_in_pieces = region.as_ref().is_ok_and(|r| !r.is_empty());
+        }
+        // If the fallbacks fail, keep a whole body that cleaned to nothing.
+        region = region.or(whole);
+    }
+    let body_failed = !region.as_ref().is_ok_and(|r| !r.is_empty());
+    let trimmed_body = trimmed_lobes && !body_failed;
+    if trimmed_lobes
+        && body_failed
+        && let Some((untrimmed, kept_body)) = untrimmed()
+    {
         if kept_body {
             note_lobe_fallback();
         }
-        return (untrimmed, kept_body);
+        return Ok((untrimmed, kept_body));
     }
-    let region = clipped.unwrap_or_default();
+    let region = keep(region)?;
+    let mut parts = Vec::new();
+    for head in &pieces.heads {
+        let head = keep(clean(&head.outline))?;
+        if !head.is_empty() {
+            parts.push(head);
+        }
+    }
+    let region = if parts.is_empty() {
+        region
+    } else {
+        let whole = if recovered_in_pieces {
+            // Sweeping the whole recovered body could exceed the budget again.
+            union_clean(parts, clean).and_then(|heads| unite_two(&region, &heads))
+        } else {
+            if !region.is_empty() {
+                parts.push(region.clone());
+            }
+            union_clean(parts, clean)
+        };
+        match whole {
+            Err(TooComplex) if trimmed_body => match untrimmed() {
+                Some((untrimmed, true)) => {
+                    note_lobe_fallback();
+                    return Ok((untrimmed, true));
+                }
+                _ if allow_partial => region,
+                _ => return Err(TooComplex),
+            },
+            Err(TooComplex) if allow_partial => region,
+            whole => whole?,
+        }
+    };
+    let kept_body = |region: &PathData| !body_failed && !region.is_empty();
+    let op = match st.align {
+        StrokeAlign::Inside if closed && !region.is_empty() => BoolOp::Intersect,
+        StrokeAlign::Outside if closed && !region.is_empty() => BoolOp::Difference,
+        _ => {
+            if trimmed_body && !region.is_empty() {
+                note_trimmed_outline();
+            }
+            let kept = kept_body(&region);
+            return Ok((region, kept));
+        }
+    };
+    let region = match clip(&region, path, rule, op) {
+        Ok(region) => region,
+        Err(_) if trimmed_body => {
+            // The untrimmed stroke is returned even when it is empty, as the clipped result.
+            if let Ok((untrimmed, kept)) = region_by(path, rule, st, false, allow_partial, clean, clip) {
+                if kept {
+                    note_lobe_fallback();
+                }
+                return Ok((untrimmed, kept));
+            }
+            return Err(TooComplex);
+        }
+        Err(_) => return Err(TooComplex),
+    };
     if trimmed_body && !region.is_empty() {
         note_trimmed_outline();
     }
-    let kept_body = !body_failed && !region.is_empty();
-    (region, kept_body)
+    let kept = kept_body(&region);
+    Ok((region, kept))
 }
 
 /// The stroke region for contour sampling. Empty coverage succeeds, and incomplete geometry returns an error.
@@ -455,6 +549,131 @@ fn alignment_clip(align: StrokeAlign, closed: bool) -> Option<BoolOp> {
     }
 }
 
+/// Clean a single outline, using normalization to distinguish a sliver from a failed sweep.
+fn clean(outline: &BezPath) -> Result<PathData, TooComplex> {
+    if outline.elements().is_empty() {
+        return Ok(PathData::default());
+    }
+    let region = craft_pathops::stroke_region(std::slice::from_ref(outline));
+    if region.is_empty() {
+        craft_pathops::try_normalize(&PathData::from_bezpath(outline), FillRule::NonZero).map_err(|_| TooComplex)?;
+    }
+    Ok(region)
+}
+
+/// Union clean, consistently wound regions in one sweep. Appending their contours into a
+/// single operand ensures that the sweep either includes all of them or fails. `clean` cleans
+/// the combined outline ([`clean`]).
+fn union_clean(mut parts: Vec<PathData>, clean: &impl Fn(&BezPath) -> Result<PathData, TooComplex>) -> Result<PathData, TooComplex> {
+    if parts.len() <= 1 {
+        return Ok(parts.pop().unwrap_or_default());
+    }
+    let mut all = BezPath::new();
+    for part in parts {
+        all.extend(part.to_bezpath());
+    }
+    let region = clean(&all)?;
+    if region.is_empty() {
+        return Err(TooComplex);
+    }
+    Ok(region)
+}
+
+/// Minimum segments per run when [`outline_region`] falls back to [`line_outline_pieces`].
+const PIECE_SEGMENTS: usize = 2;
+
+/// The union of the filled outlines `pieces` (non-zero rule) as one clean path. Each piece is
+/// cleaned on its own, then neighbors in the list are united in pairs, level by level. Skip outlines
+/// with no elements. Fail if cleanup erases a piece with elements or if any cleanup or union errors.
+pub(super) fn united(pieces: Vec<BezPath>) -> Result<PathData, TooComplex> {
+    let cleaned = each(&pieces, |piece| {
+        let region = clean(piece)?;
+        if region.is_empty() && !piece.elements().is_empty() {
+            return Err(TooComplex);
+        }
+        Ok(region)
+    })?;
+    let mut regions: Vec<PathData> = cleaned.into_iter().filter(|r| !r.is_empty()).collect();
+    while regions.len() > 1 {
+        let pairs: Vec<&[PathData]> = regions.chunks(2).collect();
+        regions = each(&pairs, |pair| match pair {
+            [a, b] => unite_two(a, b),
+            [a] => Ok(a.clone()),
+            _ => Ok(PathData::default()),
+        })?;
+    }
+    Ok(regions.pop().unwrap_or_default())
+}
+
+/// The union of clean regions `a` and `b`. Only the contours of each whose bounds meet the other's
+/// bounds are united; the rest cannot overlap the other region and are kept as they are. A hole
+/// lies inside the bounds of the contour around it, so a hole that is united always goes with that
+/// contour. A union error or an empty union of nonempty contours fails the operation.
+pub(super) fn unite_two(a: &PathData, b: &PathData) -> Result<PathData, TooComplex> {
+    let (Some(ba), Some(bb)) = (bounds(&a.subpaths), bounds(&b.subpaths)) else {
+        return Ok(PathData::new(a.subpaths.iter().chain(&b.subpaths).cloned().collect()));
+    };
+    let meets = |sp: &SubPath, other: Rect| bounds(std::slice::from_ref(sp)).is_some_and(|h| h.overlaps(other));
+    let (near_a, far_a): (Vec<SubPath>, Vec<SubPath>) = a.subpaths.iter().cloned().partition(|sp| meets(sp, bb));
+    let (near_b, far_b): (Vec<SubPath>, Vec<SubPath>) = b.subpaths.iter().cloned().partition(|sp| meets(sp, ba));
+    if near_a.is_empty() || near_b.is_empty() {
+        return Ok(PathData::new(a.subpaths.iter().chain(&b.subpaths).cloned().collect()));
+    }
+    let near = craft_pathops::try_boolean(
+        &PathData::new(near_a),
+        FillRule::NonZero,
+        &PathData::new(near_b),
+        FillRule::NonZero,
+        BoolOp::Union,
+        craft_pathops::DEFAULT_PRECISION,
+    )
+    .map_err(|_| TooComplex)?;
+    if near.is_empty() {
+        return Err(TooComplex);
+    }
+    Ok(PathData::new(near.subpaths.into_iter().chain(far_a).chain(far_b).collect()))
+}
+
+/// The union of the Bézier bounding boxes of subpaths with segments. Returns `None` if every
+/// subpath has no segments.
+pub(super) fn bounds(subpaths: &[SubPath]) -> Option<Rect> {
+    subpaths
+        .iter()
+        .filter(|sp| sp.segment_count() > 0)
+        .map(|sp| PathData::new(vec![sp.clone()]).to_bezpath())
+        .map(|bp| bp.bounding_box())
+        .reduce(|r, b| r.union(b))
+}
+
+/// `f` of each of `items`, in order, spread over the available threads where there are threads.
+fn each<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Result<U, TooComplex> + Sync) -> Result<Vec<U>, TooComplex> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        if threads > 1 && items.len() > 1 {
+            let f = &f;
+            let per = items.len().div_ceil(threads);
+            return std::thread::scope(|s| {
+                // A run whose thread does not start is done on this thread.
+                let runs: Vec<_> = items
+                    .chunks(per)
+                    .map(|run| (run, std::thread::Builder::new().spawn_scoped(s, move || run.iter().map(f).collect::<Result<Vec<U>, _>>()).ok()))
+                    .collect();
+                // Join every started thread even when an earlier run failed.
+                let results: Vec<_> = runs
+                    .into_iter()
+                    .map(|(run, thread)| match thread {
+                        Some(t) => t.join().map_err(|_| TooComplex)?,
+                        None => run.iter().map(f).collect(),
+                    })
+                    .collect();
+                Ok(results.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
+            });
+        }
+    }
+    items.iter().map(f).collect()
+}
+
 #[cfg(test)]
 #[test]
 fn rejected_trimmed_union_recovers_the_untrimmed_body() {
@@ -473,13 +692,15 @@ fn rejected_trimmed_union_recovers_the_untrimmed_body() {
     let lobe = Point::new(14.0, -14.0);
     let band = Point::new(-42.0, 42.0);
     let calls = Cell::new(0);
-    let union = |parts: &[BezPath]| {
+    let union = |part: &BezPath| {
         calls.set(calls.get() + 1);
-        assert!(fill_contains(&parts[0], FillRule::NonZero, band));
-        if fill_contains(&parts[0], FillRule::NonZero, lobe) { craft_pathops::stroke_region(parts) } else { PathData::default() }
+        assert!(fill_contains(part, FillRule::NonZero, band));
+        Ok(if fill_contains(part, FillRule::NonZero, lobe) { craft_pathops::stroke_region(std::slice::from_ref(part)) } else { PathData::default() })
     };
-    let ((region, kept_body), reported) =
-        with_trim_inner_lobes(true, || with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), &union, &clip_region)));
+    let (outline, reported) = with_trim_inner_lobes(true, || {
+        with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), true, &union, &clip_region))
+    });
+    let (region, kept_body) = outline.expect("the outline completes");
     assert_eq!(calls.get(), 2);
     assert!(kept_body && reported);
     let recovered = region.to_bezpath();
@@ -507,19 +728,59 @@ fn arrowheads_alone_do_not_report_a_lobe_fallback() {
     let [head] = pieces.as_slice() else { panic!("the fixture has one arrowhead") };
     let head_region = PathData::from_bezpath(&head.outline);
     assert!(!head_region.is_empty());
-    let union = |parts: &[BezPath]| match parts {
-        [part] if part.elements() == head.outline.elements() => head_region.clone(),
-        _ => PathData::default(),
-    };
+    let union = |part: &BezPath| Ok(if part.elements() == head.outline.elements() { head_region.clone() } else { PathData::default() });
     for trim in [false, true] {
         with_trim_inner_lobes(trim, || {
-            let ((region, kept_body), reported) =
-                with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), &union, &clip_region));
+            let (outline, reported) =
+                with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), true, &union, &clip_region));
+            let (region, kept_body) = outline.expect("the outline completes");
             assert_eq!(region.to_bezpath().elements(), head_region.to_bezpath().elements());
             assert!(!kept_body);
             assert!(!reported);
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_trimmed_union_keeps_the_body_after_an_arrowhead_only_retry() {
+    use super::{with_lobe_fallback, with_trim_inner_lobes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{ArrowAlign, Arrowhead};
+
+    let mut arc = BezPath::new();
+    arc.move_to((30.0, 0.0));
+    let curve = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    curve.to_cubic_beziers(OUTLINE_TOL, |a, b, c| arc.curve_to(a, b, c));
+    let path = PathData::from_bezpath(&arc);
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    (st.cap, st.end_arrow, st.arrow_align) = (LineCap::Butt, Some(Arrowhead::Triangle), ArrowAlign::Extend);
+    let bez = path.to_bezpath();
+    let pieces = stroke_pieces(&bez, &st);
+    let [head] = pieces.heads.as_slice() else { panic!("the fixture has one arrowhead") };
+    let trimmed = lobe_outline(&pieces.line, &st, st.width, OUTLINE_TOL).expect("the fixture has an inner lobe");
+    let trimmed_region = PathData::from_bezpath(&trimmed);
+    let clean = |part: &BezPath| {
+        Ok(if part.elements() == trimmed.elements() {
+            trimmed_region.clone()
+        } else if part.elements() == head.outline.elements() {
+            PathData::from_bezpath(part)
+        } else {
+            PathData::default()
+        })
+    };
+
+    with_trim_inner_lobes(true, || {
+        let (outline, reported) = with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), true, &clean, &clip_region));
+        let (region, kept_body) = outline.expect("the outline completes");
+        assert_eq!(region.to_bezpath().elements(), trimmed_region.to_bezpath().elements());
+        assert!(kept_body);
+        assert!(!reported);
+
+        let (outline, reported) = with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), false, &clean, &clip_region));
+        assert!(matches!(outline, Err(TooComplex)));
+        assert!(!reported);
+    });
 }
 
 /// A failed alignment clip retries the body with its lobes, while an empty clip is final.
@@ -532,7 +793,7 @@ fn alignment_clip_retries_only_on_failure() {
     use vectorcraft_color::{Color, Paint};
 
     let path = craft_geom::shapes::ellipse(Rect::new(-30.0, -30.0, 30.0, 30.0));
-    let union = |parts: &[BezPath]| PathData::from_bezpath(&parts[0]);
+    let union = |part: &BezPath| Ok(PathData::from_bezpath(part));
     for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
         let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 75.0);
         st.align = align;
@@ -549,8 +810,8 @@ fn alignment_clip_retries_only_on_failure() {
                         _ => Ok(region.clone()),
                     }
                 };
-                let ((region, kept_body), reported) =
-                    with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), &union, &clip));
+                let (outline, reported) = with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), true, &union, &clip));
+                let (region, kept_body) = outline.expect("the outline completes");
                 assert_eq!(calls.get(), if fail { 2 } else { 1 });
                 assert_eq!(!region.is_empty(), fail);
                 assert_eq!(kept_body, fail);

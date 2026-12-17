@@ -95,9 +95,8 @@ pub struct CanvasCache {
     /// The shown web frame can still be patched outside this enclosure in its own raster pixels.
     /// Present only when all frame-size-dependent output has a known bound.
     pub view_sized_bounds: Option<craft_geom::Rect>,
-    /// Draws patches of a web frame and samples artwork for Color Picker. The whole-frame
-    /// renderer keeps its raster and derived-art state across both operations.
-    pub patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Scratch rendering for web patches and Color Picker, and the last UI patch's cost.
+    pub(crate) patch_renderer: Option<PatchCache>,
     /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
@@ -235,6 +234,10 @@ pub struct CanvasCache {
     /// are drawn from: the tools take the handles at the same size (`VectorcraftApp::view_info`). `None` before the
     /// first pass.
     pub theme_handle_side: Option<f32>,
+    /// The widths of the strips the scroll bars take along the canvas's right and bottom edges at the last canvas
+    /// pass (zero in the screen modes without scroll bars), which the tools' screen frame carries
+    /// (`VectorcraftApp::screen_frame`).
+    pub scroll_bar_strips: (f32, f32),
     /// A press on the canvas committed a panel field's running preview before the tool took the press, as the field's
     /// commit came first in production: the field's own commit later in the pass has nothing left to run.
     pub committed_preview: bool,
@@ -318,6 +321,15 @@ pub struct CanvasCache {
     pub map_surfaces: Option<MapSurfacesCache>,
     /// The command palette's built rows, for the palette's build key.
     pub(crate) palette: Option<(crate::palette::BuildKey, Arc<crate::palette::Built>)>,
+}
+
+#[derive(Default)]
+pub(crate) struct PatchCache {
+    /// Allocated on demand so timing a patch does not create a renderer.
+    pub renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Milliseconds spent measuring and drawing the last patch over the worker's frame.
+    /// Zero after its cooldown is consumed; `None` before the first attempt in this cache.
+    pub last_ms: Option<f64>,
 }
 
 /// Document UID, revision, bounds measure, and the stroke trimming key for preview bounds.

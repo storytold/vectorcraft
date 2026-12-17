@@ -336,6 +336,7 @@ impl Session {
         // be recorded twice and replay differently).
         if self.depth == 0 {
             self.journal_note.clear();
+            self.batch_input_notes = None;
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;
@@ -444,11 +445,13 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        let unchanged_settings = (id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false))
+            || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
             && !unchanged_settings
+            && !crate::command_sets::svg_source_unchanged(id, &r)
             && self.depth == 0
             && !(id == "select.all" && self.tool_wants_text() && typing)
             && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))
@@ -638,6 +641,7 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // So does a noted `editing`: the frame Select All selected in the text being edited.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -650,7 +654,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
@@ -668,18 +672,25 @@ impl Session {
         r
     }
 
-    /// A top-level command: a panic (a bug) becomes [`EngineError::Internal`] and every open
-    /// document goes back to how it was before the command (its art, selection, interaction and
-    /// undo history), and the same document stays active, instead of crashing the frontend.
+    /// A top-level command turns a panic into [`EngineError::Internal`]. It restores the art,
+    /// selection and interaction of each document that is still open. The guard restores undo
+    /// history outside script runs. During a script run, the run's own rollback restores it.
+    /// The guard also restores the active document, drawing mode and Draw Inside target if that
+    /// document is still open. If it stayed closed, the surviving active document can resume
+    /// Draw Inside.
     pub(crate) fn run_guarded(&mut self, id: &str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         // In a script's run a panic ends the run, and the run's rollback puts the histories back.
         let in_run = self.script_in_run;
         let snapshot: Vec<_> = self
             .docs
             .iter()
-            .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
+            .map(|d| {
+                let history = (!in_run).then(|| d.history.clone());
+                (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), history, d.svg_source_targets.clone(), d.draw_inside_left)
+            })
             .collect();
         let active = self.active().map(|d| d.uid);
+        let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
@@ -689,15 +700,22 @@ impl Session {
                 self.journal_note.clear();
                 self.batch_step_prefix = None;
                 self.restoring_selection = false;
-                for (uid, doc, selection, interaction, history) in snapshot {
+                for st in &mut self.docs {
+                    if !snapshot.iter().any(|saved| saved.0 == st.uid) {
+                        st.draw_inside_left = None;
+                    }
+                }
+                for (uid, doc, selection, interaction, history, svg_source_targets, draw_inside_left) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
                         st.rollbacks += 1;
                     }
                     st.doc = doc;
+                    st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
                     st.interaction = interaction;
+                    st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;
                     if let Some(history) = history {
                         st.history = history;
@@ -708,6 +726,15 @@ impl Session {
                 }
                 if let Some(i) = active.and_then(|uid| self.docs.iter().position(|d| d.uid == uid)) {
                     self.active = Some(i);
+                }
+                (self.draw_mode, self.draw_inside, self.draw_mode_picks) = drawing;
+                if self.active().map(|d| d.uid) != active {
+                    // Drop the closed document's target, then check the fallback tab's parked target.
+                    if self.draw_mode == crate::DrawMode::Inside {
+                        self.draw_mode = crate::DrawMode::Normal;
+                        self.draw_inside = None;
+                    }
+                    self.resume_draw_inside();
                 }
                 Err(EngineError::Internal { cmd: id.to_string(), msg })
             }

@@ -36,11 +36,15 @@ fn transform(f: &[f64], out: &mut [f64], envelope: &mut Vec<(usize, f64)>) -> Op
 /// Border paper also represents the space outside the raster. Returns None for invalid sizes
 /// or a non-paper border, rather than accepting an unbounded allocation or an absent seed.
 pub(super) fn squared(mask: &[bool], w: usize, h: usize) -> Option<Vec<f32>> {
+    squared_watched(mask, w, h, &mut || false)
+}
+
+pub(super) fn squared_watched(mask: &[bool], w: usize, h: usize, cancelled: &mut impl FnMut() -> bool) -> Option<Vec<f32>> {
     let size = super::crop_size(w, h)?;
     if mask.len() != size || mask.iter().enumerate().any(|(i, &on)| on && (i < w || i >= size - w || i % w == 0 || i % w + 1 == w)) {
         return None;
     }
-    two_passes(mask.iter().map(|&on| if on { FAR } else { 0.0 }).collect(), w, h)
+    two_passes_watched(mask.iter().map(|&on| if on { FAR } else { 0.0 }).collect(), w, h, cancelled)
 }
 
 /// Squared distances from each pixel of a validated crop to the nearest `seeds` pixel (a very large
@@ -54,10 +58,17 @@ pub(super) fn to_seeds(seeds: &[bool], w: usize, h: usize) -> Option<Vec<f32>> {
 }
 
 /// The column pass and then the row pass over `grid` (0 at a seed, `FAR` elsewhere).
-fn two_passes(mut grid: Vec<f64>, w: usize, h: usize) -> Option<Vec<f32>> {
+fn two_passes(grid: Vec<f64>, w: usize, h: usize) -> Option<Vec<f32>> {
+    two_passes_watched(grid, w, h, &mut || false)
+}
+
+fn two_passes_watched(mut grid: Vec<f64>, w: usize, h: usize, cancelled: &mut impl FnMut() -> bool) -> Option<Vec<f32>> {
     let n = w.max(h);
     let (mut f, mut d, mut envelope) = (vec![0.0; n], vec![0.0; n], Vec::with_capacity(n));
     for x in 0..w {
+        if cancelled() {
+            return None;
+        }
         for (y, v) in f.get_mut(..h)?.iter_mut().enumerate() {
             *v = *grid.get(y * w + x)?;
         }
@@ -67,6 +78,9 @@ fn two_passes(mut grid: Vec<f64>, w: usize, h: usize) -> Option<Vec<f32>> {
         }
     }
     for row in grid.chunks_exact_mut(w) {
+        if cancelled() {
+            return None;
+        }
         for (v, &g) in f.get_mut(..w)?.iter_mut().zip(row.iter()) {
             *v = g;
         }

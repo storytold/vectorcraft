@@ -186,6 +186,15 @@ impl Panel {
         self.after();
     }
 
+    /// The center of the item named `name` of the open menu in the latest frame, where a control of the panel may have
+    /// the same name.
+    pub(crate) fn menu_item_center(&self, name: &str) -> Pos2 {
+        let tree = self.fixture.tree();
+        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
+        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
+        self.aim(name, item).center()
+    }
+
     /// Whether the item named `name` of the open menu takes input, where a control of the panel may have the same name.
     pub(crate) fn menu_item_enabled(&self, name: &str) -> bool {
         let tree = self.fixture.tree();
@@ -528,6 +537,12 @@ impl Panel {
         self.fixture.tree().update().nodes.iter().any(|(_, node)| {
             node.role() == egui::accesskit::Role::Alert && node.label() == Some(name) && node.live() == Some(egui::accesskit::Live::Assertive)
         })
+    }
+
+    /// Whether a drawn node named `name` is a live region of any politeness in the latest accessibility tree. The
+    /// frame's status node has no bounds, so it does not count; a notice of role status that is drawn does.
+    pub(crate) fn is_live(&self, name: &str) -> bool {
+        self.fixture.tree().update().nodes.iter().any(|(_, node)| node.bounds().is_some() && node.label() == Some(name) && node.live().is_some())
     }
 
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the

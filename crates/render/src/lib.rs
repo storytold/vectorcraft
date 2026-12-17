@@ -50,7 +50,7 @@ pub use effects::stroke::width_outline;
 pub use fx::{casts_alone, pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
-pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
+pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
@@ -79,6 +79,10 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
 /// was last drawn in, with any stroke lobe fallback.
 type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
+
+/// A live object, the copy of it Outline view evaluates (`None`: the object itself), and the frame
+/// it was last used in ([`Renderer::sources_plain_in`]).
+type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
@@ -118,6 +122,15 @@ pub struct Renderer {
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
+    /// Objects with effects as Outline view draws and measures them, without those effects, by the
+    /// address of the object (see [`Self::plain_in`]): the object, its copy and the frame stamp
+    /// it was last used in. The copy is kept, so `geom` and the other caches keep what they made
+    /// for it.
+    outline_plain: PtrMap<usize, (Arc<Node>, Arc<Node>, u64)>,
+    /// Live objects as Outline view evaluates them, their sources without their own effects (see
+    /// [`Self::sources_plain_in`]), or `None` for one whose sources have none, kept as
+    /// `outline_plain` keeps its copies.
+    outline_sources: PtrMap<usize, OutlineSources>,
     flat_layer_bounds: Option<FlatLayerBounds>,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
@@ -431,6 +444,6 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{automatic_default_threads, default_threads, set_default_threads, set_usable_cores};
+pub use threads::{MAX_THREADS, automatic_default_threads, default_threads, set_default_threads, set_usable_cores, usable_threads};
 #[cfg(test)]
 mod tests;

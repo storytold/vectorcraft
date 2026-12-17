@@ -49,6 +49,7 @@ pub mod script_console;
 pub mod separations;
 pub mod stroke;
 pub mod svg_interactivity;
+pub(crate) mod svg_source;
 pub mod swatch_strip;
 pub mod swatches;
 pub mod symbols;
@@ -621,6 +622,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         flattener_preview::ID => flattener_preview::show(app, ui),
         "attributes" => attributes::show(app, ui),
         svg_interactivity::ID => svg_interactivity::show(app, ui),
+        svg_source::ID => svg_source::show(app, ui),
         variables::ID => variables::show(app, ui),
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
@@ -761,7 +763,7 @@ pub(crate) fn panel_rows(app: &VectorcraftApp, id: &str) -> Vec<PanelRow> {
 }
 
 /// Sets the states of every panel menu's commands, the open library panels' included, and of the
-/// Contextual Task Bar's.
+/// Contextual Task Bar's and the Edit Toolbar drawer's.
 pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for menu in PANEL_MENUS {
         (menu.states)(app, states);
@@ -771,6 +773,7 @@ pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates
         library_panel::menu_states(app, &panel, states);
     }
     crate::canvas::task_bar::menu_states(app, states);
+    crate::edit_toolbar::menu_states(app, states);
 }
 
 /// Names the panel menu rows `rows` in `states`, each by its English label shown in the UI language: a row the menu bar

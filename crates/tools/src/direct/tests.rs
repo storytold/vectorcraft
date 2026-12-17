@@ -4194,6 +4194,7 @@ fn select_behind_updates_after_handle_geometry_changes() {
         right: Vec2::new(diagonal, diagonal),
         down: Vec2::new(-diagonal, diagonal),
         size: (400.0, 400.0),
+        bars: (0.0, 0.0),
     });
     assert!(crate::select::selects_behind_at(&c, at));
     assert!(crate::select::selects_behind_at(&c, at));

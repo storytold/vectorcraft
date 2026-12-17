@@ -87,9 +87,10 @@ pub struct Interaction {
     /// The perspective transform the previews make (`perspective.transform` params): Transform
     /// Again repeats it once the drag is committed.
     pub perspective_again: Option<Value>,
-    /// A preview drew an object on, or attached one to, a plane held by Automatic Plane
-    /// Positioning: the plane goes back to its place once the drag is committed.
-    pub(crate) plane_placed: bool,
+    /// The point Automatic Plane Positioning held when a preview drew an object on, or attached
+    /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
+    /// holds this point. An inference made during the interaction starts a new hold and clears it.
+    pub(crate) plane_placed: Option<[f64; 3]>,
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
@@ -155,6 +156,8 @@ pub(crate) struct HeldInteraction {
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// Stamps for objects set aside with the preview, restored only with that preview.
+    pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
     /// isolation when the command began; a cancel puts back the ones it changed as it left them.
     pub(crate) state: ViewState,
@@ -254,6 +257,9 @@ pub struct UndoGroup {
     pub(crate) redo: Vec<crate::HistoryEntry>,
     /// The earlier cleared redo steps that remain valid if the group is canceled.
     pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
+    /// The saved Reselect layer target cleared by an edit in this group.
+    pub(crate) undone_target: Option<NodeId>,
+    pub(crate) reselect_changed: bool,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.

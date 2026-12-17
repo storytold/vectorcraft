@@ -248,7 +248,8 @@ impl State {
             }
         }
         if self.place.is_none() {
-            let start_crop = opening_crop(Some(&opened));
+            let editor_document = fileio::detect(&self.name, &self.file.bytes).is_some_and(|f| matches!(f.id, "ai" | "ait"));
+            let start_crop = opening_crop(Some(&opened), editor_document);
             if self.crop == self.start_crop {
                 self.crop = start_crop;
             }
@@ -595,10 +596,10 @@ fn pick_pages(ui: &mut egui::Ui, s: &mut State, count: usize, current: usize) {
     }
 }
 
-/// The box Crop To starts on when opening the file `opened`: Trim Box for a file with editing
-/// data, which opens on its trim boxes when no box is named, else Crop Box.
-fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>) -> CropTo {
-    if opened.is_some_and(vectorcraft_pdf::Opened::has_illustrator_data) { CropTo::Trim } else { CropTo::default() }
+/// The box Crop To starts on, using the same default as `document.open`. A file awaiting its
+/// password starts on Crop Box until its editing data can be inspected.
+fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>, editor_document: bool) -> CropTo {
+    opened.map_or_else(CropTo::default, |opened| fileio::LoadOptions::default().page_crop(opened, editor_document))
 }
 
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when the
@@ -623,7 +624,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
     if place.is_none() && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
         return false;
     }
-    let crop = if place.is_none() { opening_crop(opened.as_ref().ok()) } else { CropTo::default() };
+    let crop = if place.is_none() { opening_crop(opened.as_ref().ok(), format != "pdf") } else { CropTo::default() };
     // The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
     // VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
     // or are placed without the dialog. An encrypted file is told apart once it is unlocked
@@ -931,6 +932,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn editable_pdf_with_an_unresolved_attachment_starts_on_crop_box() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        let mut bytes = fileio::encode_all(doc, "pdf", &json!({"preserveEditing": true})).unwrap().files.remove(0).1;
+        let attachment = bytes.windows(3).position(|w| w == b"/EF").unwrap();
+        bytes[attachment..attachment + 3].copy_from_slice(b"/XX");
+        let opened = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+        assert!(opened.has_illustrator_data() && opened.has_editing_file() && opened.editing().is_none());
+        assert_eq!(opening_crop(Some(&opened), false), CropTo::Crop);
+    }
 
     #[test]
     fn place_previews_the_selected_editable_ai_artboard() {

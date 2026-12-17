@@ -6,8 +6,10 @@ use write_fonts::tables::glyf::Bbox;
 
 impl Letters {
     pub fn check_format(&self, format: &str) -> Result<(), String> {
+        self.plan.anchors.validate_export()?;
         match format {
             "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
+            "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
             "svg" if self.plan.font_metrics.line_gap != 0 => Err("Set line gap to zero or choose a font format that stores line gap.".into()),
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
             _ => Ok(()),

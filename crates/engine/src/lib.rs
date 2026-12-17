@@ -10,6 +10,8 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+pub mod font_collection;
+mod font_components;
 mod font_design;
 pub mod font_export;
 mod font_formats;
@@ -84,6 +86,16 @@ pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 pub(crate) enum BatchStepGroups {
     Command { documents: Vec<u64>, switched: Option<usize> },
     Selection(Option<u64>),
+}
+
+/// The values one action batch pass keeps for replay ([`Session::batch_input_notes`]).
+pub(crate) struct BatchInputNotes {
+    /// The batch depth whose steps are kept. Nested shape trails run deeper and keep their notes.
+    pub(crate) depth: u32,
+    /// What each step resolved beyond its requested params, in step order (null when nothing).
+    pub(crate) notes: Vec<Value>,
+    /// The estimated bytes the batch's kept values may still take; `None` once they exceeded it.
+    pub(crate) remaining: Option<usize>,
 }
 
 pub struct Session {
@@ -213,6 +225,9 @@ pub struct Session {
     pub draw_mode: DrawMode,
     /// The path new art is drawn inside (Draw Inside).
     pub draw_inside: Option<NodeId>,
+    /// How many times `view.drawMode` picked a drawing mode. A document left in Draw Inside gets
+    /// it back when it is current again only while this is unchanged ([`DocState::draw_inside_left`]).
+    pub(crate) draw_mode_picks: u64,
     untitled_counter: u32,
     /// Session-level state of the menu commands (saved selections, guide lock).
     pub(crate) menu: cmd::menucmds::MenuState,
@@ -350,6 +365,8 @@ pub struct Session {
     /// Parameters the running top-level command resolved from the preferences or the clock, added
     /// to its journal entry so a replay does the same ([`Session::note_journal`]).
     journal_note: serde_json::Map<String, Value>,
+    /// The child parameters one action batch pass keeps for replay, at its batch depth.
+    pub(crate) batch_input_notes: Option<BatchInputNotes>,
     /// The depth of the command whose values [`Session::note_journal`] keeps: 1 (the top-level
     /// command), or a step's while a batch runs it ([`Session::execute_step`]).
     note_depth: u32,
@@ -431,10 +448,20 @@ pub struct Session {
     /// While [`Session::prepare_package`] runs `file.package`: the package the command prepared,
     /// which it leaves here instead of writing it; `None` otherwise.
     pub(crate) package_hand_off: Option<Option<cmd::package::Package>>,
+    /// Encoded files handed to [`Session::prepare_web_export`] instead of being written.
+    pub(crate) web_hand_off: Option<Option<cmd::webexport::WebExportFiles>>,
     /// While [`Session::prepare_screen_export`] runs `document.exportForScreens` or
     /// `assets.export`: the export the command prepared, which it leaves here instead of writing
     /// it; `None` otherwise.
     pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
+    /// The check the app makes of the files an export it runs is about to write: when it holds for
+    /// any planned output before writing, `document.exportForWeb`, `document.exportForScreens`, `assets.export` and
+    /// `assets.export3D` write nothing and reply `{replaces: [path…]}` with those, for the app to
+    /// ask about. A collision during commit can follow already completed files.
+    /// A preset folder outside the read roots uses relative names in its reply.
+    /// The app sets it for the one command; `None` otherwise, and the files are
+    /// replaced.
+    pub replace_check: Option<cmd::fileio::ReplaceCheck>,
     /// Where Data Recovery keeps its copies ([`cmd::recovery`]).
     pub recovery: cmd::recovery::Recovery,
     /// The running script's job, while there is one: the mutation lease ([`script`]).

@@ -61,6 +61,7 @@ impl Serialize for Node {
             is_default(&e.compound_shape),
             is_default(&e.shape_mode),
             e.symbol_overrides.is_empty(),
+            e.repeater_color.is_none(),
             e.envelope_edit_margin.is_none(),
             is_default(&e.pixel_aligned),
             e.color_mask.is_none(),
@@ -130,6 +131,7 @@ impl Serialize for Node {
         field!("compound_shape", &e.compound_shape);
         field!("shape_mode", &e.shape_mode);
         field!("symbol_overrides", &e.symbol_overrides);
+        field!("repeater_color", &e.repeater_color);
         field!("envelope_edit_margin", &e.envelope_edit_margin);
         field!("pixel_aligned", &e.pixel_aligned);
         field!("color_mask", &e.color_mask);
@@ -167,6 +169,12 @@ pub fn with_node_budget<T>(max: usize, f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(NODES_LEFT.replace(Some((max, max))));
     f()
+}
+
+/// Give retained object metadata its own budget, with the same limit as the object list.
+pub(crate) fn with_separate_node_budget<T>(read: impl FnOnce() -> T) -> T {
+    let max = NODES_LEFT.get().map_or(MAX_READ_NODES, |(_, max)| max);
+    with_node_budget(max, read)
 }
 
 /// A node's id, counting the node against [`with_node_budget`]. Every node has exactly one id, so
@@ -293,6 +301,8 @@ pub(super) struct NodeWire {
     shape_mode: crate::ShapeMode,
     #[serde(default, deserialize_with = "counted_list")]
     symbol_overrides: Vec<crate::SymbolOverride>,
+    #[serde(default)]
+    repeater_color: Option<Box<vectorcraft_color::Paint>>,
     #[serde(default)]
     envelope_edit_margin: Option<[f32; 4]>,
     #[serde(default)]
@@ -552,8 +562,10 @@ impl From<NodeWire> for Node {
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,
+            repeater_color: w.repeater_color,
             plate_override_strokes: None,
             plate_stain: None,
+            plate_repeater_color: None,
             mounted_stroke_path: None,
             mounted_source_xf: None,
             mounted_live_source: None,
