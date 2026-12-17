@@ -450,6 +450,7 @@ impl Session {
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
             && !unchanged_settings
+            && !crate::command_sets::svg_source_unchanged(id, &r)
             && self.depth == 0
             && !(id == "select.all" && self.tool_wants_text() && typing)
             && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))
@@ -678,7 +679,10 @@ impl Session {
         let snapshot: Vec<_> = self
             .docs
             .iter()
-            .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
+            .map(|d| {
+                let history = (!in_run).then(|| d.history.clone());
+                (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), history, d.svg_source_targets.clone())
+            })
             .collect();
         let active = self.active().map(|d| d.uid);
         let swatch_renames = self.swatch_renames.clone();
@@ -690,13 +694,14 @@ impl Session {
                 self.journal_note.clear();
                 self.batch_step_prefix = None;
                 self.restoring_selection = false;
-                for (uid, doc, selection, interaction, history) in snapshot {
+                for (uid, doc, selection, interaction, history, svg_source_targets) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
                         st.rollbacks += 1;
                     }
                     st.doc = doc;
+                    st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
                     st.interaction = interaction;
                     st.effect_step = None;
