@@ -316,14 +316,18 @@ pub struct MeshTool {
 
 /// Shift is captured at the press. A click still toggles selection; a real drag locks one of
 /// the initial mesh lines. Only the four adjacent curves are retained, not a copy of the grid.
+/// `lines` holds the row's and the column's curves before and after the point; a line the point
+/// ends has only one of them.
 struct SlidePress {
     grab: MeshGrab,
     start: Point,
-    lines: [Option<[CubicBez; 2]>; 2],
+    lines: [[Option<CubicBez>; 2]; 2],
     along_row: Option<bool>,
     started: bool,
     refused: bool,
     supported: bool,
+    /// The mesh's rows and columns at the press.
+    size: Option<(u32, u32)>,
 }
 
 impl SlidePress {
@@ -335,13 +339,28 @@ impl SlidePress {
         let (lines, supported) = match &node.kind {
             NodeKind::Mesh(mesh) if mesh.is_valid() && grab.index < mesh.points.len() => {
                 let (r, c) = (grab.index / (mesh.cols as usize + 1), grab.index % (mesh.cols as usize + 1));
-                let row = (c > 0 && c < mesh.cols as usize).then(|| [mesh.edge_u(r, c - 1), mesh.edge_u(r, c)]);
-                let column = (r > 0 && r < mesh.rows as usize).then(|| [mesh.edge_v(r - 1, c), mesh.edge_v(r, c)]);
+                let row = [(c > 0).then(|| mesh.edge_u(r, c - 1)), (c < mesh.cols as usize).then(|| mesh.edge_u(r, c))];
+                let column = [(r > 0).then(|| mesh.edge_v(r - 1, c)), (r < mesh.rows as usize).then(|| mesh.edge_v(r, c))];
                 ([row, column], true)
             }
-            _ => ([None, None], false),
+            _ => ([[None; 2]; 2], false),
         };
-        Some(Self { grab, start, lines, along_row: None, started: false, refused: false, supported })
+        let size = Self::size_of(cx, grab.id);
+        Some(Self { grab, start, lines, along_row: None, started: false, refused: false, supported, size })
+    }
+
+    /// The rows and columns of the gradient mesh `id`, if it is one.
+    fn size_of(cx: &ToolContext, id: NodeId) -> Option<(u32, u32)> {
+        match cx.doc.node(id).map(|n| &n.kind) {
+            Some(NodeKind::Mesh(mesh)) => Some((mesh.rows, mesh.cols)),
+            _ => None,
+        }
+    }
+
+    /// Whether an edit made outside the tool added or removed mesh lines (or the mesh) since the
+    /// press, so the point's index may now name another point.
+    fn renumbered(&self, cx: &ToolContext) -> bool {
+        Self::size_of(cx, self.grab.id) != self.size
     }
 }
 
@@ -350,6 +369,12 @@ impl MeshTool {
         let slide = self.slide.as_mut()?;
         if slide.refused || (!slide.started && p.distance(slide.start) < cx.tol(3.0)) {
             return Some(vec![]);
+        }
+        // A slide under way ends when an outside edit renumbered the mesh's points: its index
+        // could now move another point.
+        if slide.started && slide.renumbered(cx) {
+            slide.refused = true;
+            return Some(self.edit.cancel().unwrap_or_default());
         }
         if !slide.supported {
             slide.refused = true;
@@ -361,17 +386,20 @@ impl MeshTool {
         }
         let mut out = vec![];
         if !slide.started {
+            // The nearer line is chosen from every line through the point; a line the point ends
+            // is then refused rather than passed over for the other one.
             let nearest = slide
                 .lines
                 .iter()
                 .enumerate()
-                .filter_map(|(i, curves)| {
-                    curves.map(|curves| {
-                        let distance = curves.iter().map(|c| c.nearest(p, 1e-9).distance_sq).fold(f64::INFINITY, f64::min);
-                        (i == 0, distance)
-                    })
+                .filter(|(_, curves)| curves.iter().any(Option::is_some))
+                .map(|(i, curves)| {
+                    let distance = curves.iter().flatten().map(|c| c.nearest(p, 1e-9).distance_sq).fold(f64::INFINITY, f64::min);
+                    (i, distance)
                 })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|(i, _)| slide.lines[*i].iter().all(Option::is_some))
+                .map(|(i, distance)| (i == 0, distance));
             let Some((along_row, _)) = nearest else {
                 slide.refused = true;
                 return Some(vec![Action::Status("A mesh line endpoint cannot be slid internally".into())]);
@@ -484,6 +512,9 @@ impl Tool for MeshTool {
                     if slide.refused {
                         return vec![];
                     }
+                    if slide.started && slide.renumbered(cx) {
+                        return self.edit.cancel().unwrap_or_default();
+                    }
                     if !slide.started {
                         let mut out = self.edit.press(cx, &Self::meshes(cx), slide.grab, slide.start, true);
                         out.extend(self.edit.release(cx).unwrap_or_default());
@@ -543,9 +574,14 @@ impl Tool for MeshTool {
         self.slide = None;
         self.edit.cancel().unwrap_or_default()
     }
+    /// An edit made outside the tool may change the grid a Shift-press captured, so a press that has
+    /// not begun its slide is dropped. A drag already under way stays on: the engine keeps its
+    /// interaction, so the release still commits it and Escape still cancels it. A slide whose mesh
+    /// gained or lost lines is canceled at the next pointer event.
     fn history_moved(&mut self) {
-        self.slide = None;
-        let _ = self.edit.cancel();
+        if self.slide.as_ref().is_some_and(|s| !s.started) {
+            self.slide = None;
+        }
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         self.nudge(cx, key, Mods::default()).is_some()

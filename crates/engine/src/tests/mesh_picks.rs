@@ -62,6 +62,72 @@ fn mesh_shift_gesture_commits_one_edit_cancels_and_reopens_natively() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
 }
 
+/// A Shift-press that has not begun its slide is dropped when a command from outside the tool
+/// changes the grid, so the drag after it moves nothing. A command during a Shift-drag leaves the
+/// slide on: the release commits it as a step after the command's own.
+#[test]
+fn mesh_slide_survives_an_outside_command_and_a_pending_press_is_dropped() {
+    let (mut s, id) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    let other = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let shifted = Mods { shift: true, ..Mods::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 35.0, 35.0).with_mods(shifted), v).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 20, "y": 20})).unwrap();
+    let grown = sliding_mesh(&s, id);
+    for (kind, x, y) in [(PointerKind::Drag, 37.0, 45.0), (PointerKind::Up, 37.0, 45.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    assert_eq!(sliding_mesh(&s, id), grown, "the press from before the grid changed moves nothing");
+    assert!(s.doc().unwrap().interaction.is_none());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    // The point at (35, 35) is now the interior point 10 of the 3 by 3 grid.
+    let undo = undo + 1;
+    for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    s.execute("object.hide", &json!({"ids": [other]})).unwrap();
+    for (kind, x, y) in [(PointerKind::Drag, 46.0, 37.0), (PointerKind::Up, 46.0, 37.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    assert!(sliding_mesh(&s, id).points[10].p.x > grown.points[10].p.x + 5.0, "the release commits the slide");
+    assert!(s.doc().unwrap().interaction.is_none(), "the release closes the interaction");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2, "the command and the slide are one step each");
+}
+
+/// A command from outside the tool that adds a mesh line during a Shift-drag renumbers the points,
+/// so the slide is canceled instead of moving whichever point now has the dragged index.
+#[test]
+fn mesh_slide_is_canceled_when_an_outside_command_renumbers_the_points() {
+    let (mut reference, rid) = mesh_session();
+    // The point on the left edge adds only a row, so the dragged index 4 then names the interior
+    // point of the new row.
+    for (x, y) in [(35, 35), (10, 20)] {
+        reference.execute("object.mesh.addLine", &json!({"id": rid.0, "x": x, "y": y})).unwrap();
+    }
+    let expected = sliding_mesh(&reference, rid);
+    let (mut s, id) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let shifted = Mods { shift: true, ..Mods::default() };
+    for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 10, "y": 20})).unwrap();
+    for (kind, x, y) in [(PointerKind::Drag, 46.0, 37.0), (PointerKind::Up, 46.0, 37.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    assert_eq!(sliding_mesh(&s, id).points, expected.points, "no point of the renumbered mesh moves");
+    assert!(s.doc().unwrap().interaction.is_none(), "the slide's interaction is closed");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "only the command is a step");
+}
+
 #[test]
 fn mesh_slide_refusals_restore_the_interaction_baseline_and_history() {
     let (mut s, id) = mesh_session();

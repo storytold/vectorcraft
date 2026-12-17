@@ -21130,6 +21130,9 @@ It refits the two adjacent curves of the chosen line without adding mesh points,
 not exact reconstruction. The crossing line changes as its intersection moves. Point colors and opacity stay
 the same. Line endpoints, fits outside the bound and verification past its work limit are refused without
 changing the mesh. Preview uses the original gesture snapshot; release makes one undo step and Escape cancels.
+The nearer line is chosen before endpoints are checked, so a drag nearer a line the point ends is refused. A
+command run during the slide is its own undo step and the slide goes on from the document it leaves; a command
+that adds or removes rows or columns of that mesh cancels the slide at the next pointer event.
 
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes. A click picks one point
 (its handles show); Shift-click adds a point or takes a picked one away. Direct Selection's marquee picks the points

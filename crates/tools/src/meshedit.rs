@@ -674,6 +674,57 @@ mod tests {
         assert_eq!(picked(&*tool), vec![0], "the unsupported endpoint stays picked");
     }
 
+    /// The nearer line through a point on the mesh's edge is chosen before endpoints are refused:
+    /// a drag nearer the column the point ends is refused, and one nearer its row slides along it.
+    #[test]
+    fn mesh_shift_drag_of_an_edge_point_refuses_the_nearer_line_it_ends() {
+        let (d, id) = doc_with_mesh();
+        let mut selection = Selection::default();
+        selection.set([id]);
+        let paint = paint();
+        let cx = cx(&d, &selection, &paint);
+        let mut tool = crate::meshblend::create("mesh").unwrap();
+        tool.set_option("meshPoints", &json!([{"id": id.0, "index": 1}]));
+        tool.pointer(&cx, &shift(PointerKind::Down, 150.0, 100.0));
+        let refused = tool.pointer(&cx, &shift(PointerKind::Drag, 160.0, 120.0));
+        assert!(matches!(refused.as_slice(), [Action::Status(_)]), "the column is nearer and the point ends it: {refused:?}");
+        assert!(tool.pointer(&cx, &shift(PointerKind::Up, 160.0, 120.0)).is_empty());
+        tool.pointer(&cx, &shift(PointerKind::Down, 150.0, 100.0));
+        let moved = tool.pointer(&cx, &shift(PointerKind::Drag, 170.0, 104.0));
+        assert!(
+            matches!(moved.last(), Some(Action::Preview(cmd, p)) if cmd == "object.mesh.slidePoint" && p["line"] == "row" && p["index"] == 1),
+            "the row is nearer: {moved:?}"
+        );
+        assert_eq!(tool.pointer(&cx, &shift(PointerKind::Up, 170.0, 104.0)), vec![Action::Commit]);
+    }
+
+    /// An edit made outside the tool during a drag leaves the drag on, since the engine keeps its
+    /// interaction: the release still commits it and Escape still cancels it.
+    #[test]
+    fn mesh_drags_survive_an_outside_edit() {
+        let (d, id) = doc_with_mesh();
+        let mut selection = Selection::default();
+        selection.set([id]);
+        let paint = paint();
+        let cx = cx(&d, &selection, &paint);
+        let mut tool = crate::meshblend::create("mesh").unwrap();
+        tool.set_option("meshPoints", &json!([{"id": id.0, "index": 4}]));
+        tool.pointer(&cx, &shift(PointerKind::Down, 150.0, 150.0));
+        tool.pointer(&cx, &shift(PointerKind::Drag, 170.0, 154.0));
+        tool.history_moved();
+        assert_eq!(tool.pointer(&cx, &shift(PointerKind::Up, 170.0, 154.0)), vec![Action::Commit], "the slide still commits");
+        tool.pointer(&cx, &shift(PointerKind::Down, 150.0, 150.0));
+        tool.pointer(&cx, &shift(PointerKind::Drag, 170.0, 154.0));
+        tool.history_moved();
+        assert_eq!(tool.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Cancel], "Escape still cancels the slide");
+        tool.pointer(&cx, &shift(PointerKind::Up, 170.0, 154.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 160.0, 160.0));
+        tool.history_moved();
+        let released = tool.pointer(&cx, &PointerEvent::new(PointerKind::Up, 160.0, 160.0));
+        assert!(released.contains(&Action::Commit), "an ordinary point drag still commits: {released:?}");
+    }
+
     /// The picked points of `t`, as its `meshPoints` option lists them.
     fn picked(t: &dyn Tool) -> Vec<usize> {
         t.options()["meshPoints"].as_array().unwrap().iter().map(|p| p["index"].as_u64().unwrap() as usize).collect()
