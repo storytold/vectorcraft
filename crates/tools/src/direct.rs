@@ -1146,8 +1146,7 @@ fn next_group(cx: &ToolContext, ancestry: &[NodeId]) -> Option<NodeId> {
 /// press on a member of a selected group keeps the group selected, and a drag moves the group
 /// whole, as for a path that is itself selected.
 pub(crate) fn in_selection(cx: &ToolContext, id: NodeId) -> bool {
-    !cx.selection.objects.is_empty()
-        && (cx.selection.contains(id) || cx.doc.ancestry(id).is_some_and(|a| a.iter().any(|x| cx.selection.contains(*x))))
+    cx.selection.contains_object(cx.doc, id)
 }
 
 /// The selected objects and the objects inside them that Direct Selection may pick: the objects

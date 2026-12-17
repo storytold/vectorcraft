@@ -446,6 +446,7 @@ enum Pressed {
 struct Filed {
     pressed: Pressed,
     form: Form,
+    select_on_change: bool,
 }
 
 /// An entry's opening widths and the identities of the gesture's last writes.
@@ -520,11 +521,22 @@ pub(crate) struct WidthPointDialog {
     choice: Pressed,
     /// Per-field gesture state outside the values OK and Delete compare.
     gestures: [[Gesture; 3]; 2],
+    /// Select `form.path` if this confirmation changes the document while it is unselected
+    /// (when opened from a Width tool double-click).
+    select_on_change: bool,
 }
 
 impl WidthPointDialog {
-    fn new(form: Form, lengths: LengthUnits) -> Self {
-        WidthPointDialog { id: dialog_id(KIND), form, lengths, held: HeldAnswer::new(), choice: Pressed::Ok, gestures: Default::default() }
+    fn new(form: Form, lengths: LengthUnits, select_on_change: bool) -> Self {
+        WidthPointDialog {
+            id: dialog_id(KIND),
+            form,
+            lengths,
+            held: HeldAnswer::new(),
+            choice: Pressed::Ok,
+            gestures: Default::default(),
+            select_on_change,
+        }
     }
 }
 
@@ -670,7 +682,7 @@ impl StackDialog for WidthPointDialog {
             _ => None,
         };
         if let Some(pressed) = pressed.filter(|_| !waiting) {
-            self.held.file(Filed { pressed, form: self.form.clone() });
+            self.held.file(Filed { pressed, form: self.form.clone(), select_on_change: self.select_on_change });
         }
         if self.held.refusal().is_some_and(|(_, filed)| filed.form != self.form) {
             self.held.clear_refusal();
@@ -694,7 +706,7 @@ impl StackDialog for WidthPointDialog {
         }
         if !self.held.is_waiting() {
             let pressed = std::mem::take(&mut self.choice);
-            self.held.file(Filed { pressed, form: self.form.clone() });
+            self.held.file(Filed { pressed, form: self.form.clone(), select_on_change: self.select_on_change });
         }
         None
     }
@@ -811,6 +823,14 @@ impl StackDialog for WidthPointDialog {
 /// adjustAdjoining?}`). Opening only samples the stroke: confirmation creates the point.
 /// Adjoining adjustment defaults to false. Either half of a discontinuous point opens both.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    open_with(app, p, false)
+}
+
+pub(crate) fn open_from_tool(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    open_with(app, p, true)
+}
+
+fn open_with(app: &mut VectorcraftApp, p: &Value, select_on_change: bool) -> Result<Value, String> {
     let id = p.get("id").and_then(Value::as_u64).ok_or("give the path `id`")?;
     let active = app.session.active().ok_or("no document")?;
     let document = (active.uid, active.reverts);
@@ -840,7 +860,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         None => one_point(app, id, index, p)?,
     };
     let seam = target.matched_seam(app, id);
-    let dialog = WidthPointDialog::new(Form { path: id, doc: Some(document), seam, adjust, target }, stroke_lengths(app));
+    let dialog = WidthPointDialog::new(Form { path: id, doc: Some(document), seam, adjust, target }, stroke_lengths(app), select_on_change);
     app.dialogs().ok_or("no window")?.with(|host| host.open(dialog));
     Ok(Value::Null)
 }
@@ -1012,7 +1032,7 @@ fn unchanged_point(app: &VectorcraftApp, id: u64, at: &[[f64; 3]], index: usize,
 /// is the reason the dialog shows; nothing changed then.
 // PLAN: the sheet's `answer(app, &WidthPointDialog, Pressed)` cannot work: the held press is cloned out of the
 // dialog before the host is released, and `HeldAnswer` needs the answer to be `Clone`, so the press carries the `Form`.
-fn answer(app: &mut VectorcraftApp, form: &Form, pressed: Pressed) -> Result<(), String> {
+fn answer(app: &mut VectorcraftApp, form: &Form, pressed: Pressed, select_on_change: bool) -> Result<(), String> {
     let id = form.path;
     if form.seam != form.target.matched_seam(app, id) {
         same_document(app, form.doc)?;
@@ -1064,7 +1084,16 @@ fn answer(app: &mut VectorcraftApp, form: &Form, pressed: Pressed) -> Result<(),
             }
         }
     };
-    app.run(command, params).map(|_| ())
+    let before = select_on_change.then(|| app.session.active().map(|s| s.doc.clone())).flatten();
+    app.run(command, params).map(|_| ())?;
+    if let Some(before) = before
+        && let Some(active) = app.session.active()
+        && !Arc::ptr_eq(&before, &active.doc)
+        && !active.selection.contains_object(&active.doc, NodeId(id))
+    {
+        let _ = app.run("select.set", json!({"ids": [id]}));
+    }
+    Ok(())
 }
 
 /// Gives the open dialog the stroke unit it shows the side widths in, which the preferences can change
@@ -1089,8 +1118,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let _ = host.take::<WidthPointDialog>();
         host.get_mut::<WidthPointDialog>().and_then(|dialog| dialog.held.take())
     });
-    let Some(Filed { pressed, form }) = filed else { return };
-    let result = answer(app, &form, pressed).map_err(Label::from);
+    let Some(Filed { pressed, form, select_on_change }) = filed else { return };
+    let result = answer(app, &form, pressed, select_on_change).map_err(Label::from);
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut::<WidthPointDialog>() {
             dialog.held.answer(result);

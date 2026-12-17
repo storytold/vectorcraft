@@ -403,3 +403,46 @@ fn sliding_width_profile_start_point_on_closed_path_undoes_in_one_step() {
     sc.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(sc.doc().unwrap().doc.node(sc_id).unwrap().appearance.stroke().unwrap().profile_start_norm(), 0.0);
 }
+
+#[test]
+fn modifying_unselected_path_with_width_tool_selects_it() {
+    for realtime in [true, false] {
+        let (mut s, a, (ux, uy)) = circle();
+        s.prefs.real_time_drawing = realtime;
+        let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 400, "x2": 300, "y2": 400})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+        // Select only `a`, leaving `b` unselected.
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        let v = ViewInfo::default();
+        s.select_tool("width", v).unwrap();
+
+        // Plain non-modifying click on `b` keeps `a` selected.
+        for k in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(k, 200.0, 400.5), v).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+
+        // Dragging on `b` and canceling with Escape keeps `a` selected and adds no undo step.
+        let undo_before = s.doc().unwrap().history.undo.len();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 400.5), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 420.0), v).unwrap();
+        s.tool_key(vectorcraft_tools::ToolKey::Escape, Default::default(), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+
+        // Dragging out a width point on `b` commits in one undo step and selects `b`.
+        drag(&mut s, v, (200.0, 400.5), (0.0, 20.0));
+        assert_eq!(s.doc().unwrap().selection.objects, vec![b], "realtime={realtime}: drag change selects `b`");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 1);
+
+        // Now switch selection back to `b` and add a marker on unselected `a` via Alt+Shift+Click.
+        let alt_shift = vectorcraft_tools::Mods { alt: true, shift: true, ..Default::default() };
+        let (ox, oy) = (-uy, ux);
+        let px = 200.0 + 100.0 * ox;
+        let py = 200.0 + 100.0 * oy;
+        s.pointer(&PointerEvent::new(PointerKind::Down, px, py).with_mods(alt_shift), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, px, py).with_mods(alt_shift), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a], "realtime={realtime}: Alt+Shift+Click change selects `a`");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 2);
+    }
+}
