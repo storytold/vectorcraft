@@ -98,6 +98,14 @@ pub struct TransformUi {
     selection_edit_target: Option<((u64, u64), IdSalt)>,
 }
 
+/// The Control popover and the two inspectors must keep processing an open or interrupted edit.
+pub(crate) fn memo_pending(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    let panel = &app.ui.transform_panel;
+    panel.popover
+        || panel.rotate_preview_left.is_some()
+        || (panel.closed_by_press && ctx.input(|input| input.pointer.any_down() || input.pointer.any_released()))
+}
+
 impl Default for TransformUi {
     fn default() -> Self {
         TransformUi {
