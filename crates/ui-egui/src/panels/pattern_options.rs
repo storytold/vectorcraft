@@ -327,25 +327,26 @@ mod tests {
         Panel::new(app, show)
     }
 
-    #[test]
-    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits() {
+    fn check_overlap_names_for_accessible_keyboard_edits(code: &str) {
+        use crate::i18n::{Lang, LangExt};
         use craft::ui::contract::Role;
         use egui::{Key, Modifiers};
-        use crate::i18n::{Lang, LangExt};
 
         let previous = crate::i18n::current();
-        for code in ["en", "de"] {
+        {
             let mut panel = editing_panel();
             panel.app().session.prefs.interface_language = code.into();
             crate::i18n::set_current(Lang::from_code(code).unwrap());
             panel.frame();
-            let caption = crate::i18n::colon(&side_name(tl!("Overlap:")));
+            let caption_stem = side_name(tl!("Overlap:"));
+            let caption = crate::i18n::colon(&caption_stem);
             let horizontal = format!("{caption} {}", tl!("Horizontal"));
             let vertical = format!("{caption} {}", tl!("Vertical"));
             for name in [&horizontal, &vertical] {
                 assert!(panel.shows_role(name, Role::COMBO_BOX), "the overlap axis has its own accessible name: {name}");
             }
-            assert_eq!(panel.painted(&caption).len(), 1, "the two controls keep one visible caption");
+            // The side label paints its colon in a separate text run.
+            assert_eq!(panel.painted(&caption_stem).len(), 1, "the two controls keep one visible caption");
             let before = editing(&panel.app()).unwrap().0.overlap;
             for (name, was_front) in [(&horizontal, before.right_in_front), (&vertical, before.bottom_in_front)] {
                 panel.focus(name);
@@ -359,6 +360,16 @@ mod tests {
             }
         }
         crate::i18n::set_current(previous);
+    }
+
+    #[test]
+    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_english() {
+        check_overlap_names_for_accessible_keyboard_edits("en");
+    }
+
+    #[test]
+    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_german() {
+        check_overlap_names_for_accessible_keyboard_edits("de");
     }
 
     #[test]
