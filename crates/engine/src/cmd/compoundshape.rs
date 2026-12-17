@@ -90,12 +90,14 @@ fn selected_shapes(s: &Session) -> Result<Vec<NodeId>> {
     Ok(roots_of(&st.doc, shapes))
 }
 
-/// The members of compound shapes that the selected objects are or are in.
+/// The members of compound shapes that the selected objects are or are in, in selection order and
+/// each once. The panels read it on every redraw.
 fn selected_members(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut members: Vec<NodeId> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in &st.selection.objects {
-        if let Some((_, member)) = holder(&st.doc, *id).filter(|(_, m)| !members.contains(m)) {
+        if let Some((_, member)) = holder(&st.doc, *id).filter(|(_, m)| seen.insert(*m)) {
             members.push(member);
         }
     }

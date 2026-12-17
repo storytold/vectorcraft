@@ -253,10 +253,10 @@ pub fn blanks(lines: &[FoldLine], tolerance: f64) -> (Vec<Blank>, Vec<Issue>) {
         return (vec![], vec![Issue::new(IssueCode::TooComplex, vec![], None)]);
     }
     let cut_shapes: Vec<Shape> = cuts.iter().map(|p| shape(p.sp.clone())).collect();
-    let gaps = find_gaps(&cut_shapes, tolerance);
+    let gaps = end_gaps(&cuts, &cut_shapes, tolerance);
     // `find_gaps` takes ends closer than 1/10,000 of the tolerance as joined, which the map may not
     // join: those are bridged too, without an issue.
-    let joined = find_gaps(&cut_shapes, (tolerance * 1e-4).max(1e-6));
+    let joined = end_gaps(&cuts, &cut_shapes, (tolerance * 1e-4).max(1e-6));
     // An end a gap starts or ends at is not loose.
     let gap_ends =
         Cells::new(gaps.iter().chain(&joined).flatten().map(|&e| (Rect::from_points(e, e), (e.x.to_bits(), e.y.to_bits()))).collect(), 0.0, 4096.0);
@@ -346,6 +346,30 @@ fn shape(sp: SubPath) -> Shape {
 /// The lines across `gaps`, as one input.
 fn shape_of_gaps(gaps: &[[Point; 2]]) -> Option<Shape> {
     (!gaps.is_empty()).then(|| Shape::new(PathData::new(gaps.iter().map(|g| SubPath::polyline(g, false)).collect()), FillRule::NonZero, 0))
+}
+
+/// The gaps [`find_gaps`] finds among `shapes`, the Cut lines `cuts`, up to `max_gap` long, that
+/// start at an end of an open Cut line that does not lie on a closed Cut line. The bridges it adds
+/// between closed Cut lines that come within `max_gap` of each other are left out, also where an
+/// open Cut line ends at one, so each closed Cut line stays a blank of its own.
+fn end_gaps(cuts: &[&Piece], shapes: &[Shape], max_gap: f64) -> Vec<[Point; 2]> {
+    let open_ends: Vec<(Rect, (u64, u64))> =
+        cuts.iter().flat_map(|p| ends(&p.sp)).map(|e| (Rect::from_points(e, e), (e.x.to_bits(), e.y.to_bits()))).collect();
+    if open_ends.is_empty() {
+        return vec![];
+    }
+    let at_ends = Cells::new(open_ends, 0.0, 4096.0);
+    let at_end = |at: Point| at_ends.near(at, 1e-6).into_iter().any(|(x, y)| Point::new(f64::from_bits(x), f64::from_bits(y)).distance(at) <= 1e-6);
+    let gaps: Vec<[Point; 2]> = find_gaps(shapes, max_gap).into_iter().filter(|g| at_end(g[0])).collect();
+    let closed: Vec<PathSeg> =
+        cuts.iter().filter(|p| is_loop(&p.sp)).flat_map(|p| PathData::single(p.sp.clone()).to_bezpath().segments().collect::<Vec<_>>()).collect();
+    if gaps.is_empty() || closed.is_empty() {
+        return gaps;
+    }
+    let closed_at = Cells::new(closed.iter().enumerate().map(|(i, s)| (s.bounding_box(), i)).collect(), 0.0, 4096.0);
+    let on_closed =
+        |at: Point| closed_at.near(at, 1e-6).into_iter().filter_map(|i| closed.get(i)).any(|s| s.nearest(at, 1e-9).distance_sq.sqrt() <= 1e-6);
+    gaps.into_iter().filter(|g| !on_closed(g[0])).collect()
 }
 
 /// The two ends of an open subpath; none for a closed one or one that ends where it starts.

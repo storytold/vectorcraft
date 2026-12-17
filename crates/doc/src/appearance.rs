@@ -290,10 +290,11 @@ impl Appearance {
     pub fn has_drawn_stroke(&self) -> bool {
         self.painted_strokes().any(|s| s.width > 0.0 && s.opacity > 0.0)
     }
-    /// Returns whether a container uses this appearance to paint its members' shapes.
+    /// Returns whether a container uses this appearance to paint its members' shapes: a fill
+    /// ([`Self::has_drawn_fill`]) or a stroke ([`Self::has_drawn_stroke`]) draws. A fill or stroke
+    /// at 0% opacity paints nothing.
     pub fn paints_members(&self) -> bool {
-        self.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))
-            || self.painted_strokes().any(|s| s.width > 0.0)
+        self.has_drawn_fill() || self.has_drawn_stroke()
     }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].

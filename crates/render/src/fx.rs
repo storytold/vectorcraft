@@ -84,7 +84,7 @@ pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
 pub(crate) use pixels::paint_names;
-pub(crate) use predicates::{has_fx, has_object_fx};
+pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects};
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 pub(crate) use raster::{

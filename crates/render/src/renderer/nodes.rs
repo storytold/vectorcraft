@@ -73,6 +73,54 @@ impl Renderer {
         self.bounds_with_patch(symbols, a, None)
     }
 
+    /// `a` as it is drawn and measured in Outline view (`outline`): without its own effects, which
+    /// Outline view does not draw, so it shows its original paths. Kept with `a` while `a` is drawn
+    /// ([`Renderer::outline_plain`]). `None` when `outline` is false or `a` has no effects of its own.
+    pub(crate) fn plain_in(&mut self, outline: bool, a: &Arc<Node>) -> Option<Arc<Node>> {
+        if !outline || !fx::has_own_effects(a) {
+            return None;
+        }
+        let key = Arc::as_ptr(a) as usize;
+        let stamp = self.stamp;
+        if let Some(e) = self.outline_plain.get_mut(&key)
+            && Arc::ptr_eq(&e.0, a)
+        {
+            e.2 = stamp;
+            return Some(e.1.clone());
+        }
+        let plain = Arc::new(fx::without_own_effects(a)?);
+        self.outline_plain.insert(key, (a.clone(), plain.clone(), stamp));
+        Some(plain)
+    }
+
+    /// `a`, a live object such as an envelope or a blend, as Outline view (`outline`) evaluates it:
+    /// its sources, at every depth, without their own effects ([`fx::without_member_effects`]), so an
+    /// envelope that distorts its sources' appearance draws their original paths. Kept with `a` while
+    /// `a` is drawn ([`Renderer::outline_sources`]), so its evaluation is kept too; so is the answer
+    /// that no source has effects. `None` when `outline` is false or no source has effects.
+    pub(crate) fn sources_plain_in(&mut self, outline: bool, a: &Arc<Node>) -> Option<Arc<Node>> {
+        if !outline {
+            return None;
+        }
+        let key = Arc::as_ptr(a) as usize;
+        let stamp = self.stamp;
+        if let Some(e) = self.outline_sources.get_mut(&key)
+            && Arc::ptr_eq(&e.0, a)
+        {
+            e.2 = stamp;
+            return e.1.clone();
+        }
+        let plain = fx::without_member_effects(a).map(Arc::new);
+        self.outline_sources.insert(key, (a.clone(), plain.clone(), stamp));
+        plain
+    }
+
+    /// Whether `a` itself is drawn in Outline view in frame `f`: a layer by the mode its Layer
+    /// Options give it ([`LayerMode::inside`]), any other object by the frame's.
+    pub(crate) fn outline_for(&self, f: &Frame, a: &Node) -> bool {
+        self.layer_mode(f).inside(a).map_or(f.opts.outline, |m| m.outline)
+    }
+
     pub(crate) fn frame_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
         self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f))
     }
@@ -80,6 +128,11 @@ impl Renderer {
     fn bounds_with_patch(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, patch: Option<&Frame<'_>>) -> Option<Rect> {
         if patch.is_some_and(Frame::patch_rejected) {
             return None;
+        }
+        // In Outline view an object is measured without its effects, as it is drawn there.
+        let outline = LayerMode::now().is_some_and(|m| m.outline);
+        if let Some(plain) = self.plain_in(outline, a) {
+            return self.bounds_with_patch(symbols, &plain, patch);
         }
         // Undo may restore a layer that still has cached parent geometry. Rebuild its
         // child boxes once if this is the sole large layer and it has not been checked yet.
@@ -163,6 +216,19 @@ impl Renderer {
                     return None;
                 }
                 b
+            }
+            // Outline view draws the members of a clip group or clipping layer whole, past the clip
+            // ([`Self::draw_content`]).
+            NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } if outline && !fx::has_object_fx(a) => {
+                let mut acc: Option<Rect> = None;
+                for c in children.iter().filter(|c| c.visible) {
+                    let _mode = enter_layer(c);
+                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                    if patch.is_some_and(Frame::patch_rejected) {
+                        return None;
+                    }
+                }
+                acc
             }
             // A 3D effect's art, measured as this renderer draws and keeps it ([`Self::fx_art`]): one
             // build for the measure and the draw. Crop Marks and Vector Halftone draw other art, and
@@ -502,6 +568,12 @@ impl Renderer {
     }
 
     pub(crate) fn draw_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        // Outline view draws an object's paths without its effects. An object left out is not copied.
+        if !crate::node_checks::left_out(f.opts, f.doc, a)
+            && let Some(plain) = self.plain_in(self.outline_for(f, a), a)
+        {
+            return self.draw_arc(ctx, f, &plain);
+        }
         if !f.opts.outline && !self.knockout && self.opacity_of(a) <= 0.0 && effects::requires_complete_outlines() {
             return;
         }
@@ -563,6 +635,9 @@ impl Renderer {
 
     /// Draw an `Arc` regardless of its visibility and bounds, applying its opacity mask.
     pub(crate) fn draw_forced_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
+            return self.draw_forced_arc(ctx, f, &plain);
+        }
         if !self.draw_masked_arc(ctx, f, a, true) {
             self.draw_node(ctx, f, a, true);
         }
@@ -1054,6 +1129,9 @@ impl Renderer {
     /// same from frame to frame while the art does. When `a` is a live object,
     /// [`Self::draw_content`] draws its evaluation from the live cache ([`Self::live_root`]).
     pub(crate) fn draw_kept_node(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
+            return self.draw_kept_node(ctx, f, &plain);
+        }
         let live = vectorcraft_doc::live::is_drawn_live(a).then(|| a.clone());
         let outer = std::mem::replace(&mut self.live_root, live);
         self.draw_forced_arc(ctx, f, a);
@@ -1158,7 +1236,14 @@ impl Renderer {
         if crate::node_checks::left_out(f.opts, f.doc, c) {
             return;
         }
-        let bounds = self.frame_bounds_of(f, c);
+        if let Some(plain) = self.plain_in(self.outline_for(f, c), c) {
+            return self.draw_outline_member(ctx, f, &plain);
+        }
+        // A layer is measured in the mode its Layer Options draw it in, as in [`Self::skipped`].
+        let bounds = {
+            let _mode = self.layer_mode(f).inside(c).map(LayerMode::enter);
+            self.frame_bounds_of(f, c)
+        };
         if f.patch_rejected() {
             return;
         }
