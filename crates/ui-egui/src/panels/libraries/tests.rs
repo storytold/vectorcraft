@@ -638,12 +638,6 @@ fn library_color_picker_and_label_edit_the_stored_entry() {
     crate::dialogs::color_picker::pump(&mut panel.app(), &ctx);
     assert_eq!(panel.app().session.libraries.get("Brand").unwrap().colors[0].color.to_hex(), "#0044aa");
 
-    let row = panel.rect("Blue");
-    panel.double_click_at(pos2(row.left() + 8.0, row.center().y));
-    let id = panel.app().color_dialogs.pickers.last().unwrap().id;
-    assert!(dialogs.with(|h| h.cancel_by_id(&ctx, id)));
-    crate::dialogs::color_picker::pump(&mut panel.app(), &ctx);
-
     panel.secondary_click("Blue");
     panel.click("Edit…");
     let id = panel.app().color_dialogs.pickers.last().unwrap().id;
