@@ -13334,11 +13334,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   single path, image, mesh or placed file (not type, blends, envelopes, repeats or symbol instances); off, it no longer does.
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
   `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. On, Ungroup takes apart
-  the selected plain groups and leaves each selected clip group whole and selected, in one undo step. When the
-  selection holds clip groups and no other group, the document and the undo history stay as they are (an `ids` param
-  still selects those objects first), and the reply's `warning` points to Object › Clipping Mask › Release, which
-  removes the mask. The Properties panel's Quick Actions then offer Ungroup only when a plain group is among the
-  selected objects Ungroup acts on. `includeClipGroups: true` takes clip groups apart whatever the preference is, and `false`
+  the selected plain groups and leaves each selected clip group, and each selected group that is the clipping path of
+  a clip group or a clipping layer, whole and selected, in one undo step. When the selection holds such groups and no
+  other group, the document and the undo history stay as they are (an `ids` param still selects those objects first), and
+  the reply's `warning` points to Object › Clipping Mask › Release on the clip group, which removes the mask. The
+  Properties panel's Quick Actions then offer Ungroup only when a plain group is among the selected objects Ungroup acts
+  on. `includeClipGroups: true` takes clip groups apart whatever the preference is, and `false`
   keeps them; a value that is not true or false is refused. The value used joins the command's journal entry; a saved
   step without `includeClipGroups` takes clip groups apart, as it did when it was recorded. An Ungroup step that
   `ui.action.insertMenuItem` inserts holds `includeClipGroups` as the preference sets it at insertion.

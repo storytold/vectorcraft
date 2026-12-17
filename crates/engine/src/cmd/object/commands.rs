@@ -158,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ungroup",
             ["Object"],
             Some("Cmd+Shift+G"),
-            "{ids?: [id…] (selected first; default: the selection), includeClipGroups?: bool (default: the opposite of the ungroupKeepsClippingMasks preference; false: clip groups stay whole and selected, and a selection with no other group changes nothing and returns a warning)}",
+            "{ids?: [id…] (selected first; default: the selection), includeClipGroups?: bool (default: the opposite of the ungroupKeepsClippingMasks preference; false: clip groups and groups used as clipping paths stay whole and selected, and a selection with no other group changes nothing and returns a warning)}",
             has_object_selection,
             ungroup
         ),

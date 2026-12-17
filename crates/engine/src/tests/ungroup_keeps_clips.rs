@@ -100,6 +100,38 @@ fn with_the_preference_on_a_mixed_selection_ungroups_only_the_plain_group_in_one
     assert!(exists(&s, plain) && exists(&s, clip), "one undo brings the plain group back");
 }
 
+/// A clip group whose clipping path is a group of two small rectangles; returns the clip group and the mask group.
+fn clip_group_with_a_group_mask(s: &mut Session) -> (NodeId, NodeId) {
+    let art = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 80})).unwrap());
+    let (a, b) = (rect(s, 110.0), rect(s, 200.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let mask = s.doc().unwrap().doc.parent_of(a).unwrap();
+    let g = id(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap());
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(g), 0)), "the group is the clipping path");
+    (g, mask)
+}
+
+#[test]
+fn with_the_preference_on_a_group_used_as_a_clipping_path_stays_whole() {
+    let mut s = session();
+    keep_clips(&mut s, true);
+    let (g, mask) = clip_group_with_a_group_mask(&mut s);
+    let before = history(&s).0;
+    let r = ungroup(&mut s, &[mask], json!({})).unwrap();
+    assert!(exists(&s, mask), "the mask group stays");
+    assert_eq!(s.doc().unwrap().doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(g), 0)), "it still clips the group");
+    assert_eq!(history(&s).0, before, "no undo step");
+    assert!(r["warning"].is_string(), "{r}");
+    assert!(!crate::cmd::selection_has_ungroup_target(&s), "Ungroup is not offered for it");
+
+    keep_clips(&mut s, false);
+    assert!(crate::cmd::selection_has_ungroup_target(&s), "with the preference off Ungroup is offered");
+    ungroup(&mut s, &[mask], json!({})).unwrap();
+    assert!(!exists(&s, mask), "with the preference off Ungroup takes the mask group apart as before");
+}
+
 #[test]
 fn include_clip_groups_overrides_the_preference() {
     let mut s = session();

@@ -173,17 +173,39 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     Ok(d.wrap(ids, |children| Node::group(gid, children))?)
 }
 
-/// The status message of an Ungroup that leaves every selected group whole because each is a clip group.
-const UNGROUP_KEEPS_CLIP_GROUPS: &str = "Ungroup leaves clipping masks whole: use Object › Clipping Mask › Release to remove a mask";
+/// The status message of an Ungroup that leaves every selected group whole because each is a clip group or a
+/// clipping path.
+const UNGROUP_KEEPS_CLIP_GROUPS: &str =
+    "Ungroup leaves clipping masks whole: select the clip group and use Object › Clipping Mask › Release to remove its mask";
+
+/// Is `id` a group that Ungroup leaves whole when it keeps clipping masks: a clip group, or a group that is
+/// the clipping path of the clip group or clipping layer that holds it?
+fn is_mask_group(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Group { .. })
+            && (n.clips() || d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips)))
+    })
+}
+
+/// Is `id` a group that Ungroup takes apart (`clips`: clip groups and groups used as clipping paths too)?
+fn ungroup_takes(d: &Document, id: NodeId, clips: bool) -> bool {
+    d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })) && (clips || !is_mask_group(d, id))
+}
+
+/// Whether Ungroup can take apart an outermost selected object, with General › Ungroup Keeps Clipping Masks
+/// as it is set.
+pub fn selection_has_ungroup_target(s: &Session) -> bool {
+    let clips = !s.prefs.ungroup_keeps_clipping_masks;
+    s.active().is_some_and(|st| selected_roots(s).is_ok_and(|ids| ids.into_iter().any(|id| ungroup_takes(&st.doc, id, clips))))
+}
 
 pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     let clips = ungroups_clip_groups(s, p)?;
     let ids = selected_roots(s)?;
-    let takes = |n: &Node| matches!(n.kind, NodeKind::Group { clip, .. } if clips || !clip);
     // With no group to take apart, the document, the selection and the undo history stay as they are.
     let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| d.node(*id).is_some_and(takes)) {
-        if ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { clip: true, .. }))) {
+    if !ids.iter().any(|id| ungroup_takes(d, *id, clips)) {
+        if ids.iter().any(|id| is_mask_group(d, *id)) {
             return Ok(json!({ "warning": UNGROUP_KEEPS_CLIP_GROUPS }));
         }
         return ok();
@@ -197,7 +219,7 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 new_sel.push(*id);
                 continue;
             };
-            if *clip && !clips {
+            if !clips && is_mask_group(d, *id) {
                 new_sel.push(*id);
                 continue;
             }

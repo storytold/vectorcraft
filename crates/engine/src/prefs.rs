@@ -123,7 +123,8 @@ pub struct Prefs {
     pub display_print_size: bool,
     pub double_click_to_isolate: bool,
     /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
-    /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups whole and selected;
+    /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
+    /// clipping paths, whole and selected;
     /// Object › Clipping Mask › Release still removes the mask.
     pub ungroup_keeps_clipping_masks: bool,
     pub transform_pattern_tiles: bool,

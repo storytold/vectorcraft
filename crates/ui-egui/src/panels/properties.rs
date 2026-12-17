@@ -387,14 +387,9 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
         )
     });
     // With Ungroup Keeps Clipping Masks on, Ungroup is offered only when a selected object it acts on is a group
-    // that is not a clip group.
-    let ungroups = has_group
-        && (!app.session.prefs.ungroup_keeps_clipping_masks
-            || app.session.active().is_some_and(|st| {
-                vectorcraft_engine::cmd::selected_root_ids(&app.session)
-                    .into_iter()
-                    .any(|id| st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Group { clip: false, .. })))
-            }));
+    // that is neither a clip group nor a clipping path.
+    let ungroups =
+        has_group && (!app.session.prefs.ungroup_keeps_clipping_masks || vectorcraft_engine::cmd::selection_has_ungroup_target(&app.session));
     let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
     // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
     // it, as the Properties panel overview lists them
