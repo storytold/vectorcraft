@@ -17,6 +17,10 @@ impl Letters {
 }
 
 pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    export_at(letters, family, pairs, format, vectorcraft_doc::metadata::output_time())
+}
+
+pub(crate) fn export_at(letters: &Letters, family: &str, pairs: &str, format: &str, timestamp: Option<i64>) -> Result<Vec<u8>, String> {
     letters.check_format(format)?;
     let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
@@ -25,11 +29,11 @@ pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str)
         }
     }
     match format {
-        "ttf" => compile(letters, family, pairs),
-        "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
-        "woff" => woff(&compile(letters, family, pairs)?, letters.plan.metadata.version_parts()?),
+        "ttf" => compile(letters, family, pairs, timestamp),
+        "woff2" => crate::font_design::compile_woff2(letters, family, pairs, timestamp),
+        "woff" => woff(&compile(letters, family, pairs, timestamp)?, letters.plan.metadata.version_parts()?),
         "otf" if letters.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
-        "otf" => crate::font_design::compile_otf(letters, family, pairs),
+        "otf" => crate::font_design::compile_otf(letters, family, pairs, timestamp),
         "svg" | "ufoz" => {
             crate::font_design::validate_settings(letters, family, pairs)?;
             source(letters, family, pairs, format)
