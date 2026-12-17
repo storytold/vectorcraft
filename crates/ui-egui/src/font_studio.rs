@@ -284,7 +284,7 @@ impl Studio {
         self.error.clear();
         self.suggestion = None;
         // The size notice describes the last specimen, so each export clears it.
-        if matches!(action, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png" | "csv" | "pdf") {
+        if matches!(action, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png" | "csv" | "pdf" | "ttc" | "otc") {
             self.specimen_sizes = None;
         }
         if action == "import" {
@@ -2837,21 +2837,17 @@ mod tests {
     /// actions that write no file keep it.
     #[test]
     fn another_export_clears_the_specimen_size_notice() -> Result<(), String> {
-        let mut app = app_with_artboards(&[]);
-        let state = app.session.active_mut().ok_or("Missing document")?;
-        let doc = std::sync::Arc::make_mut(&mut state.doc);
-        let shape = shapes::rectangle(Rect::new(20., 50., 230., 200.));
-        let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
-        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        family_drawing(&mut app, "bold")?;
+        let mut studio = family_drawing(&mut app, "regular")?;
         let picker = crate::tests::picks::scripted(&mut app);
-        let mut studio = Studio { family: "Proof".into(), ..Default::default() };
         for action in ["", "spacing", "validate"] {
             studio.specimen_sizes = Some(vec![72., 36.]);
             studio.perform_action(&mut app, action);
             assert!(studio.error.is_empty(), "{action}: {}", studio.error);
             assert!(studio.specimen_sizes.is_some(), "{action:?} keeps the size notice");
         }
-        for (index, action) in ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png", "csv", "pdf"].into_iter().enumerate() {
+        for (index, action) in ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png", "csv", "pdf", "ttc", "otc"].into_iter().enumerate() {
             studio.specimen_sizes = Some(vec![72., 36.]);
             studio.perform_action(&mut app, action);
             assert!(studio.error.is_empty(), "{action}: {}", studio.error);

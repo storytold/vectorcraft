@@ -818,3 +818,21 @@ fn export_font_specimen_reports_the_axis_comparison_size() -> Result<(), String>
     }
     Ok(())
 }
+
+/// The specimen refuses to replace the drawing's own file and the file a saved drawing was read from.
+#[test]
+fn export_font_specimen_refuses_both_files_of_an_open_drawing() -> Result<(), String> {
+    let mut session = crate::Session::new();
+    session.add_document(Document::new(600., 1000.), None);
+    let folder = std::env::temp_dir().join("vectorcraft-font-specimen-save-as");
+    let saved = folder.join("saved.pdf").to_string_lossy().into_owned();
+    let source = folder.join("source.pdf").to_string_lossy().into_owned();
+    let state = session.active_mut().ok_or("missing drawing")?;
+    state.path = Some(saved.clone());
+    state.links_from = Some(source.clone());
+    for path in [saved, source] {
+        let error = session.execute(COMMAND, &json!({"family":"Proof","path":path})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("Choose a specimen destination other than an open drawing."), "{path}: {error}");
+    }
+    Ok(())
+}

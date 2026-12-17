@@ -548,9 +548,14 @@ fn play_steps(
                     return;
                 }
                 assigned = s.active().and_then(|st| {
-                    let current = st.path.as_deref().or(st.links_from.as_deref());
-                    let sources: Vec<&Path> = current.into_iter().chain(input.as_deref()).map(Path::new).collect();
-                    rewrite_paths(run, &st.doc, stem, output_extension(default_ext), step, written, &sources)
+                    let sources = s
+                        .documents()
+                        .iter()
+                        .flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()])
+                        .flatten()
+                        .chain(input.as_deref())
+                        .map(Path::new);
+                    rewrite_paths(run, &st.doc, stem, output_extension(default_ext), step, written, sources)
                 });
             }
             Step::Completed(result) => {
@@ -1042,16 +1047,12 @@ fn written_names(assigned: &Path, result: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The file name, in lower case, of `source`, the open document's file, when `step` is a font or
-/// specimen export and `source` is in `folder`: those exports refuse to write over an open drawing.
+/// The lowercase file name of `source` when it is in `folder`. Font and specimen exports protect
+/// each open drawing's own file and the file it was read from.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_font_source(step: &Value, source: Option<&Path>, folder: &str) -> Option<String> {
-    if !matches!(step["command"].as_str(), Some("document.exportFont" | crate::font_specimen::COMMAND)) {
-        return None;
-    }
+fn open_font_source(source: &Path, folder: &str) -> Option<String> {
     let resolve_folder = |path: &Path| std::fs::canonicalize(path).ok().or_else(|| normalized_absolute_path(path));
     let folder = resolve_folder(Path::new(folder))?;
-    let source = source?;
     let parent = source.parent()?;
     let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
     let parent = resolve_folder(parent)?;
@@ -1059,17 +1060,17 @@ fn open_font_source(step: &Value, source: Option<&Path>, folder: &str) -> Option
 }
 
 /// Number a redirected export against current artboard names, reserved saves, prior writes, and existing files.
-/// A font or specimen export also skips the names of `sources` (the open document's file and the
-/// file the steps play on) that are in the destination folder.
+/// A font or specimen export also skips the names of `sources` in the destination folder: each open drawing's own file,
+/// the file each drawing was read from, and the original batch input file.
 #[cfg(not(target_arch = "wasm32"))]
-fn rewrite_paths(
+fn rewrite_paths<'a>(
     run: &Run<'_>,
     doc: &vectorcraft_doc::Document,
     stem: &str,
     ext: &str,
     step: &mut Value,
     written: &HashSet<String>,
-    sources: &[&Path],
+    sources: impl Iterator<Item = &'a Path>,
 ) -> Option<PathBuf> {
     let folder = run.dest_folder?;
     let mut output = redirected_output(run, step, doc, ext)?;
@@ -1078,7 +1079,11 @@ fn rewrite_paths(
         let reserved: Vec<_> = destination_output(run, ext).into_iter().chain(saves).collect();
         let parts = if output.artboards || reserved.iter().any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
         let reserved: HashSet<_> = reserved.iter().flat_map(|output| output.file_names(stem, &parts)).collect();
-        let open: Vec<String> = sources.iter().filter_map(|&source| open_font_source(step, Some(source), folder)).collect();
+        let open: Vec<_> = if matches!(step["command"].as_str(), Some("document.exportFont" | crate::font_specimen::COMMAND)) {
+            sources.filter_map(|source| open_font_source(source, folder)).collect()
+        } else {
+            Vec::new()
+        };
         let _ = output.number_export(stem, &parts, Some(folder), |name| {
             reserved.contains(name) || written.contains(name) || open.iter().any(|open| open == name)
         });
@@ -1294,6 +1299,60 @@ mod tests {
         assert_eq!(result["failed"], 0, "{result}");
         assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dir.join("A-2.svg"))), "{result}");
         assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    /// A drawing with a file of its own still holds the name of the file it was read from, which the
+    /// font exports refuse as a destination, also when that file is no longer on disk.
+    #[test]
+    fn batch_numbers_font_exports_past_the_file_a_saved_drawing_was_read_from() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-font-read-from");
+        let other = vectorcraft_testkit::TempDir::new("batch-font-read-from-saved");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let state = s.active_mut().unwrap();
+        state.path = Some(other.join("Saved.vectorcraft").to_string_lossy().into_owned());
+        state.links_from = Some(dest.join("Alpha.svg").to_string_lossy().into_owned());
+
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [{"command": "document.exportFont", "params": {"format": "svg", "family": "Proof", "sequence": "A"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dest.join("Alpha-2.svg"))), "{result}");
+    }
+
+    #[test]
+    fn batch_numbers_font_exports_past_another_open_drawings_file() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-font-other-drawing");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        s.active_mut().unwrap().path = Some(dest.join("Alpha.svg").to_string_lossy().into_owned());
+        assert!(s.set_active(0));
+
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [{"command": "document.exportFont", "params": {"format": "svg", "family": "Proof", "sequence": "A"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dest.join("Alpha-2.svg"))), "{result}");
+        assert!(dest.join("Alpha-2.svg").is_file());
     }
 
     /// A Save As step that moves the document elsewhere does not free its input file's name.

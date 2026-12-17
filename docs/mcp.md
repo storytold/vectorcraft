@@ -13139,8 +13139,8 @@ or the Folder destination and names that redirected steps wrote earlier in the b
 step that keeps its recorded path, such as `document.exportPdf`, reserves no name, so a later redirected export that
 writes to the same file replaces it. For numbered
 names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
-skips the names of the original input file and the document's current file (its file after the latest Save As, or the
-file it was imported from) when those files are in the destination folder. Batch estimates output names
+skips the names of the original input file and both files of every open drawing (its own file and the file it was read
+from) when those files are in the destination folder. Batch estimates output names
 up front when choosing stems for later sources and data sets, and moves a later source file or data set whose stem
 would write a name already written in the batch to the next free `-2`, `-3` suffix. An empty data
 set name under Data Set Name falls back to the document stem plus its three-digit ordinal. Batch writes `/`, `\`,
