@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn a_copy_from_another_process_has_no_source_document() {
         let clip = copy();
-        let back = Clipboard::from_private(&clip.private_from(!super::process_tag())).unwrap();
+        let back = Clipboard::from_private(&clip.private_from(!super::super::process_tag())).unwrap();
         assert_eq!(back, Clipboard { source_doc: None, ..clip });
     }
 
