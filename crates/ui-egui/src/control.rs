@@ -29,6 +29,9 @@
 //!   (`artboard`: its 0-based index, default the first; PNG with the pixels of a PNG export on
 //!   white; `traceViews: true` draws Image Trace objects in their View, as the canvas does; without
 //!   a path, or with `data: true`, as `pngBase64`)
+//! - `ui.cursors.export {dir}`: write `{dir}/sheet.svg` (every cursor variation as a named
+//!   frame over its hotspot) and `{dir}/manifest.toml` (each frame's `cursors.toml` context and
+//!   resolved look) for editing in a design app
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
@@ -1529,6 +1532,22 @@ fn collect_library_params(v: &Value, ids: &mut std::collections::BTreeSet<String
     }
 }
 
+/// `ui.cursors.export`: check both output paths before the sheet is built (the writer checks
+/// again), then write `sheet.svg` and `manifest.toml` into `dir`.
+fn cursor_export(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> Reply {
+    let Some(dir) = p.get("dir").and_then(Value::as_str) else { return err("missing `dir`") };
+    for name in ["sheet.svg", "manifest.toml"] {
+        let path = std::path::Path::new(dir).join(name).to_string_lossy().into_owned();
+        if let Err(e) = vectorcraft_engine::file_access::check_write(&path) {
+            return err(e);
+        }
+    }
+    match app.services.write.as_mut() {
+        Some(w) => wrap(crate::cursors::export::export(ctx, dir, w)),
+        None => err("no writer"),
+    }
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
@@ -1595,6 +1614,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             Some(r) => wrap(r),
             None => err(format!("unknown method `{method}`")),
         },
+        "ui.cursors.export" => cursor_export(app, ctx, p),
         "ui.set" => set_ui(app, p),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now.
