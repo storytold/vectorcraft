@@ -253,9 +253,9 @@ effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setPara
 question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add New):
 `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
 confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. With several objects selected, the list is
-the backmost object's, or the first selected object's when `aligned` is given or `item` is omitted and a row is active,
+the backmost object's, or the first selected object's when `aligned` is true or `item` is omitted and a row is active,
 and the applied effect's dialog edits the effect found and its match in each other object, as `effect.setParams` with
-`aligned: true` does, and not another effect at the same place in their lists. Warp Options, unless `aligned` is given
+`aligned: true` does, and not another effect at the same place in their lists. Warp Options, unless `aligned` is true
 or `item` is omitted and a row is active, keeps the index instead and names only the objects that have a Warp there, of
 whatever style: Warps of different styles are edited together, and an object with another effect there is left out.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders

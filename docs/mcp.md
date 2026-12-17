@@ -8704,9 +8704,10 @@ identical object effect list or within a shared fill or stroke. Copies and moves
 Effect dialogs use the targeted object, group, or layer shown in Appearance. When `item` is omitted, the
 standard effect dialog keeps the active fill or stroke row from the opening. For another object, the dialog uses the equal row
 or falls back to the same row index. This captured edit uses `effect.setParams` with named targets, `aligned: true`,
-and `itemFallback: true`. An effect the dialog found itself (no `index`) is edited the same way in the objects' own
-effects and in a row named by `item` (without `itemFallback` when the caller gave `aligned: true`). Warp Options,
-unless `aligned` is given or `item` is omitted and a row is active, sends the index without `aligned` and names only
+and `itemFallback: true`. An effect the dialog found itself (no `index`) is edited with named targets and
+`aligned: true` too. Only a row named by `item` adds `itemFallback: true`, and only when the caller did not give
+`aligned: true`; the objects' own effects (`item` null) never take it. Warp Options, unless `aligned` is true or `item`
+is omitted and a row is active, sends the index without `aligned` and names only
 the targets that have a Warp there, so that Warps of different styles are edited together. For captured rows, the
 matching effect can also be the effect with the same ID
 at the original index if that position fits between exact matches. With `aligned: true`, `effect.lightingPreset`
