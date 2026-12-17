@@ -746,6 +746,30 @@ fn art_moved_off_the_canvas_is_carried_by_every_selection_tool() {
     }
 }
 
+/// When a pass moves the selection on the canvas and then off it, the carry records the revision the source has
+/// once the move on the canvas is applied. Panes compare against that revision.
+#[test]
+fn art_carried_in_the_pass_of_a_move_on_the_canvas_keeps_the_source_revision() {
+    let (mut app, ctx) = app_with_canvas();
+    let a = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", json!({"x": 200, "y": 50, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.select_tool("selection");
+    frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let start = view.to_screen(Point::new(100.0, 100.0));
+    frame(&mut app, &ctx, vec![Event::PointerMoved(start), button(start, true)]);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(start + egui::vec2(40.0, 0.0))]);
+    assert!(app.session.tool_moves_selection(), "the move is live");
+    let before = app.session.active().unwrap().revision;
+    frame(&mut app, &ctx, vec![Event::PointerMoved(start + egui::vec2(60.0, 10.0)), Event::PointerMoved(Pos2::new(500.0, 2.0))]);
+    frame(&mut app, &ctx, vec![]);
+    let st = app.session.active().unwrap();
+    assert!(st.revision > before, "the move on the canvas is applied");
+    let carried = craft::ui::runtime::drag::active::<CarriedArt>(&ctx).expect("the art is carried");
+    assert_eq!((carried.document, carried.revision), (st.uid, st.revision), "the carry has the source's revision");
+}
+
 /// A move of anchors stays a reshape: no art is handed to the panels.
 #[test]
 fn an_anchor_dragged_off_the_canvas_is_not_carried() {

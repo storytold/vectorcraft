@@ -1100,6 +1100,43 @@ fn first_subject_is_the_node_the_document_holds() {
 }
 
 #[test]
+fn deleting_the_displayed_fill_targets_the_selected_group_when_its_child_was_selected_first() {
+    let mut app = app_with_a_selected_rectangle();
+    let child = node(&app).id;
+    let group = NodeId(app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap());
+    app.run("appearance.addStroke", json!({"id": group.0})).unwrap();
+    app.run("appearance.addFill", json!({"id": group.0})).unwrap();
+    app.run("appearance.setItem", json!({"id": group.0, "index": 0, "color": "#008800", "weight": 7})).unwrap();
+    app.run("appearance.setItem", json!({"id": group.0, "index": 1, "color": "#aa0000"})).unwrap();
+    app.run("appearance.setItem", json!({"id": child.0, "index": 0, "color": "#aa0000"})).unwrap();
+    app.run("select.set", json!({"ids": [child.0]})).unwrap();
+    app.run("select.add", json!({"ids": [group.0]})).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.selection.subjects(), &[child, group]);
+    let child_appearance = st.doc.node(child).unwrap().appearance.clone();
+
+    let mut panel = Panel::new(app, show);
+    panel.click("Fill");
+    panel.click("Delete Selected Item");
+
+    let app = panel.app();
+    let st = app.session.active().unwrap();
+    let remaining: Vec<_> = st.doc.node(group).unwrap().appearance.items.iter().map(|item| item.is_fill()).collect();
+    assert_eq!(remaining, vec![false], "deleting the displayed Fill must leave only the group's Stroke");
+    assert_eq!(st.doc.node(child).unwrap().appearance, child_appearance);
+    assert!(panel.shows("Contents"), "the selected group's stack includes its Contents row");
+    drop(app);
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.app().run("appearance.setItem", json!({"id": group.0, "index": 1, "opacity": 35})).unwrap();
+    panel.frame();
+    panel.click("Fill");
+    let app = panel.app();
+    assert_eq!(app.session.appearance_item(), Some(1));
+    assert_eq!(app.session.proxy_opacity(false), Some(0.35), "the Fill opacity reads the group's active row");
+}
+
+#[test]
 fn the_displayed_compound_contents_row_targets_its_members() {
     let mut app = app_with_a_selected_rectangle();
     let first = node(&app).id.0;
@@ -1598,7 +1635,7 @@ fn type_path_review_thumbnail_refuses_character_appearance_drag() {
 }
 
 #[test]
-fn review_aligned_eye_requires_the_displayed_anchor_to_be_editable() {
+fn aligned_eye_edits_the_displayed_group_without_changing_its_selected_child() {
     let mut app = app_with_a_selected_rectangle();
     let child = node(&app).id.0;
     let sibling = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
@@ -1614,13 +1651,18 @@ fn review_aligned_eye_requires_the_displayed_anchor_to_be_editable() {
         rows.toggle_enabled(fill, &EYE)
     };
     app.run("select.set", json!({"ids": [child, group]})).unwrap();
-    assert!(app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).is_err());
-    assert!(!eye_enabled(&app));
+    let child_appearance = app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance.clone();
+    assert_eq!(node(&app).id.0, group.as_u64().unwrap(), "the displayed stack belongs to the effective group");
+    assert!(eye_enabled(&app));
     assert!(node(&app).appearance.items[0].visible());
+    app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).unwrap();
+    assert!(!node(&app).appearance.items[0].visible());
+    assert_eq!(app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance, child_appearance);
     app.run("select.set", json!({"ids": [group, child]})).unwrap();
     assert!(eye_enabled(&app));
-    toggle_eye(&mut app, RowKey::Item(0), false);
-    assert!(!node(&app).appearance.items[0].visible());
+    toggle_eye(&mut app, RowKey::Item(0), true);
+    assert!(node(&app).appearance.items[0].visible());
+    assert_eq!(app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance, child_appearance);
 }
 
 #[test]

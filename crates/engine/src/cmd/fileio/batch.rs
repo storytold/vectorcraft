@@ -373,6 +373,13 @@ fn run_steps(
                 None => return Err(step_error(&e.to_string())),
             },
         };
+        // Capture requested steps before restored-selection prefixes are inserted or unchanged
+        // SVG edits are omitted. Nested shape trails have a different depth and keep their notes.
+        if let Some(kept) = &mut s.batch_input_notes
+            && kept.depth == s.depth
+        {
+            super::action_batch::keep_step_note(kept, c.get("params"), &noted)?;
+        }
         hook(Step::Completed(&v));
         if keep_paints {
             // The enclosing batch inherits after its last step, so use the restored source.

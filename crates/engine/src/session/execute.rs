@@ -344,6 +344,7 @@ impl Session {
         // be recorded twice and replay differently).
         if self.depth == 0 {
             self.journal_note.clear();
+            self.batch_input_notes = None;
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;

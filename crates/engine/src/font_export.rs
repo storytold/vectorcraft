@@ -1311,7 +1311,7 @@ fn map_artboards(
         .transpose()?;
     let format = MetricOutline::for_use(use_for, features.true_type_bearings != Some(false));
     let families = if let OutlineUse::MetricDefaults(character) = use_for {
-        let masters = if matches!(format, MetricOutline::TrueType) { features.metric_masters()?.remove(&character) } else { None };
+        let masters = if matches!(format, MetricOutline::TrueType) { features.character_masters(character)? } else { None };
         boards.retain(|(ch, _, _)| *ch == character || masters.as_ref().is_some_and(|masters| masters.contains(ch)));
         masters.into_iter().map(|masters| std::iter::once(character).chain(masters).collect()).collect()
     } else {
@@ -1720,7 +1720,8 @@ fn collect_outlines(
     if margin > 500 {
         return Err("Use an integer margin from 0 to 500.".into());
     }
-    features.check_composed_metrics()?;
+    let only = if let OutlineUse::MetricDefaults(character) = use_for { Some(character) } else { None };
+    features.check_composed_metrics(only)?;
     let doc = &*doc.without_edit_modes();
     let ArtboardMapping { mut letters, boards, sampled, mut families } = map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
@@ -3612,6 +3613,77 @@ mod tests {
                 let expected = if auto_space && ch == 'V' { 360 } else { 600 };
                 assert_eq!(face.glyph_hor_advance(glyph), Some(expected), "auto spacing {auto_space}, {ch}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_suggestions_check_weight_master_rules_as_export_does() -> crate::Result<()> {
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block.clone()), ('B', block.clone()), ('C', block.clone()), ('V', block)])?, None);
+        let metrics = json!({"A":{"advance":600,"leftBearing":30}});
+        let saved = json!({"weightMasters":"A=B","intermediateMasters":{"650":"A=C"},"glyphMetrics":metrics});
+        session.execute("document.setFontSettings", &json!({"family":"Masters","features":saved}))?;
+        let stored = |session: &crate::Session| session.doc().map(|state| (state.revision, state.doc.unknown.get(KEY).cloned()));
+        let before = stored(&session)?;
+        let command = "document.suggestKerning";
+        for features in [saved.clone(), json!({"weightMasters":"A=B","glyphMetrics":metrics})] {
+            let result = session.execute(command, &json!({"sample":"AV","features":features}))?;
+            assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "{result}");
+        }
+        for (masters, intermediates) in [
+            ("AB=B", json!({})),
+            ("A=BC", json!({})),
+            ("A=B, A=C", json!({})),
+            ("A=A", json!({})),
+            ("A=B", json!({"650":"C=B"})),
+            ("A=B", json!({"650":"A=C, A=B"})),
+            ("A=B", json!({"650":"A=A"})),
+            ("A=B", json!({"650":"AC=B"})),
+        ] {
+            let features = json!({"weightMasters":masters,"intermediateMasters":intermediates,"glyphMetrics":metrics});
+            for auto_space in [false, true] {
+                let params = json!({"sample":"AV","autoSpace":auto_space,"features":features});
+                assert!(session.execute(command, &params).is_err(), "{masters} {intermediates} with auto spacing {auto_space}");
+            }
+            assert!(session.execute("document.exportFont", &json!({"family":"Masters","format":"ttf","features":features})).is_err());
+            assert_eq!(stored(&session)?, before, "{masters} {intermediates} leaves the saved settings");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metric_defaults_check_only_the_weight_rules_of_their_character() -> Result<(), String> {
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let doc = metric_artboards([('A', block.clone()), ('B', block.clone()), ('C', block.clone()), ('D', block)]).map_err(|e| e.to_string())?;
+        let default_bearing = |masters: &str, intermediates: &str| -> Result<i16, String> {
+            let mut features = Features { weight_masters: masters.into(), ..Default::default() };
+            if !intermediates.is_empty() {
+                features.intermediate_masters.insert(650, intermediates.into());
+            }
+            let letters = collect_for_metric_defaults(&doc, "", 800, false, 50, &features, 'A')?;
+            features.default_bearing(&letters, 'A')
+        };
+        let expected = default_bearing("", "")?;
+        assert_eq!(default_bearing("B=C, B=D, C=C", "D=A")?, expected, "rules for other characters are left to export");
+        let composed = Features {
+            weight_masters: "B=C, B=D".into(),
+            components: "E=C".into(),
+            glyph_metrics: BTreeMap::from([('B', GlyphMetrics { advance: 600, left_bearing: 30 })]),
+            ..Default::default()
+        };
+        let letters = collect_for_metric_defaults(&doc, "", 800, false, 50, &composed, 'A')?;
+        assert_eq!(composed.default_bearing(&letters, 'A')?, expected, "another glyph's metrics and components leave its rules to export");
+        let positions = |count: u16| Features {
+            weight_masters: "A=B, D=C".into(),
+            intermediate_masters: (0..count).map(|step| (401 + step, "A=C".to_owned())).chain([(890, "D=B".to_owned())]).collect(),
+            ..Default::default()
+        };
+        assert!(collect_for_metric_defaults(&doc, "", 800, false, 50, &positions(8), 'A').is_ok(), "other glyphs' positions are left to export");
+        assert!(collect_for_metric_defaults(&doc, "", 800, false, 50, &positions(9), 'A').is_err(), "nine positions for one glyph");
+        for (masters, intermediates) in [("A=B, A=C", ""), ("A=A", ""), ("A=BC", ""), ("B=C", "A=D"), ("A=B", "A=C, A=D"), ("A=B", "A=A")] {
+            assert!(default_bearing(masters, intermediates).is_err(), "{masters} {intermediates}");
         }
         Ok(())
     }

@@ -95,6 +95,8 @@ impl Renderer {
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
             threads: default_threads(),
             geom: PtrMap::default(),
+            outline_plain: PtrMap::default(),
+            outline_sources: PtrMap::default(),
             flat_layer_bounds: None,
             kept: PtrMap::default(),
             symbols: vec![],
@@ -525,6 +527,8 @@ impl Renderer {
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path).
         self.geom.retain(|_, e| g - e.stamp <= 3);
+        self.outline_plain.retain(|_, e| g - e.2 <= 3);
+        self.outline_sources.retain(|_, e| g - e.2 <= 3);
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
         let geom = &self.geom;
         self.kept.retain(|_, e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
@@ -1004,7 +1008,16 @@ impl Renderer {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
-        let b = brush_fx::cull_bounds(&doc.symbol_boxes(), n)?;
+        // Measured in the mode it is drawn in ([`Self::layer_mode`]): in Outline view, without effects.
+        let b = {
+            let mode = crate::placed_document::LayerMode {
+                options: opts.dim_templates && !opts.skip_templates,
+                outline: opts.outline,
+                images: self.host_outline_images.unwrap_or(doc.setup.outline_images),
+            };
+            let _mode = mode.enter();
+            brush_fx::cull_bounds(&doc.symbol_boxes(), n)?
+        };
         let w = size.clamp(1, MAX_CONTEXT_SIDE) as u16;
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.
         let s = (w as f64 - 2.0).max(1.0) / b.width().max(b.height()).max(1e-6);
