@@ -328,8 +328,9 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>) -> Result<Value> {
     let run = Run { steps: &steps, ..*run };
     let mut processed = Vec::new();
     let mut failed = 0usize;
-    for (name, stem) in names.iter().zip(&stems) {
-        match process_one_dataset(s, &run, &places, name, stem) {
+    let keys = capture_keys(&names);
+    for ((name, stem), key) in names.iter().zip(&stems).zip(&keys) {
+        match process_one_dataset(s, &run, &places, key, name, stem) {
             Ok(row) => processed.push(row),
             Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
@@ -522,11 +523,40 @@ fn process_one_file(
     Ok(json!({"path": path, "result": batch}))
 }
 
+/// The key under which each data set's resolved values are kept, in the order of `names`: the first
+/// data set with a name is keyed by its name, and each later one with that name by `<name>#2`,
+/// `<name>#3`… skipping any key that is a data set's name, so every pass replays its own values.
 #[cfg(not(target_arch = "wasm32"))]
-fn process_one_dataset(s: &mut Session, run: &Run<'_>, places: &[usize], name: &str, stem: &str) -> Result<Value> {
+fn capture_keys(names: &[String]) -> Vec<String> {
+    let all: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut used = std::collections::HashSet::new();
+    // The next suffix to try for each name, so each candidate key is made once.
+    let mut next: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    names
+        .iter()
+        .map(|name| {
+            if used.insert(name.clone()) {
+                return name.clone();
+            }
+            let n = next.entry(name.as_str()).or_insert(2);
+            loop {
+                let key = format!("{name}#{n}");
+                *n += 1;
+                if !all.contains(key.as_str()) && used.insert(key.clone()) {
+                    return key;
+                }
+            }
+        })
+        .collect()
+}
+
+/// Plays the steps on the data set named `name`, keeping its resolved values under `key`
+/// ([`capture_keys`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn process_one_dataset(s: &mut Session, run: &Run<'_>, places: &[usize], key: &str, name: &str, stem: &str) -> Result<Value> {
     s.execute("dataset.select", &json!({"name": name}))?;
     let rewritten = rewrite_paths(run.steps, run.override_save, run.override_export, run.dest_folder, stem, "vectorcraft");
-    let batch = play_steps(s, run, places, rewritten, name)?;
+    let batch = play_steps(s, run, places, rewritten, key)?;
     // Data sets share one open document: write each row out but leave it open for the next.
     finish_destination(s, run, stem, "vectorcraft", "", false)?;
     Ok(json!({"dataset": name, "result": batch}))
@@ -1696,6 +1726,47 @@ mod tests {
         assert_eq!(result["count"], 2);
         assert_eq!(result["failed"], 0);
         assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "the first data set uses eased ends and the second uses plain ends");
+    }
+
+    #[test]
+    fn capture_keys_keep_unique_names_and_skip_keys_that_name_a_data_set() {
+        let names: Vec<String> = ["A", "B", "A", "A#2", "A"].iter().map(|n| n.to_string()).collect();
+        assert_eq!(capture_keys(&names), ["A", "B", "A#3", "A#2", "A#4"]);
+    }
+
+    #[test]
+    fn action_batch_replay_keeps_each_pass_of_data_sets_with_one_name_apart() {
+        let mut s = with_data_sets(&["Same", "Other"]);
+        // `dataset.new` refuses a name in use, but a document read from a file can hold two.
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).variables.datasets[1].name = "Same".to_string();
+        s.prefs.ease_arc_ends = true;
+        let before = s.docs.clone();
+        let active = s.active;
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "commands": [
+                        {"command": "shape.arc", "params": {"x1": 10, "y1": 10, "x2": 15, "y2": 70, "slope": 50}},
+                        {"command": "prefs.set", "params": {"key": "easeArcEnds", "value": false}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["failed"], 0);
+        let entry = s.journal.iter().rev().find(|(id, _)| id == "action.batch").unwrap().1.clone();
+        let keys: Vec<&String> = entry[RESOLVED_STEPS].as_object().map(|rows| rows.keys().collect()).unwrap_or_default();
+        assert_eq!(keys, ["Same", "Same#2"], "each pass keeps its own values: {entry}");
+        let mut replay = Session::new();
+        replay.docs = before;
+        replay.active = active;
+        replay.prefs.ease_arc_ends = false;
+        let result = replay.replay("action.batch", &entry).unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["failed"], 0);
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "the first pass uses eased ends and the second uses plain ends");
     }
 
     #[test]
