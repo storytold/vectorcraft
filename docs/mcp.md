@@ -276,8 +276,15 @@ Saved component rules are checked against the new names without building
 outlines, and weight master anchors are compared under the spacing mode
 the drawing keeps after the assignment. A glyph with a component recipe
 takes its first component's advance, so its fitted advance is not checked
-or listed in `uncheckedGlyphs`. Artwork whose center lies on overlapping
-artboards is an error for every glyph the assignment checks. A change to
+or listed in `uncheckedGlyphs`. With fitted spacing, artwork whose center
+lies on overlapping artboards is an error for every glyph whose fitted
+advance the assignment checks. With fixed spacing, the assignment does not
+read artwork, and Create Font reports overlapping artboards at export.
+Saved ligature carets must lie inside the advance of each ligature glyph
+under the spacing mode the drawing keeps: the artboard advance with fixed
+spacing, or the custom advance where one is saved. With fitted spacing and
+no custom advance, the assignment checks carets against the largest fitted
+advance, and **Validate TTF** checks them against the measured advance. A change to
 the mapping first applies text that is still being typed, so the checks
 read the typed artwork.
 Use **Validate TTF** to check the resulting outlines and fitted advances.

@@ -73,6 +73,9 @@ pub(crate) struct Studio {
     assign_use_names: bool,
     #[serde(skip)]
     assigned_artboards: Option<(u64, usize, String)>,
+    /// Whether the next frame announces the assignment result, also when the notice already shows the same text.
+    #[serde(skip)]
+    assigned_announce: bool,
     #[serde(skip)]
     coverage_page: usize,
     #[serde(skip)]
@@ -1113,7 +1116,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                         message = format!("{message}\n{} {unchecked}", tr("Check the fitted advances for unfinished glyphs after drawing."));
                         tone = Tone::Neutral;
                     }
-                    Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                    // As with the character set notice, each assignment is announced once by the pass that shows it.
+                    if s.assigned_announce && !craft::ui::runtime::measure::active(ui.ctx()) {
+                        s.assigned_announce = false;
+                        announce(ui.ctx(), message.clone(), Politeness::Polite);
+                    }
+                    Notice::new(tone, message).layout(NoticeLayout::Inline).show(ui);
                 }
             });
             let sample_label = ui.label(tr("Sample"));
@@ -1442,12 +1450,14 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if assign {
         s.error.clear();
         s.assigned_artboards = None;
+        s.assigned_announce = false;
         let params = serde_json::json!({"indices": picked, "characters": s.assign_characters, "useArtboardNames": s.assign_use_names, "autoSpace": s.auto_space});
         match app.run("document.assignFontGlyphs", params) {
             Ok(result) => {
                 let unchecked = result["uncheckedGlyphs"].as_str().unwrap_or_default().to_owned();
                 s.assigned_artboards =
                     result["renamed"].as_array().zip(app.session.active()).map(|(items, state)| (state.revision, items.len(), unchecked));
+                s.assigned_announce = s.assigned_artboards.is_some();
                 if result["changed"] == true {
                     s.suggestion = None;
                 }
@@ -2225,6 +2235,37 @@ mod tests {
         assert_eq!(names(&panel), ["U+0058", "U+0059"]);
         panel.app().run("edit.undo", serde_json::json!({}))?;
         assert_eq!(names(&panel), ["A", "Reference 1"]);
+        Ok(())
+    }
+
+    /// An assignment whose result has the same text as the notice already shown is announced again.
+    #[test]
+    fn every_glyph_assignment_is_announced() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        app.run("type.createFont", serde_json::json!({}))?;
+        app.select_tool("artboard");
+        app.session.set_tool_option("selected", &serde_json::json!([1, 0]));
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Assign glyph artboards");
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.assign_characters = "XY".into();
+        }
+        panel.frame();
+        panel.take_said();
+        panel.click("Assign characters");
+        panel.frame();
+        assert_eq!(panel.take_said(), ["Glyph artboards renamed 2"]);
+        assert!(!panel.is_live("Glyph artboards renamed 2"), "the notice is not a second live region");
+        panel.click("Assign characters");
+        panel.frame();
+        assert_eq!(panel.take_said(), ["Glyph artboards renamed 0"]);
+        panel.click("Assign characters");
+        panel.frame();
+        assert!(panel.shows("Glyph artboards renamed 0"), "the notice keeps its text");
+        assert_eq!(panel.take_said(), ["Glyph artboards renamed 0"], "the repeated assignment is announced");
         Ok(())
     }
 

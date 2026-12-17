@@ -229,10 +229,16 @@ pub(crate) fn assign_glyphs(session: &mut crate::Session, p: &Value) -> crate::R
     }
     if let Some(settings) = &settings {
         // The same draft checks as `document.setFontSettings`, on the renamed artboards. Advances were checked above.
-        let ArtboardMapping { mut letters, .. } =
+        let ArtboardMapping { mut letters, boards, .. } =
             map_artboards(&proposed, "", settings.baseline, true, OutlineUse::Output("ttf"), &settings.features).map_err(|error| bad(CMD, error))?;
         let saved_mode = if switch_spacing { auto_space } else { settings.auto_space };
         settings.features.validate_draft(&mut letters, saved_mode).map_err(|error| bad(CMD, error))?;
+        // Carets are checked against each fixed glyph's artboard advance, as `document.setFontSettings` checks them.
+        // The drafted letters keep their placeholder advances, so the width checks below stay limited to changed glyphs.
+        let artboard_advances: BTreeMap<char, u16> = boards.iter().map(|&(ch, r, _)| (ch, rounded_advance(r.width(), r.height()) as u16)).collect();
+        let custom = |ch: char| settings.features.glyph_metrics.contains_key(&ch);
+        let fixed_advance = |ch: char| if custom(ch) { letters[&ch].1 } else { artboard_advances.get(&ch).copied().unwrap_or(letters[&ch].1) };
+        validate_draft_carets(&letters, &settings.features, saved_mode, fixed_advance).map_err(|error| bad(CMD, error))?;
         crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|error| bad(CMD, error))?;
     }
     if changed {
@@ -1283,17 +1289,7 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     )
     .map_err(|e| bad(CMD, e))?;
     settings.features.validate_draft(&mut letters, settings.auto_space).map_err(|e| bad(CMD, e))?;
-    let attaches = |ch| letters.plan.anchors.attaches(ch);
-    let first_source = crate::font_components::first_sources_until(&settings.features.components, attaches).map_err(|e| bad(CMD, e))?;
-    let fitted = |ch: char| settings.auto_space && !settings.features.glyph_metrics.contains_key(&ch);
-    let advance = |ch: char| {
-        let source = first_source(ch);
-        if attaches(source) {
-            return 0;
-        }
-        if fitted(source) { crate::font_spacing::MAX_AUTO_ADVANCE } else { letters[&source].1 }
-    };
-    crate::font_opentype::validate_ligature_caret_bounds(&letters, advance).map_err(|e| bad(CMD, e))?;
+    validate_draft_carets(&letters, &settings.features, settings.auto_space, |ch| letters[&ch].1).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
         return Ok(json!({"changed":false}));
@@ -1304,6 +1300,22 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
         Ok(())
     })?;
     Ok(json!({"changed":true}))
+}
+
+/// Checks ligature carets of drafted `letters` against `fixed_advance` of each glyph that is not fitted.
+/// Fitted glyphs without custom metrics use the largest fitted advance.
+fn validate_draft_carets(letters: &Letters, features: &Features, auto_space: bool, fixed_advance: impl Fn(char) -> u16) -> Result<(), String> {
+    let attaches = |ch| letters.plan.anchors.attaches(ch);
+    let first_source = crate::font_components::first_sources_until(&features.components, attaches)?;
+    let fitted = |ch: char| auto_space && !features.glyph_metrics.contains_key(&ch);
+    let advance = |ch: char| {
+        let source = first_source(ch);
+        if attaches(source) {
+            return 0;
+        }
+        if fitted(source) { crate::font_spacing::MAX_AUTO_ADVANCE } else { fixed_advance(source) }
+    };
+    crate::font_opentype::validate_ligature_caret_bounds(letters, advance)
 }
 
 pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
@@ -6206,6 +6218,50 @@ mod tests {
         settings["autoSpace"] = json!(true);
         let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
         assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn assignment_checks_carets_against_fixed_advances_before_saving_fixed_spacing() -> crate::Result<()> {
+        let mut session = ligature_caret_draft();
+        session.edit("Add spare artboard", |doc, _| {
+            let mut spare = doc.artboards[0].clone();
+            spare.id = 4;
+            spare.name = "Spare".into();
+            spare.rect = Rect::new(1950., 0., 2550., 1000.);
+            doc.artboards.push(spare);
+            Ok(())
+        })?;
+        let settings = json!({"family":"Draft","autoSpace":true,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=600"}});
+        session.execute("document.setFontSettings", &settings)?;
+        let command = "document.assignFontGlyphs";
+        let error = session.execute(command, &json!({"indices": [3], "characters": "B", "autoSpace": false})).unwrap_err().to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+        assert_eq!(session.doc()?.doc.unknown[KEY]["autoSpace"], true);
+        assert_eq!(session.doc()?.doc.artboards[3].name, "Spare");
+        assert_eq!(session.execute(command, &json!({"indices": [3], "characters": "B", "autoSpace": true}))?["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn assignment_caret_check_keeps_width_checks_on_changed_glyphs() -> crate::Result<()> {
+        let mut session = ligature_caret_draft();
+        session.edit("Add spare artboard", |doc, _| {
+            let mut spare = doc.artboards[0].clone();
+            spare.id = 4;
+            spare.name = "Spare".into();
+            spare.rect = Rect::new(1950., 0., 2550., 1000.);
+            doc.artboards.push(spare);
+            Ok(())
+        })?;
+        session.execute("document.setFontSettings", &json!({"family":"Draft","features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=300"}}))?;
+        session.edit("Widen unrelated glyph artboard", |doc, _| {
+            doc.artboards[1].rect.x1 = doc.artboards[1].rect.x0 + 20_000.;
+            Ok(())
+        })?;
+        // The unchanged f artboard is out of range; only the renamed artboard's advance is checked.
+        let result = session.execute("document.assignFontGlyphs", &json!({"indices": [3], "characters": "B"}))?;
+        assert_eq!(result["renamed"], json!([3]));
         Ok(())
     }
 

@@ -7,3 +7,4 @@ With fixed spacing, the assignment checks advances when artboard names or mapped
 Glyphs with custom metrics keep their saved advances.
 A changed assignment can save fitted or fixed spacing with the glyph mapping in one undo step, after checking every mapped advance under the new mode.
 The result lists unfinished glyphs whose fitted advances the assignment could not check.
+The assignment rejects a mapping that would leave a saved ligature caret outside its glyph's advance.
