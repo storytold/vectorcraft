@@ -371,6 +371,11 @@ pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<cha
 /// Maps each glyph to the glyph whose placement moves its outline and anchors: the first component, followed through
 /// nested recipes. Glyphs without a recipe map to themselves.
 pub(crate) fn first_sources(components: &str) -> Result<impl Fn(char) -> char, String> {
+    first_sources_until(components, |_| false)
+}
+
+/// Follows up to eight first-component links, stopping at the first glyph that satisfies `stop`.
+pub(crate) fn first_sources_until(components: &str, stop: impl Fn(char) -> bool) -> Result<impl Fn(char) -> char, String> {
     let mut origins = BTreeMap::new();
     for (target, recipe) in rules(components)? {
         let first = recipe.split('+').next().unwrap_or_default();
@@ -380,6 +385,9 @@ pub(crate) fn first_sources(components: &str) -> Result<impl Fn(char) -> char, S
     }
     Ok(move |mut ch| {
         for _ in 0..8 {
+            if stop(ch) {
+                break;
+            }
             let Some(&first) = origins.get(&ch) else { break };
             ch = first;
         }

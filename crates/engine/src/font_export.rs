@@ -897,9 +897,16 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     )
     .map_err(|e| bad(CMD, e))?;
     settings.features.validate_draft(&mut letters, settings.auto_space).map_err(|e| bad(CMD, e))?;
-    // Auto-spaced glyphs without custom metrics get their advances at export, up to the fitting limit.
+    let attaches = |ch| letters.plan.anchors.attaches(ch);
+    let first_source = crate::font_components::first_sources_until(&settings.features.components, attaches).map_err(|e| bad(CMD, e))?;
     let fitted = |ch: char| settings.auto_space && !settings.features.glyph_metrics.contains_key(&ch);
-    let advance = |ch: char| if fitted(ch) { crate::font_spacing::MAX_AUTO_ADVANCE } else { letters[&ch].1 };
+    let advance = |ch: char| {
+        let source = first_source(ch);
+        if attaches(source) {
+            return 0;
+        }
+        if fitted(source) { crate::font_spacing::MAX_AUTO_ADVANCE } else { letters[&source].1 }
+    };
     crate::font_opentype::validate_ligature_caret_bounds(&letters, advance).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
@@ -4581,6 +4588,60 @@ mod tests {
         settings["features"]["ligatureCarets"] = json!("ﬁ=99");
         let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
         assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn draft_checks_composed_ligature_carets_against_the_first_source() -> crate::Result<()> {
+        let mut doc =
+            component_artboards(&[('f', Some(Rect::new(0., 0., 400., 600.))), ('i', Some(Rect::new(0., 0., 40., 400.))), ('F', None), ('ﬁ', None)])?;
+        doc.artboards[3].rect.x1 = doc.artboards[3].rect.x0 + 300.;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut settings = json!({
+            "family": "Draft",
+            "autoSpace": false,
+            "features": {"ligatures": "fi=ﬁ", "ligatureCarets": "ﬁ=450", "components": "ﬁ=F+i@450:0,F=f"}
+        });
+        let saved = session.execute("document.setFontSettings", &settings).expect("The caret fits the 600-unit source advance");
+        assert_eq!(saved["changed"], true);
+
+        settings["autoSpace"] = json!(true);
+        assert_eq!(session.execute("document.setFontSettings", &settings)?["changed"], true);
+        settings["features"]["glyphMetrics"] = json!({"f": {"advance": 500, "leftBearing": 0}});
+        assert_eq!(session.execute("document.setFontSettings", &settings)?["changed"], true);
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=501");
+        let error = session.execute("document.setFontSettings", &settings).expect_err("The caret exceeds the 500-unit custom advance").to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn draft_rejects_ligature_carets_when_a_nested_first_component_attaches() -> crate::Result<()> {
+        let doc = component_artboards(&[
+            ('f', Some(Rect::new(0., 0., 400., 600.))),
+            ('i', Some(Rect::new(0., 0., 40., 400.))),
+            ('\u{300}', None),
+            ('\u{301}', None),
+        ])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let settings = json!({
+            "family": "Draft",
+            "features": {
+                "ligatures": "fi=\u{300}",
+                "ligatureCarets": "\u{300}=150",
+                "components": "\u{300}=\u{301},\u{301}=f",
+                "baseAnchors": "f=top:220:700",
+                "markAnchors": "\u{301}=top:30:0",
+            }
+        });
+        let error = session
+            .execute("document.setFontSettings", &settings)
+            .expect_err("A positive caret exceeds the zero advance inherited from the attached mark")
+            .to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\n\u{300}"), "{error}");
         Ok(())
     }
 
