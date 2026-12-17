@@ -47,6 +47,22 @@ pub(super) mod needs {
     pub const ARROWHEAD_TIP: &str = "vectorcraft_arrowhead_tip";
     pub const LIVE_OBJECT: &str = "vectorcraft_live_object";
     pub const TEXT: &str = "vectorcraft_text";
+    pub const VERTICAL_TEXT: &str = "vectorcraft_vertical_text";
+    pub const CHAR_ROTATION: &str = "vectorcraft_char_rotation";
+    pub const EAST_ASIAN_TYPE: &str = "vectorcraft_east_asian_type";
+    pub const MIDDLE_EASTERN_TYPE: &str = "vectorcraft_middle_eastern_type";
+    pub const RUBY: &str = "vectorcraft_ruby";
+    pub const TEXT_LAYOUT: &str = "vectorcraft_text_layout";
+    pub const LISTS: &str = "vectorcraft_lists";
+    pub const INLINE_ART: &str = "vectorcraft_inline_art";
+    pub const GLYPH_ALTERNATE: &str = "vectorcraft_glyph_alternate";
+    pub const FONT_HEIGHT: &str = "vectorcraft_font_height";
+    pub const FILE_FONTS: &str = "vectorcraft_file_fonts";
+    pub const CHAR_STROKE_STYLE: &str = "vectorcraft_char_stroke_style";
+    pub const AREA_TYPE_OPTIONS: &str = "vectorcraft_area_type_options";
+    pub const PATH_TYPE_OPTIONS: &str = "vectorcraft_path_type_options";
+    pub const TEXT_WRAP: &str = "vectorcraft_text_wrap";
+    pub const TYPE_PATH_PAINT: &str = "vectorcraft_type_path_paint";
     pub const IMAGE_PIXELS: &str = "vectorcraft_image_pixels";
 }
 
@@ -59,7 +75,7 @@ pub(super) enum Mode {
 }
 
 pub(super) struct Writer<'a> {
-    clip: &'a Clipboard,
+    pub(super) clip: &'a Clipboard,
     /// The objects' resources (swatches, symbols, patterns, images, brushes) as a document.
     pub(super) doc: Document,
     pub(super) payload: Payload,
@@ -129,8 +145,15 @@ impl<'a> Writer<'a> {
         node.locked = n.locked;
         node.opacity = f64::from(n.opacity);
         node.blend = blend(n.blend);
-        if let (NodeKind::Image(img), CoKind::Image(_)) = (&n.kind, &node.kind) {
-            node.transform = Some(img.xf);
+        match (&n.kind, &node.kind) {
+            (NodeKind::Image(img), CoKind::Image(_)) => node.transform = Some(img.xf),
+            (NodeKind::Text(t), CoKind::Text(text)) => {
+                node.transform = Some(t.xf);
+                if let Some(story) = self.payload.stories.get_mut(text.story.0 as usize) {
+                    story.frames.push(node.id);
+                }
+            }
+            _ => {}
         }
         if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             own.push(needs::OPACITY_MASK);
@@ -142,6 +165,13 @@ impl<'a> Writer<'a> {
         own.dedup();
         match mode {
             Mode::Core => lost.extend(own),
+            // Every text node carries its look for readers without editable text.
+            Mode::Full if matches!(node.kind, CoKind::Text(_)) => {
+                node.fallback = text::fallback(self, n, &own);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
             Mode::Full if !own.is_empty() => {
                 // A node without a fallback can't list requirements: it keeps what the core holds.
                 if let Some(fallback) = self.fallback(n) {
@@ -452,7 +482,7 @@ impl<'a> Writer<'a> {
 
     /// The fallback of `n`, drawn without its own opacity, blending and visibility, which the
     /// node keeps: the objects Object › Expand makes of it when the core carries them, else a PNG.
-    fn fallback(&mut self, n: &Node) -> Option<Fallback> {
+    pub(super) fn fallback(&mut self, n: &Node) -> Option<Fallback> {
         let mut plain = n.clone();
         plain.opacity = 1.0;
         plain.blend = BlendMode::Normal;

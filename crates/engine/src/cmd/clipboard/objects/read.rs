@@ -1,5 +1,6 @@
 //! Paste: a decoded craft-objects payload as a [`Clipboard`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
@@ -9,7 +10,7 @@ use craft_objects::model::{
 use craft_objects::{Decoded, Payload, Report};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::appearance::{ArrowAlign, Arrowhead, Dash, FillLayer, LineCap, LineJoin, StrokeAlign, StrokeLayer};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, TextObject};
 
 use super::super::Clipboard;
 use super::text;
@@ -18,10 +19,11 @@ use super::write::ARROWHEAD_WIDTHS;
 pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
     let Decoded { mut payload, report } = decoded;
     let roots = std::mem::take(&mut payload.nodes);
-    let mut r = Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0 };
+    let mut r = Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0, texts: HashMap::new() };
     r.doc.swatches = Default::default();
     r.doc.images = Default::default();
     r.swatches();
+    text::prepare(&mut r, &roots);
     let nodes: Vec<Arc<Node>> = roots.into_iter().filter_map(|n| r.node(n)).map(Arc::new).collect();
     let mut layer = Node::layer(r.id(), "Pasted", vectorcraft_doc::LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
@@ -35,16 +37,18 @@ pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
 }
 
 pub(super) struct Reader {
-    /// Receives the swatches and images the nodes use.
-    doc: Document,
+    /// Receives the swatches, images and text styles the nodes use.
+    pub(super) doc: Document,
     /// The payload's tables (its nodes are taken out).
     pub(super) payload: Payload,
     pub(super) report: Report,
     next_id: u64,
+    /// The type each text node pastes as, in its own space ([`text::prepare`]).
+    pub(super) texts: HashMap<co::NodeId, TextObject>,
 }
 
 impl Reader {
-    fn id(&mut self) -> NodeId {
+    pub(super) fn id(&mut self) -> NodeId {
         self.next_id += 1;
         NodeId(self.next_id)
     }

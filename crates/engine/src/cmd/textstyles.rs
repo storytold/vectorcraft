@@ -300,7 +300,7 @@ fn attr_names<T: DeserializeOwned>() -> Vec<&'static str> {
 }
 
 /// `base` with `attrs` written over it (unknown or ill-typed attributes are an error).
-fn with_attrs<T: Serialize + DeserializeOwned>(base: &T, attrs: &Map<String, Value>, cmd: &str) -> Result<T> {
+pub(crate) fn with_attrs<T: Serialize + DeserializeOwned>(base: &T, attrs: &Map<String, Value>, cmd: &str) -> Result<T> {
     let mut m = to_attrs(base);
     if let Some(full) = to_map(base) {
         m.insert("style_name".into(), full.get("style_name").cloned().unwrap_or(Value::Null));

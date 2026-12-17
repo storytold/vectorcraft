@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
-use craft_objects::model::{Anchor, Feature, SubPath};
-use craft_objects::{Decoded, Limits, Report, bundle, fixtures};
+use craft_objects::model::{
+    Anchor, CharAttrs, Fallback, Feature, Font, FontId, Frame, Generator, Node as CoNode, NodeId as CoId, NodeKind as CoKind, Paragraph, Run, Story,
+    StoryId, SubPath, Text,
+};
+use craft_objects::{Decoded, Limits, Payload, Report, bundle, fixtures};
 use serde_json::json;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::appearance::{Arrowhead, Dash, FillLayer, StrokeLayer};
-use vectorcraft_doc::{Appearance, AppearanceItem, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind};
+use vectorcraft_doc::text::{AreaOptions, FirstBaseline, Justify, VerticalAlign};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, ParaStyle, TextKind, TextObject, TextRun,
+};
 
 use super::super::Clipboard;
 use super::{from_objects, to_objects};
@@ -224,7 +230,134 @@ fn the_sample_payload_pastes() {
     assert_eq!(clip.images.len(), 1);
     assert_eq!(clip.source_artboard, Some(Rect::new(0.0, 0.0, 612.0, 792.0)));
     let dropped = report.dropped();
-    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Text, Feature::Profile] {
+    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile] {
         assert!(dropped.contains(&f), "{f:?} not in {dropped:?}");
     }
+    // Its point, threaded and on-path text pastes as type.
+    assert!(!dropped.contains(&Feature::Text), "{dropped:?}");
+    let mut texts = vec![];
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind {
+                texts.push(t.plain_text());
+            }
+        });
+    }
+    assert_eq!(texts.len(), 4, "{texts:?}");
+    assert!(texts.contains(&"Point text".to_string()) && texts.contains(&"Along a curve".to_string()), "{texts:?}");
+}
+
+fn styled(size: f64, color: Color) -> CharStyle {
+    CharStyle { size, fill: Paint::solid(color), ..CharStyle::default() }
+}
+
+fn text_node(id: u64, t: TextObject) -> Node {
+    Node::new(NodeId(id), NodeKind::Text(Box::new(t)))
+}
+
+fn text_of(n: &Node) -> &TextObject {
+    let NodeKind::Text(t) = &n.kind else { panic!("{:?}", n.kind) };
+    t
+}
+
+fn assert_xf(a: Affine, b: Affine) {
+    assert!(a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() < 1e-9), "{a:?} != {b:?}");
+}
+
+/// Point, area and on-path type come back as type: text, runs, character and paragraph attributes,
+/// frames and placement, and each carries its outlines for apps without editable text.
+#[test]
+fn type_round_trips_through_craft_objects() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let mut point = TextObject::point(Point::new(200.0, 100.0), "", CharStyle::default());
+    point.runs = vec![TextRun::new("Hel", styled(24.0, red)), TextRun::new("lo\nWorld", styled(12.0, blue))];
+    let para = |justify| ParaStyle { justify, space_after: 6.0, ..ParaStyle::default() };
+    point.set_paragraph_styles(vec![para(Justify::Center), para(Justify::Right)]);
+
+    let mut area = TextObject::point(Point::ZERO, "In an area", styled(10.0, blue));
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 80.0)) };
+    area.xf = Affine::new([2.0, 0.0, 0.0, 2.0, 300.0, 300.0]);
+    area.area = AreaOptions {
+        columns: 2,
+        gutter: 10.0,
+        inset: 4.0,
+        vertical_align: VerticalAlign::Center,
+        first_baseline: FirstBaseline::CapHeight,
+        ..AreaOptions::default()
+    };
+
+    let mut along = TextObject::point(Point::ZERO, "Along", styled(9.0, red));
+    along.kind = TextKind::OnPath { path: line((0.0, 0.0), (200.0, 0.0)), start: 0.1, end: Some(0.9) };
+    along.xf = Affine::translate((150.0, 500.0));
+
+    let clip = Clipboard {
+        nodes: vec![text_node(1, point), text_node(2, area), text_node(3, along)],
+        source_artboard: Some(ARTBOARD),
+        ..Clipboard::default()
+    };
+    let payload = to_objects(&clip);
+    for n in &payload.nodes {
+        assert!(matches!(&n.fallback, Some(Fallback::Nodes(nodes)) if !nodes.is_empty()), "{:?}", n.fallback);
+        assert!(n.requires.is_empty(), "{:?}", n.requires);
+    }
+    let (back, report) = round_trip(&clip);
+    assert!(report.is_empty(), "{:?}", report.dropped());
+    assert_eq!(back.nodes.len(), 3);
+    let page = Affine::translate(-ARTBOARD.origin().to_vec2());
+    for (was, now) in clip.nodes.iter().zip(&back.nodes) {
+        assert_xf(text_of(now).xf, page * text_of(was).xf);
+    }
+
+    let p = text_of(&back.nodes[0]);
+    assert_eq!(p.kind, TextKind::Point);
+    let runs: Vec<_> = p.runs.iter().map(|r| (r.text.as_str(), r.style.size, r.style.fill.clone())).collect();
+    assert_eq!(runs, [("Hel", 24.0, Paint::solid(red)), ("lo\nWorld", 12.0, Paint::solid(blue))]);
+    assert_eq!(p.runs[0].style.font_family, CharStyle::default().font_family);
+    let paras: Vec<_> = p.paragraph_styles().iter().map(|s| (s.justify, s.space_after)).collect();
+    assert_eq!(paras, [(Justify::Center, 6.0), (Justify::Right, 6.0)]);
+
+    let a = text_of(&back.nodes[1]);
+    let TextKind::Area { frame } = &a.kind else { panic!("{:?}", a.kind) };
+    assert_eq!(frame.bounds(), Some(Rect::new(0.0, 0.0, 150.0, 80.0)));
+    assert_eq!((a.area.columns, a.area.gutter, a.area.inset), (2, 10.0, 4.0));
+    assert_eq!((a.area.vertical_align, a.area.first_baseline), (VerticalAlign::Center, FirstBaseline::CapHeight));
+    assert_eq!((a.plain_text(), a.runs[0].style.size), ("In an area".to_string(), 10.0));
+
+    let o = text_of(&back.nodes[2]);
+    let TextKind::OnPath { path, start, end } = &o.kind else { panic!("{:?}", o.kind) };
+    assert_eq!(path.bounds(), Some(Rect::new(0.0, 0.0, 200.0, 0.0)));
+    assert!((start - 0.1).abs() < 1e-9 && end.is_some_and(|e| (e - 0.9).abs() < 1e-9), "{start} {end:?}");
+    assert_eq!(o.plain_text(), "Along");
+}
+
+/// A story threaded through two area frames pastes as two frames, each holding its share of the
+/// story in thread order, and the report says the thread was not kept.
+#[test]
+fn a_threaded_story_is_shared_out_among_its_frames() {
+    let text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+    payload.stories = vec![Story {
+        text: text.into(),
+        paragraphs: vec![Paragraph::default()],
+        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
+        frames: vec![CoId(1), CoId(2)],
+    }];
+    let frame = |id, x: f64| {
+        let path = SubPath::from_geom(&shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)));
+        let mut n = CoNode::new(CoId(id), CoKind::Text(Text::new(StoryId(0), Frame::Area { path })));
+        n.transform = Some(Affine::translate((x, 0.0)));
+        n
+    };
+    // The tree holds the frames in another order than the thread.
+    payload.nodes = vec![frame(2, 200.0), frame(1, 0.0)];
+    let bytes = bundle::encode(&payload).unwrap();
+    let (back, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    assert!(report.dropped().contains(&Feature::ThreadedText), "{:?}", report.dropped());
+    let (second, first) = (text_of(&back.nodes[0]), text_of(&back.nodes[1]));
+    assert_xf(first.xf, Affine::IDENTITY);
+    let (a, b) = (first.plain_text(), second.plain_text());
+    assert!(a.starts_with("one") && !b.is_empty(), "{a:?} | {b:?}");
+    assert_eq!(a + &b, text);
 }
