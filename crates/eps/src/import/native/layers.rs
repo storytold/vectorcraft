@@ -39,7 +39,8 @@ pub(in super::super) fn layered(
         let read = illustrator
             .then(|| one_layer(ps))
             .flatten()
-            .and_then(|p| build(&p, Some(&visible.document), program_page, false, trust, 1.0, names).ok());
+            .and_then(|p| build(&p, Some(&visible.document), program_page, false, trust, 1.0, names).ok())
+            .map(generated_page_layer);
         return Ok(match read {
             Some((document, warnings)) => with_page_notes(document, warnings, &visible),
             None => visible,
@@ -1041,7 +1042,17 @@ pub(in super::super) fn program_alone(
         return Some(build(ps, None, page, false, false, 1.0, names));
     }
     let program = illustrator.then(|| one_layer(ps)).flatten()?;
-    Some(build(&program, None, page, false, false, 1.0, names))
+    Some(build(&program, None, page, false, false, 1.0, names).map(generated_page_layer))
+}
+
+/// Mark only the outer layer inserted by `one_layer`, leaving authored children alone.
+fn generated_page_layer((mut doc, warnings): (Document, Vec<String>)) -> (Document, Vec<String>) {
+    if let Some(layer) = doc.layers.first_mut()
+        && layer.name.as_deref() == Some("Layer 1")
+    {
+        Arc::make_mut(layer).extras_mut().eps_page_layer = Some(1);
+    }
+    (doc, warnings)
 }
 
 /// `ps` with its art (from its `%%EndSetup` to its `%%PageTrailer`, else its `%%Trailer`, else its

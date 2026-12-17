@@ -1624,6 +1624,7 @@ fn placed_preview(tiff: &[u8]) -> image::RgbaImage {
     let ps = eps("0 0 1 setrgbcolor 10 10 80 80 rectfill frobnicate");
     let r = import(&crate::dos_eps(&ps, tiff).unwrap()).unwrap();
     assert!(r.preview);
+    assert_eq!(r.document.layers[0].extras().eps_page_layer, Some(1));
     let o = objects(&r.document);
     let NodeKind::Image(im) = &o[0].kind else { panic!("{:?}", o[0].kind) };
     let png = craft_image_codecs::decode(&r.document.images[&im.key].bytes).unwrap();
