@@ -741,6 +741,7 @@ impl Session {
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
+            select_width_edited_paths: self.prefs.select_width_edited_paths,
             selection_tolerance: self.prefs.selection_tolerance,
             marquee_mode: match self.prefs.marquee_selection.as_str() {
                 "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
@@ -2225,43 +2226,16 @@ impl Session {
         self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.field_preview && !it.tool && !it.tool_joined)
     }
 
-    /// Mark any pending `select_on_commit` on the open (or held) interaction as armed by a preview.
-    fn arm_select_on_commit(&mut self) {
-        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
-            if let Some((_, armed)) = &mut it.select_on_commit {
-                *armed = true;
-            }
-        } else if let Some(h) = &mut self.held_interaction
-            && let Some((_, armed)) = &mut h.interaction.select_on_commit
-        {
-            *armed = true;
-        }
-    }
-
-    /// Select `id` when it exists and neither `id` nor an ancestor is already selected.
-    pub(crate) fn select_if_unselected(&mut self, id: NodeId) -> Result<()> {
-        if self.active().is_some_and(|st| st.doc.node(id).is_some() && !st.selection.contains_object(&st.doc, id)) {
-            self.execute("select.set", &serde_json::json!({ "ids": [id.0] }))?;
-        }
-        Ok(())
-    }
-
-    fn doc_edited(&self, before: Option<(u64, std::sync::Arc<vectorcraft_doc::Document>)>) -> bool {
-        before.is_some_and(|(uid, doc)| self.active().is_some_and(|st| st.uid == uid && !std::sync::Arc::ptr_eq(&doc, &st.doc)))
-    }
-
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
     /// in place of the one kept before it, and the kept preview is applied before any other action.
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
-        let mut doc_changed = false;
         for a in acts {
             if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held)) {
                 self.run_preview(&cmd, &p, &mut ui);
             }
             match a {
                 Action::Begin(label) => {
-                    doc_changed = false;
                     // Typing edits the text on show: a panel field's preview is kept first as its own undo step.
                     if label == "Typing" && self.field_preview_open() {
                         self.commit_interaction()?;
@@ -2281,8 +2255,6 @@ impl Session {
                     }
                 }
                 Action::Preview(cmd, p) => {
-                    doc_changed = false;
-                    self.arm_select_on_commit();
                     // Performance › Real-time Drawing and Editing (#394): off, remember the latest
                     // params and apply them once on Commit instead of every move. A ruler guide
                     // being dragged still shows: the guide is all there is to see (#4646). So does a
@@ -2333,7 +2305,7 @@ impl Session {
                     self.liquify_stroke = None;
                     let mut drawn = None;
                     if let Some((cmd, p)) = self.interaction_preview_for_commit() {
-                        match self.preview_preserving_select(&cmd, &p) {
+                        match self.preview(&cmd, &p) {
                             Ok(v) => {
                                 drawn = v.get("id").and_then(Value::as_u64).map(NodeId);
                                 if let Some(w) = v.get("warning").and_then(Value::as_str)
@@ -2345,30 +2317,23 @@ impl Session {
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
                                 self.cancel_interaction()?;
-                                doc_changed = false;
                                 continue;
                             }
                         }
                     }
-                    doc_changed = false;
                     self.commit_interaction()?;
                     if let Some(id) = drawn {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
                     }
                 }
                 Action::Cancel => {
-                    doc_changed = false;
                     self.liquify_stroke = None;
                     self.cancel_interaction()?
                 }
                 // The place cursor's file, placed by the frontend that asked for it.
-                Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => {
-                    doc_changed = false;
-                    ui.push(UiRequest::Place(p));
-                }
+                Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => ui.push(UiRequest::Place(p)),
                 // The place cursor's file, read within the roots of whoever loaded the cursor.
                 Action::Exec(cmd, mut p) if cmd == "file.place" => {
-                    let before = self.active().map(|st| (st.uid, std::sync::Arc::clone(&st.doc)));
                     crate::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
                     if let Some(params) = p.as_object_mut() {
                         for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
@@ -2377,7 +2342,6 @@ impl Session {
                     }
                     let roots = self.place_queue_roots.clone();
                     let result = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?;
-                    doc_changed = self.doc_edited(before);
                     let mut warnings: Vec<_> = result.get("warning").and_then(Value::as_str).into_iter().collect();
                     for warning in result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                         if !warnings.contains(&warning) {
@@ -2389,7 +2353,6 @@ impl Session {
                     }
                 }
                 Action::Exec(cmd, mut p) => {
-                    let before = self.active().map(|st| (st.uid, std::sync::Arc::clone(&st.doc)));
                     // A click that draws (the Flare tool's, a shape the Shaper recognizes) leaves the
                     // selection as it was while Select Newly Drawn Objects is off.
                     if !self.prefs.select_newly_drawn_objects {
@@ -2398,7 +2361,6 @@ impl Session {
                     // A command's warning (Crop Image's when the image couldn't be decoded) goes to the
                     // status bar too.
                     let result = self.execute(&cmd, &p)?;
-                    doc_changed = self.doc_edited(before);
                     if let Some(w) = result.get("warning").and_then(Value::as_str) {
                         ui.push(UiRequest::Status(w.to_string()));
                     }
@@ -2417,16 +2379,6 @@ impl Session {
                     self.restore_tool_selection(uid, selection)?;
                 }
                 Action::ClearStatus(msg) => ui.push(UiRequest::ClearStatus(msg)),
-                Action::SelectOnCommit(id) => {
-                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
-                        it.select_on_commit = Some((id, false));
-                    }
-                }
-                Action::SelectIfEdited(id) => {
-                    if std::mem::take(&mut doc_changed) {
-                        self.select_if_unselected(id)?;
-                    }
-                }
                 Action::Notify(what) => {
                     let view = self.last_view;
                     self.with_tool_cx(view, |t, cx| t.notify(cx, &what));
@@ -2460,7 +2412,7 @@ impl Session {
     /// is logged and leaves the interaction open.
     fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) {
         self.clear_deferred_overlay_cache();
-        match self.preview_preserving_select(cmd, p) {
+        match self.preview(cmd, p) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str)
                     && !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))
@@ -2526,7 +2478,7 @@ impl Session {
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
         let preview_count = self.preview_count;
-        let (overlays, transform_box) = if self.preview_preserving_select(cmd, p).is_ok() {
+        let (overlays, transform_box) = if self.preview(cmd, p).is_ok() {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
                 .active()

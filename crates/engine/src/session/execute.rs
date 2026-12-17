@@ -469,7 +469,11 @@ impl Session {
                 // Commands run directly in a panel's preview change its shown document. Keep them
                 // with the preview for replay; replacing or canceling the preview discards them too.
                 // An unapplied tool preview is replaced by the direct edit, not journaled as art.
-                it.discard_queued_preview();
+                if it.preview_queued {
+                    it.preview = None;
+                    it.preview_warn_on_snap = false;
+                    it.preview_queued = false;
+                }
                 // Cancellation must preserve the baseline defaults even when the restored selection
                 // would otherwise replace them through appearance inheritance.
                 it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &p);

@@ -96,6 +96,7 @@ fn cancel(app: &VectorcraftApp) {
 fn double_click_opens_it_and_ok_sets_the_widths() {
     for shift in [false, true] {
         let (mut app, id) = app();
+        app.run("select.none", json!({})).unwrap();
         let before = app.session.doc().unwrap().doc.clone();
         let undo = app.session.doc().unwrap().history.undo.len();
         let view = app.view_info();
@@ -112,7 +113,7 @@ fn double_click_opens_it_and_ok_sets_the_widths() {
         set(&app, "side2", json!(2));
         ok(&mut app).unwrap();
         assert!(!is_open(&app));
-        assert_eq!(app.session.doc().unwrap().selection.objects, vec![NodeId(id)], "confirming edit on unselected path selects it");
+        assert!(app.session.doc().unwrap().selection.is_empty(), "default preference keeps unselected path unselected");
         let ends = if shift { (1.5, 0.5) } else { (1.0, 1.0) };
         assert_eq!(points(&app, id), vec![(0.0, ends.0, ends.1), (0.5, 1.2, 0.4), (1.0, ends.0, ends.1)]);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
@@ -130,8 +131,9 @@ fn double_click_opens_it_and_ok_sets_the_widths() {
             assert_eq!(st.doc, edited);
             assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo + 1, 0));
 
-            // Deselect, open via double-click, and confirm with no change or cancel: selection stays empty;
-            // Delete on an existing point modifies the path and selects it.
+            // With `selectWidthEditedPaths` on, confirming a change or deleting an existing point
+            // selects the unselected path in the same undo step; unchanged OK and Cancel do not.
+            app.run("prefs.set", json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
             app.run("select.none", json!({})).unwrap();
             crate::canvas::dispatch(&mut app, &ev, view);
             ok(&mut app).unwrap();
@@ -141,8 +143,16 @@ fn double_click_opens_it_and_ok_sets_the_widths() {
             cancel(&app);
             assert!(app.session.doc().unwrap().selection.is_empty(), "Cancel keeps path unselected");
             crate::canvas::dispatch(&mut app, &ev, view);
+            set(&app, "side1", json!(10));
+            ok(&mut app).unwrap();
+            assert_eq!(app.session.doc().unwrap().selection.objects, vec![NodeId(id)], "changed OK selects path");
+            app.run("edit.undo", json!({})).unwrap();
+            assert!(app.session.doc().unwrap().selection.is_empty(), "undo restores prior selection");
+            crate::canvas::dispatch(&mut app, &ev, view);
             delete(&mut app).unwrap();
             assert_eq!(app.session.doc().unwrap().selection.objects, vec![NodeId(id)], "Delete change selects path");
+            app.run("edit.undo", json!({})).unwrap();
+            assert!(app.session.doc().unwrap().selection.is_empty(), "undo of Delete restores prior selection");
         }
     }
 }

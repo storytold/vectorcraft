@@ -1038,7 +1038,7 @@ fn answer(app: &mut VectorcraftApp, form: &Form, pressed: Pressed, select_on_cha
         same_document(app, form.doc)?;
         return Err("no such width point".into());
     }
-    let (command, params) = match &form.target {
+    let (command, mut params) = match &form.target {
         Target::Several { open, points, .. } => {
             same_document(app, form.doc)?;
             opened_profile(app, id, open)?;
@@ -1084,16 +1084,10 @@ fn answer(app: &mut VectorcraftApp, form: &Form, pressed: Pressed, select_on_cha
             }
         }
     };
-    let before = select_on_change.then(|| app.session.active().map(|s| s.doc.clone())).flatten();
-    app.run(command, params).map(|_| ())?;
-    if let Some(before) = before
-        && let Some(active) = app.session.active()
-        && !Arc::ptr_eq(&before, &active.doc)
-        && !active.selection.contains_object(&active.doc, NodeId(id))
-    {
-        let _ = app.run("select.set", json!({"ids": [id]}));
+    if select_on_change && app.session.prefs.select_width_edited_paths {
+        params["select"] = json!(true);
     }
-    Ok(())
+    app.run(command, params).map(|_| ())
 }
 
 /// Gives the open dialog the stroke unit it shows the side widths in, which the preferences can change

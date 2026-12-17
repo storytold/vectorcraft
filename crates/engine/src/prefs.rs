@@ -173,6 +173,10 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
+    /// dialog modifies its variable-width stroke (off by default); off, the selection from before
+    /// stays.
+    pub select_width_edited_paths: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -737,6 +741,7 @@ impl Default for Prefs {
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            select_width_edited_paths: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,

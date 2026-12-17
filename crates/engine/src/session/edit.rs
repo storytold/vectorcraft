@@ -1199,7 +1199,6 @@ impl Session {
             if !field {
                 it.preview = None;
                 it.preview_warn_on_snap = false;
-                it.select_on_commit = None;
                 it.clear_preview_commands();
             }
         } else {
@@ -1213,7 +1212,6 @@ impl Session {
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
             it.preview_warn_on_snap = false;
-            it.select_on_commit = None;
             it.clear_preview_commands();
         }
         it.copies = None;
@@ -1260,7 +1258,7 @@ impl Session {
         } else {
             p
         };
-        match self.preview_with_snap_warning(cmd, p, warn_on_snap, true) {
+        match self.preview_with_snap_warning(cmd, p, warn_on_snap) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     self.note_settled_warning(w);
@@ -1364,7 +1362,6 @@ impl Session {
             field_preview: false,
             gradient_marks,
             shown_stop: None,
-            select_on_commit: None,
         });
         Ok(())
     }
@@ -1377,16 +1374,10 @@ impl Session {
 
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
-        self.preview_with_snap_warning(cmd, params, false, false)
+        self.preview_with_snap_warning(cmd, params, false)
     }
 
-    /// Re-apply the active tool's own preview (or its queued preview) without invalidating
-    /// [`Interaction::select_on_commit`].
-    pub(crate) fn preview_preserving_select(&mut self, cmd: &str, params: &Value) -> Result<Value> {
-        self.preview_with_snap_warning(cmd, params, false, true)
-    }
-
-    fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool, preserve_select_on_commit: bool) -> Result<Value> {
+    fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
@@ -1540,7 +1531,6 @@ impl Session {
         }
         let st = self.doc_mut()?;
         if let Some(it) = &mut st.interaction {
-            let doc_unchanged = Arc::ptr_eq(&st.doc, &it.doc);
             // Keep this preview's row snapshots independent of the undo baseline.
             it.active_appearance_item = Some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
@@ -1550,11 +1540,6 @@ impl Session {
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
             it.clear_preview_commands();
-            if (!preserve_select_on_commit || it.preview.is_none() || doc_unchanged)
-                && let Some((_, armed)) = &mut it.select_on_commit
-            {
-                *armed = false;
-            }
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
@@ -1587,38 +1572,10 @@ impl Session {
         if let Some(before) = before {
             self.reveal_since(&before);
         }
-        let selected = match r {
-            Ok(Some(owner)) => self.select_committed_owner(owner),
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
-        };
-        if selected.is_ok() && open {
+        if r.is_ok() && open {
             self.plugin_events_interaction_ended();
         }
-        selected
-    }
-
-    /// Select `owner` after a committed interaction changed the document (when `owner` exists and
-    /// neither `owner` nor an ancestor is already selected). When committed while nested inside an
-    /// outer command (such as `command.batch` settling a drag), also load the new selection's
-    /// paints and journal the selection step so replay and new-art paints match a top-level
-    /// release.
-    fn select_committed_owner(&mut self, owner: NodeId) -> Result<()> {
-        if !self.active().is_some_and(|st| st.doc.node(owner).is_some() && !st.selection.contains_object(&st.doc, owner)) {
-            return Ok(());
-        }
-        let nested = self.depth > 0;
-        let selection_before = nested.then(|| self.active().map(|st| st.selection.clone())).flatten();
-        let params = serde_json::json!({ "ids": [owner.0] });
-        self.execute("select.set", &params)?;
-        if nested && selection_before.is_some_and(|was| self.active().is_some_and(|st| st.selection != was)) {
-            self.inherit_new_art();
-            self.load_selection_paints();
-            let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
-            self.journal.push(("select.set".into(), params));
-            self.journal_in_undo_groups(doc, &grouped, journal);
-        }
-        Ok(())
+        r
     }
 
     /// Restore the opening selection unless a command changed or explicitly replaced the preview selection.
@@ -1681,7 +1638,7 @@ impl Session {
         Ok(())
     }
 
-    fn commit_interaction_unwatched(&mut self) -> Result<Option<NodeId>> {
+    fn commit_interaction_unwatched(&mut self) -> Result<()> {
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.put_back_interaction();
@@ -1705,11 +1662,11 @@ impl Session {
         self.restore_drawing_preview_selection()?;
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
-        let Some(mut it) = st.interaction.take() else { return Ok(None) };
+        let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(mut preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
             st.history.join_swatch_edits(it.swatch_edits);
-            return Ok(None);
+            return Ok(());
         };
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
@@ -1720,7 +1677,6 @@ impl Session {
         let uid = st.uid;
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
-        let select_on_commit = it.select_on_commit.and_then(|(id, armed)| armed.then_some(id));
         let copy = preview.0 == "object.transform" && preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
         // Alt pressed or released during a move drag turns it into a copy or back: name it for
         // what it did in the end.
@@ -1823,7 +1779,7 @@ impl Session {
         if self.tool.id() == vectorcraft_tools::curvature_circle::ID || (changed && field_preview) {
             self.after_command(None);
         }
-        Ok(changed.then_some(select_on_commit).flatten())
+        Ok(())
     }
 
     /// Remember the paint a live preview applied (as its interaction is kept).

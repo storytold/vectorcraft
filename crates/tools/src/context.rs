@@ -327,6 +327,9 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
+    /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
+    /// modifying an unselected path's variable-width stroke with the Width tool selects it.
+    pub select_width_edited_paths: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,
