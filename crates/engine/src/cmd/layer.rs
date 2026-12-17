@@ -353,6 +353,9 @@ fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
             }
         } else {
             let name = if xml_id { vectorcraft_doc::xml_id::to_object_name(v) } else { v.to_string() };
+            if n.extras().eps_page_layer.is_some() {
+                n.extras_mut().eps_page_layer = None;
+            }
             n.name = Some(name.chars().take(512).collect());
         }
     }
@@ -410,7 +413,11 @@ fn changes_options(n: &Node, p: &Value, xml_id: bool) -> bool {
         NodeKind::Layer { color, template, printable, preview, dim_images, .. } => Some((*color, *template, *printable, *preview, *dim_images)),
         _ => None,
     };
-    after.name != n.name || after.visible != n.visible || after.locked != n.locked || options(&after) != options(n)
+    after.extras().eps_page_layer != n.extras().eps_page_layer
+        || after.name != n.name
+        || after.visible != n.visible
+        || after.locked != n.locked
+        || options(&after) != options(n)
 }
 
 /// Bad values in Layer Options params, as an error for `cmd`.

@@ -94,7 +94,11 @@ pub(in super::super) fn layered(
                 if doc.layers.get(i).is_some_and(|l| taken.contains(&l.name)) {
                     let name = doc.next_layer_name();
                     if let Some(l) = doc.layers.get_mut(i) {
-                        Arc::make_mut(l).name = Some(name);
+                        let l = Arc::make_mut(l);
+                        if l.extras().eps_page_layer.is_some() {
+                            l.extras_mut().eps_page_layer = name.strip_prefix("Layer ").and_then(|n| n.parse().ok());
+                        }
+                        l.name = Some(name);
                     }
                 }
             }
