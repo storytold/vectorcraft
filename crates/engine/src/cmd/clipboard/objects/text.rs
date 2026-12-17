@@ -572,6 +572,10 @@ fn styles(r: &mut Reader) {
         chars.iter().map(|s| TextStyleDef { name: s.name.clone(), attrs: char_style_attrs(&char_style(r, &s.attrs)) }).collect();
     let paras: Vec<TextStyleDef> =
         r.payload.para_styles.iter().map(|s| TextStyleDef { name: s.name.clone(), attrs: para_style_attrs(&para_style(&s.attrs, "")) }).collect();
+    // VectorCraft paragraph styles hold paragraph attributes only; runs keep the look.
+    if r.payload.para_styles.iter().any(|s| s.char.is_some()) {
+        r.report.drop_feature(Feature::ParaStyle);
+    }
     r.doc.char_styles = chars.into();
     r.doc.para_styles = paras.into();
 }

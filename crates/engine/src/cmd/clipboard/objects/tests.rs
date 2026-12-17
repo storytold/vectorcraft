@@ -231,7 +231,7 @@ fn the_sample_payload_pastes() {
     assert_eq!(clip.images.len(), 1);
     assert_eq!(clip.source_artboard, Some(Rect::new(0.0, 0.0, 612.0, 792.0)));
     let dropped = report.dropped();
-    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable] {
+    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable, Feature::ParaStyle] {
         assert!(dropped.contains(&f), "{f:?} not in {dropped:?}");
     }
     // Its point, threaded and on-path text pastes as type.
