@@ -138,7 +138,6 @@ struct Drag {
     /// Alt+Shift press on a stroke spot with no existing width point: clicking commits a marker at
     /// `spot.t` with its sampled widths instead of opening a dialog.
     add_on_click: bool,
-    at_existing: bool,
     moved: bool,
     previewed: bool,
     /// The seam point of a closed stroke: it keeps its place, so a drag of its center does not
@@ -150,43 +149,21 @@ struct Drag {
 struct StartDrag {
     handle: StartHandle,
     grab: Vec2,
-    initial: f64,
     previewed: bool,
 }
 
 fn select_owner_action(owner: NodeId) -> Action {
-    Action::Exec("select.set".into(), json!({"ids": [owner.0]}))
+    Action::SelectIfEdited(owner)
 }
 
-fn append_select_if_unselected(cx: &ToolContext, mut out: Vec<Action>, owner: NodeId, changed: bool) -> Vec<Action> {
-    if changed && !cx.selection.contains_object(cx.doc, owner) {
+fn append_select_if_unselected(cx: &ToolContext, mut out: Vec<Action>, owner: NodeId, may_edit: bool) -> Vec<Action> {
+    if may_edit && !cx.selection.contains_object(cx.doc, owner) {
         out.push(select_owner_action(owner));
     }
     out
 }
 
 impl Drag {
-    /// Whether this gesture modified `spot.owner`'s width profile.
-    fn changed(&self) -> bool {
-        if self.add_on_click && !self.moved {
-            return true;
-        }
-        if !self.previewed {
-            return false;
-        }
-        if let (Some(g), Some(pts)) = (&self.group, self.group_points()) {
-            return pts.len() != g.points.len()
-                || pts.iter().zip(&g.points).any(|(a, b)| (a.0 - b.0).abs() > 1e-9 || (a.1 - b.1).abs() > 1e-9 || (a.2 - b.2).abs() > 1e-9);
-        }
-        if self.index.is_none() && !self.at_existing {
-            return true;
-        }
-        match self.mode {
-            Mode::Width(_) => (self.left - self.spot.left).abs() > 1e-9 || (self.right - self.spot.right).abs() > 1e-9,
-            Mode::Move => !self.fixed && (self.t - self.spot.t).abs() > 1e-9,
-            Mode::Copy => (self.t - self.spot.t).abs() > 1e-9,
-        }
-    }
     /// The planned group profile, shared by the preview and release selection.
     fn group_points(&self) -> Option<Vec<(f64, f64, f64)>> {
         let g = self.group.as_ref()?;
@@ -1188,7 +1165,7 @@ impl WidthTool {
                     self.selected = Some((d.spot.owner, vec![d.t]));
                     return append_select_if_unselected(cx, vec![Self::preview(&d), Action::Commit], d.spot.owner, true);
                 }
-                let changed = d.changed();
+                let may_edit = d.previewed || (d.add_on_click && !d.moved);
                 let owner = d.spot.owner;
                 let dt = d.move_dt;
                 self.selected = match (d.group.is_some(), d.moved, self.selected.take()) {
@@ -1253,7 +1230,7 @@ impl WidthTool {
                     (false, _, _) => Some((d.spot.owner, vec![d.t])),
                 };
                 let out = if d.add_on_click && !d.moved { vec![Self::preview(&d), Action::Commit] } else { vec![Action::Commit] };
-                append_select_if_unselected(cx, out, owner, changed)
+                append_select_if_unselected(cx, out, owner, may_edit)
             }
             (None, _) => vec![],
         }
@@ -1373,7 +1350,7 @@ impl Tool for WidthTool {
             }
             PointerKind::Down => {
                 if let Some(h) = self.start_handle_at(cx, p) {
-                    self.start_drag = Some(StartDrag { handle: h, grab: p - h.p, initial: h.start, previewed: false });
+                    self.start_drag = Some(StartDrag { handle: h, grab: p - h.p, previewed: false });
                     self.hover_start = Some((h, p));
                     self.hover_start_owner = Some(h.owner);
                     self.hover = None;
@@ -1428,7 +1405,6 @@ impl Tool for WidthTool {
                             others,
                             press: p,
                             add_on_click: false,
-                            at_existing: false,
                             moved: false,
                             previewed: false,
                             fixed,
@@ -1455,7 +1431,6 @@ impl Tool for WidthTool {
                             others: vec![],
                             press: p,
                             add_on_click: ev.mods.alt && ev.mods.shift && !at_existing,
-                            at_existing,
                             moved: false,
                             previewed: false,
                             fixed: false,
@@ -1552,10 +1527,9 @@ impl Tool for WidthTool {
             }
             PointerKind::Up => {
                 if let Some(sd) = self.start_drag.take() {
-                    let changed = sd.previewed && (sd.handle.start - sd.initial).abs() > 1e-12;
                     let owner = sd.handle.owner;
                     self.hover_start = Some((sd.handle, p));
-                    return append_select_if_unselected(cx, vec![Action::Commit], owner, changed);
+                    return append_select_if_unselected(cx, vec![Action::Commit], owner, sd.previewed);
                 }
                 self.release(cx, ev)
             }
@@ -1705,12 +1679,10 @@ impl Tool for WidthTool {
         self.hover_start = None;
         self.hover_start_owner = None;
         if let Some(d) = self.drag.take() {
-            let changed = d.previewed && d.changed();
-            return append_select_if_unselected(cx, vec![Action::Commit], d.spot.owner, changed);
+            return append_select_if_unselected(cx, vec![Action::Commit], d.spot.owner, d.previewed);
         }
         if let Some(sd) = self.start_drag.take() {
-            let changed = sd.previewed && (sd.handle.start - sd.initial).abs() > 1e-12;
-            return append_select_if_unselected(cx, vec![Action::Commit], sd.handle.owner, changed);
+            return append_select_if_unselected(cx, vec![Action::Commit], sd.handle.owner, sd.previewed);
         }
         vec![]
     }
@@ -3293,14 +3265,14 @@ mod tests {
             left: 5.0,
         };
         let mut t_esc = WidthTool {
-            start_drag: Some(StartDrag { handle: h_dummy, grab: Vec2::ZERO, initial: 0.25, previewed: false }),
+            start_drag: Some(StartDrag { handle: h_dummy, grab: Vec2::ZERO, previewed: false }),
             hover_start: Some((h_dummy, Point::new(300.0, 100.0))),
             ..Default::default()
         };
         assert_eq!(t_esc.key(&c_g, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
         assert!(t_esc.hover_start.is_none());
         let mut t_drop = WidthTool {
-            start_drag: Some(StartDrag { handle: h_dummy, grab: Vec2::ZERO, initial: 0.25, previewed: false }),
+            start_drag: Some(StartDrag { handle: h_dummy, grab: Vec2::ZERO, previewed: false }),
             hover_start: Some((h_dummy, Point::new(300.0, 100.0))),
             ..Default::default()
         };
@@ -3386,7 +3358,7 @@ mod tests {
         };
         let t_ov = WidthTool {
             selected: Some((id_ov, vec![0.5])),
-            start_drag: Some(StartDrag { handle: h_ov, grab: Vec2::ZERO, initial: 0.125, previewed: true }),
+            start_drag: Some(StartDrag { handle: h_ov, grab: Vec2::ZERO, previewed: true }),
             ..Default::default()
         };
         let ovs = t_ov.overlays(&c_ov);

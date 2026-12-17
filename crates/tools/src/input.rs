@@ -1,4 +1,4 @@
-use super::{Deserialize, DrawingSelection, Point, Serialize, Value};
+use super::{Deserialize, DrawingSelection, NodeId, Point, Serialize, Value};
 
 /// Modifier keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,4 +288,7 @@ pub enum Action {
     /// Clear the status bar when it still shows this English message, which a [`Action::Status`]
     /// put there; any other message stays.
     ClearStatus(String),
+    /// Select `id` (when neither `id` nor an ancestor is already selected) if the preceding
+    /// [`Action::Commit`] or [`Action::Exec`] in this action list modified the document.
+    SelectIfEdited(NodeId),
 }

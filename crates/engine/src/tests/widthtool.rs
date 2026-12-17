@@ -446,3 +446,126 @@ fn modifying_unselected_path_with_width_tool_selects_it() {
         assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 2);
     }
 }
+
+#[test]
+fn width_tool_selection_tracks_committed_changes_only() {
+    let alt = vectorcraft_tools::Mods { alt: true, ..Default::default() };
+    let alt_shift = vectorcraft_tools::Mods { alt: true, shift: true, ..Default::default() };
+    let v = ViewInfo::default();
+
+    for realtime in [true, false] {
+        // 1. Rejected width preview (> 100_000) preserves opening selection on drag release,
+        //    release-only Alt+Shift drag, and tool deactivation.
+        #[derive(Clone, Copy, Debug)]
+        enum End {
+            Release,
+            ReleaseOnly,
+            Deactivate,
+        }
+        for mode in [End::Release, End::ReleaseOnly, End::Deactivate] {
+            let (mut s, a, _) = circle();
+            s.prefs.real_time_drawing = realtime;
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.select_tool("width", v).unwrap();
+            let undo_before = s.doc().unwrap().history.undo.len();
+
+            match mode {
+                End::Release => {
+                    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+                    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 100_202.0), v).unwrap();
+                    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 100_202.0), v).unwrap();
+                }
+                End::ReleaseOnly => {
+                    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0).with_mods(alt_shift), v).unwrap();
+                    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 100_202.0).with_mods(alt_shift), v).unwrap();
+                }
+                End::Deactivate => {
+                    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+                    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 100_202.0), v).unwrap();
+                    s.select_tool("selection", v).unwrap();
+                }
+            }
+            assert_eq!(s.doc().unwrap().selection.objects, vec![a], "realtime={realtime} {mode:?}: rejected preview must keep `a` selected");
+            assert!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.is_none());
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+        }
+
+        // 2. Mode::Copy replacing an identical discontinuous half makes no edit -> keeps `a` selected
+        //    (both on release and on deactivate).
+        for deactivate in [false, true] {
+            let (mut s, a, _) = circle();
+            s.prefs.real_time_drawing = realtime;
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute(
+                "stroke.widthProfile.set",
+                &json!({"ids": [b.0], "points": [[0.0, 1.0, 1.0], [0.25, 1.0, 1.0], [0.5, 1.0, 1.0], [0.5, 2.0, 2.0], [1.0, 1.0, 1.0]]}),
+            )
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.select_tool("width", v).unwrap();
+            let undo_before = s.doc().unwrap().history.undo.len();
+
+            s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 200.0).with_mods(alt), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0).with_mods(alt), v).unwrap();
+            if deactivate {
+                s.select_tool("selection", v).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0).with_mods(alt), v).unwrap();
+            }
+            assert_eq!(
+                s.doc().unwrap().selection.objects,
+                vec![a],
+                "realtime={realtime} deactivate={deactivate}: identical copy must keep `a` selected"
+            );
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+        }
+
+        // 3. Mode::Copy dragged away and back to the same single point inserts a duplicate -> selects `b`
+        //    (both on release and on deactivate).
+        for deactivate in [false, true] {
+            let (mut s, a, _) = circle();
+            s.prefs.real_time_drawing = realtime;
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute("stroke.widthProfile.set", &json!({"ids": [b.0], "points": [[0.0, 1.0, 1.0], [0.5, 2.0, 2.0], [1.0, 1.0, 1.0]]})).unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.select_tool("width", v).unwrap();
+            let undo_before = s.doc().unwrap().history.undo.len();
+
+            s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 200.0).with_mods(alt), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 240.0, 200.0).with_mods(alt), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0).with_mods(alt), v).unwrap();
+            if deactivate {
+                s.select_tool("selection", v).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0).with_mods(alt), v).unwrap();
+            }
+            assert_eq!(
+                s.doc().unwrap().selection.objects,
+                vec![b],
+                "realtime={realtime} deactivate={deactivate}: copy back onto single point inserts duplicate and selects `b`"
+            );
+            assert_eq!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points.len(), 4);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 1);
+        }
+    }
+
+    // 4. Deleting a matched seam point already at (1.0, 1.0) with another interior point makes no edit
+    //    -> keeps opening selection.
+    let (mut s, closed_id, _) = circle();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [closed_id.0], "points": [[0.0, 1.0, 1.0], [0.5, 2.0, 2.0], [1.0, 1.0, 1.0]]})).unwrap();
+    let other = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.select_tool("width", v).unwrap();
+    let seam = s.doc().unwrap().doc.node(closed_id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    for k in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(k, seam.x, seam.y), v).unwrap();
+    }
+    let undo_before = s.doc().unwrap().history.undo.len();
+    s.tool_key(vectorcraft_tools::ToolKey::Delete, Default::default(), v).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+}

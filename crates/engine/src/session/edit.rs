@@ -1563,6 +1563,10 @@ impl Session {
     }
 
     pub fn commit_interaction(&mut self) -> Result<()> {
+        self.commit_interaction_changed().map(drop)
+    }
+
+    pub(crate) fn commit_interaction_changed(&mut self) -> Result<bool> {
         // The interaction is taken below, so its starting state is read first: the commit is what
         // the previews that came before it changed.
         let before = (self.depth == 0).then(|| self.active().and_then(|st| st.interaction.as_ref().map(|it| st.layers_view_before(it)))).flatten();
@@ -1638,7 +1642,7 @@ impl Session {
         Ok(())
     }
 
-    fn commit_interaction_unwatched(&mut self) -> Result<()> {
+    fn commit_interaction_unwatched(&mut self) -> Result<bool> {
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.put_back_interaction();
@@ -1662,11 +1666,11 @@ impl Session {
         self.restore_drawing_preview_selection()?;
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
-        let Some(mut it) = st.interaction.take() else { return Ok(()) };
+        let Some(mut it) = st.interaction.take() else { return Ok(false) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(mut preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
             st.history.join_swatch_edits(it.swatch_edits);
-            return Ok(());
+            return Ok(false);
         };
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
@@ -1779,7 +1783,7 @@ impl Session {
         if self.tool.id() == vectorcraft_tools::curvature_circle::ID || (changed && field_preview) {
             self.after_command(None);
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Remember the paint a live preview applied (as its interaction is kept).
