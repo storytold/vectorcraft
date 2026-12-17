@@ -147,7 +147,7 @@ pub fn exports_three_d(n: &Node) -> bool {
 /// The Position presets: (id, [rotation X, Y, Z]). Front, Back, Left, Right, Top and Bottom face
 /// the art that way; Off-Axis tilts each 20° down and 25° aside (showing the top and right);
 /// Isometric lays the art on the left, right, top or bottom plane of an isometric view (the
-/// visible axes foreshortened equally: [`ISOMETRIC_TILT`] and 45°). Our own values, from the
+/// visible axes foreshortened equally: atan(1/√2) ≈ 35.264° and 45°). Our own values, from the
 /// geometry of each view.
 pub const ROTATION_PRESETS: [(&str, [f64; 3]); 16] = [
     ("front", [0.0, 0.0, 0.0]),
