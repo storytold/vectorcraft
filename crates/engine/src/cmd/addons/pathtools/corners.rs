@@ -149,6 +149,12 @@ impl Pick {
     }
 }
 
+/// Whether Set Corners can act on any of the selected anchors with its default filters.
+/// When a whole path is selected, every corner of that path counts.
+pub fn selection_has_corner_target(s: &Session) -> bool {
+    named_corners(s, &Value::Null, "addon.pathtools.cornerSet", Pick::ALL).is_ok()
+}
+
 /// The corners a request names: each path with the corners (anchor indices of its uncut outline)
 /// that `pick` takes.
 fn named_corners(s: &Session, p: &Value, cmd: &str, pick: Pick) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {

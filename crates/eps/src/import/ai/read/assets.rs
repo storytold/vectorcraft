@@ -20,8 +20,11 @@ const MAX_ASSETS: usize = 10_000;
 const MAX_ARTS: usize = 10_000;
 /// Most objects whose ids are kept.
 const MAX_TAGGED: usize = 1_000_000;
+/// Most object ids the assets resolve to, all together: an id can name many objects, and many
+/// assets can list it.
+const MAX_MEMBERS: usize = 1_000_000;
 /// The note when a limit above cuts the collection short.
-const CUT: &str = "the Asset Export collection has more assets, art or ids than VectorCraft reads: the assets past its limits are left out or hold less of their art";
+pub(super) const CUT: &str = "the Asset Export collection has more assets, art or ids than VectorCraft reads: the assets past its limits are left out or hold less of their art";
 
 /// An asset of the collection.
 #[derive(Debug)]
@@ -41,6 +44,8 @@ pub(super) struct Assets {
     /// The objects with each `artId`.
     ids: HashMap<u64, Vec<NodeId>>,
     tagged: usize,
+    /// Whether a collection was found: only the first `/Document` dictionary's is read, empty or not.
+    present: bool,
 }
 
 /// A whole, non-negative id.
@@ -51,10 +56,11 @@ fn id_of(v: f64) -> Option<u64> {
 impl Reader<'_> {
     /// The Asset Export collection of the `/Document` dictionary `o` (the first one read).
     pub(super) fn asset_data(&mut self, o: &Obj) {
-        if !self.assets.records.is_empty() {
+        if self.assets.present {
             return;
         }
         let Some(list) = super::document::find_entry(o, ASSETS_KEY, 0) else { return };
+        self.assets.present = true;
         let mut cut = list.entries.len() > MAX_ASSETS;
         for (key, vals) in list.entries.iter().take(MAX_ASSETS) {
             let Some(asset) = vals.iter().find_map(super::V::obj) else { continue };
@@ -93,18 +99,72 @@ impl Reader<'_> {
 
 /// Give `doc` the assets of `found`, in the order of their keys (numbers first, smallest first),
 /// each holding the objects still in the document that its ids name.
-pub(super) fn apply(doc: &mut Document, found: &Assets) {
+pub(super) fn apply(doc: &mut Document, found: &Assets) -> bool {
+    apply_within(doc, found, MAX_MEMBERS)
+}
+
+/// [`apply`], resolving at most `limit` object ids in all. → whether that cut the assets short.
+fn apply_within(doc: &mut Document, found: &Assets, limit: usize) -> bool {
     let mut records: Vec<&Record> = found.records.iter().collect();
     records.sort_by_key(|r| r.key.trim().parse::<u64>().map_or((1, 0), |n| (0, n)));
+    let (mut left, mut cut) = (limit, false);
     for r in records {
         let mut seen = HashSet::new();
-        let nodes: Vec<NodeId> =
-            r.arts.iter().filter_map(|a| found.ids.get(a)).flatten().copied().filter(|id| doc.node(*id).is_some() && seen.insert(*id)).collect();
+        let mut nodes = vec![];
+        for id in r.arts.iter().filter_map(|a| found.ids.get(a)).flatten() {
+            if left == 0 {
+                cut = true;
+                break;
+            }
+            left -= 1;
+            if doc.node(*id).is_some() && seen.insert(*id) {
+                nodes.push(*id);
+            }
+        }
         if nodes.is_empty() {
             continue;
         }
         let name = if r.name.trim().is_empty() { doc.next_asset_name() } else { r.name.clone() };
         let id = doc.alloc_id().0;
         doc.assets.push(ExportAsset { id, name, nodes, format_3d: None });
+    }
+    cut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::{Appearance, Node};
+
+    /// The assets resolve no more object ids than the limit, all together: those past it are left
+    /// out, and that is reported.
+    #[test]
+    fn the_assets_resolve_no_more_ids_than_the_limit() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let square = || {
+            kurbo::BezPath::from_vec(vec![
+                kurbo::PathEl::MoveTo((0.0, 0.0).into()),
+                kurbo::PathEl::LineTo((1.0, 0.0).into()),
+                kurbo::PathEl::LineTo((1.0, 1.0).into()),
+                kurbo::PathEl::ClosePath,
+            ])
+        };
+        let objects: Vec<NodeId> = (0..3)
+            .map(|i| {
+                let id = doc.alloc_id();
+                doc.insert(Some(layer), i, Node::path(id, craft_geom::PathData::from_bezpath(&square()), Appearance::default())).unwrap()
+            })
+            .collect();
+        let record = |key: &str, name: &str| Record { key: key.into(), name: name.into(), arts: vec![7] };
+        let found =
+            Assets { records: vec![record("1", "A"), record("2", "B")], ids: HashMap::from([(7, objects.clone())]), tagged: 3, present: true };
+        let members = |doc: &Document| doc.assets.iter().map(|a| (a.name.clone(), a.nodes.clone())).collect::<Vec<_>>();
+        let mut whole = doc.clone();
+        assert!(!apply_within(&mut whole, &found, 6));
+        assert_eq!(members(&whole), [("A".to_string(), objects.clone()), ("B".to_string(), objects.clone())]);
+        let mut cut = doc.clone();
+        assert!(apply_within(&mut cut, &found, 4));
+        assert_eq!(members(&cut), [("A".to_string(), objects.clone()), ("B".to_string(), vec![objects[0]])]);
     }
 }

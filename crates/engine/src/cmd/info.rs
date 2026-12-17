@@ -2,7 +2,6 @@
 //! panel shows them.
 
 use serde_json::{Value, json};
-use vectorcraft_render::effects;
 
 use super::{CommandSpec, Result, Session, always, cmd};
 
@@ -12,30 +11,28 @@ pub fn specs() -> Vec<CommandSpec> {
         "Info",
         [],
         None,
-        "{} → {tool: the active tool's id, width?, height?: the sides of the selection's bounding box in pt (the box around the anchors selected with Direct Selection, when there are some), measured as prefs usePreviewBounds says; left out with nothing selected, readout?: what the Info panel shows for the tool in use: {kind: \"drag\", dx, dy, distance, angle} while the Selection, Direct Selection or Group Selection tool moves the selection or the Gradient tool draws a gradient vector on the art; {kind: \"scale\", width, height} (percent) during a Scale tool drag; {kind: \"rotate\", center: [x, y], angle: deg counter-clockwise, as object.rotate takes it} and {kind: \"reflect\", center, angle: the axis in deg counter-clockwise from horizontal, as object.reflect takes it} during a Rotate or Reflect tool drag; {kind: \"shear\", center, axis: 0 for a horizontal shear and 90 for a vertical one, angle: deg, as object.shear takes it} during a Shear tool drag; {kind: \"brush\", brush: name|null} while the Paintbrush is the tool; left out for any other tool and between drags. Lengths are in pt, a drag's angle is in deg counter-clockwise from the x axis, and center is the center of the selection's bounding box as the drag has carried it, in document coordinates}",
+        "{} → {tool: the active tool's id, width?, height?: the selection's size on the page in pt, measured square to the page even when its bounding box is rotated (the combined bounds of direct-selected anchors and whole objects in a mixed selection), measured as prefs usePreviewBounds says; left out with nothing selected, boundsApproximate?: true when measuring the bounds reaches the work limit for transformed geometry or preview effects, readout?: what the Info panel shows for the tool in use: {kind: \"drag\", dx, dy, distance, angle} while the Selection, Direct Selection or Group Selection tool moves the selection or the Gradient tool draws a gradient vector on the art; {kind: \"scale\", width, height} (percent) during a Scale tool drag; {kind: \"rotate\", center: [x, y], angle: deg counter-clockwise, as object.rotate takes it} and {kind: \"reflect\", center, angle: the axis in deg counter-clockwise from horizontal, as object.reflect takes it} during a Rotate or Reflect tool drag; {kind: \"shear\", center, axis: 0 for a horizontal shear and 90 for a vertical one, angle: deg, as object.shear takes it} during a Shear tool drag; {kind: \"brush\", brush: name|null} while the Paintbrush is the tool; left out for any other tool and between drags. Lengths are in pt, a drag's angle is in deg counter-clockwise from the x axis, and center is the center of the selection's bounding box as the drag has carried it, in document coordinates}",
         always,
         readout
     )]
 }
 
 impl Session {
-    /// The sides of the selection's bounding box as the Info panel shows them: of the box around
-    /// the anchors selected with Direct Selection when there are some, else of the bounding box
-    /// rotated with rotated objects ([`Session::transform_box`]), measured as Use Preview Bounds
-    /// says. None with nothing selected.
+    /// The selection's width and height as the Info panel shows them, square to the page
+    /// ([`Session::selection_page_bounds`]). None with nothing selected.
     pub fn info_size(&self) -> Option<(f64, f64)> {
-        let st = self.active()?;
-        let anchors = effects::preview::anchor_bounds_with(&st.selection, &st.doc, self.bounds_measure());
-        let r = anchors.or_else(|| self.transform_box(&st.selection.objects).map(|b| b.rect))?;
-        Some((r.width(), r.height()))
+        self.selection_page_bounds().map(|r| (r.width(), r.height()))
     }
 }
 
 fn readout(s: &mut Session, _: &Value) -> Result<Value> {
     let mut out = json!({ "tool": s.tool_id() });
-    if let Some((w, h)) = s.info_size() {
-        out["width"] = json!(w);
-        out["height"] = json!(h);
+    if let Some(measured) = s.selection_page_readout() {
+        out["width"] = json!(measured.rect.width());
+        out["height"] = json!(measured.rect.height());
+        if measured.approximate {
+            out["boundsApproximate"] = json!(true);
+        }
     }
     if let Some(r) = s.tool_readout() {
         out["readout"] = r.to_json();
@@ -92,6 +89,14 @@ mod tests {
         s.execute("select.none", &json!({})).unwrap();
         let i = info(&mut s);
         assert!(i.get("width").is_none() && i.get("height").is_none(), "{i}");
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_width_and_height() {
+        let mut s = session();
+        s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+        let i = info(&mut s);
+        assert!(near(&i["width"], 60.0) && near(&i["height"], 100.0), "{i}");
     }
 
     #[test]

@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
 
 use super::{BLUE, polygon, rect_corners};
-use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag};
+use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::guides::PointSnap;
+use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::select::{handle_cursor, matrix_json, screen_handle, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -248,8 +249,8 @@ impl FreeTransformTool {
                 if let Some(t) = &self.targets {
                     (a, self.guides) = t.snap_scale(cx, &bx, h, a, shift, m.alt);
                 }
-                let nr = a.transform_rect_bbox(bx.rect);
-                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(nr.width(), nr.height())));
+                let (w, h) = bx.shown_size(a.transform_rect_bbox(bx.rect));
+                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(w, h)));
                 bx.conjugate(a)
             }
             Op::Shear(h) => {
@@ -258,8 +259,9 @@ impl FreeTransformTool {
                 bx.conjugate(a)
             }
             Op::Rotate => {
-                let (a, deg) = rotate_for_drag(bx.center(), d.start, p, shift);
+                let (a, deg) = rotate_for_drag_ticked(bx.center(), d.start, p, shift, TickSnap::rotation(cx));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
+                self.guides = rotation_ticks(cx, bx.center(), d.start, p);
                 a
             }
         };
@@ -439,6 +441,31 @@ mod tests {
         let a = t.pointer(&cx, &ev(PointerKind::Drag, 160.0, 170.0));
         assert_eq!(a[0], Action::Begin("Move".into()));
         assert!(matches!(&a[1], Action::Preview(_, v) if v["matrix"][4] == 10.0 && v["matrix"][5] == 20.0));
+    }
+
+    /// #12272: with Smart Guides › Angle Ticks While Rotating on, a Free Transform rotation shows the
+    /// angle ticks around the box's center and a turn near one takes its angle; off, it does neither.
+    #[test]
+    fn a_rotation_snaps_to_angle_ticks_with_the_preference_on() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let (center, press) = (Point::new(150.0, 150.0), Point::new(210.0, 210.0));
+        let to = center + Vec2::from_angle(76f64.to_radians()) * (press - center).hypot();
+        for (ticks_on, want, ticks) in [(true, 30.0, 72), (false, 31.0, 0)] {
+            let cx = ToolContext { rotation_angle_ticks: ticks_on, ..cx(&d, &s, &p) };
+            let mut t = FreeTransformTool::default();
+            t.pointer(&cx, &ev(PointerKind::Down, press.x, press.y));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(a[0], Action::Begin("Rotate".into()));
+            let Action::Preview(_, v) = &a[1] else { panic!("{a:?}") };
+            let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}: {m:?}");
+            let shown =
+                t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == cx.smart_guide_color)).count();
+            assert_eq!(shown, ticks, "{ticks_on}");
+        }
     }
 
     /// #2054: with Snap to Grid on, a handle drag lands the side it moves on the nearest gridline

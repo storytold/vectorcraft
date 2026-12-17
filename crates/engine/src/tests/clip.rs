@@ -539,12 +539,14 @@ fn review_hidden_effects_leave_empty_overlap_bounds_empty() {
     .unwrap();
     let n = s.doc().unwrap().doc.node(g).unwrap();
     assert!(n.geometric_bounds().is_none() && n.visual_bounds().is_none(), "a hidden effect cannot give empty geometry a box");
+    assert!(s.transform_box(&[g]).is_none(), "Transform also has no box when the mask has no overlap");
     s.edit("make members overlap", |d, _| {
         d.node_mut(b).unwrap().transform(Affine::translate((-15.0, -15.0)), false);
         Ok(())
     })
     .unwrap();
-    assert!(s.doc().unwrap().doc.node(g).unwrap().geometric_bounds().is_some(), "visible overlap still has bounds");
+    let bounds = s.doc().unwrap().doc.node(g).unwrap().geometric_bounds().expect("visible overlap");
+    assert_eq!(s.transform_box(&[g]).unwrap().rect, bounds, "Transform measures the mask's overlap");
 }
 
 /// Rectangular probes retain the common filled region, including across nested masks.

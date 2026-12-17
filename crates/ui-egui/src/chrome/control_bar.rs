@@ -26,24 +26,27 @@ pub(crate) mod rank {
     pub const SELECT_SIMILAR: u8 = 1;
     /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
+    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
+    /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.
+    pub const TYPE_FIELDS: [u8; 3] = [3, 4, 5];
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar and Snapping and before every other member, so Opacity, the Style chip,
-    /// Recolor Artwork and the X/Y/W/H fields show while type is selected.
-    pub const TYPE: u8 = 3;
+    /// they leave after Select Similar, Snapping and, while they show, the X/Y/W/H fields ([`TYPE_FIELDS`]), and
+    /// before every other member, so Opacity, the Style chip and Recolor Artwork show while type is selected.
+    pub const TYPE: u8 = 6;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original.
-    pub const DETAIL: u8 = 4;
+    pub const DETAIL: u8 = 7;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
-    pub const OPACITY: u8 = 5;
+    pub const OPACITY: u8 = 8;
     /// The inline reference point for an object, or the full set of artboard fields.
-    pub const FIELDS: u8 = 6;
+    pub const FIELDS: u8 = 9;
     /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 7;
+    pub const GROUP: u8 = 10;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 8;
+    pub const SIZE: u8 = 11;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 9;
+    pub const EDIT_MODE: u8 = 12;
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -339,6 +342,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
     group(ui, rank::OPACITY, |ui| {
         let field = Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
             let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)))
+                .enabled(selected)
                 .range(0.0..=100.0)
                 .unit("%")
                 .scrub_by_label()
@@ -629,8 +633,9 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         fill_and_stroke(app, ui);
     }
     if group_on(app, "opacity") {
-        let opacity = if has_first { crate::panels::current_transparency(app).map_or(1.0, |t| t.0) } else { 1.0 };
-        opacity_field(app, ui, opacity, count > 0);
+        let transparency = has_first.then(|| crate::panels::bar_transparency(app, ui.ctx())).flatten();
+        let opacity = transparency.map_or(1.0, |t| t.0);
+        opacity_field(app, ui, opacity, count > 0 && transparency.is_some());
     }
     if group_on(app, "graphicStyle") && count > 0 {
         style_group(app, ui);
@@ -672,10 +677,13 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             reference.reference = true;
             position.position = true;
             size.size = true;
+            // While the Character, Paragraph or vertical alignment controls show, the fields leave before them.
+            let [reference_rank, position_rank, size_rank] =
+                if typed || vertical { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
             let groups = [
-                ("transform-reference", rank::FIELDS, reference),
-                ("transform-position", rank::GROUP, position),
-                ("transform-size", rank::SIZE, size),
+                ("transform-reference", reference_rank, reference),
+                ("transform-position", position_rank, position),
+                ("transform-size", size_rank, size),
             ];
             for (id, rank, group) in groups {
                 Row::new().id_salt(id).fit_rank(rank).show(ui, |ui, _| {

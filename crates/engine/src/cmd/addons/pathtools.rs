@@ -11,6 +11,7 @@
 
 mod bounding;
 mod bridge;
+mod centerline;
 mod corners;
 #[cfg(test)]
 mod effect_tests;
@@ -22,6 +23,8 @@ mod tangents;
 #[cfg(test)]
 mod tests;
 mod trim;
+
+pub use corners::selection_has_corner_target;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -192,6 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
     v.extend(tangents::specs());
     v.extend(bounding::specs());
     v.extend(inscribed::specs());
+    v.extend(centerline::specs());
     v
 }
 
@@ -526,7 +530,9 @@ fn picked_anchors(s: &Session, whole: bool) -> Result<Picked> {
     let roots = super::super::edit::selected_roots(s)?;
     let mut out = vec![];
     for id in paths_under(d, &roots) {
-        let Some(path) = d.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = d.node(id).and_then(|n| n.path_data()) else {
+            continue;
+        };
         let refs: Vec<AnchorRef> = match sel.anchors.get(&id).filter(|a| !a.is_empty()) {
             Some(set) => set.iter().copied().collect(),
             None if whole => path.anchors().map(|(si, ai, _)| (si, ai)).collect(),
@@ -555,10 +561,14 @@ fn edit_anchors(s: &mut Session, label: &str, cmd: &str, f: impl Fn(&mut SubPath
     let mut count = 0;
     let mut changed = vec![];
     for (id, by_sub) in &picked {
-        let Some(mut np) = d.node(*id).and_then(|n| n.path_data()).cloned() else { continue };
+        let Some(mut np) = d.node(*id).and_then(|n| n.path_data()).cloned() else {
+            continue;
+        };
         let before = count;
         for (si, anchors) in by_sub {
-            let Some(sp) = np.subpaths.get_mut(*si) else { continue };
+            let Some(sp) = np.subpaths.get_mut(*si) else {
+                continue;
+            };
             count += anchors.iter().filter(|&&i| f(sp, i)).count();
         }
         if count > before {
@@ -632,7 +642,9 @@ fn set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "give x, y, or a handle's length or angle"));
     }
     let n = edit_anchors(s, "Set Anchor", C, |sp, i| {
-        let Some(a) = sp.anchors.get_mut(i) else { return false };
+        let Some(a) = sp.anchors.get_mut(i) else {
+            return false;
+        };
         let before = *a;
         let to = Point::new(x.unwrap_or(a.p.x), y.unwrap_or(a.p.y));
         a.translate(to - a.p);
@@ -666,10 +678,14 @@ fn remove_keep_shape(s: &mut Session, _: &Value) -> Result<Value> {
     let mut removed = 0;
     let mut changed = vec![];
     for (id, by_sub) in &picked {
-        let Some(mut np) = d.node(*id).and_then(|n| n.path_data()).cloned() else { continue };
+        let Some(mut np) = d.node(*id).and_then(|n| n.path_data()).cloned() else {
+            continue;
+        };
         let mut key = s.doc()?.selection.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
         for (si, anchors) in by_sub {
-            let Some(sp) = np.subpaths.get_mut(*si) else { continue };
+            let Some(sp) = np.subpaths.get_mut(*si) else {
+                continue;
+            };
             // From the last back, so the indexes left stay right.
             for &i in anchors.iter().rev() {
                 if let Some((out, _)) = po::remove_anchor_keep_shape(sp, i) {
@@ -718,11 +734,15 @@ fn add_points(s: &mut Session, p: &Value) -> Result<Value> {
     let mut added = 0;
     let mut changed = vec![];
     for (id, by_sub) in &picked {
-        let Some(path) = d.node(*id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = d.node(*id).and_then(|n| n.path_data()) else {
+            continue;
+        };
         let mut np = path.clone();
         let mut key = st.selection.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
         for (si, sp) in np.subpaths.iter_mut().enumerate() {
-            let Some(anchors) = by_sub.get(&si) else { continue };
+            let Some(anchors) = by_sub.get(&si) else {
+                continue;
+            };
             let segs = picked_segments(st.selection.segments.get(id), si, sp, anchors);
             let (out, marks) = pt::add_points(sp, Some(&segs), count as usize);
             if let Some((sub, ai)) = &mut key
@@ -762,7 +782,9 @@ pub(super) fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let mut closed = 0;
     let mut changed = vec![];
     for id in paths_under(d, &roots) {
-        let Some(path) = d.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = d.node(id).and_then(|n| n.path_data()) else {
+            continue;
+        };
         let mut np = path.clone();
         let n = np.subpaths.iter_mut().map(|sp| pt::close(sp, mode, r)).filter(|c| *c).count();
         if n > 0 {
@@ -903,7 +925,9 @@ fn divide_dashes(s: &mut Session, p: &Value) -> Result<Value> {
     // Each path divided: what stays of it (the subpaths not divided, as one path) and its pieces.
     let mut changed: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, by_sub) in &picked {
-        let Some(path) = d.node(*id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = d.node(*id).and_then(|n| n.path_data()) else {
+            continue;
+        };
         let (mut kept, mut pieces) = (vec![], vec![]);
         for (si, sp) in path.subpaths.iter().enumerate() {
             let segs = by_sub.get(&si).map(|anchors| picked_segments(st.selection.segments.get(id), si, sp, anchors)).unwrap_or_default();
@@ -953,7 +977,9 @@ fn dashed_paths(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
     for id in paths_under(d, roots) {
         let compound = d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
-        let Some(n) = compound.or_else(|| d.node(id)) else { continue };
+        let Some(n) = compound.or_else(|| d.node(id)) else {
+            continue;
+        };
         let dashed = n.appearance.stroke().and_then(|st| st.dash.as_ref()).is_some_and(|dash| dash.is_dashed());
         if dashed && !matches!(n.kind, NodeKind::Path { clipping: true, .. }) && editable(n.id) && seen.insert(n.id) {
             out.push(n.id);
@@ -972,7 +998,9 @@ fn expand_dashes(s: &mut Session, p: &Value) -> Result<Value> {
     let mut count = 0;
     for id in dashed_paths(d, &roots) {
         let Some(n) = d.node(id) else { continue };
-        let (Some(st), Some(bp)) = (n.appearance.stroke(), n.stroke_path()) else { continue };
+        let (Some(st), Some(bp)) = (n.appearance.stroke(), n.stroke_path()) else {
+            continue;
+        };
         let Some(dash) = &st.dash else { continue };
         // The line the stroke draws: the path, its ends trimmed under any arrowheads.
         let line = vectorcraft_render::effects::stroke::stroke_pieces(&bp, st).line;

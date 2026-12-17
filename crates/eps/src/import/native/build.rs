@@ -560,7 +560,7 @@ pub(super) fn build_weighing(
     let mut layers = std::mem::take(&mut doc.layers);
     let mut made = vec![];
     let mut filled = std::collections::HashMap::new();
-    fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled);
+    fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled)?;
     clip_by_type(&mut layers, &type_clips, &filled);
     doc.layers = layers;
     assets_follow_slots(&mut doc, &filled);
@@ -703,6 +703,12 @@ pub(super) fn build_weighing(
         let own_scales = crate::import::ate::linked_own_scales(kept);
         doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
+    // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
+    // assets follow the type of the live envelopes left. Other steps take objects out (a blank
+    // point-type slot merged away, type the page doesn't draw, art the page replaces): an asset
+    // keeps what is left of its art, or goes.
+    assets_follow(&mut doc, &retyped_ids);
+    doc.prune_assets();
     Ok((doc, notes))
 }
 
@@ -715,6 +721,22 @@ fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<No
         }
         let mut seen = std::collections::HashSet::new();
         let nodes = a.nodes.iter().flat_map(|id| filled.get(id).map_or_else(|| vec![*id], |f| f.objects.clone()));
+        a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
+    }
+}
+
+/// The Asset Export assets holding a text object a live envelope's type took the place of
+/// ([`settle_warped_type`]) hold that type instead, while it is in the document: an envelope given
+/// its drawn art back holds the text object again.
+fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId, NodeId>) {
+    let live: std::collections::HashMap<NodeId, NodeId> =
+        retyped.iter().filter(|(_, new)| doc.node(**new).is_some()).map(|(old, new)| (*old, *new)).collect();
+    for a in &mut doc.assets {
+        if !a.nodes.iter().any(|id| live.contains_key(id)) {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let nodes = a.nodes.iter().map(|id| live.get(id).copied().unwrap_or(*id));
         a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
     }
 }

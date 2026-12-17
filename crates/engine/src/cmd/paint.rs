@@ -5,16 +5,17 @@ use std::borrow::Cow;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{FillLayer, StrokeLayer};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, GraySource, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, GraySource, Node, NodeId, NodeKind, TextRun};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
+use vectorcraft_tools::xform::{annotatable_gradient_source, gradient_source};
 
-use super::appearance::{ItemTarget, edit_items, edit_items_then, item_target, row_targets};
+use super::appearance::{ItemTarget, aligned_row, edit_items, edit_items_then, item_target, row_targets};
 use super::gradient::{item_paint_bounds, place_paint, place_run_paint, run_paint_mut, run_stroke_weight, unplaced};
 use super::{
     Affine, CommandSpec, Result, Session, always, appearance_owner, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc,
     leaf_targets, ok, owns_members_appearance, paint_targets, str_param, switch_or,
 };
-use crate::inspect::text_strokes;
+use crate::inspect::proxy_text_strokes;
 use crate::{DocState, EngineError};
 
 /// The Live Paint Bucket's tool id. While it is active, a fill or stroke color chosen for no
@@ -36,6 +37,12 @@ pub(crate) fn painting_tool_of(id: &str, stroke: bool) -> Option<&'static str> {
     }
 }
 
+/// Whether the stored sources include any opacity, using explicit freeform points when present.
+pub(super) fn gradient_has_positive_opacity(g: &GradientPaint) -> bool {
+    let points = g.freeform.as_ref().filter(|f| g.gradient.kind == vectorcraft_color::GradientKind::Freeform && !f.points.is_empty());
+    points.map_or_else(|| g.gradient.stops.iter().any(|s| s.opacity > 0.0), |f| f.points.iter().any(|p| p.opacity > 0.0))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -43,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill",
             [],
             None,
-            "{color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray}|{l,a,b} (CIE Lab; #rrggbbaa and #rgba are refused), none?: true, swatch?: name (a global or spot colour stays linked, so swatch edits recolour it; a tint swatch links to its base at its tint; a gradient swatch is recorded as the gradient's swatch and fits each object, keeping its aspect; the built-in \"[Registration]\" prints on every plate), tint?: 0..100 (% of a global or spot `swatch`; default 100, or a tint swatch's own), gradient?: {kind?: linear|radial|conic|diamond|freeform (conic, also accepted as angle or conical: the stops sweep once around the center `start`, clockwise from the vector; diamond: the stops run from the center `start` out to a square with a corner at `end`), method?: classic|perceptual|hue-clockwise|hue-counterclockwise (as paint.editGradient; default classic), spread?: pad|repeat|reflect (as paint.editGradient; default pad), repeats?: 1..100 (as paint.editGradient; default 1), stops?: [{offset 0..1, color, opacity? 0..1 (or 0..100), midpoint? 0.13..0.87, swatch?: global or spot colour (or tint) swatch the stop links to (its colour comes from the swatch), tint?: 0..100}] (at least 2; default white→black), angle?: deg counter-clockwise (0: the gradient runs left to right), start?: [x,y], end?: [x,y] (the vector in document coordinates, both or neither; type objects keep it in text space), aspect?: % (radial, conic and diamond; a negative one mirrors a conic's sweep, counterclockwise, and is an error for the other kinds; without start/end the gradient is placed on each object's bounds), focal?: [x,y] (radial, with start/end: the focal point, where the first stop sits; an error with a conic or diamond), dither?: bool (linear, radial, conic and diamond fills: drawn with fine noise that hides banding, and as pixels in SVG and PDF exports; strokes ignore it), swatch?: linked gradient swatch name}, item?: appearance item index|null (omitted: the Appearance panel's active item if it is a fill, else the top fill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), opacity?: 0..100 (a percentage, as transparency.set's; the opacity of that fill item on each target, in the undo step of the paint, or alone without color, none, swatch or gradient, when it changes neither the defaults nor the recent colors (with New Art Has Basic Appearance off, the next shape copies the first selected object's appearance after any command, its opacity included); with no paint or a solid color, the gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso take it themselves, and with another paint the fill item takes it; with no paint, a target without that fill item is left as it is (a paint given with the opacity creates the item, which then takes it, except for the color a grayscale or 1-bit image is drawn in, which creates none), and an opacity that no target takes is an error that also leaves the paint undone; type characters have no opacity of their own, so an opacity that only characters would take is an error, and so are one with nothing selected and no ids and one for an object selected in a symbol instance), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, focus?: true (false keeps the active proxy), keepModel?: false (in a CMYK document, RGB colours and gradient stops are stored as CMYK unless true; Gray stays Gray), target?: \"object\"|\"contents\", span?: \"object\" (default: each target fits a gradient to its own bounds)|\"selection\" (a linear, radial, conic or diamond `gradient` without start/end is placed once on the union of the targets' bounds, so it runs across them)} sets the selection's fill and the default (new art fits a gradient to itself); a solid color recolors only the gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso (unless an `item` index is given or the Appearance panel's active item is a fill); while the Type tool has characters selected (and no ids, id or item are given), the paint goes to those characters only; without `item`, a Live Paint group among the targets (or inside one) takes the fill on its faces only; without `item`, a grayscale or 1-bit image takes a solid color as the color it is drawn in (white pixels transparent; `none` takes it off; an image with an alpha channel takes only a spot color, black or white; a colorized image whose link is missing takes a solid color as its new colorize color, and refuses a process color while its color is a spot color, black or white); with an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, that object's fill changes for this instance only (solid, none, gradient or pattern). On a path directly in a graph series, the graph also stores the paint of the topmost visible fill when the command wrote that row or changed it, and its opacity when `opacity` wrote that row (exceptions: docs/mcp.md); on a graph label, the graph stores the paint for every label of its kind, as a character fill when the characters took it and with the label's rows when a row did; on a graph's axis line, tick mark or radar ring, its rows for every line of its kind. While the Live Paint Bucket or the Shape Builder is the active tool and no ids, id or item are given, or `defaultsOnly: true` is given, only the default changes (the color the bucket paints with, and the fill the Shape Builder's merges take with Pick Color From Color Swatches) and the selection keeps its paint; `defaultsOnly` with ids, id or item is refused, and the journal records a change either tool made this way with `defaultsOnly: true`, so a replay with another tool active changes the default too → {objects: how many objects took the paint (the objects inside a group, unless an appearance item of the group's own is targeted; 0 when only the default changed), or with an opacity alone how many took the opacity}",
+            "{color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray}|{l,a,b} (CIE Lab; #rrggbbaa and #rgba are refused), none?: true, swatch?: name (a global or spot colour stays linked, so swatch edits recolour it; a tint swatch links to its base at its tint; a gradient swatch is recorded as the gradient's swatch and fits each object, keeping its aspect; the built-in \"[Registration]\" prints on every plate), tint?: 0..100 (% of a global or spot `swatch`; default 100, or a tint swatch's own), gradient?: {kind?: linear|radial|conic|diamond|freeform|contour (conic, also accepted as angle or conical: the stops sweep once around the center `start`, clockwise from the vector; diamond: the stops run from the center `start` out to a square with a corner at `end`), method?: classic|perceptual|hue-clockwise|hue-counterclockwise (as paint.editGradient; default classic), spread?: pad|repeat|reflect (as paint.editGradient; default pad), repeats?: 1..100 (as paint.editGradient; default 1), contour?: {direction?: inward|outward, distance?: points} (Contour follows the geometry of the painted fill or stroke; to choose it enable showContourGradient in General preferences; default inward, 12 pt), stops?: [{offset 0..1, color, opacity? 0..1 (or 0..100), midpoint? 0.13..0.87, swatch?: global or spot colour (or tint) swatch the stop links to (its colour comes from the swatch), tint?: 0..100}] (at least 2; default white→black), angle?: deg counter-clockwise (0: the gradient runs left to right), start?: [x,y], end?: [x,y] (the vector in document coordinates, both or neither; type objects keep it in text space), aspect?: % (radial, conic and diamond; a negative one mirrors a conic's sweep, counterclockwise, and is an error for the other kinds; without start/end the gradient is placed on each object's bounds), focal?: [x,y] (radial, with start/end: the focal point, where the first stop sits; an error with a conic or diamond), dither?: bool (linear, radial, conic and diamond fills: drawn with fine noise that hides banding, and as pixels in SVG and PDF exports; strokes ignore it), swatch?: linked gradient swatch name}, item?: appearance item index|null (omitted: the Appearance panel's active item if it is a fill, else the top fill), aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), opacity?: 0..100 (a percentage, as transparency.set's; the opacity of that fill item on each target, in the undo step of the paint, or alone without color, none, swatch or gradient, when it changes neither the defaults nor the recent colors (with New Art Has Basic Appearance off, the next shape copies the first selected object's appearance after any command, its opacity included); with no paint or a solid color, the gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso take it themselves, and with another paint the fill item takes it; with no paint, a target without that fill item is left as it is (a paint given with the opacity creates the item, which then takes it, except for the color a grayscale or 1-bit image is drawn in, which creates none), and an opacity that no target takes is an error that also leaves the paint undone; type characters have no opacity of their own, so an opacity that only characters would take is an error, and so are one with nothing selected and no ids and one for an object selected in a symbol instance), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, focus?: true (false keeps the active proxy), keepModel?: false (in a CMYK document, RGB colours and gradient stops are stored as CMYK unless true; Gray stays Gray), target?: \"object\"|\"contents\", span?: \"object\" (default: each target fits a gradient to its own bounds)|\"selection\" (a linear, radial, conic or diamond `gradient` without start/end is placed once on the union of the targets' bounds, so it runs across them)} sets the selection's fill and the default (new art fits a gradient to itself); a solid color recolors only the gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso (unless an `item` index is given or the Appearance panel's active item is a fill); while the Type tool has characters selected (and no ids, id or item are given), the paint goes to those characters only; without `item`, a Live Paint group among the targets (or inside one) takes the fill on its faces only; without `item`, a grayscale or 1-bit image takes a solid color as the color it is drawn in (white pixels transparent; `none` takes it off; an image with an alpha channel takes only a spot color, black or white; a colorized image whose link is missing takes a solid color as its new colorize color, and refuses a process color while its color is a spot color, black or white); with an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, that object's fill changes for this instance only (solid, none, gradient or pattern). On a path directly in a graph series, the graph also stores the paint of the topmost visible fill when the command wrote that row or changed it, and its opacity when `opacity` wrote that row (exceptions: docs/mcp.md); on a graph label, the graph stores the paint for every label of its kind, as a character fill when the characters took it and with the label's rows when a row did; on a graph's axis line, tick mark or radar ring, its rows for every line of its kind. While the Live Paint Bucket or the Shape Builder is the active tool and no ids, id or item are given, or `defaultsOnly: true` is given, only the default changes (the color the bucket paints with, and the fill the Shape Builder's merges take with Pick Color From Color Swatches) and the selection keeps its paint; `defaultsOnly` with ids, id or item is refused, and the journal records a change either tool made this way with `defaultsOnly: true`, so a replay with another tool active changes the default too → {objects: how many objects took the paint (the objects inside a group, unless an appearance item of the group's own is targeted; 0 when only the default changed), or with an opacity alone how many took the opacity}",
             has_doc,
             |s, p| set_paint(s, p, true)
         ),
@@ -61,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swap Fill and Stroke",
             [],
             Some("Shift+X"),
-            "{ids?|id?, defaultsOnly?: bool} swap the fill and stroke of the selection (type too) and of the defaults. A Live Paint group's faces take the stroke its edges share and its edges take the fill its faces share, a gradient fitted to each face or edge; a group whose faces' fills or edges' strokes differ (a freeform gradient counts as differing), or that has no face or no edge, keeps its paint. On a path directly in a graph series, the graph also stores the swapped paints and the stroke weight, and on a graph label the swapped paints of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring what the swap changes on its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given, only the defaults change (with the Shape Builder, the default fill takes the stroke the Stroke proxy shows, the selection's)",
+            "{ids?|id?, defaultsOnly?: bool} swap the fill and stroke of the selection (type too) and of the defaults. A Live Paint group's faces take the stroke its edges share and its edges take the fill its faces share, a gradient fitted to each face or edge; a group whose faces' fills or edges' strokes differ (a freeform gradient counts as differing), or that has no face or no edge, keeps its paint. On a path directly in a graph series, the graph also stores the swapped paints and the stroke weight, and on a graph label the swapped paints of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring what the swap changes on its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (saved steps count a null one as none), or `defaultsOnly: true` is given, only the defaults change (with the Shape Builder, the default fill takes the stroke the Stroke proxy shows, the selection's)",
             has_doc,
             swap
         ),
@@ -70,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Default Fill and Stroke",
             [],
             Some("D"),
-            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type gets black fill and no stroke. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given, only the defaults change",
+            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type characters get black fill and no stroke. With only type paths selected and no ids or id, the type paths instead get the default art appearance (white fill and 1 pt black stroke, or the redefined Default Graphic Style), and the characters keep their appearance. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (saved steps count a null one as none), or `defaultsOnly: true` is given, only the defaults change",
             has_doc,
             default_paint
         ),
@@ -104,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency",
             ["Window", "Transparency"],
             None,
-            "{ids?|id?, opacity?: 0..100, blend?: name, isolate?, knockout?: \"on\"|\"off\"|\"neutral\"|bool (true = on, false = neutral), knockoutShape?: bool, item?: appearance item index|null, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} for `ids`, the selection, or the object whose opacity mask is being edited; opacity and blend go to the targeted fill/stroke item (omitted: the Appearance panel's active item, else the objects; when every target is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso, those points take the opacity themselves). With an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, opacity and blend change that object for this instance only (isolate, knockout, knockoutShape, aligned and target are refused). On a path directly in a graph series (for a fill or stroke item, a series group's id stands for those paths), the graph also stores the opacity and blend mode of the object and of the topmost visible fill and stroke, and on a series group without an item, the group's own opacity, blend mode, isolate, knockout and knockoutShape (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (for a fill or stroke item, a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `item` needs `aligned` and is a row of the backmost one), the graph stores that object's opacity and blend mode for every label or line of its kind, and with `item` its topmost visible fill and stroke rows too",
+            "{ids?|id?, opacity?: 0..100, blend?: name, isolate?, knockout?: \"on\"|\"off\"|\"neutral\"|bool (true = on, false = neutral), knockoutShape?: bool, item?: appearance item index|null, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} for `ids`, the selection, or the object whose opacity mask is being edited; opacity and blend go to the targeted fill/stroke item (omitted: the Appearance panel's active item, else the objects; when every target is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso, those points take the opacity themselves). Object flag edits with no opacity or blend do not require the reference object among the targets. An explicit aligned item index must exist in the reference stack, including a graph design's stack. With only type paths selected and no ids or id (saved steps replay null targets as omitted), an explicit or active item is required: only opacity and blend of that row are supported, matched by kind and rank in paint order from the first listed type path, skipping paths without that row; a missing first row, invalid blend names or non-string blends, requests with neither opacity nor blend (saved steps replay null opacity as omitted), object transparency, object-only keys and target contents are refused. With an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, opacity and blend change that object for this instance only (isolate, knockout, knockoutShape, aligned and target are refused). On a path directly in a graph series (for a fill or stroke item, a series group's id stands for those paths), the graph also stores the opacity and blend mode of the object and of the topmost visible fill and stroke, and on a series group without an item, the group's own opacity, blend mode, isolate, knockout and knockoutShape (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (for a fill or stroke item, a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `item` needs `aligned` and is a row of the backmost one), the graph stores that object's opacity and blend mode for every label or line of its kind, and with `item` its topmost visible fill and stroke rows too",
             has_doc,
             transparency
         ),
@@ -119,7 +126,7 @@ pub fn proxy_specs() -> Vec<CommandSpec> {
             "Invert",
             [],
             None,
-            "{stroke?: bool (default: the active proxy), ids?|id?, defaultsOnly?: bool, item?: appearance item index|null, aligned?: bool (as paint.setFill), target?: \"object\"|\"contents\"} invert the active proxy's colours of the selection (or ids; groups recolour their contents and, except with target \"contents\", their own fills and strokes; a compound path's member stands for its compound path; a Live Paint group recolors its faces' fills or its edges' strokes) keeping each colour's model, as edit.colors.invert does; the Appearance panel's active fill/stroke item (appearance.setActiveItem) is inverted instead when it is of that kind and no ids are given; with an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, that object's solid color changes for this instance only, and a gradient or pattern, or type whose characters differ in color, is refused; with nothing selected, or while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no ids, id or item are given, or `defaultsOnly: true` is given, invert the default. On a path directly in a graph series, the graph also stores the new color of the topmost visible fill or stroke, and on a graph label the new color of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md); no undo step when no color changes → {changed}",
+            "{stroke?: bool (default: the active proxy), ids?|id?, defaultsOnly?: bool, item?: appearance item index|null, aligned?: bool (as paint.setFill), target?: \"object\"|\"contents\"} invert the active proxy's colours of the selection (or ids; groups recolour their contents and, except with target \"contents\", their own fills and strokes; a compound member uses its own stack for a Contents edit and its compound's stack otherwise; a Live Paint group recolors its faces' fills or its edges' strokes) keeping each colour's model, as edit.colors.invert does; the Appearance panel's active fill/stroke item (appearance.setActiveItem) is inverted instead when it is of that kind and no ids are given; with an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, that object's solid color changes for this instance only, and a gradient or pattern, or type whose characters differ in color, is refused; with nothing selected, or while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no ids, id or item are given, or `defaultsOnly: true` is given, invert the default. On a path directly in a graph series, the graph also stores the new color of the topmost visible fill or stroke, and on a graph label the new color of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md); no undo step when no color changes → {changed}",
             has_doc,
             |s, p| proxy_recolor(s, p, "paint.invert", "Invert", &super::colorcmds::invert)
         ),
@@ -177,7 +184,7 @@ pub fn proxy_specs() -> Vec<CommandSpec> {
             "Fill and Stroke",
             [],
             None,
-            "{} → {fill, stroke: the paints the Fill/Stroke proxies show (the Appearance panel's active item for the proxy of its kind, else the first selected object's, a group's first painted object's, a Live Paint group's first face's fill and first edge's stroke, for an object in a compound path or compound shape the outermost compound's, type: its first run's; else the defaults for new art; when that object is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso and no fill item is active, the fill is its first picked point's color), fillActive, fillMixed, strokeMixed: the selected objects' (or a selected group's contents') fills (strokes) differ, a Live Paint group counting with its faces' fills and its edges' strokes, shown as a \"?\" proxy (a gradient mesh with points picked counts with their colors), fillOpacity, strokeOpacity: 0..100, the opacity of the fill item that paint.setFill {opacity} sets (the stroke item that paint.setStroke {opacity} sets), from the first selected object (or painted object in a selected group; a selected path of a compound path stands for its compound, and a Live Paint group for its faces' fills and its edges' strokes) that has one (a gradient mesh's first picked point's), or null with nothing selected (the defaults for new art), for an object selected in a symbol instance, while the Live Paint Bucket is the active tool (for fillOpacity, also the Shape Builder), while the Type tool has characters selected, and when only type characters or objects without that item are selected}",
+            "{} → {fill, stroke: the paints the Fill/Stroke proxies show (the first selected character's paint when the range has only solid or no paint for that proxy; otherwise the Appearance panel's active item for the proxy of its kind, else the first selected object's, a group's first painted object's, a Live Paint group's first face's fill and first edge's stroke, for an object in a compound path or compound shape the outermost compound's, for whole text its first nonempty run's or its insertion paint when empty; else the defaults for new art; when that object is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso and no fill item is active, the fill is its first picked point's color), fillActive, fillMixed, strokeMixed: the selected objects' (or a selected group's contents') fills (strokes) differ, counting the selected characters for solid or no paint and nonempty runs for a whole type object whose characters supply the paint, a Live Paint group counting with its faces' fills and its edges' strokes, shown as a \"?\" proxy (a gradient mesh with points picked counts with their colors), fillOpacity, strokeOpacity: 0..100, the opacity of the fill item that paint.setFill {opacity} sets (the stroke item that paint.setStroke {opacity} sets), from the first selected object (or painted object in a selected group; a selected path of a compound path stands for its compound, and a Live Paint group for its faces' fills and its edges' strokes) that has one (a gradient mesh's first picked point's), or null with nothing selected (the defaults for new art), for an object selected in a symbol instance, while the Live Paint Bucket is the active tool (for fillOpacity, also the Shape Builder), while the Type tool has characters selected, and when only type characters or objects without that item are selected}",
             always,
             proxies
         ),
@@ -202,19 +209,67 @@ impl Session {
     /// The fill and stroke the Fill/Stroke proxies show: the Appearance panel's active item (in the
     /// first selected object's own stack) for the proxy of its kind, else the first selected
     /// object's (a group's first painted object's; a Live Paint group's first face's fill and first
-    /// edge's stroke, or the next selected object's when it has no face or edge; type: its first
-    /// run's), else the defaults for new art. When the object whose fill the proxy shows is a
-    /// gradient mesh with points picked ([`Session::fill_mesh_points`]), the fill is its first
-    /// picked point's paint, including its swatch link and tint.
+    /// edge's stroke, or the next selected object's when it has no face or edge; whole text: its
+    /// first nonempty run, or its insertion paint when empty), else the defaults for new art.
+    /// Selected characters take precedence when each has a solid color or None for that proxy.
+    /// When the object whose fill the proxy shows is a gradient mesh with points picked
+    /// ([`Session::fill_mesh_points`]), the fill is its first picked point's paint, including its
+    /// swatch link and tint. The Gradient tool uses the same editable gradient for the proxy and
+    /// the annotator.
     pub fn proxy_paints(&self) -> (Paint, Paint) {
+        let characters = self.selected_character_colors();
         let points = self.fill_mesh_points();
-        let show = |stroke: bool| match self.proxy_source(stroke) {
-            Some((n, None)) if !stroke && let Some(p) = picked_paints(&n, &points).first() => p.clone(),
-            Some((n, item)) => proxy_paint(&n, stroke, item),
-            None if stroke => self.paint.stroke.clone(),
-            None => self.paint.fill.clone(),
+        let show = |stroke: bool| {
+            if !self.tool_paints(stroke)
+                && let Some((paint, _)) = characters[usize::from(stroke)]
+            {
+                return paint.clone();
+            }
+            match self.proxy_source(stroke) {
+                Some((n, None)) if !stroke && let Some(p) = picked_paints(&n, &points).first() => p.clone(),
+                Some((n, item)) => proxy_paint(&n, stroke, item),
+                None if stroke => self.paint.stroke.clone(),
+                None => self.paint.fill.clone(),
+            }
         };
         (show(false), show(true))
+    }
+
+    /// The text, ordered byte range, and threaded-story flag for a character paint selection.
+    /// Moving this selection leaves the document revision unchanged.
+    pub fn proxy_text_selection(&self) -> Option<(NodeId, usize, usize, bool)> {
+        let (id, a, b, story) = super::textedit::selection_scope(self)?;
+        (a != b).then_some((id, a.min(b), a.max(b), story))
+    }
+
+    /// First paint and mixed state per proxy for the selected characters' solid colors or None.
+    /// Gradients and patterns use the existing object and appearance-row targets.
+    fn selected_character_colors(&self) -> [Option<(&Paint, bool)>; 2] {
+        let Some((id, start, end, story)) = self.proxy_text_selection() else { return [None, None] };
+        let Some(st) = self.active() else { return [None, None] };
+        let story = if story { super::threads::story_of(&st.doc, id) } else { vec![] };
+        let (frames, start, end) = if story.is_empty() { (std::slice::from_ref(&id), start, end) } else { (story.as_slice(), 0, usize::MAX) };
+        let styles: Vec<_> = frames
+            .iter()
+            .filter_map(|&frame| match &st.doc.node(frame)?.kind {
+                NodeKind::Text(text) => Some(text),
+                _ => None,
+            })
+            .flat_map(|text| character_styles(&text.runs, start, end))
+            .collect();
+        let compare = |paint: fn(&CharStyle) -> &Paint| {
+            let first = paint(styles.first().copied()?);
+            let mut mixed = false;
+            for &style in &styles {
+                let value = paint(style);
+                if !matches!(value, Paint::Solid { .. } | Paint::None) {
+                    return None;
+                }
+                mixed |= !same_in_proxy(first, value);
+            }
+            Some((first, mixed))
+        };
+        [compare(|style| &style.fill), compare(|style| &style.stroke)]
     }
 
     /// The object whose fill (or stroke) the proxy shows, with the Appearance panel's active item
@@ -223,18 +278,54 @@ impl Session {
     /// object as the instance draws it. None while the active tool paints with the chosen fill (or
     /// stroke), or another tool works for it ([`Session::tool_paints`]): the proxy shows the color
     /// it paints with.
+    /// Selected type paths read their active row of the requested kind when it applies to every target.
+    /// In the Gradient tool the proxies follow the displayed editable gradient.
     pub(crate) fn proxy_source(&self, stroke: bool) -> Option<(Cow<'_, Node>, Option<usize>)> {
         if self.tool_paints(stroke) {
             return None;
         }
         let st = self.active()?;
+        let gradient_tool = self.tool_id() == "gradient";
+        if gradient_tool && st.selection.symbol_part.as_ref().is_some_and(|part| st.doc.is_graph_design_art(part.instance)) {
+            return None;
+        }
         if let Some(part) = st.selected_symbol_part() {
             return Some((Cow::Owned(part), None));
         }
-        let first = st.doc.node(*st.selection.subjects().first()?)?;
-        let item = self.appearance_item();
+        let frames = st.selection.is_type_paths();
+        let params = json!({});
+        let frame_ids = if frames && gradient_tool { super::typepath::gradient_targets(self, &params).ok()? } else { Vec::new() };
+        let item = if frames {
+            let ids = if gradient_tool { &frame_ids } else { &st.selection.objects };
+            super::typepath::item(self, &params, ids, !stroke, "paint").ok()?
+        } else {
+            self.appearance_item()
+        };
+        if gradient_tool
+            && let Some((n, row)) = annotatable_gradient_source(&st.doc, &st.selection, stroke, item)
+                .or_else(|| gradient_source(&st.doc, &st.selection, stroke, item, false))
+        {
+            let row = n.appearance.item_of_kind(row, !stroke);
+            return Some((n, row));
+        }
+        if frames {
+            let ids = if gradient_tool { &frame_ids } else { &st.selection.objects };
+            return super::typepath::shape_of(st.doc.node(*ids.first()?)?).map(|n| (Cow::Owned(n), item));
+        }
+        let first = self.first_appearance_subject()?;
+        Self::object_proxy_source(st, first, stroke, item, gradient_tool)
+    }
+
+    fn object_proxy_source<'a>(
+        st: &'a crate::DocState,
+        first: &'a Node,
+        stroke: bool,
+        item: Option<usize>,
+        gradient_tool: bool,
+    ) -> Option<(Cow<'a, Node>, Option<usize>)> {
         // Only an active Appearance row is shown here: it is a row of the first selected object.
-        if first.appearance.item_of_kind(item, !stroke).is_some() {
+        let generated = || st.doc.is_graph_design_art(first.id) || st.selection.subjects().first().is_some_and(|id| st.doc.is_graph_design_art(*id));
+        if first.appearance.item_of_kind(item, !stroke).is_some() && (!gradient_tool || !generated()) {
             return Some((Cow::Borrowed(first), item));
         }
         // A Live Paint group without faces (or edges) shows the next selected object's paint; any other
@@ -244,11 +335,21 @@ impl Session {
         // (ItemTarget::targets), not for a locked or hidden object in it.
         let covered = st.selection_live_paint_covered(&st.selection.objects);
         for id in st.selection.objects.iter().filter(|id| !covered.contains(*id)) {
+            if gradient_tool && st.doc.is_graph_design_art(*id) {
+                continue;
+            }
             let Some(n) = st.doc.node(*id).map(|n| appearance_owner(&st.doc, n)) else { continue };
+            if gradient_tool && st.doc.is_graph_design_art(n.id) {
+                continue;
+            }
             let mut nodes = vec![];
             painted(n, true, stroke, &mut nodes);
-            if let Some(n) = nodes.first() {
-                return Some((Cow::Borrowed(*n), None));
+            let has_painted_nodes = !nodes.is_empty();
+            if let Some(n) = nodes.into_iter().find(|n| !gradient_tool || !st.doc.is_graph_design_art(n.id)) {
+                return Some((Cow::Borrowed(n), None));
+            }
+            if gradient_tool && has_painted_nodes {
+                continue;
             }
             if !is_live_paint(n) {
                 return None;
@@ -257,8 +358,9 @@ impl Session {
         None
     }
 
-    /// The document node and optional appearance item whose paint the proxy for `stroke` shows
-    /// (`None` for the defaults, tool paint, or a symbol instance part).
+    /// The proxy's object-level paint source for `stroke`, with its optional Appearance item.
+    /// Selected characters can supply their own paint through [`Session::proxy_paints`].
+    /// Returns `None` for defaults, tool paint, or a symbol instance part.
     pub fn proxy_source_id(&self, stroke: bool) -> Option<(NodeId, Option<usize>)> {
         let st = self.active()?;
         if st.selection.symbol_part.is_some() {
@@ -276,6 +378,7 @@ impl Session {
     /// the Type tool has characters selected, and when only type
     /// characters, objects without that item or the art of graph designs in a graph series are
     /// selected.
+    /// Selected type paths use the active row when every target has that kind there, else the topmost row of that kind.
     pub fn proxy_opacity(&self, stroke: bool) -> Option<f32> {
         let st = self.active()?;
         // Such a tool takes a fill or stroke chosen as the color it paints with, and the selection
@@ -286,6 +389,16 @@ impl Session {
         // The command would give the opacity to the characters, which have none of their own.
         if super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
             return None;
+        }
+        // Selected type paths: the first one that has that fill or stroke.
+        if st.selection.is_type_paths() {
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, !stroke, "paint.proxies").ok()?;
+            return st
+                .selection
+                .objects
+                .iter()
+                .filter_map(|id| super::typepath::shape_of(st.doc.node(*id)?))
+                .find_map(|n| if stroke { n.appearance.stroke_at(item).map(|l| l.opacity) } else { n.appearance.fill_at(item).map(|l| l.opacity) });
         }
         let item = self.appearance_item();
         let of = |n: &Node, item: Option<usize>| -> Option<f32> {
@@ -311,7 +424,7 @@ impl Session {
         // else the topmost one of the painted leaves of the selected objects (a group's
         // contents; for a targeted layer, its editable art, ItemTarget::targets). A row of a
         // graph design's art selected first stands for nothing (item_target_at).
-        let first = subjects.first().filter(editable).and_then(|id| st.doc.node(*id));
+        let first = subjects.first().filter(editable).and_then(|id| self.appearance_subject(*id));
         let active = item.filter(|i| first.and_then(|n| n.appearance.items.get(*i)).is_some_and(|it| it.is_fill() == !stroke));
         if let Some(index) = active {
             // The objects whose own stacks the command edits (appearance_targets: a selected
@@ -319,7 +432,7 @@ impl Session {
             // one is left out), with the one whose stack the row belongs to first.
             // Each target reads the row the command edits there (ItemTarget::per_target and
             // ItemTarget::resolve): the row equal to the active one, else its topmost of the kind.
-            let row = ItemTarget::Item { index, explicit: false, aligned: true };
+            let row = ItemTarget::active(index);
             let mut roots = super::appearance::appearance_targets(self, &Value::Null).ok()?;
             let anchor = row.anchor(self, &roots);
             if let Some(head) = roots.get_mut(..=anchor) {
@@ -355,8 +468,19 @@ impl Session {
     }
 }
 
-/// The fill or stroke a proxy shows for `n` ([`Node::proxy_paint_only`]: fill or stroke `item` when
-/// it is of that kind, type's first run, else the topmost one).
+/// The character styles in a byte range, with both ends rounded down as in a paint edit.
+fn character_styles(runs: &[TextRun], start: usize, end: usize) -> impl Iterator<Item = &CharStyle> {
+    let mut offset = 0;
+    runs.iter().filter_map(move |run| {
+        let at = |byte: usize| vectorcraft_text::edit::floor_char(&run.text, byte.saturating_sub(offset));
+        let selected = at(start) < at(end);
+        offset += run.text.len();
+        selected.then_some(&run.style)
+    })
+}
+
+/// The fill or stroke a proxy shows for `n`. Whole text uses its first nonempty run when its
+/// characters supply the paint. Empty text uses its insertion paint.
 pub(crate) fn proxy_paint(n: &Node, stroke: bool, item: Option<usize>) -> Paint {
     match n.proxy_paint_only(stroke, item) {
         Some(p) => p.clone(),
@@ -369,6 +493,27 @@ pub(crate) fn proxy_paint(n: &Node, stroke: bool, item: Option<usize>) -> Paint 
     }
 }
 
+/// The owner's matching row, or its topmost row of the kind when the matching row is missing.
+pub(super) fn active_paint_source<'a>(owner: &'a Node, first: &Appearance, index: usize, stroke: bool) -> Option<(&'a Node, Option<usize>)> {
+    if !owner.appearance.items.iter().any(|it| it.is_fill() != stroke) {
+        return None;
+    }
+    let row = aligned_row(first, &owner.appearance, index);
+    Some((owner, owner.appearance.item_of_kind(Some(row), !stroke)))
+}
+
+/// Each paint that counts toward a mixed proxy without an active Appearance row.
+fn compared_paints(n: &Node, stroke: bool) -> impl Iterator<Item = Paint> + '_ {
+    let text = match &n.kind {
+        NodeKind::Text(text) if stroke || n.extras().colorize.is_none() => Some(text),
+        _ => None,
+    };
+    let mut paints =
+        text.into_iter().flat_map(|text| text.proxy_styles()).map(move |style| if stroke { &style.stroke } else { &style.fill }).peekable();
+    let fallback = paints.peek().is_none().then(|| proxy_paint(n, stroke, None));
+    paints.cloned().chain(fallback)
+}
+
 /// Do two paints look the same in a proxy? Solid colours compare without their swatch link and
 /// gradients without their per-object geometry.
 fn same_in_proxy(a: &Paint, b: &Paint) -> bool {
@@ -377,6 +522,10 @@ fn same_in_proxy(a: &Paint, b: &Paint) -> bool {
         (Paint::Gradient(x), Paint::Gradient(y)) => x.gradient == y.gradient,
         _ => a == b,
     }
+}
+
+fn paints_differ(mut paints: impl Iterator<Item = Paint>) -> bool {
+    paints.next().is_some_and(|first| paints.any(|paint| !same_in_proxy(&first, &paint)))
 }
 
 /// Does `n` stand for its contents in the proxies? Groups and layers do, and so do blends and other
@@ -617,10 +766,10 @@ impl SelectionPaints {
         #[cfg(test)]
         PAINTS_READ.with(|c| c.set(c.get() + fills.len()));
         for n in fills {
-            meet(&mut self.fill, proxy_paint(n, false, None));
+            compared_paints(n, false).for_each(|paint| meet(&mut self.fill, paint));
         }
         for n in strokes {
-            meet(&mut self.stroke, proxy_paint(n, true, None));
+            compared_paints(n, true).for_each(|paint| meet(&mut self.stroke, paint));
         }
         // As in `proxy_weight_mixed`: the node each id names.
         let step = |count: &mut usize, yes: bool| {
@@ -637,7 +786,7 @@ impl SelectionPaints {
             painted(appearance_owner(doc, n), true, true, &mut nodes);
             for n in nodes {
                 let widths: Vec<f64> = match &n.kind {
-                    NodeKind::Text(t) => text_strokes(t).map(|s| s.width).collect(),
+                    NodeKind::Text(t) => proxy_text_strokes(t).map(|s| s.width).collect(),
                     _ => n.appearance.stroke().map(|s| s.width).into_iter().collect(),
                 };
                 #[cfg(test)]
@@ -658,8 +807,10 @@ impl SelectionPaints {
 impl DocState {
     /// Whether the selected objects' fills and strokes differ as the proxies show them (a "?"
     /// proxy; a group whose contents differ counts). `item` (the Appearance panel's active item)
-    /// stands for the proxy of its kind, as in [`Session::proxy_paints`]: that fill or stroke of
-    /// each selected object's own stack is compared. The selected objects are found through the id
+    /// stands for the proxy of its kind, as in [`Session::proxy_paints`]. With an active row, the
+    /// targeted object contributes its own row, or each selected object contributes its matching
+    /// or topmost row of that kind. A group with no row of that kind contributes the paints of its
+    /// contents. The selected objects are found through the id
     /// cache ([`vectorcraft_doc::Document::nodes_in_order`]); a large selection takes one walk
     /// of the document, so callers that ask every frame cache it by revision.
     pub fn proxy_mixed(&self, item: Option<usize>) -> (bool, bool) {
@@ -667,8 +818,9 @@ impl DocState {
     }
 
     /// [`DocState::proxy_mixed`] with the gradient mesh points a solid fill color recolors
-    /// (`points`, see [`Session::fill_mesh_points`]): a mesh among them counts with the colors of
-    /// its picked points instead of its fill.
+    /// (`points`, see [`Session::fill_mesh_points`]). When comparing fills without an active row or
+    /// falling back to painted contents beside one, a mesh counts with the colors of its picked
+    /// points instead of its fill. Type paths compare their active row of each kind when every target has it.
     fn proxy_mixed_with(&self, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
         if self.selection.is_empty() {
             return (false, false);
@@ -676,8 +828,21 @@ impl DocState {
         if self.selection.symbol_part.is_some() {
             return (false, false);
         }
+        // Selected type paths compare their own fills and strokes.
+        if self.selection.is_type_paths() {
+            let shapes: Vec<Node> = self.selection.objects.iter().filter_map(|id| super::typepath::shape_of(self.doc.node(*id)?)).collect();
+            let differ = |stroke: bool| {
+                let item = item.filter(|i| shapes.iter().all(|n| n.appearance.item_of_kind(Some(*i), !stroke).is_some()));
+                shapes.windows(2).any(|w| !same_in_proxy(&proxy_paint(&w[0], stroke, item), &proxy_paint(&w[1], stroke, item)))
+            };
+            return (differ(false), differ(true));
+        }
         // Looking the first object up builds the id cache when there is none.
-        let first = self.selection.objects.first().and_then(|id| self.doc.node(*id));
+        let first =
+            self.selection.subjects().first().and_then(|id| self.doc.node(*id)).map(|node| super::appearance::selected_appearance_owner(self, node));
+        let active = |stroke: bool| first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
+        let (active_fill, active_stroke) = (active(false), active(true));
+        let targeted = self.selection.target.is_some();
         let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
         // The faces and edges of the selected Live Paint groups (or of those inside selected groups): selected as well,
         // they count with their group's.
@@ -687,29 +852,46 @@ impl DocState {
         for n in self.doc.nodes_in_order(self.selection.objects.iter().copied()) {
             #[cfg(test)]
             tests::note_gathered();
-            selected.push(n);
+            if !targeted && (active_fill.is_some() || active_stroke.is_some()) {
+                selected.push(n);
+            }
             if covered.contains(&n.id) {
                 continue;
             }
             let n = appearance_owner(&self.doc, n);
-            painted(n, true, false, &mut fills);
-            painted(n, true, true, &mut strokes);
+            if active_fill.is_none() {
+                painted(n, true, false, &mut fills);
+            }
+            if active_stroke.is_none() {
+                painted(n, true, true, &mut strokes);
+            }
         }
         let differ = |stroke: bool| {
-            let item = first.and_then(|f| f.appearance.item_of_kind(item, !stroke));
-            let set = if item.is_some() {
-                &selected
-            } else if stroke {
-                &strokes
-            } else {
-                &fills
+            let active = if stroke { active_stroke } else { active_fill };
+            let points = if stroke { &[] } else { points };
+            let top_paints = |n| {
+                let picked = picked_paints(n, points);
+                let compared = picked.is_empty().then(|| compared_paints(n, stroke));
+                picked.into_iter().chain(compared.into_iter().flatten())
             };
-            let mut paints = set.iter().flat_map(|n| match picked_paints(n, if stroke || item.is_some() { &[] } else { points }) {
-                c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-                c => c,
-            });
-            let Some(p0) = paints.next() else { return false };
-            paints.any(|p| !same_in_proxy(&p0, &p))
+            let Some((row_stack, index)) = active else {
+                let set = if stroke { &strokes } else { &fills };
+                return paints_differ(set.iter().copied().flat_map(top_paints));
+            };
+            let set = if targeted { first.as_slice() } else { &selected };
+            let mut seen = std::collections::HashSet::new();
+            paints_differ(set.iter().flat_map(|&n| {
+                let owner = super::appearance::selected_appearance_owner(self, n);
+                if !seen.insert(std::ptr::from_ref(owner)) {
+                    return vec![];
+                }
+                if let Some((source, row)) = active_paint_source(owner, row_stack, index, stroke) {
+                    return vec![proxy_paint(source, stroke, row)];
+                }
+                let mut nodes = vec![];
+                painted(appearance_owner(&self.doc, n), true, stroke, &mut nodes);
+                nodes.into_iter().flat_map(top_paints).collect()
+            }))
         };
         (differ(false), differ(true))
     }
@@ -772,12 +954,27 @@ impl Session {
     /// [`DocState::proxy_mixed`] of the active document for the Appearance panel's active item.
     /// A gradient mesh with points picked ([`Session::fill_mesh_points`]) counts with their colors.
     /// A proxy that stands for the color the active tool paints with ([`Session::tool_paints`]) is
-    /// not mixed ([`Session::proxy_source`]).
+    /// not mixed ([`Session::proxy_source`]). For selected characters with solid or no paint,
+    /// only the selected characters count.
     pub fn proxy_mixed(&self) -> (bool, bool) {
+        self.proxy_mixed_with_tally(None)
+    }
+
+    /// Use a whole-object tally when available, with selected characters overriding each applicable paint.
+    pub(crate) fn proxy_mixed_with_tally(&self, paints: Option<&SelectionPaints>) -> (bool, bool) {
         if self.tool_paints(false) && self.tool_paints(true) {
             return (false, false);
         }
-        let (fill, stroke) = self.active().map_or((false, false), |st| st.proxy_mixed_with(self.appearance_item(), &self.fill_mesh_points()));
+        let [characters_fill, characters_stroke] = self.selected_character_colors();
+        let (fill, stroke) = if characters_fill.is_some() && characters_stroke.is_some() {
+            (false, false)
+        } else if let Some(paints) = paints {
+            (paints.fill_mixed(), paints.stroke_mixed())
+        } else {
+            self.active().map_or((false, false), |st| st.proxy_mixed_with(self.appearance_item(), &self.fill_mesh_points()))
+        };
+        let fill = characters_fill.map_or(fill, |(_, mixed)| mixed);
+        let stroke = characters_stroke.map_or(stroke, |(_, mixed)| mixed);
         (fill && !self.tool_paints(false), stroke && !self.tool_paints(true))
     }
 
@@ -798,6 +995,15 @@ impl Session {
         }
         let cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
         let params = json!({});
+        let Ok(paths) = super::typepath::targets(self, &params) else { return false };
+        if !paths.is_empty() {
+            let Ok(item) = super::typepath::item(self, &params, &paths, !stroke, cmd) else { return false };
+            let (fill, line) = self.proxy_paints();
+            let shown = if stroke { line } else { fill };
+            return paths
+                .iter()
+                .all(|id| st.doc.node(*id).and_then(super::typepath::shape_of).is_some_and(|n| proxy_paint(&n, stroke, item) == shown));
+        }
         let Ok(item) = item_target(self, &params, cmd) else { return false };
         let item = item.of_kind(self, !stroke);
         let Ok(selected) = item.targets_for(self, &params, !stroke) else { return false };
@@ -927,7 +1133,10 @@ pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
         return match &sw.paint {
             Paint::Solid { .. } => swatch_solid(d, name, tint).map(Some).map_err(|e| bad("paint", e)),
             _ if tint.is_some() => Err(bad("paint", "`tint` applies to global and spot colours")),
-            Paint::Gradient(g) => Ok(Some(Paint::Gradient(Box::new(GradientPaint { swatch: Some(name.to_string()), ..(**g).clone() })))),
+            Paint::Gradient(g) => {
+                super::gradient::check_contour_enabled(s, g.gradient.kind, "paint")?;
+                Ok(Some(Paint::Gradient(Box::new(GradientPaint { swatch: Some(name.to_string()), ..(**g).clone() }))))
+            }
             other => Ok(Some(other.clone())),
         };
     }
@@ -937,6 +1146,7 @@ pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
         let stored = super::gradient::stop_colors(s, p, g);
         let g = super::gradient::link_stops(&s.doc()?.doc, g).map_err(|e| bad("paint", e))?;
         let mut gp = super::gradient::parse_gradient(&super::gradient::with_stored_stops(&g, &Paint::None, &stored)).map_err(|e| bad("paint", e))?;
+        super::gradient::check_contour_enabled(s, gp.gradient.kind, "paint")?;
         if g.get("stops").is_none() {
             // The default stops, white to black.
             gp.gradient.stops.iter_mut().for_each(|st| st.color = new_color(st.color));
@@ -1055,6 +1265,8 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
 /// Art Has Basic Appearance off, new art copies the first selected object's appearance after any
 /// command, its opacity included. An opacity that would go only to type
 /// characters, to an object selected in a symbol instance, or to no target at all is an error.
+/// A selection span places a gradient once on the targeted object or type path paint bounds.
+/// An opacity-only type path edit counts only paths with a row that takes the opacity.
 fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity: Option<f32>, fill: bool) -> Result<Value> {
     let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
     let for_tool = tool_color_params(s, p, cmd, !fill)?;
@@ -1148,15 +1360,89 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         s.remember_paint(&paint);
         return Ok(json!({"objects": 1}));
     }
+    // The type paths selected with Direct Selection or Group Selection take the paint and the
+    // opacity as a path's own fill or stroke does, and their characters keep theirs.
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    if !type_paths.is_empty() {
+        let rows = super::typepath::row_items(s, p, &type_paths, fill, cmd)?;
+        let has_item = |n: &Node| {
+            let Some(&index) = rows.get(&n.id) else { return false };
+            super::typepath::shape_of(n).is_some_and(|n| n.appearance.paint_at(index, fill).is_some())
+        };
+        if opacity.is_some() && paint.is_none() && !type_paths.iter().any(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(has_item)) {
+            return Err(bad(cmd, "no target has that fill or stroke to take the opacity"));
+        }
+        let paint = match paint {
+            Some(paint) if span => {
+                let d = &s.doc()?.doc;
+                let bounds = type_paths.iter().filter_map(|id| {
+                    let index = *rows.get(id)?;
+                    let mut n = super::typepath::shape_of(d.node(*id)?)?;
+                    if n.appearance.paint_at(index, fill).is_none() {
+                        n.appearance.set_paint_at(index, fill, Paint::None);
+                    }
+                    if !fill {
+                        restore_unpainted_stroke(&mut n.appearance, index, &paint);
+                    }
+                    item_paint_bounds(&n, index, fill)
+                });
+                Some(placed_across(bounds, paint.clone(), p))
+            }
+            paint => paint,
+        };
+        let label = match &paint {
+            None => "Opacity",
+            Some(_) if fill => "Fill Color",
+            Some(_) => "Stroke Color",
+        };
+        let mut took_opacity = 0;
+        super::typepath::edit(s, &type_paths, label, |ap, id, b| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
+            if let Some(paint) = &paint {
+                if ap.paint_at(index, fill).is_none() {
+                    ap.set_paint_at(index, fill, Paint::None);
+                }
+                if !fill {
+                    restore_unpainted_stroke(ap, index, paint);
+                }
+                let new_paint = keep_pattern_xf(paint, p, ap.paint_at(index, fill));
+                let bounds = if fill { Some(b) } else { ap.stroke_at(index).map(|st| st.paint_bounds(b)) };
+                ap.set_paint_at(index, fill, place_paint(&new_paint, p, bounds));
+                if !fill
+                    && paint.is_none()
+                    && let Some(stroke) = ap.stroke_at_mut(index)
+                {
+                    // As on a path: a stroke without paint has no weight, and its other options stay.
+                    stroke.width = 0.0;
+                }
+            }
+            if let Some(o) = opacity {
+                let item = if fill { ap.fill_at_mut(index).map(|f| &mut f.opacity) } else { ap.stroke_at_mut(index).map(|s| &mut s.opacity) };
+                if let Some(item) = item {
+                    *item = o;
+                    took_opacity += 1;
+                }
+            }
+            Ok(())
+        })?;
+        if focus {
+            s.fill_active = fill;
+        }
+        if let Some(paint) = &paint {
+            paint_new_art(s, paint, fill);
+            s.remember_paint(paint);
+        }
+        return Ok(json!({"objects": if paint.is_some() { rows.len() } else { took_opacity }}));
+    }
     // Resolve the requested targets before mutating defaults or the active proxy.
     let item = item_target(s, p, cmd)?.of_kind(s, fill);
     let selected = item.targets_for(s, p, fill)?;
     let ids = super::graph::paint_targets(&s.doc()?.doc, &selected);
+    let of = super::appearance::reference_of(s, p, &ids, item, cmd)?;
     // An opacity has nothing to go to without targets; with a paint, the defaults then stay too.
     if opacity.is_some() && ids.is_empty() {
         return Err(bad(cmd, "select objects or give ids"));
     }
-    let of = super::appearance::reference_of(s, p, item, cmd)?;
     let paint = match paint {
         Some(paint) if span => {
             // With a design's art, the gradient spans only the objects with a row equal to the art's, which take it. Each
@@ -1167,7 +1453,11 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
                 let (Some(it), Some(n)) = (it, d.node(*id)) else { continue };
                 spanned.push((*id, it.resolve(&n.appearance, fill, cmd)?));
             }
-            Some(placed_across(d, &spanned, paint, p, fill))
+            let bounds = spanned.iter().filter_map(|(id, index)| {
+                let n = d.node(*id)?;
+                item_paint_bounds(n, *index, fill).or_else(|| n.geometric_bounds())
+            });
+            Some(placed_across(bounds, paint, p))
         }
         paint => paint,
     };
@@ -1615,9 +1905,8 @@ fn paint_new_art(s: &mut Session, paint: &Paint, fill: bool) {
     }
 }
 
-/// Does `p` ask for `span: "selection"` (#2127)? Only a linear, radial, conic or diamond gradient the targets
-/// would each fit to their own bounds can span them: one with its own vector (`start`/`end`),
-/// a freeform one or a gradient swatch already has its placement.
+/// Does `p` ask for `span: "selection"` (#2127)? Only an unplaced linear, radial, conic or
+/// diamond gradient can span the targets. Freeform and contour paints use each object's shape.
 fn spans_targets(p: &Value, paint: &Paint) -> std::result::Result<bool, String> {
     match super::given(p, "span") {
         None => return Ok(false),
@@ -1629,8 +1918,8 @@ fn spans_targets(p: &Value, paint: &Paint) -> std::result::Result<bool, String> 
     if p.get("swatch").is_some() {
         return Err("span: \"selection\" places a `gradient`, not a swatch".into());
     }
-    if g.gradient.kind == vectorcraft_color::GradientKind::Freeform || g.freeform.is_some() {
-        return Err("span: \"selection\" places a linear, radial, conic or diamond gradient, not a freeform one".into());
+    if matches!(g.gradient.kind, vectorcraft_color::GradientKind::Freeform | vectorcraft_color::GradientKind::Contour) || g.freeform.is_some() {
+        return Err("span: \"selection\" requires a linear, radial, conic or diamond gradient".into());
     }
     if g.geom.is_some() {
         return Err(
@@ -1640,17 +1929,11 @@ fn spans_targets(p: &Value, paint: &Paint) -> std::result::Result<bool, String> 
     Ok(true)
 }
 
-/// `paint` placed once on the union of the bounds of `ids` (each one's fill box, or the box the
-/// stroke it edits paints: the row given with it, `None` for the topmost), at the gradient's angle
-/// and aspect: every target gets the same vector in document coordinates, so the ramp runs on
-/// across them (#2127).
-fn placed_across(d: &Document, ids: &[(NodeId, Option<usize>)], paint: Paint, p: &Value, fill: bool) -> Paint {
-    let union = ids
-        .iter()
-        .filter_map(|(id, index)| Some((d.node(*id)?, *index)))
-        .filter_map(|(n, index)| item_paint_bounds(n, index, fill).or_else(|| n.geometric_bounds()))
-        .filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
-        .reduce(|a, b| a.union(b));
+/// `paint` placed once on the union of finite `bounds`, at the gradient's angle and aspect.
+/// Callers supply each targeted object's or type path's fill box or edited stroke's paint box,
+/// so every target gets the same vector in document coordinates (#2127).
+fn placed_across(bounds: impl Iterator<Item = craft_geom::Rect>, paint: Paint, p: &Value) -> Paint {
+    let union = bounds.filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())).reduce(|a, b| a.union(b));
     let (Some(union), Paint::Gradient(g)) = (union, &paint) else { return paint };
     // An `aspect` places a radial gradient on the box already; otherwise fit it there.
     match place_paint(&paint, p, Some(union)) {
@@ -1934,7 +2217,18 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     let shown_stroke = (for_tool.is_some() && fill_only && !s.proxy_mixed().1)
         .then(|| s.proxy_source(true).map(|(n, item)| super::gradient::unplaced(&proxy_paint(&n, true, item))))
         .flatten();
-    let targets = paint_targets(s, p)?;
+    // Selected type paths swap their own fill and stroke; the defaults swap as below.
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    if !type_paths.is_empty() {
+        super::typepath::edit(s, &type_paths, "Swap Fill and Stroke", |ap, _, _| {
+            let (f, st) = (ap.fill_paint(), ap.stroke_paint());
+            ap.set_fill(st);
+            restore_unpainted_stroke(ap, None, &f);
+            ap.set_stroke(f);
+            Ok(())
+        })?;
+    }
+    let targets = if type_paths.is_empty() { paint_targets(s, p)? } else { vec![] };
     let given = !targets.is_empty();
     // A whole Live Paint group: its faces take the stroke its edges share and its edges the fill its faces share.
     let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?, false);
@@ -2010,7 +2304,26 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     // As with paint.swap, the new fill decides whether only the defaults change.
     let for_tool = tool_color_params(s, p, "paint.default", false)?;
     let p = for_tool.as_ref().unwrap_or(p);
-    let targets = paint_targets(s, p)?;
+    // Selected type paths take the default fill and stroke of other art (a redefined Default
+    // Graphic Style's, placed on each type path); the defaults reset as below.
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    if !type_paths.is_empty() {
+        let style = super::newart::redefined_default_style(&s.doc()?.doc).cloned();
+        let shapes: std::collections::HashMap<NodeId, Node> =
+            type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
+        let changed = super::typepath::edit(s, &type_paths, "Default Fill and Stroke", |ap, id, _| {
+            *ap = match (&style, shapes.get(&id)) {
+                (Some(g), Some(n)) => g.appearance_on(n).into_owned(),
+                _ => Appearance::default_art(),
+            };
+            Ok(())
+        })?;
+        if changed > 0 {
+            super::typepath::rows_changed(s);
+        }
+        s.active_appearance_item = None;
+    }
+    let targets = if type_paths.is_empty() { paint_targets(s, p)? } else { vec![] };
     let given = !targets.is_empty();
     // A whole Live Paint group: its faces lose their fill and its edges take a black 0.5 pt stroke.
     let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?, false);
@@ -2087,7 +2400,8 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Invert / Complement (`cmd`, undone as `label`): recolour the active proxy of the targets (or the
 /// default when there are none) and remember the first target's new paint. The Appearance panel's
-/// active item of the proxy's kind is recoloured in each selected object's own stack instead.
+/// active item of the proxy's kind is recolored in each selected object's or selected type path's own stack instead.
+/// Type path edits validate `target` and `aligned` before changing paint.
 fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(Color) -> Color) -> Result<Value> {
     let stroke = stroke_param(s, p, cmd)?;
     let for_tool = tool_color_params(s, p, cmd, stroke)?;
@@ -2118,13 +2432,40 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         }
         return Ok(json!({ "changed": changed as usize }));
     }
+    // Selected type paths recolor their active or topmost fill or stroke.
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    if !type_paths.is_empty() {
+        super::appearance::aligned(p, cmd)?;
+        super::appearance::targets_contents(p)?;
+        let rows = super::typepath::row_items(s, p, &type_paths, !stroke, cmd)?;
+        let first_index = type_paths.first().and_then(|id| rows.get(id).copied()).flatten();
+        let changed = super::typepath::edit(s, &type_paths, label, |ap, id, _| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
+            let paint = if stroke { ap.stroke_at_mut(index).map(|l| &mut l.paint) } else { ap.fill_at_mut(index).map(|l| &mut l.paint) };
+            if let Some(paint) = paint {
+                super::colorcmds::map_paint(paint, f);
+            }
+            Ok(())
+        })?;
+        if changed > 0
+            && let Some(shown) = super::typepath::first_paint(s, &type_paths, stroke, first_index)
+        {
+            s.remember_paint(&shown);
+        }
+        return Ok(json!({ "changed": changed }));
+    }
+    let contents = super::appearance::targets_contents(p)?;
     let ids = match super::given_objects(s, p, cmd)? {
         Some(ids) => ids,
+        None if contents => super::appearance::appearance_roots(s, p, false)?,
         None => super::edit::selected_roots(s)?,
     };
     // Read before the default is recolored, so that a bad `target` or `aligned` is refused with nothing selected too.
     let item = item_target(s, p, cmd)?;
     if ids.is_empty() {
+        if for_tool.is_none() && contents && s.doc()?.selection.target.is_some() {
+            return Ok(json!({ "changed": 0 }));
+        }
         let def = if stroke { &mut s.paint.stroke } else { &mut s.paint.fill };
         let changed = super::colorcmds::map_paint(def, f);
         let shown = def.clone();
@@ -2135,11 +2476,7 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
     // Read before the check below, so that a bad param (such as `target` or `aligned`, or an explicit `item` the art has
     // no row for) is still an error.
     let targets = super::appearance::drop_design_art_rows(s, item.targets_for(s, p, !stroke)?, item, !stroke, cmd)?;
-    let of = match item {
-        ItemTarget::Item { .. } => super::appearance::reference_of(s, p, item, cmd)?,
-        ItemTarget::Top => None,
-    };
-    let contents = super::appearance::targets_contents(p)?;
+    let of = super::appearance::reference_of(s, p, &targets, item, cmd)?;
     let ids = super::appearance::drop_design_art(&s.doc()?.doc, ids);
     // Only design art was given or selected: nothing changes, the defaults and remembered colors included.
     if ids.is_empty() {
@@ -2167,15 +2504,11 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         }
         // The proxy recolors its paints, including a colorized image's fill, without changing image pixels or pattern tiles.
         // A given group's own fills and strokes change with the objects inside it, except with `target: "contents"`; other
-        // objects change as their paint targets do (a compound path's member stands for the compound path). Design art
-        // inside a given graph or series group is left out.
+        // objects change as their paint targets do. An explicit Contents edit keeps the member's own stack.
+        // Design art inside a given graph or series group is left out.
         ItemTarget::Top => {
-            let mut roots = vec![];
-            for id in &ids {
-                if contents {
-                    roots.extend(super::contents_targets(s, &[*id])?);
-                    continue;
-                }
+            let mut roots = if contents { targets } else { vec![] };
+            for id in ids.iter().filter(|_| !contents) {
                 let d = &s.doc()?.doc;
                 let Some(n) = d.node(*id).map(|n| appearance_owner(d, n)) else { continue };
                 let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape();
@@ -2219,15 +2552,15 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
             // As the proxy shows a group: its own fill or stroke when the edit changed it, else the first object inside it
             // that is not design art (which keeps its paint). The first object given that has either shows it.
             let d = &s.doc()?.doc;
-            let mut shown_at = None;
-            for id in &ids {
+            let mut shown_at = if contents { roots.first().map(|id| (*id, None)) } else { None };
+            for id in ids.iter().filter(|_| !contents) {
                 if let Some(was) = own_before.get(id)
                     && own(d, *id).as_ref() != Some(was)
                 {
                     shown_at = Some((*id, None));
                     break;
                 }
-                let leaves = if contents { super::contents_targets(s, &[*id])? } else { leaf_targets(s, &[*id])? };
+                let leaves = leaf_targets(s, &[*id])?;
                 let leaves = leaves.into_iter().filter(|leaf| !parts_skipped.contains(leaf)).collect();
                 if let Some(leaf) = super::appearance::drop_design_art(d, leaves).first() {
                     shown_at = Some((*leaf, None));
@@ -2244,8 +2577,47 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
     Ok(r)
 }
 
+/// Set object or row transparency. With selected type paths and no ids or id, only opacity and blend
+/// on an explicit or active row are supported; matching rows change together in one undo step.
+/// Invalid non-null blend values and requests without non-null opacity or blend are refused before editing;
+/// omitted properties, nullable blend values and replayed null opacity remain omitted when forwarding a row edit.
+/// Saved null target keys count as omitted when resolving the active type path row.
 fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.set";
+    if s.doc()?.doc.mask_edit.is_none() && !super::typepath::targets(s, p)?.is_empty() {
+        for key in p.as_object().into_iter().flat_map(|p| p.keys()) {
+            if !matches!(key.as_str(), "item" | "opacity" | "blend" | "aligned" | "target" | "ids" | "id") {
+                return Err(bad(C, format!("`{key}` is not supported on a selected type path row; give ids to edit the type object")));
+            }
+        }
+        if super::appearance::targets_contents(p)? {
+            return Err(bad(C, "`target: contents` is not supported on selected type paths; give ids to edit the type object"));
+        }
+        let mut row_params = p.clone();
+        if let Some(params) = row_params.as_object_mut() {
+            params.remove("ids");
+            params.remove("id");
+        }
+        let ItemTarget::Item { index, .. } = item_target(s, &row_params, C)? else {
+            return Err(bad(C, "select a type path fill or stroke row or give `item`; give ids to edit the type object's own transparency"));
+        };
+        check_numbers(p, &["opacity"], C)?;
+        if let Some(b) = p.get("blend").filter(|v| !v.is_null())
+            && b.as_str().and_then(BlendMode::parse).is_none()
+        {
+            return Err(bad(C, format!("unknown blend mode {b}")));
+        }
+        if !["opacity", "blend"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
+            return Err(bad(C, "give opacity or blend"));
+        }
+        let mut row = json!({"index": index});
+        for key in ["opacity", "blend"] {
+            if let Some(value) = p.get(key).filter(|v| !v.is_null()) {
+                row[key] = value.clone();
+            }
+        }
+        return super::appearance::set_item(s, &row);
+    }
     // An object of a dynamic symbol instance's art selected with Direct Selection: opacity and
     // blend change that object for this instance only. Isolate, knockout and Appearance `item` /
     // `target` stay refused here (they act on the instance or a stack row).
@@ -2305,6 +2677,9 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     q.remove("item");
     q.remove("id");
     q.insert("ids".into(), json!(ids.iter().map(|id| id.0).collect::<Vec<_>>()));
+    if matches!(item, ItemTarget::Item { .. }) {
+        q.retain(|key, value| !matches!(key.as_str(), "opacity" | "blend") || !value.is_null());
+    }
     super::object::check_props(s, &Value::Object(q.clone()))?;
     // The gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso take the
     // opacity themselves, so only the mesh around them fades (#4206, #4170, #4208).
@@ -2320,7 +2695,7 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
             return ok();
         }
     }
-    let ItemTarget::Item { index, explicit, aligned } = item else {
+    let ItemTarget::Item { index, explicit, aligned, contents, .. } = item else {
         return s.execute("object.setProps", &Value::Object(q));
     };
     // Opacity and blend belong to the targeted fill/stroke; isolate/knockout/knockoutShape stay object-level.
@@ -2328,22 +2703,25 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     if !editing_mask {
         super::appearance::check_part_rows(s, p, aligned || !explicit, C)?;
     }
-    // The art of a graph design whose stack an explicit aligned item is a row of goes first: appearance.setItem leaves
-    // it as it is and matches the other objects' rows against it.
-    let of = if editing_mask || !explicit { None } else { super::appearance::design_reference(s, p, C)? };
-    if explicit {
-        let d = &s.doc()?.doc;
-        // With such art, an object has the item when it has a row equal to the art's.
-        let found = match of {
-            Some(_) => super::appearance::rows_per_target(d, of, &item_ids, &[index], true).iter().any(|r| !r.is_empty()),
-            None => item_ids.iter().any(|id| d.node(*id).is_some_and(|n| index < n.appearance.items.len())),
-        };
-        if !found {
-            return Err(bad(C, format!("no appearance item {index}")));
-        }
-    }
-    let item_ids = super::appearance::with_reference(of, &item_ids);
+    // The art of a graph design whose stack an explicit aligned item is a row of: appearance.setItem leaves it as it is
+    // and matches the other objects' rows against it.
     let (opacity, blend) = (q.remove("opacity"), q.remove("blend"));
+    let reads_row = opacity.is_some() || blend.is_some();
+    let of = if editing_mask {
+        None
+    } else if explicit {
+        if reads_row {
+            super::appearance::reference_of(s, p, &item_ids, item, C)?
+        } else {
+            super::appearance::design_reference_without_anchor_check(s, p, C)?
+        }
+    } else {
+        if reads_row {
+            item.check_anchor(s, p, &item_ids)?;
+        }
+        None
+    };
+    check_transparency_item(s, p, item, of, &item_ids, reads_row, editing_mask)?;
     if let Some(b) = &blend
         && b.as_str().and_then(BlendMode::parse).is_none()
     {
@@ -2354,9 +2732,19 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(C, format!("unknown knockout state {k}")));
     }
-    if opacity.is_some() || blend.is_some() {
-        let ids: Vec<u64> = item_ids.iter().map(|id| id.0).collect();
-        let mut row = json!({ "index": index, "ids": ids, "aligned": aligned });
+    if reads_row {
+        let mut row = json!({ "index": index, "aligned": aligned });
+        // Without explicit alignment, the active row can fall back to the first remaining target.
+        if editing_mask || (!explicit && super::appearance::listed_at(s, &item_ids, contents).is_none()) {
+            row["ids"] = json!(item_ids.iter().map(|id| id.0).collect::<Vec<_>>());
+        } else {
+            // appearance.setItem finds the same objects, and the one whose row an aligned `index` is.
+            for key in ["ids", "id", "target"] {
+                if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                    row[key] = v.clone();
+                }
+            }
+        }
         for (key, v) in [("opacity", opacity), ("blend", blend)] {
             if let Some(v) = v {
                 row[key] = v;
@@ -2368,6 +2756,40 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     s.execute("object.setProps", &Value::Object(q))
+}
+
+/// Returns an error if the explicit transparency item does not exist.
+fn check_transparency_item(
+    s: &Session,
+    p: &Value,
+    item: ItemTarget,
+    of: Option<NodeId>,
+    item_ids: &[NodeId],
+    reads_row: bool,
+    editing_mask: bool,
+) -> Result<()> {
+    let ItemTarget::Item { index, explicit: true, aligned, listed, contents } = item else {
+        return Ok(());
+    };
+    let d = &s.doc()?.doc;
+    let found = match of {
+        Some(id) if !reads_row => d.node(id).is_some_and(|n| index < n.appearance.items.len()),
+        Some(_) => super::appearance::rows_per_target(d, of, item_ids, &[index], true, 0).iter().any(|r| !r.is_empty()),
+        None if !reads_row && listed && !editing_mask => super::appearance::listed_at(s, item_ids, contents)
+            .and_then(|at| item_ids.get(at))
+            .and_then(|id| d.node(*id))
+            .or_else(|| s.first_appearance_subject())
+            .is_some_and(|n| index < n.appearance.items.len()),
+        None if aligned => {
+            let anchor = if editing_mask { 0 } else { super::appearance::aligned_anchor(s, p, item_ids) };
+            item_ids.get(anchor).and_then(|id| d.node(*id)).is_some_and(|n| index < n.appearance.items.len())
+        }
+        None => item_ids.iter().any(|id| d.node(*id).is_some_and(|n| index < n.appearance.items.len())),
+    };
+    if !found {
+        return Err(bad("transparency.set", format!("no appearance item {index}")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

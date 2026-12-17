@@ -685,7 +685,7 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
             Some(())
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-            evaluated_outlines(doc, symbols, &effects::expanded_live_group(Some(doc), n), left, out)
+            evaluated_outlines(doc, symbols, &effects::expanded_live_group_for_drawing(Some(doc), n), left, out)
         }
         NodeKind::Mesh(m) => push_outline(Some(m.lines().to_bezpath()), left, out),
         NodeKind::SymbolInstance { .. } => {
@@ -785,10 +785,12 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// ([`reshaped_art_effects_reach`]). With `after_reshape` false, they are measured on the art
 /// before those effects run ([`art_effects_reach`]), which `symbols` keeps for each symbol and
 /// linear part. With `brush` true, the members of a group or layer are measured with the room
-/// their brushed strokes leave for brush art ([`member_cull_bounds`]). With `painted_results` true,
-/// unpainted Pathfinder result pieces are omitted, including through effect-bearing ancestors,
-/// except where a remaining Rasterize image still needs their source geometry. `work` is shared
-/// across recursive calls and limits external art placements expanded for output measurement.
+/// their brushed strokes leave for brush art ([`member_cull_bounds`]). Text also includes its
+/// synthesized type path, measured like an ordinary path with its effects and brush art.
+/// With `painted_results` true, unpainted Pathfinder result pieces are omitted, including through
+/// effect-bearing ancestors, except where a remaining Rasterize image still needs their source
+/// geometry. `work` is shared across recursive calls and limits external art placements expanded
+/// for output measurement.
 fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool, painted_results: bool, work: &OutputWork) -> Option<Rect> {
     if painted_results && (!n.visible || n.is_guide() || n.is_template()) {
         return None;
@@ -906,7 +908,7 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             // Placed files can repeat nested placements as symbol definitions can.
             let Some(left) = work.remaining.get().checked_sub(1) else { return cull_bounds_in(symbols, n, after_reshape, brush, false, work) };
             work.remaining.set(left);
-            let source = p.art(n);
+            let source = p.art_in(n, Some(symbols.document()));
             if source.is_empty() {
                 cull_bounds_in(symbols, n, after_reshape, brush, false, work)
             } else if has_object_fx(n) {
@@ -1096,7 +1098,11 @@ fn placement_extent_bounds(symbols: &SymbolBoxes, n: &Node, bounds: Rect, after_
 pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let b = n.visual_bounds_with(symbols)?;
     let b = match &n.kind {
-        NodeKind::Text(t) => craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
+        NodeKind::Text(t) => {
+            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
+            craft_geom::union_opt(text, path).unwrap_or(b)
+        }
         _ => with_clip_region(symbols, n, b),
     };
     let a = live_content_reach(symbols, n);
@@ -1105,18 +1111,25 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping
 /// path clips to when geometry effects in it move or grow that region ([`effects::clip_outline`])
-/// past its plain shape, and to where its stroke paints along it. Other objects keep `b`.
+/// past its plain shape, and to where its stroke and unclipped frame background paint. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => match children.first() {
-            Some(c) if effects::needs_bake(c) => {
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+            let Some(c) = children.first() else { return b };
+            let background = matches!(c.kind, NodeKind::Text(_))
+                .then(|| c.clip_paint().background)
+                .flatten()
+                .and_then(|n| crate::brush_fx::cull_bounds(symbols, &n));
+            let b = craft_geom::union_opt(Some(b), background).unwrap_or(b);
+            if effects::needs_bake(c) {
                 let s = c.appearance.outset();
                 let region = effects::clip_outline(c).map(|(bp, _)| bp.bounding_box().inflate(s, s));
                 let painted = if has_fx(c) { visual_bounds(symbols, c) } else { None };
                 craft_geom::union_opt(craft_geom::union_opt(Some(b), region), painted).unwrap_or(b)
+            } else {
+                b
             }
-            _ => b,
-        },
+        }
         _ => b,
     }
 }
@@ -1179,7 +1192,11 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         _ => n.visual_bounds_with(symbols),
     }?;
     Some(match &n.kind {
-        NodeKind::Text(t) => craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
+        NodeKind::Text(t) => {
+            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
+            craft_geom::union_opt(text, path).unwrap_or(b)
+        }
         _ => b,
     })
 }
@@ -1222,7 +1239,7 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// ([`Node::visual_bounds_with`]) doesn't.
 fn glyphs_box(t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
     let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-    let o = outset.max(t.char_stroke_reach());
+    let o = outset.max(t.char_paint_reach());
     (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
 }
 

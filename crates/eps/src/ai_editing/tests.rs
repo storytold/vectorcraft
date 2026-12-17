@@ -826,7 +826,7 @@ fn an_artboard_larger_than_the_canvas_is_written_on_a_large_canvas() {
     let mut page = Document::new(20_000.0, 20_000.0);
     add_rect(&mut page, Rect::new(1000.0, 1000.0, 3000.0, 2000.0));
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     assert_eq!(read.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [Rect::new(0.0, 0.0, 20_000.0, 20_000.0)], "{notes:?}");
     let bounds = read.layers.iter().filter_map(|l| l.visual_bounds()).reduce(|a, b| a.union(b)).unwrap();
@@ -849,7 +849,7 @@ fn an_artboard_larger_than_the_canvas_is_written_on_a_large_canvas() {
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, instance).unwrap();
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     let mut all = vec![];
     paths(read.layers[0].children().unwrap(), &mut all);
@@ -5667,6 +5667,30 @@ fn type_written_as_outlines_leaves_no_style_for_its_colors() {
     assert!(!text.contains("/SimpleStyle"), "{text}");
 }
 
+/// The text document holds no type path paint: area type whose type path has a fill is written
+/// as type with the warning that some of its attributes are left out; without one, nothing is
+/// reported.
+#[test]
+fn a_type_paths_fill_is_warned_as_left_out() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = Document::new(300.0, 200.0);
+    let mut area = TextObject::point(Point::ZERO, "Framed", CharStyle { size: 12.0, ..CharStyle::default() });
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 60.0)) };
+    area.xf = Affine::IDENTITY;
+    let node = text_node(&mut doc, area);
+    let id = node.id;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(solid(Color::gray(0.5)), Paint::None, 0.0)));
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::TYPE_ATTRIBUTES]);
+    assert!(String::from_utf8_lossy(&out.program).contains("%AI11_BeginTextDocument"), "still written as type");
+}
+
 #[test]
 fn type_is_written_again_as_the_same_bytes() {
     let doc = typed();
@@ -9542,7 +9566,34 @@ fn every_effect_setting_written_on_an_object_is_read_back() {
     });
     assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
     assert!(p.contains("(BSVariableWidthTValuesArray)") && p.contains("(BSLeftWidthsArray)") && p.contains("(BSRightWidthsArray)"), "{p}");
-    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile));
+    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile.clone()));
+    // A closed stroke with a slid profile_start rotates into path coordinates on save and reopens matching the drawn widths.
+    let mut orig_shifted = StrokeLayer::new(black_fill(), 4.0);
+    orig_shifted.profile = Some(profile.clone());
+    orig_shifted.profile_start = 0.25;
+    let (shifted_back, shifted_warnings, shifted_p) = read_one(|doc| {
+        let ap = Appearance { items: vec![AppearanceItem::Stroke(orig_shifted.clone())], effects: vec![drop_shadow()], contents_index: None };
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+    });
+    assert!(!shifted_warnings.iter().any(|w| w == writer::EFFECTS || w == writer::STROKES), "{shifted_warnings:?}");
+    assert!(shifted_p.contains("(BSVariableWidthTValuesArray)"), "{shifted_p}");
+    let back_st = shifted_back.appearance.stroke().expect("reopened stroke");
+    assert_eq!(back_st.profile_start_norm(), 0.0);
+    let back_prof = back_st.profile.as_ref().expect("reopened width profile");
+    let (sb, sa) = back_prof.seam_limits();
+    let want_seam = profile.at(0.75);
+    assert!(
+        (sb.0 - want_seam.0).abs() < 1e-3
+            && (sb.1 - want_seam.1).abs() < 1e-3
+            && (sa.0 - want_seam.0).abs() < 1e-3
+            && (sa.1 - want_seam.1).abs() < 1e-3,
+        "reopened seam limits match shifted start: got ({sb:?}, {sa:?}), want {want_seam:?}"
+    );
+    for path_t in [0.05, 0.15, 0.24, 0.26, 0.5, 0.75, 0.95] {
+        let want = orig_shifted.profile_width_at(&profile, path_t, true);
+        let got = back_prof.at(path_t);
+        assert!((got.0 - want.0).abs() < 2e-2 && (got.1 - want.1).abs() < 2e-2, "t={path_t}: got={got:?} want={want:?}");
+    }
     // A CMYK document: a CMYK and a spot fill, a CMYK stroke, and an effect's CMYK color stay as they are.
     let mut doc = Document::new(200.0, 100.0);
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
@@ -13762,7 +13813,7 @@ fn read_with_page(doc: &Document) -> (Vec<Arc<Node>>, Vec<String>, Vec<String>) 
             *n = vectorcraft_effects::expand_live_deep(Some(doc), n);
         }
     }
-    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0);
+    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
     assert!(layers, "{notes:?}");
     (read.layers[0].children().cloned().unwrap_or_default(), warnings, notes)
 }
@@ -13845,7 +13896,7 @@ fn type_in_an_envelope_keeps_its_text_variable() {
                     *n = vectorcraft_effects::expand_live_deep(Some(&doc), n);
                 }
             }
-            let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0);
+            let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
             assert!(layers, "{what}: {notes:?}");
             let top = read.layers[0].children().cloned().unwrap_or_default();
             let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
@@ -14280,7 +14331,7 @@ fn text_wrap_offsets_on_a_large_canvas_come_back_at_their_size() {
     same_wraps(&wraps(&[back.symbols[0].art.clone()]), &symbol);
     // Beside a page of the artboard's size in points.
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     same_wraps(&wraps(read.layers[0].children().unwrap()), &want);
     same_wraps(&wraps(&[read.symbols[0].art.clone()]), &symbol);

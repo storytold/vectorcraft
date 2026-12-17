@@ -40,12 +40,13 @@ fn angles_read_back_as_they_were_set() {
 }
 
 #[test]
-fn angles_stay_in_the_fields_range_to_a_hundredth() {
+fn angles_stay_in_the_fields_range_to_a_thousandth() {
     assert_eq!(tidy(180.0), 180.0);
     assert_eq!(tidy(-180.0), 180.0);
-    assert_eq!(tidy(190.004), -170.0);
-    assert_eq!(tidy(-0.001), 0.0);
-    assert!(tidy(-0.001).is_sign_positive());
+    assert_eq!(tidy(190.0004), -170.0);
+    assert_eq!(tidy(35.2644), 35.264);
+    assert_eq!(tidy(-0.0001), 0.0);
+    assert!(tidy(-0.0001).is_sign_positive());
 }
 
 fn drag(grip: Grip, angles: [f64; 3], from: Pos2, to: Pos2, shift: bool) -> [f64; 3] {

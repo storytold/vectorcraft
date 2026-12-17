@@ -89,7 +89,8 @@ impl Target {
     /// A gradient picker edits one appearance row by index: when the proxy no longer shows the node
     /// and row it opened on (the selection changed, or a row was removed or reordered so another
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
-    /// for one opened on the default for new art when art comes behind the proxy.
+    /// for one opened on the default for new art when art comes behind the proxy, or when a text
+    /// range supplies a solid color or None while the object and row stay the same.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (stroke, owner, defaults_only) = match self {
             Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),
@@ -97,7 +98,11 @@ impl Target {
             _ => return None,
         };
         let current_owner = app.session.proxy_source_id(stroke);
-        (current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
+        let character_color = app.session.proxy_text_selection().is_some() && {
+            let (fill, line) = crate::panels::current_paints(app);
+            !matches!(if stroke { line } else { fill }, Paint::Gradient(_))
+        };
+        (character_color || current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
             .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
@@ -123,6 +128,23 @@ pub(crate) struct Open {
     /// The Recolor Artwork row it opened for, as its `from` colors and its `to` color; `None`
     /// otherwise. OK answers nothing when the row at its key no longer matches.
     pub row: Option<Value>,
+    /// The canvas this picker can sample, when it is the top dialog.
+    canvas: Option<CanvasSample>,
+}
+
+struct CanvasSample {
+    id: egui::Id,
+    document: u64,
+    reverts: u64,
+    request: Option<String>,
+}
+
+impl CanvasSample {
+    fn opening(app: &VectorcraftApp) -> Option<Self> {
+        let id = crate::canvas::canvas_id(crate::doc_windows::current(app)?);
+        let st = app.session.active()?;
+        Some(Self { id, document: st.uid, reverts: st.reverts, request: None })
+    }
 }
 
 /// What a picker's OK does when the color is still the one it opened with.
@@ -473,10 +495,9 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     if let Some((document, _, index, _)) = artboard {
         dialog = dialog.instance((document, index));
     }
-    // The wheel and a middle drag still move the canvas under the picker. Presses on it stay blocked: the app does not
-    // take the picker's canvas eyedropper request.
-    if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
-        dialog = dialog.canvas(canvas).canvas_samples(false);
+    let canvas = CanvasSample::opening(app);
+    if let Some(canvas) = &canvas {
+        dialog = dialog.canvas(canvas.id);
     }
     let id = dialogs.with(|h| h.open(dialog));
     // A picker the open replaced leaves its preview behind: end it.
@@ -498,6 +519,7 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
         preview: LivePreview::default(),
         view: Vec::new(),
         row: None,
+        canvas,
     });
     Ok(Value::Null)
 }
@@ -591,6 +613,7 @@ pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool
         preview: LivePreview::default(),
         view: Vec::new(),
         row: None,
+        canvas: None,
     });
 }
 
@@ -688,9 +711,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             child = in_own_model(child, color, converter.as_ref());
         }
         let start = child.opening().map_or(Srgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, |picked| picked.color);
-        // As for the picker opened on its own, the wheel still moves the canvas; presses on it stay blocked.
-        if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
-            child = child.canvas(canvas).canvas_samples(false);
+        let canvas = CanvasSample::opening(app);
+        if let Some(canvas) = &canvas {
+            child = child.canvas(canvas.id);
         }
         let row = super::recolor::row_identity(&dialogs, parent, &key);
         let id = dialogs.with(|h| h.open_child(child, parent));
@@ -716,6 +739,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             preview: LivePreview::default(),
             view,
             row,
+            canvas,
         });
     }
     let busy = app.screen_pick.busy();
@@ -731,6 +755,11 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
     let live = dialogs.with(|h| {
         h.get_mut_by_id::<ColorPickerDialog>(open.id).map(|d| {
             d.screen_busy(busy);
+            if let Some(canvas) = &mut open.canvas
+                && let Some(request) = d.requests().take_eyedropper()
+            {
+                canvas.request = Some(request.key);
+            }
             // A row's opening is settled on the picker's first pass, when it restores Only Web
             // Colors. Keep native opening values separately so an actual CMYK or Lab edit still applies.
             if open.row.is_some()
@@ -761,6 +790,36 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
         preview(app, open, &picked);
     }
     true
+}
+
+/// Which top picker owns this canvas's primary gesture, even if there is currently no sample to return.
+pub(crate) fn canvas_picker(app: &VectorcraftApp, canvas: egui::Id) -> Option<DialogId> {
+    let mut candidates = app.color_dialogs.pickers.iter().filter(|open| open.canvas.as_ref().is_some_and(|c| c.id == canvas)).peekable();
+    candidates.peek()?;
+    let dialogs = app.dialogs()?;
+    dialogs.with(|host| candidates.find(|open| host.stack().is_top(open.id)).map(|open| open.id))
+}
+
+/// The live request, scoped to the canvas and document the picker opened on.
+pub(crate) fn canvas_request(app: &VectorcraftApp, id: DialogId) -> Option<&str> {
+    let canvas = app.color_dialogs.pickers.iter().find(|open| open.id == id)?.canvas.as_ref()?;
+    let st = app.session.active()?;
+    if (st.uid, st.reverts) != (canvas.document, canvas.reverts) || app.screen_pick.busy() {
+        return None;
+    }
+    canvas.request.as_deref()
+}
+
+pub(crate) fn answer_canvas_pick(app: &VectorcraftApp, id: DialogId, color: Srgba) {
+    if let (Some(key), Some(dialogs)) = (canvas_request(app, id), app.dialogs()) {
+        dialogs.with(|host| {
+            if host.stack().is_top(id)
+                && let Some(dialog) = host.get_mut_by_id::<ColorPickerDialog>(id)
+            {
+                dialog.requests().answer_eyedropper(key, color);
+            }
+        });
+    }
 }
 
 /// What a closed picker did: OK writes its colour, Cancel puts the art back.

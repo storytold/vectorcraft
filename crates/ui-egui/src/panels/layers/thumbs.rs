@@ -2,6 +2,7 @@ use craft::layers::ui::thumbs::{LayerThumb, LayerThumbKind}; // PLAN: assumed pa
 use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft_geom::PathData;
 use vectorcraft_doc::{ColorMode, NodeKind, TextKind};
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::model::RowId; // PLAN: assumed document-panels-w7's `RowId::{Node(NodeId), Guide(usize), Spine(NodeId)}`
 use super::{Arc, Document, Node, NodeId};
@@ -49,9 +50,10 @@ pub(crate) fn retain_open(ctx: &egui::Context, uids: &[u64]) {
 
 /// The version of `node`'s picture in `doc`: the node's identity, since an unchanged node keeps its
 /// `Arc` allocation and an edited one gets another, the paper it is drawn on, and whether `doc` is a
-/// CMYK document, whose nodes are drawn through ink planes, plus the active color settings and profiles.
-fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>) -> Revision {
-    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, doc.color_mode == ColorMode::Cmyk, crate::panels::color_key()))
+/// CMYK document, whose nodes are drawn through ink planes, plus the active color settings,
+/// profiles and stroke trimming.
+fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>, trim: u64) -> Revision {
+    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, doc.color_mode == ColorMode::Cmyk, crate::panels::color_key(), trim))
 }
 
 /// White paper, which the Layers panel's thumbnails show art on, as the Symbols panel's do.
@@ -65,15 +67,36 @@ pub(crate) fn layer_paper(st: &vectorcraft_engine::DocState) -> Option<[u8; 4]> 
 
 /// Where the Layers panel's thumbnails come from: the rows of document `doc`.
 pub(crate) struct LayerThumbs<'a> {
-    /// The document the rows are of.
-    pub doc: &'a Arc<Document>,
-    /// The solid straight-alpha color under each thumbnail's art ([`layer_paper`]), or `None` for
-    /// transparent pixels.
-    pub paper: Option<[u8; 4]>,
+    ctx: egui::Context,
+    frame: u64,
+    budget_id: egui::Id,
+    doc: &'a Arc<Document>,
+    paper: Option<[u8; 4]>,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
+}
+
+/// Limit work started here, even when egui runs more than one pass in a frame. A render already
+/// running may go over the limit; subsequent renders use the thumbnail store's existing queue.
+const SYNC_THUMB_MS: f64 = 8.0;
+const SYNC_THUMB_COUNT: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct FrameBudget {
+    frame: u64,
+    spent_ms: f64,
+    rendered: usize,
 }
 
 // PLAN: the sheet's `tree` field is left out: `RowId` already says which rows have no picture (guides and spines).
-impl LayerThumbs<'_> {
+impl<'a> LayerThumbs<'a> {
+    /// The source of the rows of `doc`, drawn on `paper` ([`layer_paper`]) or over transparency.
+    pub(crate) fn new(ctx: &egui::Context, doc: &'a Arc<Document>, paper: Option<[u8; 4]>) -> Self {
+        let frame = ctx.cumulative_frame_nr();
+        let budget_id = egui::Id::unique(("vc-layer-thumb-budget", ctx.viewport_id()));
+        Self { ctx: ctx.clone(), frame, budget_id, doc, paper, trim: trim_key() }
+    }
+
     /// The node of the row `key` names, when it has a picture of its own to show.
     fn node(&self, key: &LayerThumb<RowId>) -> Option<Arc<Node>> {
         if key.kind != LayerThumbKind::Pixels {
@@ -84,21 +107,46 @@ impl LayerThumbs<'_> {
             _ => None,
         }
     }
+
+    fn with_budget<T>(&self, f: impl FnOnce(&mut FrameBudget) -> T) -> T {
+        self.ctx.data_mut(|data| {
+            let budget = data.get_temp_mut_or_default::<FrameBudget>(self.budget_id);
+            if budget.frame != self.frame {
+                *budget = FrameBudget { frame: self.frame, ..FrameBudget::default() };
+            }
+            f(budget)
+        })
+    }
+
+    fn render_with_clock(&self, key: &LayerThumb<RowId>, request: &ThumbRequest, now_ms: impl Fn() -> f64) -> ThumbRender {
+        let Some(node) = self.node(key) else { return ThumbRender::Blank };
+        // The web host runs its queue inline, so use its existing per-pass limit there.
+        if cfg!(target_arch = "wasm32") {
+            let light = light_row(&node, None, self.doc);
+            return render(node, self.doc.clone(), request, light, self.paper, self.trim & 1 != 0);
+        }
+        let in_budget = self.with_budget(|budget| budget.spent_ms < SYNC_THUMB_MS && budget.rendered < SYNC_THUMB_COUNT);
+        let light = in_budget && light_row(&node, None, self.doc);
+        let start = light.then(&now_ms);
+        let thumbnail = render(node, self.doc.clone(), request, light, self.paper, self.trim & 1 != 0);
+        if let Some(start) = start {
+            let duration = (now_ms() - start).max(0.0);
+            self.with_budget(|budget| {
+                budget.spent_ms += duration;
+                budget.rendered += 1;
+            });
+        }
+        thumbnail
+    }
 }
 
 impl ThumbSource<LayerThumb<RowId>> for LayerThumbs<'_> {
     fn revision(&self, key: &LayerThumb<RowId>, request: &ThumbRequest) -> Revision {
-        self.node(key).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, self.paper))
+        self.node(key).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, self.paper, self.trim))
     }
 
     fn render(&self, key: &LayerThumb<RowId>, request: &ThumbRequest) -> ThumbRender {
-        match self.node(key) {
-            Some(n) => {
-                let light = light_row(&n, None, self.doc);
-                render(n, self.doc.clone(), request, light, self.paper)
-            }
-            None => ThumbRender::Blank,
-        }
+        self.render_with_clock(key, request, craft::platform::clock::monotonic_ms)
     }
 }
 
@@ -107,25 +155,27 @@ impl ThumbSource<LayerThumb<RowId>> for LayerThumbs<'_> {
 pub(crate) struct NodeThumbs<'a, F: Fn(NodeId) -> Option<Arc<Node>>> {
     doc: &'a Arc<Document>,
     lookup: F,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
 }
 
 impl<'a, F: Fn(NodeId) -> Option<Arc<Node>>> NodeThumbs<'a, F> {
     /// The source of the rows of `doc`.
     pub(crate) fn new(doc: &'a Arc<Document>, lookup: F) -> Self {
-        Self { doc, lookup }
+        Self { doc, lookup, trim: trim_key() }
     }
 }
 
 impl<F: Fn(NodeId) -> Option<Arc<Node>>> ThumbSource<NodeThumb> for NodeThumbs<'_, F> {
     fn revision(&self, key: &NodeThumb, request: &ThumbRequest) -> Revision {
-        (self.lookup)(key.node).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, None))
+        (self.lookup)(key.node).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, None, self.trim))
     }
 
     fn render(&self, key: &NodeThumb, request: &ThumbRequest) -> ThumbRender {
         match (self.lookup)(key.node) {
             Some(n) => {
                 let light = light_row(&n, None, self.doc);
-                render(n, self.doc.clone(), request, light, None)
+                render(n, self.doc.clone(), request, light, None, self.trim & 1 != 0)
             }
             None => ThumbRender::Blank,
         }
@@ -134,14 +184,15 @@ impl<F: Fn(NodeId) -> Option<Arc<Node>>> ThumbSource<NodeThumb> for NodeThumbs<'
 
 /// The thumbnail of `node` (of `doc`) for `request`: made here and now when `light`, else as a job
 /// for a lane that stops when cancelled, over solid color `paper` when given. A node that draws
-/// nothing is `Blank`. Deferred jobs retain the requesting frame's color settings.
-pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest, light: bool, paper: Option<[u8; 4]>) -> ThumbRender {
+/// nothing is `Blank`. Both use the source's stroke trimming setting. Deferred jobs also retain
+/// the requesting frame's color settings.
+pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest, light: bool, paper: Option<[u8; 4]>, trim: bool) -> ThumbRender {
     let side = request.side;
     if light {
         thread_local! {
             static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
         }
-        return match RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side, paper)) {
+        return match with_trim_inner_lobes(trim, || RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side, paper))) {
             Some(img) => ThumbRender::Ready(crate::canvas::color_image_owned(img)),
             None => ThumbRender::Blank,
         };
@@ -152,7 +203,9 @@ pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let img = vectorcraft_color::cms::with_active(cms, || render_thumb(&mut vectorcraft_render::Renderer::new(), &doc, &node, side, paper));
+        let img = with_trim_inner_lobes(trim, || {
+            vectorcraft_color::cms::with_active(cms, || render_thumb(&mut vectorcraft_render::Renderer::new(), &doc, &node, side, paper))
+        });
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -611,7 +664,7 @@ mod tests {
 
     /// `n` of `doc` as `render` answers for a 24-point cell, weighed as a row not drawn before.
     fn rendered(doc: &Arc<Document>, n: &Arc<Node>, request: &ThumbRequest) -> ThumbRender {
-        render(n.clone(), doc.clone(), request, light_row(n, None, doc), None)
+        render(n.clone(), doc.clone(), request, light_row(n, None, doc), None, false)
     }
 
     /// `render` gives a heavy node as a job, whose pixels are those `render_thumb` makes here.
@@ -690,7 +743,8 @@ mod tests {
         let cmyk = Arc::new(edited);
         assert!(Arc::ptr_eq(&n, &node_arc(&cmyk, n.id).unwrap()), "the row's object is unchanged");
         let row = LayerThumb::pixels(RowId::Node(n.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
-        let layers = |doc: &Arc<Document>| LayerThumbs { doc, paper: None }.revision(&row, &request);
+        let ctx = egui::Context::default();
+        let layers = |doc: &Arc<Document>| LayerThumbs::new(&ctx, doc, None).revision(&row, &request);
         let link = |doc: &Arc<Document>| NodeThumbs::new(doc, |id| node_arc(doc, id)).revision(&NodeThumb { uid: 1, node: n.id }, &request);
         assert_ne!(layers(&rgb), layers(&cmyk), "the Layers row");
         assert_ne!(link(&rgb), link(&cmyk), "the Links row");
@@ -724,13 +778,13 @@ mod tests {
         let other = Arc::new(Cms::new(&settings).unwrap());
         let ready = |cms| {
             with_active(cms, || {
-                let ThumbRender::Ready(img) = render(n.clone(), doc.clone(), &request, true, None) else { panic!("the node draws") };
+                let ThumbRender::Ready(img) = render(n.clone(), doc.clone(), &request, true, None, false) else { panic!("the node draws") };
                 img
             })
         };
         let expected = ready(requested.clone());
         assert_ne!(expected.pixels, ready(other.clone()).pixels, "the two settings show different inks");
-        let make = || with_active(requested.clone(), || render(n.clone(), doc.clone(), &request, false, None));
+        let make = || with_active(requested.clone(), || render(n.clone(), doc.clone(), &request, false, None, false));
         let ThumbRender::Later(job) = make() else { panic!("a deferred picture") };
         let Ok(LoadedPicture::Image(actual)) = with_active(other, || job(&Cancel::new())) else { panic!("the job draws") };
         assert_eq!(actual.pixels, expected.pixels, "the ready picture belongs to its requested revision");
@@ -747,6 +801,76 @@ mod tests {
     }
 
     #[test]
+    fn layers_stop_starting_synchronous_thumbnails_in_one_frame() {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers.first().map(|layer| layer.id);
+        let rows: Vec<_> = (0..24)
+            .map(|_| {
+                let id = doc.alloc_id();
+                doc.insert(layer, usize::MAX, rect(id.0)).unwrap();
+                LayerThumb::pixels(RowId::Node(id), craft::layers::ui::thumbs::ThumbContents::LayerBounds)
+            })
+            .collect();
+        let doc = Arc::new(doc);
+        let request = ThumbRequest::for_cell(24.0, 1.0);
+        let ctx = egui::Context::default();
+        let source = LayerThumbs::new(&ctx, &doc, None);
+        let synchronous = rows.iter().filter(|key| matches!(source.render_with_clock(key, &request, || 0.0), ThumbRender::Ready(_))).count();
+        assert_eq!(synchronous, SYNC_THUMB_COUNT, "a single frame rendered {synchronous} thumbnails on the UI thread");
+        assert!(rows.len() > synchronous);
+    }
+
+    #[test]
+    fn thumbnail_render_cost_defers_the_rest_of_the_frame_with_identical_pixels() {
+        let (doc, node) = doc_with(|id| rect(id.0));
+        let key = LayerThumb::pixels(RowId::Node(node.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
+        let request = ThumbRequest::for_cell(24.0, 1.0);
+        let ctx = egui::Context::default();
+        let now = std::cell::Cell::new(0.0);
+        let clock = || {
+            let tick = now.get();
+            now.set(tick + 5.0);
+            tick
+        };
+        let mut synchronous = 0;
+        let mut deferred = 0;
+        let mut expected = None;
+        ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN.saturating_add(1));
+        let mut frame = ctx.run_ui(Default::default(), |ui| {
+            let source = LayerThumbs::new(ui.ctx(), &doc, Some(PAPER));
+            if ui.ctx().current_pass_index() == 0 {
+                for _ in 0..5 {
+                    match source.render_with_clock(&key, &request, clock) {
+                        ThumbRender::Ready(image) => {
+                            synchronous += 1;
+                            expected = Some(image);
+                        }
+                        ThumbRender::Later(job) => {
+                            deferred += 1;
+                            let Ok(LoadedPicture::Image(image)) = job(&Cancel::new()) else { panic!("the deferred row draws") };
+                            let before = expected.as_ref().expect("the row first rendered synchronously");
+                            assert_eq!((image.size, &image.pixels), (before.size, &before.pixels));
+                        }
+                        _ => panic!("a rectangle has a thumbnail"),
+                    }
+                }
+                ui.ctx().request_discard("test another pass within the frame");
+            } else {
+                assert!(matches!(source.render_with_clock(&key, &request, clock), ThumbRender::Later(_)), "the next pass shares the spent budget");
+            }
+        });
+        frame.textures_delta.clear();
+        assert_eq!(frame.platform_output.num_completed_passes, 2);
+        assert_eq!((synchronous, deferred), (2, 3), "only the first two simulated renders fit the frame");
+        ctx.run_ui(Default::default(), |ui| {
+            let source = LayerThumbs::new(ui.ctx(), &doc, Some(PAPER));
+            assert!(matches!(source.render_with_clock(&key, &request, clock), ThumbRender::Ready(_)), "the next frame starts a fresh budget");
+        })
+        .textures_delta
+        .clear();
+    }
+
+    #[test]
     fn layer_thumbnails_show_art_on_white_paper_unless_the_canvas_shows_the_transparency_grid() {
         let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", serde_json::json!({"width": 200, "height": 200})).unwrap();
@@ -754,12 +878,14 @@ mod tests {
         let (doc, n) = doc_with(|id| path(id.0, 3));
         let key = LayerThumb::pixels(RowId::Node(n.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
         let request = ThumbRequest::for_cell(24.0, 1.0);
-        let hidden = LayerThumbs { doc: &doc, paper: layer_paper(app.session.active().unwrap()) };
+        let ctx = egui::Context::default();
+        let hidden = LayerThumbs::new(&ctx, &doc, layer_paper(app.session.active().unwrap()));
         let img = made_now(&hidden, &key, &request);
         assert_eq!(img.pixels[0], egui::Color32::WHITE, "with the grid hidden, white paper fills the corner");
         assert!(img.pixels.iter().any(|p| p.r() < 128), "and the line draws over it");
         app.run("view.transparencyGrid", serde_json::json!({})).unwrap();
-        let shown = LayerThumbs { doc: &doc, paper: layer_paper(app.session.active().unwrap()) };
+        let ctx = egui::Context::default();
+        let shown = LayerThumbs::new(&ctx, &doc, layer_paper(app.session.active().unwrap()));
         let img = made_now(&shown, &key, &request);
         assert_eq!(img.pixels[0].a(), 0, "with the grid shown, the corner is transparent and the checkerboard shows through");
         assert_ne!(hidden.revision(&key, &request), shown.revision(&key, &request), "showing the grid draws the thumbnails again");

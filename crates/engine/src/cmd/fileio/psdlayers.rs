@@ -69,6 +69,9 @@
 //! and adjustments whose merge, their layer mask included, needs more memory than allowed aren't applied; the warnings count them
 //! and the hidden layers left out.
 //!
+//! With a layer comp (`layerComp`), each layer is first shown or hidden, moved and given the
+//! opacity, fill opacity, blend mode and knockout the comp records for it ([`super::psdcomps`]).
+//!
 //! The file is untrusted: every count, length and size is checked before anything is allocated,
 //! groups nest at most [`MAX_DEPTH`] deep (layers deeper than a document may nest merge into the
 //! group around them, with a warning), each layer's pixels, like the canvases one step of a
@@ -90,6 +93,7 @@ use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
 use vectorcraft_doc::{Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeKind, OpacityMask};
 
 use super::load::{RasterImage, as_png, stored};
+use super::psdcomps::{LayerComp, layer_settings};
 use super::psdread::{Header, Mode, Reader, byte, cmyk_profile, header, layer_channel, layer_info, long_key, row_bytes, sample, to_rgb};
 use crate::cmd::Session;
 use crate::cmd::place::text::mac_roman;
@@ -358,6 +362,10 @@ struct Record<'a> {
     /// The Knockout setting's byte (`knko`): 0 none, 1 a shallow knockout. Any other value isn't
     /// applied.
     knockout: u8,
+    /// Its `shmd` (metadata setting) block, which holds its settings for the layer comps; read only
+    /// when a comp is applied ([`with_comp`]). `None` when the record has no such block, an error
+    /// when the block runs past the record's extra data.
+    shmd: Option<Result<&'a [u8], ()>>,
 }
 
 /// The layer records of `info` (the layer count, the records, then their channels' data).
@@ -416,16 +424,17 @@ fn record<'a>(r: &mut Reader<'a>, psb: bool) -> Result<(Record<'a>, Vec<(i16, us
         effects: false,
         vector_mask: false,
         knockout: 0,
+        shmd: None,
     };
     rec.read_extra(extra, psb)?;
     Ok((rec, lengths))
 }
 
-impl Record<'_> {
+impl<'a> Record<'a> {
     /// The layer mask, blending ranges, name and tagged blocks after the record's fixed part. A
     /// damaged mask, blending ranges or name is an error; a damaged tagged block keeps what was
     /// read before it.
-    fn read_extra(&mut self, extra: &[u8], psb: bool) -> Result<(), String> {
+    fn read_extra(&mut self, extra: &'a [u8], psb: bool) -> Result<(), String> {
         let damaged = |_| DAMAGED.to_string();
         let mut e = Reader::new(extra);
         let mask = e.section(false).map_err(damaged)?;
@@ -448,12 +457,17 @@ impl Record<'_> {
         let (mut effects, mut old_effects) = (None, false);
         // Whether an adjustment block has been read.
         let mut adjusted = false;
-        while e.rest().len() >= 12 {
+        while e.rest().len() >= 8 {
             let (Ok(signature), Ok(key)) = (e.array::<4>(), e.array::<4>()) else { break };
             if !matches!(&signature, b"8BIM" | b"8B64") {
                 break;
             }
-            let Ok(data) = e.section(psb && long_key(&key)) else { break };
+            let Ok(data) = e.section(psb && long_key(&key)) else {
+                if &key == b"shmd" {
+                    self.shmd = Some(Err(()));
+                }
+                break;
+            };
             match &key {
                 b"luni" => {
                     if let Some(name) = unicode(data) {
@@ -478,6 +492,7 @@ impl Record<'_> {
                 b"lrFX" => old_effects = true,
                 b"vmsk" | b"vsms" => self.vector_mask = true,
                 b"knko" => self.knockout = data.first().copied().unwrap_or(0),
+                b"shmd" => self.shmd = Some(Ok(data)),
                 // A second adjustment block, with other blocks between them or not, makes the
                 // layer's adjustment unreadable.
                 k if ADJUSTMENTS.contains(&k) => {
@@ -2895,10 +2910,11 @@ fn cover(acc: &mut Option<Canvas>, src: &Canvas, max_alloc: u64, spend: &dyn Fn(
 /// PSD or PSB file `bytes` with its layers as layers of the document (see the module
 /// documentation), with warnings for what doesn't come in. `None` when the file has no layers (its
 /// merged image is all of it). CMYK that doesn't keep its inks converts through `cmyk` (ink amounts
-/// 0..1 → sRGB).
-pub(super) fn import(
+/// 0..1 → sRGB). With a layer comp `comp`, the layers are as it records them ([`with_comp`]).
+pub(super) fn import_comp(
     bytes: &[u8],
     hidden: bool,
+    comp: Option<&LayerComp>,
     max_alloc: u64,
     cmyk: impl Fn([f32; 4]) -> [f32; 3],
 ) -> Result<Option<(Document, Vec<String>)>, String> {
@@ -2906,14 +2922,17 @@ pub(super) fn import(
     let h = header(&mut r)?;
     // Layer info that holds only the count (which says whether the merged image has transparency)
     // has no layers either.
-    let Some(info) = layer_info(h.layers, h.psb).filter(|info| info.len() > 2) else { return Ok(None) };
-    let records = records(info, h.psb)?;
+    // With a comp, the merged image isn't what the comp shows: no layers is an error.
+    let no_layers = || if comp.is_some() { Err("the file has no layers for the layer comp".to_string()) } else { Ok(None) };
+    let Some(info) = layer_info(h.layers, h.psb).filter(|info| info.len() > 2) else { return no_layers() };
+    let mut records = records(info, h.psb)?;
     if records.is_empty() {
-        return Ok(None);
+        return no_layers();
     }
-    let items = tree(&records)?;
     let ppi = super::ppi::resolution(bytes).filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0);
     let (sx, sy) = crate::cmd::place::pt_per_px(ppi);
+    let (unread_settings, placed_layer_comps) = comp.map_or((0, 0), |comp| with_comp(&mut records, comp, (sx, sy)));
+    let items = tree(&records)?;
     let doc = Document::new(f64::from(h.width) * sx, f64::from(h.height) * sy);
     let mut b = Builder {
         h: &h,
@@ -2964,15 +2983,103 @@ pub(super) fn import(
     // Groups nest up to `MAX_DEPTH`, deeper than a document may: what is too deep merges into
     // the group around it, with a warning.
     let mut warnings = notes.warnings();
+    note(&mut warnings, unread_settings, COMP_SETTINGS_UNREAD);
+    note(&mut warnings, placed_layer_comps, PLACED_LAYER_COMPS);
     doc.limit_depth_noting(&mut warnings);
     Ok(Some((doc, warnings)))
 }
 
-/// [`import`] within the memory allowed for one image, CMYK converted with the active color
+/// The warning for layers whose layer comp settings can't be read, for one layer and for more.
+const COMP_SETTINGS_UNREAD: (&str, &str) = (
+    "1 layer's settings for the layer comp can't be read: it came in as the file stores it",
+    "{n} layers' settings for the layer comp can't be read: they came in as the file stores them",
+);
+
+const PLACED_LAYER_COMPS: (&str, &str) = (
+    "1 placed layer shows its stored pixels, not the layer comp the comp picks for it",
+    "{n} placed layers show their stored pixels, not the layer comps the comp picks for them",
+);
+
+/// [`import_comp`] without a layer comp: the layers as the file stores them.
+#[cfg(test)]
+pub(super) fn import(
+    bytes: &[u8],
+    hidden: bool,
+    max_alloc: u64,
+    cmyk: impl Fn([f32; 4]) -> [f32; 3],
+) -> Result<Option<(Document, Vec<String>)>, String> {
+    import_comp(bytes, hidden, None, max_alloc, cmyk)
+}
+
+/// [`import_comp`] within the memory allowed for one image, CMYK converted with the active color
 /// settings: what `document.open` and `file.place` read a PSD or PSB file's layers with.
-pub(crate) fn import_active(bytes: &[u8], hidden: bool) -> Result<Option<(Document, Vec<String>)>, String> {
+pub(crate) fn import_active(bytes: &[u8], hidden: bool, comp: Option<&LayerComp>) -> Result<Option<(Document, Vec<String>)>, String> {
     let cms = vectorcraft_color::cms::active();
-    import(bytes, hidden, super::MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false))
+    import_comp(bytes, hidden, comp, super::MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false))
+}
+
+/// Applies the visibility, position and appearance settings recorded for `comp`. A layer's
+/// offset moves its pixels and mask. A group's offset moves only its mask. Each child uses its
+/// own offset, if recorded. Returns the number of records kept as stored because their settings
+/// can't be read or their moves exceed the coordinate range, and the number of placed layers
+/// with an internal comp selection.
+fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64)) -> (usize, usize) {
+    let mut unread = 0;
+    let mut placed_layer_comps = 0;
+    for rec in records {
+        let Some(shmd) = rec.shmd else { continue };
+        let s = match shmd.and_then(|data| layer_settings(data, comp)) {
+            Ok(Some(s)) => s,
+            Ok(None) => continue,
+            Err(()) => {
+                unread += 1;
+                continue;
+            }
+        };
+        placed_layer_comps += usize::from(s.placed_layer_comp);
+        if let Some((dx, dy)) = s.offset
+            && move_comp_layer(rec, dx, dy, scale).is_none()
+        {
+            unread += 1;
+            continue;
+        }
+        if let Some(visible) = s.visible {
+            rec.hidden = !visible;
+        }
+        if let Some(opacity) = s.opacity {
+            rec.opacity = opacity;
+        }
+        if let Some(fill) = s.fill {
+            rec.fill = fill;
+        }
+        if let Some(key) = s.blend {
+            rec.blend = blend(&key);
+        }
+        if let Some(knockout) = s.knockout {
+            rec.knockout = knockout;
+        }
+        // Effects the comp switches on aren't applied: the warnings count them.
+        rec.effects |= s.effects;
+    }
+    (unread, placed_layer_comps)
+}
+
+/// Moves the layer and its mask if every moved edge fits in an `i32` and is within
+/// the document coordinate limit after converting pixels to points.
+fn move_comp_layer(rec: &mut Record<'_>, dx: i64, dy: i64, (sx, sy): (f64, f64)) -> Option<()> {
+    let edge = |value: i32, offset, scale: f64| {
+        let px = i32::try_from(i64::from(value).checked_add(offset)?).ok()?;
+        ((f64::from(px) * scale).abs() <= crate::MAX_COORD).then_some(px)
+    };
+    let moved = |b: Bounds| {
+        Some(Bounds { top: edge(b.top, dy, sy)?, left: edge(b.left, dx, sx)?, bottom: edge(b.bottom, dy, sy)?, right: edge(b.right, dx, sx)? })
+    };
+    let bounds = if matches!(rec.divider, 1 | 2) { rec.bounds } else { moved(rec.bounds)? };
+    if let Some(mask) = &mut rec.mask {
+        mask.bounds = moved(mask.bounds)?;
+    }
+    rec.bounds = bounds;
+    Some(())
 }
 
 /// What a PSD or PSB file holds (`document.psdInfo`, the PSD Import Options dialog).
@@ -2995,8 +3102,9 @@ pub struct PsdInfo {
 }
 
 /// What PSD or PSB file `bytes` holds, read from its header, its slices and its layer records
-/// without decoding any pixels. A file without layer records, or whose layer records can't be read, has no layers: it
-/// opens and places as its merged image.
+/// without decoding any pixels. A file without layer records, or whose layer records can't be
+/// read, has zero layers. Without `layerComp`, the file opens and places as its merged image.
+/// Opening or placing the file with `layerComp` returns an error.
 pub fn info(bytes: &[u8]) -> Result<PsdInfo, String> {
     let mut r = Reader::new(bytes);
     let h = header(&mut r)?;
@@ -3019,7 +3127,11 @@ const INFO: &str = "document.psdInfo";
 pub(super) fn psd_info(_: &mut Session, p: &Value) -> crate::cmd::Result<Value> {
     let bytes = super::source(p, INFO)?.bytes;
     let i = info(&bytes).map_err(super::load::err)?;
-    Ok(json!({
+    let (comps, comps_error): (Vec<Value>, _) = match super::psdcomps::comps(&bytes) {
+        Ok(comps) => (comps.into_iter().map(|c| json!({"id": c.id, "name": c.name, "comment": c.comment})).collect(), None),
+        Err(error) => (vec![], Some(error)),
+    };
+    let mut result = json!({
         "format": if i.psb { "psb" } else { "psd" },
         "width": i.width,
         "height": i.height,
@@ -3027,5 +3139,10 @@ pub(super) fn psd_info(_: &mut Session, p: &Value) -> crate::cmd::Result<Value> 
         "hiddenLayers": i.hidden,
         "groups": i.groups,
         "slices": i.slices,
-    }))
+        "layerComps": comps,
+    });
+    if let Some(error) = comps_error {
+        result["layerCompsError"] = json!(error);
+    }
+    Ok(result)
 }

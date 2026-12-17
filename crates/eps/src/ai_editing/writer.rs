@@ -1342,12 +1342,15 @@ impl<'a> Writer<'a> {
         let Some((first, rest)) = children.split_first() else { return };
         self.object_carrier(first);
         // Nothing to clip by hides the clipped art.
-        let Some((outline, rule)) = vectorcraft_effects::clip_outline(first) else { return };
         let mut paint = first.clip_paint();
-        for part in [&mut paint.fill, &mut paint.stroke].into_iter().flatten() {
+        for part in [&mut paint.background, &mut paint.fill, &mut paint.stroke].into_iter().flatten() {
             part.extras_mut().wrap = None;
             part.name = None;
         }
+        if let Some(background) = &paint.background {
+            self.node(background);
+        }
+        let Some((outline, rule)) = vectorcraft_effects::clip_outline(first) else { return };
         let outer = self.clip.clone();
         let region = self.cut(&PathData::from_bezpath(&outline), rule);
         self.clip = Some(region);

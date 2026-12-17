@@ -402,7 +402,7 @@ fn top_level_symbol_uses_page_art_beside_live_path() {
     let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{}\n%AI10_EndSymbol\n", square(0, 0));
     let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
     let art = native(&(symbol + &layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &format!("{instance}\n{}", square(70, 10)))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(kinds(&doc.layers[1]), ["group[1]", "path"]);
@@ -415,7 +415,7 @@ fn group_with_only_symbol_instance_uses_page_art() {
     let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{}\n%AI10_EndSymbol\n", square(0, 0));
     let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
     let art = native(&(symbol + &layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(instance))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(kinds(&doc.layers[1]), ["group[1]"]);
@@ -432,7 +432,7 @@ fn unread_group_uses_page_opacity_once() {
     let mut page = pdf_two_squares();
     let id = page.layers[0].children().unwrap()[1].id;
     page.node_mut(id).unwrap().opacity = 0.5;
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     let replacement = &doc.layers[1].children().unwrap()[0];
@@ -449,7 +449,7 @@ fn unread_group_with_unidentified_transparency_uses_page_document() {
     let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
     let group = format!("0 Ae\nu\n{instance}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW");
     let art = native(&(symbol + &layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &group)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("appearance is not identifiable")), "{notes:?}");
@@ -459,7 +459,7 @@ fn unread_group_with_unidentified_transparency_uses_page_document() {
 fn group_with_only_placed_file_without_preview_uses_page_art() {
     let placed = "%AI5_BeginPlace\n[1 0 0 1 0 0] 50 10 54 14 (missing) `\n~\n%AI5_EndPlace";
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(placed))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(kinds(&doc.layers[1]), ["group[1]"]);
@@ -474,7 +474,7 @@ fn group_with_only_placed_file_without_preview_uses_page_art() {
 fn a_linked_image_without_pixels_is_compared_with_the_pdf_part() {
     let linked = "%AI5_File:\n%AI5_BeginRaster\n(photo.tif) 0 XG\n[ 10 0 0 10 50 54 ] 0 0 4 4 4 4 8 3 0 0 0 0 XF\n%AI5_EndRaster";
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Linked", true, linked)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
 }
@@ -483,7 +483,7 @@ fn a_linked_image_without_pixels_is_compared_with_the_pdf_part() {
 fn top_level_pattern_uses_page_art_beside_live_path() {
     let body = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}\n{}", square_path(50, 10), square(70, 10));
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(kinds(&doc.layers[1]), ["group[1]", "path"]);
@@ -495,7 +495,7 @@ fn top_level_pattern_uses_page_art_beside_live_path() {
 fn pattern_set_in_plain_group_replaces_later_sibling_from_page_art() {
     let group = os1_group(&format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", square_path(50, 10)));
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &format!("{group}\n{}", square_path(70, 10)))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(kinds(&doc.layers[1]), ["group[1]", "group[1]"]);
@@ -507,7 +507,7 @@ fn pattern_set_in_plain_group_replaces_later_sibling_from_page_art() {
 fn top_level_placed_file_without_preview_uses_page_art() {
     let placed = "%AI5_BeginPlace\n[1 0 0 1 0 0] 50 10 54 14 (missing) `\n~\n%AI5_EndPlace";
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &format!("{placed}\n{}", square(70, 10)))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(kinds(&doc.layers[1]), ["group[1]", "path"]);
@@ -529,7 +529,7 @@ fn nested_previewless_placed_file_at_box_corner_falls_back() {
         Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(fill)], ..Default::default() }),
     )
     .unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "a nested placeholder has no group-wide corner alternative: {notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
 }
@@ -549,7 +549,7 @@ fn group_with_previewless_placed_file_and_readable_sibling_keeps_sibling() {
         Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(fill)], ..Default::default() }),
     )
     .unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     if read {
         let mixed = doc.layers.iter().find(|layer| layer.name.as_deref() == Some("Mixed")).unwrap();
         assert!(
@@ -579,7 +579,7 @@ fn previewless_placed_file_tries_corner_when_first_box_contains_live_art() {
         Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(fill)], ..Default::default() }),
     )
     .unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Placed"]);
     assert_eq!(kinds(&doc.layers[0]), ["path"]);
@@ -602,7 +602,7 @@ fn replaced_page_art_reids_opacity_mask_art() {
         vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(mask_fill)], ..Default::default() },
     );
     page.node_mut(page_node_id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     let replacement = &doc.layers[0].children().unwrap()[0].children().unwrap()[0];
     let mask = replacement.extras().mask.as_ref().unwrap();
@@ -673,7 +673,7 @@ fn top_level_placed_file_replacement_keeps_page_image_data() {
     );
     page.insert(Some(page.layers[0].id), 1, image).unwrap();
 
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     let replacement = &doc.layers[1].children().unwrap()[0];
@@ -705,7 +705,7 @@ fn top_level_pattern_replacement_keeps_gradient_stop_swatch() {
     }
     .into();
 
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     let group = &doc.layers[1].children().unwrap()[0];
     let replacement = &group.children().unwrap()[0];
@@ -750,7 +750,7 @@ fn named_pattern_replacement_art() -> String {
 fn same_named_pattern_in_page_art_keeps_editing_layers() {
     let art = named_pattern_replacement_art();
     let page = page_with_named_pattern(&art, false);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(doc.patterns.iter().filter(|p| p.name == "Dots").count(), 1);
@@ -773,7 +773,7 @@ fn copied_page_pattern_reids_its_mask_art() {
         layer("Live", true, &square(10, 10)),
         layer("Mixed", true, &format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", square_path(50, 10)))
     ));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     let mask = doc.pattern("Dots").unwrap().art[0].extras().mask.as_ref().unwrap();
     assert_ne!(mask.art.id, mask_id);
@@ -784,7 +784,7 @@ fn copied_page_pattern_reids_its_mask_art() {
 fn different_named_pattern_in_page_art_falls_back() {
     let art = named_pattern_replacement_art();
     let page = page_with_named_pattern(&art, true);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("page art conflicts with pattern Dots")), "{notes:?}");
@@ -798,7 +798,7 @@ fn partly_overlapping_page_art_does_not_replace_an_object() {
     let id = page.layers[0].id;
     let square = page.reid(&other.layers[0].children().unwrap()[0]);
     page.insert(Some(id), 1, square).unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("page art wasn't found")), "{notes:?}");
@@ -831,7 +831,7 @@ fn grouped_page_across_unread_and_neighbor(clipped: bool) -> Document {
 fn clipped_pdf_group_across_unread_and_neighbor_falls_back() {
     let body = format!("{}\n{}", os1_group(&format!("{}\nZZ", square(50, 10))), square(70, 10));
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), grouped_page_across_unread_and_neighbor(true), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), grouped_page_across_unread_and_neighbor(true), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("clipping or appearance ancestor")), "{notes:?}");
@@ -841,7 +841,7 @@ fn clipped_pdf_group_across_unread_and_neighbor_falls_back() {
 fn plain_pdf_group_across_unread_and_neighbor_uses_child() {
     let body = format!("{}\n{}", os1_group(&format!("{}\nZZ", square(50, 10))), square(70, 10));
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), grouped_page_across_unread_and_neighbor(false), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), grouped_page_across_unread_and_neighbor(false), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     replacement_is_cyan(&doc, 1, 0);
@@ -858,7 +858,7 @@ fn live_art_inside_unread_bounds_falls_back_instead_of_drawing_twice() {
     let node = Node::path(page.alloc_id(), inner, appearance);
     let layer_id = page.layers[0].id;
     page.insert(Some(layer_id), 2, node).unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("bounds also contain live art")), "{notes:?}");
@@ -874,7 +874,7 @@ fn live_art_crossing_unread_bounds_by_half_a_point_falls_back() {
     let node = Node::path(page.alloc_id(), path, appearance);
     let layer = page.layers[0].id;
     page.insert(Some(layer), 1, node).unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("bounds also contain live art")), "{notes:?}");
@@ -892,7 +892,7 @@ fn overlapping_unread_objects_cannot_claim_the_same_page_art() {
     page.remove(node.id).unwrap();
     let replacement = Node::path(page.alloc_id(), path, (*node.appearance).clone());
     page.insert(Some(layer), 0, replacement).unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("more than one unread object")), "{notes:?}");
@@ -902,7 +902,7 @@ fn overlapping_unread_objects_cannot_claim_the_same_page_art() {
 fn top_level_pattern_without_page_art_falls_back() {
     let body = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", square_path(50, 10));
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("page art wasn't found")), "{notes:?}");
@@ -912,7 +912,7 @@ fn top_level_pattern_without_page_art_falls_back() {
 fn top_level_placed_file_without_page_art_falls_back() {
     let placed = "%AI5_BeginPlace\n[1 0 0 1 0 0] 50 10 54 14 (missing) `\n~\n%AI5_EndPlace";
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, placed)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("page art wasn't found")), "{notes:?}");
@@ -953,7 +953,7 @@ fn middle_differs() -> (String, Document) {
 #[test]
 fn an_object_that_draws_differently_comes_in_as_the_page_art() {
     let (art, page) = middle_differs();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Back", "Front"]);
     assert_eq!(kinds(&doc.layers[0]), ["path"]);
@@ -970,7 +970,7 @@ fn two_differing_objects_on_different_layers_are_both_replaced() {
     let front = format!("{}\n{}", square_16(52, YELLOW), square_16(76, BLACK));
     let art = native(&(layer("Back", true, &back) + &layer("Front", true, &front)));
     let page = page_16(&[(4.0, 74.0, PAGE_CYAN), (28.0, 74.0, PAGE_YELLOW), (52.0, 74.0, PAGE_YELLOW), (76.0, 74.0, PAGE_CYAN)]);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Back", "Front"]);
     assert_eq!(kinds(&doc.layers[0]), ["group[1]", "path"]);
@@ -989,7 +989,7 @@ fn a_differing_wrap_object_keeps_its_wrap_options() {
     let front = format!("{}\n{WRAP_OPTIONS}{}", square_16(40, BLACK), square_16(76, YELLOW));
     let art = native(&(layer("Back", true, &square_16(4, YELLOW)) + &layer("Front", true, &front)));
     let page = page_16(&[(4.0, 74.0, PAGE_YELLOW), (40.0, 74.0, PAGE_CYAN), (76.0, 74.0, PAGE_YELLOW)]);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(kinds(&doc.layers[1]), ["group[1]", "path"]);
     replacement_is_cyan(&doc, 1, 0);
@@ -1003,7 +1003,7 @@ fn a_differing_group_holding_a_wrap_object_still_falls_back() {
     let front = format!("{group}\n{}", square_16(76, YELLOW));
     let art = native(&(layer("Back", true, &square_16(4, YELLOW)) + &layer("Front", true, &front)));
     let page = page_16(&[(4.0, 74.0, PAGE_YELLOW), (40.0, 74.0, PAGE_CYAN), (76.0, 74.0, PAGE_YELLOW)]);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(!notes.iter().any(|n| n.starts_with("objects that drew")), "{notes:?}");
@@ -1014,7 +1014,7 @@ fn a_page_that_differs_everywhere_still_comes_in_as_its_pdf_part() {
     let front = format!("{}\n{}", square_16(40, BLACK), square_16(76, BLACK));
     let art = native(&(layer("Back", true, &square_16(4, BLACK)) + &layer("Front", true, &front)));
     let page = page_16(&[(4.0, 74.0, PAGE_CYAN), (40.0, 74.0, PAGE_CYAN), (76.0, 74.0, PAGE_CYAN)]);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("weren't read") && n.contains("differs from the page's")), "{notes:?}");
@@ -1026,7 +1026,7 @@ fn a_page_object_outside_every_layer_object_still_falls_back() {
     let front = format!("{}\n{}", square_16(40, YELLOW), square_16(76, YELLOW));
     let art = native(&(layer("Back", true, &square_16(4, YELLOW)) + &layer("Front", true, &front)));
     let page = page_16(&[(4.0, 74.0, PAGE_YELLOW), (40.0, 74.0, PAGE_YELLOW), (76.0, 74.0, PAGE_YELLOW), (40.0, 20.0, PAGE_CYAN)]);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("differs from the page's")), "{notes:?}");
@@ -1039,7 +1039,7 @@ fn a_differing_object_with_live_art_inside_falls_back() {
     let front = format!("{group}\n{}\n{}", square_16(22, YELLOW), square_16(76, YELLOW));
     let art = native(&layer("Front", true, &front));
     let page = page_16(&[(4.0, 74.0, PAGE_CYAN), (22.0, 74.0, PAGE_YELLOW), (40.0, 74.0, PAGE_YELLOW), (76.0, 74.0, PAGE_YELLOW)]);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("differs from the page's")), "{notes:?}");
@@ -1048,7 +1048,7 @@ fn a_differing_object_with_live_art_inside_falls_back() {
 #[test]
 fn trusted_editing_data_keeps_a_differing_object() {
     let (art, page) = middle_differs();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, true, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, true, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Back", "Front"]);
     assert_eq!(kinds(&doc.layers[1]), ["path", "path"]);
@@ -1061,7 +1061,7 @@ fn a_differing_object_on_an_unnamed_layer_is_counted_under_its_panel_name() {
     let front = format!("{}\n{}", square_16(40, BLACK), square_16(76, YELLOW));
     let art = native(&(layer("Back", true, &square_16(4, YELLOW)) + &layer("", true, &front)));
     let page = page_16(&[(4.0, 74.0, PAGE_YELLOW), (40.0, 74.0, PAGE_CYAN), (76.0, 74.0, PAGE_YELLOW)]);
-    let (_, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (_, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     let note = "objects that drew differently from the file's own page came in as its art: <Layer> (1)";
     assert!(notes.iter().any(|n| n == note), "{notes:?}");
@@ -1091,7 +1091,7 @@ fn at_most_64_differing_objects_come_in_as_the_page_art() {
             let n = Node::path(page.alloc_id(), path, vectorcraft_doc::Appearance { items: vec![item], ..Default::default() });
             page.insert(Some(layer_id), i, n).unwrap();
         }
-        crate::layered_ai(&private(&native(&layer("Grid", true, &art))), page, vec![], false, false, 1.0)
+        crate::layered_ai(&private(&native(&layer("Grid", true, &art))), page, vec![], false, false, 1.0).unwrap()
     };
     let (_, notes, read) = grid(64);
     assert!(read, "{notes:?}");
@@ -1121,7 +1121,7 @@ fn a_differing_object_under_the_type_of_a_text_object_that_stays_falls_back() {
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(34.0, 69.0), "Hi", style);
     let text = Node::new(page.alloc_id(), NodeKind::Text(Box::new(text)));
     page.insert(Some(layer_id), 1, text).unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(!notes.iter().any(|n| n.starts_with("objects that drew")), "{notes:?}");
@@ -1148,7 +1148,7 @@ fn unread_object_on_second_artboard_takes_second_page_art() {
     let node = Node::path(page.alloc_id(), path, appearance);
     let layer = page.layers[0].id;
     page.insert(Some(layer), 1, node).unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     replacement_is_cyan(&doc, 1, 0);
@@ -1183,7 +1183,7 @@ fn page_art_from_second_artboard_moves_its_pattern_tile() {
     let node = Node::path(page.alloc_id(), path, appearance);
     let layer = page.layers[0].id;
     page.insert(Some(layer), 1, node).unwrap();
-    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     let replacement = &doc.layers[1].children().unwrap()[0].children().unwrap()[0];
     assert_eq!(replacement.visual_bounds().unwrap(), craft_geom::Rect::new(50.0, 196.0, 54.0, 200.0));
@@ -1197,7 +1197,7 @@ fn page_art_from_second_artboard_moves_its_pattern_tile() {
 fn unknown_operator_between_objects_falls_back() {
     let body = format!("{}\nZZ\n{}", square(50, 10), square(70, 10));
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("`ZZ`")), "{notes:?}");
@@ -1224,7 +1224,7 @@ fn unread_pattern_inside_one_object_uses_page_art_and_keeps_layers() {
                 &format!("{}\n{}", os1_group(&format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", square_path(50, 10))), square(70, 10)),
             )),
     );
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(kinds(&doc.layers[0]), ["path"]);
@@ -1236,7 +1236,7 @@ fn unread_pattern_inside_one_object_uses_page_art_and_keeps_layers() {
 #[test]
 fn unknown_operator_inside_group_uses_page_art() {
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_split_square(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_split_square(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     assert_eq!(kinds(&doc.layers[1]), ["group[2]"]);
@@ -1247,7 +1247,7 @@ fn unknown_operator_inside_group_uses_page_art() {
 #[test]
 fn unread_object_on_hidden_layer_stays_left_out() {
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Hidden", false, &os1_group(&format!("{}\nZZ", square(50, 10))))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Live", "Hidden"]);
     assert!(notes.iter().any(|n| n.contains("left out of them")), "{notes:?}");
@@ -1256,7 +1256,7 @@ fn unread_object_on_hidden_layer_stays_left_out() {
 #[test]
 fn unread_object_without_page_art_falls_back() {
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("page art wasn't found")), "{notes:?}");
@@ -1265,7 +1265,7 @@ fn unread_object_without_page_art_falls_back() {
 #[test]
 fn unclosed_unread_group_falls_back() {
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &format!("u\n{}\nZZ", square(50, 10)))));
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     assert_eq!(names(&doc), ["Layer 1"]);
     assert!(notes.iter().any(|n| n.contains("closes something it didn't open")), "{notes:?}");
@@ -1313,7 +1313,7 @@ fn an_ai_file_with_an_image_past_2_25_pixels_keeps_its_layers() {
     // 6,000 × 6,000 pixels, each row black and white in turn ('U' is 01010101).
     let image = raster_1bit("0.0005 0 0 0.0005 50 14", (6000, 6000), &"U".repeat(750 * 6000));
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Texture", true, &image)));
-    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(read, "{warnings:?}");
     assert_eq!(names(&d), ["Live", "Texture"]);
     assert_eq!(kinds(&d.layers[0]), ["path"]);
@@ -1355,7 +1355,7 @@ fn an_ai_image_past_the_target_size_is_reduced_and_keeps_the_layers() {
     let image = raster_1bit("1 0 0 1 50 14", (17, 13), &rows);
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Texture", true, &image)));
     let (d, warnings, read) = crate::import::ai::with_image_limits(20, 1 << 31, 512 << 20, || {
-        crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0)
+        crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap()
     });
     assert!(read, "{warnings:?}");
     assert_eq!(names(&d), ["Live", "Texture"]);
@@ -1398,16 +1398,18 @@ fn an_ai_image_past_the_target_size_is_reduced_and_keeps_the_layers() {
 fn an_ai_image_past_the_hard_limits_comes_in_as_the_pages_art() {
     let image = raster_1bit("1 0 0 1 50 14", (4, 4), &"\0".repeat(4));
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Texture", true, &image)));
-    let (d, notes, read) =
-        crate::import::ai::with_image_limits(20, 15, 512 << 20, || crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0));
+    let (d, notes, read) = crate::import::ai::with_image_limits(20, 15, 512 << 20, || {
+        crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0).unwrap()
+    });
     assert!(read, "{notes:?}");
     assert_eq!(names(&d), ["Live", "Texture"]);
     assert_eq!(kinds(&d.layers[1]), ["group[1]"]);
     replacement_is_cyan(&d, 1, 0);
     assert!(notes.iter().any(|n| n.contains("very large images") && n.contains("they came in as the page's art")), "{notes:?}");
     // Past the bytes the samples may take, too.
-    let (_, notes, read) =
-        crate::import::ai::with_image_limits(20, 1 << 31, 1, || crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0));
+    let (_, notes, read) = crate::import::ai::with_image_limits(20, 1 << 31, 1, || {
+        crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0).unwrap()
+    });
     assert!(read && notes.iter().any(|n| n.contains("very large images")), "{notes:?}");
     let (d, notes) = crate::import::ai::with_image_limits(20, 15, 512 << 20, || crate::ai_alone(&private(&art))).unwrap();
     assert_eq!(names(&d), ["Live", "Texture"]);
@@ -1452,7 +1454,7 @@ fn type_of_the_page_inside_a_placed_file_needs_no_text_object() {
         d
     };
     for data in [&at_origin, &at_corner] {
-        let (d, warnings, read) = crate::layered_ai(&private(data), pdf(38.0), vec![], false, false, 1.0);
+        let (d, warnings, read) = crate::layered_ai(&private(data), pdf(38.0), vec![], false, false, 1.0).unwrap();
         assert!(read, "{warnings:?}");
         assert_eq!(names(&d), ["Pages"]);
         let mut links = vec![];
@@ -1460,7 +1462,7 @@ fn type_of_the_page_inside_a_placed_file_needs_no_text_object() {
         assert_eq!(links, ["/files/pages.pdf"], "{warnings:?}");
         assert!(warnings.iter().all(|w| !w.contains("no text object")), "the type is the placed file's, not left out: {warnings:?}");
         // Type beside the placed file is a text object's, which the layers don't have.
-        let (_, warnings, read) = crate::layered_ai(&private(data), pdf(5.0), vec![], false, false, 1.0);
+        let (_, warnings, read) = crate::layered_ai(&private(data), pdf(5.0), vec![], false, false, 1.0).unwrap();
         assert!(!read, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("its layers have no text objects")), "{warnings:?}");
     }
@@ -1476,7 +1478,7 @@ fn type_of_the_page_inside_a_placed_file_needs_no_text_object() {
         Node::new(page.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 90.0), "Note", style))));
     let layer_id = page.layers[0].id;
     page.insert(Some(layer_id), 2, note).unwrap();
-    let (d, warnings, read) = crate::layered_ai(&private(&both), page, vec![], false, false, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&both), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{warnings:?}");
     assert_eq!(text_of(&d.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Note"], "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
@@ -1498,8 +1500,9 @@ fn an_ai_file_that_comes_in_as_its_pdf_part_keeps_the_swatches_of_its_palette() 
     let gold = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.2, 0.9, 0.1));
     part.swatches.push(vectorcraft_color::swatch::Swatch { name: "Gold ink".into(), paint: gold, global: true, spot: true });
     // An image past 2^25 pixels isn't read here, and the page has no art of its own in its box.
-    let (d, warnings, read) =
-        crate::import::ai::with_image_limits(1 << 26, 1 << 25, 512 << 20, || crate::layered_ai(&private(&art), part, vec![], false, true, 1.0));
+    let (d, warnings, read) = crate::import::ai::with_image_limits(1 << 26, 1 << 25, 512 << 20, || {
+        crate::layered_ai(&private(&art), part, vec![], false, true, 1.0).unwrap()
+    });
     assert!(!read, "the PDF part is used: {warnings:?}");
     let swatches: Vec<&str> = d.swatches.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(swatches, ["[None]", "White", "Gold ink"], "{warnings:?}");
@@ -1515,7 +1518,7 @@ fn an_ai_file_without_layers_keeps_the_gradients_of_its_palette_unlinked() {
     let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
     let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Sky)\nPc\nPB\n%AI5_EndPalette\n";
     let art = native(&format!("{sky}{palette}"));
-    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     let swatches: Vec<&str> = d.swatches.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(swatches, ["[None]", "Sky"], "{warnings:?}");
@@ -1537,6 +1540,7 @@ fn an_ai_file_that_comes_in_as_its_pdf_part_notes_its_palette_names_in_a_legacy_
     // An image past 2^25 pixels isn't read here, and the page has no art of its own in its box.
     let (d, warnings, read) = crate::import::ai::with_image_limits(1 << 26, 1 << 25, 512 << 20, || {
         crate::layered_ai_from(crate::AiLayers::decode(&private(&art)), pdf_part(10.0, 86.0), vec![], false, true, 1.0, crate::NameEncoding::Korean)
+            .unwrap()
     });
     assert!(!read, "the PDF part is used: {warnings:?}");
     let groups: Vec<&str> = d.swatch_groups.iter().map(|g| g.name.as_str()).collect();
@@ -1575,7 +1579,8 @@ fn an_ai_library_without_layers_reads_its_names_in_a_legacy_encoding() {
         true,
         1.0,
         crate::NameEncoding::Korean,
-    );
+    )
+    .unwrap();
     assert!(!read, "{warnings:?}");
     assert_eq!(vectorcraft_brush::library(&d).iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["빨강"], "{warnings:?}");
     assert_eq!(d.graphic_styles.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["빨강"], "{warnings:?}");
@@ -1599,7 +1604,7 @@ fn a_renamed_pattern_of_a_file_without_layers_has_a_note_on_its_legacy_name() {
     let mut part = pdf_part(10.0, 86.0);
     part.patterns.push(vectorcraft_doc::PatternDef::new("빨강", vec![]));
     let (d, warnings, read) =
-        crate::layered_ai_from(crate::AiLayers::decode(&private(&art)), part, vec![], false, true, 1.0, crate::NameEncoding::Korean);
+        crate::layered_ai_from(crate::AiLayers::decode(&private(&art)), part, vec![], false, true, 1.0, crate::NameEncoding::Korean).unwrap();
     assert!(!read, "{warnings:?}");
     assert!(d.pattern("빨강 2").is_some(), "{:?}", d.patterns.iter().map(|p| &p.name).collect::<Vec<_>>());
     let notes: Vec<&String> = warnings.iter().filter(|w| w.contains("isn't UTF-8")).collect();
@@ -1615,7 +1620,7 @@ fn an_ai_file_without_layers_keeps_the_patterns_of_its_palette() {
     let palette =
         "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Dots)\nPc\nPB\n%AI5_EndPalette\n";
     let art = native(&format!("{dots}{palette}"));
-    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     let swatches: Vec<&str> = d.swatches.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(swatches, ["[None]", "White", "Dots"], "{warnings:?}");
@@ -1626,7 +1631,7 @@ fn an_ai_file_without_layers_keeps_the_patterns_of_its_palette() {
     let pic = "%AI3_BeginPattern: (Pic)\n(Pic) 0 0 4 4\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n[ 4 0 0 4 0 4 ] 1 1 0 Xh\n\
                [ 4 0 0 4 0 4 ] 0 0 1 1 1 1 8 1 0 0 1 0 4 4 0 0\n%%BeginData: 1\rXI\n\u{0}%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\nE\n%AI3_EndPattern\n";
     let art = native(&format!("{pic}{}", palette.replace("(Dots)", "(Pic)")));
-    let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     let mut keys = vec![];
     d.visit_images(|_, im| keys.push(im.key.clone()));
     assert_eq!(keys.len(), 1, "{warnings:?}");
@@ -1649,7 +1654,7 @@ fn a_pattern_of_a_file_without_layers_takes_ids_for_its_mask_art() {
     let dot = "%AI8_BeginBrushPattern\n(Dot art)\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 0 m\n4 0 L\n4 4 L\nf\n%AI8_EndBrushPattern\n";
     for setup in [format!("{dots}{palette}"), format!("{dots}{dot}{order}{spray}")] {
         let library = format!("%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n{setup}%%EndSetup\n%%PageTrailer\n%%Trailer\n");
-        let (d, warnings, read) = crate::layered_ai(&private(&library), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+        let (d, warnings, read) = crate::layered_ai(&private(&library), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
         assert!(!read, "{warnings:?}");
         let art = d.pattern("Dots").map(|p| p.art.clone()).unwrap_or_default();
         let mut masked = art.iter().flat_map(|n| std::iter::once(n).chain(n.children().into_iter().flatten()));
@@ -1678,7 +1683,7 @@ fn an_ai_brush_library_without_layers_keeps_its_brushes() {
     let dot = "%AI8_BeginBrushPattern\n(Dot art)\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 0 m\n4 0 L\n4 4 L\nf\n%AI8_EndBrushPattern\n";
     let library =
         format!("%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 0 0\n%%BeginSetup\n{dots}{dot}{order}{nib}{spray}%%EndSetup\n%%PageTrailer\n%%Trailer\n");
-    let (d, warnings, read) = crate::layered_ai(&private(&library), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&library), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     let lib = vectorcraft_brush::library(&d);
     assert_eq!(lib.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Spray", "Nib"], "{warnings:?}");
@@ -1728,14 +1733,14 @@ fn style_library(setup: &str) -> String {
 /// library's graphic styles in place of the default ones, in the list's order: Other Library lists them.
 #[test]
 fn an_ai_graphic_style_library_without_layers_keeps_its_styles() {
-    let (d, warnings, read) = crate::layered_ai(&private(&style_library("")), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&style_library("")), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     let styles: Vec<(&str, u32, f64)> = d.graphic_styles.iter().map(|g| (g.name.as_str(), g.id, g.appearance.stroke_width())).collect();
     assert_eq!(styles, [("Thin", 1, 1.0), ("Medium", 2, 2.0), ("Thick", 3, 3.0)], "{warnings:?}");
     assert_eq!(style_offsets(&d), [4.0]);
     assert!(warnings.is_empty(), "{warnings:?}");
     // Without a style list, the default styles stay.
-    let (d, warnings, _) = crate::layered_ai(&private(&native("")), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&native("")), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert_eq!(d.graphic_styles, Document::new(1.0, 1.0).graphic_styles, "{warnings:?}");
 }
 
@@ -1747,7 +1752,7 @@ fn fallback_pattern_with_spot(page: Document, other: &str, stroke: bool) -> Docu
                   (Ink Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n\
                   %AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
     let styles = if stroke { styles.replace("0 1 Xd", "0 R\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 1 Xd") } else { styles.to_string() };
-    let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}{other}"))), page, vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}{other}"))), page, vec![], false, true, 1.0).unwrap();
     assert!(!read, "the style comes in with the PDF part: {warnings:?}");
     d
 }
@@ -1798,7 +1803,7 @@ fn recovered_pattern_review_installs_an_undeclared_stroke_ink_beside_the_page_in
         if conflict {
             page.swatches.push(Swatch { name: "Ink".into(), paint: page_ink.clone(), global: true, spot: true });
         }
-        let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}"))), page, vec![], false, true, 1.0);
+        let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}"))), page, vec![], false, true, 1.0).unwrap();
         assert!(!read, "{warnings:?}");
         let name = if conflict { "Ink 2" } else { "Ink" };
         let ink = Color::cmyk(0.0, 0.0, 1.0, 0.0);
@@ -1844,18 +1849,18 @@ fn an_ai_graphic_style_library_in_the_units_of_a_user_unit_page_comes_in_at_the_
         %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
     let widths = |d: &Document| d.graphic_styles.iter().map(|g| g.appearance.stroke_width()).collect::<Vec<_>>();
     let page = in_points(pdf_part(10.0, 86.0), 10.0);
-    let (d, warnings, read) = crate::layered_ai(&private(&style_library(board)), page, vec![], false, true, 10.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&style_library(board)), page, vec![], false, true, 10.0).unwrap();
     assert!(!read, "{warnings:?}");
     assert_eq!(widths(&d), [10.0, 20.0, 30.0], "{warnings:?}");
     assert_eq!(style_offsets(&d), [40.0]);
     let points = board.replace("0 100 /Real", "0 1000 /Real").replace("100 0 /Real", "1000 0 /Real");
     let page = in_points(pdf_part(10.0, 86.0), 10.0);
-    let (d, warnings, _) = crate::layered_ai(&private(&style_library(&points)), page, vec![], false, true, 10.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&style_library(&points)), page, vec![], false, true, 10.0).unwrap();
     assert_eq!(widths(&d), [1.0, 2.0, 3.0], "{warnings:?}");
     assert_eq!(style_offsets(&d), [4.0]);
     let large = format!("%AI24_LargeCanvasScale: 10\n{board}");
     let page = in_points(pdf_part(10.0, 86.0), 10.0);
-    let (d, warnings, _) = crate::layered_ai(&private(&style_library(&large)), page, vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&style_library(&large)), page, vec![], false, true, 1.0).unwrap();
     assert_eq!(widths(&d), [10.0, 20.0, 30.0], "{warnings:?}");
     assert_eq!(style_offsets(&d), [40.0]);
 }
@@ -1880,7 +1885,7 @@ fn an_eps_without_layers_keeps_its_graphic_styles() {
 fn a_file_whose_layers_cant_be_used_keeps_its_graphic_styles() {
     let art = native(&format!("{}{}", style_list(), layer("Art", true, &square(10, 10)))).replace(" 0 0 100 100", " 0 0 600 400");
     let names = |d: &Document| d.graphic_styles.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
-    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(!read && warnings.iter().any(|w| w.contains("600 × 400")), "{warnings:?}");
     assert_eq!(names(&d), ["Thin", "Medium", "Thick"], "{warnings:?}");
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
@@ -1939,7 +1944,7 @@ fn symbol_names(d: &Document) -> Vec<&str> {
 /// art of an opacity mask in it included.
 #[test]
 fn an_ai_symbol_library_without_layers_keeps_its_symbols() {
-    let (d, warnings, read) = crate::layered_ai(&private(&symbol_library()), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&symbol_library()), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     assert_eq!(symbol_names(&d), ["Bar", "Masked", "Dot"], "{warnings:?}");
     assert_eq!(d.symbol_registration("Dot"), vectorcraft_doc::SymbolRegistration(0));
@@ -1958,7 +1963,7 @@ fn an_ai_symbol_library_without_layers_keeps_its_symbols() {
     assert_eq!(unique.len(), ids.len(), "{ids:?}");
     assert!(warnings.is_empty(), "{warnings:?}");
     // Without symbols, the PDF part's (none) stay.
-    let (d, warnings, _) = crate::layered_ai(&private(&native("")), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&native("")), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(d.symbols.is_empty(), "{warnings:?}");
 }
 
@@ -1988,13 +1993,13 @@ fn a_symbol_library_in_larger_units_comes_in_at_the_pages_size() {
     let r = import(&eps(&page_square(50, 50), &library("%AI24_LargeCanvasScale: 10\n"))).unwrap();
     assert_eq!(bar_bounds(&r.document), ten, "{:?}", r.warnings);
     let large = format!("%AI24_LargeCanvasScale: 10\n{board}");
-    let (d, warnings, read) = crate::layered_ai(&private(&library(&large)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&library(&large)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     assert_eq!(bar_bounds(&d), ten, "{warnings:?}");
-    let (d, warnings, _) = crate::layered_ai(&private(&library(board)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 10.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&library(board)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 10.0).unwrap();
     assert_eq!(bar_bounds(&d), ten, "{warnings:?}");
     let points = board.replace("0 100 /Real", "0 1000 /Real").replace("100 0 /Real", "1000 0 /Real");
-    let (d, warnings, _) = crate::layered_ai(&private(&library(&points)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 10.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&library(&points)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 10.0).unwrap();
     assert_eq!(bar_bounds(&d), Some(craft_geom::Rect::new(-6.0, -1.0, 6.0, 1.0)), "{warnings:?}");
     // A library VectorCraft wrote (its `%%Creator`) has its symbols at their own size, whatever its
     // scale.
@@ -2003,7 +2008,7 @@ fn a_symbol_library_in_larger_units_comes_in_at_the_pages_size() {
     let own_size = Some(craft_geom::Rect::new(-6.0, -1.0, 6.0, 1.0));
     let r = import(&eps(&page_square(50, 50), &own("%AI24_LargeCanvasScale: 10\n"))).unwrap();
     assert_eq!(bar_bounds(&r.document), own_size, "{:?}", r.warnings);
-    let (d, warnings, _) = crate::layered_ai(&private(&own(&large)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&own(&large)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 1.0).unwrap();
     assert_eq!(bar_bounds(&d), own_size, "{warnings:?}");
 }
 
@@ -2013,7 +2018,7 @@ fn a_symbol_library_in_larger_units_comes_in_at_the_pages_size() {
 #[test]
 fn a_file_whose_layers_cant_be_used_keeps_its_symbols() {
     let art = native(&format!("{}{}", symbol_defs(), layer("Art", true, &square(10, 10)))).replace(" 0 0 100 100", " 0 0 600 400");
-    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(!read && warnings.iter().any(|w| w.contains("600 × 400")), "{warnings:?}");
     assert_eq!(symbol_names(&d), ["Bar", "Masked", "Dot"], "{warnings:?}");
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
@@ -2032,7 +2037,7 @@ fn an_ai_symbol_librarys_symbols_keep_their_spot_colors() {
         let defs = format!("{setup}%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Inked", &art, 5));
         format!("%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n{defs}%%EndSetup\n%%PageTrailer\n%%Trailer\n")
     };
-    let open = |text: &str| crate::layered_ai(&private(text), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let open = |text: &str| crate::layered_ai(&private(text), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     let link = |d: &Document| match d.symbols.first().and_then(|s| s.art.appearance.fill()).map(|f| &f.paint) {
         Some(vectorcraft_color::Paint::Solid { swatch, .. }) => swatch.clone(),
         _ => None,
@@ -2055,14 +2060,14 @@ fn an_ai_symbol_librarys_symbols_keep_their_spot_colors() {
     let mut part = pdf_part(10.0, 86.0);
     let green = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(1.0, 0.0, 1.0, 0.0));
     part.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: green.clone(), global: true, spot: true });
-    let (d, warnings, _) = crate::layered_ai(&private(&library("", "Ink")), part, vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&library("", "Ink")), part, vec![], false, true, 1.0).unwrap();
     assert_eq!(link(&d).as_deref(), Some("Ink 2"), "{warnings:?}");
     assert_eq!(ink(&d, "Ink 2"), Some((yellow, true)));
     assert_eq!(d.swatch("Ink").map(|s| &s.paint), Some(&green));
     // A color group of the PDF part keeps its name: the library's color of that name is renamed.
     let mut part = pdf_part(10.0, 86.0);
     part.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Kit".into(), swatches: vec![] });
-    let (d, warnings, _) = crate::layered_ai(&private(&library("", "Kit")), part, vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&library("", "Kit")), part, vec![], false, true, 1.0).unwrap();
     assert_eq!(link(&d).as_deref(), Some("Kit 2"), "{warnings:?}");
     assert_eq!(ink(&d, "Kit 2"), Some((yellow, true)));
     assert!(d.swatch("Kit").is_none());
@@ -2081,7 +2086,7 @@ fn an_ai_symbol_librarys_symbols_keep_their_global_and_gradient_stop_colors() {
         "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n{gradient}%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n\
          %%EndSetup\n%%PageTrailer\n%%Trailer\n"
     );
-    let (d, warnings, _) = crate::layered_ai(&private(&text), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&text), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert_eq!(symbol_names(&d), ["Global", "Graded"], "{warnings:?}");
     let swatch = |name: &str| d.swatch(name).map(|s| (s.paint.color(), s.global, s.spot));
     assert_eq!(swatch("Process Yellow"), Some((Some(vectorcraft_color::Color::cmyk(0.0, 0.0, 1.0, 0.0)), true, false)), "{warnings:?}");
@@ -2104,7 +2109,7 @@ fn an_ai_symbol_librarys_symbols_bring_their_images_and_style_links() {
     let styled = format!("0 Ae\nu\n0 0 0 0 0 0 1 XA\n0 J 0 j 3 w 10 M []0 d\n{path}S\nU\n{hidden}%_S\n1 (Thick) XW\n");
     let defs = format!("%AI5_Begin_NonPrinting\n{}{}%AI5_End_NonPrinting--\n", symbol_def("Pic", &raster, 5), symbol_def("Line", &styled, 5));
     let text = style_library(&defs).replacen("%%BeginSetup", "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n%%BeginSetup", 1);
-    let (d, warnings, read) = crate::layered_ai(&private(&text), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&text), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     assert_eq!(symbol_names(&d), ["Pic", "Line"], "{warnings:?}");
     let key = d.symbols.first().and_then(|s| if let NodeKind::Image(im) = &s.art.kind { Some(im.key.clone()) } else { None });
@@ -2132,7 +2137,7 @@ fn a_symbol_and_its_linked_style_use_the_same_trim_scale_on_a_larger_pdf_crop() 
     let data = style_library(&format!("{board}{symbols}"));
     let layers =
         crate::AiLayers::decode(&private(&data)).with_pdf_crop_box().with_pdf_trim(Some(craft_geom::Affine::IDENTITY), Some(vec![(1000.0, 1000.0)]));
-    let (d, warnings, read) = crate::layered_ai_from(layers, Document::new(1200.0, 1100.0), vec![], false, true, 10.0, Default::default());
+    let (d, warnings, read) = crate::layered_ai_from(layers, Document::new(1200.0, 1100.0), vec![], false, true, 10.0, Default::default()).unwrap();
     assert!(!read, "the selected PDF crop is kept: {warnings:?}");
     let style = d.graphic_style("Thick").unwrap();
     assert_eq!(style.appearance.stroke_width(), 30.0);
@@ -2163,7 +2168,7 @@ fn an_ai_symbol_librarys_instances_drawn_too_deep_go() {
         "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n%%BeginSetup\n\
          %AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
     );
-    let (d, warnings, _) = crate::layered_ai(&private(&text), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&text), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert_eq!(d.symbols.len(), count, "{warnings:?}");
     let instances = d.symbols.iter().filter(|s| matches!(s.art.kind, NodeKind::SymbolInstance { .. })).count();
     assert!(instances < count - 1, "{instances}");
@@ -2172,7 +2177,7 @@ fn an_ai_symbol_librarys_instances_drawn_too_deep_go() {
     let mut part = pdf_part(10.0, 86.0);
     let mine = Node::group(part.alloc_id(), vec![]);
     part.symbols.push(vectorcraft_doc::Symbol { name: "Mine".into(), art: std::sync::Arc::new(mine), dynamic: false });
-    let (d, warnings, _) = crate::layered_ai(&private(&text), part, vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&text), part, vec![], false, true, 1.0).unwrap();
     assert_eq!(symbol_names(&d), ["Mine"], "{warnings:?}");
 }
 
@@ -2224,7 +2229,7 @@ fn an_ai_file_without_layers_keeps_its_patterns_apart_from_the_pdf_parts_tilings
 
     // The palette alone.
     let art = native(&format!("{dots}{palette}"));
-    let (d, warnings, read) = crate::layered_ai(&private(&art), part(), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), part(), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     assert_eq!(width(&d, "Pattern 1"), Some(9.0), "the PDF part's tiling stays");
     assert_eq!(swatch_pattern(&d).as_deref(), Some("Pattern 1 2"), "{warnings:?}");
@@ -2232,7 +2237,7 @@ fn an_ai_file_without_layers_keeps_its_patterns_apart_from_the_pdf_parts_tilings
 
     // A brush library: the brush's art paints with the editing data's pattern.
     let library = format!("%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 0 0\n%%BeginSetup\n{dots}{dot}{order}{spray}%%EndSetup\n%%PageTrailer\n%%Trailer\n");
-    let (d, warnings, read) = crate::layered_ai(&private(&library), part(), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&library), part(), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     assert_eq!(brushed(&d), ["Pattern 1 2"], "{warnings:?}");
     assert_eq!(width(&d, "Pattern 1"), Some(9.0));
@@ -2241,7 +2246,7 @@ fn an_ai_file_without_layers_keeps_its_patterns_apart_from_the_pdf_parts_tilings
     // Both: the palette's swatch and the brush paint with the one pattern, added once.
     let both =
         format!("%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 0 0\n%%BeginSetup\n{dots}{palette}{dot}{order}{spray}%%EndSetup\n%%PageTrailer\n%%Trailer\n");
-    let (d, warnings, _) = crate::layered_ai(&private(&both), part(), vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&both), part(), vec![], false, true, 1.0).unwrap();
     assert_eq!(swatch_pattern(&d).as_deref(), Some("Pattern 1 2"), "{warnings:?}");
     assert_eq!(brushed(&d), ["Pattern 1 2"], "{warnings:?}");
     let names: Vec<&str> = d.patterns.iter().map(|p| p.name.as_str()).collect();
@@ -2263,12 +2268,12 @@ fn ai_variable_library_pdf_fallback() {
     let library = variable_library_data(&sample_variable_sets("variableAndTypes", &[]));
     // Layers that can't be used (an operator the reader doesn't know).
     let art = native(&format!("{library}{}", layer("Art", true, "1 Zz")));
-    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     check(&d, &warnings);
     assert!(!warnings.iter().any(|w| w.contains("variable library")), "{warnings:?}");
     // No layers at all.
-    let (d, warnings, read) = crate::layered_ai(&private(&native(&library)), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&native(&library)), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "{warnings:?}");
     check(&d, &warnings);
     // An EPS that comes in as its page.
@@ -2280,9 +2285,9 @@ fn ai_variable_library_pdf_fallback() {
     let partly = variable_library_data(&sample_variable_sets("variableAndTypes", &[graph]));
     let note = "the file's variable library was partly read (entries skipped: 1): the Variables panel lists the rest".to_string();
     let art = native(&format!("{partly}{}", layer("Art", true, "1 Zz")));
-    let (_, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (_, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(warnings.contains(&note), "{warnings:?}");
-    let (_, warnings, _) = crate::layered_ai(&private(&native(&partly)), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (_, warnings, _) = crate::layered_ai(&private(&native(&partly)), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(warnings.contains(&note), "{warnings:?}");
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     assert!(r.warnings.contains(&note), "{:?}", r.warnings);
@@ -2291,7 +2296,7 @@ fn ai_variable_library_pdf_fallback() {
     let bindings = "the file's variable bindings weren't all read (bindings skipped: 3): those objects aren't bound to their variables".to_string();
     assert!(r.warnings.contains(&bindings), "{:?}", r.warnings);
     assert!(r.document.variables.bindings.is_empty());
-    let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(warnings.contains(&bindings), "{warnings:?}");
     assert!(d.variables.bindings.is_empty());
 }
@@ -2426,6 +2431,46 @@ fn an_asset_holding_type_holds_the_type_made_from_the_text_document() {
     assert_eq!(assets, [("Title", vec![types[0]])], "{:?}", r.warnings);
 }
 
+/// The Asset Export collection of the `/Document` dictionary: each asset's name and the ids of the
+/// art it holds, keyed in the order given.
+fn assets_record(assets: &[(&str, &[u32])]) -> String {
+    let mut s = String::from("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Dictionary :\n");
+    for (key, (name, arts)) in assets.iter().enumerate() {
+        let arts: String = arts.iter().map(|a| format!("%_1 /Bool ({a}) ,\n")).collect();
+        s += &format!(
+            "%_/Dictionary :\n%_({name}) /UnicodeString (AssetDict/AssetNameKey) ,\n%_/Dictionary :\n{arts}%_; (AssetDict/ArtsKey) ,\n%_; ({}) ,\n",
+            key + 1
+        );
+    }
+    s + "%_; (DocumentDict/ExportableAssetsKey) ,\n%_; /Recorded ,\n%_;\n%AI9_EndDocumentData\n"
+}
+
+/// The dictionary after an object that gives it the id `id` (`artId`).
+fn asset_art_id(id: u32) -> String {
+    format!("%_/ArtDictionary :\n%_{id} /Real (artId) ,\n%_;\n%_\n")
+}
+
+/// An asset naming blank point type, which the import leaves out, keeps the rest of its art; one
+/// that names only that type doesn't open (#9231).
+#[test]
+fn an_asset_of_blank_point_type_keeps_only_what_opens() {
+    let frames = [area_frame(10.0, 50.0, 90.0, 90.0), point_frame(30.0, 30.0)];
+    let doc = document_of(&frames, &[story("\\r", &[0], "/0 0", "/1 6.0"), story(" \\r", &[1], "/0 0", "/1 6.0")]);
+    let body = format!("{}{}{}{}", text_object(0), asset_art_id(2), text_object(1), asset_art_id(3));
+    let record = assets_record(&[("Both", &[2, 3]), ("Blank", &[3])]);
+    let art = native_with_text(&(record + &layer("Art", true, &body)), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    assert_eq!(text_kinds(&d), [("".to_string(), "area")], "{notes:?}");
+    let mut area = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            area.push(n.id);
+        }
+    });
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = d.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Both", area)], "{notes:?}");
+}
+
 /// A story's XML id that another object's `AI10_ArtUID` also has, one on `%_` lines and one plain in
 /// either order, names neither: the variable bound to it is left out with the bindings note, not
 /// bound to the plain one.
@@ -2517,7 +2562,7 @@ fn an_eps_that_comes_in_as_its_page_keeps_the_swatches_of_its_palette() {
 fn an_ai_file_gets_its_layers_and_the_art_outside_its_artboard() {
     // A square on the artboard, and one above it (the artboard is y 0 to 100 here).
     let art = native(&(layer("Jig", true, &square(10, 10)) + &layer("Parts", true, &square(30, 110)) + &layer("Old", false, &square(60, 60))));
-    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec!["a note".into()], false, false, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec!["a note".into()], false, false, 1.0).unwrap();
     assert_eq!(names(&d), ["Jig", "Parts", "Old"], "{warnings:?}");
     assert!(read);
     assert_eq!(warnings, ["a note"], "nothing else to say");
@@ -2541,7 +2586,7 @@ fn an_older_ai_files_symbols_keep_its_layers_and_the_art_outside_its_artboard() 
         layer("Parts", true, &format!("{}\n{instance}", square(30, 110)))
     );
     let art = native(&layers).replacen("%AI5_NumLayers", "%AI3_TemplateBox: 50.5 50.5 50.5 50.5\n%AI5_NumLayers", 1);
-    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(read, "{warnings:?}");
     assert_eq!(names(&d), ["Jig", "Parts"], "{warnings:?}");
     let parts = d.layers[1].children().unwrap();
@@ -2566,7 +2611,7 @@ fn editing_data_in_the_units_of_a_user_unit_page_comes_in_at_the_pages_size() {
     let page = in_points(pdf_part(10.0, 86.0), 10.0);
     let first = |d: &Document, l: usize| d.layers[l].children().unwrap()[0].visual_bounds().unwrap();
     let near = |r: craft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
-    let (d, w, read) = crate::layered_ai(&private(&art), page.clone(), vec![], false, false, 10.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page.clone(), vec![], false, false, 10.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Jig", "Parts", "Old"]);
     assert_eq!(d.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0));
@@ -2577,11 +2622,11 @@ fn editing_data_in_the_units_of_a_user_unit_page_comes_in_at_the_pages_size() {
     let dash = stroke.dash.unwrap();
     assert_eq!((stroke.width, dash.pattern, dash.offset), (20.0, vec![40.0, 20.0], 10.0));
     // Read as if its page had no `UserUnit`, the editing data is for another page.
-    let (_, w, read) = crate::layered_ai(&private(&art), page.clone(), vec![], false, false, 1.0);
+    let (_, w, read) = crate::layered_ai(&private(&art), page.clone(), vec![], false, false, 1.0).unwrap();
     assert!(!read && w.iter().any(|w| w.contains("for a 100 × 100 pt page, the file's 1000 × 1000 pt page at 1:10")), "{w:?}");
     // Editing data with the page in points.
     let points = native(&layer("Jig", true, "0 0 1 0 k\n100 100 m\n140 100 L\n140 140 L\n100 140 L\nf")).replace(" 0 0 100 100", " 0 0 1000 1000");
-    let (d, w, read) = crate::layered_ai(&private(&points), page, vec![], false, false, 10.0);
+    let (d, w, read) = crate::layered_ai(&private(&points), page, vec![], false, false, 10.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(d.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0));
     assert!(near(first(&d, 0), [100.0, 860.0, 140.0, 900.0]), "{:?}", first(&d, 0));
@@ -2597,12 +2642,12 @@ fn graphic_styles_in_the_units_of_a_user_unit_page_come_in_at_the_pages_size() {
     let styles = format!("%AI9_BeginArtStyles\n{line}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Line)\n%AI9_EndArtStyleList\n");
     let page = in_points(pdf_part(10.0, 86.0), 10.0);
     let art = native(&format!("{styles}{}", layer("Jig", true, &square(10, 10)) + &layer("Parts", true, &square(30, 110))));
-    let (d, w, read) = crate::layered_ai(&private(&art), page.clone(), vec![], false, false, 10.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page.clone(), vec![], false, false, 10.0).unwrap();
     assert!(read, "{w:?}");
     let widths: Vec<(&str, f64)> = d.graphic_styles.iter().map(|g| (g.name.as_str(), g.appearance.stroke_width())).collect();
     assert_eq!(widths, [("Line", 20.0)]);
     let art = native(&(layer("Jig", true, &square(10, 10)) + &layer("Parts", true, &square(30, 110))));
-    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 10.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 10.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(d.graphic_styles, Document::new(1.0, 1.0).graphic_styles);
 }
@@ -2618,7 +2663,7 @@ fn an_ai_files_ruler_guides_come_in_on_their_layers() {
     let art = art.replacen("%AI5_NumLayers", "%AI3_TemplateBox: 50 50 50 50\n%AI5_NumLayers", 1);
     for k in [1.0, 10.0] {
         let page = in_points(pdf_part(10.0, 86.0), k);
-        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, k);
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, k).unwrap();
         assert!(read, "{w:?}");
         let jig = d.layers[0].id;
         let want = [
@@ -2659,7 +2704,7 @@ fn a_user_unit_page_cropped_to_the_art_is_read_in_its_units() {
     // unit: 1000 × 1000 pt.
     let art = native(&layer("Jig", true, &square(10, 10))).replace("%AI3_Cropmarks: 0 0 100 100", "%AI3_Cropmarks: 0 0 50 50");
     let page = in_points(pdf_part(10.0, 86.0), 10.0);
-    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 10.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 10.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(d.artboards[0].rect.size(), craft_geom::Size::new(500.0, 500.0));
     // The square, 36 down the artboard, ten times as large and as far.
@@ -2689,7 +2734,7 @@ fn type_on_the_copies_of_a_page_cropped_to_the_art_is_read_once() {
         let id = pdf.alloc_id();
         pdf.insert(Some(layer_id), 2, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
     }
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     let texts = text_of(&d.layers[0]);
     // The first page's type, where the art has it: 50 above the artboard's top.
@@ -2722,7 +2767,7 @@ fn a_pdf_of_its_second_artboard_is_compared_on_that_artboard() {
     for explicit_crop in [false, true] {
         let layers = crate::AiLayers::decode(&private(&art));
         let layers = if explicit_crop { layers.with_pdf_crop_box() } else { layers };
-        let (d, w, read) = crate::layered_ai_from(layers, pdf.clone(), vec![], false, false, 1.0, crate::NameEncoding::default());
+        let (d, w, read) = crate::layered_ai_from(layers, pdf.clone(), vec![], false, false, 1.0, crate::NameEncoding::default()).unwrap();
         assert!(read, "{w:?}");
         assert_eq!(d.artboards.len(), 2, "both artboards are kept");
         let texts = text_of(&d.layers[0]);
@@ -2759,7 +2804,8 @@ fn two_pages(second: Option<(f64, f64)>) -> Document {
 #[test]
 fn an_explicit_crop_box_checks_every_page_size() {
     let art = private(&native(&(TWO_BOARDS.to_string() + &layer("Art", true, &square(10, 10)))));
-    let open = |page| crate::layered_ai_from(crate::AiLayers::decode(&art).with_pdf_crop_box(), page, vec![], false, true, 1.0, Default::default());
+    let open =
+        |page| crate::layered_ai_from(crate::AiLayers::decode(&art).with_pdf_crop_box(), page, vec![], false, true, 1.0, Default::default()).unwrap();
     let page = two_pages(None);
     let (_, notes, read) = open(page.clone());
     assert!(read, "matching sizes accept trusted editing art: {notes:?}");
@@ -2782,14 +2828,14 @@ fn art_only_the_layers_draw_on_the_second_artboard_makes_the_file_come_in_as_its
     // A 60-point square on the second artboard, 20 from its left and 20 down.
     let big = "0 0 1 0 k\n20 -130 m\n80 -130 L\n80 -70 L\n20 -70 L\nf";
     let art = native(&(TWO_BOARDS.to_string() + &layer("Live", true, &square(10, 10)) + &layer("Second", true, big)));
-    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(None), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(None), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{w:?}");
     assert_ne!(names(&d), ["Live", "Second"], "{w:?}");
     assert!(w.iter().any(|w| w.contains("differs from the page's")), "{w:?}");
     // The same square on the first artboard, which its page doesn't draw either.
     let big = "0 0 1 0 k\n20 20 m\n80 20 L\n80 80 L\n20 80 L\nf";
     let art = native(&(TWO_BOARDS.to_string() + &layer("Live", true, &square(10, 10)) + &layer("Second", true, big)));
-    let (_, w, read) = crate::layered_ai(&private(&art), two_pages(None), vec![], false, false, 1.0);
+    let (_, w, read) = crate::layered_ai(&private(&art), two_pages(None), vec![], false, false, 1.0).unwrap();
     assert!(!read && w.iter().any(|w| w.contains("differs from the page's")), "{w:?}");
 }
 
@@ -2808,7 +2854,7 @@ fn art_only_the_second_page_draws_makes_the_file_come_in_as_its_pdf_part() {
     let node = Node::path(page.alloc_id(), path, appearance);
     let layer_id = page.layers[0].id;
     page.insert(Some(layer_id), 1, node).unwrap();
-    let (_, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (_, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{w:?}");
     assert!(w.iter().any(|w| w.contains("differs from the page's")), "{w:?}");
 }
@@ -2843,7 +2889,7 @@ fn the_later_pages_of_a_pdf_of_some_artboards_are_not_compared() {
     let fourth = pdf.reid(&other.layers[0].children().unwrap()[0]);
     let layer_id = pdf.layers[0].id;
     pdf.insert(Some(layer_id), 1, fourth).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(d.artboards.len(), 4, "{w:?}");
 }
@@ -2892,7 +2938,7 @@ fn type_on_a_later_page_of_a_pdf_of_some_artboards_goes_to_its_artboard() {
     let art = four_boards_with_type([10, 20, 30, 40]);
     // Pages for the second and fourth artboards. The fourth artboard starts at x 450, so the type
     // 30 from its left is at x 480.
-    let (d, w, read) = crate::layered_ai(&private(&art), two_pages_with_type([(20.0, 30), (40.0, 70)]), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), two_pages_with_type([(20.0, 30), (40.0, 70)]), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(d.artboards.len(), 4, "{w:?}");
     let texts = text_of(&d.layers[0]);
@@ -2907,7 +2953,7 @@ fn type_on_a_later_page_of_a_pdf_of_some_artboards_goes_to_its_artboard() {
 fn type_on_the_second_page_of_a_pdf_of_the_first_and_third_artboards_goes_to_the_third() {
     let art = four_boards_with_type([10, 20, 30, 40]);
     // The third artboard starts at x 300, so the type 30 from its left is at x 330.
-    let (d, w, read) = crate::layered_ai(&private(&art), two_pages_with_type([(10.0, 10), (30.0, 50)]), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), two_pages_with_type([(10.0, 10), (30.0, 50)]), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(d.artboards.len(), 4, "{w:?}");
     let texts = text_of(&d.layers[0]);
@@ -2942,7 +2988,7 @@ fn layers_that_match_every_page_come_in() {
     // A square on the second artboard, 50 from its left and 46 down, which its page draws too.
     let second = "0 0 1 0 k\n50 -100 m\n54 -100 L\n54 -96 L\n50 -96 L\nf";
     let art = native(&(TWO_BOARDS.to_string() + &layer("Live", true, &square(10, 10)) + &layer("Second", true, second)));
-    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(Some((50.0, 46.0))), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(Some((50.0, 46.0))), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Live", "Second"], "{w:?}");
     assert!(w.is_empty(), "{w:?}");
@@ -2952,7 +2998,7 @@ fn layers_that_match_every_page_come_in() {
 fn two_boards_come_in(boards: String) {
     let second = "0 0 1 0 k\n50 -100 m\n54 -100 L\n54 -96 L\n50 -96 L\nf";
     let art = native(&(boards + &layer("Live", true, &square(10, 10)) + &layer("Second", true, second)));
-    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(Some((50.0, 46.0))), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(Some((50.0, 46.0))), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Live", "Second"], "{w:?}");
 }
@@ -2989,7 +3035,7 @@ fn an_unseen_text_object_on_the_second_page_is_weighed_while_the_first_page_diff
     let node = Node::path(page.alloc_id(), path, appearance);
     let layer_id = page.layers[0].id;
     page.insert(Some(layer_id), 1, node).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     let mut texts = vec![];
     d.walk(|n| {
@@ -3017,14 +3063,14 @@ fn a_text_object_the_second_page_doesnt_draw_is_left_out_unless_its_layer_doesnt
         all
     };
     let art = native_with_text(&(TWO_BOARDS.to_string() + &layer("Art", true, &(square(10, 10) + "\n" + &text_object(0)))), &doc);
-    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(None), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(None), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert!(all_text(&d).is_empty(), "{w:?}");
     assert!(w.iter().any(|w| w.contains("doesn't draw")), "{w:?}");
     // On a layer that shows and doesn't print, it stays.
     let tips = layer("Tips", true, &text_object(0)).replace("1 1 1 1 0 0 1 0 79", "1 1 1 0 0 0 1 0 79");
     let art = native_with_text(&(TWO_BOARDS.to_string() + &layer("Art", true, &square(10, 10)) + &tips), &doc);
-    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(None), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), two_pages(None), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Art", "Tips"], "{w:?}");
     assert_eq!(all_text(&d), ["Ghost"], "{w:?}");
@@ -3035,18 +3081,18 @@ fn a_text_object_the_second_page_doesnt_draw_is_left_out_unless_its_layer_doesnt
 fn an_ai_file_that_cant_be_read_through_its_editing_data_keeps_its_pdf_part() {
     let pdf = pdf_part(10.0, 86.0);
     // No editing data this reads.
-    let (d, w, read) = crate::layered_ai(b"nothing", pdf.clone(), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(b"nothing", pdf.clone(), vec![], false, false, 1.0).unwrap();
     assert_eq!(d.layers.len(), pdf.layers.len());
     assert!(w.is_empty() && !read);
     // Editing data that isn't for this page: neither its artboard nor its art's box is the page.
     let other = native(&layer("Jig", true, &square(10, 10))).replace(" 0 0 100 100", " 0 0 50 50");
-    let (d, w, _) = crate::layered_ai(&private(&other), pdf.clone(), vec![], false, false, 1.0);
+    let (d, w, _) = crate::layered_ai(&private(&other), pdf.clone(), vec![], false, false, 1.0).unwrap();
     assert_eq!(names(&d), names(&pdf));
     assert!(w.iter().any(|w| w.contains("for a 50 × 50 pt page, the file's 100 × 100 pt page at 1:2")), "{w:?}");
     // A page cropped to the art's box, not the artboard, is that art's page: the layers are read,
     // with their artboard.
     let cropped = native(&layer("Jig", true, &square(10, 10))).replace("%AI3_Cropmarks: 0 0 100 100", "%AI3_Cropmarks: 0 0 50 50");
-    let (d, w, read) = crate::layered_ai(&private(&cropped), pdf.clone(), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&cropped), pdf.clone(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Jig"]);
     assert_eq!(d.artboards[0].rect.size(), craft_geom::Size::new(50.0, 50.0));
@@ -3063,7 +3109,7 @@ fn editing_data_for_a_page_of_another_size_names_both_sizes() {
     let note = "the file's layers weren't read (its editing data is for a 600 × 400 pt page, not the file's 612 × 792 pt page): it comes in as its page, on a layer above its layers, which come in empty";
     assert!(r.warnings.iter().any(|w| w == note), "{:?}", r.warnings);
     // A `.ai` whose PDF part has an A4 page.
-    let (_, w, read) = crate::layered_ai(&private(&art), Document::new(595.2756, 841.8898), vec![], false, false, 1.0);
+    let (_, w, read) = crate::layered_ai(&private(&art), Document::new(595.2756, 841.8898), vec![], false, false, 1.0).unwrap();
     let note = "the file's layers weren't read from its editing data (its editing data is for a 600 × 400 pt page, not the file's 595.276 × 841.89 pt page): they come from its PDF part";
     assert!(!read && w.iter().any(|w| w == note), "{w:?}");
 }
@@ -3119,7 +3165,7 @@ fn editing_data_for_the_page_at_another_scale_names_the_scale() {
     assert!(note(&half).contains("for a 100 × 100 pt page, the file's 50 × 50 pt page at 2:1)"));
     // A scale that rounds to 1:1 isn't given.
     let large = art.replace(" 0 0 100 100", " 0 0 2000 2000");
-    let (_, w, _) = crate::layered_ai(&private(&large), Document::new(2000.8, 2000.8), vec![], false, false, 1.0);
+    let (_, w, _) = crate::layered_ai(&private(&large), Document::new(2000.8, 2000.8), vec![], false, false, 1.0).unwrap();
     assert!(w.iter().any(|w| w.contains("for a 2000 × 2000 pt page, not the file's 2000.8 × 2000.8 pt page)")), "{w:?}");
 }
 
@@ -3141,7 +3187,8 @@ fn scaled_page_size_mismatches_report_points_without_scaling_the_ratio() {
                 true,
                 unit,
                 Default::default(),
-            );
+            )
+            .unwrap();
             assert!(!read, "{notes:?}");
             assert_eq!(doc.artboards, expected.artboards);
             assert_eq!(doc.layers, expected.layers);
@@ -3165,7 +3212,8 @@ fn scaled_page_size_mismatches_report_points_without_scaling_the_ratio() {
             true,
             unit,
             Default::default(),
-        );
+        )
+        .unwrap();
         assert!(read, "{notes:?}");
     }
 }
@@ -3179,7 +3227,7 @@ fn an_ai_file_whose_editing_data_cant_be_decompressed_says_so() {
         (&b"%AI12_CompressedDataxx"[..], "its zlib compression is damaged"),
         (b"%AI24_ZStandard_Data nothing", "its Zstandard compression is damaged"),
     ] {
-        let (d, w, read) = crate::layered_ai(private, pdf.clone(), vec!["a note".into()], false, false, 1.0);
+        let (d, w, read) = crate::layered_ai(private, pdf.clone(), vec!["a note".into()], false, false, 1.0).unwrap();
         assert!(!read);
         assert_eq!(names(&d), names(&pdf));
         assert_eq!(w, ["a note".to_string(), format!("the file's layers weren't read from its editing data ({why}): they come from its PDF part")]);
@@ -3210,7 +3258,7 @@ fn a_large_canvas_eps_keeps_its_layers_at_the_pages_size() {
     assert!(r.warnings.iter().any(|w| w.contains("for a 200 × 200 pt page, the file's 100 × 100 pt page at 2:1")), "{:?}", r.warnings);
     // A `.ai` keeps its art space: its PDF part is read at the size it declares.
     let art = native_large_canvas(100.0, 10.0, &layer("Art", true, &square(10, 10)));
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(read && names(&d) == ["Art"], "{w:?}");
 }
 
@@ -3289,7 +3337,7 @@ fn large_canvas_ai_box_reads(creator: Option<&str>) -> Vec<(&'static str, Docume
         art = art.replacen("%!PS-Adobe-3.0 \n", &format!("%!PS-Adobe-3.0 \n%%Creator: {creator}\n"), 1);
     }
     let data = private(&art);
-    let (d, notes, read) = crate::layered_ai(&data, in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, false, 1.0);
+    let (d, notes, read) = crate::layered_ai(&data, in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     let on_page = crate::ai_alone_on_page(&data, (1000.0, 1000.0), 10.0, Default::default()).unwrap();
     let no_page = crate::ai_alone(&data).unwrap();
@@ -3371,7 +3419,7 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_artboard_layout() {
     (page.id, page.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(page);
     let squares = |d: &Document| d.layers[0].children().unwrap().iter().map(|n| n.visual_bounds().unwrap().origin()).collect::<Vec<_>>();
-    let (d, w, read) = crate::layered_ai(&private(&unread(&[(0, 0), (0, -150)])), pdf.clone(), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&unread(&[(0, 0), (0, -150)])), pdf.clone(), vec![], false, false, 1.0).unwrap();
     assert!(!read && w.iter().any(|w| w.contains("layers weren't read")), "{w:?}");
     let rects: Vec<_> = d.artboards.iter().map(|a| a.rect).collect();
     assert_eq!(rects, [craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0)]);
@@ -3382,13 +3430,13 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_artboard_layout() {
     assert!((moved[1] - craft_geom::Point::new(10.0, 160.0)).hypot() < 1e-6, "the second's goes with its page: {moved:?}");
     // Artboards that don't match the pages leave them in a row.
     for list in [&[(0, 0)][..], &[(0, 0), (0, -150), (200, 0)]] {
-        let (d, _, _) = crate::layered_ai(&private(&unread(list)), pdf.clone(), vec![], false, false, 1.0);
+        let (d, _, _) = crate::layered_ai(&private(&unread(list)), pdf.clone(), vec![], false, false, 1.0).unwrap();
         assert_eq!(d.artboards[1].rect, pdf.artboards[1].rect, "{list:?}");
         assert_eq!(d.artboards[1].name, pdf.artboards[1].name, "{list:?}");
     }
     // Pages read in points from a user space of 10 points a unit, with artboards in those units:
     // the same layout, ten times as large.
-    let (d, _, read) = crate::layered_ai(&private(&unread(&[(0, 0), (0, -150)])), in_points(pdf.clone(), 10.0), vec![], false, false, 10.0);
+    let (d, _, read) = crate::layered_ai(&private(&unread(&[(0, 0), (0, -150)])), in_points(pdf.clone(), 10.0), vec![], false, false, 10.0).unwrap();
     assert!(!read);
     let rects: Vec<_> = d.artboards.iter().map(|a| a.rect).collect();
     assert_eq!(rects, [craft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0), craft_geom::Rect::new(0.0, 1500.0, 1000.0, 2500.0)]);
@@ -3421,7 +3469,7 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_active_artboard() {
     (page.id, page.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(page);
     let opened = |before: &str, active: &str| {
-        let (d, w, read) = crate::layered_ai(&private(&unread(before, active)), pdf.clone(), vec![], false, false, 1.0);
+        let (d, w, read) = crate::layered_ai(&private(&unread(before, active)), pdf.clone(), vec![], false, false, 1.0).unwrap();
         assert!(!read && w.iter().any(|w| w.contains("layers weren't read")), "{w:?}");
         d.opened_artboard
     };
@@ -3442,7 +3490,8 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_active_artboard() {
     assert_eq!(opened("", "%_/Dictionary :\nLB\n%_; (Inner) ,\n%_1 /Int (CropAreaActive) ,\n"), Some(2));
     // Lines ended by carriage returns.
     let (d, ..) =
-        crate::layered_ai(&private(&unread(stops, "%_1 /Int (CropAreaActive) ,\n").replace('\n', "\r")), pdf.clone(), vec![], false, false, 1.0);
+        crate::layered_ai(&private(&unread(stops, "%_1 /Int (CropAreaActive) ,\n").replace('\n', "\r")), pdf.clone(), vec![], false, false, 1.0)
+            .unwrap();
     assert_eq!(d.opened_artboard, Some(2));
 }
 
@@ -3471,7 +3520,7 @@ fn an_ai_file_with_no_layers_keeps_its_active_artboard() {
     let opened = |pdf: &Document, active: &str| {
         let data = no_layers(active);
         assert!(!data.contains("%AI5_BeginLayer"));
-        let (d, w, read) = crate::layered_ai(&private(&data), pdf.clone(), vec![], false, false, 1.0);
+        let (d, w, read) = crate::layered_ai(&private(&data), pdf.clone(), vec![], false, false, 1.0).unwrap();
         assert!(!read && !w.iter().any(|w| w.contains("layers weren't read")), "{w:?}");
         assert_eq!(d.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), pdf.artboards.iter().map(|a| a.rect).collect::<Vec<_>>());
         d.opened_artboard
@@ -3511,7 +3560,7 @@ fn art_moved_with_its_page_moves_its_pattern_tile() {
     };
     let (id, layer_id) = (pdf.alloc_id(), pdf.layers[0].id);
     pdf.insert(Some(layer_id), 1, Node::path(id, path, appearance)).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
     assert!(!read, "{w:?}");
     let square = &d.layers[0].children().unwrap()[1];
     assert_eq!(square.visual_bounds().unwrap().origin(), craft_geom::Point::new(10.0, 160.0));
@@ -4956,14 +5005,14 @@ fn pdf_box_with_type(text: Option<&str>) -> Document {
 fn a_copy_that_a_look_draws_in_an_ai_file_takes_the_type_of_its_pdf_part() {
     let look = format!("0 Ae\nu\nu\n{LOOK_TYPE}{}U\nU\n", filled_box(10, 10, 50, 30));
     let art = native(&layer("Art", true, &look));
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf_box_with_type(Some("Copy")), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf_box_with_type(Some("Copy")), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     let mut texts = vec![];
     texts_in(&d.layers[0], (10.0, 70.0), &mut texts);
     assert_eq!(texts, [("Copy".to_string(), true)], "{w:?}");
     assert!(!w.iter().any(|w| w.contains("left out") || w.contains("order the page paints")), "{w:?}");
     // With its type asked for as outlines, the copy has no type to hold, and the layers still come in.
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf_box_with_type(None), vec![], true, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf_box_with_type(None), vec![], true, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert!(all_texts(&d).is_empty(), "{w:?}");
 }
@@ -5278,17 +5327,17 @@ fn type_keeps_the_opacity_and_blend_mode_of_its_text_object() {
         pdf.insert(Some(layer_id), 1, text).unwrap();
         pdf
     };
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf((0.2, BlendMode::Multiply)), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf((0.2, BlendMode::Multiply)), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(states(&d), [(0.2, BlendMode::Multiply)], "{w:?}");
     let plain = native_with_text(&layer("Art", true, &format!("{}\n{}", square(10, 10), text_object(0))), &doc);
-    let (d, w, read) = crate::layered_ai(&private(&plain), pdf((0.7, BlendMode::Normal)), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&plain), pdf((0.7, BlendMode::Normal)), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(states(&d), [(0.7, BlendMode::Normal)], "{w:?}");
     // The same type with a look that draws more than it, which the page draws with the look's
     // transparency: the group of the two has it once.
     let art = native_with_text(&layer("Art", true, &format!("{drawing}{own}1 (Style) XW\n")), &doc);
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf((0.2, BlendMode::Multiply)), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf((0.2, BlendMode::Multiply)), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(kinds(&d.layers[0]), ["group[2]"], "{w:?}");
     let group = &d.layers[0].children().unwrap()[0];
@@ -5382,7 +5431,7 @@ fn a_shown_text_object_on_a_layer_that_doesnt_print_stays_on_its_layer() {
     // The layer's options with its fourth flag, printing, off.
     let tips = layer("Tips", true, &text_object(0)).replace("1 1 1 1 0 0 1 0 79", "1 1 1 0 0 0 1 0 79");
     let art = native_with_text(&(layer("Art", true, &square(10, 10)) + &tips), &doc);
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Art", "Tips"], "{w:?}");
     let tips = &d.layers[1];
@@ -5480,7 +5529,7 @@ fn type_on_a_later_artboard_of_an_ai_file_goes_to_its_text_object() {
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(178.5, 50.0), "Hi there", style);
     let (id, layer_id) = (pdf.alloc_id(), pdf.layers[0].id);
     pdf.insert(Some(layer_id), 1, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(d.artboards[1].rect, craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0));
     let texts = text_of(&d.layers[0]);
@@ -5515,7 +5564,7 @@ fn page_type_on_a_later_artboard_moves_its_pattern_tile() {
     }
     .into();
     pdf.insert(Some(layer_id), 1, node).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     let texts: Vec<&Node> = d.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| &**n).collect();
     assert_eq!(texts.len(), 1, "{w:?}");
@@ -5536,7 +5585,7 @@ fn a_global_colour_or_a_pattern_fill_keeps_the_sublayers_of_an_ai_file() {
     let patterned = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n50 50 m\n70 50 L\n70 70 L\n50 70 L\nf";
     let ground = layer("Ground", true, &(layer("Lawn", true, yellow) + &layer("Paving", false, patterned)));
     let art = native(&format!("{dots}{ground}"));
-    let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert_eq!(names(&d), ["Ground"], "{warnings:?}");
     let subs: Vec<_> = d.layers[0].children().unwrap().iter().map(|l| (l.name.clone().unwrap_or_default(), kinds(l))).collect();
     assert_eq!(subs, [("Lawn".to_string(), vec!["path"]), ("Paving".to_string(), vec!["path"])]);
@@ -5558,9 +5607,9 @@ fn a_global_colour_or_a_pattern_fill_keeps_the_sublayers_of_an_ai_file() {
 fn a_trusted_editing_copy_is_used_where_it_draws_differently_from_the_pdf_part() {
     let extra = "0 0 1 0 k\n50 50 m\n70 50 L\n70 70 L\n50 70 L\nf";
     let art = native(&layer("Back", true, &(square(10, 10) + "\n" + extra)));
-    let (d, w, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (d, w, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert_ne!(names(&d), ["Back"], "untrusted, the PDF part is used: {w:?}");
-    let (d, w, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (d, w, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert_eq!(names(&d), ["Back"], "{w:?}");
     assert_eq!(d.layers[0].children().unwrap().len(), 2);
     assert!(w.iter().any(|w| w.contains("differs from the page's") && w.contains("all the same")), "{w:?}");
@@ -5668,12 +5717,12 @@ fn type_asked_for_as_outlines_leaves_a_file_whose_type_shows_as_its_pdf_part() {
     let doc = text_document(&[("Hi\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
     // Type that shows: the PDF part's outlines are its type, which the text objects can't hold.
     let shown = native_with_text(&layer("Art", true, &(square(10, 10) + "\n" + &text_object(0))), &doc);
-    let (d, w, _) = crate::layered_ai(&private(&shown), pdf_part(10.0, 86.0), vec![], true, false, 1.0);
+    let (d, w, _) = crate::layered_ai(&private(&shown), pdf_part(10.0, 86.0), vec![], true, false, 1.0).unwrap();
     assert_eq!(names(&d), ["Layer 1"], "{w:?}");
     assert!(w.iter().any(|w| w.contains("layers weren't read") && w.contains("outlines")), "{w:?}");
     // Type only on a hidden layer: the layers come in.
     let hidden = native_with_text(&(layer("Art", true, &square(10, 10)) + &layer("Notes", false, &text_object(0))), &doc);
-    let (d, w, _) = crate::layered_ai(&private(&hidden), pdf_part(10.0, 86.0), vec![], true, false, 1.0);
+    let (d, w, _) = crate::layered_ai(&private(&hidden), pdf_part(10.0, 86.0), vec![], true, false, 1.0).unwrap();
     assert_eq!(names(&d), ["Art", "Notes"], "{w:?}");
 }
 
@@ -5920,7 +5969,7 @@ fn unread_group_holding_a_blank_threaded_frame_is_replaced() {
         let grouped = os1_group(&format!("{}\n{}\nZZ", square(if removed == 0 { 50 } else { 70 }, 10), frame_object(0, removed)));
         let other = frame_object(0, 1 - removed);
         let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Mixed", true, &format!("{grouped}\n{other}"))), &text);
-        let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, true, 1.0);
+        let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, true, 1.0).unwrap();
         assert!(read, "removed frame {removed}: {notes:?}");
         assert!(doc.text_threads.is_empty(), "removed frame {removed}: {:?} {notes:?}", doc.text_threads);
         assert_eq!(text_kinds(&doc), [("".to_string(), "area")], "removed frame {removed}: {notes:?}");
@@ -6070,7 +6119,7 @@ fn a_blank_frame_an_unread_group_leaves_alone_in_a_warp_is_weighed_as_lone_type(
         &(warped_style(40.0, WarpOn::Object) + &layer("Back", true, &square(10, 10)) + &layer("Mixed", true, &format!("{grouped}\n{warped}"))),
         &text,
     );
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, true, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, true, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert!(doc.text_threads.is_empty(), "{:?} {notes:?}", doc.text_threads);
     assert!(notes.iter().any(|w| w.starts_with(crate::import::ai::WARPED_TYPE_DRAWN)), "{notes:?}");
@@ -6263,12 +6312,91 @@ fn a_hidden_text_object_that_cant_be_made_takes_the_pages_hidden_type() {
         if let Some(l) = page.node_mut(spare) {
             l.visible = false;
         }
-        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
         assert!(read, "{secret}: {w:?}");
         assert_eq!(names(&d), ["Art", "Spare"], "{w:?}");
         let texts = |l: usize| text_of(&d.layers[l]).iter().map(|t| t.plain_text()).collect::<Vec<_>>();
         assert_eq!((texts(0), texts(1)), (vec!["Hi there".to_string()], vec!["Known\nMore".to_string(), secret.to_string()]), "{w:?}");
     }
+}
+
+/// A text object with the grey opacity mask over the page whose type the text document can't make
+/// (the file's editing data), and a page that draws its type as three parts, the first with the same
+/// grey mask of its own.
+fn masked_text_object_and_page() -> (String, Document) {
+    let doc = last_frame_unread(&text_document(&[("Hi\rthere\rnow\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]));
+    let grey = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_0.5 g\n%_-10 -10 m\n%_-10 110 L\n%_110 110 L\n%_110 -10 L\n%_f\n%_X+\n\
+                %_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n";
+    let art = native_with_text(&layer("Art", true, &format!("{}{grey}", text_object(0))), &doc);
+    // The page draws the story's three lines as three parts, the first with the same grey mask of its
+    // own.
+    let mut page = Document::new(100.0, 100.0);
+    let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
+    let first = page.layers[0].id;
+    for (i, (s, y)) in [("Hi", 38.5), ("there", 53.0), ("now", 67.5)].into_iter().enumerate() {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(58.5, y), s, style.clone());
+        let mut n = Node::new(page.alloc_id(), NodeKind::Text(Box::new(t)));
+        if i == 0 {
+            let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(
+                vectorcraft_color::Color::rgb(0.5, 0.5, 0.5),
+            )));
+            let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(-10.0, -10.0, 110.0, 110.0));
+            let mask_art = Node::path(page.alloc_id(), rect, vectorcraft_doc::Appearance { items: vec![fill], ..Default::default() });
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+        }
+        page.insert(Some(first), i, n).unwrap();
+    }
+    (art, page)
+}
+
+/// A text object with an opacity mask whose type the text document can't make takes the page's
+/// parts of it, and each part is masked once, as drawn: a part the page draws with a mask of its
+/// own keeps that one (the text object's on it too would mask it twice), and a plain part beside it
+/// takes the text object's (each with mask art of its own ids). The mask is a 50% grey over the
+/// page, so a part masked once shows at about half its ink and one masked twice at about a quarter.
+#[test]
+fn a_masked_text_object_masks_each_of_its_page_parts_once() {
+    let (art, page) = masked_text_object_and_page();
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{w:?}");
+    let mut parts = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            parts.push((t.plain_text(), n.visual_bounds(), n.extras().mask.as_ref().map(|m| m.art.id)));
+        }
+    });
+    assert_eq!(parts.iter().map(|(s, ..)| s.as_str()).collect::<Vec<_>>(), ["Hi", "there", "now"], "{w:?}");
+    // The two plain parts' copies of the text object's mask don't share their art's id.
+    assert!(matches!(parts.as_slice(), [_, (.., Some(a)), (.., Some(b))] if a != b), "{parts:?}");
+    // The ink of each part, drawn as imported and with no mask anywhere.
+    let mut plain = d.clone();
+    for l in &mut plain.layers {
+        fn unmask(n: &mut std::sync::Arc<Node>) {
+            let n = std::sync::Arc::make_mut(n);
+            n.extras_mut().mask = None;
+            n.children_mut().into_iter().flatten().for_each(unmask);
+        }
+        unmask(l);
+    }
+    let ink = |doc: &Document, r: craft_geom::Rect| -> f64 {
+        let px = vectorcraft_render::Renderer::new().render_region(doc, r, 4.0, true);
+        px.pixels.chunks(4).map(|p| f64::from(255 - p[1])).sum()
+    };
+    for (s, bounds, _) in &parts {
+        let r = bounds.expect("a part draws").inflate(1.0, 1.0);
+        let share = ink(&d, r) / ink(&plain, r).max(1.0);
+        assert!((0.35..0.7).contains(&share), "{s}: {share} of its ink");
+    }
+}
+
+/// Past the budget for copies of text objects' masks, the layers aren't used: the file comes in as
+/// its PDF part, with the note that says why.
+#[test]
+fn masked_type_past_the_budget_for_mask_copies_comes_from_the_pdf_part() {
+    let (art, page) = masked_text_object_and_page();
+    let (_, w, read) = super::native::with_mask_copies(0, || crate::layered_ai(&private(&art), page, vec![], false, false, 1.0)).unwrap();
+    assert!(!read, "{w:?}");
+    assert!(w.iter().any(|n| n.contains("layers weren't read") && n.contains("opacity masks") && crate::is_loss(n)), "{w:?}");
 }
 
 /// A small label the page draws where no text object of the layers has type differs too little to
@@ -6399,7 +6527,7 @@ fn a_thai_story_stays_one_text_object() {
         let n = Node::new(page.alloc_id(), NodeKind::Text(Box::new(t)));
         page.insert(Some(layer_id), 1 + i, n).unwrap();
     }
-    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Art"], "{w:?}");
     assert_eq!(all_texts(&d), [thai], "{w:?}");
@@ -6705,7 +6833,7 @@ fn wrap_offset_on_a_large_canvas() {
     assert_eq!(kids[0].extras().wrap.map(|w| w.offset), Some(5.0), "{:?}", r.warnings);
     // A `.ai`'s art is scaled when its page is read in its units: the offset with it.
     let art = native_large_canvas(100.0, 10.0, &layer("Art", true, &format!("{}\n{dict}", square(10, 10))));
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(d.layers[0].children().unwrap()[0].extras().wrap.map(|w| w.offset), Some(0.5), "{w:?}");
 }
@@ -6722,7 +6850,7 @@ fn unread_group_holding_threaded_frame_falls_back() {
         let grouped = os1_group(&format!("{}\n{}\nZZ", square(if removed == 0 { 50 } else { 70 }, 10), frame_object(0, removed)));
         let other = frame_object(0, 1 - removed);
         let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Mixed", true, &format!("{grouped}\n{other}"))), &text);
-        let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, true, 1.0);
+        let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, true, 1.0).unwrap();
         assert!(!read, "removed frame {removed}: {notes:?}");
         assert_eq!(names(&doc), ["Layer 1"]);
         assert!(notes.iter().any(|n| n.contains("an unread object holds a frame of threaded type")), "removed frame {removed}: {notes:?}");
@@ -6736,7 +6864,7 @@ fn unread_group_holding_single_frame_uses_page_art() {
     let text = document_of(&[frame], &[story("Single\\r", &[0], "/0 0", "/1 10.0")]);
     let grouped = os1_group(&format!("{}\n{}\nZZ", square(50, 10), frame_object(0, 0)));
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Mixed", true, &grouped)), &text);
-    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_two_squares(), vec![], false, false, 1.0).unwrap();
     assert!(read, "{notes:?}");
     assert_eq!(names(&doc), ["Back", "Mixed"]);
     assert!(doc.text_threads.is_empty());
@@ -7193,7 +7321,7 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
     let names = crate::NameEncoding::default();
     let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
     // A PDF part the layers don't draw as.
-    let (d, notes, read) = crate::layered_ai_from(layers, pdf_part(80.0, 80.0), vec![], false, false, 1.0, names);
+    let (d, notes, read) = crate::layered_ai_from(layers, pdf_part(80.0, 80.0), vec![], false, false, 1.0, names).unwrap();
     assert!(read, "{notes:?}");
     let (envelopes, loose) = envelopes_and_type(&d);
     assert!(envelopes.is_empty(), "{envelopes:?}");
@@ -7201,7 +7329,7 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
     assert!(notes.iter().any(|n| n == crate::import::ai::ENVELOPE_TYPE_DRAWN), "{notes:?}");
     // A PDF part that draws as those layers, with the drawn art: the envelope opens live.
     let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-    let (d, notes, read) = crate::layered_ai_from(layers, d, vec![], false, false, 1.0, names);
+    let (d, notes, read) = crate::layered_ai_from(layers, d, vec![], false, false, 1.0, names).unwrap();
     assert!(read, "{notes:?}");
     let (envelopes, loose) = envelopes_and_type(&d);
     assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{notes:?}");
@@ -7230,7 +7358,7 @@ fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
     let open = |page, crop| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         let layers = if crop { layers.with_pdf_crop_box() } else { layers };
-        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names).unwrap()
     };
     // Without an explicit frame, the standalone layers remain the recovery route.
     let (native, notes, read) = open(pdf_part(80.0, 80.0), false);
@@ -7264,7 +7392,7 @@ fn a_bounding_source_checks_layers_that_would_open_alone() {
     let names = crate::NameEncoding::default();
     let open = |page, source| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-        crate::layered_ai_from(layers.with_bounding_source(source), page, vec![], false, false, 1.0, names)
+        crate::layered_ai_from(layers.with_bounding_source(source), page, vec![], false, false, 1.0, names).unwrap()
     };
     let (native, notes, read) = open(pdf_part(80.0, 80.0), None);
     assert!(read, "{notes:?}");
@@ -7323,7 +7451,7 @@ fn layers_whose_text_document_cannot_be_read_read_it_once_with_the_page() {
     let names = crate::NameEncoding::default();
     let open = || {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-        crate::layered_ai_from(layers, pdf_part(10.0, 86.0), vec![], false, false, 1.0, names)
+        crate::layered_ai_from(layers, pdf_part(10.0, 86.0), vec![], false, false, 1.0, names).unwrap()
     };
     let (opened, texts, frames) = text_reads(false, open);
     assert_eq!((texts, frames), (1, 1), "{:?}", opened.1);
@@ -7350,7 +7478,7 @@ fn an_envelope_of_type_waiting_on_the_page_reads_the_text_once() {
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names).unwrap()
     };
     // A PDF part the layers don't draw as: they open alone, after a build with the page and one without.
     let (opened, texts, frames) = text_reads(false, || open(pdf_part(80.0, 80.0)));
@@ -7434,7 +7562,7 @@ fn trusted_layers_that_draw_apart_from_the_page_leave_an_envelope_of_type_its_dr
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-    let (d, notes, read) = crate::layered_ai_from(layers, pdf_part(80.0, 80.0), vec![], false, true, 1.0, names);
+    let (d, notes, read) = crate::layered_ai_from(layers, pdf_part(80.0, 80.0), vec![], false, true, 1.0, names).unwrap();
     assert!(read, "{notes:?}");
     let (envelopes, loose) = envelopes_and_type(&d);
     assert!(envelopes.is_empty(), "{envelopes:?}");
@@ -7454,6 +7582,32 @@ fn envelope_beside_a_differing_square(family: &str, page_bend: f64) -> (String, 
     let body = format!("{}\n{}\n{}", square(10, 10), square_16(76, BLACK), type_envelope(&arc_keys(0.3), &drawn));
     let cyan = "1 0 0 0 setcmykcolor 76 10 moveto 92 10 lineto 92 26 lineto 76 26 lineto closepath fill";
     (native_with_text(&layer("Art", true, &body), &doc), format!("{}\n{cyan}\n{page}", page_square(10, 10)))
+}
+
+/// An asset holding the type of an envelope that trusted layers leave its drawn art (the page
+/// draws it bent the other way, and other art differs too) holds that type, put back hidden, not
+/// the live envelope's (#9231).
+#[test]
+fn an_asset_holding_an_envelope_s_type_keeps_it_when_trusted_layers_leave_the_drawn_art() {
+    let Some(family) = installed_family() else { return };
+    let doc = type_envelope_text(&family, None);
+    let text = made_envelope_type(&doc);
+    let (drawn, _) = drawn_envelope(&arc_envelope(&text, 30.0));
+    let (_, page) = drawn_envelope(&arc_envelope(&text, -30.0));
+    let envelope = type_envelope_with(&arc_keys(0.3), &drawn, &asset_art_id(2).replace("%_", ""));
+    let body = format!("{}\n{}\n{envelope}", square(10, 10), square_16(76, BLACK));
+    let art = native_with_text(&(assets_record(&[("Flux", &[2])]) + &layer("Art", true, &body)), &doc);
+    let cyan = "1 0 0 0 setcmykcolor 76 10 moveto 92 10 lineto 92 26 lineto 76 26 lineto closepath fill";
+    let r = crate::import_trusting(&eps(&format!("{}\n{cyan}\n{page}", page_square(10, 10)), &art), true, true).unwrap();
+    assert_eq!(envelopes_and_type(&r.document), (vec![], vec![("FLUX".to_string(), false)]), "{:?}", r.warnings);
+    let mut text = vec![];
+    r.document.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            text.push(n.id);
+        }
+    });
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = r.document.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Flux", text)], "{:?}", r.warnings);
 }
 
 /// Layers whose objects that draw differently from the page come in as its art keep an envelope of
@@ -7528,7 +7682,7 @@ fn layers_that_would_open_alone_keep_an_envelope_of_type_live_where_other_art_di
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names).unwrap()
     };
     // The layers alone, with the envelope's drawn art: what the page draws.
     let (mut page, notes, _) = open(pdf_part(80.0, 80.0));
@@ -7571,7 +7725,7 @@ fn trusted_layers_that_would_open_alone_open_alone_with_an_envelope_of_type_the_
     let names = crate::NameEncoding::default();
     let open = |page: Document, trust: bool| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-        crate::layered_ai_from(layers, page, vec![], false, trust, 1.0, names)
+        crate::layered_ai_from(layers, page, vec![], false, trust, 1.0, names).unwrap()
     };
     let (mut page, _, _) = open(pdf_part(80.0, 80.0), false);
     add_black_square(&mut page, 80.0, 4.0);
@@ -7610,7 +7764,7 @@ fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_do
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names).unwrap()
     };
     // The layers alone, with the drawn art of both envelopes, but the first's: the page draws
     // nothing where the first is.
@@ -7665,6 +7819,28 @@ fn an_envelope_of_type_bound_to_a_text_variable_opens_live_with_its_type_bound()
     assert!(!r.warnings.iter().any(|n| n.contains("variable bindings")), "{:?}", r.warnings);
 }
 
+/// An asset holding the type of an envelope that opens live holds the type in its contents, which
+/// took the place of the hidden text object the asset names (#9231).
+#[test]
+fn an_asset_holding_an_envelope_s_type_holds_its_type_when_it_opens_live() {
+    let Some(family) = installed_family() else { return };
+    let doc = type_envelope_text(&family, None);
+    let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
+    let envelope = type_envelope_with(&arc_keys(0.3), &drawn, &asset_art_id(2).replace("%_", ""));
+    let record = assets_record(&[("Flux", &[2])]);
+    let art = native_with_text(&(record + &layer("Art", true, &format!("{}\n{envelope}", square(10, 10)))), &doc);
+    let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
+    assert_eq!(envelopes_and_type(&r.document).0, [vec!["FLUX".to_string()]], "{:?}", r.warnings);
+    let mut text = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Envelope { content, .. } = &n.kind {
+            text.extend(content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id));
+        }
+    });
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = r.document.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Flux", text)], "{:?}", r.warnings);
+}
+
 /// Text variables bound to the type of two envelopes in a `.ai` whose layers would open alone, where
 /// the page holds the first against the layers: the one whose envelope keeps its drawn art binds
 /// the hidden type put back, and the other the type in the live envelope (#3179).
@@ -7701,7 +7877,7 @@ fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
-        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names).unwrap()
     };
     // The page draws nothing where the first envelope is.
     let (mut page, notes, _) = open(pdf_part(80.0, 80.0));
@@ -7727,6 +7903,61 @@ fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
     assert_eq!(d.variables.objects_of("v_flux"), hidden, "{notes:?}");
     assert_eq!(d.variables.objects_of("v_hill"), live, "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
+}
+
+/// Assets holding the type of two envelopes in a `.ai` whose layers would open alone, where the
+/// page holds the first against the layers: the asset whose envelope keeps its drawn art holds the
+/// hidden type put back, and the other the type in the live envelope (#9231).
+#[test]
+fn an_asset_follows_its_type_into_a_live_envelope_and_back() {
+    let Some(family) = installed_family() else { return };
+    let stories = [
+        ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
+        ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
+        ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0),
+    ];
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let drawn = |story| drawn_envelope(&arc_envelope(&made_envelope_type_of(&doc, story), 30.0)).0;
+    let id = |n: u32| asset_art_id(n).replace("%_", "");
+    let art = format!(
+        "u\n{}U\n{}{}",
+        text_object(2),
+        type_envelope_of(0, &arc_keys(0.3), &drawn(0), &id(2)),
+        type_envelope_of(1, &arc_keys(0.3), &drawn(1), &id(3))
+    );
+    let record = assets_record(&[("Flux", &[2]), ("Hill", &[3])]);
+    let file = private(&native_with_text(&(record + &layer("Art", true, &art)), &doc));
+    let names = crate::NameEncoding::default();
+    let open = |page: Document| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names).unwrap()
+    };
+    // The page draws nothing where the first envelope is.
+    let (mut page, notes, _) = open(pdf_part(80.0, 80.0));
+    let top = page.layers[0].clone();
+    let first = top
+        .children()
+        .into_iter()
+        .flatten()
+        .filter(|n| matches!(n.kind, NodeKind::Group { .. }))
+        .min_by(|a, b| a.visual_bounds().map_or(f64::MAX, |r| r.y0).total_cmp(&b.visual_bounds().map_or(f64::MAX, |r| r.y0)))
+        .map(|n| n.id)
+        .unwrap_or_else(|| panic!("no drawn art: {notes:?}"));
+    page.remove(first).unwrap();
+    let (d, notes, read) = open(page);
+    assert!(read, "{notes:?}");
+    assert_eq!(envelopes_and_type(&d).0, [vec!["HILL".to_string()]], "{notes:?}");
+    let (mut hidden, mut live) = (vec![], vec![]);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) if t.plain_text() == "FLUX" && !n.visible => hidden.push(n.id),
+        NodeKind::Envelope { content, .. } => live.extend(content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id)),
+        _ => {}
+    });
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = d.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Flux", hidden), ("Hill", live)], "{notes:?}");
 }
 
 /// An envelope of type whose type a visibility variable binds keeps its drawn art: the binding stays
@@ -9178,7 +9409,7 @@ fn a_placed_file_at_its_boxs_corner_matches_the_page() {
     let n = Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() });
     let l = page.layers[0].id;
     page.insert(Some(l), 0, n).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Jig"]);
     let image = &d.layers[0].children().unwrap()[0];
@@ -9226,7 +9457,7 @@ fn a_placed_pdf_page_is_a_placed_document_where_its_image_would_be() {
     let n = Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() });
     let l = page.layers[0].id;
     page.insert(Some(l), 0, n).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     let (p, b) = placed_document(&d.layers[0].children().unwrap()[0]);
     assert_eq!((p.link.path.as_str(), p.link.page, p.page_box, p.bounding), ("/files/pages.pdf", Some(2), vectorcraft_doc::PageBox::Media, false));
@@ -9435,7 +9666,7 @@ fn a_small_placed_file_goes_where_it_draws_closer_to_the_page() {
     let n = Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() });
     let l = page.layers[0].id;
     page.insert(Some(l), 0, n).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     let b = d.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
     assert!([b.x0 - 30.0, b.y0 - 30.0, b.x1 - 32.0, b.y1 - 32.0].iter().all(|v| v.abs() < 0.01), "on the page's square: {b:?}");
@@ -9482,7 +9713,7 @@ fn text_a_placed_file_covers_only_at_its_first_placement_is_kept() {
         data.replace(OPAQUE, "\u{1}").into_bytes().into_iter().flat_map(|b| if b == 1 { vec![0xff, 0, 0, 0] } else { vec![b] }).collect::<Vec<u8>>();
     let private =
         [b"%AI24_ZStandard_Data".as_slice(), &ruzstd::encoding::compress_to_vec(&bytes[..], ruzstd::encoding::CompressionLevel::Fastest)].concat();
-    let (d, w, read) = crate::layered_ai(&private, page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private, page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     let art = d.layers[0].children().unwrap();
     let image = art.iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("the image");
@@ -9496,7 +9727,7 @@ fn text_a_placed_file_covers_only_at_its_first_placement_is_kept() {
 #[test]
 fn trusted_editing_data_keeps_an_artboard_taller_than_its_pdf_page() {
     let art = native(&layer("Oversized", true, &square(10, 10))).replace(" 0 0 100 100", " 0 0 12992.726 14637.147");
-    let (d, w, read) = crate::layered_ai(&private(&art), Document::new(12992.7, 14400.0), vec![], false, true, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), Document::new(12992.7, 14400.0), vec![], false, true, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Oversized"], "{w:?}");
     assert!((d.artboards[0].rect.height() - 14637.147).abs() < 0.001);
@@ -9504,9 +9735,9 @@ fn trusted_editing_data_keeps_an_artboard_taller_than_its_pdf_page() {
     assert!(w.iter().any(|w| w.contains("artboard is larger than the PDF page")), "{w:?}");
     let child = &d.layers[0].children().unwrap()[0];
     assert!(child.visual_bounds().unwrap().y0 > 14400.0, "art beyond the PDF page is kept");
-    let (_, w, read) = crate::layered_ai(&private(&art), Document::new(12992.7, 14400.0), vec![], false, false, 1.0);
+    let (_, w, read) = crate::layered_ai(&private(&art), Document::new(12992.7, 14400.0), vec![], false, false, 1.0).unwrap();
     assert!(!read, "default import still rejects the size mismatch: {w:?}");
-    let (_, w, read) = crate::layered_ai(&private(&art), Document::new(12000.0, 14400.0), vec![], false, true, 1.0);
+    let (_, w, read) = crate::layered_ai(&private(&art), Document::new(12000.0, 14400.0), vec![], false, true, 1.0).unwrap();
     assert!(!read, "the uncapped dimension must still match: {w:?}");
 }
 
@@ -9522,7 +9753,7 @@ fn ai_locked_layers_and_groups_preserve_locks() {
     let locked_l = locked_layer("Locked Layer", &art_locked_group);
     let n = native(&format!("{plain_layer}{locked_l}"));
     let file = private(&n);
-    let (doc, notes, read) = crate::layered_ai(&file, pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    let (doc, notes, read) = crate::layered_ai(&file, pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(read, "{notes:?}");
     let unlocked = doc.layers.iter().find(|l| l.name.as_deref() == Some("Unlocked Layer")).unwrap();
     let locked = doc.layers.iter().find(|l| l.name.as_deref() == Some("Locked Layer")).unwrap();
@@ -9552,7 +9783,7 @@ fn ai_fallback_to_pdf_part_preserves_private_stream_layer_and_group_locks() {
     pdf.layers.push(Arc::new(vis_layer));
 
     let layers = crate::AiLayers::decode(&file);
-    let (doc, _notes, read) = crate::layered_ai_from(layers, pdf, vec![], false, false, 1.0, crate::NameEncoding::default());
+    let (doc, _notes, read) = crate::layered_ai_from(layers, pdf, vec![], false, false, 1.0, crate::NameEncoding::default()).unwrap();
     assert!(!read, "falls back to PDF part");
     let map_layer = doc.layers.iter().find(|l| l.name.as_deref() == Some("Map Layer")).unwrap();
     assert!(map_layer.locked, "Map Layer preserved locked == true from private stream metadata");
@@ -9591,7 +9822,7 @@ fn ai_duplicate_group_names_under_different_layers_preserve_individual_lock_stat
     pdf.layers.push(Arc::new(vis_b));
 
     let layers = crate::AiLayers::decode(&file);
-    let (doc, _notes, read) = crate::layered_ai_from(layers, pdf, vec![], false, false, 1.0, crate::NameEncoding::default());
+    let (doc, _notes, read) = crate::layered_ai_from(layers, pdf, vec![], false, false, 1.0, crate::NameEncoding::default()).unwrap();
     assert!(!read, "falls back to PDF part");
 
     let l_a = doc.layers.iter().find(|l| l.name.as_deref() == Some("Layer A")).unwrap();
@@ -9725,7 +9956,7 @@ fn a_stale_editing_copy_does_not_lock_the_pdf_parts_page_layer() {
     let art = native(&locked_layer("Map", &square(10, 10)));
     let mut page = Document::new(300.0, 300.0);
     std::sync::Arc::make_mut(&mut page.layers[0]).name = Some("Page 1".into());
-    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(!read, "the editing copy of another page size is set aside: {w:?}");
     assert_eq!(names(&d), ["Page 1"], "{w:?}");
     assert!(!d.layers[0].locked, "the page's layer isn't locked: {w:?}");
@@ -9857,7 +10088,7 @@ fn a_file_with_many_made_text_objects_and_one_unread_keeps_its_layers_and_locks(
         // Down each column, so that no two pieces painted one after the other are on one line.
         put(&mut page, (1.0 + (k / 46) as f64 * 2.1, 1.0 + (k % 46) as f64 * 2.1), "o", 1.0);
     }
-    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Map"], "{w:?}");
     let group = d.layers[0].children().and_then(|c| c.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })));

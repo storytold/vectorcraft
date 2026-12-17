@@ -49,7 +49,75 @@ pub(crate) fn order_fitting(paths: Vec<Path>, start: (f64, f64), fits: impl Fn(&
     order_directions(paths, start, &direction)
 }
 
-fn order_directions(paths: Vec<Path>, start: (f64, f64), direction: &[Option<bool>]) -> (Vec<Path>, Option<&'static str>) {
+struct FeedDirection {
+    path: usize,
+    reversed: bool,
+    top: f64,
+    bottom: f64,
+}
+
+/// Directions that fit when device rounding depends on the bottom of the whole job. `span`
+/// returns the top and bottom when a direction passes the other limits. At a fixed bottom, moving
+/// the top down cannot make `fits` fail.
+pub(crate) fn fitting_feed_directions(
+    paths: &[Path],
+    span: impl Fn(&Path) -> Option<(f64, f64)>,
+    fits: impl Fn(f64, f64) -> bool,
+) -> Option<Vec<Option<bool>>> {
+    let mut choices = Vec::new();
+    let mut path_count = 0;
+    for (index, path) in paths.iter().enumerate().filter(|(_, path)| path.len() >= 2) {
+        let before = choices.len();
+        let mut add = |candidate: &Path, reversed| {
+            if let Some((top, bottom)) = span(candidate) {
+                choices.push(FeedDirection { path: index, reversed, top, bottom });
+            }
+        };
+        add(path, false);
+        if path.first() != path.last() {
+            add(&path.iter().rev().copied().collect(), true);
+        }
+        if choices.len() == before {
+            return None;
+        }
+        path_count += 1;
+    }
+
+    // Sweep possible job bottoms. Among the directions available so far for each path, keep the
+    // one with the lowest top. The highest of those tops is the best the whole job can do.
+    choices.sort_unstable_by(|a, b| a.top.total_cmp(&b.top));
+    let mut by_bottom: Vec<_> = (0..choices.len()).collect();
+    by_bottom.sort_unstable_by(|&a, &b| choices[a].bottom.total_cmp(&choices[b].bottom));
+    let mut best = vec![None; paths.len()];
+    let mut tops = BTreeSet::new();
+    for group in by_bottom.chunk_by(|&a, &b| choices[a].bottom == choices[b].bottom) {
+        let bottom = choices[*group.first()?].bottom;
+        for &index in group {
+            let slot = &mut best[choices[index].path];
+            if slot.is_none_or(|current| current < index) {
+                if let Some(previous) = slot.replace(index) {
+                    tops.remove(&previous);
+                }
+                tops.insert(index);
+            }
+        }
+        if tops.len() != path_count || !fits(choices[*tops.first()?].top, bottom) {
+            continue;
+        }
+        // At least one permitted direction must reach this bottom, so the writer uses it too.
+        let Some(anchor) = group.iter().map(|&index| &choices[index]).find(|choice| fits(choice.top, bottom)) else { continue };
+        let mut allowed = vec![[false; 2]; paths.len()];
+        for choice in choices.iter().filter(|choice| choice.bottom <= bottom && fits(choice.top, bottom)) {
+            allowed[choice.path][usize::from(choice.reversed)] = true;
+        }
+        let mut directions: Vec<_> = allowed.into_iter().map(|[forward, backward]| (forward != backward).then_some(backward)).collect();
+        directions[anchor.path] = Some(anchor.reversed);
+        return Some(directions);
+    }
+    None
+}
+
+pub(crate) fn order_directions(paths: Vec<Path>, start: (f64, f64), direction: &[Option<bool>]) -> (Vec<Path>, Option<&'static str>) {
     let n = paths.len();
     let units: Vec<Vec<(i64, i64)>> = paths.iter().map(|p| p.iter().map(|&(x, y)| (unit(x), unit(y))).collect()).collect();
     let boxes: Vec<[i64; 4]> = units.iter().map(|p| nest::bounds(p)).collect();

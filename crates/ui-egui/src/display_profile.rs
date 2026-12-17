@@ -273,13 +273,14 @@ fn apply8(t: &DisplayTransform, [r, g, b]: [u8; 3]) -> [u8; 3] {
     [px[0], px[1], px[2]]
 }
 
-/// `pixels` (premultiplied RGBA8) through `t`, using every core for a large frame.
+/// `pixels` (premultiplied RGBA8) through `t`, using every processor the process may run on, up to 16,
+/// for a large frame.
 pub(crate) fn convert(t: Option<&DisplayTransform>, pixels: &mut [u8]) {
     let Some(t) = t else { return };
     #[cfg(not(target_arch = "wasm32"))]
     {
         const PIECE: usize = 256 * 1024 * 4;
-        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+        let threads = vectorcraft_render::usable_threads().min(16);
         if threads > 1 && pixels.len() > PIECE {
             let per = pixels.len().div_ceil(threads).div_ceil(4) * 4;
             std::thread::scope(|scope| {
@@ -306,6 +307,29 @@ pub struct Backdrop {
     /// The transparency grid, which covers every artboard's paper: its two sRGB colors, and its cell
     /// in screen points, counted from each artboard's top left corner.
     pub(crate) grid: Option<([[u8; 3]; 2], f32)>,
+}
+
+impl Backdrop {
+    /// The visible paper at a document point, before converting to a monitor profile.
+    pub(crate) fn paper_at(&self, at: Point, zoom: f64) -> Option<[u8; 3]> {
+        let Some((rect, paper)) = self.artboards.iter().rev().find(|(rect, _)| rect.abs().contains(at)) else {
+            return self.everywhere;
+        };
+        Some(match self.grid {
+            Some((colors, cell)) => colors[checker_cell(at, rect.origin(), grid_cell(cell, zoom))],
+            None => *paper,
+        })
+    }
+}
+
+fn grid_cell(cell: f32, zoom: f64) -> f64 {
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    (f64::from(cell) / zoom).max(5e-10)
+}
+
+fn checker_cell(at: Point, origin: Point, cell: f64) -> usize {
+    let cells = ((at.x - origin.x) / cell).floor() + ((at.y - origin.y) / cell).floor();
+    usize::from(cells.rem_euclid(2.0) >= 1.0)
 }
 
 /// A color of the backdrop: in sRGB, and as the canvas shows it, converted.
@@ -374,13 +398,12 @@ impl<'a> Over<'a> {
             .map(|&(r, color)| Board { rect: r.abs(), origin: r.origin(), paper: paper(color) })
             .filter(|b| in_view(&b.rect))
             .collect();
-        let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
         Some(Self {
             t,
             to_doc,
             everywhere: b.everywhere.map(paper),
             boards,
-            grid: b.grid.map(|([a, c], cell)| ([paper(a), paper(c)], (f64::from(cell) / zoom).max(5e-10))),
+            grid: b.grid.map(|([a, c], cell)| ([paper(a), paper(c)], grid_cell(cell, zoom))),
         })
     }
 
@@ -463,8 +486,7 @@ impl<'a> Over<'a> {
         Some(match &self.grid {
             Some((colors, cell)) => {
                 let p = self.to_doc * Point::new(i as f64 + 0.5, y);
-                let cells = ((p.x - b.origin.x) / cell).floor() + ((p.y - b.origin.y) / cell).floor();
-                colors[usize::from(cells.rem_euclid(2.0) >= 1.0)]
+                colors[checker_cell(p, b.origin, *cell)]
             }
             None => b.paper,
         })
@@ -539,7 +561,7 @@ pub(crate) fn convert_over(t: Option<&DisplayTransform>, pixels: &mut [u8], widt
     #[cfg(not(target_arch = "wasm32"))]
     {
         const PIECE: usize = 256 * 1024 * 4;
-        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+        let threads = vectorcraft_render::usable_threads().min(16);
         if threads > 1 && pixels.len() > PIECE {
             let rows = (pixels.len() / (width * 4)).div_ceil(threads);
             let over = &over;
