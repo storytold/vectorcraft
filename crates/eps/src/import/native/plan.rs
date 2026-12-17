@@ -431,7 +431,9 @@ fn lay_out_words(o: &[Arc<Node>], words: &mut Placed) {
         let Some(Some((start, _))) = drawn.get(at.byte).copied() else { continue };
         at.start = Some(start);
         let glyphs = drawn.get(at.byte..(at.byte + at.len).min(drawn.len())).unwrap_or_default().iter().flatten();
-        at.look = glyphs.map(|&(_, em)| em.map(|m| m.map(|v| steps(v, 0.01)))).collect();
+        // Each glyph's em, and where it is drawn from where the word starts.
+        let step = |v: f64| steps(v, 0.01);
+        at.look = glyphs.map(|&(p, em)| em.map(|m| (m.map(step), [step(p.x - start.x), step(p.y - start.y)]))).collect();
     }
 }
 
@@ -619,15 +621,18 @@ struct At {
     look: Option<Look>,
 }
 
-/// How a word's glyphs are drawn on the page: each glyph's em in turn (the piece's matrix times the
-/// glyph's own, in points: its size, Horizontal and Vertical Scale, turn and slant), each number to a
-/// hundredth of a point. A word drawn twice the same way has the same look, a word on a curve or in
-/// runs of different sizes included, and a word drawn at another size, or with any of its glyphs at
-/// another size, has another. The numbers are compared exactly once rounded, not with the cells
-/// round them as places are: copies painted twice are the same numbers through the same reader and
-/// layout, so they round alike, and two that only fall either side of a hundredth are taken as two
-/// copies, which keeps the note.
-type Look = Vec<[i64; 4]>;
+/// How a word's glyphs are drawn on the page: each glyph in turn, its em (the piece's matrix times the
+/// glyph's own, in points: its size, Horizontal and Vertical Scale, turn and slant) and where it is
+/// drawn from where the word's first glyph is (in points on the page), each number to a hundredth of
+/// a point. A word drawn twice the same way has the same look, a word on a curve or in runs of
+/// different sizes included, and a word drawn at another size, with any of its glyphs at another
+/// size, or with its glyphs spaced otherwise (tracking, kerning) has another. The places are on the
+/// page, not in the word's em: copies with the same look have the same ems, so they are turned
+/// alike. The numbers are compared exactly once rounded, not with the cells round them as places
+/// are: copies painted twice are the same numbers through the same reader and layout, so they round
+/// alike, and two that only fall either side of a hundredth are taken as two copies, which keeps the
+/// note.
+type Look = Vec<([i64; 4], [i64; 2])>;
 
 /// Words of the page, each with where it is.
 type Placed = Vec<(String, At)>;
@@ -1399,8 +1404,8 @@ mod tests {
     }
 
     /// A word in a later run of a piece of type starts where that run's glyphs put it: "ONE " then
-    /// "TWO" spaced wide, as one piece, and the stroke's "TWO" on its own where the wide "TWO" starts,
-    /// are one copy; where "TWO" would start without the spacing, another.
+    /// "TWO" spaced wide, as one piece, and the stroke's "TWO", spaced as wide, on its own where the
+    /// wide "TWO" starts, are one copy; where "TWO" would start without the spacing, another.
     #[test]
     fn a_word_in_a_later_run_starts_where_that_run_puts_it() {
         let style = CharStyle { size: 12.0, ..CharStyle::default() };
@@ -1411,13 +1416,13 @@ mod tests {
             Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
         };
         let wide = CharStyle { tracking: 400.0, ..style.clone() };
-        let whole = piece(11, vec![TextRun::new("ONE ", wide.clone()), TextRun::new("TWO", wide)], 0.0);
+        let whole = piece(11, vec![TextRun::new("ONE ", wide.clone()), TextRun::new("TWO", wide.clone())], 0.0);
         let NodeKind::Text(t) = &whole.kind else { panic!("type") };
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let at = |b: usize| layout.glyphs.iter().find(|g| g.byte == b).map(|g| (g.xf * Point::ZERO).x).expect("a glyph");
         let (two, plain) = (at(4) - at(0), drawn_at("ONE TWO", 4));
         assert!(two - plain > 2.0, "{two} {plain}");
-        let alone = |id, x| piece(id, vec![TextRun::new("TWO", style.clone())], x);
+        let alone = |id, x| piece(id, vec![TextRun::new("TWO", wide.clone())], x);
         assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[vec![whole.clone()], vec![alone(12, two)]]), Some(0));
         assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[vec![whole], vec![alone(12, plain)]]), Some(1));
     }
@@ -1483,7 +1488,7 @@ mod tests {
     #[test]
     fn a_word_far_out_on_the_page_is_taken_as_any_other() {
         let left = |start: Option<Point>| {
-            let at = At { piece: 0, byte: 0, len: 3, start, look: Some(vec![[1200, 0, 0, 1200]; 3]) };
+            let at = At { piece: 0, byte: 0, len: 3, start, look: Some(vec![([1200, 0, 0, 1200], [0, 0]); 3]) };
             let mut words = vec![("two".to_owned(), at.clone()), ("two".to_owned(), at.clone()), ("six".to_owned(), at)];
             Takes::default().take(&mut words, "onetwo");
             words.into_iter().map(|(w, _)| w).collect::<Vec<_>>()
@@ -1566,6 +1571,25 @@ mod tests {
         let mixed = |id, rest| sized(id, &[("T", 12.0), ("WO", rest)], at);
         assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[mixed(11, 6.0), mixed(12, 6.0)]), Some(0));
         assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[mixed(11, 6.0), mixed(12, 8.0)]), Some(1));
+    }
+
+    /// Copies of a word spaced otherwise are two: "TWO" twice where it starts, as big, one with its
+    /// letters tracked apart, is two copies, and the frame showing it once leaves one out.
+    #[test]
+    fn copies_of_a_word_spaced_otherwise_are_two() {
+        // GUARDS: a word's look was its glyphs' ems alone, so a copy tracked wider at the same start
+        // was the same copy, and the note wasn't given.
+        let tracked = |id, tracking| {
+            let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+            t.runs = vec![TextRun::new("TWO", CharStyle { size: 12.0, tracking, ..CharStyle::default() })];
+            t.xf = Affine::translate((20.0, 50.0));
+            vec![Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))]
+        };
+        let (plain, wide) = (tracked(11, 0.0), tracked(12, 200.0));
+        assert!((starts_at(&plain, 0) - starts_at(&wide, 0)).hypot() < SAME_PLACE, "the two \"TWO\"s start in one cell");
+        assert!(starts_at(&wide, 2).x - starts_at(&plain, 2).x > 1.0, "the wide one's \"O\" is further along");
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[plain.clone(), tracked(13, 0.0)]), Some(0));
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[plain, wide]), Some(1));
     }
 
     /// Copies of a word on a curve, each glyph turned along it, are one where drawn the same way: two
