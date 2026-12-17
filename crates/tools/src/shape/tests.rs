@@ -1,4 +1,5 @@
 use super::*;
+use crate::bbox::rotate_for_drag;
 use crate::testutil::*;
 use vectorcraft_doc::Selection;
 
@@ -33,6 +34,54 @@ fn rect_drag() {
     assert_eq!(a[0], Action::Begin("Rectangle".into()));
     assert_eq!(a[1], Action::Preview("shape.rectangle".into(), json!({"x": 10.0, "y": 10.0, "width": 40.0, "height": 20.0})));
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 30.0)), vec![Action::Commit]);
+}
+
+#[test]
+fn an_upright_polygon_shows_the_vertex_gridlines_reached_by_its_constrained_radius() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let grid_guides = |tool: &ShapeTool| {
+        tool.overlays(&cx)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::GridSnapGuide { a, b, .. } => Some((a, b)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for id in ["polygon", "star"] {
+        let mut tool = ShapeTool::new(id);
+        tool.sides = 3;
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
+        assert_eq!(grid_guides(&tool).len(), 2);
+        let shift = Mods { shift: true, ..Default::default() };
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 41.0, 22.0).with_mods(shift));
+        assert!(matches!(grid_guides(&tool).as_slice(), [(a, b)] if a.x == 0.0 && b.x == 0.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 0.0, -40.0).with_mods(shift));
+        assert_eq!(grid_guides(&tool).len(), 2);
+    }
+}
+
+#[test]
+fn a_shift_constrained_rotated_shape_shows_its_corner_alignment() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, constrain_angle: 30.0, ..cx(&doc, &selection, &paint) };
+    let guides = |tool: &ShapeTool| tool.overlays(&c).into_iter().filter(|o| matches!(o, Overlay::GridSnapGuide { .. })).count();
+    for id in ["rectangle", "roundedRectangle", "ellipse"] {
+        let mut tool = ShapeTool::new(id);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
+        assert_eq!(guides(&tool), 2, "{id}");
+        let shift = Mods { shift: true, ..Default::default() };
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0).with_mods(shift));
+        assert_eq!(guides(&tool), 0, "{id}");
+    }
 }
 
 #[test]
@@ -1744,6 +1793,29 @@ fn a_shape_tool_moves_the_selection_by_its_centre_point_and_turns_it_from_a_corn
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 350.0, 340.0));
     assert_eq!(a.first(), Some(&Action::Begin("Rectangle".into())), "{a:?}");
     assert!(t.drawing_boxed() && !t.moving() && !t.transforming());
+}
+
+/// #12272: with Smart Guides › Angle Ticks While Rotating on, a shape tool's turn from a corner of
+/// the selection's box shows the angle ticks around its center and a turn near one takes its angle;
+/// off, it does neither.
+#[test]
+fn a_shape_tools_turn_snaps_to_angle_ticks_with_the_preference_on() {
+    let (d, s) = unfilled_live_rect();
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(76f64.to_radians()) * (outside - centre).hypot();
+    for (ticks_on, want, ticks) in [(true, 30.0, 72), (false, 31.0, 0)] {
+        let c = ToolContext { rotation_angle_ticks: ticks_on, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}: {m:?}");
+        let shown =
+            t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+        assert_eq!(shown, ticks, "{ticks_on}");
+    }
 }
 
 /// The shape tools that show the selection's bounding box report a shape being drawn once the drag

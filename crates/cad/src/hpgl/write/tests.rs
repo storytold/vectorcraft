@@ -1348,3 +1348,43 @@ fn plots_read_back_as_the_same_lines() {
         }
     }
 }
+
+/// A frame plots once behind clipping text, including text whose characters have strokes.
+#[test]
+fn review10_clip_frame_background_matches_separate_art() {
+    for content in ["", "H"] {
+        for character_stroke in [false, true] {
+            let d = doc_with(|d| {
+                let style = CharStyle {
+                    stroke: if character_stroke { Paint::solid(Color::BLACK) } else { Paint::None },
+                    stroke_width: 1.0,
+                    ..CharStyle::default()
+                };
+                let mut t = TextObject::point(Point::ZERO, content, style);
+                t.kind = vectorcraft_doc::TextKind::Area { frame: rect(20.0, 20.0, 180.0, 90.0) };
+                t.type_path_paint =
+                    Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0)));
+                let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+                group.set_clips(true);
+                vec![group]
+            });
+            let mut expected = d.clone();
+            let group_id = expected.layers[0].children().unwrap()[0].id;
+            let mut group = expected.node(group_id).unwrap().clone();
+            let mut clip = (**group.children().unwrap().first().unwrap()).clone();
+            let mut frame = clip.type_path_shape().unwrap();
+            frame.id = expected.alloc_id();
+            group.id = expected.alloc_id();
+            let NodeKind::Text(t) = &mut clip.kind else { panic!("expected text") };
+            t.type_path_paint = None;
+            *group.children_mut().unwrap() = vec![Arc::new(clip)];
+            *expected.node_mut(group_id).unwrap() = Node::group(group_id, vec![Arc::new(frame), Arc::new(group)]);
+            let out = plot(&d, &opts(&d));
+            let reference = plot(&expected, &opts(&expected));
+            assert!(!reference.pens.is_empty());
+            assert_eq!(out.pens, reference.pens, "{content:?}, character stroke={character_stroke}");
+            assert_eq!(text(&out), text(&reference), "{content:?}, character stroke={character_stroke}");
+        }
+    }
+}

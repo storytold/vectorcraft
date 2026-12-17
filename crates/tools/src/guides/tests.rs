@@ -767,6 +767,100 @@ fn draw_snap_gathers_once_per_document_state() {
 }
 
 #[test]
+fn grid_feedback_marks_reached_axes_and_the_alignment_switch_only_hides_the_marks() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&d, &s, &p) };
+    let point = Point::new(39.0, 57.0);
+    let (snapped, marks) = snap_draw(&c, point, &[]);
+    assert_eq!(snapped, Point::new(40.0, 60.0));
+    assert_eq!(marks.len(), 2);
+    assert!(matches!(&marks[0], Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0));
+    assert!(matches!(&marks[1], Overlay::GridSnapGuide { a, b, .. } if a.y == 60.0 && b.y == 60.0));
+    let one_axis = snap::grid_snap_guides(&c, [Point::new(40.0, 61.0)]);
+    assert!(matches!(one_axis.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 40.0 && b.x == 40.0));
+    let off = ToolContext { alignment_guides: false, ..c };
+    assert_eq!(snap_draw(&off, point, &[]), (snapped, vec![]));
+
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let (snapped, marks) = snap_draw(&near, Point::new(39.0, 52.0), &[]);
+    assert_eq!(snapped, Point::new(40.0, 52.0));
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 40.0 && b.x == 40.0));
+}
+
+#[test]
+fn a_long_grid_snapped_edge_marks_the_visible_area_near_the_drag() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&d, &s, &p) };
+    let marks = grid_move_guides(&c, Rect::new(40.0, -5000.0, 241.0, 5001.0), Point::new(82.0, 403.0));
+    assert!(
+        marks.iter().any(|mark| { matches!(mark, Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0 && a.y < 403.0 && b.y > 403.0) })
+    );
+}
+
+#[test]
+fn a_vertical_path_resize_marks_the_horizontal_gridline_only() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let bounds = OrientedBox { rect: Rect::new(41.0, 0.0, 41.0, 15.0), angle: 0.0 };
+    let scale = Affine::scale_non_uniform(1.0, 1.25);
+    let (snapped, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, Handle::Bottom, scale, false, false);
+    assert!(((snapped * Handle::Bottom.pos(bounds.rect)).y - 20.0).abs() < 1e-8);
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.y == 20.0 && b.y == 20.0 && a.x < b.x));
+
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let between = Affine::scale_non_uniform(1.0, 2.0);
+    assert_eq!(
+        PointSnap::scaling(&near, Targets::default).snap_scale(&near, &bounds, Handle::Bottom, between, false, false),
+        (between, vec![]),
+        "an edge outside the snap tolerance stays between gridlines without a mark"
+    );
+}
+
+#[test]
+fn a_proportional_resize_marks_both_moving_axes_at_a_grid_intersection() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let snap = PointSnap::scaling(&c, Targets::default);
+    for height in [20.0, 18.0] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, 20.0, height), angle: 0.0 };
+        let (scale, marks) = snap.snap_scale(&c, &bounds, Handle::BottomRight, Affine::scale(1.97), true, false);
+        let corner = scale * Handle::BottomRight.pos(bounds.rect);
+        assert!((corner.x - 40.0).abs() < 1e-8 && (corner.y - 2.0 * height).abs() < 1e-8, "{corner:?}");
+        assert!(marks.iter().any(|m| matches!(m, Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0)));
+        assert_eq!(
+            marks.iter().any(|m| matches!(m, Overlay::GridSnapGuide { a, b, .. } if a.y == 40.0 && b.y == 40.0)),
+            height == 20.0,
+            "only a corner that lands at the intersection marks both axes"
+        );
+    }
+}
+
+#[test]
+fn the_grid_mark_prefers_the_visible_edge_when_both_edges_align() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let screen = ScreenFrame {
+        origin: Point::new(95.0, 200.0),
+        right: Vec2::new(1.0, 0.0),
+        down: Vec2::new(0.0, 1.0),
+        size: (200.0, 250.0),
+        bars: (0.0, 0.0),
+    };
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, screen: Some(screen), ..cx(&doc, &selection, &paint) };
+    let marks = grid_move_guides(&c, Rect::new(40.0, 201.0, 240.0, 401.0), Point::new(150.0, 350.0));
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 240.0 && b.x == 240.0));
+}
+
+#[test]
 fn proximity_grid_snapping_keeps_a_constant_screen_distance_as_the_view_zooms() {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
@@ -1303,6 +1397,48 @@ fn snap_to_point_without_smart_guides_shows_no_guides() {
     assert_eq!(labels(snap.guides()), ["anchor"]);
 }
 
+#[test]
+fn proportional_side_resize_marks_its_aligned_endpoints() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    for (handle, width, height) in [
+        (Handle::Left, 100.0, 100.0),
+        (Handle::Right, 100.0, 100.0),
+        (Handle::Top, 100.0, 100.0),
+        (Handle::Bottom, 100.0, 100.0),
+        (Handle::Left, 100.0, 80.0),
+    ] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, width, height), angle: 0.0 };
+        let origin = handle.opposite().pos(bounds.rect);
+        let drag = origin + (handle.pos(bounds.rect) - origin) * 0.79;
+        let requested = crate::bbox::scale_for_drag(bounds.rect, handle, drag, true, false);
+        let (scale, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, handle, requested, true, false);
+        assert!((scale.as_coeffs()[0] - 0.8).abs() < 1e-8, "{handle:?}, {bounds:?}: {scale:?}");
+        assert_eq!(marks.len(), if height == 100.0 { 2 } else { 1 }, "{handle:?}: {marks:?}");
+    }
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, 100.0, 100.0), angle: 0.0 };
+    let requested = crate::bbox::scale_for_drag(bounds.rect, Handle::Left, Point::new(25.0, 50.0), true, false);
+    let (_, marks) = PointSnap::scaling(&near, Targets::default).snap_scale(&near, &bounds, Handle::Left, requested, true, false);
+    assert!(marks.is_empty(), "outside proximity tolerance: {marks:?}");
+}
+
+#[test]
+fn proportional_resize_marks_an_intersection_even_when_the_scale_returns_to_one() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    for (width, height, expected) in [(200.0, 200.0, 2), (200.0, 191.0, 1), (200.0, 0.0, 1), (0.0, 200.0, 1)] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, width, height), angle: 0.0 };
+        let (scale, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, Handle::BottomRight, Affine::scale(0.98), true, false);
+        assert!((scale.as_coeffs()[0] - 1.0).abs() < 1e-8);
+        assert_eq!(marks.len(), expected, "{bounds:?}: {marks:?}");
+    }
+}
+
 fn angle_guide_path(doc: &mut Document, path: &BezPath, guide: bool) -> NodeId {
     let id = doc.alloc_id();
     let mut node = Node::path(id, craft_geom::PathData::from_bezpath(path), vectorcraft_doc::Appearance::default_art());
@@ -1361,7 +1497,7 @@ fn rotation_angle_guides_match_edges_revealed_by_zooming_out() {
     let mut selection = Selection::default();
     selection.objects.push(moving_id);
     let paint = paint();
-    let screen = ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0) };
+    let screen = ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0), bars: (0.0, 0.0) };
     let start = ToolContext { screen: Some(screen), ..cx(&doc, &selection, &paint) };
     let mut edges = RotationEdges::begin(&start).unwrap();
     assert!(edges.overlays(&start, Affine::IDENTITY, false).is_none());
@@ -1435,7 +1571,13 @@ fn angle_guides_choose_visible_edges_and_keep_crossing_edges() {
     let selection = Selection::default();
     let paint = paint();
     let context = ToolContext {
-        screen: Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0) }),
+        screen: Some(ScreenFrame {
+            origin: Point::ORIGIN,
+            right: Vec2::new(1.0, 0.0),
+            down: Vec2::new(0.0, 1.0),
+            size: (500.0, 500.0),
+            bars: (0.0, 0.0),
+        }),
         ..cx(&doc, &selection, &paint)
     };
     let targets = Targets::for_angle_guides(&context, &[]);
@@ -1555,6 +1697,33 @@ fn drawing_angle_guides_refresh_effect_masks_when_outline_changes() {
         snap.hover(&context, a, &[], None);
         assert_effect_mask_angle(snap.parallel_edge(&context, a, b).unwrap(), outline);
     }
+}
+
+#[test]
+fn angle_guides_refresh_effect_masks_when_stroke_trimming_changes() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let (mut doc, a, b) = doc_with_stroke_lobe_clip();
+    let offset = Vec2::new(-100.0, 0.0);
+    let mut path = BezPath::new();
+    path.move_to(a + offset);
+    path.line_to(b + offset);
+    let id = angle_guide_path(&mut doc, &path, false);
+    let selection = Selection { objects: vec![id], ..Default::default() };
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut snap = DrawSnap::default();
+    let mut rotation = RotationEdges::begin(&cx).unwrap();
+    with_trim_inner_lobes(false, || {
+        snap.hover(&cx, a, &[id], None);
+        assert!(snap.parallel_edge(&cx, a, b).is_some());
+        assert!(rotation.overlays(&cx, Affine::IDENTITY, false).is_some());
+    });
+    with_trim_inner_lobes(true, || {
+        snap.hover(&cx, a, &[id], None);
+        assert!(snap.parallel_edge(&cx, a, b).is_none());
+        assert!(rotation.overlays(&cx, Affine::IDENTITY, false).is_none());
+    });
 }
 
 #[test]

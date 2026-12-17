@@ -411,6 +411,27 @@ fn selecting_other_art_ends_the_brush_multi_selection() {
     assert_eq!((brushes.0.as_deref(), brushes.1), (Some(three[0].as_str()), None));
 }
 
+/// With a path of a compound path selected, a click on a brush gives it to the compound path, the panel
+/// shows that brush, and Remove Brush Stroke takes it off again.
+#[test]
+fn a_selected_compound_member_shows_and_takes_the_compounds_brush() {
+    let mut t = Trial::new();
+    let (a, b) = (rect(&t, 10.0), rect(&t, 30.0));
+    t.run("select.set", json!({"ids": [a.0, b.0]}));
+    let compound = NodeId(t.run("object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    t.run("select.set", json!({"ids": [a.0]}));
+    t.fixture.settle();
+    let name = brushes(&t.app()).0[1].0.clone();
+    assert!(!t.enabled(&t.target("Remove Brush Stroke")), "nothing to remove yet");
+    t.click(&name, Modifiers::NONE);
+    t.fixture.settle();
+    assert_eq!(brush_of(&t.app(), compound).as_deref(), Some(name.as_str()));
+    assert_eq!(selected_brush(&t.app()).as_deref(), Some(name.as_str()));
+    assert!(t.enabled(&t.target("Remove Brush Stroke")));
+    t.click("Remove Brush Stroke", Modifiers::NONE);
+    assert_eq!(brush_of(&t.app(), compound), None);
+}
+
 /// After other art is selected, a Shift-click selects the range from that art's brush, not from
 /// the brush clicked before.
 #[test]
@@ -934,6 +955,99 @@ fn a_brushs_menu_acts_on_it_or_on_the_selection_it_is_in() {
     t.fixture.settle();
     t.right_click("Charcoal");
     assert_eq!(rows_of(&t, &["Delete Brush"]), [false]);
+}
+
+#[test]
+fn brush_actions_find_lower_rows_across_all_selected_targets() {
+    let empty = VectorcraftApp::new(Session::new(), Default::default());
+    assert_eq!(brush_actions(&empty), (false, false));
+    let mut t = Trial::new();
+    let (a, b) = (rect(&t, 10.0), rect(&t, 30.0));
+    t.run("select.set", json!({"ids": [a.0, b.0]}));
+    let shape = NodeId(t.run("object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    t.run("brush.apply", json!({"name": "3 pt. Round"}));
+    t.run("appearance.addStroke", json!({}));
+    // A new top stroke is plain, while the lower row keeps the brush.
+    t.app()
+        .session
+        .edit("Plain top stroke", |d, _| {
+            d.node_mut(shape).unwrap().appearance.stroke_mut().unwrap().brush = None;
+            Ok(())
+        })
+        .unwrap();
+    let loose = rect(&t, 100.0);
+    t.run("brush.remove", json!({"ids": [loose.0]}));
+    t.run("select.set", json!({"ids": [loose.0, a.0]}));
+    t.fixture.settle();
+    assert_eq!(selected_brush(&t.app()), None, "highlighting still follows the top stroke");
+    for label in ["Remove Brush Stroke", "Expand Brush Strokes"] {
+        assert!(t.enabled(&t.target(label)), "{label} accepts a lower brushed row");
+    }
+    let check_menu = |t: &Trial, remove: bool, expand: bool| {
+        let mut states = CommandStates::new();
+        menu_states(&t.app(), &mut states);
+        for (id, on) in [("brush.remove", remove), ("object.expandBrush", expand)] {
+            assert_eq!(states.get(&CommandRef::new(id)), Some(&CommandState::new().enabled(on)));
+        }
+    };
+    check_menu(&t, true, true);
+    t.app()
+        .session
+        .edit("Hide brushed row", |d, _| {
+            for item in &mut d.node_mut(shape).unwrap().appearance.items {
+                if let vectorcraft_doc::AppearanceItem::Stroke(row) = item
+                    && row.brush.is_some()
+                {
+                    row.visible = false;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    t.fixture.settle();
+    assert!(t.enabled(&t.target("Remove Brush Stroke")));
+    assert!(!t.enabled(&t.target("Expand Brush Strokes")));
+    check_menu(&t, true, false);
+    t.run("brush.remove", json!({}));
+    t.fixture.settle();
+    check_menu(&t, false, false);
+    assert!(!t.enabled(&t.target("Remove Brush Stroke")));
+    assert!(!t.enabled(&t.target("Expand Brush Strokes")));
+    assert!(t.app().run("object.expandBrush", json!({})).is_err());
+    t.run("select.none", json!({}));
+    check_menu(&t, false, false);
+}
+
+/// Layer targeting filters hidden and locked objects before brush commands gather their targets.
+#[test]
+fn brush_actions_follow_targeted_layers_selected_objects() {
+    let mut t = Trial::new();
+    let path = rect(&t, 10.0);
+    t.run("brush.apply", json!({"name": "3 pt. Round"}));
+    let layer = t.app().session.active().unwrap().doc.parent_of(path).unwrap();
+    for (visible, locked, enabled) in [(true, false, true), (false, false, false), (true, true, false)] {
+        t.app()
+            .session
+            .edit("Object availability", |d, _| {
+                let n = d.node_mut(path).unwrap();
+                n.visible = visible;
+                n.locked = locked;
+                Ok(())
+            })
+            .unwrap();
+        t.run("layer.target", json!({"id": layer.0}));
+        t.fixture.settle();
+        assert_eq!(brush_actions(&t.app()), (enabled, enabled), "visible={visible}, locked={locked}");
+        let mut states = CommandStates::new();
+        menu_states(&t.app(), &mut states);
+        for (id, label) in [("brush.remove", "Remove Brush Stroke"), ("object.expandBrush", "Expand Brush Strokes")] {
+            assert_eq!(states.get(&CommandRef::new(id)), Some(&CommandState::new().enabled(enabled)));
+            assert_eq!(t.enabled(&t.target(label)), enabled);
+        }
+        if !enabled {
+            assert!(t.app().run("object.expandBrush", json!({})).is_err());
+        }
+    }
 }
 
 /// Preview resource resolution must match a document stroke, including recursive-brush filtering.

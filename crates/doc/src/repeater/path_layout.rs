@@ -4,9 +4,8 @@ use craft_geom::kurbo::{Ellipse, Shape};
 use craft_geom::{Affine, BezPath, Point, Rect, shapes};
 use serde::{Deserialize, Serialize};
 
-use crate::repeater_path::{PathPlacement, PathSpacing, checked_path_placements, offset_guide, wave_guide};
-
-use super::RepeaterGeometry;
+use super::{LayoutWork, RepeaterGeometry};
+use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_placements, wave_guide};
 
 /// The guide shape before offsets or placement. Default means the boundary for Along Path
 /// and a horizontal line for Offset Path.
@@ -29,6 +28,9 @@ pub enum PathMode {
     Nodes,
     NodesAndSegments,
 }
+
+/// The smallest gap, in points, with Fixed Segment Gap on.
+pub const MIN_FIXED_SEGMENT_GAP: f64 = 0.001;
 
 /// Options shared by the path geometries. Distances are points in the Repeater's frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,7 +85,6 @@ impl RepeaterPath {
             && (0.0..=1000.0).contains(&self.scaling)
             && (0.001..=1e6).contains(&self.spacing)
             && (0.0..=1e6).contains(&self.gap)
-            && (!self.fixed_segment_gap || self.gap >= 0.001)
             && (0.0..=1e6).contains(&self.amplitude)
             && (0.1..=256.0).contains(&self.frequency)
             && self.fixed_count <= 10_000
@@ -100,27 +101,26 @@ impl RepeaterPath {
         }
     }
 
-    pub(super) fn visit(
+    pub(super) fn visit<'w>(
         &self,
         geometry: RepeaterGeometry,
         local: &BezPath,
         size: Rect,
         source_height: f64,
-        work: &mut usize,
-        mut place: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
+        work: &mut LayoutWork<'w>,
+        mut place: impl FnMut(PathPlacement, &mut LayoutWork<'w>) -> Option<bool>,
     ) -> Option<()> {
         let spacing = self.spacing_mode();
-        let mut visit_guide = |guide: &BezPath, work: &mut usize| {
-            *work = work.checked_sub(guide.elements().len())?;
-            let limit = *work;
-            let placements = checked_path_placements(guide, spacing, self.shift, limit)?;
-            let exhausted = placements.len() == limit;
-            for at in placements {
-                if !place(at, work)? {
-                    return Some(false);
-                }
-            }
-            (!exhausted).then_some(true)
+        // `place` charges each sampled candidate, rejected ones included, so sampling stops at
+        // the work allowance or wherever `place` stops it.
+        let mut visit_guide = |guide: &BezPath, work: &mut LayoutWork<'w>| {
+            work.charge(guide.elements().len())?;
+            let mut more = true;
+            visit_path_placements(guide, spacing, self.shift, |at| {
+                more = place(at, work)?;
+                Some(more)
+            })?;
+            Some(more)
         };
         if geometry == RepeaterGeometry::AlongPath {
             let guide = if self.shape == GuideShape::Default { local.clone() } else { self.guide(size) };
@@ -209,11 +209,11 @@ mod tests {
     #[test]
     fn rejected_candidates_do_not_consume_the_drawing_budget() {
         let path = RepeaterPath { spacing: 0.001, fixed_stripes: 3, ..RepeaterPath::default() };
-        let mut work = 300_000;
+        let mut work = LayoutWork::new(300_000, None);
         let mut accepted = None;
         let area = Rect::new(0.0, 0.0, 100.0, 30.0);
         path.visit(RepeaterGeometry::OffsetPath, &BezPath::new(), area, 10.0, &mut work, |place, work| {
-            *work = work.checked_sub(1)?;
+            work.charge(1)?;
             if place.at.y > 20.0 {
                 accepted = Some(place.at);
                 return Some(false);
@@ -222,6 +222,23 @@ mod tests {
         })
         .unwrap();
         assert!((accepted.unwrap().y - 25.0).abs() < 1e-6);
-        assert!(work < 100_000, "the first two guides used more than the drawing cap");
+        assert!(work.left < 100_000, "the first two guides used more than the drawing cap");
+    }
+
+    #[test]
+    fn sampling_stops_where_the_caller_stops_accepting_copies() {
+        let path = RepeaterPath { spacing: 0.001, shape: GuideShape::Line, ..RepeaterPath::default() };
+        let area = Rect::new(0.0, 0.0, 1000.0, 10.0);
+        let mut work = LayoutWork::new(2_000_000, None);
+        let mut accepted = 0;
+        crate::repeater_path::SAMPLED_PLACEMENTS.with(|n| n.set(0));
+        path.visit(RepeaterGeometry::AlongPath, &BezPath::new(), area, 10.0, &mut work, |_, work| {
+            work.charge(1)?;
+            accepted += 1;
+            Some(accepted < 100)
+        })
+        .unwrap();
+        assert_eq!(accepted, 100);
+        assert_eq!(crate::repeater_path::SAMPLED_PLACEMENTS.with(|n| n.get()), 100, "no placement is sampled past the last accepted one");
     }
 }

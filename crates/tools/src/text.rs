@@ -36,14 +36,14 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_geom::{BezPath, Point, Rect, Shape};
+use craft_geom::{BezPath, Homography, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, TextLayout, edit};
 
 use crate::guides::DrawSnap;
-use crate::{Action, Cursor, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, SurroundingUnit, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, SurroundingUnit, Tool, ToolContext, ToolKey};
 
 mod missing;
 mod plain;
@@ -257,6 +257,9 @@ pub struct TypeTool {
     edit_session: u64,
     /// The point type a click just placed (edited now): discarded if empty when editing ends.
     fresh: Option<NodeId>,
+    /// What was selected before the tool made the type object being edited, selected again when
+    /// editing ends while Select Newly Drawn Objects is off ([`crate::reselect_after_drawing`]).
+    before_new: Option<DrawingSelection>,
     /// Caret and selection anchor (byte offsets into the plain text).
     caret: usize,
     anchor: usize,
@@ -311,6 +314,7 @@ pub struct TypeTool {
 struct BeforePress {
     editing: Option<NodeId>,
     fresh: Option<NodeId>,
+    before_new: Option<DrawingSelection>,
     caret: usize,
     anchor: usize,
 }
@@ -512,11 +516,17 @@ impl TypeTool {
     /// since its click (`text.discardEmpty`).
     fn finish(&mut self, cx: &ToolContext) -> Vec<Action> {
         let mut out = self.commit();
+        let before = self.before_new.take();
         if let Some(id) = self.fresh.take()
             && self.editing == Some(id)
             && Self::text(cx, id).is_some_and(|t| matches!(t.kind, TextKind::Point) && edit::runs_len(&t.runs) == 0)
         {
             out.push(Action::Exec("text.discardEmpty".into(), json!({"id": id.0})));
+        }
+        // Type the tool made, now finished or discarded, leaves the selection from before it with
+        // the preference off.
+        if let (Some(before), Some(id)) = (before, self.editing) {
+            out.extend(crate::reselect_after_drawing(cx, before, id, None));
         }
         self.editing = None;
         self.story.clear();
@@ -886,11 +896,36 @@ impl TypeTool {
         self.anchor = self.caret;
     }
 
+    fn point_type_projection(cx: &ToolContext, id: NodeId, t: &TextObject) -> Option<Homography> {
+        if !matches!(t.kind, TextKind::Point) {
+            return None;
+        }
+        cx.doc.node(id)?.projection()
+    }
+
+    /// Invert the projection applied to point type before converting a canvas point to layout space.
+    fn layout_point(cx: &ToolContext, id: NodeId, t: &TextObject, p: Point) -> Option<Point> {
+        let p = match Self::point_type_projection(cx, id, t) {
+            Some(h) => h.inverse()?.apply(p)?,
+            None => p,
+        };
+        Some(t.xf.inverse() * p)
+    }
+
+    /// Display a layout point in document space, including the point type's perspective.
+    fn page_point(t: &TextObject, projection: Option<Homography>, p: Point) -> Option<Point> {
+        let p = t.xf * p;
+        match projection {
+            Some(h) => h.apply(p),
+            None => Some(p),
+        }
+    }
+
     /// Byte under `p` in the edited text if `p` is inside it (frame, path band or layout bounds).
     fn hit_edited(&self, cx: &ToolContext, p: Point) -> Option<usize> {
         let t = self.current(cx)?;
+        let local = Self::layout_point(cx, self.editing?, &t, p)?;
         let lay = self.layout(&t);
-        let local = t.xf.inverse() * p;
         let tol = cx.tol(4.0);
         let inside = match &t.kind {
             TextKind::Area { frame } => frame.bounds().is_some_and(|b| b.inflate(tol, tol).contains(local)),
@@ -963,8 +998,9 @@ impl TypeTool {
     fn edit_at(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
         self.pending_edit = None;
         let (id, t) = Self::type_under(cx, p)?;
+        let local = Self::layout_point(cx, id, t, p)?;
         let lay = self.layout(t);
-        let byte = vectorcraft_text::hit_byte(&lay, t.xf.inverse() * p);
+        let byte = vectorcraft_text::hit_byte(&lay, local);
         let same_story = self.editing.is_some_and(|e| cx.doc.story_of(e).contains(&id));
         if !same_story {
             let fonts = missing::unavailable_fonts(cx.doc, id);
@@ -1045,6 +1081,27 @@ impl TypeTool {
         if was_editing && area.is_none() {
             return out;
         }
+        // What is selected when the new type is made: what ending the last edit selected again, or else
+        // the selection now, without point type that ending the edit discards.
+        self.before_new = Some(
+            out.iter()
+                .rev()
+                .find_map(|a| match a {
+                    Action::Reselect(before) => Some(before.as_ref().clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    let discarded = out.iter().find_map(|a| match a {
+                        Action::Exec(c, p) if c == "text.discardEmpty" => p["id"].as_u64().map(NodeId),
+                        _ => None,
+                    });
+                    let mut selection = cx.selection.clone();
+                    if let Some(id) = discarded {
+                        selection.remove(id);
+                    }
+                    DrawingSelection::new(cx.doc, selection)
+                }),
+        );
         // A click on a path: type in it or along it.
         if drag.is_none()
             && let Some((pid, on_path)) = Self::in_path(cx, start, mode)

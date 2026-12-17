@@ -263,7 +263,7 @@ impl Document {
                 NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                     let Some((clip, rest)) = children.split_first() else { return false };
                     let paint = clip.clip_paint();
-                    if (paint.fill.is_some() || paint.stroke.is_some()) && art_box_meets(clip, s, rect, exact) {
+                    if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && art_box_meets(clip, s, rect, exact) {
                         return true;
                     }
                     if !exact {
@@ -293,6 +293,30 @@ impl Document {
             art.retain(|id| !self.node(*id).is_some_and(|n| locks.holds(n)));
         }
         art
+    }
+
+    /// Managed screen print marks on the first tagged top-level layer, with their recorded
+    /// artboard ids. Marks moved off that layer are ordinary artwork.
+    pub fn screen_print_marks_owners(&self) -> std::collections::HashMap<NodeId, u32> {
+        fn tag(n: &Node) -> Option<&str> {
+            n.extras().attrs.as_deref()?.data.iter().find(|(k, _)| k == "vc-screen-print-marks").map(|(_, v)| v.as_str())
+        }
+        self.layers
+            .iter()
+            .find(|l| tag(l) == Some("layer"))
+            .and_then(|l| l.children())
+            .into_iter()
+            .flatten()
+            .filter_map(|n| Some((n.id, tag(n)?.parse().ok()?)))
+            .collect()
+    }
+
+    /// The existing artboard owning managed marks containing `id`, including the marks group
+    /// itself. Descendants move only through that group. Marks whose owner was deleted, or
+    /// whose group left the managed layer, are ordinary artwork.
+    pub fn screen_print_marks_owner(&self, id: NodeId) -> Option<u32> {
+        let owners = self.screen_print_marks_owners();
+        self.ancestry(id)?.into_iter().find_map(|id| owners.get(&id).copied()).filter(|owner| self.artboards.iter().any(|a| a.id == *owner))
     }
 
     /// Put the ruler guide nodes a file holds where ruler guides go: directly in a layer or
@@ -509,6 +533,29 @@ impl Document {
         Some((g.point_at(a), g.point_at(b)))
     }
 
+    /// Returns the endpoints from [`Self::guide_line`] when the segment has finite, nonzero length.
+    /// An angled artboard guide must also have corners on both sides of its line, allowing for rounding in the corner offsets.
+    pub fn guide_segment(&self, g: &Guide) -> Option<(Point, Point)> {
+        let (a, b) = self.guide_line(g)?;
+        let length = a.distance(b);
+        let segment = (length > 0.0 && length.is_finite()).then_some((a, b))?;
+        let artboard = g.artboard.filter(|_| g.slant().is_some()).and_then(|id| self.artboards.iter().find(|artboard| artboard.id == id));
+        let Some(artboard) = artboard else {
+            return Some(segment);
+        };
+        let r = artboard.rect;
+        let n = g.normal();
+        let (mut positive, mut negative) = (false, false);
+        for (x, y) in [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)] {
+            let (nx, ny) = (n.x * x, n.y * y);
+            let offset = nx + ny - g.pos;
+            let bound = 4.0 * f64::EPSILON * (nx.abs() + ny.abs() + g.pos.abs());
+            positive |= offset > bound;
+            negative |= offset < -bound;
+        }
+        (positive && negative).then_some(segment)
+    }
+
     /// Returns the line of ruler guide `g` after applying `xf` to two points along its direction.
     /// The first point is the start of [`Self::guide_line`] when available, or `g.point_at(0.0)`.
     /// The points are at least 1 pt apart before the transform. Returns `None` if the transformed
@@ -527,8 +574,7 @@ impl Document {
     /// on the guide's layer, named as the guide was, with its bounding box transformed from
     /// page-aligned axes ([`crate::orient::transformed_angle`]) when `turn_box`, else square to the
     /// page; `sel` then holds the path as a selected object instead of the guide. A guide that
-    /// [`Self::guide_line`] gives no line of some length for stays a ruler guide at its new place
-    /// either way.
+    /// [`Self::guide_segment`] gives no line for stays a ruler guide at its new place either way.
     /// Guides that cannot be edited ([`Self::guide_editable`]) stay as they are. Returns the ids of
     /// the guide paths it adds, in the order it adds them.
     pub fn transform_ruler_guides(&mut self, sel: &mut Selection, xf: Affine, angled: AngledGuides) -> Vec<NodeId> {
@@ -540,9 +586,7 @@ impl Document {
             // touching only a corner of it) stays a ruler guide, at its new place, as with
             // `AngledGuides::Ruler`.
             let path_line = match angled {
-                AngledGuides::Path { turn_box } if !vertical && angle != 0.0 => {
-                    self.guide_line(&g).filter(|(a, b)| a.distance(*b) > 0.0).map(|(a, b)| (turn_box, xf * a, xf * b))
-                }
+                AngledGuides::Path { turn_box } if !vertical && angle != 0.0 => self.guide_segment(&g).map(|(a, b)| (turn_box, xf * a, xf * b)),
                 _ => None,
             };
             let Some((turn_box, a, b)) = path_line else {
@@ -756,6 +800,56 @@ impl Document {
         }
     }
 
+    /// Copy related artwork with fresh IDs, retaining only connector targets inside the copy.
+    /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
+    pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
+        let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        let mut renamed = std::collections::HashMap::new();
+        let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
+        while let Some((source, copy)) = pairs.pop() {
+            // Placement can repeat a source ID on clipped pieces. Only a unique copy
+            // represents an entire source object.
+            renamed.entry(source.id).and_modify(|target| *target = None).or_insert(Some(copy.id));
+            if let (Some(a), Some(b)) = (source.children(), copy.children()) {
+                pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
+            }
+        }
+        fn restore(source: &Node, node: &mut Node, renamed: &std::collections::HashMap<NodeId, Option<NodeId>>) -> bool {
+            let mut found = false;
+            if renamed.get(&source.id) == Some(&Some(node.id))
+                && let Some(mut connector) = source.extras().connector
+            {
+                let was_fully_bound = connector.start.is_some() && connector.end.is_some();
+                for binding in [&mut connector.start, &mut connector.end] {
+                    *binding = binding.and_then(|mut b| {
+                        b.object = renamed.get(&b.object).copied().flatten()?;
+                        Some(b)
+                    });
+                }
+                connector.keep_copied_route =
+                    (connector.keep_copied_route || was_fully_bound) && (connector.start.is_some() != connector.end.is_some());
+                node.extras_mut().connector = Some(connector);
+                found = true;
+            }
+            if let (Some(a), Some(b)) = (source.children(), node.children_mut()) {
+                for (source, copy) in a.iter().zip(b) {
+                    found |= restore(source, Arc::make_mut(copy), renamed);
+                }
+            }
+            found
+        }
+        for (source, copy) in parts.iter().zip(&mut copies) {
+            self.connectors |= restore(source, copy, &renamed);
+        }
+        copies
+    }
+
+    /// Copy one artwork tree, preserving connector bindings within that tree.
+    pub fn reid_with_connectors(&mut self, node: &Node) -> Node {
+        // A one-element input always produces one copy.
+        self.reid_connector_parts(&[Arc::new(node.clone())]).pop().unwrap_or_else(|| self.reid(node))
+    }
+
     /// Deep-clone `node` with fresh ids for it and all descendants, its images' own pixels taken
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
@@ -785,6 +879,10 @@ impl Document {
         {
             dimension.source = None;
         }
+        // The copied curve keeps its appearance. A copied binding could point to an unrelated id.
+        if let Some(e) = n.extras_if_any() {
+            e.connector = None;
+        }
         // A copy of a threaded frame is in no thread, so its first paragraph starts in it and its
         // layout caches are dropped. A caller that keeps the copy as an object fills them again.
         if let NodeKind::Text(t) = &mut n.kind
@@ -797,7 +895,7 @@ impl Document {
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {
-            let art = Arc::new(self.reid(&art));
+            let art = Arc::new(self.reid_with_connectors(&art));
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
                 m.art = art;
             }
@@ -1311,6 +1409,47 @@ mod tests {
         assert!(crate::guides::line_through(Point::new(f64::MAX, 0.0), Point::new(-f64::MAX, 0.0)).is_none());
         assert_eq!(crate::guides::line_through(Point::ZERO, Point::new(0.0, 1e-6)), Some((true, 0.0, 0.0)));
         assert_eq!(crate::guides::line_through(Point::ZERO, Point::new(1e-6, 0.0)), Some((false, 0.0, 0.0)));
+    }
+
+    /// An angled artboard guide that touches only a corner has no segment, even if rounding separates its endpoints.
+    /// Guides that cross the artboard retain their segments, including a short sliver and a nearly horizontal crossing far from the origin.
+    /// The nearly horizontal guide also retains its segment as a canvas guide.
+    #[test]
+    fn a_guide_through_a_corner_only_has_no_segment() {
+        let mut d = Document::new(100.0, 100.0);
+        let board = d.artboards[0].id;
+        let at = |angle: f64, p: Point, inward: f64| {
+            let g = Guide { angle, artboard: Some(board), ..Guide::new(false, 0.0) };
+            Guide { pos: g.normal().dot(p.to_vec2()) + inward, ..g }
+        };
+        for (x0, angle) in [(0.0, 45.0), (1.0, 15.0), (100_000.0, 45.0), (3.0, 0.001)] {
+            d.artboards[0].rect = Rect::new(x0, 0.0, x0 + 100.0, 100.0);
+            let corner = at(angle, Point::new(x0, 0.0), 0.0);
+            assert_eq!(d.guide_segment(&corner), None, "{x0}, {angle}°: {:?}", d.guide_line(&corner));
+        }
+        d.artboards[0].rect = Rect::new(100_000.0, 0.0, 100_100.0, 100.0);
+        let sliver = at(45.0, Point::new(100_000.0, 0.0), 0.00001);
+        let (a, b) = d.guide_segment(&sliver).unwrap();
+        assert!(a.distance(b) > 1e-5, "{a:?} {b:?}");
+        let across = Guide { artboard: Some(board), ..Guide::new(false, 50.0) };
+        assert!(d.guide_segment(&across).is_some());
+
+        d.artboards[0].rect = Rect::new(2_000_000.0, 0.0, 2_000_100.0, 100.0);
+        let shallow = at(0.0000001, Point::new(2_000_005.0, 0.0), 0.0);
+        let (a, b) = d.guide_segment(&shallow).unwrap();
+        assert!(a.distance(b) > 4.99, "{a:?} {b:?}");
+
+        d.artboards[0].rect = Rect::new(0.0, 1_000_000.0, 100.0, 1_000_100.0);
+        let shallow = at(0.0000001, Point::new(5.0, 1_000_000.0), 0.0);
+        let (a, b) = d.guide_segment(&shallow).unwrap();
+        assert!(a.distance(b) > 4.99, "{a:?} {b:?}");
+
+        d.artboards[0].rect = Rect::new(2_000_000.0, 0.0, 2_000_001.0, 1.0);
+        let near_axis = at(0.000001, Point::new(2_000_000.5, 0.5), 0.0);
+        let (a, b) = d.guide_segment(&near_axis).unwrap();
+        assert!((b.x - a.x).abs() > 0.99, "{a:?} {b:?}");
+        let canvas = Guide { artboard: None, ..near_axis };
+        assert!(d.guide_segment(&canvas).is_some());
     }
 
     /// A ruler guide turned to 30° stays a ruler guide at that angle through the turn's center: a

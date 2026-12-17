@@ -34,13 +34,12 @@ use craft::ui::tile_grid::GroupHeads;
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
-use vectorcraft_doc::{AngleProfile, Appearance, Document, Node, PressureProfile, color::Color, color::Paint};
+use vectorcraft_doc::{AngleProfile, Appearance, AppearanceItem, Document, Node, PressureProfile, color::Color, color::Paint};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::brushlib::{self, BrushLibrary};
 use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 
-use super::first_node;
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::memo::Memo;
 use crate::VectorcraftApp;
@@ -145,7 +144,7 @@ struct BrushPictures<'a> {
 
 impl ThumbSource<BrushThumb> for BrushPictures<'_> {
     fn revision(&self, thumb: &BrushThumb, _: &ThumbRequest) -> Revision {
-        Revision::new(thumb.key)
+        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key()))
     }
 
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {
@@ -283,8 +282,22 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     Some(doc)
 }
 
+/// The brush the first selected object's top stroke draws with ([`vectorcraft_engine::cmd::drawn_brush`]).
 fn selected_brush(app: &VectorcraftApp) -> Option<String> {
-    first_node(app).and_then(|n| n.appearance.stroke().and_then(|s| s.brush.clone()))
+    let st = app.session.active()?;
+    vectorcraft_engine::cmd::drawn_brush(&st.doc, *st.selection.objects.first()?).map(str::to_string)
+}
+
+/// Whether Remove or Expand can act on any resolved target, including a lower stroke row.
+fn brush_actions(app: &VectorcraftApp) -> (bool, bool) {
+    let Some(st) = app.session.active() else { return (false, false) };
+    let mut remove = false;
+    let mut expand = false;
+    for n in vectorcraft_engine::cmd::brush_targets(&st.doc, &st.selection.objects).into_iter().filter_map(|id| st.doc.node(id)) {
+        remove |= n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(row) if row.brush.is_some()));
+        expand |= vectorcraft_brush::has_brush(n);
+    }
+    (remove, expand)
 }
 
 /// What the panel's last click was made with: the document, its selected objects and the current
@@ -529,7 +542,8 @@ const NEW: usize = 4;
 #[derive(Clone, Copy)]
 struct FooterOn {
     libraries_open: bool,
-    brushed: bool,
+    remove: bool,
+    expand: bool,
     document: bool,
     targets: bool,
 }
@@ -539,8 +553,8 @@ fn footer(app: &mut VectorcraftApp, ui: &mut Ui, on: FooterOn) -> FooterOutput {
     let action = |icon: &'static str, label: &'static str| FooterAction::new(IconSpec::svg(IconId::new(icon)), label);
     let actions = [
         action("library", BrushLibraries::MENU).popup(PopupKind::Menu).pressed(on.libraries_open),
-        action("dc-remove-brush", tl!("Remove Brush Stroke")).enabled(on.brushed),
-        action("dc-options", tl!("Expand Brush Strokes")).enabled(on.brushed),
+        action("dc-remove-brush", tl!("Remove Brush Stroke")).enabled(on.remove),
+        action("dc-options", tl!("Expand Brush Strokes")).enabled(on.expand),
         action("trash-2", tl!("Delete Brush")).enabled(on.targets),
         // New Brush asks for the type, then opens that type's Brush Options.
         action("dc-new-item", tl!("New Brush")).enabled(on.document),
@@ -623,9 +637,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let hidden = app.ui.brushes_view.hidden.clone();
     let view = if app.ui.brushes_view.list { PresetView::List } else { PresetView::Grid };
     let targets = targets(app, &list, current.as_deref());
+    let (remove, expand) = brush_actions(app);
     let on = FooterOn {
         libraries_open: library_panel::any_open::<BrushLibraries>(&app.ui),
-        brushed: sel_brush.is_some(),
+        remove,
+        expand,
         document: doc.is_some(),
         targets: !targets.is_empty(),
     };
@@ -793,7 +809,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let (list, current) = brushes(app);
     let document = app.session.active().is_some();
     let has_sel = app.session.active().is_some_and(|d| !d.selection.is_empty());
-    let brushed = selected_brush(app).is_some();
+    let (remove, expand) = brush_actions(app);
     let targets = !targets(app, &list, current.as_deref()).is_empty();
     let on = |on: bool| CommandState::new().enabled(on);
     let new = CommandRef::new("ui.newBrush");
@@ -808,8 +824,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     }
     states.set(CommandRef::new(DUPLICATE), on(targets));
     states.set(CommandRef::new(DELETE_BRUSH), on(targets));
-    states.set(CommandRef::new("brush.remove"), on(brushed));
-    states.set(CommandRef::new("object.expandBrush"), on(brushed));
+    states.set(CommandRef::new("brush.remove"), on(remove));
+    states.set(CommandRef::new("object.expandBrush"), on(expand));
     states.set(CommandRef::new("ui.brushOptions"), on(brush_options::available(app)));
     states.set(CommandRef::new("ui.brushObjectOptions"), on(brush_options::object_available(app)));
     states.set(CommandRef::new(SELECT_UNUSED), on(document));

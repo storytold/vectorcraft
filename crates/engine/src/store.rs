@@ -762,7 +762,11 @@ impl Session {
     /// saved presets (see the module docs). Call it once, after the preferences were restored.
     pub fn attach_pdf_preset_store(&mut self, dir: PathBuf) {
         if dir.is_dir() {
-            self.prefs.pdf_presets = load_presets(&dir);
+            let loaded = load_presets(&dir);
+            if loaded != self.prefs.pdf_presets {
+                self.export_presets_changed();
+            }
+            self.prefs.pdf_presets = loaded;
             self.pdf_preset_dir = Some(dir);
         } else {
             self.pdf_preset_dir = Some(dir);

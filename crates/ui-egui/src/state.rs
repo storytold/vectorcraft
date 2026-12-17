@@ -342,6 +342,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
     (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
+    (crate::panels::svg_source::ID, "SVG Source", "spline-pointer"),
     ("colorThemes", "Color Themes", "sun"),
     (crate::panels::color_wheel::ID, "Color Wheel", "circle"),
     (crate::panels::links::ID, "Links", "link"),
@@ -608,6 +609,8 @@ pub struct UiState {
     pub(crate) font_studio: Option<crate::font_studio::Studio>,
     #[serde(skip)]
     pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
+    /// Import creates a drawing, so picker errors belong to the window instead of a drawing draft.
+    pub(crate) font_import_error: Option<String>,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -701,7 +704,7 @@ pub struct UiState {
     #[serde(skip)]
     pub link_statuses: crate::addons::select::link_status::Present,
     /// The Basic and Advanced toolbars as Edit Toolbar left them (none: as they ship).
-    #[serde(default)]
+    #[serde(default = "missing_toolbar_edits")]
     pub toolbar_edits: ToolbarEdits,
     /// The controls under the toolbar's tools that the All Tools drawer's Show section shows
     /// (`toolbar.show`).
@@ -713,6 +716,14 @@ pub struct UiState {
     /// The toolbars made with New Toolbar, in the order they were made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_toolbars: Vec<CustomToolbar>,
+    /// The Properties panel's Quick Actions as the user arranged them, by kind of selection
+    /// ([`crate::panels::properties::quick_actions`]): a kind that is not listed shows the default ones.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "crate::panels::properties::quick_actions::deserialize"
+    )]
+    pub quick_actions: std::collections::BTreeMap<String, Vec<String>>,
     /// The toolbar made with New Toolbar that the open All Tools drawer edits (none: the Tools
     /// panel's toolbar).
     #[serde(skip)]
@@ -774,6 +785,10 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub profile_defaults_warning: Option<(String, u64)>,
+    /// The status text a save left when it omitted an SVG Source draft, and [`Self::status_sets`] after it was shown.
+    /// Not saved.
+    #[serde(skip)]
+    pub(crate) svg_source_save_warning: Option<(String, u64)>,
     /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
     /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
     /// preview of the same command without a warning clears it while the status line still holds it.
@@ -794,14 +809,29 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub status_notes: Option<(String, Vec<String>)>,
+    /// The status text and its individual command warnings, kept for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
+    /// A print receipt's status text and its parts (the receipt, then the warnings it shows), kept
+    /// for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_print_parts: Option<(String, Vec<String>)>,
+    /// An export status and the error from trying to open its location, translated separately.
+    #[serde(skip)]
+    pub status_reveal_error: Option<(String, String)>,
     /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
     /// could not start and the notes on the Startup Scripts folder, shown again when its last run
     /// ends. Not saved.
     #[serde(skip)]
     pub startup_notes: Vec<String>,
-    /// The status text a plug-in wrote, with the app's words before and after it: while the status
-    /// is these three together, the status bar translates the app's words and shows the plug-in's
-    /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
+    /// Literal startup-script names and authored errors, by position in `startup_notes`.
+    #[serde(skip)]
+    pub(crate) startup_note_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+    /// Startup text for the notes currently shown by the status bar.
+    #[serde(skip)]
+    pub(crate) status_startup_note_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+    /// Literal text with the app's words before and after it. While the status is these three
+    /// together, translate only the app's words. Used for plug-in notices and script names. Not saved.
     #[serde(skip)]
     pub status_kept: Option<(String, String, String)>,
     /// The status and structured plug-in event failure translated when shown. Not saved.
@@ -820,6 +850,10 @@ pub struct UiState {
     /// restart with no way out).
     #[serde(skip)]
     pub screen_mode: u8,
+    /// The first of the two Escapes in a row that reset a rotated view while a tool other than Rotate View is
+    /// selected ([`crate::shortcuts::escape`]). Not saved.
+    #[serde(skip)]
+    pub(crate) rotation_escape: Option<crate::shortcuts::RotationEscape>,
     /// Window › Arrange › Tile: the open documents share the document area, one pane each, until
     /// Consolidate All Windows. Not saved: the reference app does not save windows with a document.
     #[serde(skip)]
@@ -858,6 +892,9 @@ pub struct UiState {
     /// with the UI preferences under its old key; the rest lasts the session.
     #[serde(rename = "action_button_mode", default, with = "crate::panels::actions::prefs::button_mode")]
     pub actions_panel: craft::automation::ui::actions::ActionsPanelState,
+    /// Inclusion flags saved while an Alt sweep is held in the Actions panel.
+    #[serde(skip)]
+    pub(crate) action_include_preview: Option<crate::panels::actions::IncludePreview>,
     /// The Script Console's selected entries. Not saved.
     #[serde(skip)]
     pub script_console_selection: Selection<u64>,
@@ -1014,6 +1051,9 @@ pub struct UiState {
     /// row (#6617). Separate from the Color panel's.
     #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
     pub swatches_show_recent_colors: bool,
+    /// Show Recent Colors of the Swatches panel in a Fill/Stroke chip pop-up, whose menu sets it.
+    #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
+    pub swatches_popup_show_recent_colors: bool,
     /// The SVG Options chosen last (`svg` object of the export/save commands; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub svg_options: Value,
@@ -1092,6 +1132,10 @@ pub struct UiState {
     /// panel's eye button is held down ([`vectorcraft_render::RenderOptions::trace_source`]).
     #[serde(skip)]
     pub trace_hold_source: Option<std::sync::Arc<Vec<vectorcraft_doc::NodeId>>>,
+    /// The window whose pointer holds the eye button down: the main window, or the floating
+    /// window of the Image Trace panel. The canvas ends the hold when that window's primary button is up.
+    #[serde(skip)]
+    pub trace_hold_viewport: egui::ViewportId,
     /// Ignore Color's one-shot canvas sampler; independent of the eye button's press lifetime.
     #[serde(skip)]
     pub trace_ignore_sampler: Option<TraceIgnoreSampler>,
@@ -1178,9 +1222,16 @@ pub struct UiState {
     /// The panel parts a panel menu's Hide Options turned off. Not saved.
     #[serde(skip)]
     pub hidden_parts: BTreeSet<&'static str>,
+    /// The panels' settings in pop-ups, apart from the docked and floating panels'. Not saved.
+    #[serde(skip)]
+    pub(crate) popup_views: crate::panels::popup_view::PopupViews,
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
+    /// The largest size the open Fill/Stroke chip popover's body has taken, and the Color Mixer view it was taken
+    /// with. Not saved.
+    #[serde(skip)]
+    pub(crate) paint_popover_size: (crate::panels::color::PopupView, crate::panels::HeldSize),
     /// The Image Trace panel's shown settings and preset picker. Not saved.
     #[serde(skip)]
     pub(crate) image_trace_panel: crate::panels::image_trace::ImageTraceUi,
@@ -1193,6 +1244,8 @@ pub struct UiState {
     /// The SVG Interactivity panel's chosen event. Not saved.
     #[serde(skip)]
     pub(crate) svg_interactivity_panel: crate::panels::svg_interactivity::SvgInteractivityPanel,
+    #[serde(skip)]
+    pub(crate) svg_source_editor: crate::panels::svg_source::Editor,
     /// The CSS Properties panel's options. Not saved.
     #[serde(skip)]
     pub(crate) css_properties_panel: crate::panels::css_properties::CssPropertiesPanel,
@@ -1435,12 +1488,35 @@ impl ToolbarShow {
 }
 
 /// The toolbars Edit Toolbar changed: each one is `None` while it is as it ships.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolbarEdits {
     #[serde(default)]
     pub basic: Option<Vec<ToolbarCategory>>,
     #[serde(default)]
     pub advanced: Option<Vec<ToolbarCategory>>,
+    /// The saved layout version. An omitted field defaults to 0 for legacy migration.
+    /// An invalid value uses the current version and skips the legacy rewrite.
+    #[serde(default, deserialize_with = "deserialize_toolbar_edits_version")]
+    pub version: u32,
+}
+
+/// Read a saved unsigned 32-bit integer. Use the current version for invalid values so toolbar
+/// groups still load and skip the legacy rewrite.
+fn deserialize_toolbar_edits_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(Value::deserialize(d)?.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(crate::edit_toolbar::EDITS_VERSION))
+}
+
+impl Default for ToolbarEdits {
+    fn default() -> Self {
+        Self { basic: None, advanced: None, version: crate::edit_toolbar::EDITS_VERSION }
+    }
+}
+
+/// An omitted [`UiState::toolbar_edits`] represents the version 0 shipped toolbars. Basic counts
+/// as having split its old Ellipse group, so [`crate::edit_toolbar::move_circle_strip`] can check
+/// whether to migrate a torn-off strip.
+fn missing_toolbar_edits() -> ToolbarEdits {
+    ToolbarEdits { basic: None, advanced: None, version: 0 }
 }
 
 /// A group of panels dragged out of the dock, as files from before the canvas joined the panel
@@ -1481,6 +1557,18 @@ pub fn sanitize_toolbar_pos(toolbar_pos: &mut Option<[f32; 2]>) {
 }
 
 impl UiState {
+    pub(crate) fn insert_note_slot(&mut self, index: usize) {
+        if index < self.status_startup_note_text.len() {
+            self.status_startup_note_text.insert(index, None);
+        }
+    }
+
+    pub(crate) fn remove_note_slot(&mut self, index: usize) {
+        if index < self.status_startup_note_text.len() {
+            self.status_startup_note_text.remove(index);
+        }
+    }
+
     /// Clear transient state after loading saved preferences.
     pub fn sanitized(mut self) -> Self {
         self.tools_drawer = false;
@@ -1493,12 +1581,22 @@ impl UiState {
             self.group_tool = UiState::default().group_tool;
         }
         sanitize_toolbar_pos(&mut self.control_bar_float_pos);
-        crate::edit_toolbar::sanitize(&mut self.toolbar_edits);
+        let before_circle_slot = self.toolbar_edits.version < crate::edit_toolbar::EDITS_VERSION;
+        let split_circle_group = crate::edit_toolbar::sanitize(&mut self.toolbar_edits);
         // `read_preferences` converted the file's older layouts already; this covers a state read
         // any other way. What it reports lost was dropped there.
         let _ = crate::layout_migration::migrate_ui(&mut self);
         crate::panel_docking::reconcile(&mut self.dock_workspace);
         self.workspaces.sanitize();
+        if split_circle_group.contains(&true) {
+            crate::edit_toolbar::move_circle_strip(&mut self);
+        }
+        if before_circle_slot {
+            crate::edit_toolbar::copy_circle_choice(&mut self.tools_last_used, &self.toolbar_edits, self.toolbar_advanced);
+            for record in self.workspaces.records.values_mut().chain(self.workspaces.edited.values_mut()) {
+                crate::edit_toolbar::copy_circle_choice(&mut record.tools_last_used, &self.toolbar_edits, record.toolbar_advanced);
+            }
+        }
         // A file from before the shortcut sets: its overrides, set name and holds become the sets.
         let legacy = std::mem::take(&mut self.legacy_shortcuts);
         if !legacy.is_empty() {
@@ -1571,6 +1669,7 @@ impl Default for UiState {
             find_font_in: String::new(),
             font_studio: None,
             font_drafts: Default::default(),
+            font_import_error: None,
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),
@@ -1600,6 +1699,7 @@ impl Default for UiState {
             toolbar_show: ToolbarShow::default(),
             tools_drawer: false,
             custom_toolbars: vec![],
+            quick_actions: Default::default(),
             drawer_toolbar: None,
             docking_hidden_groups: Vec::new(),
             status_bar: true,
@@ -1619,17 +1719,24 @@ impl Default for UiState {
             script_print_receipt: None,
             replace_font_warning: None,
             profile_defaults_warning: None,
+            svg_source_save_warning: None,
             live_warning: None,
             last_find: None,
             find_action: None,
             status_notes: None,
+            status_command_warnings: None,
+            status_print_parts: None,
+            status_reveal_error: None,
             startup_notes: Vec::new(),
+            startup_note_text: Vec::new(),
+            status_startup_note_text: Vec::new(),
             status_kept: None,
             status_plugin_event: None,
             palette_open: false,
             palette_query: String::new(),
             palette_toggled: false,
             screen_mode: 0,
+            rotation_escape: None,
             tiled: false,
             tile_layout: crate::canvas::TileLayout::Grid,
             floating: Vec::new(),
@@ -1640,6 +1747,7 @@ impl Default for UiState {
             actions: crate::panels::actions::default_list(),
             action_set: None,
             actions_panel: Default::default(),
+            action_include_preview: None,
             script_console_selection: Selection::default(),
             recording: None,
             recording_id: 0,
@@ -1682,6 +1790,7 @@ impl Default for UiState {
             new_swatch: None,
             color_wheel: Default::default(),
             swatches_show_recent_colors: true,
+            swatches_popup_show_recent_colors: true,
             svg_options: Value::Null,
             place_link: true,
             place_import_options: true,
@@ -1703,6 +1812,7 @@ impl Default for UiState {
             psd_import: Value::Null,
             home: None,
             trace_hold_source: None,
+            trace_hold_viewport: egui::ViewportId::ROOT,
             trace_ignore_sampler: None,
             layers_panel: Default::default(),
             navigator_panel: Default::default(),
@@ -1731,11 +1841,14 @@ impl Default for UiState {
             properties_panel: Default::default(),
             transform_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
+            popup_views: Default::default(),
             paint_popover: None,
+            paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),
             asset_export_panel: Default::default(),
             pattern_options_panel: Default::default(),
             svg_interactivity_panel: Default::default(),
+            svg_source_editor: Default::default(),
             css_properties_panel: Default::default(),
             preflight_panel: Default::default(),
             trace_pick_clicks: 0,

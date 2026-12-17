@@ -46,7 +46,7 @@ use serde_json::{Value, json};
 use vectorcraft_brush::{BristleShape, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{NodeId, NodeKind};
 
-use super::{ERASER_MAX_FIT_TOLERANCE, FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
+use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
 use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use area::{AreaKey, AreaPreview};
@@ -96,9 +96,12 @@ const SMOOTH_SMOOTHNESS: f64 = 50.0;
 /// Eraser takes the 45° step it lies nearest to.
 const ERASER_SHIFT_PX: f64 = 3.0;
 
+/// The fit tolerance the Knife and Eraser request, in screen pixels. A release can use a smooth cut when
+/// it passes the fit checks and saves enough anchors. A pointer can report whole pixels.
+const CUT_FIDELITY_PX: f64 = 1.0;
+
 /// Convert `px` screen pixels to a fit tolerance in points within the freehand fit bounds
 /// ([`super::MIN_FIT_TOLERANCE`]..[`super::MAX_FIT_TOLERANCE`]).
-/// The Eraser caps this further at [`ERASER_MAX_FIT_TOLERANCE`].
 fn fit_tolerance(cx: &ToolContext, px: f64) -> f64 {
     cx.tol(px).clamp(super::MIN_FIT_TOLERANCE, super::MAX_FIT_TOLERANCE)
 }
@@ -1736,6 +1739,20 @@ impl GestureTool {
         match self.id {
             "pencil" | "paintbrush" => {
                 if !self.began {
+                    // General › Paintbrush Click Draws a Dot: a Paintbrush click that did not drag
+                    // draws a dot where it pressed, as a new path. A move of less than a screen
+                    // pixel adds no sample, so a pen's jitter during a tap still counts as a
+                    // click; a release farther away without a drag step draws nothing, as before.
+                    if self.id == "paintbrush"
+                        && cx.paintbrush_click_dot
+                        && let [first] = pts.as_slice()
+                    {
+                        let points = self.samples_json(&[(0, *first)]);
+                        return vec![Action::Exec(
+                            "path.freehand".into(),
+                            json!({"points": points, "style": "brush", "dot": true, "fill": self.fill, "keepSelected": self.keep_selected}),
+                        )];
+                    }
                     return vec![];
                 }
                 // Close Paths When Ends Are Within is off at 0 pixels. A stroke continuing a
@@ -1770,8 +1787,9 @@ impl GestureTool {
                     "mergeOnlySelection": self.merge_only_selection
                 }),
             )],
-            // The bounded drag preview follows the samples, as for the Blob Brush. The fixed-tip
-            // filled cut can fit its cutter more closely at higher zoom when it commits.
+            // The drag's band follows the samples. The release requests one screen pixel as its
+            // fit tolerance and can cut along a smooth path when it passes the checks and
+            // saves enough anchors, so a higher zoom requests a closer fit.
             "eraser" => {
                 let mut params = json!({
                     "points": self.stroke_json(),
@@ -1786,11 +1804,17 @@ impl GestureTool {
                     "roundnessVariation": self.roundness_variation
                 });
                 if self.tip_modes().iter().all(|mode| *mode == Variation::Fixed) {
-                    params["fidelity"] = json!(fit_tolerance(cx, 0.125).min(ERASER_MAX_FIT_TOLERANCE));
+                    params["fidelity"] = json!(fit_tolerance(cx, CUT_FIDELITY_PX));
                 }
                 vec![Action::Exec("path.eraseRegion".into(), params)]
             }
-            "knife" if pts.len() >= 2 => vec![Action::Exec("path.knife".into(), json!({"points": points_json(pts)}))],
+            "knife" if pts.len() >= 2 => {
+                let mut params = json!({"points": points_json(pts)});
+                if !self.straight {
+                    params["fidelity"] = json!(fit_tolerance(cx, CUT_FIDELITY_PX));
+                }
+                vec![Action::Exec("path.knife".into(), params)]
+            }
             "smooth" if pts.len() >= 2 && has_selected_smooth_path(cx) => vec![Action::Exec("path.smoothRegion".into(), self.smooth_params(cx))],
             "pathEraser" if has_sel => vec![Action::Exec("path.eraseSegments".into(), json!({"points": points_json(pts), "width": reach(cx, 8.0)}))],
             "join" if pts.len() >= 2 => vec![Action::Exec("path.joinScrub".into(), json!({"points": points_json(pts), "tolerance": tol}))],
@@ -2067,13 +2091,8 @@ impl Tool for GestureTool {
             && has_selected_smooth_path(cx)
             && let Some(path) = self.smooth_band(reach(cx, SMOOTH_RADIUS))
         {
-            o.push(Overlay::SharedPath { path, color: FEEDBACK, width: 1.0, dash: Some(0.0) });
+            o.push(Overlay::SharedPath { path, color: FEEDBACK, dash: Some(0.0) });
         }
-        // A Blob Brush drag that smooths shows the Smooth tool's thin line.
-        let width = match self.id {
-            "blobBrush" | "eraser" if !self.smoothing => (self.size * cx.zoom) as f32,
-            _ => 1.0,
-        };
         let color = if self.id == "eraser" { [0x80, 0x80, 0x80] } else { FEEDBACK };
         // A tip that is not round shows the outline of the area it covers, each step of the drag
         // with the tip the pen gives there on the modes that follow the pen. So does a round Blob
@@ -2100,36 +2119,35 @@ impl Tool for GestureTool {
             let sized = |[angle, roundness, size]: [f64; 3]| [angle, roundness, if size_varies { size } else { self.size }];
             area.step(&self.points, &|j| sized(self.tip_between(j)));
             let paths = area.paths(&self.points);
-            o.extend(paths.settled.into_iter().map(|path| Overlay::SharedPath { path, color, width: 1.0, dash: None }));
+            o.extend(paths.settled.into_iter().map(|path| Overlay::SharedPath { path, color, dash: None }));
             o.extend(paths.live.into_iter().map(|path| Overlay::Path { path, color, width: 1.0, dashed: false }));
             self.area_pending.set(area.pending(&self.points));
             self.area.set(Some(area));
-        } else if size_varies {
-            // With Size on a mode that follows the pen, each step of the drag shows as wide as the
-            // tip the pen gives halfway along it, as `path.eraseRegion` reads it. A long drag's
-            // steps are kept from call to call ([`LinePreview::segments`]).
-            let width_of = |j: usize| (self.tip_between(j)[2] * cx.zoom) as f32;
-            if self.points.len() > line::PIECE_SEGMENTS + 1 {
-                let mut kept = self.line.take().unwrap_or_default();
-                for (j, path) in kept.segments(&self.points).into_iter().enumerate() {
-                    o.push(Overlay::SharedPath { path, color, width: width_of(j), dash: None });
-                }
-                self.line.set(Some(kept));
+        } else if self.id == "eraser" {
+            // A round Eraser tip shows the band it covers, round at both ends as the cut is. With
+            // Size on a mode that follows the pen, each step of the drag is a band as wide as the
+            // tip the pen gives halfway along it, as `path.eraseRegion` reads it. The bands are kept
+            // from call to call ([`LinePreview`]).
+            let mut kept = self.line.take().unwrap_or_default();
+            if size_varies {
+                let width_of = |j: usize| (self.tip_between(j)[2] * cx.zoom) as f32;
+                o.extend(kept.segments(&self.points).into_iter().enumerate().map(|(j, path)| Overlay::Band { path, color, width: width_of(j) }));
             } else {
-                for (j, seg) in self.points.windows(2).enumerate() {
-                    o.push(Overlay::Path { path: polyline(seg), color, width: width_of(j), dashed: false });
-                }
+                let width = (self.size * cx.zoom) as f32;
+                o.extend(kept.pieces(&self.points).into_iter().map(|piece| Overlay::Band { path: piece.path, color, width }));
             }
-        } else if self.points.len() > line::PIECE_SEGMENTS + 1 {
-            // A long drag's line shows in pieces kept from call to call ([`LinePreview::pieces`]).
+            self.line.set(Some(kept));
+        } else if self.id == "knife" || self.points.len() > line::PIECE_SEGMENTS + 1 {
+            // A long drag's line, and the Knife's dashed one from its start, shows in pieces kept
+            // from call to call ([`LinePreview::pieces`]).
             let mut kept = self.line.take().unwrap_or_default();
             let dashed = self.id == "knife";
             for piece in kept.pieces(&self.points) {
-                o.push(Overlay::SharedPath { path: piece.path, color, width, dash: dashed.then_some(piece.along) });
+                o.push(Overlay::SharedPath { path: piece.path, color, dash: dashed.then_some(piece.along) });
             }
             self.line.set(Some(kept));
         } else {
-            o.push(Overlay::Path { path: polyline(&self.points), color, width, dashed: self.id == "knife" });
+            o.push(Overlay::Path { path: polyline(&self.points), color, width: 1.0, dashed: false });
         }
         if cx.measurement_labels && self.id == "blobBrush" && !self.smoothing {
             let last = self.points[self.points.len() - 1];

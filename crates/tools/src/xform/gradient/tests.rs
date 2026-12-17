@@ -33,6 +33,179 @@ fn three() -> Vec<GradientStop> {
     insert_stop(&Gradient::default(), 0.5).0
 }
 
+#[test]
+fn vector_annotator_skips_a_contour_fill_before_a_linear_fill() {
+    let (mut d, mut s) = graded(two());
+    let linear = s.objects[0];
+    let contour = d.alloc_id();
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Contour, two()));
+    gradient.contour = Some(Default::default());
+    appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(contour, shape, appearance)).unwrap();
+    s.set([contour, linear]);
+
+    let paint = paint();
+    let annotator = Annotator::of(&cx(&d, &s, &paint)).unwrap();
+    let (_, geom) = d.node(linear).unwrap().proxy_gradient(false, None).unwrap();
+    assert_eq!(annotator.geom, geom);
+    assert_eq!(gradient_source(&d, &s, false, None, false).unwrap().0.id, contour);
+}
+
+#[test]
+fn freeform_annotator_follows_a_linear_fill_selected_before_a_freeform_fill() {
+    use vectorcraft_color::{Color, Freeform, FreeformPoint};
+
+    let (mut d, mut s) = graded(two());
+    let linear = s.objects[0];
+    let freeform = d.alloc_id();
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    gradient.freeform = Some(Freeform {
+        points: vec![FreeformPoint::new(Point::new(250.0, 130.0), Color::BLACK), FreeformPoint::new(Point::new(290.0, 170.0), Color::BLACK)],
+        ..Default::default()
+    });
+    appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(freeform, shape, appearance)).unwrap();
+    s.set([linear, freeform]);
+
+    let paint = paint();
+    let context = cx(&d, &s, &paint);
+    assert!(FreeformAnnotator::of(&context).is_none());
+    let (_, geom) = d.node(linear).unwrap().proxy_gradient(false, None).unwrap();
+    assert_eq!(Annotator::of(&context).unwrap().geom, geom);
+
+    s.set([freeform, linear]);
+    assert_eq!(FreeformAnnotator::of(&cx(&d, &s, &paint)).unwrap().id, freeform);
+}
+
+#[test]
+fn vector_stop_edits_skip_a_freeform_fill_selected_after_a_linear_fill() {
+    use vectorcraft_color::{Color, Freeform, FreeformPoint};
+
+    let (mut d, mut s) = graded(two());
+    let linear = s.objects[0];
+    let freeform = d.alloc_id();
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    gradient.freeform = Some(Freeform {
+        points: vec![FreeformPoint::new(Point::new(250.0, 130.0), Color::BLACK), FreeformPoint::new(Point::new(290.0, 170.0), Color::BLACK)],
+        ..Default::default()
+    });
+    appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(freeform, shape, appearance)).unwrap();
+    s.set([linear, freeform]);
+
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    let skips = |v: &Value| v["skipFreeform"] == json!(true);
+    let mut t = GradientTool::default();
+    // A stop drag.
+    let chip = Annotator::of(&cx).unwrap().stop_point(&cx, 0).unwrap();
+    t.pointer(&cx, &ev(PointerKind::Down, chip));
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, chip.y)))).clone();
+    assert!(skips(&v), "{v}");
+    t.pointer(&cx, &ev(PointerKind::Up, Point::new(140.0, chip.y)));
+    // A midpoint drag.
+    let diamond = Annotator::of(&cx).unwrap().mid_point(&cx, 0).unwrap();
+    t.pointer(&cx, &ev(PointerKind::Down, diamond));
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(130.0, diamond.y)))).clone();
+    assert!(skips(&v), "{v}");
+    t.pointer(&cx, &ev(PointerKind::Up, Point::new(130.0, diamond.y)));
+    // A click on the bar that adds a stop.
+    t.pointer(&cx, &ev(PointerKind::Down, Point::new(130.0, 150.0)));
+    let a = t.pointer(&cx, &ev(PointerKind::Up, Point::new(130.0, 150.0)));
+    let (c, v) = exec(&a[0]);
+    assert!(c == "paint.editGradient" && skips(v), "{a:?}");
+    // An arrow key on the selected stop.
+    cx.gradient_stop = Some(1);
+    let a = t.key(&cx, ToolKey::Left, Mods::default());
+    let (c, v) = exec(&a[0]);
+    assert!(c == "paint.editGradient" && skips(v), "{a:?}");
+}
+
+#[test]
+fn gradient_tool_hides_handles_on_generated_graph_design_art() {
+    let (mut d, mut s) = graded(two());
+    let layer = d.layers[0].id;
+    let art_id = s.objects[0];
+    let art = d.remove(art_id).unwrap();
+    let mark_id = d.alloc_id();
+    let mut mark = (*art).clone();
+    mark.id = mark_id;
+    let design_id = d.alloc_id();
+    let series_id = d.alloc_id();
+    let graph_id = d.alloc_id();
+    let design = Node::group(design_id, vec![art]);
+    let mut series = Node::group(series_id, vec![std::sync::Arc::new(mark), std::sync::Arc::new(design)]);
+    series.extras_mut().series_index = Some(0);
+    let mut graph = Node::group(graph_id, vec![std::sync::Arc::new(series)]);
+    graph.extras_mut().graph = Some(Box::default());
+    d.insert(Some(layer), 0, graph).unwrap();
+
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut tool = GradientTool::default();
+    assert!(tool.overlays(&cx).is_empty(), "generated art does not offer editable gradient handles");
+    tool.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 150.0)));
+    assert!(tool.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, 150.0))).is_empty(), "generated art does not start a gradient edit");
+    s.set([mark_id]);
+    assert!(Annotator::of(&crate::testutil::cx(&d, &s, &p)).is_some(), "an editable series path still has an annotator");
+
+    s.clear();
+    let cx = crate::testutil::cx(&d, &s, &p);
+    let pos = Point::new(140.0, 150.0);
+    assert_eq!(hit_test(cx.doc, pos, cx.hit_options()).map(|h| h.leaf), Some(art_id));
+    assert!(tool.pointer(&cx, &ev(PointerKind::Down, pos)).is_empty(), "clicking unselected generated art starts no edit");
+
+    d.node_mut(series_id).unwrap().extras_mut().series_index = Some(vectorcraft_doc::MAX_GRAPH_SERIES as u32);
+    s.set([art_id]);
+    assert!(Annotator::of(&crate::testutil::cx(&d, &s, &p)).is_some(), "an out-of-range series index does not mark artwork as generated");
+}
+
+/// With generated art first in the selection, the active row stands for nothing, so a click on the
+/// editable series path applies its topmost fill's vector to that fill, as the annotator shows.
+#[test]
+fn a_click_after_generated_art_uses_the_resolved_row() {
+    let (mut d, s) = graded(two());
+    let layer = d.layers[0].id;
+    let art_id = s.objects[0];
+    let art = d.remove(art_id).unwrap();
+    let mark_id = d.alloc_id();
+    let mut mark = (*art).clone();
+    mark.id = mark_id;
+    let mut lower = GradientPaint::new(Gradient::new(GradientKind::Linear, two()));
+    lower.geom = Some(GradientGeom { start: Point::new(120.0, 100.0), end: Point::new(120.0, 200.0), aspect: 1.0, focal: None });
+    mark.appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Gradient(Box::new(lower)))));
+    let design = Node::group(d.alloc_id(), vec![art]);
+    let mut series = Node::group(d.alloc_id(), vec![std::sync::Arc::new(design), std::sync::Arc::new(mark)]);
+    series.extras_mut().series_index = Some(0);
+    let mut graph = Node::group(d.alloc_id(), vec![std::sync::Arc::new(series)]);
+    graph.extras_mut().graph = Some(Box::default());
+    d.insert(Some(layer), 0, graph).unwrap();
+    let mut s = Selection::default();
+    s.add(art_id);
+    s.add(mark_id);
+
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    cx.appearance_item = Some(0);
+    assert_eq!(paint_item(&cx), None);
+    let mut t = GradientTool::default();
+    let at = Point::new(170.0, 180.0);
+    t.pointer(&cx, &ev(PointerKind::Down, at));
+    let a = t.pointer(&cx, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&a[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!(params["ids"], json!([mark_id.0]));
+    assert!(params.get("item").is_none(), "the topmost fill is edited: {params}");
+    let (start, end) = (point(&params["start"]), point(&params["end"]));
+    assert!((end.y - start.y).abs() < 1e-9 && end.x > start.x, "the topmost fill's horizontal vector: {params}");
+}
+
 fn preview(a: &[Action]) -> &Value {
     a.iter().find_map(|a| if let Action::Preview(_, v) = a { Some(v) } else { None }).unwrap_or_else(|| panic!("no preview in {a:?}"))
 }
@@ -369,6 +542,252 @@ fn annotator_follows_the_active_appearance_item() {
 }
 
 #[test]
+fn active_row_resolves_only_the_first_object_with_a_matching_gradient() {
+    let (mut d, mut s) = graded(two());
+    let layer = d.layers[0].id;
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    let p = paint();
+    let lookups = |d: &Document, s: &Selection| {
+        let mut context = cx(d, s, &p);
+        context.appearance_item = Some(0);
+        let before = vectorcraft_doc::path_lookups();
+        assert!(Annotator::of(&context).is_some());
+        vectorcraft_doc::path_lookups() - before
+    };
+    let single = lookups(&d, &s);
+    for _ in 0..64 {
+        let id = d.alloc_id();
+        d.insert(Some(layer), usize::MAX, Node::path(id, path.clone(), vectorcraft_doc::Appearance::default_art())).unwrap();
+        s.add(id);
+    }
+    // With other objects selected, the first paint owner can need one additional ancestry lookup.
+    assert!(lookups(&d, &s) <= single + 1);
+}
+
+fn select_parent(d: &mut Document, s: &mut Selection) -> NodeId {
+    let child = d.remove(s.objects[0]).unwrap();
+    let group = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::group(group, vec![child])).unwrap();
+    s.add(group);
+    group
+}
+
+#[test]
+fn active_row_uses_the_selected_groups_index_when_the_child_is_selected_first() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, mut s) = graded(two());
+    let group = select_parent(&mut d, &mut s);
+    let red = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))));
+    d.node_mut(s.objects[0]).unwrap().appearance.items = vec![red.clone()];
+    let gradient = Gradient::new(GradientKind::Linear, three());
+    let fill = FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(gradient.clone()))));
+    d.node_mut(group).unwrap().appearance.items = vec![AppearanceItem::Fill(fill), red.clone()];
+
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    assert_eq!(Annotator::of(&context).unwrap().gradient, gradient);
+
+    let front = d.alloc_id();
+    let mut other = Node::path(front, craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0)), Default::default());
+    other.appearance.items = vec![red];
+    d.insert(Some(d.layers[0].id), 1, other).unwrap();
+    s.set([s.objects[0], front, group]);
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    assert_eq!(Annotator::of(&context).unwrap().gradient, gradient);
+}
+
+#[test]
+fn click_uses_the_selected_childs_index_when_its_group_is_also_selected() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, child) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(child);
+    let group = select_parent(&mut d, &mut s);
+    let red = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))));
+    let black = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    d.node_mut(child).unwrap().appearance.items = vec![black, red.clone()];
+    d.node_mut(group).unwrap().appearance.items = vec![red];
+
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    let mut t = GradientTool::default();
+    let at = Point::new(150.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&actions[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!((&params["ids"], &params["item"]), (&json!([child.0]), &json!(0)));
+}
+
+#[test]
+fn active_row_leaves_out_a_child_whose_selected_group_has_a_solid_fill() {
+    for kind in [GradientKind::Linear, GradientKind::Freeform] {
+        let (mut d, mut s) = graded(two());
+        let group = select_parent(&mut d, &mut s);
+        let gradient = GradientPaint::new(Gradient::new(kind, two()));
+        d.node_mut(s.objects[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+        d.node_mut(group).unwrap().appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+
+        let p = paint();
+        let mut context = cx(&d, &s, &p);
+        assert_eq!(Annotator::of(&context).is_some(), kind == GradientKind::Linear);
+        assert_eq!(FreeformAnnotator::of(&context).is_some(), kind == GradientKind::Freeform);
+        context.appearance_item = Some(0);
+        assert!(Annotator::of(&context).is_none());
+        assert!(FreeformAnnotator::of(&context).is_none());
+    }
+}
+
+fn compound_with_gradient_member() -> (Document, Selection, NodeId, NodeId) {
+    use std::sync::Arc;
+    use vectorcraft_doc::Appearance;
+
+    let (mut d, s) = graded(two());
+    let member = d.remove(s.objects[0]).unwrap();
+    let sibling = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    let children = vec![member, Arc::new(Node::path(sibling, path, Appearance::default_art()))];
+    let owner = d.alloc_id();
+    let mut compound = Node::new(owner, NodeKind::Compound { children, rule: Default::default() });
+    *compound.appearance = Appearance::default_art();
+    d.insert(Some(d.layers[0].id), 0, compound).unwrap();
+    (d, s, owner, sibling)
+}
+
+#[test]
+fn a_compound_members_annotator_and_click_use_the_compounds_fill_row() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, mut s, owner, sibling) = compound_with_gradient_member();
+    let geom = GradientGeom { start: Point::new(120.0, 110.0), end: Point::new(120.0, 190.0), aspect: 1.0, focal: None };
+    let mut gp = GradientPaint::new(Gradient::new(GradientKind::Linear, three()));
+    gp.geom = Some(geom);
+    let ap = &mut d.node_mut(owner).unwrap().appearance;
+    let item = ap.items.len();
+    ap.items.push(AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(gp.clone())))));
+
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(item);
+    let a = Annotator::of(&context).unwrap();
+    assert_eq!(a.geom, geom);
+    assert_eq!(a.gradient, gp.gradient);
+
+    let mut t = GradientTool::default();
+    let at = Point::new(155.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&actions[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!(params["ids"], json!([owner.0]));
+    assert_eq!(params["item"], json!(item));
+    assert_eq!(point(&params["end"]) - point(&params["start"]), geom.end - geom.start);
+
+    s.add(sibling);
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(item);
+    let overlays = t.overlays(&context);
+    assert_eq!(overlays.iter().filter(|o| matches!(o, Overlay::Swatch { .. })).count(), gp.gradient.stops.len());
+}
+
+/// The active row of the first object is the row equal to it in another object, wherever it is in that stack.
+#[test]
+fn a_click_on_another_object_names_the_row_equal_to_the_active_one() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer};
+
+    let (mut d, mut s) = graded(two());
+    let fill = |paint: Paint| AppearanceItem::Fill(FillLayer::new(paint));
+    let red = || fill(Paint::solid(Color::rgb8(255, 0, 0)));
+    let gradient = || fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, two())))));
+    d.node_mut(s.objects[0]).unwrap().appearance.items = vec![red()];
+    let other = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    let mut n = Node::path(other, path, Appearance::default());
+    n.appearance.items = vec![gradient(), red()];
+    d.insert(Some(d.layers[0].id), 1, n).unwrap();
+    s.add(other);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    // The edits change the red fills, so the other object's gradient has no annotator.
+    assert!(Annotator::of(&context).is_none());
+    let mut t = GradientTool::default();
+    let at = Point::new(270.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (_, params) = exec(&actions[0]);
+    assert_eq!((&params["ids"], &params["item"]), (&json!([other.0]), &json!(1)));
+}
+
+#[test]
+fn a_solid_compound_hides_its_selected_members_gradient_annotator() {
+    let (d, mut s, _, _) = compound_with_gradient_member();
+    let p = paint();
+    assert!(Annotator::of(&cx(&d, &s, &p)).is_none());
+    s.target = Some(s.objects[0]);
+    assert!(Annotator::of(&cx(&d, &s, &p)).is_some());
+}
+
+/// A targeted layer shows the gradient of the art selected in it until one of its own rows is active.
+#[test]
+fn a_targeted_layer_shows_its_arts_gradient_until_its_own_row_is_active() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, mut s) = graded(two());
+    let layer = d.layers[0].id;
+    d.node_mut(layer).unwrap().appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
+    s.target = Some(layer);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    assert!(Annotator::of(&context).is_some());
+    context.appearance_item = Some(0);
+    assert!(Annotator::of(&context).is_none());
+    // A click on the art then changes the layer's row.
+    let mut t = GradientTool::default();
+    let at = Point::new(150.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&actions[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!((&params["ids"], &params["item"]), (&json!([layer.0]), &json!(0)));
+}
+
+#[test]
+fn freeform_points_drag_within_the_whole_compound() {
+    use vectorcraft_color::{Color, Freeform, FreeformPoint};
+
+    let (mut d, s, owner, _) = compound_with_gradient_member();
+    let from = Point::new(130.0, 130.0);
+    let to = Point::new(250.0, 130.0);
+    let mut gp = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    gp.freeform = Some(Freeform {
+        points: vec![FreeformPoint::new(from, Color::BLACK), FreeformPoint::new(Point::new(170.0, 170.0), Color::BLACK)],
+        ..Default::default()
+    });
+    let p = paint();
+    let member = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    d.node_mut(s.objects[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(member)));
+    assert!(FreeformAnnotator::of(&cx(&d, &s, &p)).is_none());
+
+    d.node_mut(owner).unwrap().appearance.set_fill(Paint::Gradient(Box::new(gp)));
+    let context = cx(&d, &s, &p);
+    let a = FreeformAnnotator::of(&context).unwrap();
+    assert_eq!((a.id, a.freeform.points[0].at), (owner, from));
+    let mut t = GradientTool::default();
+    t.pointer(&context, &ev(PointerKind::Down, from));
+    let actions = t.pointer(&context, &ev(PointerKind::Drag, to));
+    assert!(matches!(&actions[1], Action::Preview(cmd, params) if cmd == "paint.freeform.setPoint" && point(&params["at"]) == to));
+}
+
+#[test]
 fn a_radial_shows_its_extent_ellipse_aspect_handle_and_focal_dot() {
     let (mut d, s) = graded(two());
     let n = d.node_mut(s.objects[0]).unwrap();
@@ -512,4 +931,182 @@ fn the_annotator_marks_where_the_runs_meet() {
     let quarter = frame * Point::new(0.0, 1.0);
     assert!(lines[0].0.midpoint(lines[0].1).distance(quarter) < 1e-9, "{lines:?} {quarter:?}");
     assert!(ticks(GradientKind::Radial, GradientSpread::Pad).0.is_empty());
+}
+
+/// The annotator uses the selected frame's gradient rather than the character gradient, and
+/// switches back to the characters when the whole type object is selected.
+#[test]
+fn selected_type_paths_annotate_the_frame_paint() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let (mut d, id) = doc_with_rect();
+    let mut frame = GradientPaint::new(Gradient::default());
+    let geom = GradientGeom { start: Point::new(110.0, 120.0), end: Point::new(180.0, 170.0), aspect: 1.0, focal: None };
+    frame.geom = Some(geom);
+    let character = GradientPaint::new(Gradient::new(GradientKind::Radial, two()));
+    let mut text = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { fill: Paint::Gradient(Box::new(character)), ..Default::default() });
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(frame.clone())), Paint::None, 0.0)));
+    d.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut selection = Selection::default();
+    selection.set_type_paths([id]);
+    let paint = paint();
+    let a = Annotator::of(&cx(&d, &selection, &paint)).unwrap();
+    assert_eq!(a.geom, geom);
+    assert_eq!(a.gradient, frame.gradient);
+    selection.type_paths.clear();
+    assert_eq!(Annotator::of(&cx(&d, &selection, &paint)).unwrap().gradient.kind, GradientKind::Radial);
+}
+
+#[test]
+fn a_type_path_click_uses_the_clicked_frames_active_fill() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, FillLayer, StrokeLayer, TextKind, TextObject};
+
+    let (mut d, clicked) = doc_with_rect();
+    let other = d.alloc_id();
+    let frame = |x, items| {
+        let mut text = TextObject::point(Point::new(x, 100.0), "Frame", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        text.type_path_paint = Some(Box::new(Appearance { items, ..Appearance::default() }));
+        NodeKind::Text(Box::new(text))
+    };
+    let fill = |start, end| {
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, two()));
+        g.geom = Some(GradientGeom { start, end, aspect: 1.0, focal: None });
+        AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(g))))
+    };
+    let lower = fill(Point::new(125.0, 110.0), Point::new(125.0, 160.0));
+    let upper = fill(Point::new(110.0, 125.0), Point::new(160.0, 125.0));
+    d.node_mut(clicked).unwrap().kind = frame(100.0, vec![lower, upper]);
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(two()[0].color), 1.0));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, Node::new(other, frame(300.0, vec![stroke]))).unwrap();
+
+    let mut selection = Selection::default();
+    selection.set_type_paths([clicked, other]);
+    let paint = paint();
+    let mut cx = cx(&d, &selection, &paint);
+    cx.appearance_item = Some(0);
+    let mut tool = GradientTool::default();
+    let at = Point::new(170.0, 180.0);
+    tool.pointer(&cx, &ev(PointerKind::Down, at));
+    let actions = tool.pointer(&cx, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&actions[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!(params["typePath"], json!(clicked.0));
+    assert_eq!(params["item"], json!(0));
+    let (start, end) = (point(&params["start"]), point(&params["end"]));
+    assert!((end.x - start.x).abs() < 1e-9 && end.y > start.y, "the active fill has a vertical vector: {params}");
+}
+
+/// Freeform and linear annotators share the selected frame owner, with characters used only for whole text.
+#[test]
+fn type_path_review_freeform_annotator_reads_the_selected_frame() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let (mut d, id) = doc_with_rect();
+    let freeform = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    let mut text =
+        TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { fill: Paint::Gradient(Box::new(freeform.clone())), ..Default::default() });
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    text.type_path_paint =
+        Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0)));
+    d.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut selection = Selection::default();
+    selection.set_type_paths([id]);
+    let paint = paint();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
+    let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    text.type_path_paint.as_mut().unwrap().set_fill(Paint::Gradient(Box::new(freeform)));
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_some());
+    selection.type_paths.clear();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_some());
+    selection.clear();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
+}
+
+/// A type path in a compound shape keeps its own paint, so a click on its frame aims at the type.
+#[test]
+fn a_click_on_a_type_path_in_a_compound_shape_aims_at_the_type() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let (mut d, _, owner, sibling) = compound_with_gradient_member();
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0)) };
+    text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::default_art()));
+    d.node_mut(sibling).unwrap().kind = NodeKind::Text(Box::new(text));
+    let shape = d.node_mut(owner).unwrap();
+    let NodeKind::Compound { children, .. } = &shape.kind else { panic!("compound") };
+    shape.kind = NodeKind::Group { children: children.clone(), clip: false };
+    shape.extras_mut().compound_shape = true;
+    let mut s = Selection::default();
+    s.set_type_paths([sibling]);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.outline = true;
+    let at = Point::new(320.0, 170.0);
+    assert_eq!(selected_paint_at(&context, at).map(|n| n.id), Some(sibling));
+    assert_eq!(d.appearance_owner(d.node(sibling).unwrap()).id, owner);
+}
+
+/// Annotators share the engine fallback when a selected frame lacks the active stroke index.
+#[test]
+fn review6_frame_annotator_resolves_selection_wide_rows() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, StrokeLayer, TextKind, TextObject};
+    let (mut d, a) = doc_with_rect();
+    let b = d.alloc_id();
+    let make = |id, lower: bool| {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let grad = |angle| {
+            let mut g = GradientPaint::new(Gradient::default());
+            g.angle = angle;
+            AppearanceItem::Stroke(StrokeLayer::new(Paint::Gradient(Box::new(g)), 3.0))
+        };
+        let mut ap = Appearance::default();
+        if lower {
+            ap.items.push(grad(15.0));
+        }
+        ap.items.push(grad(70.0));
+        t.type_path_paint = Some(Box::new(ap));
+        Node::new(id, NodeKind::Text(Box::new(t)))
+    };
+    *d.node_mut(a).unwrap() = make(a, true);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, make(b, false)).unwrap();
+    let mut selection = Selection::default();
+    selection.set_type_paths([a, b]);
+    let paint = paint();
+    let mut context = cx(&d, &selection, &paint);
+    context.fill_active = false;
+    context.appearance_item = Some(1);
+    // Row 1 is absent on B, so both tool and command use the top stroke.
+    assert_eq!(super::paint_item(&context), None);
+    context.appearance_item = Some(0);
+    assert_eq!(super::paint_item(&context), Some(0));
+    context.appearance_item = Some(99);
+    assert_eq!(super::paint_item(&context), None);
+}
+
+#[test]
+fn explicit_gradient_member_target_accepts_a_click_on_its_own_art() {
+    let (d, mut s, _, _) = compound_with_gradient_member();
+    let member = s.objects[0];
+    s.target = Some(member);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    // The member's own fill row is the active Appearance row.
+    context.appearance_item = d.node(member).unwrap().appearance.items.iter().position(|it| it.is_fill());
+    assert!(context.appearance_item.is_some());
+    assert_eq!(selected_paint_at(&context, Point::new(150.0, 150.0)).map(|n| n.id), Some(member));
+    assert!(selected_paint_at(&context, Point::new(270.0, 150.0)).is_none(), "a click on the sibling member is refused");
+}
+
+#[test]
+fn review_explicit_gradient_member_target_does_not_accept_its_sibling() {
+    let (d, mut s, owner, _) = compound_with_gradient_member();
+    let p = paint();
+    let sibling_at = Point::new(270.0, 150.0);
+    assert_eq!(selected_paint_at(&cx(&d, &s, &p), sibling_at).map(|n| n.id), Some(owner));
+    s.target = s.objects.first().copied();
+    assert!(selected_paint_at(&cx(&d, &s, &p), sibling_at).is_none());
 }

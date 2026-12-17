@@ -550,6 +550,70 @@ fn cached_effect_geometry_draws_the_same_pixels() {
     assert!(edited.pixels == Renderer::new().render(&e, 400, 400, view, &opts).pixels, "and matches a fresh render");
 }
 
+/// A shadow over live geometry keeps the same painted bounds on an unchanged frame.
+#[test]
+fn mixed_live_effects_keep_their_painted_bounds_on_warm_frames() {
+    let cases = [
+        ("path.offsetPath", json!({"offset": 3})),
+        ("path.outlineStroke", json!({"width": 4})),
+        ("distort.roughen", json!({"size": 4, "relative": true})),
+        ("warp.arc", json!({"bend": 30})),
+        ("stylize.scribble", json!({"angle": 45, "spacing": 3})),
+    ];
+    let mut counts = Vec::new();
+    for (id, params) in cases {
+        let doc =
+            doc_with(Rect::new(20.0, 20.0, 60.0, 70.0), Color::rgb(0.2, 0.4, 0.9), vec![(id, params), ("stylize.dropShadow", json!({"blur": 3}))]);
+        let opts = RenderOptions::default();
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let before = super::renderer::shape_bounds_measures();
+        let cold = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        let measured = super::renderer::shape_bounds_measures();
+        assert_eq!(measured - before, 1, "{id}: the cold render takes the path's painted bounds");
+        let warm = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        counts.push((id, super::renderer::shape_bounds_measures() - measured));
+        assert!(warm.pixels == cold.pixels, "{id}: a warm frame changes the pixels");
+    }
+    assert_eq!(counts, [("path.offsetPath", 0), ("path.outlineStroke", 0), ("distort.roughen", 0), ("warp.arc", 0), ("stylize.scribble", 0)],);
+}
+
+/// A fill's glow extends Rasterize's image by an amount that follows the document resolution.
+#[test]
+fn painted_bounds_follow_raster_resolution_on_the_same_path() {
+    let mut doc = doc_with(
+        Rect::new(23.25, 26.5, 64.75, 72.25),
+        Color::rgb(0.2, 0.4, 0.9),
+        vec![("path.offsetPath", json!({"offset": 3})), ("rasterize", json!({"useDocumentResolution": true}))],
+    );
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects.push(Effect {
+        id: "stylize.outerGlow".into(),
+        params: json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 4}),
+        visible: true,
+    });
+    let owner = doc.layers[0].children().unwrap()[0].clone();
+    let opts = RenderOptions::default();
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    let mut resolution_frames = Vec::new();
+    for ppi in [36.0, 144.0] {
+        doc.raster_effects_ppi = ppi;
+        assert!(Arc::ptr_eq(&owner, &doc.layers[0].children().unwrap()[0]));
+        let before = super::renderer::shape_bounds_measures();
+        let changed = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        let measured = super::renderer::shape_bounds_measures();
+        assert_eq!(measured - before, 1, "measure with the new resolution {ppi}");
+        let warm = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        assert_eq!(super::renderer::shape_bounds_measures(), measured, "reuse the bounds at {ppi} ppi");
+        let fresh = Renderer::new().render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        assert!(changed.pixels == fresh.pixels);
+        assert!(warm.pixels == fresh.pixels);
+        resolution_frames.push(changed.pixels);
+    }
+    assert!(resolution_frames[0] != resolution_frames[1], "the raster resolution changes the resulting pixels");
+}
+
 /// Shadow rasters of objects in the tree are matched by the node's `Arc` (kept alive), not by
 /// comparing nodes; over the byte budget the least recently drawn go first.
 #[test]
@@ -1042,6 +1106,42 @@ fn blur_glow_and_feather_soften() {
     assert_eq!(lum(feather.pixel(26, 50)), WHITE, "feather stays inside");
 }
 
+/// Shadows, outer glows, blurs and pixel effects filter the stroke's paint. Effects that clip
+/// their result or need Rasterize's image bounds still take the stroke outline.
+#[test]
+fn stroke_row_filters_build_only_the_outlines_their_effects_need() {
+    let cases = [
+        ("stylize.dropShadow", json!({"blur": 4}), false),
+        ("stylize.outerGlow", json!({"blur": 4}), false),
+        ("blur.gaussian", json!({"radius": 3}), false),
+        ("texture.craquelure", json!({}), false),
+        ("stylize.innerGlow", json!({"blur": 4}), true),
+        ("stylize.feather", json!({"radius": 3}), true),
+        ("rasterize", json!({"useDocumentResolution": true, "clippingMask": true}), true),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (effect, params, needs_outline) in cases {
+        let mut doc = doc_with(Rect::new(24.5, 28.75, 68.25, 71.0), Color::BLACK, vec![]);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let appearance = &mut doc.node_mut(id).unwrap().appearance;
+        *appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 7.0).into();
+        appearance.stroke_mut().unwrap().effects.push(Effect { id: effect.into(), params, visible: true });
+        let opts = RenderOptions::default();
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let before = super::pixels::stroke_row_outlines();
+        let cold = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        let drawn = super::pixels::stroke_row_outlines();
+        let warm = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        assert!(cold.pixels.as_chunks::<4>().0.iter().any(|rgba| rgba[3] != 0), "{effect} shows the stroke");
+        assert!(warm.pixels == cold.pixels, "{effect}: the warm frame changes pixels");
+        actual.push((effect, drawn - before, super::pixels::stroke_row_outlines() - drawn));
+        expected.push((effect, usize::from(needs_outline), usize::from(needs_outline)));
+    }
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn an_outer_glow_blurs_a_solid_silhouette_of_faint_art() {
     // GUARDS: the glow's strength comes from where the art is, not how opaque it is (a glow round a glow relies on it).
@@ -1135,17 +1235,35 @@ fn thirty_stacked_glows_draw_thirty_silhouettes_cached_or_not() {
 }
 
 #[test]
-fn hidden_effects_are_ignored_and_outline_mode_uses_effected_geometry() {
+fn hidden_effects_are_ignored_and_outline_mode_draws_the_original_path() {
     let r = Rect::new(30.0, 30.0, 70.0, 70.0);
     let mut d = doc_with(r, Color::BLACK, vec![("distort.transform", json!({"moveH": -25}))]);
     let id = d.layers[0].children().unwrap()[0].id;
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
     let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
-    assert!(lum(img.pixel(5, 50)) < 400, "outline follows the moved path");
+    // Outline view draws the path where it is, not where its Transform effect moves it.
+    assert!(lum(img.pixel(30, 50)) < 400, "the original path's left edge is drawn");
+    assert_eq!(lum(img.pixel(5, 50)), WHITE, "the moved path's left edge is not drawn");
     d.node_mut(id).unwrap().appearance.effects[0].visible = false;
     let img = render(&d);
     assert_eq!(lum(img.pixel(50, 50)), 0);
     assert_eq!(lum(img.pixel(10, 50)), WHITE);
+}
+
+/// In Outline view a path with a Transform effect is drawn where a click picks it: on its own
+/// edge, not where the effect moves it.
+#[test]
+fn outline_view_draws_a_path_with_effects_where_a_click_picks_it() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+    let d = doc_with(Rect::new(30.0, 30.0, 70.0, 70.0), Color::BLACK, vec![("distort.transform", json!({"moveH": -25}))]);
+    let outline = HitOptions { outline: true, ..HitOptions::default() };
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
+    let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    for (x, picked) in [(30.0, true), (5.0, false)] {
+        assert_eq!(hit_test(&d, Point::new(x, 50.0), outline).is_some(), picked, "picked at x {x}");
+        let px = img.pixel(x as u32, 50);
+        assert_eq!(lum(px) < 400, picked, "drawn at x {x}: {px:?}");
+    }
 }
 
 #[test]
@@ -1843,7 +1961,7 @@ fn art_measured_again_takes_the_place_of_the_held() {
     let art = r.measured_fx_art(&d.symbol_boxes(), &n);
     let bytes = r.measured_bytes;
     // As if it had read something else then.
-    r.measured.insert(key, (n.clone(), art, Some(7)));
+    r.measured.insert(key, (n.clone(), art, Some(7), false));
     r.measured_fx_art(&d.symbol_boxes(), &n);
     assert_eq!((r.measured_bytes, r.measured.len()), (bytes, 1));
 }
@@ -2891,7 +3009,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
         for image in &images {
             assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "a stationary frame keeps both source rasters");
         }
-        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == plane).unwrap().1;
+        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == plane).unwrap().1;
         let (crop, copy, rel) = e.shown.take().unwrap();
         e.image = copy;
         e.k = 1.0;
@@ -5048,7 +5166,7 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let mut r = Renderer::new();
     r.render(&d, 640, 400, view, &opts);
-    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == Ink::K).unwrap().1;
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == Ink::K).unwrap().1;
     let (crop, copy, rel) = e.shown.take().unwrap();
     e.image = copy;
     e.k = 1.0;
@@ -5088,4 +5206,57 @@ fn separation_shadow_cache_follows_black_simulation() {
     let cached = renderer.render(&doc, 80, 70, Affine::IDENTITY, &simulated);
     assert_eq!(cached.pixels, fresh.pixels, "interaction invalidates a shadow made for another black simulation");
     assert_eq!(renderer.render(&doc, 80, 70, Affine::IDENTITY, &plain).pixels, before.pixels, "turning simulation off restores the original shadow");
+}
+
+/// Frame resources participate in raster dependencies only when the frame is drawable.
+#[test]
+fn review13_frame_raster_reads() {
+    use super::Reads;
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    let mut ap = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::solid(Color::BLACK), 2.0);
+    ap.stroke_mut().unwrap().brush = Some("Brush".into());
+    t.type_path_paint = Some(Box::new(ap));
+    let mut n = Node::new(vectorcraft_doc::NodeId(10), NodeKind::Text(Box::new(t)));
+    assert!(!Reads::of(&n).patterns && !Reads::of(&n).brushes);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    assert!(Reads::of(&n).patterns && Reads::of(&n).brushes);
+    n.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+    assert!(!Reads::of(&n).patterns && !Reads::of(&n).brushes, "hidden perspective frames contribute no resource reads");
+    n.extras_mut().perspective = None;
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    t.type_path_paint = None;
+    assert!(!Reads::of(&n).patterns && !Reads::of(&n).brushes);
+}
+
+/// Moving frame paint outside a glyph clip leaves it visible in a distant viewport.
+#[test]
+fn review13_clipping_frame_cull_bounds() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+    for moved in [false, true] {
+        let mut d = Document::new(500.0, 100.0);
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let mut ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        if moved {
+            ap.fill_mut().unwrap().effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH":300}), visible: true });
+        }
+        t.type_path_paint = Some(Box::new(ap));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+        g.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let g = &d.layers[0].children().unwrap()[0];
+        let bounds = Renderer::new().bounds_of(&d.symbol_boxes(), g).unwrap();
+        assert_eq!(bounds.x1 > 300.0, moved, "{bounds:?}");
+        let image = Renderer::new().render(
+            &d,
+            100,
+            100,
+            Affine::translate((-300.0, 0.0)),
+            &RenderOptions { background: None, artboards: false, ..Default::default() },
+        );
+        assert_eq!(image.pixel(50, 50)[3] > 0, moved);
+    }
 }

@@ -134,6 +134,72 @@ fn c_flips_and_brackets_size_the_last_sharp_arc() {
     assert!(!s.tool_claims_key(ToolKey::Letter('c'), view()));
 }
 
+/// C changes the first arc before it is placed and can flip that same arc after placement.
+#[test]
+fn c_flips_the_first_arc_before_and_after_placement() {
+    for (action, rubber_band) in [("sharpArc", true), ("continuousArc", true), ("continuousArc", false)] {
+        let mut s = session();
+        quick_pen(&mut s);
+        s.prefs.pen_rubber_band = rubber_band;
+        s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": action})).unwrap();
+        click(&mut s, 100.0, 300.0);
+        let undo = undo_steps(&s);
+        s.pointer(&PointerEvent::new(PointerKind::Move, 300.0, 300.0), view()).unwrap();
+        let preview = s.overlays(view());
+        assert!(s.tool_claims_key(ToolKey::Letter('c'), view()), "{action} can flip before placement");
+        key(&mut s, ToolKey::Letter('c'));
+        assert_eq!(undo_steps(&s), undo, "flipping an aimed arc adds no undo step");
+        if rubber_band {
+            assert_ne!(s.overlays(view()), preview, "{action} shows the flipped preview without another pointer move");
+        }
+        click(&mut s, 300.0, 300.0);
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(pt(200.0, 400.0)) < 1e-9, "{action} was placed below the chord");
+        assert!(s.tool_claims_key(ToolKey::Letter('c'), view()));
+        key(&mut s, ToolKey::Letter('c'));
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(pt(200.0, 200.0)) < 1e-9, "{action} was flipped back above the chord");
+        assert_eq!(undo_steps(&s), undo + 2);
+    }
+}
+
+/// Arrows choose a side even when the chord reverses, and leave a tangent-following arc alone.
+#[test]
+fn arrows_choose_the_aimed_or_dragged_arc_side() {
+    for (start, end, down) in [
+        (pt(100.0, 300.0), pt(300.0, 300.0), pt(200.0, 400.0)),
+        (pt(300.0, 300.0), pt(100.0, 300.0), pt(200.0, 400.0)),
+        (pt(200.0, 200.0), pt(200.0, 400.0), pt(300.0, 300.0)),
+        (pt(200.0, 400.0), pt(200.0, 200.0), pt(300.0, 300.0)),
+    ] {
+        let mut s = session();
+        quick_pen(&mut s);
+        key(&mut s, ToolKey::AltTap);
+        click(&mut s, start.x, start.y);
+        let undo = undo_steps(&s);
+        s.pointer(&PointerEvent::new(PointerKind::Move, end.x, end.y), view()).unwrap();
+        assert!(s.tool_claims_key(ToolKey::Up, view()));
+        assert!(!s.tool_claims_key_with(ToolKey::Up, Mods { shift: true, ..Mods::default() }, view()));
+        key(&mut s, ToolKey::Up);
+        let up = s.overlays(view());
+        key(&mut s, ToolKey::Up);
+        assert_eq!(s.overlays(view()), up, "Up leaves the arc on the chosen side");
+        key(&mut s, ToolKey::Down);
+        assert_ne!(s.overlays(view()), up);
+        s.pointer(&PointerEvent::new(PointerKind::Down, end.x, end.y), view()).unwrap();
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(down) < 1e-9);
+        key(&mut s, ToolKey::Up);
+        let other_side = pt(start.x + end.x - down.x, start.y + end.y - down.y);
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(other_side) < 1e-9);
+        key(&mut s, ToolKey::Down);
+        s.pointer(&PointerEvent::new(PointerKind::Up, end.x, end.y), view()).unwrap();
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(down) < 1e-9);
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.pointer(&PointerEvent::new(PointerKind::Move, end.x + 40.0, end.y + 40.0), view()).unwrap();
+        for k in [ToolKey::Up, ToolKey::Down, ToolKey::Letter('c')] {
+            assert!(!s.tool_claims_key(k, view()), "the next arc follows the incoming curve");
+        }
+    }
+}
+
 /// The drawing end (where the Quick Pen toolbar sits beside) is the path's last point with the
 /// direction it arrives in: none before the first click, no direction for one point, and none
 /// once Escape ends the path.
@@ -1705,4 +1771,93 @@ fn a_press_while_drawing_adds_a_piece() {
     let got = points(&s);
     assert_eq!(got.len(), 4);
     assert!(got[1].distance(pt(200.0, 50.0)) < 1e-9, "{got:?}");
+}
+
+/// Rejected flips preserve both the arc and its reported side, during and after placement.
+#[test]
+fn rejected_arc_flips_preserve_the_piece_state() {
+    for action in ["sharpArc", "continuousArc"] {
+        for held in [false, true] {
+            let mut s = session();
+            quick_pen(&mut s);
+            s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": action})).unwrap();
+            click(&mut s, 100.0, 3_999_900.0);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 500.0, 3_999_900.0), view()).unwrap();
+            if !held {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 500.0, 3_999_900.0), view()).unwrap();
+            }
+            let before = only_path(&s);
+            let undo = undo_steps(&s);
+            for k in [ToolKey::Letter('c'), ToolKey::Down] {
+                s.tool_key(k, Mods::default(), view()).unwrap();
+                assert_eq!(only_path(&s), before, "rejected geometry, {action}, held={held}");
+                assert_eq!(s.tool_key_toggle_state(ToolKey::Letter('c'), view()), Some(false));
+                assert_eq!(undo_steps(&s), undo);
+            }
+        }
+    }
+}
+
+/// Repeated hover after a release keeps the placed arc targeted; actual motion aims the next one.
+#[test]
+fn stationary_hover_keeps_the_placed_arc_target() {
+    for action in ["sharpArc", "continuousArc"] {
+        for dragged in [false, true] {
+            let mut s = session();
+            quick_pen(&mut s);
+            s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": action})).unwrap();
+            click(&mut s, 100.0, 300.0);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0), view()).unwrap();
+            if dragged {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 340.0, 300.0), view()).unwrap();
+            }
+            let x = if dragged { 360.0 } else { 300.0 };
+            s.pointer(&PointerEvent::new(PointerKind::Up, x, 300.0), view()).unwrap();
+            let before = only_path(&s);
+            for _ in 0..2 {
+                s.pointer(&PointerEvent::new(PointerKind::Move, x, 300.0), view()).unwrap();
+            }
+            key(&mut s, ToolKey::Letter('c'));
+            assert_ne!(only_path(&s), before, "stationary hover must keep the placed arc targeted");
+            let flipped = only_path(&s);
+            s.pointer(&PointerEvent::new(PointerKind::Move, x + 40.0, 340.0), view()).unwrap();
+            if action == "continuousArc" {
+                assert_eq!(s.tool_key_toggle_state(ToolKey::Letter('c'), view()), None);
+            } else {
+                key(&mut s, ToolKey::Letter('c'));
+                assert_eq!(only_path(&s), flipped, "real motion targets the next arc");
+                assert_eq!(s.tool_key_toggle_state(ToolKey::Letter('c'), view()), Some(true));
+            }
+        }
+    }
+}
+
+/// A side chosen while held survives release and action cycling, but ends with the path.
+#[test]
+fn held_arc_side_survives_release_until_the_path_ends() {
+    for realtime in [false, true] {
+        for k in [ToolKey::Down, ToolKey::Letter('c')] {
+            let mut s = session();
+            quick_pen(&mut s);
+            s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": realtime})).unwrap();
+            s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
+            click(&mut s, 100.0, 300.0);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0), view()).unwrap();
+            key(&mut s, k);
+            for _ in 0..3 {
+                key(&mut s, ToolKey::AltTap);
+            }
+            s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 300.0), view()).unwrap();
+            assert!(only_path(&s).anchors[1].p.y > 300.0, "the held arc keeps its side");
+            click(&mut s, 500.0, 300.0);
+            assert!(only_path(&s).anchors[3].p.y > 300.0, "the next arc inherits the held side");
+            key(&mut s, ToolKey::Escape);
+            click(&mut s, 100.0, 100.0);
+            click(&mut s, 300.0, 100.0);
+            let all = paths(&s);
+            assert_eq!(all.len(), 2);
+            let fresh = all.iter().find(|(_, p)| p.subpaths[0].anchors[0].p == pt(100.0, 100.0)).unwrap();
+            assert!(fresh.1.subpaths[0].anchors[1].p.y < 100.0, "a new path starts on the default side");
+        }
+    }
 }

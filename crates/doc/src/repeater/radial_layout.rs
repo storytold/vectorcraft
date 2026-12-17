@@ -3,13 +3,13 @@
 use craft_geom::{BezPath, Point, Rect};
 use serde::{Deserialize, Serialize};
 
-use crate::repeater_path::{PathPlacement, checked_path_placements};
+use crate::repeater_path::{PathPlacement, visit_path_placements};
 use crate::repeater_radial::{
-    PolygonalSpec, RadialExtent, RingSpacing, SpiralSpec, checked_polygonal_guide, checked_spiral_guide, sunflower_positions_in,
-    visit_concentric_guides, visit_swirling_guides,
+    PolygonalSpec, RadialExtent, RingSpacing, SpiralSpec, checked_polygonal_guide, checked_spiral_guide, sunflower_select, visit_concentric_guides,
+    visit_swirling_guides,
 };
 
-use super::{RepeaterGeometry, RepeaterPath};
+use super::{LayoutWork, RepeaterGeometry, RepeaterPath};
 
 fn radial_extent(area: Rect, inner: f64) -> RadialExtent {
     let outer = (area.width() / 2.0).hypot(area.height() / 2.0);
@@ -107,31 +107,33 @@ impl RepeaterRadial {
             && (0.125..=8.0).contains(&self.density)
     }
 
-    pub(super) fn sunflower_placements(
+    /// The Sunflower selection: `accept` is called once for each candidate placement, and the
+    /// values it returned for the selected ones come back in the selection's order.
+    pub(super) fn sunflower_select<T>(
         &self,
         area: Rect,
         path: &RepeaterPath,
         source_height: f64,
-        mut keep: impl FnMut(PathPlacement) -> bool,
-    ) -> Vec<PathPlacement> {
+        mut accept: impl FnMut(PathPlacement) -> Option<T>,
+    ) -> Vec<T> {
         let extent = radial_extent(area, self.inner_radius);
         let step = path.spacing + if self.absolute_spacing { 0.0 } else { source_height * path.scaling / 100.0 };
         let count = if path.fixed_count > 0 { path.fixed_count as usize } else { (area.area() / (step * step)).ceil() as usize };
-        let placement = |at| {
+        let placement = |at: Point| {
             let direction = at - extent.center;
             PathPlacement { at, angle: direction.y.atan2(direction.x) + std::f64::consts::FRAC_PI_2 }
         };
-        sunflower_positions_in(extent, count, self.density, |at| keep(placement(at))).into_iter().map(placement).collect()
+        sunflower_select(extent, count, self.density, |at| accept(placement(at)))
     }
 
-    pub(super) fn visit(
+    pub(super) fn visit<'w>(
         &self,
         geometry: RepeaterGeometry,
         area: Rect,
         path: &RepeaterPath,
         source_height: f64,
-        work: &mut usize,
-        mut place: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
+        work: &mut LayoutWork<'w>,
+        mut place: impl FnMut(PathPlacement, &mut LayoutWork<'w>) -> Option<bool>,
     ) -> Option<()> {
         let gap = self.gap + if path.fixed_segment_gap { 0.0 } else { source_height * path.scaling / 100.0 };
         let inner = self.inner_radius + if geometry == RepeaterGeometry::OffsetSpiral { self.inner_turns * gap } else { 0.0 };
@@ -145,18 +147,15 @@ impl RepeaterRadial {
             return Some(());
         }
         let spacing = path.spacing_mode();
-        let mut visit_guide = |guide: BezPath, work: &mut usize| {
-            // Construction has already been charged. The visitor charges each
-            // candidate and its boundary queries against the same budget.
-            let limit = *work;
-            let placements = checked_path_placements(&guide, spacing, path.shift, limit)?;
-            let exhausted = placements.len() == limit;
-            for at in placements {
-                if !place(at, work)? {
-                    return Some(false);
-                }
-            }
-            (!exhausted).then_some(true)
+        // Construction has already been charged. `place` charges each sampled candidate and its
+        // boundary queries against the same allowance, so sampling stops when it runs out.
+        let mut visit_guide = |guide: BezPath, work: &mut LayoutWork<'w>| {
+            let mut more = true;
+            visit_path_placements(&guide, spacing, path.shift, |at| {
+                more = place(at, work)?;
+                Some(more)
+            })?;
+            Some(more)
         };
         let guide = match geometry {
             RepeaterGeometry::Concentric => {
@@ -213,12 +212,12 @@ mod tests {
         for fixed_rings in [0, 600] {
             let radial = RepeaterRadial { inner_radius: 1.0, gap: 1.0, fixed_rings, ..RepeaterRadial::default() };
             assert!(radial.valid());
-            let mut work = 5_000;
+            let mut work = LayoutWork::new(5_000, None);
             let mut rejected = 0;
             let mut accepted = None;
             radial
                 .visit(RepeaterGeometry::Concentric, area, &path, 1.0, &mut work, |place, work| {
-                    *work = work.checked_sub(1)?;
+                    work.charge(1)?;
                     if place.at.x > 400.0 {
                         accepted = Some(place.at);
                         return Some(false);
@@ -229,11 +228,52 @@ mod tests {
                 .unwrap();
             assert!(rejected > 256);
             assert!(accepted.is_some());
-            assert_eq!(work, 5_000 - 7 * (rejected + 1));
+            assert_eq!(work.left, 5_000 - 7 * (rejected + 1));
 
-            let mut work = 5;
+            let mut work = LayoutWork::new(5, None);
             assert!(radial.visit(RepeaterGeometry::Concentric, area, &path, 1.0, &mut work, |_, _| panic!("ring is over budget")).is_none());
         }
+    }
+
+    #[test]
+    fn rejected_radial_candidates_do_not_consume_the_drawing_budget() {
+        let radial = RepeaterRadial { arms: 1, twirl: 0.0, ..RepeaterRadial::default() };
+        let path = RepeaterPath { spacing: 0.001, ..RepeaterPath::default() };
+        let area = Rect::new(-500.0, -500.0, 500.0, 500.0);
+        let mut work = LayoutWork::new(2_000_000, None);
+        let mut rejected = 0;
+        let mut accepted = None;
+        radial
+            .visit(RepeaterGeometry::SwirlingLines, area, &path, 1.0, &mut work, |place, work| {
+                work.charge(1)?;
+                if place.at.x > 400.0 {
+                    accepted = Some(place.at);
+                    return Some(false);
+                }
+                rejected += 1;
+                Some(true)
+            })
+            .unwrap();
+        assert!(accepted.is_some());
+        assert!(rejected > crate::repeater::MAX_REPEATER_CELLS, "only {rejected} candidates came before the first copy");
+    }
+
+    #[test]
+    fn sunflower_returns_the_values_its_candidates_were_accepted_with() {
+        let radial = RepeaterRadial::default();
+        let path = RepeaterPath { fixed_count: 40, ..RepeaterPath::default() };
+        let area = Rect::new(-50.0, -50.0, 50.0, 50.0);
+        // Accept the right half, so the selection needs more than one round of candidates.
+        let mut tested = vec![];
+        let kept = radial.sunflower_select(area, &path, 1.0, |place| {
+            tested.push(place.at);
+            (place.at.x > 0.0).then_some(tested.len() - 1)
+        });
+        assert_eq!(kept.len(), 40);
+        assert!(tested.len() > 80, "the selection tested only {} candidates", tested.len());
+        // Each kept value is the one its own test returned, in the order they were tested.
+        assert!(kept.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(kept.iter().all(|&index| tested[index].x > 0.0));
     }
 
     #[test]
@@ -242,10 +282,10 @@ mod tests {
         let path = RepeaterPath { fixed_count: 5, ..RepeaterPath::default() };
         let area = Rect::new(-10.0, -10.0, 10.0, 10.0);
         let guides = swirling_guides(radial_extent(area, 0.0), radial.arms as usize, 0.0, 0.0).unwrap();
-        let mut work = guides[0].elements().len() + 3;
+        let mut work = LayoutWork::new(guides[0].elements().len() + 3, None);
         let mut accepted = 0;
         let result = radial.visit(RepeaterGeometry::SwirlingLines, area, &path, 1.0, &mut work, |_, work| {
-            *work = work.checked_sub(2)?;
+            work.charge(2)?;
             accepted += 1;
             Some(true)
         });

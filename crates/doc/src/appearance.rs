@@ -8,8 +8,8 @@ mod layers;
 mod profile;
 mod stroke_style;
 
-pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, stroke_paint_bounds};
-pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, WidthProfile};
+pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, normalize_profile_start, stroke_paint_bounds};
+pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
 /// Source inks of a transient generated paint, retained only for export diagnostics.
@@ -290,10 +290,26 @@ impl Appearance {
     pub fn has_drawn_stroke(&self) -> bool {
         self.painted_strokes().any(|s| s.width > 0.0 && s.opacity > 0.0)
     }
+    /// Returns whether a container uses this appearance to paint its members' shapes: a fill
+    /// ([`Self::has_drawn_fill`]) or a stroke ([`Self::has_drawn_stroke`]) draws. A fill or stroke
+    /// at 0% opacity paints nothing.
+    pub fn paints_members(&self) -> bool {
+        self.has_drawn_fill() || self.has_drawn_stroke()
+    }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
     pub fn outset(&self) -> f64 {
-        self.painted_strokes().map(StrokeLayer::reach).fold(0.0, f64::max)
+        self.painted_strokes().map(StrokeLayer::reach).fold(self.fill_outset(), f64::max)
+    }
+    /// How far a visible contour fill grows past the path's own bounds.
+    pub(crate) fn fill_outset(&self) -> f64 {
+        self.items
+            .iter()
+            .filter_map(|it| match it {
+                AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => Some(f.paint.contour_outset()),
+                _ => None,
+            })
+            .fold(0.0, f64::max)
     }
     /// Scale stroke weights, dash lengths and dash offsets (Scale Strokes & Effects).
     pub fn scale_strokes(&mut self, s: f64) {
@@ -342,6 +358,22 @@ impl Appearance {
             AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. })
             | AppearanceItem::Stroke(StrokeLayer { paint: Paint::Gradient(g), .. }) => Some(&mut **g),
             _ => None,
+        })
+    }
+
+    // Include the original gradient a print plate will use to color brush pieces.
+    fn drawing_gradients_mut(&mut self) -> impl Iterator<Item = &mut vectorcraft_color::GradientPaint> {
+        self.items.iter_mut().flat_map(|item| {
+            match item {
+                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => [Some(&mut **g), None],
+                AppearanceItem::Stroke(stroke) => {
+                    let mut gradients = stroke.drawing_gradients_mut();
+                    [gradients.next(), gradients.next()]
+                }
+                _ => [None, None],
+            }
+            .into_iter()
+            .flatten()
         })
     }
     /// Gradient paints of the fills and strokes.
@@ -407,7 +439,7 @@ impl Appearance {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.pin(bounds),
                 AppearanceItem::Stroke(s) => {
                     let b = s.paint_bounds(bounds);
-                    if let Paint::Gradient(g) = &mut s.paint {
+                    for g in s.drawing_gradients_mut() {
                         g.pin(b);
                     }
                 }
@@ -424,7 +456,7 @@ impl Appearance {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.rebase(from, to),
                 AppearanceItem::Stroke(s) => {
                     let (f, t) = (s.paint_bounds(from), s.paint_bounds(to));
-                    if let Paint::Gradient(g) = &mut s.paint {
+                    for g in s.drawing_gradients_mut() {
                         g.rebase(f, t);
                     }
                 }
@@ -434,7 +466,7 @@ impl Appearance {
     }
     /// Map placed gradients through `a`.
     pub fn transform_gradients(&mut self, a: craft_geom::Affine) {
-        for g in self.gradients_mut() {
+        for g in self.drawing_gradients_mut() {
             g.transform(a);
         }
     }
@@ -443,22 +475,24 @@ impl Appearance {
     /// (taken at the middle of each gradient's vector). Unplaced ones are fixed to their fit first;
     /// other gradients stay as they are.
     pub fn warp_linear_gradients(&mut self, bounds: craft_geom::Rect, near: &dyn Fn(craft_geom::Point) -> craft_geom::Affine) {
+        let warp = |g: &mut vectorcraft_color::GradientPaint, bounds| {
+            if g.gradient.kind == vectorcraft_color::GradientKind::Linear {
+                g.pin(bounds);
+                if let Some(geom) = g.geom {
+                    g.transform(near(geom.start.midpoint(geom.end)));
+                }
+            }
+        };
         for i in &mut self.items {
-            let (g, b) = match i {
-                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => (g, bounds),
+            match i {
+                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => warp(g, bounds),
                 AppearanceItem::Stroke(s) => {
                     let b = s.paint_bounds(bounds);
-                    let Paint::Gradient(g) = &mut s.paint else { continue };
-                    (g, b)
+                    for g in s.drawing_gradients_mut() {
+                        warp(g, b);
+                    }
                 }
-                _ => continue,
-            };
-            if g.gradient.kind != vectorcraft_color::GradientKind::Linear {
-                continue;
-            }
-            g.pin(b);
-            if let Some(geom) = g.geom {
-                g.transform(near(geom.start.midpoint(geom.end)));
+                _ => {}
             }
         }
     }
@@ -467,7 +501,7 @@ impl Appearance {
     /// vector).
     /// Freeform points each follow the warp at their own position.
     pub fn warp_gradients(&mut self, near: &dyn Fn(craft_geom::Point) -> craft_geom::Affine) {
-        for g in self.gradients_mut() {
+        for g in self.drawing_gradients_mut() {
             let freeform = g.freeform.take();
             if let Some(geom) = g.geom {
                 let c = if g.gradient.kind.is_centered() { geom.start } else { geom.start.midpoint(geom.end) };
@@ -581,7 +615,7 @@ impl Appearance {
 
 /// The most fills, strokes or effects a stack may have to be matched against another's
 /// ([`align`]); a larger stack shares nothing with the others.
-const MAX_ALIGNED: usize = 1024;
+pub const MAX_ALIGNED: usize = 1024;
 
 /// Where each entry of `first` is in `other`: the entries equal in both (`same`), matched in their
 /// stacking order (a longest common subsequence, so the matches never cross), by index into

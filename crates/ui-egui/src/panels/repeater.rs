@@ -19,6 +19,7 @@ use craft::ui::runtime::env::LengthUnits;
 use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
 
 use super::attributes::side_name;
 use super::selection_len;
@@ -83,7 +84,8 @@ fn number(ui: &mut Ui, name: &str, value: f64, unit: &'static str, range: std::o
 }
 
 fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
-    let mut edit = |key: &str, value: Value| edits.push(json!({ "pathOptions": { key: value } }));
+    // One undo step per patch, which can set several options together.
+    let mut edit = |fields: Value| edits.push(json!({ "pathOptions": fields }));
     let value = |key: &str| options[key].as_f64().unwrap_or(0.0);
     let mode = options["mode"].as_str().unwrap_or("distance");
     let placement = [
@@ -96,7 +98,7 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
         row(ui, tl!("Mode:"), |ui, name| {
             let pick = Select::new(name.to_owned(), Bind::given(mode.to_owned()), &placement).show(ui);
             if let Some(selected) = pick.events.committed() {
-                edit("mode", json!(selected));
+                edit(json!({ "mode": selected }));
             }
         });
     }
@@ -112,39 +114,48 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
         row(ui, tl!("Shape:"), |ui, name| {
             let pick = Select::new(name.to_owned(), Bind::given(shape.to_owned()), &presets).show(ui);
             if let Some(selected) = pick.events.committed() {
-                edit("shape", json!(selected));
+                edit(json!({ "shape": selected }));
             }
         });
     }
     let along = layout == "alongPath";
+    // ZigZag and Waves read Gap as the fixed segment gap only while Fixed Segments is 0 (automatic).
+    let min_gap = if wave && value("fixedSegments") == 0.0 && options["fixedSegmentGap"] == true { MIN_FIXED_SEGMENT_GAP } else { 0.0 };
     let distance_fields = [
         ("shift", tl!("Shift:"), mode == "distance" && !sunflower, -1e6..=1e6),
         ("spacing", tl!("Spacing:"), (mode == "distance" || sunflower) && value("fixedCount") == 0.0, 0.001..=1e6),
-        ("gap", tl!("Gap:"), !along && !radial, if options["fixedSegmentGap"] == true { 0.001..=1e6 } else { 0.0..=1e6 }),
+        ("gap", tl!("Gap:"), !along && !radial, min_gap..=1e6),
         ("amplitude", tl!("Amplitude:"), wave, 0.0..=1e6),
     ];
+    // A Gap typed in the same pass as a Fixed Segment Gap click is committed first.
+    let mut typed_gap = None;
     for (key, heading, show, range) in distance_fields {
         if show {
             row(ui, heading, |ui, name| {
                 let out = NumberField::length(name.to_owned(), Bind::given(Some(value(key))), lengths).range(range.clone()).show(ui);
                 if let Some(v) = out.events.committed().copied().flatten() {
-                    edit(key, json!(v));
+                    if key == "gap" {
+                        typed_gap = Some(v);
+                    }
+                    edit(json!({ key: v }));
                 }
             });
         }
     }
     row(ui, tl!("Copy Scale:"), |ui, name| {
         if let Some(v) = number(ui, name, value("scaling"), "%", 0.0..=1000.0) {
-            edit("scaling", json!(v));
+            edit(json!({ "scaling": v }));
         }
     });
     if wave {
         row(ui, tl!("Frequency:"), |ui, name| {
             if let Some(v) = number(ui, name, value("frequency"), "", 0.1..=256.0) {
-                edit("frequency", json!(v));
+                edit(json!({ "frequency": v }));
             }
         });
     }
+    // A Fixed Segments count typed in the same pass as a Fixed Segment Gap click is committed first.
+    let mut typed_segments = None;
     for (key, heading, show, max) in [
         ("fixedCount", tl!("Fixed Count (0 = Auto):"), mode == "distance" || sunflower, 10_000.0),
         ("fixedStripes", tl!("Fixed Stripes (0 = Auto):"), layout == "offsetPath", 1024.0),
@@ -153,7 +164,17 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
         if show {
             row(ui, heading, |ui, name| {
                 if let Some(v) = number(ui, name, value(key), "", 0.0..=max) {
-                    edit(key, json!(v.round() as u32));
+                    let count = v.round() as u32;
+                    if key == "fixedSegments" {
+                        typed_segments = Some(count);
+                    }
+                    // Going back to automatic segments makes a fixed segment gap read Gap again, so
+                    // a gap below the minimum is raised in the same edit.
+                    let raise = key == "fixedSegments"
+                        && count == 0
+                        && options["fixedSegmentGap"] == true
+                        && typed_gap.unwrap_or_else(|| value("gap")) < MIN_FIXED_SEGMENT_GAP;
+                    edit(if raise { json!({ key: count, "gap": MIN_FIXED_SEGMENT_GAP }) } else { json!({ key: count }) });
                 }
             });
         }
@@ -166,8 +187,17 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     ] {
         if show {
             let check = Checkbox::new(Bind::given(options[key] == true)).label(heading).id_salt(key).show(ui);
-            if let Some(on) = check.events.committed() {
-                edit(key, json!(on));
+            if let Some(&on) = check.events.committed() {
+                // In ZigZag and Waves with automatic segments a fixed segment gap needs a positive
+                // path gap, so turning it on raises a zero gap with it. Radial layouts read the
+                // radial gap and keep the path gap.
+                let current = typed_gap.unwrap_or_else(|| value("gap"));
+                let automatic = typed_segments.map_or(value("fixedSegments") == 0.0, |count| count == 0);
+                let gap = (key == "fixedSegmentGap" && wave && automatic && on && current < MIN_FIXED_SEGMENT_GAP).then_some(MIN_FIXED_SEGMENT_GAP);
+                edit(match gap {
+                    Some(gap) => json!({ key: on, "gap": gap }),
+                    None => json!({ key: on }),
+                });
             }
         }
     }
@@ -338,7 +368,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         ];
         row(ui, tl!("Geometry:"), |ui, name| {
             let pick = Select::new(name.to_owned(), Bind::given(layout.to_owned()), &layouts).show(ui);
-            edits.extend(pick.events.committed().map(|v| json!({ "geometry": v })));
+            edits.extend(pick.events.committed().map(|v| {
+                // ZigZag and Waves with automatic segments read the path gap as the fixed segment
+                // gap, so switching to them raises a gap below the minimum in the same edit.
+                let path = &r["pathOptions"];
+                let automatic = path["fixedSegments"].as_u64().unwrap_or(0) == 0;
+                let low = automatic && path["fixedSegmentGap"] == true && path["gap"].as_f64().is_none_or(|gap| gap < MIN_FIXED_SEGMENT_GAP);
+                if low && matches!(v.as_str(), "zigZag" | "waves") {
+                    json!({ "geometry": v, "pathOptions": { "gap": MIN_FIXED_SEGMENT_GAP } })
+                } else {
+                    json!({ "geometry": v })
+                }
+            }));
         });
         if layout == "grid" {
             let (w, h) = (num("extentW"), num("extentH"));
@@ -441,7 +482,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::transform::set_pref(app, "constrainProportions", on);
     }
     if let Some(id) = run {
-        command(app, id, json!({}));
+        command(app, id, json!({"ids": [r["id"]]}));
     }
 }
 
@@ -602,6 +643,65 @@ mod tests {
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(option(&panel, "geometry"), json!("offsetPath"));
         assert_eq!(option(&panel, "pathOptions")["rotateByPath"], json!(false));
+    }
+
+    #[test]
+    fn fixed_segment_gap_raises_a_zero_gap_in_the_same_undo_step() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "waves", "pathOptions": {"gap": 0}})).unwrap();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.frame();
+        panel.click("Fixed Segment Gap");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(MIN_FIXED_SEGMENT_GAP)));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(false), json!(0.0)));
+
+        // A positive gap stays as it is.
+        panel.app().run("object.repeater.options", json!({"pathOptions": {"gap": 7}})).unwrap();
+        panel.frame();
+        panel.click("Fixed Segment Gap");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(7.0)));
+    }
+
+    #[test]
+    fn automatic_segments_raise_a_zero_fixed_segment_gap() {
+        let mut panel = panel();
+        let fixed = json!({"geometry": "waves", "pathOptions": {"fixedSegments": 4, "fixedSegmentGap": true, "gap": 0}});
+        panel.app().run("object.repeater.options", fixed).unwrap();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.frame();
+        panel.type_into("Fixed Segments (0 = Auto)", "0");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegments"].clone(), path["gap"].clone()), (json!(0), json!(MIN_FIXED_SEGMENT_GAP)));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+    }
+
+    #[test]
+    fn a_radial_fixed_segment_gap_keeps_a_zero_path_gap() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "concentric", "pathOptions": {"gap": 0}})).unwrap();
+        panel.frame();
+        panel.click("Fixed Segment Gap");
+        let path = option(&panel, "pathOptions");
+        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(0.0)));
+    }
+
+    #[test]
+    fn switching_to_waves_raises_a_zero_gap_left_by_a_radial_fixed_gap() {
+        let mut panel = panel();
+        let radial = json!({"geometry": "concentric", "pathOptions": {"gap": 0, "fixedSegmentGap": true}});
+        panel.app().run("object.repeater.options", radial).unwrap();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.frame();
+        panel.click("Geometry");
+        panel.click("Waves");
+        assert_eq!(option(&panel, "geometry"), json!("waves"));
+        assert_eq!(option(&panel, "pathOptions")["gap"], json!(MIN_FIXED_SEGMENT_GAP));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
     }
 
     #[test]

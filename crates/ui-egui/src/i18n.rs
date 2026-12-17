@@ -122,7 +122,7 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 /// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
 /// whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
-    configured_face_scripts(true, vectorcraft_text::CRAFT_FONTS, served_faces())
+    configured_face_scripts(true, &vectorcraft_text::CRAFT_FONTS, served_faces())
 }
 
 /// Catalog membership uses the declared faces, so a failure before the first lookup cannot
@@ -223,7 +223,7 @@ fn drawable_now() -> impl Fn(Lang) -> bool {
 /// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
-    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), vectorcraft_text::CRAFT_FONTS, served_faces())))
+    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), &vectorcraft_text::CRAFT_FONTS, served_faces())))
 }
 
 fn build_catalogs(web: bool, embedded: &[craft::ui::fonts::EmbeddedFace], served: &[craft::ui::fonts::ServedFace]) -> I18n {
@@ -521,14 +521,83 @@ pub fn numbered_label(lang: Lang, s: &str) -> Cow<'_, str> {
 /// `[x, y] (two numbers)`, or when it fits a template that starts with `[` and an index of digits,
 /// such as an effect's refusal ``[0] `id`: {why}``.
 pub fn message(lang: Lang, s: &str) -> String {
+    message_in(i18n(), lang, s)
+}
+
+fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
+    if let Some(shown) = script_file_message(lang, s) {
+        return shown;
+    }
+    // This is also a UI label. Look it up for display without making the label a nested message template.
+    if s == "No document" {
+        return i18n().message_exact(lang, s).unwrap_or_else(|| tr(lang, s).to_string());
+    }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
-    i18n().message_with(lang, s, &|m, key, value| match key {
+    catalog.message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
+        "_1" if matches!(
+            m.english,
+            "Saved to User Defined: {_1}"
+                | "{_1}: not saved, so not closed"
+                | "the preset {_1} is not a grid of that type"
+                | "Imported {what}: {_1}"
+                | "Saving {_1}"
+                | "Saving recovery data for {_1}"
+                | "Exporting {_1}"
+                | "Placing {_1}"
+                | "Packaging {_1}"
+                | "Installed plug-in {_1}"
+                | "the font {_1} is not available"
+                | "The printer {_1} is no longer installed: the script's print jobs were not sent"
+                | "the dialog has no control named {_1}"
+                | "the palette has no control named {_1}"
+        ) =>
+        {
+            Some(value.to_string())
+        }
         "_1" | "_2" => liquify_skip_values(lang, s, m.captures).map(|(tool, kinds)| if key == "_1" { tool } else { kinds }),
-        "ident" => Some(value.to_string()),
+        "path" | "what"
+            if m.english.starts_with("Exported {path}") || m.english.starts_with("Exported {what}") || m.english == "Downloaded {what}" =>
+        {
+            // An export reports either a file path or the number of files written.
+            (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
+        }
+        "e" | "error" | "why" => script_file_message(lang, value),
+        "file" | "folder" | "fonts" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
+        "from" if m.english == "no preset named {from}" => Some(value.to_string()),
+        "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
+        "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),
+        "value" if m.english == "script file is not UTF-8 text: {value}" => Some(value.to_string()),
+        "to" if value != "the default printer"
+            && matches!(m.english, "Sent “{title}” to {to}" | "Sent “{title}” to {to}. The spooler replied: {note}") =>
+        {
+            Some(value.to_string())
+        }
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// File access errors from scripts put the app's reason before the literal path.
+fn script_file_message(lang: Lang, text: &str) -> Option<String> {
+    let (reason, path) = text.split_once(": ")?;
+    if !["Script file ", "Script folder ", "Script document "].iter().any(|prefix| reason.starts_with(prefix)) {
+        return None;
+    }
+    // Keep the existing interpretation in catalogs that already distinguish this older diagnostic.
+    if reason == "Script file access denied"
+        && path.ends_with(" isn't valid text")
+        && i18n().get(lang, "@msg", "Script file access denied: {_1} isn't valid text").is_some()
+    {
+        return None;
+    }
+    for key in ["path", "_1"] {
+        let placeholder = format!("{{{key}}}");
+        if let Some(template) = i18n().get(lang, "@msg", &format!("{reason}: {placeholder}")) {
+            return Some(template.replace(&placeholder, path));
+        }
+    }
+    i18n().message_exact(lang, reason).map(|shown| format!("{shown}: {path}"))
 }
 
 /// The kinds the warning about an SVG's variables that aren't text were left out (the engine's
@@ -639,26 +708,48 @@ fn liquify_skip_values(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<(St
     Some((catalog.get(lang, "liquify-tool", tool).unwrap_or(tool).to_string(), list))
 }
 
-/// The last answer of [`msg`] or [`msg_keeping`] for `key` in the current language: the status bar
-/// asks for the same message every frame. The memo holds every input the answer reads.
-fn remembered(key: &str, make: impl FnOnce(Lang) -> String) -> String {
-    static LAST: Mutex<Option<(Lang, String, String)>> = Mutex::new(None);
+type LastMessage = Mutex<Option<(Lang, Vec<String>, String)>>;
+
+/// The last answer for `key` in the current language. The status bar asks for the same message every frame.
+fn remembered_in(cache: &LastMessage, key: &[impl AsRef<str>], make: impl FnOnce(Lang) -> String) -> String {
     let lang = current();
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((l, k, out)) = last.as_ref()
         && *l == lang
-        && k == key
+        && k.iter().map(String::as_str).eq(key.iter().map(AsRef::as_ref))
     {
         return out.clone();
     }
     let out = make(lang);
-    *last = Some((lang, key.to_string(), out.clone()));
+    *last = Some((lang, key.iter().map(|part| part.as_ref().to_owned()).collect(), out.clone()));
     out
+}
+
+fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, key, make)
 }
 
 /// [`message`] in the current language, remembering the last answer.
 pub fn msg(s: &str) -> String {
-    remembered(s, |lang| message(lang, s))
+    remembered(&[s], |lang| message(lang, s))
+}
+
+/// Translate each command warning before joining them for display.
+pub(crate) fn msg_list(warnings: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, warnings, |lang| warnings.iter().map(|warning| message(lang, warning)).collect::<Vec<_>>().join("; "))
+}
+
+/// Translate a print receipt and each warning it shows before joining them for display.
+pub(crate) fn msg_print_parts(parts: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, parts, |lang| parts.iter().map(|part| message(lang, part)).collect::<Vec<_>>().join(" — "))
+}
+
+/// Translate an export status and its file-manager error with one status-bar cache entry.
+pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
+    remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))
 }
 
 /// The message `before`, `kept` and `after` make, with `before` and `after` translated as
@@ -666,13 +757,43 @@ pub fn msg(s: &str) -> String {
 /// when it reads like a message that has a translation. When the translation does not hold the
 /// place of `kept` exactly once, the message is shown in English.
 pub fn message_keeping(lang: Lang, before: &str, kept: &str, after: &str) -> String {
-    i18n().message_keeping(lang, before, kept, after)
+    const MARKER: char = '\u{FFFC}';
+    let english = || format!("{before}{kept}{after}");
+    if before.contains(MARKER) || after.contains(MARKER) {
+        return english();
+    }
+    let shown = message(lang, &format!("{before}{MARKER}{after}"));
+    match shown.split_once(MARKER) {
+        Some((head, tail)) if !tail.contains(MARKER) => format!("{head}{kept}{tail}"),
+        _ => english(),
+    }
 }
 
 /// [`message_keeping`] in the current language, remembering the last translation as [`msg`] does.
 pub fn msg_keeping(before: &str, kept: &str, after: &str) -> String {
     // U+FFFC cannot start a message, so the key never equals one [`msg`] remembers.
-    remembered(&format!("\u{FFFC}{before}\u{FFFC}{kept}\u{FFFC}{after}"), |lang| message_keeping(lang, before, kept, after))
+    remembered(&[before, kept, after], |lang| message_keeping(lang, before, kept, after))
+}
+
+/// Translate a thrown script error around its literal script name and error text.
+pub(crate) fn message_keeping_script_name(lang: Lang, name: &str, before: &str, kept: &str, after: &str) -> String {
+    const NAME: char = '\u{F0000}';
+    let Some(location) = before.strip_prefix(name).filter(|_| !name.is_empty()) else {
+        return message_keeping(lang, before, kept, after);
+    };
+    if before.contains(NAME) || kept.contains(NAME) || after.contains(NAME) {
+        return format!("{before}{kept}{after}");
+    }
+    let shown = message_keeping(lang, &format!("{NAME}{location}"), kept, after);
+    match shown.split_once(NAME) {
+        Some((head, tail)) if !tail.contains(NAME) => format!("{head}{name}{tail}"),
+        _ => format!("{before}{kept}{after}"),
+    }
+}
+
+/// A thrown script error in the current language, cached for redraws.
+pub(crate) fn msg_keeping_script_name(name: &str, before: &str, kept: &str, after: &str) -> String {
+    remembered(&[name, before, kept, after], |lang| message_keeping_script_name(lang, name, before, kept, after))
 }
 
 /// [`trn`] in the current language.
