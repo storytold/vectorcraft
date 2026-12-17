@@ -1226,7 +1226,7 @@ impl Renderer {
     /// premultiplied RGBA8 pixels in rows `w` wide lying in the document as `space` says, one band
     /// of [`image_bands`] at a time: the band's part of the image drawn on its own grid
     /// ([`Self::rasterize_image`]) and composed into the rows it decides
-    /// ([`effects::Rasterize::compose`]). Each band starts with the same work allowances, and a
+    /// ([`effects::Rasterize::compose_part`]). Each band starts with the same work allowances, and a
     /// completed image charges the frame the largest band charge of each kind. Repeated and discarded band work can spend
     /// one extra allowance in the frame. An incomplete mask, effect reduced on a grid cropped to the band,
     /// or denied charge discards the bands and restores the starting allowances for the
@@ -1256,6 +1256,8 @@ impl Renderer {
         let tile_counts = (crate::pattern::images_left_out(), crate::pattern::stills_in_draft());
         let marks = [f.editor_marks, f.blended_editor_marks].map(|mark| mark.map(|m| (m, m.get())));
         let mut lobe_fallback = false;
+        let cell = r.cell(space.line);
+        let whole = (rect, (rect.width() / cell).round() as usize, (rect.height() / cell).round() as usize);
         self.rasterize_band = Some(Drawing);
         for (rows, part) in bands {
             if vectorcraft_doc::cancel::is_cancelled() {
@@ -1291,8 +1293,10 @@ impl Renderer {
                 self.rasterize_band = Some(Rejected);
                 break;
             };
-            let space = effects::PixelSpace { to_doc: space.to_doc * Affine::translate((0.0, rows.start as f64)), ..*space };
-            r.compose(out, w, rows.len(), &space, &pixels, cols, n, *part);
+            // Each band finds its image pixels in whole-image coordinates, so a point on a grid line
+            // reads the pixel the whole image gives it.
+            let at = (((part.x0 - rect.x0) / cell).round() as usize, ((part.y0 - rect.y0) / cell).round() as usize);
+            r.compose_part(out, w, rows.len(), rows.start, space, &pixels, (cols, n), at, whole);
         }
         let rejection = self.rasterize_band.take().filter(|status| matches!(status, Rejected | WorkDenied));
         let charged = if rejection.is_some() { (0, 0) } else { largest_charge };

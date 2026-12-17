@@ -15027,6 +15027,8 @@ Repeated and discarded band work, including the extra ink pass for a transparent
 one extra allowance of each kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
 Exports, print jobs, Flatten Transparency, Expand Appearance, and Object › Rasterize report a warning when the band
 planner hits a limit, an opacity mask is incomplete, or a work allowance forces the image to use the surrounding drawing's resolution.
+An SVG export or a print job reports it only for art over the artboards or areas it writes or prints, leaving out
+symbols and patterns that nothing else in the document names.
 A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
 The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
 Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color

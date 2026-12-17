@@ -32,6 +32,10 @@ thread_local! {
 
     /// How many path effects' painted bounds are measured again in the drawing stage.
     static SHAPE_BOUNDS_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// A token cancelled when the next silhouette starts to draw ([`note_silhouette`]).
+    pub(super) static CANCEL_AT_SILHOUETTE: std::cell::RefCell<Option<vectorcraft_doc::cancel::CancelToken>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`SILHOUETTES`] of this thread.
@@ -61,10 +65,13 @@ fn keeps_painted_bounds(n: &Node) -> bool {
         && !effects::has_solid(n)
 }
 
-/// Adds one to [`SILHOUETTES`].
+/// Adds one to [`SILHOUETTES`], and cancels [`CANCEL_AT_SILHOUETTE`]'s token.
 #[cfg(test)]
 fn note_silhouette() {
     SILHOUETTES.set(SILHOUETTES.get().saturating_add(1));
+    if let Some(token) = CANCEL_AT_SILHOUETTE.take() {
+        token.cancel();
+    }
 }
 
 impl Renderer {
@@ -292,7 +299,12 @@ impl Renderer {
                     stamp,
                 };
                 let band_work_fallback = band_work_fallbacks() != work_fallbacks;
-                if !showed_still && !band_work_fallback && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing)) {
+                // A cancelled export drew part of the silhouette: it is not kept for later frames.
+                if !vectorcraft_doc::cancel::is_cancelled()
+                    && !showed_still
+                    && !band_work_fallback
+                    && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
+                {
                     self.shadows.insert(key, entry);
                     self.trim_fx_rasters(FX_RASTER_BUDGET);
                 }

@@ -271,16 +271,13 @@ fn encode_flattening(
     }
     if band.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
-        let written_band = if regions.is_empty() {
-            band
-        } else {
-            // Raster preparation uses sources whose image padding reaches the artboard and keeps
-            // the opacity masks and other inputs that contribute to the baked pixels.
-            let (_, _, written_band) = without_lobe_fallback(|| {
-                let artwork = super::export::raster_art_over_any(doc, regions);
-                prepare(&artwork)
-            });
-            written_band
+        // Raster preparation uses sources whose image padding reaches the artboard and keeps
+        // the opacity masks and other inputs that contribute to the baked pixels. The SVG writes
+        // only the symbols and patterns that art uses.
+        let artwork = super::export::raster_art_over_any(doc, regions);
+        let written_band = match super::export::without_unused_resources(&artwork) {
+            None if regions.is_empty() => band,
+            used => without_lobe_fallback(|| prepare(used.as_ref().unwrap_or(&*artwork))).2,
         };
         enc.warnings.extend(written_band.map(str::to_owned));
     }

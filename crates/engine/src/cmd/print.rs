@@ -681,6 +681,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     // Raster effects print as images at the document's raster effects resolution.
     let flat = super::rasterfx::flatten_raster_effects(warning_art);
+    let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let doc = flat.as_ref().unwrap_or(warning_art);
     // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
     let tile_images =
@@ -700,7 +701,8 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": laid_out.pages, "format": "pdf" }));
         }
-        let (mut warnings, typed) = art_warnings(warning_art, which, &areas(&laid_out), bitmap);
+        let printed_areas = areas(&laid_out);
+        let (mut warnings, typed) = art_warnings(warning_art, which, &printed_areas, bitmap);
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
         if spooler_copies {
             // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
@@ -710,7 +712,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             .map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options.
         warnings.extend(r.warnings);
-        warnings.extend(super::rasterfx::rasterize_band_warning(band_fallbacks).map(str::to_owned));
+        warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
         warnings.extend(bitmap_notes);
@@ -780,7 +782,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
-    warnings.extend(super::rasterfx::rasterize_band_warning(band_fallbacks).map(str::to_owned));
+    warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
     for w in plan.warnings.iter().chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -795,6 +797,15 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     warnings.extend(setting_notes);
     vectorcraft_doc::cancel::check()?;
     write_or_return(path, &out.bytes, json!({ "pages": plan.order.len(), "format": "postscript", "warnings": warnings }))
+}
+
+/// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`
+/// came from preparing the raster effects of all of `art`, and count only when the art over the
+/// printed `areas` reports one too. Later fallbacks came from drawing what prints.
+fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64) -> Option<String> {
+    let printed =
+        vectorcraft_render::rasterize_band_fallbacks() != flattened || flattened != before && super::fileio::rasterize_band_fallback_over(art, areas);
+    super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
 }
 
 /// A fallback during preparation reaches the reply even if writing reports none, and is only listed once.

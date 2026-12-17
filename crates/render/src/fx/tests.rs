@@ -366,13 +366,50 @@ fn a_rasterize_image_composed_in_bands_matches_the_whole_image() {
             let (n, m) = ((part.width() / cell).round() as usize, (part.height() / cell).round() as usize);
             assert!((n * m) as f64 <= budget, "{name}: {n} × {m}");
             let pixels: Vec<u8> = (r0..r0 + m).flat_map(|y| image[(y * cols + c0) * 4..(y * cols + c0 + n) * 4].to_vec()).collect();
-            let space = PixelSpace { to_doc: to_doc * Affine::translate((0.0, band.start as f64)), ..space };
-            r.compose(&mut banded[band.start * w * 4..band.end * w * 4], w, band.len(), &space, &pixels, n, m, *part);
+            let out = &mut banded[band.start * w * 4..band.end * w * 4];
+            r.compose_part(out, w, band.len(), band.start, &space, &pixels, (n, m), (c0, r0), (rect, cols, rows));
         }
-        let differs = whole.iter().zip(&banded).filter(|(a, b)| a.abs_diff(**b) > 1).count();
-        assert_eq!(differs, 0, "{name}");
+        assert!(whole == banded, "{name}: the bands give the whole image's pixels");
         assert!(whole.iter().any(|v| *v > 0), "{name}: the raster shows the image");
     }
+    // Points that fall on the image's grid lines read the pixel the whole image gives them in
+    // every band: a 12-column image of 0.03-point pixels with alternating colors, under turns
+    // that put many points on or next to the lines. Raster pixels 0.04 points wide, turned by
+    // almost nothing, put a point on a line every three pixels.
+    let thin = Rasterize { ppi: Some(2400.0), ..r };
+    let grid = Rect::new(0.0, 0.0, 12.0 * 0.03, 40.0 * 0.03);
+    let stripes: Vec<u8> =
+        (0..12 * 40).flat_map(|i: usize| if (i % 12 + i / 12).is_multiple_of(2) { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+    let turns = (0..48).map(|turn| {
+        let t = turn as f64;
+        (Affine::translate((0.05, 0.01 * t)) * Affine::rotate(0.013 * t) * Affine::scale(0.0119), 0.0119)
+    });
+    let near = (0..96).map(|turn| {
+        let shift = (0.03 * (turn % 4) as f64, 0.03 * (turn / 4 % 3) as f64);
+        (Affine::translate(shift) * Affine::rotate(1e-12 * (turn / 12 + 1) as f64) * Affine::scale(0.04), 0.04)
+    });
+    let (mut mismatched, mut banded_turns) = (vec![], 0);
+    for (turn, (to_doc, px)) in turns.chain(near).enumerate() {
+        let (w, h) = (40, 120);
+        let space = PixelSpace { to_doc, px, center: Point::ORIGIN, size: Vec2::ZERO, channels: Channels::Rgb, line: 0.03, extent: 0.0 };
+        let mut whole = vec![0u8; w * h * 4];
+        thin.compose(&mut whole, w, h, &space, &stripes, 12, 40, grid);
+        let Some(bands) = image_bands(grid, 0.03, to_doc, (w, h), 60.0) else { continue };
+        banded_turns += usize::from(bands.len() > 2);
+        let mut banded = vec![0u8; w * h * 4];
+        for (band, part) in &bands {
+            let (c0, r0) = (((part.x0 - grid.x0) / 0.03).round() as usize, ((part.y0 - grid.y0) / 0.03).round() as usize);
+            let (n, m) = ((part.width() / 0.03).round() as usize, (part.height() / 0.03).round() as usize);
+            let pixels: Vec<u8> = (r0..r0 + m).flat_map(|y| stripes[(y * 12 + c0) * 4..(y * 12 + c0 + n) * 4].to_vec()).collect();
+            let out = &mut banded[band.start * w * 4..band.end * w * 4];
+            thin.compose_part(out, w, band.len(), band.start, &space, &pixels, (n, m), (c0, r0), (grid, 12, 40));
+        }
+        if whole != banded {
+            mismatched.push(turn);
+        }
+    }
+    assert!(banded_turns >= 12, "{banded_turns} turns draw in bands");
+    assert_eq!(mismatched, Vec::<usize>::new(), "turns whose bands differ from the whole image");
     // A turned raster samples the image pixels it covers the same number of times whatever
     // rounding the rect of a band's part carries: 2 × 2 points in a raster pixel two image pixels
     // wide here.
@@ -874,6 +911,26 @@ fn shadow_rasters_keep_their_node_and_a_byte_budget() {
     assert_eq!(bytes(&r), latest);
     assert!(r.shadows.values().all(|e| e.stamp == newest));
     assert!(r.render(&d, 400, 400, Affine::scale(2.0), &opts).pixels == first.pixels, "made again alike");
+}
+
+/// A render cancelled while a drop shadow's silhouette draws keeps no shadow raster, so a later
+/// render of the same object makes its shadow again.
+#[test]
+fn a_shadow_from_a_cancelled_render_is_not_kept() {
+    use super::renderer::CANCEL_AT_SILHOUETTE;
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let d =
+        doc_with(Rect::new(20.0, 20.0, 60.0, 60.0), Color::BLACK, vec![("stylize.dropShadow", json!({"x": 4, "y": 4, "blur": 3, "opacity": 80}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut r = Renderer::new();
+    let token = CancelToken::new();
+    CANCEL_AT_SILHOUETTE.set(Some(token.clone()));
+    let _ = scope(&token, None, || r.render(&d, 200, 200, Affine::scale(2.0), &opts));
+    assert!(token.is_cancelled(), "the silhouette started to draw");
+    assert!(r.shadows.is_empty(), "the cancelled render keeps no shadow");
+    let later = r.render(&d, 200, 200, Affine::scale(2.0), &opts);
+    assert_eq!(r.shadows.len(), 1, "the later render makes the shadow");
+    assert!(later.pixels == Renderer::new().render(&d, 200, 200, Affine::scale(2.0), &opts).pixels, "the later render draws the whole shadow");
 }
 
 /// An Outer Glow whose whole reach is over the budget is made coarser over that whole reach and

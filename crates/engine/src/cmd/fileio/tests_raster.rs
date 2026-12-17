@@ -574,6 +574,62 @@ fn svg_export_reports_a_rasterize_band_fallback_only_on_its_artboard() {
     }
 }
 
+/// Print reports a Rasterize band fallback only when an artboard it prints holds the image, in a
+/// PDF and in PostScript.
+#[test]
+fn print_reports_a_rasterize_band_fallback_only_for_the_artboards_it_prints() {
+    let mut s = session(1100.0, 80.0, 2);
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": second.x0 + 30.0, "y": second.y0 + 30.0, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    for format in ["pdf", "postscript"] {
+        for (range, expected) in [("1", 0), ("2", 1)] {
+            let p = json!({"format": format, "settings": {"artboards": "range", "range": range}});
+            let out = s.execute("file.print", &p).unwrap();
+            let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
+            let fallbacks =
+                warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))).count();
+            assert_eq!(fallbacks, expected, "{format}, artboard {range}: {warnings:?}");
+        }
+    }
+}
+
+/// SVG export reports no Rasterize band fallback for a symbol that no art uses: the SVG writes
+/// only the symbols its art places or its type shows as inline graphics.
+#[test]
+fn svg_export_reports_no_rasterize_band_fallback_in_an_unused_symbol() {
+    let mut s = session(1100.0, 80.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 400})).unwrap();
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
+    let fallbacks = |s: &mut Session, p: Value| {
+        let out = s.execute("document.export", &p).unwrap();
+        let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
+        warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))).count()
+    };
+    let (board, whole) = (json!({"format": "svg", "artboard": 0}), json!({"format": "svg"}));
+    assert_eq!(fallbacks(&mut s, board.clone()), 1, "the art on the artboard");
+    // The same art as the art of a symbol that nothing places.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = doc.remove(vectorcraft_doc::NodeId(group)).unwrap();
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Wide".into(), art, dynamic: false });
+    assert_eq!(fallbacks(&mut s, board.clone()), 0, "the artboard's SVG writes no instance");
+    assert_eq!(fallbacks(&mut s, whole), 0, "the document's SVG writes no instance");
+    // Type on the artboard that shows the symbol as an inline graphic draws it.
+    let text = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "x", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.insertInline", &json!({"id": text, "at": 0, "symbol": "Wide"})).unwrap();
+    assert_eq!(fallbacks(&mut s, board), 1, "the symbol shown inline");
+}
+
 /// SVG export reports a Rasterize band fallback when the image's raster-effects padding reaches
 /// the artboard from art outside it.
 #[test]

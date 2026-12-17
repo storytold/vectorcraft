@@ -237,6 +237,51 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
     Cow::Owned(art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop))
 }
 
+/// `doc` without the symbols and patterns whose names nothing else in it holds: not its artwork,
+/// its other definitions and settings, or a symbol or pattern it keeps. A name counts wherever it
+/// appears as a whole string in the document's saved form, so instances, inline graphics, symbol
+/// overrides, graphic styles and brushes all keep what they name. `None` when it keeps every one,
+/// or when the document can't be written out to look.
+pub(super) fn without_unused_resources(doc: &Document) -> Option<Document> {
+    let quoted = |name: &str| serde_json::to_string(name).unwrap_or_default();
+    let mut rest = doc.clone();
+    let mut symbols: Vec<_> = std::mem::take(&mut rest.symbols);
+    let mut patterns: Vec<_> = std::mem::take(&mut rest.patterns);
+    let mut text = serde_json::to_string(&rest).ok()?;
+    let mut kept = HashSet::new();
+    // Each round looks for the names left in what the previous round kept.
+    loop {
+        let (named_symbols, other_symbols): (Vec<_>, Vec<_>) = symbols.into_iter().partition(|s| text.contains(&quoted(&s.name)));
+        let (named_patterns, other_patterns): (Vec<_>, Vec<_>) = patterns.into_iter().partition(|p| text.contains(&quoted(&p.name)));
+        (symbols, patterns) = (other_symbols, other_patterns);
+        if named_symbols.is_empty() && named_patterns.is_empty() {
+            break;
+        }
+        text = serde_json::to_string(&(&named_symbols, &named_patterns)).ok()?;
+        kept.extend(named_symbols.iter().map(|s| (true, s.name.clone())).chain(named_patterns.iter().map(|p| (false, p.name.clone()))));
+    }
+    if symbols.is_empty() && patterns.is_empty() {
+        return None;
+    }
+    rest.symbols = doc.symbols.iter().filter(|s| kept.contains(&(true, s.name.clone()))).cloned().collect();
+    rest.patterns = doc.patterns.iter().filter(|p| kept.contains(&(false, p.name.clone()))).cloned().collect();
+    Some(rest)
+}
+
+/// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
+/// the symbols and patterns that artwork uses, draws a Rasterize image at the resolution of the
+/// drawing around it. An empty region list checks the whole document.
+pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom::Rect]) -> bool {
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork);
+    let artwork = used.as_ref().unwrap_or(&*artwork);
+    vectorcraft_render::without_rasterize_band_fallbacks(|| {
+        let before = vectorcraft_render::rasterize_band_fallbacks();
+        let _ = without_lobe_fallback(|| crate::cmd::rasterfx::flatten_raster_effects(artwork));
+        vectorcraft_render::rasterize_band_fallbacks() != before
+    })
+}
+
 /// The source for a cropped export's preparation. When trimming can report a fallback, avoid
 /// preparing objects outside its output regions. An empty region list means the whole document.
 pub(super) fn trim_export_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
