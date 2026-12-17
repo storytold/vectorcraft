@@ -1054,17 +1054,24 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         if kind.is_some() && effect.is_some_and(|e| !effects::is_three_d(&e.id)) {
             return Err(bad(C, format!("object {} needs a 3D effect at index {index}", id.0)));
         }
-        // Validate a Vector Halftone's resulting screen mode and ink visibility.
+        // Validate a Vector Halftone's resulting screen mode and ink visibility. A stored CMYK
+        // effect with every ink hidden draws all four, so the inks the edit leaves out are shown.
         if let Some(e) = effect
             && e.id == vectorcraft_render::effects::addons::halftone::HALFTONE
             && let (Value::Object(cur), Value::Object(new)) = (&e.params, &params)
         {
             use vectorcraft_render::effects::addons::halftone::{INKS, ink_keys};
+            let shows_all = halftone_hides_every_cmyk_ink(&e.params);
             let screens: serde_json::Map<String, Value> = INKS
                 .iter()
                 .map(|(ink, ..)| ink_keys(ink).1)
-                .chain(std::iter::once("mode".to_owned()))
-                .filter_map(|key| new.get(&key).or_else(|| cur.get(&key)).map(|v| (key, v.clone())))
+                .map(|key| {
+                    let shown = (shows_all && !new.contains_key(&key)).then_some(Value::Bool(true));
+                    let value = shown.or_else(|| new.get(&key).or_else(|| cur.get(&key)).cloned());
+                    (key, value)
+                })
+                .chain(std::iter::once(("mode".to_owned(), new.get("mode").or_else(|| cur.get("mode")).cloned())))
+                .filter_map(|(key, value)| Some((key, value?)))
                 .collect();
             super::params::check_effect_halftone_inks(C, &e.id, &Value::Object(screens))?;
         }
@@ -1119,6 +1126,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
                 e.params = effects::three_d_params_as(&e.id, &e.params, to);
                 e.id = to.to_string();
             }
+            let shows_all = e.id == vectorcraft_render::effects::addons::halftone::HALFTONE && halftone_hides_every_cmyk_ink(&e.params);
             if let (Value::Object(new), cur) = (effects::upgrade_params(&e.id, &params), &mut e.params) {
                 if !cur.is_object() {
                     *cur = effects::merged_params(&e.id, &Value::Null);
@@ -1127,6 +1135,13 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
                 // their current form first, so the new values replace them and the rest is kept.
                 *cur = effects::upgrade_params(&e.id, cur);
                 if let Value::Object(m) = cur {
+                    // A stored CMYK halftone with every ink hidden draws all four: the inks the edit
+                    // leaves out are stored as shown, so the edit draws what the dialog showed.
+                    if shows_all {
+                        for (ink, ..) in vectorcraft_render::effects::addons::halftone::INKS {
+                            m.insert(vectorcraft_render::effects::addons::halftone::ink_keys(ink).1, json!(true));
+                        }
+                    }
                     m.extend(new);
                 }
             }
@@ -1156,6 +1171,15 @@ fn three_d_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
     given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
 }
 
+/// Whether stored Vector Halftone `params` have CMYK screens with every ink hidden, which the
+/// commands refuse and the effect draws with all four inks.
+fn halftone_hides_every_cmyk_ink(params: &Value) -> bool {
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, INKS, ink_keys};
+    let merged = effects::merged_params(HALFTONE, params);
+    merged.get("mode").and_then(Value::as_str).is_some_and(|mode| mode.eq_ignore_ascii_case("cmyk"))
+        && INKS.iter().all(|(ink, ..)| merged.get(ink_keys(ink).1).and_then(Value::as_bool) == Some(false))
+}
+
 /// Whether validated parameters leave a Vector Halftone unchanged, including values supplied by its
 /// defaults (an ink's angle and visibility among them).
 fn halftone_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
@@ -1163,6 +1187,11 @@ fn halftone_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
         return false;
     }
     let Some(given) = params.as_object() else { return true };
+    // Stored CMYK settings with every ink hidden draw all four inks, and an edit stores the inks it
+    // leaves out as shown, so a value equal to a stored hidden ink is still a change.
+    if !given.is_empty() && halftone_hides_every_cmyk_ink(&effect.params) {
+        return false;
+    }
     let current = effects::merged_params(&effect.id, &effect.params);
     given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
 }

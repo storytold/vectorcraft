@@ -74,7 +74,8 @@ const SCREENINGS: [(&str, &str); 3] = [("am", "AM"), ("hybrid", "Hybrid"), ("sca
 
 /// Spells a stored `style`, `screening` and `mode` as their pickers' ids, matched in any letter case as
 /// the effect reads them, so the pickers show them selected, the rows that depend on them show,
-/// and the choice ids stay the ones the dialog accepts.
+/// and the choice ids stay the ones the dialog accepts. A stored CMYK effect with every ink hidden
+/// draws all four inks, so its Show rows are all turned on.
 pub(crate) fn canonical_choices(values: &mut serde_json::Map<String, Value>) {
     let choices = [
         ("style", styles().into_iter().map(|(id, _)| id).collect::<Vec<_>>()),
@@ -85,6 +86,13 @@ pub(crate) fn canonical_choices(values: &mut serde_json::Map<String, Value>) {
         let Some(stored) = values.get(key).and_then(Value::as_str) else { continue };
         if let Some(id) = ids.into_iter().find(|id| id.eq_ignore_ascii_case(stored)) {
             values.insert(key.into(), json!(id));
+        }
+    }
+    let shows: Vec<String> = INKS.iter().map(|(ink, ..)| ink_keys(ink).1).collect();
+    let cmyk = values.get("mode").and_then(Value::as_str) == Some("cmyk");
+    if cmyk && shows.iter().all(|key| values.get(key).and_then(Value::as_bool) == Some(false)) {
+        for key in shows {
+            values.insert(key, json!(true));
         }
     }
 }
@@ -651,6 +659,20 @@ mod tests {
         let f = fields_of(&screen_params(true, &DialogFields::new()), &values);
         assert_eq!(f.text("mode"), Some("cmyk"));
         assert!(screen_params(true, &f).iter().any(|p| p.key == "cyanVisible" && p.visible(&f)));
+        // A stored CMYK effect with every ink hidden draws all four, so every Show row is on; with
+        // one ink shown, or with Mono screens, the stored values stay.
+        let shows = ["cyanVisible", "magentaVisible", "yellowVisible", "blackVisible"];
+        for (mode, shown, want) in [("CMYK", None, true), ("cmyk", Some("blackVisible"), false), ("mono", None, false)] {
+            let mut values = fields().as_object().unwrap().clone();
+            values.insert("mode".into(), json!(mode));
+            for key in shows {
+                values.insert(key.into(), json!(shown == Some(key)));
+            }
+            canonical_choices(&mut values);
+            for key in shows {
+                assert_eq!(values[key].as_bool(), Some(want || shown == Some(key)), "{key}, {mode}");
+            }
+        }
     }
 
     /// Hiding an ink in the open dialog previews without its dots, and OK keeps them as one undo

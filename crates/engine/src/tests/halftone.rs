@@ -495,6 +495,12 @@ fn halftone_inks_refuse_bad_values_and_all_four_hidden() {
     assert!(matches!(err, EngineError::BadParams { .. }), "{err}");
     assert_eq!(s.doc().unwrap().doc, applied, "the refused edit changed the effect");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "the refused edit recorded an undo step");
+    // An edit with an ink value of the wrong type is refused too.
+    for bad in [json!({"cyanAngle": "10"}), json!({"magentaVisible": 1})] {
+        let err = s.execute("effect.setParams", &json!({"index": 0, "params": bad})).unwrap_err();
+        assert!(matches!(err, EngineError::BadParams { .. }), "{bad}: {err}");
+        assert_eq!(s.doc().unwrap().doc, applied, "{bad} changed the effect");
+    }
     // Showing another ink in the same edit lets black be hidden.
     s.execute("effect.setParams", &json!({"index": 0, "params": {"blackVisible": false, "magentaVisible": true}})).unwrap();
     let inks = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().inks;
@@ -518,4 +524,25 @@ fn halftone_inks_refuse_bad_values_and_all_four_hidden() {
     assert!(err.to_string().contains("at least one of cyanVisible"), "{err}");
     assert_eq!(s.doc().unwrap().doc, before, "the refused mode change changed the effect");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "the refused mode change recorded an undo step");
+}
+
+/// A stored CMYK halftone with every ink hidden, which the commands refuse and the effect draws
+/// with all four inks, takes edits: the inks an edit leaves out are stored as shown.
+#[test]
+fn halftone_edits_of_stored_cmyk_with_every_ink_hidden_show_the_inks_left_out() {
+    use vectorcraft_render::effects::addons::halftone::Halftone;
+    let hidden = json!({"mode": "cmyk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    for (edit, want) in [
+        (json!({"frequency": 30}), [true, true, true, true]),
+        (json!({"cyanVisible": false}), [false, true, true, true]),
+        (json!({"magentaVisible": true, "blackVisible": false}), [true, true, true, false]),
+    ] {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden.clone();
+        s.execute("effect.setParams", &json!({"index": 0, "params": edit})).unwrap_or_else(|e| panic!("{edit}: {e}"));
+        let inks = Halftone::of(&node(&s, id)).unwrap().inks;
+        assert_eq!(inks.map(|i| i.visible), want, "{edit}");
+    }
 }
