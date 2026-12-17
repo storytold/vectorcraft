@@ -540,19 +540,22 @@ fn copy_then_cut_with_text_selected_in_another_window_copy_and_cut_the_art() {
     assert_eq!(objects(&a), 1, "Cut cut the selected object a frame later");
 }
 
-/// Under the Home screen, a Copy left to the labels of another window copies no art, and an earlier copy whose write
-/// is still pending reaches the clipboard.
+/// When Home covers the document and another window has selected label text, Copy in the main window
+/// leaves the pending artwork write alone. The main window has no selected label text to copy.
 #[test]
 fn copy_under_home_preserves_a_pending_write_when_no_label_copies() {
     let (app, board, hold) = super::sysclip::app_with_busy_worker("");
     let mut a = App::bare(app);
     super::sysclip::copy_rect(&mut a.app);
-    assert!(a.app.clipboard_publishing.is_pending());
     a.app.run("app.home", json!({})).unwrap();
     a.frame(vec![]);
     assert!(crate::menus::hidden_by_home(&a.app, "edit.copy"));
     select_label_text_in_another_window(&mut a);
+    // The key stage reads the main window's previous focus record. Give that window a pass to
+    // record the child window's label selection so it leaves the Copy event for the labels.
+    a.frame(vec![]);
     assert!(a.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false));
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is pending before the chord");
 
     let (copy, after) = clipboard_chord(&mut a, Event::Copy);
     assert!(copied(&copy).is_empty());

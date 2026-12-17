@@ -74,28 +74,40 @@ fn home_over_a_document_holds_back_the_commands_that_act_on_it() {
         "view.zoomIn",
         crate::dialogs::check_spelling::COMMAND,
         "plugin.dialog",
+        "transparency.makeOpacityMask",
     ];
+    let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &json!({})).map(|(enabled, _)| enabled);
     for id in art {
-        assert!(crate::menus::enabled(&app, id), "on the document, {id} is on");
+        assert_eq!(menu_enabled(&app, id), Some(true), "on the document, {id} is on");
     }
     app.run("app.home", json!({})).unwrap();
     for id in art {
-        assert!(!crate::menus::enabled(&app, id), "{id} is off under the Home screen");
+        assert_eq!(menu_enabled(&app, id), Some(false), "{id} is off under the Home screen");
     }
+    // The menus, the palette and the panels share one availability check, so they agree under the Home screen.
+    let mask = "transparency.makeOpacityMask";
+    assert!(!crate::menus::enabled(&app, mask), "the Transparency panel's Make Opacity Mask is off under Home");
+    assert!(crate::palette::refusal(&app, &CommandRef::new(mask)).is_some(), "the palette holds back Make Opacity Mask");
 
     let ctx = crate::testing::ui_context();
     app.ui_ctx = Some(ctx.clone());
+    crate::menus::model::refresh(&mut app, &ctx);
+    assert_eq!(app.menus.states.get(&CommandRef::new("edit.clear")).map(|state| state.is_enabled()), Some(false), "the Edit menu's Clear is off");
     let time = ctx.input(|i| i.time);
     let pick = Fired::new(CommandRef::new("edit.clear"), FireSource::Palette, FirePhase::Press, time);
     crate::shortcuts::run_fired(&mut app, &ctx, &pick);
     let (after, after_undo) = state(&app);
     assert!(std::sync::Arc::ptr_eq(&doc, &after) && after_undo == undo, "the palette leaves the covered document alone");
+    let key = Fired::new(CommandRef::new("paint.swap"), FireSource::Key, FirePhase::Press, time);
+    crate::shortcuts::run_fired(&mut app, &ctx, &key);
+    let (after, after_undo) = state(&app);
+    assert!(std::sync::Arc::ptr_eq(&doc, &after) && after_undo == undo, "the shortcut leaves the covered document alone");
     let click = Fired::new(CommandRef::new("ui.recolorDialog"), FireSource::Menu, FirePhase::Press, time);
     crate::shortcuts::run_fired(&mut app, &ctx, &click);
     assert!(!app.any_dialog_open(), "the menu leaves Recolor Artwork closed");
     assert!(app.ui.home.is_some(), "the Home screen stays");
     for id in ["file.saveForWeb", "file.close", "document.exportForOffice", "window.newWindow", "ui.installPlugin"] {
-        assert!(crate::menus::enabled(&app, id), "{id} stays on under the Home screen");
+        assert_eq!(menu_enabled(&app, id), Some(true), "{id} stays on under the Home screen");
     }
     // A run that changes nothing in the document leaves the Home screen up.
     app.run("tool.select", json!({"tool": "pen"})).unwrap();
@@ -106,7 +118,7 @@ fn home_over_a_document_holds_back_the_commands_that_act_on_it() {
     assert!(!std::sync::Arc::ptr_eq(&doc, &swapped) && swapped_undo == undo + 1, "the swap is one undo step");
     assert!(app.ui.home.is_none() && shows_document(&mut app), "the changed document shows");
     for id in art {
-        assert!(crate::menus::enabled(&app, id), "back on the document, {id} is on again");
+        assert_eq!(menu_enabled(&app, id), Some(true), "back on the document, {id} is on again");
     }
     // A File command that changes the covered document runs, and the document shows with the change.
     app.run("app.home", json!({})).unwrap();
@@ -115,6 +127,37 @@ fn home_over_a_document_holds_back_the_commands_that_act_on_it() {
     let (converted, _) = state(&app);
     assert!(!std::sync::Arc::ptr_eq(&covered, &converted), "the document is converted");
     assert!(app.ui.home.is_none(), "the converted document shows");
+}
+
+#[test]
+fn home_holds_back_edit_original_for_a_selected_link() {
+    use vectorcraft_doc::{ImageObject, LinkInfo, Node, NodeKind};
+
+    let mut app = app_with_doc();
+    app.session
+        .edit("Place linked image", |doc, _| {
+            let image = ImageObject {
+                key: "linked-image".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::scale(1.0),
+                link: Some(LinkInfo::new("linked.png")),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
+            Ok(())
+        })
+        .unwrap();
+    app.run("select.all", json!({})).unwrap();
+
+    let params = json!({});
+    let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &params).map(|(enabled, _)| enabled);
+    assert_eq!(menu_enabled(&app, "links.editOriginal"), Some(true));
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(menu_enabled(&app, "links.editOriginal"), Some(false));
+    assert_eq!(menu_enabled(&app, "links.reveal"), Some(true));
 }
 
 /// Under the Home screen, Escape with Escape Deselects on keeps the covered document's selection, and Show Guides is
@@ -129,7 +172,7 @@ fn home_keeps_the_covered_selection_when_escape_deselects_is_on() {
     let selection = app.session.active().unwrap().selection.clone();
     assert!(!selection.objects.is_empty());
     app.run("app.home", json!({})).unwrap();
-    assert!(!crate::menus::enabled(&app, "view.guides"), "Show Guides is off while Home covers the document");
+    assert_eq!(crate::menus::shown_state(&app, "view.guides", &json!({})).map(|(enabled, _)| enabled), Some(false));
 
     let escape = |app: &mut VectorcraftApp| {
         let ctx = crate::testing::ui_context();
@@ -144,7 +187,7 @@ fn home_keeps_the_covered_selection_when_escape_deselects_is_on() {
     assert!(app.session.active().unwrap().selection.is_empty(), "Escape deselects when the document is shown");
 
     let empty = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    assert!(crate::menus::enabled(&empty, "view.guides"), "Show Guides is on with no document open");
+    assert_eq!(crate::menus::shown_state(&empty, "view.guides", &json!({})).map(|(enabled, _)| enabled), Some(true));
 }
 
 /// Escape under Home leaves full screen mode and preserves the covered selection, document and loaded Place cursor.
