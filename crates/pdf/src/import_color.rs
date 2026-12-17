@@ -53,6 +53,8 @@ const MAX_PROJECTION_STACK: usize = 16;
 /// The most distinct pixels [`RasterInks::shows`] remembers; past it, a pixel is evaluated each
 /// time it comes.
 const MAX_SHOWN_PIXELS: usize = 1 << 20;
+/// Pixels [`RasterInks::shows`] evaluates between checks for a cancelled import.
+const SHOWN_CANCEL_EVERY: usize = 4096;
 
 /// The plates of a mixed-ink raster in source order, before their samples are read.
 pub(crate) struct RasterInks {
@@ -69,7 +71,8 @@ impl RasterInks {
     /// Does the tint transform show every pixel of `samples` (a byte per ink, interleaved) as the
     /// plates' composite does? Always for a duotone, whose transform is proven a projection. For
     /// more inks, each distinct pixel is evaluated once: the transform must copy each ink into its
-    /// channels there and leave the other channels empty.
+    /// channels there and leave the other channels empty. A cancelled import stops the check and
+    /// gets `false`: the image takes its alternate, and the import drops its result.
     pub fn shows(&self, samples: &[u8]) -> bool {
         let Some((function, projection)) = &self.check else { return true };
         let n = self.plates.len();
@@ -77,11 +80,16 @@ impl RasterInks {
             return false;
         }
         let mut seen = HashSet::new();
+        let mut evaluated = 0usize;
         samples.chunks_exact(n).all(|px| {
             let key = px.iter().fold(0u32, |k, &v| (k << 8) | u32::from(v));
             if seen.contains(&key) {
                 return true;
             }
+            if evaluated.is_multiple_of(SHOWN_CANCEL_EVERY) && vectorcraft_doc::cancel::is_cancelled() {
+                return false;
+            }
+            evaluated += 1;
             if seen.len() < MAX_SHOWN_PIXELS {
                 seen.insert(key);
             }

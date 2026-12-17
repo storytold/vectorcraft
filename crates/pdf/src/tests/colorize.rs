@@ -2781,3 +2781,38 @@ fn a_spot_ink_of_a_later_image_does_not_take_an_earlier_images_name() {
     assert_eq!(distinct.len(), 4, "{all:?}");
     assert_eq!(swatches.len(), 4, "{swatches:?}");
 }
+
+/// The inks of a DeviceN image of `names` (as PDF names) whose tint transform is `program`.
+fn image_raster_inks(names: &str, program: &str) -> crate::import_color::RasterInks {
+    let n = names.split_whitespace().count();
+    let space = format!("[/DeviceN [{names}] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{}>\nendstream",
+        2 * n + 1,
+        "00".repeat(n)
+    );
+    let resources = format!("/XObject << /Im1 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 10 0 0 10 0 0 cm /Im1 Do Q") };
+    let pdf = Pdf::new(pdf_with(&[page], &[&image, &type4(program, n)], None)).unwrap();
+    let space = pdf
+        .objects()
+        .into_iter()
+        .find_map(|o| match o {
+            Object::Stream(s) => s.dict().get::<Array<'_>>(b"ColorSpace"),
+            _ => None,
+        })
+        .unwrap();
+    let names: Vec<String> = names.split_whitespace().map(|s| s.trim_start_matches('/').to_string()).collect();
+    crate::import_color::Colors::new(&pdf, vec![]).mixed_raster_inks(&space, &names).expect("the image keeps its plates")
+}
+
+#[test]
+fn a_cancelled_import_stops_checking_the_pixels_of_a_devicen_image_of_three_inks() {
+    let inks = image_raster_inks("/Black /SpotRed /SpotBlue", "{ exch dup 4 -1 roll }");
+    let samples = [0x40, 0x80, 0xC0, 0x10, 0x20, 0x30];
+    assert!(inks.shows(&samples));
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    assert!(vectorcraft_doc::cancel::scope(&token, None, || inks.shows(&samples)));
+    token.cancel();
+    assert!(!vectorcraft_doc::cancel::scope(&token, None, || inks.shows(&samples)), "a cancelled check stops");
+}
