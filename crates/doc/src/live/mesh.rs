@@ -5,6 +5,8 @@ use super::{
     lerp_color, one,
 };
 
+mod slide;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshPoint {
     pub p: Point,

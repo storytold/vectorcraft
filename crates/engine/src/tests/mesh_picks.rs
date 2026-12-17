@@ -26,6 +26,65 @@ fn colors(s: &Session, m: NodeId) -> Vec<Color> {
     }
 }
 
+fn sliding_mesh(s: &Session, id: NodeId) -> vectorcraft_doc::live::GradientMesh {
+    let NodeKind::Mesh(mesh) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected a gradient mesh") };
+    mesh.clone()
+}
+
+#[test]
+fn mesh_shift_gesture_commits_one_edit_cancels_and_reopens_natively() {
+    let (mut s, id) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    let before = sliding_mesh(&s, id);
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let shifted = Mods { shift: true, ..Mods::default() };
+    for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0), (PointerKind::Up, 45.0, 37.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(shifted), v).unwrap();
+    }
+    let after = sliding_mesh(&s, id);
+    assert!(after.points[4].p.x > before.points[4].p.x + 5.0);
+    assert!((after.points[4].p.y - before.points[4].p.y).abs() < 0.1, "the pointer's vertical drift does not bend the row");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(sliding_mesh(&s, id), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(sliding_mesh(&s, id), after);
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert_eq!(back.node(id).unwrap().kind, NodeKind::Mesh(after.clone()));
+    let p = after.points[4].p;
+    s.pointer(&PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(shifted), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, p.x - 5.0, p.y + 1.0).with_mods(shifted), v).unwrap();
+    s.tool_key(vectorcraft_tools::ToolKey::Escape, Mods::default(), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, p.x - 5.0, p.y + 1.0).with_mods(shifted), v).unwrap();
+    assert_eq!(sliding_mesh(&s, id), after, "Escape restores the gesture baseline");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+#[test]
+fn mesh_slide_refusals_restore_the_interaction_baseline_and_history() {
+    let (mut s, id) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    let before = sliding_mesh(&s, id);
+    let undo = s.doc().unwrap().history.undo.len();
+    for params in [
+        json!({"id": id.0, "index": 0, "x": 20, "y": 10, "line": "row"}),
+        json!({"id": id.0, "index": 999, "x": 20, "y": 10, "line": "column"}),
+        json!({"id": id.0, "index": 4, "x": 40, "y": 35, "line": "row", "tolerance": 0}),
+        json!({"id": id.0, "index": 4, "x": 40, "y": 35, "line": "diagonal"}),
+    ] {
+        assert!(s.execute("object.mesh.slidePoint", &params).is_err());
+        assert_eq!((sliding_mesh(&s, id), s.doc().unwrap().history.undo.len()), (before.clone(), undo));
+    }
+    s.begin_interaction("Slide Mesh Point").unwrap();
+    s.preview("object.mesh.slidePoint", &json!({"id": id.0, "index": 4, "x": 42, "y": 35, "line": "row"})).unwrap();
+    assert_ne!(sliding_mesh(&s, id), before);
+    assert!(s.preview("object.mesh.slidePoint", &json!({"id": id.0, "index": 0, "x": 10, "y": 10, "line": "row"})).is_err());
+    s.commit_interaction().unwrap();
+    assert_eq!((sliding_mesh(&s, id), s.doc().unwrap().history.undo.len()), (before, undo));
+}
+
 /// Click mesh point `i` of `m` with the active tool.
 fn press(s: &mut Session, m: NodeId, i: usize, mods: Mods) {
     let q = match &s.doc().unwrap().doc.node(m).unwrap().kind {

@@ -19,11 +19,12 @@
 //!   during a drag cancels it.
 
 use craft_geom::Point;
+use craft_geom::kurbo::{CubicBez, ParamCurveNearest};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
-use crate::meshedit::{MeshEdit, grid_of, may_have_grid};
+use crate::meshedit::{MeshEdit, MeshGrab, grid_of, may_have_grid};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
@@ -310,9 +311,86 @@ impl Tool for BlendTool {
 #[derive(Default)]
 pub struct MeshTool {
     edit: MeshEdit,
+    slide: Option<SlidePress>,
+}
+
+/// Shift is captured at the press. A click still toggles selection; a real drag locks one of
+/// the initial mesh lines. Only the four adjacent curves are retained, not a copy of the grid.
+struct SlidePress {
+    grab: MeshGrab,
+    start: Point,
+    lines: [Option<[CubicBez; 2]>; 2],
+    along_row: Option<bool>,
+    started: bool,
+    refused: bool,
+    supported: bool,
+}
+
+impl SlidePress {
+    fn new(cx: &ToolContext, grab: MeshGrab, start: Point) -> Option<Self> {
+        if grab.handle.is_some() {
+            return None;
+        }
+        let node = cx.doc.node(grab.id)?;
+        let (lines, supported) = match &node.kind {
+            NodeKind::Mesh(mesh) if mesh.is_valid() && grab.index < mesh.points.len() => {
+                let (r, c) = (grab.index / (mesh.cols as usize + 1), grab.index % (mesh.cols as usize + 1));
+                let row = (c > 0 && c < mesh.cols as usize).then(|| [mesh.edge_u(r, c - 1), mesh.edge_u(r, c)]);
+                let column = (r > 0 && r < mesh.rows as usize).then(|| [mesh.edge_v(r - 1, c), mesh.edge_v(r, c)]);
+                ([row, column], true)
+            }
+            _ => ([None, None], false),
+        };
+        Some(Self { grab, start, lines, along_row: None, started: false, refused: false, supported })
+    }
 }
 
 impl MeshTool {
+    fn slide_to(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
+        let slide = self.slide.as_mut()?;
+        if slide.refused || (!slide.started && p.distance(slide.start) < cx.tol(3.0)) {
+            return Some(vec![]);
+        }
+        if !slide.supported {
+            slide.refused = true;
+            return Some(vec![Action::Status("Mesh line sliding requires a valid gradient mesh; envelopes are not supported".into())]);
+        }
+        if !self.edit.alone_for_slide(slide.grab.id, slide.grab.index) {
+            slide.refused = true;
+            return Some(vec![Action::Status("Mesh line sliding requires a single picked point".into())]);
+        }
+        let mut out = vec![];
+        if !slide.started {
+            let nearest = slide
+                .lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, curves)| {
+                    curves.map(|curves| {
+                        let distance = curves.iter().map(|c| c.nearest(p, 1e-9).distance_sq).fold(f64::INFINITY, f64::min);
+                        (i == 0, distance)
+                    })
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((along_row, _)) = nearest else {
+                slide.refused = true;
+                return Some(vec![Action::Status("A mesh line endpoint cannot be slid internally".into())]);
+            };
+            slide.along_row = Some(along_row);
+            slide.started = true;
+            let _ = self.edit.press(cx, &[slide.grab.id], slide.grab, slide.start, false);
+            out.push(Action::Begin("Slide Mesh Point".into()));
+        }
+        out.push(Action::Preview(
+            "object.mesh.slidePoint".into(),
+            json!({
+                "id": slide.grab.id.0, "index": slide.grab.index, "x": p.x, "y": p.y,
+                "line": if slide.along_row == Some(true) { "row" } else { "column" }
+            }),
+        ));
+        Some(out)
+    }
+
     /// Meshes (gradient meshes, and mesh and warp envelopes) to consider for point hits: selected
     /// ones first, then any in the document, in isolation mode any in the isolated object.
     fn meshes(cx: &ToolContext) -> Vec<NodeId> {
@@ -367,6 +445,12 @@ impl Tool for MeshTool {
                             out.push(Action::Exec("select.set".into(), json!({"ids": [g.id.0]})));
                         }
                     }
+                    if ev.mods.shift {
+                        self.slide = SlidePress::new(cx, g, p);
+                        if self.slide.is_some() {
+                            return out;
+                        }
+                    }
                     out.extend(self.edit.press(cx, &meshes, g, p, ev.mods.shift));
                     return out;
                 }
@@ -394,8 +478,20 @@ impl Tool for MeshTool {
                 }
                 vec![]
             }
-            PointerKind::Drag => self.edit.drag_to(p).unwrap_or_default(),
-            PointerKind::Up => self.edit.release(cx).unwrap_or_default(),
+            PointerKind::Drag => self.slide_to(cx, p).or_else(|| self.edit.drag_to(p)).unwrap_or_default(),
+            PointerKind::Up => {
+                if let Some(slide) = self.slide.take() {
+                    if slide.refused {
+                        return vec![];
+                    }
+                    if !slide.started {
+                        let mut out = self.edit.press(cx, &Self::meshes(cx), slide.grab, slide.start, true);
+                        out.extend(self.edit.release(cx).unwrap_or_default());
+                        return out;
+                    }
+                }
+                self.edit.release(cx).unwrap_or_default()
+            }
             _ => vec![],
         }
     }
@@ -433,20 +529,29 @@ impl Tool for MeshTool {
         }
     }
     fn busy(&self) -> bool {
-        self.edit.dragging()
+        self.slide.is_some() || self.edit.dragging()
     }
     /// Escape during a drag of a mesh point or handle cancels it: the point goes back and the
     /// release does nothing. The arrow keys nudge the picked points.
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
         if key != ToolKey::Escape {
+            if self.slide.is_some() {
+                return vec![];
+            }
             return self.nudge(cx, key, mods).unwrap_or_default();
         }
+        self.slide = None;
         self.edit.cancel().unwrap_or_default()
+    }
+    fn history_moved(&mut self) {
+        self.slide = None;
+        let _ = self.edit.cancel();
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         self.nudge(cx, key, Mods::default()).is_some()
     }
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.slide = None;
         self.edit.unfocus();
         self.edit.release(cx).unwrap_or_default()
     }

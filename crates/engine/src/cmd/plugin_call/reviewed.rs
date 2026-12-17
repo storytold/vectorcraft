@@ -353,6 +353,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.mesh.movePoint",
     "object.mesh.movePoints",
     "object.mesh.setPointColor",
+    "object.mesh.slidePoint",
     "object.move",
     "object.newGroup",
     "object.nudge",

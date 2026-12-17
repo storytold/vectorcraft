@@ -1249,6 +1249,27 @@ pub(super) fn mesh_move_point(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+pub(super) fn mesh_slide_point(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.mesh.slidePoint";
+    let index = index_param(p, "index", C)?;
+    let target = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let along_row = match str_param(p, "line") {
+        Some("row") => true,
+        Some("column") => false,
+        _ => return Err(bad(C, "line must be row or column")),
+    };
+    check_numbers(p, &["tolerance"], C)?;
+    let tolerance = f64_or(p, "tolerance", 0.1);
+    if !(0.001..=1.0).contains(&tolerance) {
+        return Err(bad(C, "tolerance must be between 0.001 and 1 point"));
+    }
+    with_mesh(s, p, C, "Slide Mesh Point", false, |m| {
+        m.slide_point(index, along_row, target, tolerance)
+            .ok_or_else(|| bad(C, "the point cannot slide on this line within the tolerance and work limit"))
+    })?;
+    ok()
+}
+
 pub(super) fn mesh_move_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.movePoints";
     let items = point_items(p, C)?;
