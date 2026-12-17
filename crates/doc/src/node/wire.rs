@@ -565,6 +565,7 @@ impl From<NodeWire> for Node {
             repeater_color: w.repeater_color,
             plate_override_strokes: None,
             plate_stain: None,
+            plate_repeater_color: None,
             mounted_stroke_path: None,
             mounted_source_xf: None,
             mounted_live_source: None,

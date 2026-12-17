@@ -120,6 +120,9 @@ pub struct NodeExtras {
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
     /// The source stain when this instance's colors have been separated for a print plate.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
+    /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
+    /// print plate. Brush evaluation separates it for the sampled brush strokes.
+    pub plate_repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// Source and rebased stroke geometry for brush seeds in mounted output.
     pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
     /// Original transform of text and symbol instances in mounted output.
@@ -211,6 +214,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     repeater_color: None,
     plate_override_strokes: None,
     plate_stain: None,
+    plate_repeater_color: None,
     mounted_stroke_path: None,
     mounted_source_xf: None,
     mounted_live_source: None,
