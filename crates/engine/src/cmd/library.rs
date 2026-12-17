@@ -1474,8 +1474,6 @@ fn edit_color(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, C)?;
     let item = str_param(p, "item").ok_or_else(|| bad(C, "missing `item`"))?;
     let color = p.get("color").and_then(color_value).ok_or_else(|| bad(C, "bad colour"))?;
-    let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
-    lib.colors.iter().find(|c| c.name == item).ok_or_else(|| bad(C, "no such library color"))?;
     // A previous replace may have succeeded before the directory flush failed.
     // Persist even an equal in-memory value so a retry reconciles the file.
     s.libraries.change(&id, |lib| {

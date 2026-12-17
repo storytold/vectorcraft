@@ -704,26 +704,11 @@ fn equal_library_color_edit_reconciles_the_saved_file() {
 }
 
 #[test]
-fn library_color_identity_rejects_replacement_but_keeps_unrelated_edits() {
-    let mut app = app();
-    app.run("library.create", json!({"name": "Brand"})).unwrap();
-    for name in ["Blue", "Other"] {
-        app.run("library.add", json!({"kind": "fillColor", "name": name, "color": "#0044aa"})).unwrap();
-    }
-    let (_, token) = app.session.libraries.color_token("Brand", "Blue").unwrap();
-    app.run("library.editColor", json!({"item": "Other", "color": "#ffffff"})).unwrap();
-    assert!(app.session.libraries.color_token_matches("Brand", "Blue", &token));
-    app.run("library.removeItem", json!({"kind": "fillColor", "item": "Blue"})).unwrap();
-    app.run("library.add", json!({"kind": "fillColor", "name": "Blue", "color": "#0044aa"})).unwrap();
-    assert!(!app.session.libraries.color_token_matches("Brand", "Blue", &token));
-}
-
-#[test]
 fn library_picker_refuses_replaced_entry_but_accepts_unrelated_edits() {
     let mut app = app();
     app.run("library.create", json!({"name": "Brand"})).unwrap();
-    for name in ["Blue", "Other"] {
-        app.run("library.add", json!({"kind": "fillColor", "name": name, "color": "#0044aa"})).unwrap();
+    for (name, color) in [("Blue", "#0044aa"), ("Other", "#445566")] {
+        app.run("library.add", json!({"kind": "fillColor", "name": name, "color": color})).unwrap();
     }
     let panel = Harness::new(app, show);
     let ctx = panel.ctx().clone();
