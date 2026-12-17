@@ -47,7 +47,8 @@ type DragPos = Rc<Cell<Option<DragPosition>>>;
 /// held at the paste, and the context to wake for it (the current runner's).
 #[derive(Default)]
 struct Pasted {
-    flavour: Option<(Flavour, egui::Modifiers)>,
+    /// The pasted file, the modifiers held and whether the value box had the keys when the paste came.
+    flavour: Option<(Flavour, egui::Modifiers, bool)>,
     /// Rejections from completed paste batches waiting for a visible frame ([`crate::read_budget`]).
     unread: UnreadFiles,
     ctx: Option<egui::Context>,
@@ -307,7 +308,8 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
             return;
         }
         e.prevent_default();
-        let held = pasted.borrow().ctx.as_ref().map(|c| c.input(|i| i.modifiers)).unwrap_or_default();
+        let (held, value_box) =
+            pasted.borrow().ctx.as_ref().map(|c| (c.input(|i| i.modifiers), VectorcraftApp::value_box_has_keys(c))).unwrap_or_default();
         let files: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
         let (pasted, reads) = (pasted.clone(), reads.clone());
         wasm_bindgen_futures::spawn_local(async move {
@@ -330,7 +332,7 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
                 drop(reserved);
                 if let Some(mime) = file_flavour(&file.name(), bytes.get(..FILE_HEAD).unwrap_or(&bytes), &PASTE_ORDER) {
                     let mut p = pasted.borrow_mut();
-                    p.flavour = Some((Flavour { mime, data: bytes }, held));
+                    p.flavour = Some((Flavour { mime, data: bytes }, held, value_box));
                     break;
                 }
             }
@@ -500,8 +502,8 @@ impl eframe::App for WebShell {
                 let mut p = self.host.pasted.borrow_mut();
                 (p.flavour.take(), std::mem::take(&mut p.unread))
             };
-            if let Some((f, held)) = pasted {
-                app.paste_from_host(&ctx, f, held);
+            if let Some((f, held, value_box)) = pasted {
+                app.paste_from_host(&ctx, f, held, value_box);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
                 for f in files {

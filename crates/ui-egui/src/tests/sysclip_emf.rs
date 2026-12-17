@@ -70,7 +70,7 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     let (cmd, params) = import_command(&Flavour { mime: AI, data: file.clone() }, None);
     assert_eq!((cmd, &params["editingData"]), ("clipboard.importPdf", &json!(true)));
     let (mut app, _) = app();
-    app.paste_from_host(&crate::testing::ui_context(), Flavour { mime: AI, data: file }, egui::Modifiers::COMMAND);
+    app.paste_from_host(&crate::testing::ui_context(), Flavour { mime: AI, data: file }, egui::Modifiers::COMMAND, false);
     let names: Vec<String> = pasted(&app).iter().map(|n| n.name.clone().unwrap_or_default()).collect();
     assert_eq!(names, ["Pair", "Ring", "Window", "Shaded", "", "Sub", ""]);
 }
@@ -87,7 +87,7 @@ fn a_copied_cad_file_pastes_as_its_drawing() {
     }
     let plot = b"IN;SP1;PA0,0;PD1016,0,1016,1016,0,1016,0,0;PU;".to_vec();
     let (mut app, _) = app();
-    app.paste_from_host(&crate::testing::ui_context(), Flavour { mime: HPGL, data: plot }, egui::Modifiers::COMMAND);
+    app.paste_from_host(&crate::testing::ui_context(), Flavour { mime: HPGL, data: plot }, egui::Modifiers::COMMAND, false);
     let p = pasted(&app);
     assert!(!p.is_empty() && p.iter().all(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. })), "{p:?}");
     let b = p[0].geometric_bounds().unwrap();

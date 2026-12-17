@@ -611,6 +611,144 @@ fn a_failed_copy_after_the_paste_was_pressed_leaves_its_read_alone() {
     assert_eq!(read_text(&mut app, Some(b"99".to_vec()), Some(copied)).as_deref(), Some("25"));
 }
 
+/// A keyboard paste pressed while a Copy is still writing its formats waits for the write, as a paste into a text field
+/// does: when the write then fails with the clipboard unchanged, the paste types that copy's text, not the text the
+/// clipboard kept.
+#[test]
+fn a_keyboard_paste_while_a_copy_is_writing_waits_for_the_write() {
+    let services = crate::Services {
+        clipboard: Some(Box::new(HeldOpen("99".into()))),
+        write_shared: Some(std::sync::Arc::new(|_: &str, _: &[u8]| Err("no files are written here".into()))),
+        ..Default::default()
+    };
+    let (mut app, ctx) = circle_tool_with(services);
+    // Another copy's formats hold the worker until the paste waits for this Copy's, so this Copy's formats wait.
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let work = move |_: crate::background::Writer| {
+        let _ = held.recv();
+        Ok(serde_json::Value::Null)
+    };
+    crate::background::run(&mut app, true, String::new(), None, work, |_, r| r).unwrap();
+    let source = app.run("text.create", json!({"x": 300, "y": 250, "text": "25", "size": 12, "color": "#000000"})).unwrap()["id"].as_u64().unwrap();
+    let v = app.view_info();
+    app.session.select_tool("type", v).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": source, "start": 0, "end": 2}));
+    crate::panels::character::intercept_text_command(&mut app, "edit.copy");
+    assert!(app.clipboard_publishing.is_pending());
+    app.select_tool("circle");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    assert!(app.clipboard_publishing.is_pending(), "the formats still wait");
+    crate::background::ON_WAIT.set(Some(Box::new(move || drop(hold))));
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+        time: Some(10.0),
+        events: chord(Key::V),
+        ..Default::default()
+    };
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("99"))))));
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    crate::sysclip::clear_shortcut_offers(&ctx);
+    crate::background::ON_WAIT.set(None);
+    assert!(!app.clipboard_publishing.is_pending(), "the paste waited for the write");
+    assert_eq!(shown(&mut app).unwrap()[0].text, "125");
+}
+
+/// A system clipboard that keeps the text of what the app writes to it.
+struct Kept(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl ClipboardBackend for Kept {
+    fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+        if let Some(text) = flavors.iter().find(|f| f.mime == TEXT) {
+            *self.0.lock().unwrap() = String::from_utf8_lossy(&text.data).into_owned();
+        }
+        Ok(flavors.len())
+    }
+
+    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        let text = self.0.lock().unwrap().clone();
+        Ok((mimes.contains(&TEXT) && !text.is_empty()).then(|| Flavor::text(text.as_str())))
+    }
+
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&TEXT) && !self.0.lock().unwrap().is_empty()
+    }
+
+    fn readable_any_time(&self) -> bool {
+        true
+    }
+}
+
+/// A Copy's formats written by the tick of the frame whose paste key captured the clipboard's earlier offer: the paste
+/// types the copy's text, as a paste into a text field does, not the earlier offer's.
+#[test]
+fn a_keyboard_paste_takes_a_copy_written_in_its_frame_s_tick() {
+    let board = std::sync::Arc::new(std::sync::Mutex::new("99".to_owned()));
+    let services = crate::Services {
+        clipboard: Some(Box::new(Kept(board.clone()))),
+        write_shared: Some(std::sync::Arc::new(|_: &str, _: &[u8]| Err("no files are written here".into()))),
+        ..Default::default()
+    };
+    let (mut app, ctx) = circle_tool_with(services);
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let work = move |_: crate::background::Writer| {
+        let _ = held.recv();
+        Ok(serde_json::Value::Null)
+    };
+    crate::background::run(&mut app, true, String::new(), None, work, |_, r| r).unwrap();
+    let source = app.run("text.create", json!({"x": 300, "y": 250, "text": "25", "size": 12, "color": "#000000"})).unwrap()["id"].as_u64().unwrap();
+    let v = app.view_info();
+    app.session.select_tool("type", v).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": source, "start": 0, "end": 2}));
+    crate::panels::character::intercept_text_command(&mut app, "edit.copy");
+    // A job after the Copy's formats says when they have been made.
+    let (made, done) = std::sync::mpsc::channel::<()>();
+    let after = move |_: crate::background::Writer| {
+        let _ = made.send(());
+        Ok(serde_json::Value::Null)
+    };
+    crate::background::run(&mut app, true, String::new(), None, after, |_, r| r).unwrap();
+    app.select_tool("circle");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num1, "1"));
+    assert!(app.clipboard_publishing.is_pending(), "the formats still wait");
+    drop(hold);
+    done.recv().expect("the formats were made");
+    assert!(app.clipboard_publishing.is_pending(), "the next tick writes them");
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
+        time: Some(10.0),
+        events: chord(Key::V),
+        ..Default::default()
+    };
+    crate::sysclip::remember_shortcut_offer(&ctx, 10.0, |_, _| Some(Box::new(|_| Ok(Some(Flavor::text("99"))))));
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    crate::sysclip::clear_shortcut_offers(&ctx);
+    assert_eq!(*board.lock().unwrap(), "25", "the tick wrote the Copy's formats");
+    assert_eq!(shown(&mut app).unwrap()[0].text, "125");
+}
+
+/// A clipboard read that fails leaves its message in English, and the status bar shows it in the interface's language.
+#[test]
+fn a_failed_clipboard_read_is_kept_in_english_and_shown_translated() {
+    let (mut app, ctx) = with_clipboard("");
+    place_first_point(&mut app, &ctx);
+    let view = app.view_info();
+    finish_paste(&mut app, Err("the clipboard is busy".into()), '.', view);
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    let de = <crate::i18n::Lang as crate::i18n::LangExt>::from_code("de").expect("German is registered");
+    let display = crate::i18n::message(de, &app.ui.status);
+    assert!(display.starts_with("Aus der Zwischenablage konnte nicht eingefügt werden: "), "{display}");
+}
+
 /// Enter before the clipboard read finishes cancels the paste and says so; the late read types nothing.
 #[test]
 fn enter_before_a_windows_paste_is_read_says_it_was_canceled() {
@@ -699,6 +837,53 @@ fn the_edit_menu_s_paste_types_in_the_open_box() {
     assert_eq!(objects(&app), before);
 }
 
+/// An automation client's `ui.menu.invoke` of Paste and Paste Without Formatting with no params types in the open box
+/// as the menu items do; with params, and from `engine.execute`, they paste objects.
+#[test]
+fn an_automation_menu_paste_types_in_the_open_box() {
+    let (mut app, ctx) = with_clipboard("25");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    for (command, expected) in [("edit.paste", "25"), ("edit.pasteWithoutFormatting", "2525")] {
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": command}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["handledBy"], "valueBox", "{r}");
+        assert_eq!(shown(&mut app).unwrap()[0].text, expected);
+    }
+    assert_eq!(objects(&app), before, "nothing is pasted on the artboard");
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste", "params": {"dx": 5, "dy": 5}}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["handledBy"].is_null(), "{r}");
+    let pasted = objects(&app);
+    assert!(pasted > before, "Paste with params pastes objects");
+    let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": "edit.paste"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(objects(&app) > pasted, "engine.execute pastes objects");
+}
+
+/// An automation client's menu Paste with no text on the clipboard fails, leaves the value alone and pastes no objects.
+#[test]
+fn an_automation_menu_paste_with_no_text_fails() {
+    let (mut app, ctx) = with_clipboard("");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    let before = objects(&app);
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"], "The clipboard holds no text to paste", "{r}");
+    assert_eq!(shown(&mut app).unwrap()[0].text, "3");
+    assert_eq!(objects(&app), before);
+
+    // Text the value takes none of fails too.
+    let (mut app, ctx) = with_clipboard("#");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"], "The value box took none of the pasted text", "{r}");
+    assert_eq!(shown(&mut app).unwrap()[0].text, "3");
+}
+
 /// A picture or file the host read from a paste pastes nothing while the box is open, as a text field takes none;
 /// Paste in Place still pastes it.
 #[test]
@@ -708,19 +893,47 @@ fn a_host_paste_of_art_pastes_nothing_while_the_box_is_open() {
         mime: vectorcraft_engine::cmd::clipboard::SVG,
         data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#.to_vec(),
     };
+    assert!(!VectorcraftApp::value_box_has_keys(&ctx));
     place_first_point(&mut app, &ctx);
+    assert!(VectorcraftApp::value_box_has_keys(&ctx));
     let before = objects(&app);
-    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND);
+    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, true);
+    assert_eq!(objects(&app), before);
+    assert_eq!(app.ui.status, "The clipboard holds no text to paste");
+    // A paste that came before the pass that opened the box, read once the box has the keys, pastes no art either.
+    app.status("");
+    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, false);
     assert_eq!(objects(&app), before);
     assert_eq!(app.ui.status, "The clipboard holds no text to paste");
     // Paste in Place is not a text paste: it pastes the art with the box open, as its key does.
-    app.paste_from_host(&ctx, svg.clone(), Modifiers { shift: true, ..Modifiers::COMMAND });
+    app.paste_from_host(&ctx, svg.clone(), Modifiers { shift: true, ..Modifiers::COMMAND }, true);
     assert!(objects(&app) > before, "Paste in Place pastes the art");
     let before = objects(&app);
     step(&mut app, &ctx, key(Key::Escape, ""));
     step(&mut app, &ctx, key(Key::Escape, ""));
-    app.paste_from_host(&ctx, svg, Modifiers::COMMAND);
+    assert!(!VectorcraftApp::value_box_has_keys(&ctx));
+    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, false);
     assert!(objects(&app) > before, "the box closed, the art is pasted");
+}
+
+/// A paste the host is still reading when Enter closes the box goes where the keys were when it came: it pastes no art.
+#[test]
+fn a_host_paste_read_after_the_box_closed_still_pastes_no_art() {
+    let (mut app, ctx) = with_clipboard("");
+    let svg = vectorcraft_engine::cmd::clipboard::Flavour {
+        mime: vectorcraft_engine::cmd::clipboard::SVG,
+        data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#.to_vec(),
+    };
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    // The page's paste event comes while the box has the keys, and its file is read after Enter.
+    let value_box = VectorcraftApp::value_box_has_keys(&ctx);
+    step(&mut app, &ctx, key(Key::Enter, ""));
+    assert!(circle(&app).is_some(), "Enter draws the circle");
+    let before = objects(&app);
+    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, value_box);
+    assert_eq!(objects(&app), before, "the late read pastes no art");
+    assert_eq!(app.ui.status, "The clipboard holds no text to paste");
 }
 
 /// The access tree has the box as a group named with its values, and a typed change is announced; a move of the

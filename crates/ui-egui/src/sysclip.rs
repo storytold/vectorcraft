@@ -1198,11 +1198,19 @@ impl VectorcraftApp {
                 && craft::ui::runtime::focus::focused_rec(ctx).is_none_or(|rec| rec.stop.keys.edits.contains(craft::behavior::EditCommand::Paste)))
     }
 
+    /// Whether a drawing tool's open value box had the keyboard after the window's last pass, for a host that reads a
+    /// paste between passes ([`Self::paste_from_host`]).
+    pub fn value_box_has_keys(ctx: &egui::Context) -> bool {
+        crate::canvas::value_box::had_keys(ctx)
+    }
+
     /// Paste `f`, which the host read from the system clipboard itself (a web page's paste carries
     /// pictures and files, egui's Paste event text only), as the paste chord `held` pastes:
-    /// unless a field or the Type tool has the keyboard, as with the paste keys. While a drawing tool's open value box
-    /// has the keyboard, Paste and Paste Without Formatting take no art, as with their keys; Paste in Place still pastes.
-    pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers) {
+    /// unless a field or the Type tool has the keyboard, as with the paste keys. When a drawing tool's open value box
+    /// had the keyboard as the paste came (`value_box`, from [`Self::value_box_has_keys`] then) or has it now, Paste and
+    /// Paste Without Formatting take no art, as with their keys, even if the box closed while the host read the paste;
+    /// Paste in Place still pastes.
+    pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers, value_box: bool) {
         if self.pastes_into_text(ctx) {
             return;
         }
@@ -1212,8 +1220,9 @@ impl VectorcraftApp {
             .map(|c| c.id)
             .filter(|id| id.starts_with("edit.paste"));
         let command = command.as_deref().unwrap_or("edit.paste");
-        if crate::canvas::value_box::takes_paste(command) && crate::canvas::value_box::has_keys(self, ctx) {
-            self.status(tl!("The clipboard holds no text to paste"));
+        // The box may also have taken the keys since the paste came, from input before it.
+        if crate::canvas::value_box::takes_paste(command) && (value_box || crate::canvas::value_box::has_keys(self, ctx)) {
+            self.status(crate::canvas::value_box::NO_TEXT);
             return;
         }
         self.clipboard_in = Some(f);

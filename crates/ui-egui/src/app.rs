@@ -870,6 +870,7 @@ impl VectorcraftApp {
                 }
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
+                crate::canvas::value_box::note_has_keys(self, &ctx);
                 io::save::after_ui(self, &ctx);
                 // A font folder problem that a font lookup found, in this pass or before, shows in
                 // the status bar once, in the next frame.

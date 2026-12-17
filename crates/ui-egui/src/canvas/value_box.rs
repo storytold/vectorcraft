@@ -193,19 +193,20 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
             finish_paste(app, text, decimal, view);
         }
         if dropped > 0 {
-            app.status(tl!("The paste was canceled before the clipboard could be read"));
+            app.status("The paste was canceled before the clipboard could be read");
         }
     }
     // Keep the offer even when a host event holds the paste until a later pass.
     #[cfg(any(windows, test))]
     if app.canvas.value_keys.iter().any(|key| matches!(key, ValueKey::Paste { input: PasteInput::Clipboard, .. })) {
         let textless = textless_paste(app);
+        let publishing = publishing(app, ui.ctx());
         for key in &mut app.canvas.value_keys {
             if let ValueKey::Paste { arrival, input, .. } = key
                 && matches!(input, PasteInput::Clipboard)
                 && let Some(read) = crate::sysclip::shortcut_paste_text(ui.ctx(), *arrival)
             {
-                *input = captured(read, textless.as_ref());
+                *input = captured(read, textless.as_ref(), publishing);
             }
         }
     }
@@ -245,6 +246,21 @@ pub(crate) fn has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
     !WindowHost::of(ctx).typing() && !app.dialog_has_keys() && !app.session.tool_wants_text() && app.session.tool_value_box_open()
 }
 
+/// Where each pass saves [`has_keys`] ([`note_has_keys`]).
+const HAS_KEYS: &str = "vectorcraft.value-box.has-keys";
+
+/// Saves after the window's pass whether the box has the keys, for a paste the host takes between passes
+/// ([`had_keys`]).
+pub(crate) fn note_has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let has = has_keys(app, ctx);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(HAS_KEYS), has));
+}
+
+/// Whether the box had the keys after the last pass ([`note_has_keys`]).
+pub(crate) fn had_keys(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(HAS_KEYS))).unwrap_or(false)
+}
+
 /// Paste and Paste Without Formatting for the open value box: they type in its active value as in a text field, and
 /// the document does not change. A Paste its key fired, which [`feed`] already ran in the order of the keys, runs
 /// nothing more. Another, from a menu, runs here while the box has the keys ([`has_keys`]). Returns whether the command
@@ -271,7 +287,7 @@ pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired
         if fired.source == FireSource::Key
             && let Some(read) = crate::sysclip::shortcut_paste_text(ctx, fired.time)
         {
-            let input = captured(read, textless_paste(app).as_ref());
+            let input = captured(read, textless_paste(app).as_ref(), publishing(app, ctx));
             paste(app, input, decimal_sign(&Env::of_root(ctx).units()), app.view_info());
             return true;
         }
@@ -279,6 +295,29 @@ pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired
     };
     paste(app, input, decimal_sign(&Env::of_root(ctx).units()), app.view_info());
     true
+}
+
+/// What the status bar says when a paste brings no text for the box.
+pub(crate) const NO_TEXT: &str = "The clipboard holds no text to paste";
+
+/// Paste or Paste Without Formatting (`id`) that an automation client invokes as a menu item (`ui.menu.invoke`), as
+/// [`paste_command`] runs the menu's: `None` when the box does not have the keys ([`has_keys`]), else an error when the
+/// clipboard held no text or the box took none of it.
+pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), &'static str>> {
+    if !takes_paste(id) || !has_keys(app, ctx) {
+        return None;
+    }
+    let view = app.view_info();
+    let before = cells(&app.session.overlays(view)).map(<[ValueCell]>::to_vec);
+    let text = app.field_paste_text();
+    let empty = text.as_deref().is_none_or(str::is_empty);
+    finish_paste(app, Ok(text), decimal_sign(&Env::of_root(ctx).units()), view);
+    let changed = cells(&app.session.overlays(app.view_info())).map(<[ValueCell]>::to_vec) != before;
+    Some(match (empty, changed) {
+        (true, _) => Err(NO_TEXT),
+        (false, false) => Err("The value box took none of the pasted text"),
+        (false, true) => Ok(()),
+    })
 }
 
 /// Types the first line of `input`'s text, trimmed, in the open box's active value, as typed characters: those the
@@ -308,13 +347,24 @@ fn textless_paste(app: &VectorcraftApp) -> Option<String> {
 }
 
 /// What a keyboard paste takes from the offer captured at its key: the offer's read, or with no text on the clipboard,
-/// `textless` ([`textless_paste`]).
+/// `textless` ([`textless_paste`]). While a Copy or Cut is still writing its formats (`publishing`), the paste takes the
+/// clipboard's text once they are written or have failed, as a paste into a text field does
+/// ([`VectorcraftApp::field_paste_text`]).
 #[cfg(any(windows, test))]
-fn captured(read: Option<crate::sysclip::DeferredClipboardRead>, textless: Option<&String>) -> PasteInput {
+fn captured(read: Option<crate::sysclip::DeferredClipboardRead>, textless: Option<&String>, publishing: bool) -> PasteInput {
     match (read, textless) {
+        _ if publishing => PasteInput::Clipboard,
         (Some(read), _) => PasteInput::Read(read),
         (None, textless) => PasteInput::Delivered(textless.cloned()),
     }
+}
+
+/// Whether a Copy or Cut is writing its formats, or was when this frame's tick began: a write the tick finished came
+/// after the offer a paste key captured, as for a paste into a text field
+/// ([`VectorcraftApp::write_formats_before_text_input`]).
+#[cfg(any(windows, test))]
+fn publishing(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    app.clipboard_publishing.is_pending() || ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("clipboard.pending-at-tick"))).unwrap_or(false)
 }
 
 /// The text a finished read of `held` types, for a paste pressed while `copied` was the number of the latest Copy or
@@ -346,7 +396,7 @@ fn finish_paste(app: &mut VectorcraftApp, text: Result<Option<String>, String>, 
         }
     };
     let Some(text) = text.filter(|text| !text.is_empty()) else {
-        app.status(tl!("The clipboard holds no text to paste"));
+        app.status(NO_TEXT);
         return;
     };
     let line = swap_marks(text.lines().next().unwrap_or_default().trim(), decimal);
