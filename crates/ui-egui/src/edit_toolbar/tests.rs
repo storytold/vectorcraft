@@ -648,10 +648,14 @@ fn the_drawer_menu_names_basic_and_advanced_and_checks_the_layout_shown() {
         let checks = (window.toggled("Basic"), window.toggled("Advanced"));
         assert_eq!(checks, (Some(Mixed::Same(!shown)), Some(Mixed::Same(shown))), "only the layout shown is checked");
         window.click(pick);
-        assert_eq!(window.app().ui.toolbar_advanced, !shown, "{pick} switches the Tools panel");
+        {
+            let app = window.app();
+            assert_eq!(app.ui.toolbar_advanced, !shown, "{pick} switches the Tools panel");
+            assert!(app.ui.tools_drawer, "{pick} keeps the drawer open");
+            assert_eq!(crate::custom_toolbars::drawer_target(&app.ui), None, "{pick} takes the drawer to the Tools panel");
+        }
         window.frame();
     }
-    assert_eq!(crate::custom_toolbars::drawer_target(&window.app().ui), None, "the drawer went to the Tools panel");
 }
 
 /// `window.toolbarAdvanced` is checked by its `advanced` param against the Tools panel's layout, by
@@ -669,6 +673,7 @@ fn the_advanced_item_is_checked_by_its_layout_param() {
         assert_eq!(checked(json!({ "advanced": !advanced })), Some(false), "the other layout");
         assert_eq!(checked(json!({ "advanced": "true" })), Some(false), "a param the command rejects");
         assert!(app.run("window.toolbarAdvanced", json!({ "advanced": "true" })).is_err());
+        assert_eq!(app.ui.toolbar_advanced, advanced, "a rejected param leaves the layout");
     }
 }
 
