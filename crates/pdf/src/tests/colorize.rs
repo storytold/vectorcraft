@@ -2532,10 +2532,13 @@ fn a_pattern_first_encountered_at_the_depth_limit_is_scanned_when_painted_direct
 /// `w` × 1 pixels of `hex` samples, with dictionary entries `more` and the objects `extra` after
 /// its tint transform.
 fn inks_report(names: &str, program: &str, w: u32, hex: &str, more: &str, extra: &[&str]) -> ImportReport {
-    let inputs = names.split_whitespace().count();
+    tint_report(names, &type4(program, names.split_whitespace().count()), w, hex, more, extra)
+}
+
+/// [`inks_report`] with the tint transform object `tint` written out.
+fn tint_report(names: &str, tint: &str, w: u32, hex: &str, more: &str, extra: &[&str]) -> ImportReport {
     let space = format!("[/DeviceN [{names}] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
-    let tint = type4(program, inputs);
-    let mut objects = vec![tint.as_str()];
+    let mut objects = vec![tint];
     objects.extend_from_slice(extra);
     separation_report(&space, w, 8, more, hex, &objects, "q 80 0 0 10 10 20 cm /Im1 Do Q")
 }
@@ -2573,6 +2576,15 @@ fn a_devicen_image_of_three_or_four_inks_keeps_its_plates() {
             plates: vec![("Cyan", vec![16, 255]), ("Magenta", vec![32, 0]), ("Black", vec![48, 128]), ("SpotYellow", vec![64, 255])],
             spots: vec![("SpotYellow", [0.0, 0.0, 1.0, 0.0])],
             composite: vec![16, 32, 64, 48, 255, 0, 255, 128],
+        },
+        // Black and three spot inks: (k, a, b, c) → (a, b, c, k).
+        Case {
+            names: "/Black /SpotA /SpotB /SpotC",
+            program: "{ 4 -1 roll }",
+            hex: "FF00000000FF8040",
+            plates: vec![("Black", vec![255, 0]), ("SpotA", vec![0, 255]), ("SpotB", vec![0, 128]), ("SpotC", vec![0, 64])],
+            spots: vec![("SpotA", [1.0, 0.0, 0.0, 0.0]), ("SpotB", [0.0, 1.0, 0.0, 0.0]), ("SpotC", [0.0, 0.0, 1.0, 0.0])],
+            composite: vec![0, 0, 0, 255, 255, 128, 64, 0],
         },
         // Spot inks only: (a, b, c) → (a, b, c, c).
         Case {
@@ -2641,26 +2653,75 @@ fn a_devicen_image_of_three_inks_keeps_its_soft_mask() {
 /// Images of several inks whose plates can't be kept exactly open in RGB with a warning and add no
 /// spot swatch: five inks (more than the four process channels a tint transform can copy them
 /// into), two inks in one channel, a process ink in another plate's channel, a tint transform that
-/// copies each ink alone but not the samples together, a spot ink the file defines a second way,
-/// and two spot inks without a process plate, which two-ink images don't keep.
+/// copies each ink alone but not the inks together, a spot ink the file defines a second way, two
+/// spot inks without a process plate, which two-ink images don't keep, and tint transforms outside
+/// what the two-ink proof reads: another operator, a Domain or Range other than unit intervals
+/// written in place, or a dictionary over its size.
 #[test]
 fn a_devicen_image_of_several_inks_whose_plates_cant_be_kept_uses_its_alternate() {
     let three = "/Black /SpotRed /SpotBlue";
+    let projection = "{ exch dup 4 -1 roll }";
     let other_blue = "[/Separation /SpotBlue /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 1 0 0] /N 1 >>]";
-    for (case, names, program, w, hex, extra) in [
-        ("five inks", "/Cyan /Magenta /Yellow /Black /SpotRed", "{ pop }", 1, "1020304050", vec![]),
-        ("two inks in one channel", three, "{ dup 2 index add 3 -1 roll 4 -1 roll }", 2, "00FF0000FF00", vec![]),
-        ("black in the cyan channel", three, "{ exch dup 4 -1 roll 4 1 roll }", 2, "FF000000FF00", vec![]),
-        ("inks that copy alone but not together", three, "{ exch dup 4 -1 roll 1 index 1 exch sub mul }", 2, "FF0000FFFF00", vec![]),
-        ("conflicting spot definition", three, "{ exch dup 4 -1 roll }", 2, "FF000000FF00", vec![other_blue]),
-        ("two spot inks", "/SpotRed /SpotBlue", "{ exch dup 0 }", 2, "FF0000FF", vec![]),
+    let tint = |dict: &str, code: &str| format!("<< /FunctionType 4 {dict} /Length {} >>\nstream\n{code}\nendstream", code.len());
+    let unit = "/Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1 0 1]";
+    let range_ref = format!("/Domain [0 1 0 1 0 1] /Range {} 0 R", first_extra(1) + 2);
+    let padded = format!("{unit} /Padding ({})", "x".repeat(4096));
+    for (case, names, function, w, hex, extra) in [
+        ("five inks", "/Cyan /Magenta /Yellow /Black /SpotRed", type4("{ pop }", 5), 1, "1020304050", vec![]),
+        // SpotRed → cyan and yellow, SpotBlue → cyan.
+        ("two inks in one channel", three, type4("{ exch dup dup 5 1 roll 2 exch roll 4 2 roll }", 3), 2, "00FF0000FF00", vec![]),
+        ("black in the cyan channel", three, type4("{ exch dup 4 -1 roll 4 1 roll }", 3), 2, "FF000000FF00", vec![]),
+        // SpotRed swaps the cyan and black outputs, which only shows with Black or SpotBlue on too.
+        (
+            "inks that copy alone but not together",
+            three,
+            type4("{ 3 1 roll dup dup 5 2 roll 2 exch roll exch 4 1 roll }", 3),
+            2,
+            "FF0000FFFF00",
+            vec![],
+        ),
+        ("conflicting spot definition", three, type4(projection, 3), 2, "FF000000FF00", vec![other_blue]),
+        ("two spot inks", "/SpotRed /SpotBlue", type4("{ exch dup 0 }", 2), 2, "FF0000FF", vec![]),
+        ("an operator the proof doesn't read", three, type4("{ exch dup 4 -1 roll 0 add }", 3), 2, "FF000000FF00", vec![]),
+        ("no range", three, tint("/Domain [0 1 0 1 0 1]", projection), 2, "FF000000FF00", vec![]),
+        ("a wider domain", three, tint("/Domain [0 2 0 1 0 1] /Range [0 1 0 1 0 1 0 1]", projection), 2, "FF000000FF00", vec![]),
+        ("a range by reference", three, tint(&range_ref, projection), 2, "FF000000FF00", vec!["[0 1 0 1 0 1 0 1]"]),
+        ("a dictionary over 4096 bytes", three, tint(&padded, projection), 2, "FF000000FF00", vec![]),
     ] {
-        let r = inks_report(names, program, w, hex, "", &extra);
+        let r = tint_report(names, &function, w, hex, "", &extra);
         let blobs = image_blobs(&r.document);
         assert_eq!(blobs.len(), 1, "{case}");
         let (blob, colorized) = &blobs[0];
         assert!(!blob.is_separated() && !blob.is_cmyk() && !colorized, "{case}");
         assert!(r.document.swatches_iter().all(|s| !s.spot), "{case}");
         assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN images with unsupported ink definitions")), "{case}: {:?}", r.warnings);
+    }
+}
+
+/// Two images of three inks whose spaces name the same inks and tint transform object but are
+/// written apart, one with its alternate by reference, keep their plates and share each spot
+/// swatch, as duotones' do.
+#[test]
+fn duplicate_spaces_of_three_inks_with_equivalent_alternates_keep_the_same_spots() {
+    let base = first_extra(1);
+    let projection = type4("{ exch dup 4 -1 roll }", 3);
+    let image = |space| {
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 13 >>\nstream\nFF000000FF00>\nendstream"
+        )
+    };
+    let first = image(format!("[/DeviceN [/Black /SpotRed /SpotBlue] /DeviceCMYK {} 0 R]", base + 2));
+    let resources = format!("/XObject << /Im1 {base} 0 R /Im2 {} 0 R >>", base + 1);
+    let content = "q 80 0 0 10 10 20 cm /Im1 Do Q q 80 0 0 10 10 60 cm /Im2 Do Q";
+    for alternate in ["/DeviceCMYK".to_owned(), format!("{} 0 R", base + 3)] {
+        let second = image(format!("[/DeviceN [/Black  /SpotRed /SpotBlue] {alternate} {} 0 R]", base + 2));
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, content) };
+        let report = import_with_report(&pdf_with(&[page], &[&first, &second, &projection, "/DeviceCMYK"], None), &ImportOptions::default()).unwrap();
+        let images = image_blobs(&report.document);
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().all(|(image, _)| image.is_separated()), "{alternate}: {:?}", report.warnings);
+        for spot in ["SpotRed", "SpotBlue"] {
+            assert_eq!(report.document.swatches_iter().filter(|swatch| swatch.spot && swatch.name == spot).count(), 1, "{alternate}: {spot}");
+        }
     }
 }

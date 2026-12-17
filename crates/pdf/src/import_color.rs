@@ -43,9 +43,16 @@ struct RasterInkSpace<'p> {
 
 /// DeviceN (and Separation) colorants that are process plates, in CMYK channel order.
 const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
-/// The longest tint transform program evaluated for an image of three or more inks: the limit of
-/// the two-ink proof (`Function::unit_2_to_4_projection`).
+/// Limits on the tint transform of an image of three or more inks, those of the two-ink proof
+/// (`Function::unit_2_to_4_projection`): its program's bytes, its dictionary's bytes, its
+/// operators and its stack.
 const MAX_PROJECTION_PROGRAM: usize = 512;
+const MAX_PROJECTION_DICT: usize = 4096;
+const MAX_PROJECTION_OPS: usize = 32;
+const MAX_PROJECTION_STACK: usize = 16;
+/// The most distinct pixels [`RasterInks::shows`] remembers; past it, a pixel is evaluated each
+/// time it comes.
+const MAX_SHOWN_PIXELS: usize = 1 << 20;
 
 /// The plates of a mixed-ink raster in source order, before their samples are read.
 pub(crate) struct RasterInks {
@@ -72,8 +79,11 @@ impl RasterInks {
         let mut seen = HashSet::new();
         samples.chunks_exact(n).all(|px| {
             let key = px.iter().fold(0u32, |k, &v| (k << 8) | u32::from(v));
-            if !seen.insert(key) {
+            if seen.contains(&key) {
                 return true;
+            }
+            if seen.len() < MAX_SHOWN_PIXELS {
+                seen.insert(key);
             }
             let input: SmallVec<[f32; 4]> = px.iter().map(|&v| f32::from(v) / 255.0).collect();
             eval_cmyk(function, &input).is_some_and(|out| out.iter().zip(projection).all(|(&v, input)| v == input.map_or(0, |i| px[i])))
@@ -82,11 +92,60 @@ impl RasterInks {
 }
 
 /// The CMYK a tint transform gives `input`, in 8-bit steps; `None` when it gives other than four
-/// components.
+/// components or one that isn't a number.
 fn eval_cmyk(function: &Function, input: &[f32]) -> Option<[u8; 4]> {
     let out = function.eval(input.iter().copied().collect())?;
     let out: [f32; 4] = out.as_slice().try_into().ok()?;
-    Some(out.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+    out.iter().all(|v| v.is_finite()).then(|| out.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+}
+
+/// Does `dict` give `key` as a direct array of exactly `count` intervals `0 1`, as the two-ink
+/// proof requires of a tint transform's Domain and Range?
+fn unit_intervals(dict: &Dict<'_>, key: &[u8], count: usize) -> bool {
+    let Some(MaybeRef::NotRef(array)) = dict.get_raw::<Array<'_>>(key) else { return false };
+    let mut expected = [0.0, 1.0].into_iter().cycle();
+    let mut n = 0;
+    for item in items(&array) {
+        n += 1;
+        if n > count * 2 || !matches!(item, MaybeRef::NotRef(Object::Number(v)) if Some(v.as_f64()) == expected.next()) {
+            return false;
+        }
+    }
+    n == count * 2
+}
+
+/// Is `program` a calculator function of `inputs` inputs written only with the operators the
+/// two-ink proof reads (`dup`, `exch`, `roll` and whole numbers), within its operator and stack
+/// limits, leaving four values? Whitespace separates the operators; comments, nested procedures
+/// and any other operator are refused.
+fn projection_program(program: &[u8], inputs: usize) -> bool {
+    let Ok(text) = std::str::from_utf8(program) else { return false };
+    let Some(body) = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0').strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
+        return false;
+    };
+    let mut depth = inputs;
+    let mut ops = 0;
+    for token in body.split(|c: char| c.is_ascii_whitespace() || c == '\0').filter(|t| !t.is_empty()) {
+        ops += 1;
+        let next = match token {
+            "dup" => depth.checked_add(1),
+            "exch" => depth.checked_sub(2).map(|_| depth),
+            "roll" => depth.checked_sub(2),
+            literal => {
+                // Whole numbers that an f32 holds exactly, as the proof admits.
+                let whole = literal.strip_prefix(['-', '+']).unwrap_or(literal);
+                let exact = !whole.is_empty()
+                    && whole.bytes().all(|b| b.is_ascii_digit())
+                    && literal.parse::<i32>().is_ok_and(|v| v.unsigned_abs() <= 1 << 24);
+                exact.then_some(depth + 1)
+            }
+        };
+        match next {
+            Some(d) if d <= MAX_PROJECTION_STACK && ops <= MAX_PROJECTION_OPS => depth = d,
+            _ => return false,
+        }
+    }
+    depth == 4
 }
 
 fn round3(v: f32) -> f32 {
@@ -411,7 +470,14 @@ impl<'p> Colors<'p> {
             }
         }
         let (tint, program) = raster_tint(a, names.len())?;
-        if program.len() > MAX_PROJECTION_PROGRAM {
+        let Object::Stream(stream) = &tint else { return None };
+        let dict = stream.dict();
+        if program.len() > MAX_PROJECTION_PROGRAM
+            || dict.data().len() > MAX_PROJECTION_DICT
+            || !unit_intervals(dict, b"Domain", names.len())
+            || !unit_intervals(dict, b"Range", 4)
+            || !projection_program(program, names.len())
+        {
             return None;
         }
         let function = Function::new(&tint)?;

@@ -2557,12 +2557,14 @@ the spot ink becomes a global spot swatch, and a supported gray soft mask become
 Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
 each ink into its own CMYK channels.
 A DeviceN image of three or four inks, process plates and spot inks in any order with at least one spot ink, opens the
-same way, with a swatch for each spot ink. Its calculator function must show no ink as no color and each ink alone at
-100 % in CMYK channels no other ink uses, a process plate in its own channel only. The importer evaluates the function
-once for each distinct pixel of the image and keeps the plates only when it copies each ink into its channels there.
-Its program can be up to 512 bytes. Five or more inks, and two spot inks without a process plate, use the alternate
-appearance. Images can have up to 4,194,304 pixels with unfiltered or ASCIIHex-encoded 8-bit
-samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
+same way, with a swatch for each spot ink. Its calculator function has the form the two-ink check reads: a Domain of
+unit intervals and a Range of four, written in place, a dictionary of up to 4,096 bytes, and a program of up to 512
+bytes and 32 operators that uses only `dup`, `exch`, `roll` and whole numbers. It must show no ink as no color and
+each ink alone at 100 % in CMYK channels no other ink uses, a process plate in its own channel only. The importer
+evaluates the function for each distinct pixel of the image and keeps the plates only when it copies each ink into its
+channels there. Five or more inks, and two spot inks without a process plate, use the alternate appearance.
+Images can have up to 4,194,304 pixels with two inks (3,355,443 with three and 2,796,202 with four), with unfiltered
+or ASCIIHex-encoded 8-bit samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
 entries such as Decode, Interpolate, and Intent. The draw needs full fill opacity, normal blending, and no graphics-state
 soft mask, fill overprint, or isolated or knockout group.
 The file must be unencrypted, with a classic cross-reference table of up to 1,024 entries and a file size of up to 8 MiB.
