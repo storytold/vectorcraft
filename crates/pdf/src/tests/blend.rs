@@ -703,3 +703,26 @@ fn type_path_review_knockout_preflight_reads_frame_patterns() {
         assert_eq!(warns_of_brushes(d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))), true), brushed);
     }
 }
+
+#[test]
+fn knockout_preflight_uses_sampled_symbol_paints() {
+    use std::sync::Arc;
+
+    use craft_geom::Affine;
+    use vectorcraft_doc::{NodeKind, PatternDef, Symbol};
+
+    for (brushed, sampled, warns) in [(false, false, false), (true, false, true), (true, true, false)] {
+        let mut doc = Document::new(200.0, 200.0);
+        let bounds = Rect::new(60.0, 50.0, 160.0, 150.0);
+        let tile = if brushed { brushed_square() } else { rect(bounds, (1.0, 1.0, 1.0)) };
+        doc.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let mut art = rect(bounds, (1.0, 1.0, 1.0));
+        art.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        doc.symbols.push(Symbol { dynamic: false, name: "Sampled".into(), art: Arc::new(art) });
+        let mut instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
+        if sampled {
+            instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        }
+        assert_eq!(warns_of_brushes(doc, instance, true), warns, "brushed={brushed}, sampled={sampled}");
+    }
+}

@@ -8,8 +8,6 @@ use super::{
 
 pub(super) use crate::surface::xf;
 
-pub(super) use vectorcraft_doc::MAX_INLINE_DEPTH;
-
 /// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
 pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
 

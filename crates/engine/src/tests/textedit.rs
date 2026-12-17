@@ -2100,6 +2100,101 @@ fn select_all_edits_the_first_frame_that_holds_text() {
     assert_eq!((obj(&s, a).plain_text(), obj(&s, b).plain_text()), (String::new(), String::new()));
 }
 
+/// The journal of `s` replayed in a new session, where no text is being edited.
+fn replayed(s: &Session) -> Session {
+    let mut r = Session::new();
+    for (id, p) in s.journal.iter() {
+        r.execute(id, p).unwrap();
+    }
+    r
+}
+
+/// A replay of Select All of the text being edited leaves the selection as it was, alone or as a
+/// batch step, and selects the frame of threaded text that it selected.
+#[test]
+fn select_all_of_the_text_being_edited_replays_the_same_selection() {
+    for (batch, typed) in [(false, false), (true, false), (false, true)] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+        let id = text(&mut s, "abc def");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 7, "caret": 7}));
+        assert!(s.tool_wants_text());
+        if typed {
+            s.tool_text("!", ViewInfo::default()).unwrap();
+        }
+        if batch {
+            s.execute("command.batch", &json!({"commands": [{"command": "select.all"}]})).unwrap();
+        } else {
+            s.execute("select.all", &json!({})).unwrap();
+        }
+        assert_eq!(s.in_interaction(), typed, "batch {batch}, typed {typed}: the typing goes on");
+        // Leaving the Type tool ends the typing.
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let at = format!("batch {batch}, typed {typed}");
+        assert_eq!(s.doc().unwrap().selection.objects, [id], "{at}");
+        let r = replayed(&s);
+        assert_eq!(r.doc().unwrap().selection.objects, [id], "{at}: the replay keeps the text selected");
+        let typed_text = if typed { "abc def!" } else { "abc def" };
+        assert_eq!(obj(&s, id).plain_text(), typed_text, "{at}: the typing is kept");
+        assert_eq!(obj(&r, id).plain_text(), typed_text, "{at}: the replay types the same text");
+    }
+    // The frame it selected is journaled also when the params give `editing: true`.
+    for params in [json!({}), json!({"editing": true})] {
+        let (mut s, a, _, _) = threaded_story_edited_in_its_second_frame();
+        let start = s.journal.len();
+        s.execute("select.all", &params).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, [a], "{params}");
+        assert_eq!(replayed(&s).doc().unwrap().selection.objects, [a], "{params}: the replay selects the story's first frame");
+        // An action recorded around it does not name this document's frame.
+        assert_eq!(s.journal_for_action(start), [("select.all".to_string(), json!({"editing": true}))], "{params}");
+    }
+}
+
+/// `select.all` takes `editing` as true or the id of a type object, and selects every object
+/// without it.
+#[test]
+fn select_all_checks_editing() {
+    let mut s = session();
+    let r = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let id = text(&mut s, "abc");
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    for bad in [json!(false), json!("1"), json!(-1), json!(99_999), r.clone()] {
+        assert!(s.execute("select.all", &json!({"editing": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(r.as_u64().unwrap())], "{bad}: the selection stays");
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.all", &json!({"editing": true})).unwrap(), json!({"count": 0}));
+    assert_eq!(s.execute("select.all", &json!({"editing": id.0})).unwrap(), json!({"count": 1}));
+    assert_eq!(s.doc().unwrap().selection.objects, [id]);
+    assert_eq!(s.execute("select.all", &json!({"editing": null})).unwrap(), json!({"count": 2}));
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.all", &json!({})).unwrap(), json!({"count": 2}));
+    // A bad value is refused also while text is being edited.
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 0}));
+    assert!(s.tool_wants_text());
+    assert!(s.execute("select.all", &json!({"editing": false})).is_err(), "while text is being edited");
+}
+
+/// When the story's first frame is on a locked artboard, a replay of Select All of the text being
+/// edited ends with the art selection the command left.
+#[test]
+fn select_all_of_a_story_whose_first_frame_is_on_a_locked_artboard_replays_the_same_selection() {
+    let (mut s, a, b, _) = threaded_story_edited_in_its_second_frame();
+    s.execute("artboard.new", &json!({"x": 0, "y": 0, "width": 180, "height": 100})).unwrap();
+    let last = s.doc().unwrap().doc.artboards.len() - 1;
+    s.execute("artboard.setProps", &json!({"index": last, "locked": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b.0, "anchor": 0, "caret": 0}));
+    assert!(s.tool_wants_text());
+    let o = s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(o["editing"], json!(a.0));
+    let live = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(replayed(&s).doc().unwrap().selection.objects, live, "the replay ends with the same selection");
+}
+
 #[test]
 fn the_eyedropper_styles_the_whole_story_that_select_all_selected() {
     let (mut s, a, b, _) = threaded_story_edited_in_its_second_frame();

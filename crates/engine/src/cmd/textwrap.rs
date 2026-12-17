@@ -5,12 +5,41 @@
 //! `TextObject::wrap` (text space); the layout engine subtracts them from each line's span.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeId, NodeKind, TextWrap};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
+
+/// Share the copy budget for stored-art writeback and automatic layer reflow
+/// across all roots and passes of one edit.
+pub(crate) struct WrapRefreshBudget(usize);
+
+impl WrapRefreshBudget {
+    pub(crate) fn new() -> Self {
+        Self(2_000_000)
+    }
+
+    pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
+        let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, group);
+        self.charge(units, "Text Wrap: stored artwork exceeds the wrap work limit")?;
+        Ok(vectorcraft_doc::text::resolve_symbol_wrap(art, group, refresh_bounds))
+    }
+
+    pub(crate) fn refresh_layers(&mut self, before: &Document, doc: &mut Document) -> Result<()> {
+        let changed = vectorcraft_doc::text::resolve_wrap_bounded(before, doc, &mut self.0)
+            .ok_or_else(|| EngineError::Other("Text Wrap: layer refresh exceeds the wrap work limit".into()))?;
+        refresh_layout_bounds(doc, changed);
+        Ok(())
+    }
+
+    fn charge(&mut self, units: usize, message: &str) -> Result<()> {
+        self.0 = self.0.checked_sub(units).ok_or_else(|| EngineError::Other(message.into()))?;
+        Ok(())
+    }
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -210,7 +239,12 @@ pub(crate) fn refresh_after_measurement(doc: &mut Document) -> Option<&'static s
 
 /// Re-resolve the wrap shapes of every area text object (called after each edit).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) {
-    for id in vectorcraft_doc::text::resolve_wrap(Some(before), doc) {
+    let changed = vectorcraft_doc::text::resolve_wrap(Some(before), doc);
+    refresh_layout_bounds(doc, changed);
+}
+
+fn refresh_layout_bounds(doc: &mut Document, changed: Vec<NodeId>) {
+    for id in changed {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
             refresh_bounds(t);
         }
@@ -392,6 +426,102 @@ mod tests {
             .unwrap()["id"]
             .as_u64()
             .unwrap()
+    }
+
+    #[test]
+    fn releasing_one_wrap_reuses_the_other_shapes_when_a_rebuild_exceeds_the_budget() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let text = NodeId(area_type(&mut s));
+        let first = s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let middle = ellipse(&mut s);
+        let last = s.execute("shape.rectangle", &json!({"x": 240, "y": 150, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids":[first,middle,last]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut staged = (*before).clone();
+        staged.node_mut(NodeId(middle)).unwrap().extras_mut().wrap = None;
+        let mut rebuilt = staged.clone();
+        super::refresh(&before, &mut rebuilt);
+        // Three cached shapes each have one copied subpath and one shared anchor chunk.
+        let mut too_little = super::WrapRefreshBudget(8);
+        let unchanged = staged.clone();
+        assert!(too_little.refresh_layers(&before, &mut staged).is_err());
+        assert_eq!(staged.node(text), unchanged.node(text));
+        let mut budget = super::WrapRefreshBudget(9);
+        assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
+        budget.refresh_layers(&before, &mut staged).unwrap();
+        assert_eq!(budget.0, 0);
+        assert_eq!(staged.node(text), rebuilt.node(text));
+        let NodeKind::Text(text) = &staged.node(text).unwrap().kind else { panic!("expected area type") };
+        assert_eq!(text.wrap.len(), 2);
+    }
+
+    #[test]
+    fn releasing_wraps_can_reuse_one_layer_and_rebuild_another() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let text = NodeId(area_type(&mut s));
+        let first = s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let middle = ellipse(&mut s);
+        let last = s.execute("shape.rectangle", &json!({"x": 240, "y": 150, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids":[first,middle,last]})).unwrap();
+        let other = NodeId(area_type(&mut s));
+        let extra = s.execute("shape.rectangle", &json!({"x": 20, "y": 50, "width": 50, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Create a separate wrap stack", |doc, _| {
+            let above = doc.add_layer(Some("Other"));
+            for id in [other, NodeId(extra)] {
+                let mut node = std::sync::Arc::unwrap_or_clone(doc.remove(id)?);
+                node.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+                doc.insert(Some(above), usize::MAX, node)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut staged = (*before).clone();
+        for id in [NodeId(middle), other] {
+            staged.node_mut(id).unwrap().extras_mut().wrap = None;
+        }
+        let mut expected = staged.clone();
+        super::refresh(&before, &mut expected);
+
+        // The first layer retains three cached records to remove one. The second
+        // rebuilds one four-anchor outline and copies it to its newly exposed frame.
+        let mut budget = super::WrapRefreshBudget(9 + 2 * (4 + 1 + 1));
+        assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
+        let NodeKind::Text(frame) = &staged.node(other).unwrap().kind else { panic!("expected area type") };
+        assert!(frame.wrap.is_empty());
+        budget.refresh_layers(&before, &mut staged).unwrap();
+        assert_eq!(staged.node(text), expected.node(text));
+        assert_eq!(staged.node(other), expected.node(other));
+        let NodeKind::Text(frame) = &staged.node(other).unwrap().kind else { panic!("expected area type") };
+        assert_eq!(frame.wrap.len(), 1);
+        assert_eq!(budget.0, 0);
+    }
+
+    #[test]
+    fn text_only_edits_keep_cached_wrap_at_zero_budget() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width":600,"height":600})).unwrap();
+        let frame = NodeId(area_type(&mut s));
+        let source = NodeId(ellipse(&mut s));
+        s.execute("object.textWrap.make", &json!({"ids":[source.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        for edit in ["text", "frame", "source", "cache"] {
+            let mut staged = (*before).clone();
+            let node = staged.node_mut(frame).unwrap();
+            let NodeKind::Text(text) = &mut node.kind else { panic!("expected area type") };
+            match edit {
+                "text" => text.runs[0].text.push_str(" edited"),
+                "frame" => text.xf *= craft_geom::Affine::translate((5.0, 0.0)),
+                "cache" => text.wrap.clear(),
+                _ => staged.node_mut(source).unwrap().extras_mut().wrap.as_mut().unwrap().offset += 1.0,
+            }
+            let snapshot = staged.clone();
+            let mut budget = super::WrapRefreshBudget(0);
+            assert_eq!(budget.refresh_layers(&before, &mut staged).is_ok(), edit == "text", "{edit}");
+            assert!(std::sync::Arc::ptr_eq(&staged.layers[0], &snapshot.layers[0]));
+        }
     }
 
     fn ellipse(s: &mut Session) -> u64 {

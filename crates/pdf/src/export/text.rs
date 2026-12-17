@@ -1,6 +1,7 @@
 use craft_geom::Point;
 
-use super::exporter::{GlyphLine, MAX_INLINE_DEPTH, blend, in_range, norm, to_path, writable, xf};
+use super::MAX_INLINE_DEPTH;
+use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
 use super::images::embed;
 use super::nodes::PaintOverprint;
 use super::{
@@ -23,9 +24,8 @@ impl Exporter<'_> {
             self.shape(s, &shape, &path.to_bezpath(), *rule, page);
         }
         let doc = self.doc;
-        let resolved = doc.inline_resolved(t);
+        let (resolved, layout) = super::text_layout(doc, t);
         let t = &*resolved;
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let source_xf = vectorcraft_doc::placed_document::mounted_source_xf(n, t.xf, self.mounted_origin);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         // Ruby can't be real text in one run (it isn't characters of the base text): the type's
