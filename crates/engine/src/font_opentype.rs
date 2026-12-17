@@ -1202,9 +1202,14 @@ pub(crate) fn add_tables(
     caret_gdef(letters, ids, 0, &BTreeMap::new())
 }
 
-/// Checks that each ligature's last caret lies below the advance that `advance` returns for its glyph.
+/// Checks that caret glyphs are spacing glyphs and their last caret lies inside the glyph advance.
 pub(crate) fn validate_ligature_caret_bounds(letters: &Letters, advance: impl Fn(char) -> u16) -> Result<(), String> {
+    let anchors = &letters.plan.anchors;
+    let positions_marks = anchors.positions_marks();
     for (&ch, carets) in &letters.plan.ligature_carets {
+        if positions_marks && anchors.is_mark(ch) {
+            return Err(format!("Set carets only on ligature glyphs that are not combining marks.\n{ch}"));
+        }
         let advance = advance(ch);
         if carets.last().is_some_and(|&last| i32::from(last) >= i32::from(advance)) {
             return Err(format!("Place each ligature caret inside the glyph advance.\n{ch}"));
@@ -2069,6 +2074,35 @@ mod tests {
     }
 
     #[test]
+    fn ligature_caret_lists_reject_unanchored_marks_when_positioning_marks() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{300}', '\u{301}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features {
+            ligatures: "fi=\u{301}".into(),
+            ligature_carets: "\u{301}=100".into(),
+            base_anchors: "A=top:300:650".into(),
+            mark_anchors: "\u{300}=top:30:0".into(),
+            ..Default::default()
+        };
+        features.validate_draft(&mut glyphs, false)?;
+        let expected = "Set carets only on ligature glyphs that are not combining marks.\n\u{301}";
+        let error = validate_ligature_caret_bounds(&glyphs, |ch| glyphs[&ch].1).err().ok_or("Settings accepted carets on an unanchored mark")?;
+        assert_eq!(error, expected);
+
+        features.apply(&mut glyphs)?;
+        let error = export(&glyphs, "Caret Proof", "", "ttf").err().ok_or("Export accepted carets on an unanchored mark")?;
+        assert_eq!(error, expected);
+
+        features.mark_anchors.clear();
+        features.validate_draft(&mut glyphs, false)?;
+        validate_ligature_caret_bounds(&glyphs, |ch| glyphs[&ch].1)?;
+        Ok(())
+    }
+
+    #[test]
     fn ligature_caret_lists_count_ligature_inputs_with_out_of_order_marks() -> Result<(), String> {
         let mut glyphs = sample();
         let drawing = glyphs[&'A'].clone();
@@ -2112,6 +2146,15 @@ mod tests {
         features.ligature_carets = "ﬁ=150".into();
         let error = features.apply(&mut glyphs).err().ok_or("Conflicting counts after chained substitutions were accepted")?;
         assert!(error.starts_with("Substitute ligatures with different numbers of characters"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_caret_lists_count_alternates_of_ligature_outputs() -> Result<(), String> {
+        let mut glyphs = sample();
+        let features = Features { ligatures: "fi=ﬁ".into(), alternates: "ﬁ=A".into(), ligature_carets: "A=100".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligature_carets, BTreeMap::from([('A', vec![100])]));
         Ok(())
     }
 

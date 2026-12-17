@@ -4627,13 +4627,14 @@ mod tests {
         ])?;
         let mut session = crate::Session::new();
         session.add_document(doc, None);
+        // The base anchor on U+0300 keeps it out of the mark class, so the caret check reaches the chain.
         let settings = json!({
             "family": "Draft",
             "features": {
                 "ligatures": "fi=\u{300}",
                 "ligatureCarets": "\u{300}=150",
                 "components": "\u{300}=\u{301},\u{301}=f",
-                "baseAnchors": "f=top:220:700",
+                "baseAnchors": "f=top:220:700,\u{300}=top:30:700",
                 "markAnchors": "\u{301}=top:30:0",
             }
         });
