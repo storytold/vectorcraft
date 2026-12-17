@@ -1189,6 +1189,59 @@ mod tests {
         assert!(without_transparent_strokes(&n).appearance.stroke().is_none());
     }
 
+    #[test]
+    fn transparent_stroke_rows_are_kept_for_row_effects_that_read_them() {
+        use crate::cmd::pathops::without_transparent_strokes;
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Appearance, AppearanceItem, StrokeLayer};
+
+        let filled = || {
+            let mut n = Node::path(
+                super::super::NodeId(1),
+                craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0),
+            );
+            n.appearance.stroke_mut().unwrap().opacity = 0.0;
+            n
+        };
+        let outline = Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+
+        // A fill's Outline Stroke takes its settings from the topmost stroke.
+        let mut n = filled();
+        n.appearance.items[0].effects_mut().push(outline.clone());
+        assert_eq!(without_transparent_strokes(&n).as_ref(), &n);
+        n.appearance.items[0].effects_mut()[0].visible = false;
+        assert!(without_transparent_strokes(&n).appearance.stroke().is_none());
+
+        // With an opaque stroke on top, the effect reads that stroke, and the lower one can go.
+        let mut n = filled();
+        n.appearance.items[0].effects_mut().push(outline);
+        let top = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        n.appearance.items.push(AppearanceItem::Stroke(top.clone()));
+        let filtered = without_transparent_strokes(&n);
+        assert_eq!(filtered.appearance.items.len(), 2);
+        assert_eq!(filtered.appearance.stroke(), Some(&top));
+
+        // An unpainted stroke on top gives the effect its 1 pt default with or without the rows.
+        let mut n = filled();
+        n.appearance.items[0].effects_mut().push(Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true });
+        let mut unpainted = StrokeLayer::new(Paint::None, 2.0);
+        unpainted.opacity = 0.0;
+        n.appearance.items.push(AppearanceItem::Stroke(unpainted));
+        let filtered = without_transparent_strokes(&n);
+        assert_eq!(filtered.appearance.items.len(), 1);
+
+        // A plug-in effect on a fill or on another stroke is given every row.
+        for row in [0, 2] {
+            let mut n = filled();
+            n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0)));
+            n.appearance.items[row].effects_mut().push(Effect { id: "plugin.reads-rows".into(), params: serde_json::json!({}), visible: true });
+            assert_eq!(without_transparent_strokes(&n).as_ref(), &n);
+            n.appearance.items[row].effects_mut()[0].visible = false;
+            assert_eq!(without_transparent_strokes(&n).appearance.items.len(), 2);
+        }
+    }
+
     fn add_brushed_stroke(tile: &mut Node) {
         use vectorcraft_doc::{AppearanceItem, StrokeLayer};
 

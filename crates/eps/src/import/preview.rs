@@ -28,11 +28,18 @@ pub(super) fn preview(bytes: &[u8], ps: &[u8], frame: Rect) -> Option<Preview> {
 /// Most pixels a TIFF preview may have: its RGBA copy is four bytes each besides the decoded image.
 const MAX_PREVIEW_PIXELS: u64 = 1 << 26;
 
+/// A TIFF preview as RGBA, the page the shared decoder picks. When that page has the size of the
+/// first directory and the first directory is a palette with an alpha sample, the colors are read
+/// by [`crate::tiff::palette_alpha_rgba`]: other apps' EPS previews tag that alpha as associated
+/// (`ExtraSamples` 1) while their colormap holds the colors as shown, and the shared decoder
+/// would brighten them.
 fn tiff_rgba(tiff: &[u8]) -> Option<image::RgbaImage> {
     let mut opts = craft_image_codecs::DecodeOptions::default();
     opts.limits.max_pixels = MAX_PREVIEW_PIXELS;
     match craft_image_codecs::decode_as_with(craft_image_codecs::Format::Tiff, tiff, &opts) {
-        Ok(img) => image::RgbaImage::from_raw(img.width(), img.height(), img.to_rgba8()),
+        Ok(img) => {
+            crate::tiff::palette_alpha_rgba(tiff, img.dimensions()).or_else(|| image::RgbaImage::from_raw(img.width(), img.height(), img.to_rgba8()))
+        }
         Err(craft_image_codecs::CodecError::LimitExceeded(_)) => None,
         Err(_) => crate::tiff::palette_rgba(tiff),
     }

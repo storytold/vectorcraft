@@ -421,6 +421,10 @@ pub struct ToolContext<'a> {
     /// as seen on the page) of the lines through the point a drawn point leaves from, onto which a
     /// point near one lands ([`guides::construction_angles`]); none with the option off.
     pub construction_angles: &'static [f64],
+    /// Smart Guides → Angle Ticks for Type on a Path: with Smart Guides on, dragging a bracket of
+    /// type on a circle or an ellipse shows angle ticks around it and snaps the bracket to them
+    /// ([`crate::pathtype::BracketDrag`]). Off by default.
+    pub type_path_angle_ticks: bool,
     /// The document window (none headless): screen-fixed widgets sit in it.
     pub screen: Option<ScreenFrame>,
     /// Where the Plane Switching Widget sits (Perspective Grid Options); None while it's hidden.

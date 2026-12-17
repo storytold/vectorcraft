@@ -270,6 +270,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("transformToolsGuides", "Shows the size or angle next to the pointer while you scale, rotate, shear or reflect art."),
     ("constructionGuides", "While you draw, points snap to lines at the chosen Angles through the point the segment or shape starts from."),
     ("constructionAngles", "The set of angles the construction guides follow while Construction Guides is on."),
+    (
+        "typePathAngleTicks",
+        "While you drag a bracket of type on a circle or an ellipse, shows a tick every 5 degrees around it and snaps the bracket to a nearby tick.",
+    ),
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),

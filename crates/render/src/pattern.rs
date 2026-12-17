@@ -36,9 +36,10 @@ use crate::{Frame, RenderOptions, Rendered, Renderer};
 const MAX_TILE_PX: f64 = 2048.0;
 
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
-/// plane, document color mode, and the undecoded-image mark, image smoothing and Low-quality 3D
-/// ([`RenderOptions::three_d_draft`]) settings, plate tables, neutral mark reference and visibility probe.
-type TileKey = (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool), Option<u64>, (bool, u8), Option<(u8, bool)>);
+/// plane, document color mode, and the undecoded-image mark, image smoothing, hard image mask
+/// ([`RenderOptions::hard_image_masks`]) and Low-quality 3D ([`RenderOptions::three_d_draft`])
+/// settings, plate tables, neutral mark reference and visibility probe.
+type TileKey = (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool, bool), Option<u64>, (bool, u8), Option<(u8, bool)>);
 
 /// A tile hit includes the pixmap and its x and y scales and the decode failure and contour fallback counts.
 /// Its flags indicate whether an image was left out, whether Low-quality 3D can change the tile, whether it holds editor marks,
@@ -288,7 +289,7 @@ fn rasterize(
     def: &PatternDef,
     region: Rect,
     size: (u16, u16),
-    images: (bool, bool, bool),
+    images: (bool, bool, bool, bool),
 ) -> (Pixmap, bool, bool, usize) {
     let marks = std::cell::Cell::new(false);
     let tile = TileDraw {
@@ -331,7 +332,7 @@ fn rasterize_as<T>(
     def: &PatternDef,
     (region, size, exact_pans): (Rect, (u16, u16), bool),
     tile: TileDraw<'_>,
-    (mark_undecoded_images, smooth_images, three_d_draft): (bool, bool, bool),
+    (mark_undecoded_images, smooth_images, hard_image_masks, three_d_draft): (bool, bool, bool, bool),
     finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
 ) -> (T, bool) {
     #[cfg(test)]
@@ -344,6 +345,7 @@ fn rasterize_as<T>(
     let opts = RenderOptions {
         mark_undecoded_images,
         smooth_images,
+        hard_image_masks,
         three_d_draft,
         proof: proof.cloned(),
         skip_templates: proof.is_some(),
@@ -460,7 +462,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             scale.to_bits(),
             ink,
             std::mem::discriminant(&doc.color_mode),
-            (f.opts.mark_undecoded_images, f.opts.smooth_images, draft),
+            (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, draft),
             plate_generation,
             (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),
@@ -530,8 +532,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         Some(hit) => kept(hit),
         None => {
             let draft_sensitive = draft_can_change(doc, &def.art);
-            let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.three_d_draft && draft_sensitive);
-            let key = key_for(images.2);
+            let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
+            let key = key_for(images.3);
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
             let before = crate::paint::decode_failures();
@@ -630,7 +632,7 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
     let at = (region, (px, px), true);
-    let images = (false, true, false);
+    let images = (false, true, true, false);
     let opts = RenderOptions::default();
     let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its
