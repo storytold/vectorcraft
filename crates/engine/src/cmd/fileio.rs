@@ -175,18 +175,20 @@ pub(crate) use access::list_dir;
 pub(crate) use access::write_export_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub use access::write_new_file_with;
-pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
+pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
-pub use access::{check_linked_images, check_linked_scripts, write_file_with, write_save_file, write_save_file_with};
+pub use access::{
+    check_document_prefix, check_linked_images, check_linked_scripts, read_document_stream, write_file_with, write_save_file, write_save_file_with,
+};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{
-    absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_file, read_file_head, shown_link,
-    shown_path, write_file, write_new_file,
+    absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_document_file, read_file, read_file_head,
+    shown_link, shown_path, write_file, write_new_file,
 };
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};

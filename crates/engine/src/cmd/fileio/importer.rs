@@ -136,6 +136,9 @@ fn check_data_for(p: &Value, mode: Mode, cmd: &str) -> Result<()> {
     };
     let name = str_param(p, "name").unwrap_or("Untitled");
     let explicit = named(p, cmd)?.is_some();
+    if !explicit {
+        super::check_document_data(name, b64, super::freehand_input_limit())?;
+    }
     if (!explicit && !importer_reads(&extension(name), mode)) || vectorcraft_format::base64_decoded_len(b64) <= import::MAX_INPUT_BYTES as u64 {
         return Ok(());
     }
@@ -167,14 +170,14 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
         return read_for_importer(path, mode);
     }
     if !importer_reads(&extension(path), mode) {
-        return super::read_file(path);
+        return super::read_document_file(path);
     }
     let head = super::read_file_head(path, SNIFF_BYTES)?;
     if head.len() < SNIFF_BYTES {
         return Ok(head);
     }
     if detect(path, &head).is_some_and(super::formats::reads) {
-        return super::read_file(path);
+        return super::read_document_file(path);
     }
     read_for_importer(path, mode)
 }

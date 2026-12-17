@@ -315,8 +315,60 @@ thread_local! {
     pub(crate) static FILES_READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Check a document prefix that already exceeds the FreeHand input limit.
+/// ZIP-based CDR needs the directory at the end of the stream. Its local header
+/// rules out a FreeHand drawing even if the name ends in .fh11 or .ft11.
+pub fn check_document_prefix(name: &str, prefix: &[u8]) -> std::io::Result<()> {
+    if !prefix.starts_with(b"PK\x03\x04") && super::detect(name, prefix).is_some_and(|f| f.id == "freehand") {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the FreeHand file is larger than can be read"));
+    }
+    Ok(())
+}
+
+/// Check a command's inline document before allocating its full decoded size.
+/// Stop at the first complete base64 group that could take it over the limit.
+pub(crate) fn check_document_data(name: &str, data: &str, limit: usize) -> Result<()> {
+    let groups = limit / 3 + 1;
+    if data.len() / 4 < groups {
+        return Ok(());
+    }
+    let mut symbols = data.bytes().enumerate().filter(|(_, b)| !b.is_ascii_whitespace());
+    let Some((last, _)) = symbols.nth(groups * 4 - 1) else { return Ok(()) };
+    let prefix = data.get(..=last).and_then(vectorcraft_format::base64_decode).ok_or_else(|| EngineError::Other("bad base64".into()))?;
+    if prefix.len() > limit {
+        check_document_prefix(name, &prefix).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Read from one open handle. Stop after the first excess byte for FreeHand,
+/// otherwise keep the prefix and continue on the same stream.
+pub fn read_document_stream(name: &str, mut stream: impl std::io::Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    stream.by_ref().take((limit as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        check_document_prefix(name, &bytes)?;
+        stream.read_to_end(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use read_file as read_document_file;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_document_file(path: &str) -> Result<Vec<u8>> {
+    read_file_with(path, true)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
+    read_file_with(path, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_file_with(path: &str, document: bool) -> Result<Vec<u8>> {
     use std::io::Read;
     may_read(path)?;
     #[cfg(test)]
@@ -329,9 +381,10 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     // (`with_read_limit`) at most its own count, whichever is smaller.
     let script = crate::file_access::in_script_command().then_some(SCRIPT_OPEN_MAX_BYTES);
     let scoped = READ_LIMIT.with(std::cell::Cell::get);
-    let Some(cap) = [script, scoped].into_iter().flatten().min() else {
+    let cap = [script, scoped].into_iter().flatten().min();
+    if !document && cap.is_none() {
         return std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")));
-    };
+    }
     let too_large = |bytes: u64| {
         if script.is_some_and(|max| bytes > max as u64) {
             Some(EngineError::Other(format!("{path}: {SCRIPT_OPEN_TOO_LARGE}")))
@@ -349,8 +402,14 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     if let Some(e) = too_large(meta.len()) {
         return Err(e);
     }
-    let mut bytes = Vec::new();
-    file.take(cap as u64 + 1).read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let mut stream = file.take(cap.map_or(u64::MAX, |n| (n as u64).saturating_add(1)));
+    let bytes = if document && cap.is_none_or(|n| n > super::freehand_input_limit()) {
+        read_document_stream(path, stream, super::freehand_input_limit()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+    } else {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        bytes
+    };
     match too_large(bytes.len() as u64) {
         Some(e) => Err(e),
         None => Ok(bytes),

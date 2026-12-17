@@ -781,30 +781,19 @@ fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
 /// Use the engine's content-first decision before reading past the FreeHand limit.
 /// The desktop keeps the same file open so a replacement cannot bypass the probe.
 fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut reader = app.services.open_reader.as_ref().map(|open| open(path)).transpose()?;
-    let mut bytes = if let Some(stream) = &mut reader {
-        let mut prefix = Vec::new();
-        stream.take((limit + 1) as u64).read_to_end(&mut prefix).map_err(|e| e.to_string())?;
-        prefix
-    } else if let Some(head) = &app.services.read_head {
-        head(path, limit + 1)?
-    } else {
+    if let Some(open) = &app.services.open_reader {
+        return fileio::read_document_stream(path, open(path)?, limit).map_err(|e| e.to_string());
+    }
+    let Some(head) = &app.services.read_head else {
         return read(app, path);
     };
+    let bytes = head(path, limit + 1)?;
     if bytes.len() <= limit {
         return Ok(bytes);
     }
-    if fileio::detect(path, &bytes).is_some_and(|format| format.id == "freehand") {
-        return Err("the FreeHand file is larger than can be read".into());
-    }
-    if let Some(mut stream) = reader {
-        stream.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        Ok(bytes)
-    } else {
-        drop(bytes);
-        read(app, path)
-    }
+    fileio::check_document_prefix(path, &bytes).map_err(|e| e.to_string())?;
+    drop(bytes);
+    read(app, path)
 }
 
 /// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.

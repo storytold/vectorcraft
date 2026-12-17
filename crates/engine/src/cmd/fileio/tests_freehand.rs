@@ -112,6 +112,56 @@ fn freehand_is_readable_and_not_writable() {
 }
 
 #[test]
+fn renamed_cdr_package_can_finish_reading_its_directory_past_the_freehand_limit() {
+    use craft_cdr::synth::{Member, sample, zip};
+    let limit = freehand_input_limit();
+    let package = zip(
+        &[
+            Member { name: "content/riffData.cdr".into(), data: sample(1400, true), deflate: false },
+            Member { name: "padding".into(), data: vec![0; limit], deflate: false },
+        ],
+        b"",
+    );
+    assert_eq!(detect("drawing.fh11", &package[..=limit]).unwrap().id, "freehand");
+    for name in ["drawing.fh11", "template.ft11"] {
+        let bytes = read_document_stream(name, package.as_slice(), limit).unwrap();
+        assert_eq!(bytes.len(), package.len());
+        assert_eq!(detect(name, &bytes).unwrap().id, "cdr");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn place_and_open_refuse_oversized_freehand_before_handing_bytes_to_the_reader() {
+    use std::io::Write;
+    let dir = vectorcraft_testkit::TempDir::new("freehand-oversized");
+    let path = dir.join("renamed.bin");
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(b"AGD6").unwrap();
+    file.set_len(freehand_input_limit() as u64 + 32).unwrap();
+    drop(file);
+    let name = path.to_str().unwrap();
+    let p = json!({"path": name});
+    let placed = importer::place_source(&p, "file.place", None).err().unwrap();
+    let opened = importer::read_path(name, &p).unwrap_err();
+    let scoped = with_read_limit(4, || read_document_file(name)).unwrap_err();
+    for error in [placed, opened] {
+        assert!(error.to_string().ends_with("the FreeHand file is larger than can be read"), "{error}");
+    }
+    assert_eq!(scoped.to_string(), READ_TOO_LARGE);
+}
+
+#[test]
+fn inline_freehand_checks_decoded_bytes_including_padding_and_whitespace() {
+    let encoded = |bytes: &[u8]| vectorcraft_format::base64_encode(bytes).replace('Q', " Q\n");
+    let data = encoded(b"AGD6.....more");
+    let error = check_document_data("renamed.bin", &data, 8).unwrap_err();
+    assert_eq!(error.to_string(), "the FreeHand file is larger than can be read");
+    assert!(check_document_data("exact.fh11", &encoded(b"AGD6...."), 8).is_ok());
+    assert!(check_document_data("renamed.fh11", &encoded(b"%PDF-1.7 data"), 8).is_ok());
+}
+
+#[test]
 fn svg_product_names_do_not_select_the_freehand_reader() {
     for version in [10, 11] {
         let svg = format!(r#"<svg id="FreeHand{version}" xmlns="http://www.w3.org/2000/svg"/>"#);
@@ -131,6 +181,11 @@ fn freehand_data_does_not_select_the_positional_pict_reader() {
             assert!(!vectorcraft_freehand::is_freehand(&pict));
             assert_eq!(super::detect("picture.bin", &pict).unwrap().id, "pict");
         }
+        let mut pict = vec![0; 512];
+        pict[..4].copy_from_slice(b"<svg");
+        assert_eq!(super::detect("prefix.bin", &pict).unwrap().id, "svg");
+        pict.extend(&picture);
+        assert_eq!(super::detect("picture.svg", &pict).unwrap().id, "pict");
         for product in [b"FreeHand10", b"FreeHand11"] {
             let mut pict = vec![0; 512];
             pict[..product.len()].copy_from_slice(product);

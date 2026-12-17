@@ -171,13 +171,13 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if let Some(f) = craft_image_codecs::detect(bytes).and_then(image_format) {
         return Some(f);
     }
-    if clipboard::looks_like_svg(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])) {
-        return format("svg");
-    }
-    // A PICT application prefix can mention FreeHand, and a FreeHand Data record can
+    // A PICT application prefix can look like SVG or mention FreeHand, and a FreeHand Data record can
     // contain a PICT frame. Only a structural FreeHand signature outranks that frame.
     if vectorcraft_metafile::is_pict(bytes) && !vectorcraft_freehand::has_header(bytes) {
         return format("pict");
+    }
+    if clipboard::looks_like_svg(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])) {
+        return format("svg");
     }
     if vectorcraft_freehand::is_freehand(bytes) {
         return format("freehand");
@@ -1416,7 +1416,15 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
-    let src = source(p, "file.newFromTemplate")?;
+    let src = match str_param(p, "path") {
+        Some(path) => Source { name: path, bytes: super::read_document_file(path)?, path: Some(path) },
+        None => {
+            if let Some(data) = str_param(p, "dataBase64") {
+                super::check_document_data(str_param(p, "name").unwrap_or("Untitled"), data, super::freehand_input_limit())?;
+            }
+            source(p, "file.newFromTemplate")?
+        }
+    };
     let path = src.path.map(super::absolute_path);
     open_template(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.as_deref())
 }
