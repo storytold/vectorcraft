@@ -22,8 +22,8 @@ use super::encode::{add_note, single_artboard};
 use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
 use super::naming::{self, NameParts};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, Note, artboard_file_names_keeping_dots, create_dir, distinct_names_by, merge, note_texts,
-    unique_file_names_keeping_dots, with_black_output, writable, write_file,
+    ARTBOARD_PARAMS, ArtboardPick, Format, Note, ReplaceCheck, artboard_file_names_keeping_dots, create_dir, distinct_names_by, merge, note_texts,
+    replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output, writable, write_file,
 };
 
 const C: &str = "document.exportForScreens";
@@ -699,6 +699,20 @@ struct Output {
 }
 
 impl Output {
+    /// An output whose files (not those of a `zip`) are named around the names earlier exports of
+    /// a [`sharing_names`] run took.
+    fn sharing(zip: bool) -> Self {
+        let mut out = Self::default();
+        if !zip {
+            SHARED_NAMES.with(|n| {
+                for name in n.borrow().iter().flatten() {
+                    out.taken.insert(name.clone(), EARLIER_EXPORT.to_string());
+                }
+            });
+        }
+        out
+    }
+
     /// The name the file `key` writes as `name` takes: `name`, else `name-2`, `name-3`… when
     /// another file has it, with or without a name pattern; `None` when the same file (`key`) was
     /// written as `name` already. Names are compared without case, and a sub-folder keeps the
@@ -780,11 +794,18 @@ pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
         Some(folder) => super::access::naming_in_error(e, folder),
         None => e,
     })?;
-    remember(s, &p);
-    // A prepared export is written later, maybe on another thread: it names the folder as this
-    // request may see it.
-    if let (Some(folder), Some(Some(export))) = (hidden, s.screens_hand_off.as_mut()) {
+    if let Some(Some(export)) = s.screens_hand_off.as_mut()
+        && let Some(folder) = hidden
+    {
         export.hidden = Some((folder.to_string(), super::access::error_name(folder)));
+    }
+    if s.screens_hand_off.is_some() {
+        let settings = ScreenExportSettings::prepare(s, &p);
+        if let Some(Some(export)) = s.screens_hand_off.as_mut() {
+            export.settings = settings;
+        }
+    } else if r.get("replaces").is_none() {
+        remember(s, &p);
     }
     if !given && let Some(folder) = str_param(&p, "folder").filter(|f| !f.is_empty()) {
         leave_out_unreadable_folder(&mut r, folder);
@@ -795,7 +816,7 @@ pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
 /// The reply `r` of an export into `folder`, a folder the client did not give, as the request being
 /// served may see it: when `folder` is outside the read roots ([`super::access::shown`]), the ZIP's
 /// `path` is left out and `files` names each file written relative to `folder` (`2x/Logo@2x.png`),
-/// as the reply of an export to a ZIP names them.
+/// as the reply of an export to a ZIP names them. Replacement names use the same relative form.
 fn leave_out_unreadable_folder(r: &mut Value, folder: &str) {
     if !super::access::shown(folder) {
         leave_out_folder(r, folder);
@@ -808,11 +829,13 @@ fn leave_out_folder(r: &mut Value, folder: &str) {
     let Some(o) = r.as_object_mut() else { return };
     o.remove("path");
     let inside = format!("{folder}/");
-    if let Some(Value::Array(files)) = o.get_mut("files") {
-        for file in files {
-            // A ZIP's files are named relative to it already.
-            if let Some(name) = file.as_str().and_then(|path| path.strip_prefix(&inside)) {
-                *file = json!(name);
+    for key in ["files", "replaces"] {
+        if let Some(Value::Array(files)) = o.get_mut(key) {
+            for file in files {
+                // A ZIP's files are named relative to it already.
+                if let Some(name) = file.as_str().and_then(|path| path.strip_prefix(&inside)) {
+                    *file = json!(name);
+                }
             }
         }
     }
@@ -1289,13 +1312,38 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         .collect::<Result<Vec<_>>>()?;
     let st = s.doc()?;
     let link_paths = (st.path.clone(), st.links_from.clone());
-    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, trim_inner_lobes, crop_lobe_fallback, hidden: None, ungrown, link_paths };
-    match &mut s.screens_hand_off {
-        Some(slot) => {
+    let export = ScreenExport {
+        cmd: C,
+        o,
+        rows,
+        naming,
+        items,
+        unused,
+        trim_inner_lobes,
+        crop_lobe_fallback,
+        hidden: None,
+        ungrown,
+        link_paths,
+        settings: None,
+    };
+    let replaced = export.replaced(s.replace_check.as_ref());
+    let asks = (!replaced.is_empty()).then(|| replaces_reply(&replaced));
+    match (&mut s.screens_hand_off, asks) {
+        (Some(slot), asks) => {
             *slot = Some(export);
-            Ok(Value::Null)
+            Ok(asks.unwrap_or_default())
         }
-        None => export.write(&mut |path, bytes| write_file(path, bytes)),
+        (None, Some(asks)) => Ok(asks),
+        (None, None) => {
+            let mut collision = None;
+            let reply = export.write(&mut |path, bytes| {
+                if collision.is_none() && !super::access::write_export_file(path, bytes, s.replace_check.as_ref())? {
+                    collision = Some(path.to_string());
+                }
+                Ok(())
+            })?;
+            Ok(collision.map_or(reply, |path| replaces_reply(&[path])))
+        }
     }
 }
 
@@ -1374,6 +1422,7 @@ impl<'a> FileNamer<'a> {
 pub struct ScreenExport {
     /// The command whose errors it gives: `document.exportForScreens` or `assets.export`.
     cmd: &'static str,
+    settings: Option<ScreenExportSettings>,
     o: ScreenParams,
     rows: Vec<Row>,
     naming: Naming,
@@ -1410,7 +1459,7 @@ impl Session {
     }
 
     /// Run `assets.export` when `id` names it, else `document.exportForScreens`, with `params` as
-    /// a command (checked and journaled as any other; Export for Screens remembers its settings)
+    /// a command (checked and journaled as any other; settings are taken with `ScreenExport::take_settings`)
     /// that encodes and writes nothing → the export it prepared, which [`ScreenExport::write`]
     /// encodes and writes (on the desktop with Background Export on, Export for Screens and the
     /// Asset Export panel do this on the background thread).
@@ -1428,7 +1477,61 @@ impl Session {
     }
 }
 
+/// Settings of a prepared export, committed only after all its files were written.
+pub struct ScreenExportSettings {
+    uid: u64,
+    reverts: u64,
+    order: u64,
+    settings: Map<String, Value>,
+}
+
+impl ScreenExportSettings {
+    fn prepare(s: &mut Session, p: &Value) -> Option<Self> {
+        let mut settings = p.as_object()?.clone();
+        settings.remove("zip");
+        settings.remove("assets");
+        remove_passwords(&mut settings);
+        let st = s.active_mut()?;
+        st.exports_started += 1;
+        Some(Self { uid: st.uid, reverts: st.reverts, order: st.exports_started, settings })
+    }
+
+    /// Remember for the owning document unless it was closed, reverted, or a newer export completed.
+    pub fn remember(self, s: &mut Session) {
+        let Some(st) = s.document_mut(self.uid) else { return };
+        if st.reverts != self.reverts || st.exports_remembered >= self.order {
+            return;
+        }
+        st.exports_remembered = self.order;
+        if st.doc.export_settings != self.settings {
+            Arc::make_mut(&mut st.doc).export_settings = self.settings;
+            st.revision += 1;
+        }
+    }
+}
+
 impl ScreenExport {
+    /// Take the settings to remember after a successful write.
+    pub fn take_settings(&mut self) -> Option<ScreenExportSettings> {
+        self.settings.take()
+    }
+    /// The files [`ScreenExport::write`] writes into the export folder that `check` says to ask
+    /// about before they are replaced; none without a folder.
+    pub fn replaced(&self, check: Option<&ReplaceCheck>) -> Vec<String> {
+        let Some(dir) = self.o.folder.as_deref().filter(|f| check.is_some() && !f.is_empty()) else { return vec![] };
+        let mut names = vec![];
+        if self.o.zip {
+            names.push(zip_name(&self.naming));
+        } else {
+            let (mut out, mut namer) = (Output::sharing(false), FileNamer::new(&self.naming, &self.items));
+            for (index, item) in self.items.iter().enumerate() {
+                names.extend(self.rows.iter().filter_map(|r| namer.next(&mut out, index, item, r)));
+            }
+        }
+        let paths: Vec<String> = names.into_iter().map(|name| format!("{dir}/{name}")).collect();
+        replaced(check, paths.iter().map(String::as_str))
+    }
+
     /// Make the export folder, encode the files and write each with `writer` into the folder and
     /// its sub-folders, or keep them to zip (the zip written with `writer` into the folder) or to
     /// return → the reply of `document.exportForScreens`. It reports one progress step per file
@@ -1451,6 +1554,11 @@ impl ScreenExport {
     }
 }
 
+/// The name of the ZIP an export named by `naming` is packed into.
+fn zip_name(naming: &Naming) -> String {
+    safe_file_name(&format!("{}{}.zip", naming.prefix, naming.filename))
+}
+
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
     let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, .. } = export;
@@ -1459,15 +1567,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     if let Some(dir) = folder {
         create_dir(dir)?;
     }
-    let mut out = Output::default();
-    // The names earlier exports of a [`sharing_names`] run took into the same files.
-    if !o.zip {
-        SHARED_NAMES.with(|n| {
-            for name in n.borrow().iter().flatten() {
-                out.taken.insert(name.clone(), EARLIER_EXPORT.to_string());
-            }
-        });
-    }
+    let mut out = Output::sharing(o.zip);
     // The notes on the options, then the encoders' notes for every file, each once.
     let mut notes: Vec<Note> = Vec::new();
     for text in unused {
@@ -1553,7 +1653,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
         // A cancel that came while the files were deflated returns and writes no archive.
         vectorcraft_doc::cancel::check()?;
         let zip = zip.map_err(|e| bad(C, e))?;
-        let zip_name = safe_file_name(&format!("{}{}.zip", naming.prefix, naming.filename));
+        let zip_name = zip_name(&naming);
         return match folder {
             Some(dir) => {
                 let path = format!("{dir}/{zip_name}");
@@ -1773,12 +1873,9 @@ fn items(
 /// Keep the params of a successful export in the document (without `zip`, a delivery detail, and
 /// `assets`, a choice of art), so the dialog reopens on them.
 fn remember(s: &mut Session, p: &Value) {
-    let Some(o) = p.as_object() else { return };
-    let mut settings = o.clone();
-    settings.remove("zip");
-    settings.remove("assets");
-    // Only after a successful export, which had a document.
-    let _ = store_settings(s, settings);
+    if let Some(settings) = ScreenExportSettings::prepare(s, p) {
+        settings.remember(s);
+    }
 }
 
 /// The PDF passwords an export may be given (`security` of a PDF row or of `settings.pdf`).
@@ -1837,6 +1934,8 @@ fn remove_passwords_in(v: &mut Value) {
 pub(crate) fn store_settings(s: &mut Session, mut settings: Map<String, Value>) -> Result<()> {
     remove_passwords(&mut settings);
     let st = s.doc_mut()?;
+    st.exports_started += 1;
+    st.exports_remembered = st.exports_started;
     if st.doc.export_settings != settings {
         Arc::make_mut(&mut st.doc).export_settings = settings;
         st.revision += 1;

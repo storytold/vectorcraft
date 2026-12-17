@@ -178,6 +178,8 @@ impl Session {
             place_cursor_requests: false,
             package_hand_off: None,
             screens_hand_off: None,
+            web_hand_off: None,
+            replace_check: None,
             recovery: Default::default(),
             in_tool_actions: false,
             pending_deselection: false,

@@ -856,17 +856,21 @@ fn path_data(svg: &str) -> Vec<String> {
 }
 
 /// The paths of the outline the canvas draws for `stroke` along `arc` placed by `xf` (its weight
-/// scaled with it), exported with `opts`.
+/// scaled with it), exported with `opts`. A plain placed stroke is written as its clean outline,
+/// or as its line's outline when that can't be made.
 fn placed_stroke_paths(arc: &craft_geom::BezPath, stroke: &vectorcraft_doc::StrokeLayer, xf: Affine, opts: &ExportOptions) -> Vec<String> {
     use craft_geom::PathData;
-    use vectorcraft_effects::stroke::{OUTLINE_TOL, WrittenShape, for_writer, line_outline};
+    use vectorcraft_effects::stroke::{OUTLINE_TOL, WrittenShape, for_writer, line_outline, written_region};
 
     let mut placed_stroke = stroke.clone();
     placed_stroke.width *= xf.determinant().abs().sqrt();
     let placed = xf * arc.clone();
-    let outlines = match for_writer(&placed, &placed_stroke).shape {
+    let outlines = match for_writer(&placed, FillRule::NonZero, &placed_stroke).shape {
         WrittenShape::Fill(outlines) => outlines,
-        WrittenShape::Stroke { width } => vec![line_outline(&placed, &placed_stroke, width, OUTLINE_TOL)],
+        WrittenShape::Stroke { width } => match written_region(&PathData::from_bezpath(&placed), FillRule::NonZero, &placed_stroke) {
+            Some(region) => vec![region.to_bezpath()],
+            None => vec![line_outline(&placed, &placed_stroke, width, OUTLINE_TOL)],
+        },
     };
     let mut expected = Document::new(400.0, 400.0);
     for outline in outlines {
@@ -1034,7 +1038,7 @@ fn stretched_inline_graphic_trims_in_placed_space() {
         let arc = path.to_bezpath();
         assert!(!loses_inner_lobe(&arc, &stroke));
         stroke.width *= xf.determinant().abs().sqrt();
-        let WrittenShape::Fill(outlines) = for_writer(&(xf * arc), &stroke).shape else { panic!("the placed arc trims") };
+        let WrittenShape::Fill(outlines) = for_writer(&(xf * arc), FillRule::NonZero, &stroke).shape else { panic!("the placed arc trims") };
         let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
 
         let mut expected = Document::new(600.0, 400.0);
@@ -1089,7 +1093,7 @@ fn inline_graphics_keep_nested_instance_stroke_placement() {
     with_trim_inner_lobes(true, || {
         let tiny = ExportOptions { profile: Profile::Tiny12, ..opts.clone() };
         let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
-        let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), &stroke).shape else { panic!("the tight arc trims") };
+        let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), FillRule::NonZero, &stroke).shape else { panic!("the tight arc trims") };
         let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
         let mut expected = Document::new(400.0, 400.0);
         let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);

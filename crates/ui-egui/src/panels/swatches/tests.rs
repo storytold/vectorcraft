@@ -289,17 +289,17 @@ fn the_footer_acts_on_the_panels_selection() {
     }
 }
 
-/// A click on a color group's header selects the group and leaves the group open. Delete Swatch in the footer then
+/// A click on a color group's folder selects and opens the group. Delete Swatch in the footer then
 /// asks first, and OK deletes the group with its swatches in one undo step that Undo takes back.
 #[test]
-fn a_click_on_a_color_group_header_selects_it_for_delete_swatch() {
+fn a_click_on_a_color_group_folder_selects_it_for_delete_swatch() {
     use crate::tests::panel_harness::Panel;
 
     let key = crate::dialogs::confirm::KIND;
     let mut panel = Panel::new(app(), show);
     panel.click("Brights, 5 presets");
-    assert_eq!(selected(&panel.app()), ["Brights"], "the header selects its group");
-    assert!(panel.shows("Bright Red, #ff1d25"), "the group stays open");
+    assert_eq!(selected(&panel.app()), ["Brights"], "the folder selects its group");
+    assert!(panel.shows("Bright Red, #ff1d25"), "the group opens");
     assert!(panel.enabled("Delete Swatch"));
     let before = doc(&panel.app());
     let undo = undo_steps(&panel.app());
@@ -314,6 +314,64 @@ fn a_click_on_a_color_group_header_selects_it_for_delete_swatch() {
     panel.app().run("edit.undo", json!({})).unwrap();
     let d = doc(&panel.app());
     assert_eq!((d.swatch_groups, d.swatches), (before.swatch_groups, before.swatches), "Undo restores the group and its swatches");
+}
+
+#[test]
+fn a_swatch_folder_opens_on_click_or_enter_and_back_restores_the_root() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+
+    for view in [View::MediumThumb, View::SmallList] {
+        let mut app = app();
+        app.ui.swatches_view = view;
+        let before = undo_steps(&app);
+        let mut panel = Panel::new(app, show);
+        assert!(panel.shows("Red, #ed1c24") && !panel.shows("Bright Red, #ff1d25"));
+        if view == View::MediumThumb {
+            panel.click("Brights, 5 presets");
+        } else {
+            panel.focus("Brights, 5 presets");
+            panel.key(Key::Enter, Modifiers::NONE);
+        }
+        assert!(panel.shows("Bright Red, #ff1d25") && !panel.shows("Red, #ed1c24"));
+        assert!(panel.focused("Back"), "{view:?}: Back takes keyboard focus");
+        panel.key(Key::Space, Modifiers::NONE);
+        assert!(panel.shows("Red, #ed1c24") && !panel.shows("Bright Red, #ff1d25"));
+        assert!(panel.shows("Brights, 5 presets"), "the root folder is available again");
+        assert_eq!(undo_steps(&panel.app()), before, "navigation leaves the document unchanged");
+    }
+}
+
+#[test]
+fn a_parked_swatch_popover_follows_rename_and_leaves_a_removed_group() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut panel = Panel::new(app(), |app, ui| super::super::popup_view::show(app, ui, popover));
+    panel.click("Brights, 5 presets");
+    assert!(panel.shows("Bright Red, #ff1d25"));
+    panel.app().run("swatch.renameGroup", json!({"group": "Brights", "name": "Vivid"})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Back") && panel.shows("Vivid") && panel.shows("Bright Red, #ff1d25"));
+
+    panel.app().run("swatch.delete", json!({"name": "Vivid"})).unwrap();
+    panel.app().run("swatch.newGroup", json!({"name": "Vivid"})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Back") && panel.shows("Vivid, 0 presets"));
+}
+
+#[test]
+fn dropping_an_ungrouped_swatch_onto_a_folder_moves_it_into_that_group() {
+    use crate::tests::panel_harness::Panel;
+
+    for view in [View::MediumThumb, View::SmallList] {
+        let mut app = app();
+        app.ui.swatches_view = view;
+        let mut panel = Panel::new(app, show);
+        let undo = undo_steps(&panel.app());
+        panel.drag("Red, #ed1c24", "Brights, 5 presets", egui::Modifiers::NONE);
+        assert_eq!(names_of(&panel.app(), Some("Brights")).last().map(String::as_str), Some("Red"), "{view:?}");
+        assert_eq!(undo_steps(&panel.app()), undo + 1);
+    }
 }
 
 /// Delete and Backspace on the keyboard delete what the panel selects after asking, each delete in one undo step: an
@@ -334,8 +392,10 @@ fn the_delete_keys_delete_selected_color_groups_and_swatches_after_asking() {
 
     let undo = undo_steps(&panel.app());
     panel.click("Empty, 0 presets");
-    assert_eq!(selected(&panel.app()), ["Empty"], "an empty group's header selects it");
+    assert_eq!(selected(&panel.app()), ["Empty"], "an empty group's folder selects it");
     assert!(panel.enabled("Delete Swatch"));
+    panel.click("Back");
+    panel.focus("Empty, 0 presets");
     panel.key(Key::Delete, Modifiers::NONE);
     assert!(dialog_open(&panel.app(), key), "Delete asks first");
     assert!(doc(&panel.app()).swatch_groups.iter().any(|g| g.name == "Empty"), "nothing is deleted before OK");
@@ -346,6 +406,7 @@ fn the_delete_keys_delete_selected_color_groups_and_swatches_after_asking() {
     let undo = undo_steps(&panel.app());
     panel.click("Brights, 5 presets");
     panel.click_with("Bright Red, #ff1d25", Modifiers::COMMAND);
+    panel.click("Back");
     panel.click_with("Red, #ed1c24", Modifiers::COMMAND);
     assert_eq!(selected(&panel.app()), ["Brights", "Bright Red", "Red"]);
     panel.key(Key::Backspace, Modifiers::NONE);
