@@ -1155,10 +1155,17 @@ fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, 
     Ok(())
 }
 
-pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+/// Adds substitution, color, and variation tables and returns the caret data for `GDEF`.
+pub(crate) fn add_tables(
+    font: &mut FontBuilder<'_>,
+    name: &mut Name,
+    letters: &Letters,
+    ids: &BTreeMap<char, u16>,
+    cff: bool,
+) -> Result<Option<Gdef>, String> {
     let plan = &letters.plan;
     if plan.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     add_gsub(font, letters, ids)?;
@@ -1190,9 +1197,9 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
     }
     if plan.is_variable() {
         let (axis_count, caret_variations) = add_variations(font, name, letters, ids, cff)?;
-        return add_gdef(font, letters, ids, axis_count, &caret_variations);
+        return caret_gdef(letters, ids, axis_count, &caret_variations);
     }
-    add_gdef(font, letters, ids, 0, &BTreeMap::new())
+    caret_gdef(letters, ids, 0, &BTreeMap::new())
 }
 
 /// Checks that each ligature's last caret lies below the advance that `advance` returns for its glyph.
@@ -1209,18 +1216,17 @@ pub(crate) fn validate_ligature_caret_bounds(letters: &Letters, advance: impl Fn
 /// The regions where a glyph's outline varies, each with the change of its advance there.
 type AdvanceVariations = Vec<(Vec<RegionAxisCoordinates>, i16)>;
 
-/// Writes the `GDEF` ligature caret list and fits variable carets to the glyph's proportional
+/// Builds the `GDEF` ligature caret list and fits variable carets to the glyph's proportional
 /// advance at each variation peak.
-fn add_gdef(
-    font: &mut FontBuilder<'_>,
+fn caret_gdef(
     letters: &Letters,
     ids: &BTreeMap<char, u16>,
     axis_count: u16,
     variations: &BTreeMap<char, AdvanceVariations>,
-) -> Result<(), String> {
+) -> Result<Option<Gdef>, String> {
     let plan = &letters.plan;
     if plan.ligature_carets.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     validate_ligature_caret_bounds(letters, |ch| letters[&ch].1)?;
     let mut regions: Vec<Vec<RegionAxisCoordinates>> = Vec::new();
@@ -1268,8 +1274,7 @@ fn add_gdef(
         let list = VariationRegionList::new(axis_count, regions.into_iter().map(VariationRegion::new).collect());
         gdef.item_var_store = Some(ItemVariationStore::new(list, vec![Some(data)])).into();
     }
-    font.add_table(&gdef).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(Some(gdef))
 }
 
 /// Fits assignments to each tuple's peak after accounting for earlier tuples and prefers the
@@ -1978,6 +1983,36 @@ mod tests {
             assert_eq!(quads.len(), 1, "{kind}");
             assert!((quads[0][1].x - quads[0][0].x - glyph.advance * 0.25).abs() < 1e-6, "{kind}: selecting f ends at the caret: {quads:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mark_positioning_preserves_variable_ligature_carets() -> Result<(), String> {
+        use skrifa::{MetadataProvider, raw::TableProvider};
+
+        let rect = |width, advance| (Rect::new(20., 0., width, 650.).to_path(0.1), advance);
+        let mark = '\u{300}';
+        let entries = [('f', rect(180., 600)), ('i', rect(90., 600)), ('ﬁ', rect(340., 600)), ('W', rect(640., 900)), (mark, rect(70., 100))];
+        let mut glyphs = Letters::from(entries);
+        Features {
+            ligatures: "fi=ﬁ".into(),
+            ligature_carets: "ﬁ=150".into(),
+            weight_masters: "ﬁ=W".into(),
+            base_anchors: "f=top:100:650".into(),
+            mark_anchors: format!("{mark}=top:30:0"),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Mark Proof", "", "ttf")?;
+        let font = skrifa::FontRef::new(&bytes).map_err(|e| e.to_string())?;
+        let gdef = font.gdef().map_err(|e| e.to_string())?;
+        let ligature = font.charmap().map('ﬁ').ok_or("Missing ligature glyph")?;
+        let caret_index = gdef.lig_caret_list().and_then(Result::ok).and_then(|list| list.coverage().ok()?.get(ligature));
+        assert!(caret_index.is_some(), "GDEF contains the ligature's caret list entry");
+        let mark = font.charmap().map(mark).ok_or("Missing combining mark glyph")?;
+        let mark_class = gdef.glyph_class_def().and_then(Result::ok).map(|classes| classes.get(mark));
+        assert_eq!(mark_class, Some(3), "GDEF classifies the combining glyph as a mark");
+        assert!(matches!(gdef.item_var_store(), Some(Ok(_))), "GDEF contains the caret variation store");
         Ok(())
     }
 

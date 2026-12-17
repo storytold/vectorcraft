@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use vectorcraft_text::retype::is_nonspacing_mark;
 use write_fonts::{
     tables::{
-        gdef::Gdef,
         gpos::{AnchorTable, BaseArray, BaseRecord, MarkArray, MarkBasePosFormat1, MarkRecord, PositionLookup},
         layout::{ClassDef, Lookup, LookupFlag},
     },
@@ -109,7 +108,7 @@ impl Anchors {
         Some((*self.bases.get(&base)?.get(&class)?, mark))
     }
 
-    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Option<(PositionLookup, Gdef)> {
+    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Option<(PositionLookup, ClassDef)> {
         let active = self.active_classes();
         if active.is_empty() {
             return None;
@@ -137,7 +136,7 @@ impl Anchors {
         let marks = ids.keys().filter(|&&ch| self.is_mark(ch)).map(|ch| (glyph_id(ch), 3));
         let classes: ClassDef = bases.chain(marks).collect();
         let lookup = PositionLookup::MarkToBase(Lookup::new(LookupFlag::empty(), vec![table]));
-        Some((lookup, Gdef::new(Some(classes), None, None, None)))
+        Some((lookup, classes))
     }
 }
 
