@@ -1321,8 +1321,13 @@ impl RepeatSpec {
                 return true;
             }
             let per_copy = self.repeated().iter().fold(1usize, |count, node| count.saturating_add(node.count_with_masks()));
+            // The clip path and its group. A compound boundary becomes one path that keeps only
+            // its own opacity mask ([`Self::expand_with`]).
             let clipping = match (&self.kind, self.boundary()) {
-                (RepeatKind::Repeater(g), Some(b)) if g.clipped => b.count_with_masks().saturating_add(1),
+                (RepeatKind::Repeater(g), Some(b)) if g.clipped => match &b.kind {
+                    NodeKind::Compound { .. } => b.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()).saturating_add(2),
+                    _ => b.count_with_masks().saturating_add(1),
+                },
                 _ => 0,
             };
             reserve(instances.saturating_mul(per_copy).saturating_add(clipping))
@@ -2540,6 +2545,13 @@ mod tests {
         assert_eq!(children[0].name.as_deref(), Some("Frame"), "the clip keeps the boundary's name");
         assert_eq!(children[0].appearance.fill_paint(), Paint::None);
         assert_eq!(children[0].appearance.stroke_paint(), Paint::None, "no member paint or effect reaches the clip");
+        let reserved = Cell::new(0);
+        let bounded = r.expand_bounded(None, |n| {
+            reserved.set(n);
+            true
+        });
+        let made: usize = bounded.unwrap().iter().map(Node::count_with_masks).sum();
+        assert_eq!(reserved.get(), made, "the reservation counts the one clip path, not the compound's members");
 
         // A single path boundary keeps its live shape on the clip.
         let mut r = repeater(true);
