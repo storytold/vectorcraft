@@ -9,10 +9,12 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{
     Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, announce,
 };
+use craft::ui::dialog::Dialog;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
+use craft::ui::runtime::focus::{self, FocusTarget, Initial};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
@@ -22,6 +24,22 @@ use vectorcraft_engine::font_export::{
     export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_character_set,
     validate_png_sample,
 };
+
+/// The focused control the Create Font body is scrolling into view, and the body's last scroll to it.
+#[derive(Clone, Debug)]
+struct FocusReveal {
+    id: egui::Id,
+    last_attempt: Option<RevealAttempt>,
+}
+
+/// One scroll of the Create Font body to a focused control: the control's rect, the part of it no clip cut off, and the
+/// time the scroll's animation ends.
+#[derive(Clone, Debug)]
+struct RevealAttempt {
+    rect: egui::Rect,
+    visible: egui::Rect,
+    settles_at: f64,
+}
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -50,6 +68,12 @@ pub(crate) struct Studio {
     suggestion: Option<(bool, String, bool)>,
     #[serde(skip)]
     opened_glyph: Option<u32>,
+    /// The control that took the focus, while the body scrolls it into view.
+    #[serde(skip)]
+    reveal: Option<FocusReveal>,
+    /// The last measured dialog width needed by the body's widest row.
+    #[serde(skip)]
+    min_dialog_width: f32,
     #[serde(skip)]
     error: String,
     #[serde(skip)]
@@ -578,6 +602,59 @@ fn show_error(ui: &mut egui::Ui, lang: crate::i18n::Lang, error: &str) {
     Notice::new(Tone::Bad, error_text(lang, error)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
 }
 
+/// Scrolls the Create Font body `ui` to the control that took the focus, starting the frame after the focus moved.
+/// `pending` tracks the control until its full bounds are visible, including when an inner list scrolls it into view. A control on the
+/// body's layer belongs to the body when its visible bounds lie inside the body's clip or it is fully clipped. The
+/// body stops after one scroll if the control exceeds the viewport on either axis, or after an animation ends with
+/// no change in the control's full or visible bounds. Only the painted pass updates `pending` and scrolls.
+fn reveal_focused(ui: &mut egui::Ui, pending: &mut Option<FocusReveal>) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let focused = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id));
+    let Some(control) = focused.filter(|control| {
+        control.layer_id == ui.layer_id() && (!control.interact_rect.is_positive() || ui.clip_rect().contains_rect(control.interact_rect))
+    }) else {
+        *pending = None;
+        return;
+    };
+    if control.gained_focus() {
+        *pending = Some(FocusReveal { id: control.id, last_attempt: None });
+        ctx.request_repaint();
+        return;
+    }
+    let Some(reveal) = pending.as_mut().filter(|reveal| reveal.id == control.id) else {
+        *pending = None;
+        return;
+    };
+    let (rect, visible) = (control.rect, control.interact_rect);
+    if visible.contains_rect(rect.shrink(0.5)) {
+        *pending = None;
+        return;
+    }
+    let (now, dt) = ctx.input(|input| (input.time, f64::from(input.unstable_dt)));
+    if let Some(last) = &reveal.last_attempt
+        && (last.rect, last.visible) == (rect, visible)
+    {
+        // Check again after the animation if the control's full and visible bounds are unchanged.
+        if now - dt <= last.settles_at {
+            ctx.request_repaint_after_secs((last.settles_at - now).max(0.) as f32);
+        } else {
+            *pending = None;
+        }
+        return;
+    }
+    ui.scroll_to_rect(rect, None);
+    if rect.width() > ui.clip_rect().width() || rect.height() > ui.clip_rect().height() {
+        *pending = None;
+    } else {
+        let settles_at = now + f64::from(ui.style().scroll_animation.duration.max);
+        reveal.last_attempt = Some(RevealAttempt { rect, visible, settles_at });
+        ctx.request_repaint();
+    }
+}
+
 /// The text of a panel error in `lang`. The family collection's drawing label at the end of a
 /// detail line, such as "(Bold drawing)", is translated when the catalog has it. The rest of a
 /// detail line quotes the user's input and is shown as is.
@@ -916,7 +993,9 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     changed
 }
 
-pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
+/// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
@@ -961,7 +1040,18 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if active_board.map(|board| board.id) != s.opened_glyph {
         s.opened_glyph = None;
     }
-    egui::Window::new(tr("Create Font")).open(&mut open).default_width(480.).vscroll(true).show(ctx, |ui| {
+    // A tool window: Tab and Shift+Tab move on past its first and last controls to the rest of the window.
+    let width = s.min_dialog_width;
+    let dialog = Dialog::new(tr("Create Font").to_owned())
+        .modeless()
+        .resizable(true)
+        .initial_focus(Initial::Keep)
+        .overlay(|overlay| {
+            let focus = overlay.focus.trap(false);
+            overlay.focus(focus).min_size(egui::vec2(width, 0.)).fit_saved_layer_size_to_room(true)
+        })
+        .opened(Bind::bound(&mut open));
+    let mut body = |ui: &mut egui::Ui| {
         ui.push_id(uid, |ui| {
             if st.is_some() {
                 ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
@@ -991,22 +1081,20 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     ("Trademark", &mut metadata.trademark),
                     ("License website", &mut metadata.license_url),
                 ] {
-                    let label = ui.label(tr(caption));
-                    let response = ui.text_edit_singleline(value).labelled_by(label.id);
-                    if response.gained_focus() {
-                        response.scroll_to_me(None);
-                    }
-                    changed |= response.changed();
+                    let label = tr(caption);
+                    ui.label(label);
+                    let before = value.clone();
+                    TextField::new(label, Bind::bound(&mut *value)).limit(None).escape_keeps().show(ui);
+                    changed |= *value != before;
                 }
                 for (caption, value) in
                     [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
                 {
-                    let label = ui.label(tr(caption));
-                    let response = ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id);
-                    if response.gained_focus() {
-                        response.scroll_to_me(None);
-                    }
-                    changed |= response.changed();
+                    let label = tr(caption);
+                    ui.label(label);
+                    let before = value.clone();
+                    TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
+                    changed |= *value != before;
                 }
             });
             ui.collapsing(tr("Glyph components and anchors"), |ui| {
@@ -1015,12 +1103,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     ("Base anchors (A=top:300:700)", &mut s.features.base_anchors),
                     ("Mark anchors (choose top or bottom)", &mut s.features.mark_anchors),
                 ] {
-                    let label = ui.label(tr(caption));
-                    let response = ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id);
-                    if response.gained_focus() {
-                        response.scroll_to_me(None);
-                    }
-                    changed |= response.changed();
+                    let label = tr(caption);
+                    ui.label(label);
+                    let before = value.clone();
+                    TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
+                    changed |= *value != before;
                 }
                 ui.label(tr("Use @anchor to align a mark to the first component's matching base anchor."));
                 ui.label(tr("Composed glyphs use the first component's advance and metrics."));
@@ -1141,8 +1228,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             });
             ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
             ui.collapsing(tr("Glyph metrics"), |ui| {
-                let label = ui.label(tr("Character for custom metrics"));
-                let character = ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
+                let label = tr("Character for custom metrics");
+                ui.label(label);
+                let character = TextField::new(label, Bind::bound(&mut s.metric_character)).limit(None).escape_keeps().show(ui).response.id;
                 if ui.button(tr("Set custom metrics")).clicked() {
                     match s.set_custom_metrics(&st.doc) {
                         Ok(()) => changed = true,
@@ -1183,8 +1271,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if let Some((ch, had_focus)) = remove {
                     s.features.glyph_metrics.remove(&ch);
                     if had_focus {
-                        character.request_focus();
-                        character.scroll_to_me(None);
+                        focus::request(ui.ctx(), FocusTarget::Id(character));
                     }
                     changed = true;
                 }
@@ -1350,7 +1437,34 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if !s.error.is_empty() {
             show_error(ui, lang, &s.error);
         }
+        reveal_focused(ui, &mut s.reveal);
+    };
+    // The body scrolls inside the dialog, so a control that takes the focus scrolls into view.
+    let mut measured_width = width;
+    dialog.show(ui, |ui, _| {
+        // The scroll view ends where the dialog shows its body, so a control scrolled into the view is in sight.
+        let shown = (ui.clip_rect().bottom() - ui.max_rect().top()).max(0.);
+        let body_width = ui.max_rect().width();
+        let scroll = egui::ScrollArea::vertical().id_salt("create-font-body").max_height(shown).min_scrolled_height(shown.min(64.)).show(ui, |ui| {
+            body(ui);
+        });
+        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+            let viewport_width = scroll.inner_rect.width();
+            let content_width = scroll.content_size.x;
+            // Wrapped labels can fill the viewport. Keep the last measurement when the widths match within rounding.
+            if (content_width - viewport_width).abs() > 1. / ui.pixels_per_point()
+                && let Some(layer) = ui.ctx().memory(|memory| memory.area_rect(ui.layer_id().id))
+            {
+                let chrome = (layer.width() - body_width).max(0.);
+                let scrollbar = (body_width - viewport_width).max(0.);
+                measured_width = content_width + chrome + scrollbar;
+            }
+        }
     });
+    if measured_width != width {
+        s.min_dialog_width = measured_width;
+        ctx.request_repaint();
+    }
     if add.is_some() || jump.is_some() {
         s.error.clear();
     }
@@ -2459,10 +2573,8 @@ mod tests {
         let uid = app.session.active().map(|st| st.uid);
         let features = Features { ligatures: "fi=ﬁ".into(), ligature_carets: "ﬁ=100".into(), ..Default::default() };
         app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), features, ..Default::default() });
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
-        panel.room(egui::vec2(800., 1600.));
-        let edge = panel.rect("Resize window bottom edge");
-        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
         panel.click("OpenType features");
         panel.advance(1.);
         panel.frame();
@@ -2511,7 +2623,7 @@ mod tests {
         let picker = Arc::new(ScriptedFiles::held().in_browser());
         picks::install_window_files(&mut app, Arc::clone(&picker));
         app.run("type.createFont", json!({})).unwrap();
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         panel.type_into("Characters to import", "A");
         let choose = "Choose TTF, OTF, or WOFF";
@@ -2559,7 +2671,7 @@ mod tests {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         let picker = picks::scripted_browser(&mut app);
         app.run("type.createFont", json!({})).unwrap();
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         assert!(!panel.shows("Save Settings"));
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
@@ -2614,10 +2726,8 @@ mod tests {
         let uid = app.session.active().map(|st| st.uid);
         let features = Features { ligatures: "f=g".into(), small_caps: "a=b".into(), ..Default::default() };
         app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), features, ..Default::default() });
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
-        panel.room(egui::vec2(800., 1600.));
-        let edge = panel.rect("Resize window bottom edge");
-        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
         panel.focus("Fit margins to visible outlines");
         assert!(panel.ctx().memory(|m| m.focused()).is_some(), "the fit margins checkbox takes the focus");
         panel.app().session.set_active(1);
@@ -2655,6 +2765,223 @@ mod tests {
         }
     }
 
+    /// A Create Font widened past a window that then shrinks fits inside the window, and takes its width back when the
+    /// window grows again.
+    #[test]
+    fn resized_create_font_fits_the_window_and_recovers_its_width() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        let wide_room = egui::vec2(2000., 900.);
+        let narrow_room = egui::vec2(800., wide_room.y);
+        let dialog = |panel: &Panel| panel.rect_role("Create Font", Role::DIALOG);
+        panel.room(wide_room).frame();
+        panel.frame();
+
+        let initial = dialog(&panel);
+        let grip = initial.right_center() - egui::vec2(1., 0.);
+        let drag = (narrow_room.x + 160. - initial.width()).max(160.);
+        panel.drag_hold_between(grip, grip + egui::vec2(drag, 0.));
+        panel.release();
+        let widened = dialog(&panel);
+        assert!(widened.width() > initial.width(), "dragging the right edge widens the dialog");
+
+        panel.room(narrow_room).frame();
+        panel.frame();
+        let window = panel.ctx().content_rect();
+        let fitted = dialog(&panel);
+        assert!(widened.width() > window.width(), "the saved width exceeds the smaller window");
+        assert!(window.contains_rect(fitted), "{fitted:?} fits inside {window:?}");
+
+        panel.room(wide_room).frame();
+        panel.frame();
+        assert_eq!(dialog(&panel).width(), widened.width(), "the wider window restores the drag width");
+    }
+
+    /// Dragging the dialog inward keeps the glyph metrics row visible and the resulting width stable.
+    #[test]
+    fn create_font_resize_keeps_reset_metrics_visible() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let mut studio = Studio { open: true, uid, ..Default::default() };
+        studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(1600., 1600.)).frame();
+        panel.click("Glyph metrics");
+        panel.advance(1.);
+        panel.frame();
+
+        let dialog = |panel: &Panel| panel.rect_role("Create Font", Role::DIALOG);
+        let grip = dialog(&panel).right_center() - egui::vec2(1., 0.);
+        panel.drag_hold_between(grip, grip + egui::vec2(200., 0.));
+        panel.release();
+        let wide = dialog(&panel);
+        let grip = wide.right_center() - egui::vec2(1., 0.);
+        panel.drag_hold_between(grip, egui::pos2(wide.left() + wide.width() * 0.1, grip.y));
+        panel.release();
+        for _ in 0..3 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+
+        let narrow = dialog(&panel);
+        let reset = panel.rect("Reset metrics A");
+        assert!(narrow.width() < wide.width(), "dragging the right edge narrows the dialog");
+        assert!(reset.is_positive() && narrow.contains_rect(reset), "the whole Reset metrics button fits inside the dialog");
+        let floor = panel.app().ui.font_studio.as_ref().unwrap().min_dialog_width;
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+            let current_floor = panel.app().ui.font_studio.as_ref().unwrap().min_dialog_width;
+            assert!((dialog(&panel).width() - narrow.width()).abs() < 0.5, "the dialog width stays stable");
+            assert!((current_floor - floor).abs() < 0.5, "the body width floor stays stable");
+        }
+    }
+
+    /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
+    #[test]
+    fn focus_reveal_stops_when_scrolling_cannot_clear_the_clip() {
+        use crate::tests::panel_harness::Panel;
+
+        const LABEL: &str = "Clipped control";
+        for clip_vertically in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.ui.font_studio = Some(Studio::default());
+            let mut panel = Panel::showing(app, move |app, ui| {
+                egui::ScrollArea::both().show(ui, |ui| {
+                    let (id, rect) = ui.allocate_space(egui::vec2(120., 48.));
+                    let body_clip = ui.clip_rect();
+                    let mut control_clip = rect.intersect(body_clip);
+                    if clip_vertically {
+                        control_clip.max.y = rect.center().y;
+                    } else {
+                        control_clip.max.x = rect.center().x;
+                    }
+                    ui.set_clip_rect(control_clip);
+                    let control = ui.interact(rect, id, egui::Sense::click());
+                    control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, LABEL));
+                    ui.set_clip_rect(body_clip);
+                    reveal_focused(ui, &mut app.ui.font_studio.as_mut().unwrap().reveal);
+                });
+            });
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            assert!(panel.focused(LABEL), "Tab focuses the clipped control");
+            panel.frame();
+            assert!(
+                panel.app().ui.font_studio.as_ref().unwrap().reveal.as_ref().is_some_and(|reveal| reveal.last_attempt.is_some()),
+                "the body attempts to reveal the clipped control"
+            );
+            for _ in 0..4 {
+                panel.advance(1.);
+                panel.frame();
+            }
+            assert!(panel.focused(LABEL), "the clipped control keeps focus");
+            assert!(!focused_shows_whole(&panel), "the control remains clipped");
+            assert!(
+                panel.app().ui.font_studio.as_ref().unwrap().reveal.is_none(),
+                "the reveal stops retrying with vertical clipping set to {clip_vertically}"
+            );
+        }
+    }
+
+    /// Focusing a distant row scrolls the inner list and then reveals the row in the outer body.
+    #[test]
+    fn focus_reveal_follows_a_row_outside_the_body_layout() {
+        use crate::tests::panel_harness::Panel;
+
+        const LABEL: &str = "Last glyph metric";
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio::default());
+        let mut panel = Panel::new(app, |app, ui| {
+            egui::ScrollArea::vertical().max_height(100.).animated(false).show(ui, |ui| {
+                ui.add_space(70.);
+                let row = egui::ScrollArea::vertical()
+                    .max_height(90.)
+                    .animated(false)
+                    .show(ui, |ui| {
+                        for index in 0..24 {
+                            ui.label(format!("Glyph metric {index}"));
+                        }
+                        let row = ui.button(LABEL);
+                        if ui.input(|input| input.key_pressed(egui::Key::End)) {
+                            row.request_focus();
+                        }
+                        if row.gained_focus() {
+                            row.scroll_to_me(None);
+                        }
+                        row
+                    })
+                    .inner;
+                ui.add_space(60.);
+                if row.gained_focus() {
+                    assert!(!ui.min_rect().intersects(row.rect), "the focused row starts beyond the body layout");
+                    assert!(!row.interact_rect.is_positive(), "the inner list hides the entire row");
+                }
+                reveal_focused(ui, &mut app.ui.font_studio.as_mut().unwrap().reveal);
+            });
+        });
+        panel.key(egui::Key::End, egui::Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused(LABEL), "the last row keeps keyboard focus");
+        assert!(focused_shows_whole(&panel), "the inner list and the body reveal the whole row");
+    }
+
+    /// A sizing pass and a measuring pass leave a pending focus reveal for the painted pass, which scrolls the control
+    /// into view.
+    #[test]
+    fn focus_reveal_waits_for_the_painted_pass() {
+        use craft::ui::runtime::measure;
+
+        use crate::tests::panel_harness::Panel;
+
+        const LABEL: &str = "Clipped control";
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio::default());
+        let mut panel = Panel::new(app, |app, ui| {
+            egui::ScrollArea::vertical().max_height(100.).animated(false).show(ui, |ui| {
+                ui.add_space(80.);
+                let (id, rect) = ui.allocate_space(egui::vec2(120., 48.));
+                let control = ui.interact(rect, id, egui::Sense::click());
+                control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, LABEL));
+                ui.add_space(60.);
+
+                let pending = &mut app.ui.font_studio.as_mut().unwrap().reveal;
+                if control.has_focus() && !control.gained_focus() && pending.as_ref().is_some_and(|reveal| reveal.last_attempt.is_none()) {
+                    assert!(control.interact_rect.bottom() < rect.bottom(), "the viewport clips the focused control");
+                    let still_pending =
+                        |pending: &Option<FocusReveal>| pending.as_ref().is_some_and(|reveal| reveal.id == id && reveal.last_attempt.is_none());
+                    let mut sizing = ui.new_child(egui::UiBuilder::new().sizing_pass().invisible());
+                    sizing.expand_to_include_rect(rect);
+                    reveal_focused(&mut sizing, pending);
+                    assert!(still_pending(pending), "egui sizing leaves the reveal pending");
+
+                    let ctx = ui.ctx().clone();
+                    measure::run(&ctx, || reveal_focused(ui, pending));
+                    assert!(still_pending(pending), "craft measuring leaves the reveal pending");
+                }
+                reveal_focused(ui, pending);
+            });
+        });
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused(LABEL), "the control keeps keyboard focus");
+        assert!(focused_shows_whole(&panel), "the painted pass scrolls the control into view");
+    }
+
     /// Tabbing to a font metadata field scrolls the whole field into view.
     #[test]
     fn tab_scrolls_font_metadata_fields_into_view() {
@@ -2674,36 +3001,38 @@ mod tests {
             ..Default::default()
         };
         app.ui.font_studio = Some(Studio { open: true, uid, features, ..Default::default() });
-        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
-        let bottom_edge = "Resize window bottom edge";
+        let mut panel = Panel::showing(app, show);
         let fields = [("License website", Role::TEXT_INPUT, license_url), ("License text", Role::MULTILINE_TEXT_INPUT, license)];
+        // The field lies wholly inside the dialog, which clips its scrolled body, and inside the window.
+        let whole = |panel: &Panel, role: Role, value: &str| {
+            let rect = panel.rect_role_with_value(role, value);
+            panel.ctx().content_rect().contains_rect(rect) && panel.rect_role("Create Font", Role::DIALOG).contains_rect(rect)
+        };
         panel.room(egui::vec2(800., 1600.)).frame();
         panel.ctx().global_style_mut(|style| {
             style.animation_time = 0.;
             style.scroll_animation = egui::style::ScrollAnimation::none();
         });
-        let edge = panel.rect(bottom_edge);
-        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
         panel.click("Font metadata");
         panel.frame();
-        let window_bottom = panel.rect(bottom_edge).center().y;
         for (name, role, value) in fields {
-            let rect = panel.rect_role_with_value(role, value);
-            assert!(rect.bottom() <= window_bottom, "opening Font metadata shows {name} at {rect:?} above the window edge at {window_bottom}");
+            assert!(whole(&panel, role, value), "opening Font metadata in a tall window shows all of {name}");
         }
 
-        let edge = panel.rect(bottom_edge);
-        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 240.), egui::Modifiers::NONE);
-        let room = egui::vec2(800., 600.);
-        panel.room(room).frame();
+        // More open sections make the body longer than a short window, and the wheel takes it to its end.
+        for section in ["OpenType features", "Glyph metrics"] {
+            panel.click(section);
+            panel.frame();
+        }
+        panel.exact_window(egui::vec2(800., 400.)).frame();
         panel.frame();
-        let room_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, room);
-        let window_bottom = panel.rect(bottom_edge).center().y;
-        assert!(window_bottom < room_rect.bottom(), "the resized window ends inside the room at {window_bottom}");
-
+        let body = panel.rect("Font metadata").center();
+        for _ in 0..40 {
+            panel.scroll_at(body, -120.);
+        }
+        panel.end_wheel();
         for (name, role, value) in fields {
-            let rect = panel.rect_role_with_value(role, value);
-            assert!(rect.top() >= window_bottom, "{name} at {rect:?} starts below the window edge at {window_bottom}");
+            assert!(!whole(&panel, role, value), "at the end of the dialog's scroll {name} is out of sight");
         }
         for (name, role, value) in fields {
             for _ in 0..64 {
@@ -2713,13 +3042,250 @@ mod tests {
                 }
             }
             panel.frame();
+            panel.frame();
             assert!(panel.focused_role_with_value(role, value), "Tab reaches {name}");
-            let rect = panel.rect_role_with_value(role, value);
-            let window_bottom = panel.rect(bottom_edge).center().y;
-            assert!(
-                room_rect.contains_rect(rect) && rect.bottom() <= window_bottom,
-                "focused {name} at {rect:?} scrolls inside the room and above the window edge at {window_bottom}"
-            );
+            assert!(whole(&panel, role, value), "focused {name} scrolls into the dialog");
+            assert!(focused_shows_whole(&panel), "no clip cuts off focused {name}");
         }
+    }
+
+    /// A point inside the canvas, near one of its corners, that no window layer such as the Create Font dialog covers.
+    fn canvas_point_beside_create_font(window: &crate::tests::panel_harness::Panel) -> egui::Pos2 {
+        let Some(canvas) = window.app().canvas_view().map(|view| view.rect) else { panic!("the canvas shows the document") };
+        let inner = canvas.shrink(8.);
+        let corners = [inner.left_top(), inner.right_top(), inner.left_bottom(), inner.right_bottom()];
+        let uncovered = |corner: &egui::Pos2| window.ctx().layer_id_at(*corner).is_some_and(|layer| layer.order == egui::Order::Background);
+        let Some(point) = corners.into_iter().find(uncovered) else { panic!("a window layer covers every corner of the canvas at {canvas:?}") };
+        point
+    }
+
+    /// Whether the focused control shows whole: no clip around it, of the dialog's body or of a list inside it, cuts
+    /// any of it off, and it lies inside the window.
+    fn focused_shows_whole(panel: &crate::tests::panel_harness::Panel) -> bool {
+        let ctx = panel.ctx();
+        let focused = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id));
+        focused.is_some_and(|control| control.interact_rect.contains_rect(control.rect.shrink(0.5)) && ctx.content_rect().contains_rect(control.rect))
+    }
+
+    /// The wheel over Create Font scrolls the dialog and never reaches the canvas behind it, at either end of the
+    /// dialog's scroll.
+    #[test]
+    fn the_wheel_over_create_font_does_not_move_the_canvas_behind_it() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, ..Default::default() });
+        let mut window = Panel::new(app, |app, ui| app.ui(ui));
+        window.exact_window(egui::vec2(1200., 480.)).frame();
+        window.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        window.frame();
+        window.click("Font metadata");
+        window.frame();
+        let view = |window: &Panel| window.app().canvas_view().map(|view| (view.center, view.zoom, view.rotation));
+        let row_y = |window: &Panel| window.rect("Suggest Kerning").center().y;
+        let dialog = window.rect_role("Create Font", Role::DIALOG);
+        let at = dialog.center();
+        assert!(at.y > window.rect("Font metadata").bottom(), "the wheel starts inside the body below the title");
+        assert!(row_y(&window) > dialog.bottom(), "the tracked row starts below the viewport");
+        // The same wheel over the canvas beside the dialog scrolls the canvas.
+        let beside = canvas_point_beside_create_font(&window);
+        let start = view(&window);
+        window.scroll_at(beside, -120.);
+        window.end_wheel();
+        assert_ne!(view(&window), start, "a wheel over the canvas beside Create Font scrolls the canvas");
+        let before = view(&window);
+        let top = row_y(&window);
+        for dy in [-120., 120.] {
+            let start_y = row_y(&window);
+            let mut steps = 0;
+            let limit = loop {
+                assert!(steps < 32, "the body reaches its scroll limit for a wheel of {dy}");
+                steps += 1;
+                let previous = row_y(&window);
+                window.scroll_at(at, dy);
+                assert_eq!(view(&window), before, "a wheel of {dy} over Create Font leaves the canvas view as it was");
+                let current = row_y(&window);
+                if current == previous {
+                    break current;
+                }
+            };
+            assert!((limit - start_y) * dy > 0., "the body moves in the wheel direction before reaching its limit");
+            window.scroll_at(at, dy);
+            window.end_wheel();
+            assert_eq!(row_y(&window), limit, "another wheel of {dy} leaves the body at its limit");
+            assert_eq!(view(&window), before, "another wheel of {dy} at the limit leaves the canvas view unchanged");
+        }
+        assert_eq!(row_y(&window), top, "wheeling up returns the body to its starting position");
+    }
+
+    /// Between the rows of Create Font, the pointer shows the dialog's arrow, not the cursor of the Type tool on the
+    /// canvas behind it.
+    #[test]
+    fn the_canvas_tool_cursor_does_not_show_over_create_font() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, ..Default::default() });
+        app.select_tool("type");
+        let mut window = Panel::new(app, |app, ui| app.ui(ui));
+        window.room(egui::vec2(1200., 640.)).frame();
+        window.frame();
+        let fit = window.rect("Fit margins to visible outlines");
+        let button = window.rect("Suggest Kerning");
+        // A canvas point outside the dialog, and the gap between two of the dialog's rows.
+        let clear = canvas_point_beside_create_font(&window);
+        let gap = egui::pos2(button.center().x, (fit.bottom() + button.top()) / 2.);
+        assert!(button.top() > fit.bottom(), "the Suggest Kerning row follows the checkbox's row");
+        window.frame_with(vec![egui::Event::PointerMoved(clear)]);
+        window.frame();
+        let tool = window.cursor();
+        window.frame_with(vec![egui::Event::PointerMoved(gap)]);
+        window.frame();
+        let over = window.cursor();
+        assert_ne!(tool, egui::CursorIcon::Default, "the Type tool shows its own cursor over the canvas");
+        assert_ne!(over, tool, "the Type tool's cursor shows over the dialog");
+        assert_ne!(over, egui::CursorIcon::Text, "a text cursor shows between the dialog's rows");
+    }
+
+    /// Resetting a glyph's custom metrics from the keyboard puts the focus back in the character field.
+    #[test]
+    fn resetting_custom_metrics_from_the_keyboard_focuses_the_character_field() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let mut studio = Studio { open: true, uid, metric_character: "Q".into(), ..Default::default() };
+        studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Glyph metrics");
+        panel.frame();
+        assert!(!panel.focused_role_with_value(Role::TEXT_INPUT, "Q"), "the character field starts without the focus");
+        panel.focus("Reset metrics A");
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        panel.frame();
+        let left = panel.app().ui.font_studio.as_ref().map(|s| s.features.glyph_metrics.len());
+        assert_eq!(left, Some(0), "Space on Reset metrics A removes A's metrics");
+        assert!(panel.focused_role_with_value(Role::TEXT_INPUT, "Q"), "the character field takes the focus back");
+    }
+
+    /// Escape in a font metadata field leaves the field and keeps what was typed.
+    #[test]
+    fn escape_in_a_metadata_field_keeps_the_typed_text() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        app.ui.font_studio = Some(Studio { open: true, uid, ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Font metadata");
+        panel.frame();
+        let field = panel.rect_role("Copyright", craft::ui::contract::Role::MULTILINE_TEXT_INPUT);
+        panel.click_at(field.center());
+        panel.type_text("Proof Foundry");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        assert!(!panel.focused("Copyright"), "Escape leaves the field");
+        let copyright = panel.app().ui.font_studio.as_ref().map(|s| s.features.metadata.copyright.clone());
+        assert_eq!(copyright.as_deref(), Some("Proof Foundry"), "the typed copyright stays after Escape");
+    }
+
+    /// Tab to a glyph's Reset button in a short Create Font scrolls the dialog's body until the button shows.
+    #[test]
+    fn tab_scrolls_glyph_metric_controls_into_view() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let mut studio = Studio { open: true, uid, ..Default::default() };
+        studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        for section in ["Font metadata", "OpenType features", "Glyph metrics"] {
+            panel.click(section);
+            panel.frame();
+        }
+        panel.exact_window(egui::vec2(800., 400.)).frame();
+        panel.frame();
+        let reset = "Reset metrics A";
+        let shown = |panel: &Panel| panel.rect_role("Create Font", Role::DIALOG).contains_rect(panel.rect(reset));
+        assert!(!shown(&panel), "in a short window {reset} starts out of sight");
+        panel.focus("Font metadata");
+        for _ in 0..200 {
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            if panel.focused(reset) {
+                break;
+            }
+        }
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused(reset), "Tab reaches {reset}");
+        assert!(shown(&panel), "focused {reset} scrolls into the dialog");
+        assert!(focused_shows_whole(&panel), "no clip cuts off focused {reset}");
+    }
+
+    /// Shift+Tab back into a long glyph metrics list focuses its last row, which the list and then the dialog's body
+    /// scroll into sight, with their scroll animations running.
+    #[test]
+    fn shift_tab_into_a_long_glyph_metrics_list_shows_its_last_row() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let mut studio = Studio { open: true, uid, ..Default::default() };
+        for ch in 'A'..='T' {
+            studio.features.glyph_metrics.insert(ch, GlyphMetrics { advance: 600, left_bearing: 20 });
+        }
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        for section in ["Font metadata", "Glyph metrics", "Edit kerning pairs"] {
+            panel.click(section);
+            panel.advance(1.);
+            panel.frame();
+        }
+        panel.exact_window(egui::vec2(800., 500.)).frame();
+        panel.advance(1.);
+        panel.frame();
+        let last = "Reset metrics T";
+        panel.focus("Edit kerning pairs");
+        panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
+        // Both scrolls run their animations to the end.
+        for _ in 0..30 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        assert!(panel.focused(last), "Shift+Tab from the next section reaches {last}");
+        assert!(focused_shows_whole(&panel), "no clip cuts off focused {last}");
     }
 }

@@ -99,6 +99,11 @@ impl Panel {
         self.app.borrow_mut()
     }
 
+    /// The cursor the latest frame asked the platform for.
+    pub(crate) fn cursor(&self) -> egui::CursorIcon {
+        self.fixture.cursor_icon()
+    }
+
     /// The egui context of the fixture.
     pub(crate) fn ctx(&self) -> &egui::Context {
         self.fixture.ctx()
@@ -461,6 +466,12 @@ impl Panel {
     /// Draws the panel in `room` from the next frame on.
     pub(crate) fn room(&mut self, room: Vec2) -> &mut Self {
         self.fixture.room(room);
+        self
+    }
+
+    /// Draws the panel in a window of exactly `size` from the next frame on, smaller than 800 by 600 points too.
+    pub(crate) fn exact_window(&mut self, size: Vec2) -> &mut Self {
+        self.fixture.window(size);
         self
     }
 
