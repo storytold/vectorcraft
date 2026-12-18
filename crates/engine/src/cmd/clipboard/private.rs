@@ -139,9 +139,12 @@ impl Clipboard {
 
 impl Clipboard {
     /// The clipboard as the Craft apps' objects ([`OBJECTS`]): a craft-objects bundle of
-    /// [`objects::to_objects`]. `None` when it can't be encoded.
+    /// [`objects::to_objects`]. `None` when it can't be encoded, or when a paste would refuse it
+    /// under the clipboard's limits ([`craft_objects::Limits::DEFAULT`], which the paste decodes under).
     pub fn to_objects_bundle(&self) -> Option<Vec<u8>> {
-        craft_objects::bundle::encode(&objects::to_objects(self)).inspect_err(|e| log::warn!("clipboard craft-objects: {e}")).ok()
+        craft_objects::bundle::encode(&objects::to_objects(self), &craft_objects::Limits::DEFAULT)
+            .inspect_err(|e| log::warn!("clipboard craft-objects: {e}"))
+            .ok()
     }
 
     /// The clipboard a copy of type `mime` (one of [`COPIES`](super::COPIES)) holds, and what the
@@ -152,7 +155,7 @@ impl Clipboard {
         let (clip, report) = match mime {
             PRIVATE => (Self::from_private(bytes)?, Report::default()),
             OBJECTS => {
-                let decoded = craft_objects::bundle::decode(bytes, &craft_objects::Limits::default()).map_err(|e| bad(CMD, e.to_string()))?;
+                let decoded = craft_objects::bundle::decode(bytes, &craft_objects::Limits::DEFAULT).map_err(|e| bad(CMD, e.to_string()))?;
                 objects::from_objects(decoded)
             }
             _ => return Err(bad(CMD, format!("`{mime}` is not a copy"))),
@@ -231,7 +234,7 @@ mod tests {
     #[test]
     fn a_copy_with_nothing_to_paste_is_refused() {
         let empty = craft_objects::Payload::new(craft_objects::model::Generator { app: "Test".into(), version: "1".into() });
-        let bytes = craft_objects::bundle::encode(&empty).unwrap();
+        let bytes = craft_objects::bundle::encode(&empty, &craft_objects::Limits::DEFAULT).unwrap();
         assert!(Clipboard::from_copy(OBJECTS, &bytes).is_err());
         assert!(Clipboard::from_copy(PRIVATE, &Clipboard::default().to_private()).is_err());
         assert!(Clipboard::from_copy(OBJECTS, &copy().to_objects_bundle().unwrap()).is_ok());

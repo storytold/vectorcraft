@@ -597,20 +597,26 @@ fn a_craft_objects_paste_names_what_it_dropped_in_the_status_bar() {
     assert!(app.ui.status.starts_with("Pasted without 1 feature: "), "{}", app.ui.status);
 }
 
+/// The clipboard leaves VectorCraft's copy and the objects out of a Copy when they are over its
+/// limit and writes the rest; a copy whose parts all make nothing leaves the clipboard as it was.
 #[test]
 fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_rest() {
+    use craft::platform::clipboard::{ClipCopy, Clipboard, ClipboardLimits, MemoryClipboard, Written};
+    crate::sysclip::register_formats();
     let (mut app, _) = app();
     copy_rect(&mut app);
     let clip = Arc::new(app.session.clipboard.clone());
-    let parts = crate::sysclip::copy_parts(&clip, true, false, false, 64, &Arc::default());
-    let made: Vec<_> = parts
-        .into_iter()
-        .filter_map(|part| match part {
-            CopyPart::Now(f) => Some(f.mime),
-            CopyPart::Later { mime, render } => render().map(|_| mime),
-        })
-        .collect();
-    assert_eq!(made, [SVG, PNG, TEXT]);
+    let mut limits = ClipboardLimits::DEFAULT;
+    limits.app_bytes = 64;
+    let mut cb = Clipboard::new(MemoryClipboard::default()).limits(limits);
+    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, false, &Arc::default()));
+    assert_eq!(cb.copy(ClipCopy::new(parts)), Ok(Written::Written));
+    let held: Vec<_> = [PRIVATE, OBJECTS, SVG, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
+    assert_eq!(held, [SVG, PNG, TEXT]);
+
+    let (parts, _) = crate::sysclip::rendered(vec![CopyPart::later(SVG, || None)]);
+    assert_eq!(cb.copy(ClipCopy::new(parts)), Err(ClipboardError::NoFormat));
+    assert!(cb.has(&[SVG, PNG, TEXT]), "the clipboard keeps the earlier copy");
 }
 
 #[test]

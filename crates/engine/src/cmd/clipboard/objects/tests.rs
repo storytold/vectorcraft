@@ -20,7 +20,7 @@ use super::{from_objects, to_objects};
 const ARTBOARD: Rect = Rect::new(100.0, 50.0, 700.0, 850.0);
 
 fn round_trip(clip: &Clipboard) -> (Clipboard, Report) {
-    let bytes = bundle::encode(&to_objects(clip)).unwrap();
+    let bytes = bundle::encode(&to_objects(clip), &Limits::DEFAULT).unwrap();
     from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap())
 }
 
@@ -417,7 +417,7 @@ fn a_threaded_story_is_shared_out_among_its_frames() {
     };
     // The tree holds the frames in another order than the thread.
     payload.nodes = vec![frame(2, 200.0), frame(1, 0.0)];
-    let bytes = bundle::encode(&payload).unwrap();
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
     let (back, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
     assert!(report.dropped().contains(&Feature::ThreadedText), "{:?}", report.dropped());
     let (second, first) = (text_of(&back.nodes[0]), text_of(&back.nodes[1]));
@@ -503,7 +503,7 @@ fn gray_is_lightness_in_the_format_and_ink_in_vectorcraft() {
     let mut payload = fixtures::minimal();
     let CoKind::Path(p) = &mut payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
     p.fills = vec![CoPaint::Solid(Solid { colour: dark, opacity: 1.0, swatch: None, tint: None })];
-    let bytes = bundle::encode(&payload).unwrap();
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
     let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
     let paint = clip.nodes[0].appearance.items[0].paint();
     assert!(matches!(paint, Paint::Solid { color: Color::Gray { k }, .. } if (k - 0.8).abs() < 1e-6), "{paint:?}");
