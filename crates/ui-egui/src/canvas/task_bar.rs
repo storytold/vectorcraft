@@ -166,6 +166,27 @@ fn caret_character(text: &str, start: usize, end: usize, caret: usize) -> Option
     }
 }
 
+/// Whether selected glyph quads occupy more than one line, using the axis across the text's inline
+/// direction. The first quad supplies the inline direction after the text object's transform, so
+/// the projection also works for vertical and rotated text.
+fn quads_span_text_lines(quads: &[[Point; 4]]) -> bool {
+    let projection_for = |q: &[Point; 4], normal: (f64, f64)| {
+        let center = Point::new(q.iter().map(|p| p.x).sum::<f64>() / 4.0, q.iter().map(|p| p.y).sum::<f64>() / 4.0);
+        center.x * normal.0 + center.y * normal.1
+    };
+    let Some((normal, first)) = quads.iter().find_map(|q| {
+        let edge = (q[1].x - q[0].x, q[1].y - q[0].y);
+        let length = edge.0.hypot(edge.1);
+        (length.is_finite() && length > f64::EPSILON).then(|| {
+            let normal = (-edge.1 / length, edge.0 / length);
+            (normal, projection_for(q, normal))
+        })
+    }) else {
+        return false;
+    };
+    quads.iter().map(|q| projection_for(q, normal)).any(|position| (position - first).abs() > 0.5)
+}
+
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
 /// centred on them, so a rotated view keeps it below): the selected artboards or the selection; on a blank canvas,
 /// which has no selection, the active artboard when part of it is in view, else the canvas's center. Empty with
@@ -192,14 +213,8 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
             points.clone()
         } else {
             let points = super::alternates_bar::character_quads(app, id, (start, end))
-                .and_then(|(quads, vertical)| {
-                    let projection = |q: &[Point; 4]| {
-                        let center = Point::new(q.iter().map(|p| p.x).sum::<f64>() / 4.0, q.iter().map(|p| p.y).sum::<f64>() / 4.0);
-                        let edge = if vertical { (q[1].x - q[0].x, q[1].y - q[0].y) } else { (q[3].x - q[0].x, q[3].y - q[0].y) };
-                        center.x * -edge.1 + center.y * edge.0
-                    };
-                    let positions: Vec<_> = quads.iter().map(projection).collect();
-                    let spans_lines = positions.iter().any(|p| positions.first().is_some_and(|first| (p - first).abs() > 0.5));
+                .and_then(|(quads, _)| {
+                    let spans_lines = quads_span_text_lines(&quads);
                     let chosen = if spans_lines {
                         let range = app
                             .session
@@ -818,18 +833,6 @@ pub(crate) fn read_hidden_task_bar_actions<'de, D: serde::Deserializer<'de>>(d: 
     Ok(ids.filter(|id| is_task_bar_action(id)).map(str::to_string).collect())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::caret_character;
-
-    #[test]
-    fn active_caret_character_uses_utf8_boundaries_in_both_directions() {
-        let text = "AéB";
-        assert_eq!(caret_character(text, 1, 4, 4), Some(3..4));
-        assert_eq!(caret_character(text, 1, 4, 1), Some(1..3));
-    }
-}
-
 /// The paints the Fill and Stroke chips show, and whether each is mixed ("?"): the proxies', or
 /// while a Type tool edits type, the edited characters' fill, which a swatch picked then paints.
 pub(crate) fn chip_paints(app: &VectorcraftApp, ctx: &egui::Context) -> (vectorcraft_color::Paint, vectorcraft_color::Paint, bool, bool) {
@@ -935,3 +938,57 @@ const TASK_BAR_TO_SMOOTH: &str = "taskBar.toSmooth";
 
 /// The Contextual Task Bar's Unite button for two or more selected objects.
 const TASK_BAR_UNITE: &str = "taskBar.unite";
+
+#[cfg(test)]
+mod tests {
+    use super::{caret_character, quads_span_text_lines};
+    use craft_geom::Point;
+
+    fn quad(points: [(f64, f64); 4]) -> [Point; 4] {
+        points.map(|(x, y)| Point::new(x, y))
+    }
+
+    fn horizontal_quad(x: f64, y: f64, width: f64, height: f64) -> [Point; 4] {
+        quad([(x, y), (x + width, y), (x + width, y + height), (x, y + height)])
+    }
+
+    fn rotate(q: [Point; 4], angle: f64) -> [Point; 4] {
+        let (sin, cos) = angle.sin_cos();
+        q.map(|p| Point::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos))
+    }
+
+    #[test]
+    fn active_caret_character_uses_utf8_boundaries_in_both_directions() {
+        let text = "AéB";
+        assert_eq!(caret_character(text, 1, 4, 4), Some(3..4));
+        assert_eq!(caret_character(text, 1, 4, 1), Some(1..3));
+    }
+
+    #[test]
+    fn selected_text_line_projection_handles_horizontal_rtl_multiline_vertical_and_rotated_quads() {
+        let horizontal_rtl = [horizontal_quad(18.0, 4.0, 5.0, 10.0), horizontal_quad(7.0, 4.0, 8.0, 10.0)];
+        assert!(!quads_span_text_lines(&horizontal_rtl), "glyph order along one horizontal line does not make another line");
+        assert!(
+            quads_span_text_lines(&[horizontal_rtl[0], horizontal_quad(2.0, 20.0, 7.0, 10.0)]),
+            "a horizontal line change separates along the cross-line axis"
+        );
+
+        let angle = 0.63;
+        let rotated_line = [rotate(horizontal_quad(0.0, 0.0, 5.0, 10.0), angle), rotate(horizontal_quad(8.0, 0.0, 7.0, 10.0), angle)];
+        assert!(!quads_span_text_lines(&rotated_line), "rotation preserves the common text-line axis");
+        assert!(quads_span_text_lines(&[rotated_line[0], rotate(horizontal_quad(0.0, 16.0, 5.0, 10.0), angle)]), "rotated lines remain distinct");
+
+        let vertical = [quad([(0.0, 0.0), (0.0, 7.0), (-10.0, 7.0), (-10.0, 0.0)]), quad([(0.0, 9.0), (0.0, 15.0), (-10.0, 15.0), (-10.0, 9.0)])];
+        assert!(!quads_span_text_lines(&vertical), "vertical glyph progression is inline, not a new column");
+        assert!(
+            quads_span_text_lines(&[vertical[0], quad([(-18.0, 0.0), (-18.0, 7.0), (-28.0, 7.0), (-28.0, 0.0)])]),
+            "a vertical column change separates across columns"
+        );
+    }
+
+    #[test]
+    fn selected_text_line_projection_handles_degenerate_quads() {
+        let degenerate = quad([(3.0, 4.0), (3.0, 4.0), (3.0, 4.0), (3.0, 4.0)]);
+        assert!(!quads_span_text_lines(&[degenerate]), "a zero-width glyph quad has no line axis to compare");
+    }
+}
