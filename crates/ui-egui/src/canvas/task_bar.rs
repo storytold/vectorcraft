@@ -166,14 +166,17 @@ fn caret_character(text: &str, start: usize, end: usize, caret: usize) -> Option
     }
 }
 
-/// Whether selected characters occupy multiple layout lines, or a forward caret is immediately after an explicit return.
-fn selection_spans_text_lines(layout: &vectorcraft_text::TextLayout, text: &str, start: usize, end: usize, caret: usize) -> bool {
-    let selected_lines = end > start && layout.line_of(start) != layout.line_of(end - 1);
-    let caret_after_return = caret == end
+/// Whether the selected characters occupy more than one layout line.
+fn selection_spans_text_lines(layout: &vectorcraft_text::TextLayout, start: usize, end: usize) -> bool {
+    end > start && layout.line_of(start) != layout.line_of(end - 1)
+}
+
+/// Whether a forward caret sits after a hard or soft return on a different, present layout line.
+fn forward_caret_after_return(layout: &vectorcraft_text::TextLayout, text: &str, start: usize, end: usize, caret: usize) -> bool {
+    caret == end
         && end > start
         && text.get(..caret).is_some_and(|prefix| prefix.ends_with('\n') || prefix.ends_with('\u{2028}'))
-        && layout.line_of(start) != layout.line_of(end);
-    selected_lines || caret_after_return
+        && layout.line_of(end - 1) != layout.line_of(end)
 }
 
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
@@ -210,9 +213,10 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
                         let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
                         Some((vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx), tx.plain_text()))
                     });
-                    let spans_lines =
-                        !on_path && line_layout.as_ref().is_some_and(|(layout, text)| selection_spans_text_lines(layout, text, start, end, caret));
-                    if spans_lines && caret == end {
+                    let caret_after_return =
+                        !on_path && line_layout.as_ref().is_some_and(|(layout, text)| forward_caret_after_return(layout, text, start, end, caret));
+                    let spans_lines = !on_path && line_layout.as_ref().is_some_and(|(layout, _)| selection_spans_text_lines(layout, start, end));
+                    if caret_after_return {
                         let caret_points = app.session.active().and_then(|st| {
                             let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
                             let (layout, _) = line_layout.as_ref()?;
@@ -949,7 +953,7 @@ const TASK_BAR_UNITE: &str = "taskBar.unite";
 
 #[cfg(test)]
 mod tests {
-    use super::{caret_character, selection_spans_text_lines};
+    use super::{caret_character, forward_caret_after_return, selection_spans_text_lines};
     use craft_geom::{Point, Rect, shapes};
 
     #[test]
@@ -979,16 +983,21 @@ mod tests {
         let (start, end) = (layout.lines[0].start, layout.lines[1].start);
         assert_eq!(layout.line_of(start), layout.line_of(end - 1), "the exclusive range ends with its last selected byte on line one");
         assert_ne!(layout.line_of(start), layout.line_of(end), "the exclusive endpoint itself belongs to line two");
-        assert!(
-            !selection_spans_text_lines(&layout, &wrapped.plain_text(), start, end, end),
-            "a range wholly on the first line stays whole at its wrapped boundary"
-        );
+        assert!(!selection_spans_text_lines(&layout, start, end), "a range wholly on the first line stays whole at its wrapped boundary");
+        assert!(!forward_caret_after_return(&layout, &wrapped.plain_text(), start, end, end), "an automatic wrap is not an explicit return");
 
         for text in ["one\ntwo", "one\u{2028}two"] {
             let layout =
                 vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &vectorcraft_doc::TextObject::point(Point::ZERO, text, style.clone()));
             let end = if text.contains('\u{2028}') { "one\u{2028}".len() } else { "one\n".len() };
-            assert!(selection_spans_text_lines(&layout, text, 0, end, end), "a forward caret after an explicit return advances to its next line");
+            assert!(!selection_spans_text_lines(&layout, 0, end), "the selected return byte remains on the preceding line");
+            assert!(forward_caret_after_return(&layout, text, 0, end, end), "a forward caret after an explicit return advances to its next line");
+            let ordinary_end = text.len();
+            assert!(selection_spans_text_lines(&layout, 0, ordinary_end), "ordinary forward multiline content takes the active-character route");
+            assert!(
+                !forward_caret_after_return(&layout, text, 0, ordinary_end, ordinary_end),
+                "ordinary multiline content does not take the return-caret route"
+            );
         }
     }
 }
