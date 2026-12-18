@@ -1480,6 +1480,13 @@ pub(crate) fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui:
 /// A changed screen mode or queued chrome toggle needs a shell pass before its visibility can be read.
 pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> Option<bool> {
     let Some(window) = floating_window(layout_of(&app.ui), panel) else { return Some(false) };
+    // Home hides the floating Tools palette without closing its saved layout entry. A
+    // floating group can share that viewport with other panels, which remain visible.
+    let keeps_tools = app.dock_rt.shell.as_ref().is_some_and(|shell| shell.panels_hidden());
+    let visible_sibling = window.panels().any(|window_panel| window_panel != "tools" && (!keeps_tools || is_rail(window_panel)));
+    if home_hides_floating_tools(app) && window.panels().any(|window_panel| window_panel == "tools") && !visible_sibling {
+        return Some(false);
+    }
     if app.dock_rt.visibility_pending || app.dock_rt.floating_visible.is_some_and(|(mode, _)| mode != app.ui.screen_mode) {
         return None;
     }
