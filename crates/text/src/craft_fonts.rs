@@ -211,14 +211,16 @@ mod tests {
             assert!(w.url.ends_with(".ttf") || w.url.ends_with(".otf"), "{}", w.url);
             assert!(w.integrity.starts_with("sha256-") && w.integrity.len() == "sha256-".len() + 44, "{}", w.integrity);
         }
-        // Document fallbacks fetched before opening Hangul text: NanumGothic for Korean, plus Noto
-        // Sans Arabic, Thai and Georgian for their first-frame needs, where the checkout has them.
+        // Faces fetched before the first frame for the existing interface/document startup paths.
         let startup: Vec<_> = WEB_FONTS.iter().filter(|w| w.startup).map(|w| w.family).collect();
-        let expected: Vec<_> = ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian", "NanumGothic"]
-            .into_iter()
-            .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
-            .collect();
+        let expected: Vec<_> =
+            ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
         assert_eq!(startup, expected);
+        let korean = WEB_FONTS.iter().find(|w| w.family == "NanumGothic" && w.style == "Regular");
+        if CRAFT_FONTS.iter().any(|f| f.family == "NanumGothic" && f.style == "Regular") {
+            let korean = korean.expect("the listed Korean face remains served");
+            assert!(!korean.startup && !korean.demand, "document-only Korean fallback loads in the background");
+        }
         // Devanagari, Gujarati, Lao and Hebrew faces stay on demand, never at startup or in the
         // background queue every session runs.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
@@ -231,17 +233,13 @@ mod tests {
     }
 
     #[test]
-    fn korean_startup_fallback_is_selected_for_the_interface() {
-        let list = format!("{}\nbackground | Background Only | Regular\n", include_str!("../web-fonts.txt"));
+    fn korean_document_fallback_stays_out_of_the_interface_stack() {
+        let list = include_str!("../web-fonts.txt");
         let faces = crate::web_fonts_build::interface_faces(&list).unwrap();
-        assert!(
-            faces.iter().any(|(family, style)| family == "NanumGothic" && style == "Regular"),
-            "the Korean startup face is served to interface text"
-        );
+        assert!(!faces.iter().any(|(family, _)| family == "NanumGothic"), "the document fallback is not an interface face");
         assert!(
             faces.iter().any(|(family, style)| family == "Noto Sans Devanagari" && style == "Regular"),
             "demand faces stay in the interface stack"
         );
-        assert!(!faces.iter().any(|(family, _)| family == "Background Only"), "background faces are excluded from the interface stack");
     }
 }

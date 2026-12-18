@@ -1,15 +1,15 @@
 # Craft-fonts faces the web (wasm32) build fetches from beside the wasm instead of embedding.
 # One face per line: when | family | style (family and style as in craft-fonts' fonts/manifest.txt).
 #   startup    = fetched before the app starts (fallbacks the first frame needs)
-#   background = fetched after the app starts (fonts users pick by name)
+#   background = fetched after the app starts (document fallbacks are picked up on repaint)
 #   demand     = fetched only when the interface language or the interface's own text needs one of
 #                the face's scripts (Korean, Hindi, Gujarati, Lao, Hebrew)
 # Read by build.rs (the WEB_FONTS table) and `cargo xtask web-fonts` (copies the files, a Trunk hook).
 startup | Noto Sans Arabic | Regular
 startup | Noto Sans Thai | Regular
 startup | Noto Sans Georgian | Regular
-# The web has no system fonts; load the Korean document fallback before documents open.
-startup | NanumGothic | Regular
+# Keep Korean document fallback off the startup path; adding it advances the font-layout generation.
+background | NanumGothic | Regular
 demand | Noto Sans Devanagari | Regular
 demand | Noto Sans Gujarati | Regular
 demand | Noto Sans Lao | Regular
