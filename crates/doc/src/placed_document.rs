@@ -704,6 +704,7 @@ struct Cache {
     /// Non-owning lookup for reads evicted under memory pressure while a prepared document still
     /// owns them. Dead weak entries are pruned during insertion.
     active_reads: std::collections::HashMap<(String, bool), std::sync::Weak<ReadDocument>>,
+    insertions_since_prune: u8,
     clock: u64,
 }
 
@@ -761,8 +762,10 @@ impl Cache {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         let key = (e.key.clone(), e.preview);
-        if self.clock % 64 == 0 {
+        self.insertions_since_prune = self.insertions_since_prune.saturating_add(1);
+        if self.insertions_since_prune == 64 {
             self.active_reads.retain(|_, read| read.strong_count() > 0);
+            self.insertions_since_prune = 0;
         }
         self.active_reads.insert(key.clone(), Arc::downgrade(&e));
         if e.bytes.len() > max_bytes || retained_cost > max_retained_cost {
@@ -799,7 +802,9 @@ impl Cache {
 
     /// Let go of the read of `key` (its preview's when `preview`).
     fn remove(&mut self, key: &str, preview: bool) {
-        if self.entries.remove(&(key.to_string(), preview)).is_some() {
+        let key = (key.to_string(), preview);
+        let removed = self.entries.remove(&key).is_some() | self.active_reads.remove(&key).is_some();
+        if removed {
             READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -1365,13 +1370,64 @@ mod tests {
         let mut cache = Cache::default();
         let held = cache_entry("held-read", 1);
         let bytes = held.bytes.clone();
-        cache.insert_with_limits(held.clone(), 10, 10, usize::MAX);
-        cache.insert_with_limits(cache_entry("pressure", 1), 10, 0, usize::MAX);
+        let pressure = cache_entry("pressure", 1);
+        let limit = retained_cost(&held).max(retained_cost(&pressure));
+        cache.insert_with_limits(held.clone(), 10, 10, limit);
+        cache.insert_with_limits(pressure, 10, 10, limit);
         assert!(!cache.entries.contains_key(&("held-read".into(), false)), "memory pressure evicts the strong cache entry");
         assert!(Arc::ptr_eq(&cache.get("held-read", false, Some(&bytes)).unwrap(), &held), "an active owner can still look up its exact read");
 
+        cache.remove("held-read", false);
+        assert!(cache.get("held-read", false, Some(&bytes)).is_none(), "explicit removal invalidates weak lookup");
         drop(held);
         assert!(cache.get("held-read", false, Some(&bytes)).is_none(), "the weak index does not retain an unused read");
+    }
+
+    #[test]
+    fn active_weak_lookup_preserves_newest_byte_generation_and_preview_identity() {
+        let mut cache = Cache::default();
+        let old = cache_entry("same-key", 1);
+        let mut next = (*cache_entry("same-key", 2)).clone();
+        next.preview = true;
+        let next = Arc::new(next);
+        let old_bytes = old.bytes.clone();
+        let next_bytes = next.bytes.clone();
+        cache.insert_with_limits(old.clone(), 10, 10, usize::MAX);
+        cache.insert_with_limits(next.clone(), 10, 10, usize::MAX);
+        assert!(cache.get("same-key", false, Some(&old_bytes)).is_none(), "old byte generation cannot fall through to weak state");
+        assert!(Arc::ptr_eq(&cache.get("same-key", true, Some(&next_bytes)).unwrap(), &next), "preview identity selects its own generation");
+        assert!(cache.get("same-key", true, Some(&old_bytes)).is_none(), "different bytes never match the newer preview");
+        cache.remove("same-key", true);
+        assert!(cache.get("same-key", true, Some(&next_bytes)).is_none(), "remove invalidates the newest weak generation");
+        assert!(Arc::strong_count(&old) > 1, "an older external owner remains independent");
+    }
+
+    #[test]
+    fn public_cached_read_and_art_use_an_active_evicted_read() {
+        let p = placed("active-evicted-art-read");
+        let bytes = Arc::new(b"held-active-art".to_vec());
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let art = Node::path(
+            NodeId(70),
+            craft_geom::shapes::rectangle(frame),
+            crate::Appearance::basic(
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)),
+                vectorcraft_color::Paint::None,
+                0.0,
+            ),
+        );
+        prime(&p, bytes.clone(), (Document::new(40.0, 20.0), art, frame));
+        // This Arc models a prepared document's strong ownership without changing other global
+        // cache entries. The local Cache test above covers actual bounded LRU eviction.
+        let held = read_cached_file(&p, &bytes).expect("the prepared owner holds the exact read");
+        cache().entries.remove(&(p.key.clone(), false));
+
+        let node = Node::new(NodeId(71), NodeKind::PlacedDocument(Box::new(p.clone())));
+        assert!(!cache().entries.contains_key(&(p.key.clone(), false)), "the strong global entry was evicted");
+        assert!(Arc::ptr_eq(&read_cached(&p).unwrap(), &held), "public cached read resolves the active evicted read");
+        assert!(!p.art(&node).is_empty(), "placed art remains available from its active owner");
+        cache().remove(&p.key, false);
+        assert!(read_cached(&p).is_none(), "explicit removal prevents weak resurrection");
     }
 
     #[test]
@@ -1430,10 +1486,13 @@ mod tests {
     #[test]
     fn retained_cost_includes_variable_size_read_art() {
         let base = cache_entry("read-art-cost", 1);
-        let text = crate::TextObject::point(craft_geom::Point::ZERO, &"retained art text".repeat(128), Default::default());
-        let art = Arc::new(Node::new(NodeId(10), NodeKind::Text(Box::new(text))));
-        let expanded = ReadDocument { art, ..(*base).clone() };
-        assert!(retained_cost(&expanded) > retained_cost(&base), "variable-size read art contributes to the estimate");
+        let read_with_text = |content: &str| {
+            let text = crate::TextObject::point(craft_geom::Point::ZERO, content, Default::default());
+            ReadDocument { art: Arc::new(Node::new(NodeId(10), NodeKind::Text(Box::new(text)))), ..(*base).clone() }
+        };
+        let short = read_with_text("x");
+        let long = read_with_text(&"retained art text".repeat(128));
+        assert!(retained_cost(&long) > retained_cost(&short), "variable-size art text contributes to the estimate");
     }
 
     #[test]
