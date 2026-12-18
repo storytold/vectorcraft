@@ -229,6 +229,42 @@ fn style_distorted_switch_applies_boundary_effects_to_the_repeated_art() {
 }
 
 #[test]
+fn expand_keeps_the_random_boundary_effects_where_they_draw() {
+    for clipped in [false, true] {
+        let mut s = session();
+        let (boundary, _) = shapes(&mut s);
+        s.edit("Move Boundary Appearance", |doc, _| {
+            doc.node_mut(boundary).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: json!({ "moveH": 1000, "moveV": 1000, "random": true }),
+                visible: true,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let id = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        s.execute("object.repeater.options", &json!({ "ids": [id.0], "distorted": true, "clipped": clipped })).unwrap();
+        let drawn = {
+            let doc = &s.doc().unwrap().doc;
+            let live = doc.node(id).unwrap();
+            vectorcraft_render::effects::expand_live_for_drawing(Some(doc), live)
+                .iter()
+                .filter_map(|art| vectorcraft_render::painted_bounds(doc, art))
+                .reduce(|a, b| a.union(b))
+                .unwrap()
+        };
+        s.execute("object.repeat.expand", &json!({ "ids": [id.0] })).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let expanded = doc.node(id).unwrap();
+        assert!(!matches!(expanded.kind, NodeKind::Repeat(_)), "clipped {clipped}: Expand replaced the Repeater");
+        let mut holders = 0;
+        expanded.walk(&mut |c| holders += usize::from(c.id == id));
+        assert_eq!(holders, 1, "clipped {clipped}: one object keeps the Repeater's id");
+        assert_eq!(vectorcraft_render::painted_bounds(doc, expanded), Some(drawn), "clipped {clipped}: the copies stay where they drew");
+    }
+}
+
+#[test]
 fn repeat_commands_refuse_explicit_targets_on_locked_artboards() {
     for command in ["object.repeat.expand", "object.repeat.release"] {
         let mut s = session();

@@ -1601,8 +1601,9 @@ impl RepeatSpec {
                 },
                 _ => 0,
             };
-            // The group that carries the boundary's distortion effects.
-            let distortion = usize::from(self.distortion_effects().is_some());
+            // The group that carries the boundary's distortion effects; a clipped Repeater's clip
+            // group carries them itself.
+            let distortion = usize::from(self.distortion_effects().is_some_and(|(clipped, _)| !clipped));
             reserve(instances.saturating_mul(per_copy).saturating_add(clipping).saturating_add(distortion))
         })
     }
@@ -1660,6 +1661,19 @@ impl RepeatSpec {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         let distortion = grid.boundary_distortion.as_deref().filter(|_| grid.distorted)?;
         (!distortion.effects.is_empty()).then_some((grid.clipped, &distortion.effects))
+    }
+
+    /// Whether the boundary's distortion effects apply to the expanded copies as one group.
+    pub(crate) fn distorted(&self) -> bool {
+        self.distortion_effects().is_some()
+    }
+
+    /// Whether Expand turns the one group of the expanded copies into the Repeater itself: a
+    /// clipped Repeater's clip group, or the group that carries the boundary's distortion effects.
+    /// Drawing gives that group the Repeater's id too, so Random in a Transform effect takes the
+    /// same seed live and expanded.
+    pub(crate) fn expands_to_one_group(&self) -> bool {
+        matches!(&self.kind, RepeatKind::Repeater(grid) if grid.clipped) || self.distorted()
     }
     /// Geometric bounds of all instances ([`Self::transforms`] for `doc`).
     pub fn bounds(&self, doc: Option<&Document>) -> Option<Rect> {

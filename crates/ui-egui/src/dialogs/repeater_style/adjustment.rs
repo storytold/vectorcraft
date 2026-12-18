@@ -66,6 +66,8 @@ fn fields(values: &Map<String, Value>) -> Vec<Param> {
     if let Some(on) = values.get("rotateByTone").and_then(Value::as_bool) {
         fields.push(Param::new("rotateByTone", tl!("Rotate by Tone"), ParamKind::bool(on)));
     }
+    // Only the Grid layout sizes its copies by Content.
+    let grid = values.get("geometry").and_then(Value::as_str) == Some("grid");
     fields.extend(
         [
             ("content", tl!("Content"), 0.0, 1000.0, UnitKind::Percent),
@@ -75,6 +77,7 @@ fn fields(values: &Map<String, Value>) -> Vec<Param> {
             ("toneRotation", tl!("Rotation by Tone"), -360.0, 360.0, UnitKind::Degrees),
         ]
         .into_iter()
+        .filter(|(key, ..)| grid || *key != "content")
         .filter_map(|(key, label, lo, hi, unit)| {
             let value = values.get(key)?.as_f64()?;
             Some(Param::new(key, label, ParamKind::range(lo, hi, value, SliderScale::Linear)).unit(unit))
@@ -112,5 +115,20 @@ pub(super) fn pump(app: &mut VectorcraftApp, node: NodeId, preview: Preview) {
         let mut live = std::mem::take(&mut *preview.lock().unwrap_or_else(PoisonError::into_inner));
         let _ = live.run(app, on, "Repeater Adjustment", COMMAND, &params);
         *preview.lock().unwrap_or_else(PoisonError::into_inner) = live;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_is_offered_only_for_the_grid_layout() {
+        for (geometry, offered) in [("grid", true), ("alongPath", false), ("sunflower", false), ("recursion", false)] {
+            let row = json!({ "geometry": geometry, "content": 100.0, "angle": 0.0 });
+            let keys: Vec<String> = fields(row.as_object().unwrap()).into_iter().map(|p| p.key).collect();
+            assert_eq!(keys.iter().any(|key| key == "content"), offered, "{geometry}: {keys:?}");
+            assert!(keys.iter().any(|key| key == "angle"), "{geometry}: {keys:?}");
+        }
     }
 }
