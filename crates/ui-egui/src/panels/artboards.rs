@@ -575,9 +575,19 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
             _ => None,
         })
         .collect();
+    // The list's Select All (its keys while a row has the focus) picks every row and goes to none of them. With the
+    // Artboard tool it selects every artboard and the active one stays active; with another tool it selects the art.
+    let went = events.iter().any(|e| matches!(e, PageListEvent::Go(_)));
     for event in events {
         match event {
             PageListEvent::Go(row) if !chosen.contains(&row) => select(app, row),
+            PageListEvent::Selection(SelectionChange::Set(keys)) if !went && keys.len() > 1 && keys.len() == n => {
+                if app.session.tool_id() == "artboard" {
+                    select_all(app);
+                } else {
+                    crate::menus::invoke(app, "select.all", json!({}));
+                }
+            }
             PageListEvent::Selection(SelectionChange::Set(keys)) if keys.len() > 1 => select_several(app, keys, n),
             PageListEvent::Selection(SelectionChange::Set(keys)) => {
                 if let Some(&row) = keys.first() {

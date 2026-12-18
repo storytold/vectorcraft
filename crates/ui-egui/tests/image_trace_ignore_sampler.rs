@@ -1596,11 +1596,14 @@ fn review_4629359086_owned_sampler_up_preserves_trackpad_zoom() {
     assert_eq!(settings(&release_only)["params"]["ignoreColor"], "#255395", "CONTROL: the real valid Down accepted its opaque source color");
     assert_eq!(settings(&release_only)["params"]["ignoreWhite"], true);
 
-    // The same owned Up over the real dock must not admit navigation from the panel.
+    // After the same owned Up over the real dock, a zoom over the panel must not admit navigation. The pass that
+    // releases the press still gives its wheel to the canvas that held the press, so the zoom comes in the next pass.
     let (mut docked, dock_ctx, _, hit, _) = review_gesture_completion_fixture();
     let (_, dock, start, step) = review_9086_valid_down(&mut docked, &dock_ctx, hit);
     let state = review_gesture_state(&docked);
-    frame_at(&mut docked, &dock_ctx, start + step, vec![Event::PointerMoved(dock), review_596866_button(dock, false), Event::Zoom(FACTOR)]);
+    frame_at(&mut docked, &dock_ctx, start + step, vec![Event::PointerMoved(dock), review_596866_button(dock, false)]);
+    review_9086_assert_camera(&docked, initial, "CONTROL: an Up over the dock does not move the view");
+    frame_at(&mut docked, &dock_ctx, start + 2.0 * step, vec![Event::Zoom(FACTOR)]);
     review_9086_assert_camera(&docked, initial, "CONTROL: dock hover cannot start canvas navigation");
     assert_eq!(review_gesture_state(&docked), state);
     assert_eq!(docked.session.tool_id(), "selection");
