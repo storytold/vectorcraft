@@ -365,6 +365,15 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
     why_off(app, id).is_none()
 }
 
+/// Can a panel's or the toolbar's control run engine command `id` now? As [`enabled`], except that the Home screen
+/// covering the document leaves the control on: its edit shows the document ([`reveal_changed`]).
+pub(crate) fn control_enabled(app: &VectorcraftApp, id: &str) -> bool {
+    match vectorcraft_engine::find_command(id) {
+        Some(c) if home_covers_document(app) => (c.enabled)(&app.session).is_ok(),
+        _ => enabled(app, id),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The ids [`why_off`] was asked about on this thread, in order.
@@ -544,6 +553,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.paraStyleOptions.resetPanel" => document_shown() && style_tab_resets(app, true),
         "ui.newArtboard" | "artboard.selectAll" | crate::dialogs::check_spelling::COMMAND => document_shown(),
         "ui.sampleScreenColor" => crate::screen_color::available(app),
+        // As the Fill and Stroke wells that open it, it stays on while Home covers a document.
+        "ui.colorPicker" => app.session.active().is_some(),
         "ui.newBrush" => document_shown(),
         "ui.brushOptions" => document_shown() && crate::dialogs::brush_options::available(app),
         "ui.brushObjectOptions" => document_shown() && crate::dialogs::brush_options::object_available(app),
