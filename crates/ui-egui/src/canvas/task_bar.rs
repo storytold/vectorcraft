@@ -179,6 +179,22 @@ fn forward_caret_after_return(layout: &vectorcraft_text::TextLayout, text: &str,
         && layout.line_of(end - 1) != layout.line_of(end)
 }
 
+/// Selection highlight quads from a task bar's already-laid-out text, kept in the existing character-quads cache.
+fn laid_out_character_quads(
+    app: &mut VectorcraftApp,
+    key: (u64, u64, NodeId),
+    range: (usize, usize),
+    layout: &vectorcraft_text::TextLayout,
+    xf: craft_geom::Affine,
+    vertical: bool,
+) -> Vec<[Point; 4]> {
+    let (uid, revision, id) = key;
+    let (a, b) = range;
+    let quads = vectorcraft_text::selection_quads(layout, a, b).into_iter().map(|q| q.map(|p| xf * p)).collect::<Vec<_>>();
+    app.canvas.character_quads = Some(((uid, revision, id, a, b), (quads.clone(), vertical)));
+    quads
+}
+
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
 /// centred on them, so a rotated view keeps it below): the selected artboards or the selection; on a blank canvas,
 /// which has no selection, the active artboard when part of it is in view, else the canvas's center. Empty with
@@ -205,48 +221,40 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
         {
             points.clone()
         } else {
-            let points = super::alternates_bar::character_quads(app, id, (start, end))
-                .and_then(|(quads, _)| {
-                    // Text on a path has one layout line, even though its glyph quads turn along
-                    // the path and therefore do not share a common normal.
-                    let line_layout = app.session.active().and_then(|st| {
+            let points = if on_path {
+                super::alternates_bar::character_quads(app, id, (start, end))
+                    .map(|(quads, _)| quads.into_iter().flatten().collect::<Vec<_>>())
+                    .filter(|points| !points.is_empty())
+                    .unwrap_or_default()
+            } else {
+                app.session
+                    .active()
+                    .and_then(|st| {
                         let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
-                        Some((vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx), tx.plain_text()))
-                    });
-                    let caret_after_return =
-                        !on_path && line_layout.as_ref().is_some_and(|(layout, text)| forward_caret_after_return(layout, text, start, end, caret));
-                    let spans_lines = !on_path && line_layout.as_ref().is_some_and(|(layout, _)| selection_spans_text_lines(layout, start, end));
-                    if caret_after_return {
-                        let caret_points = app.session.active().and_then(|st| {
-                            let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
-                            let (layout, _) = line_layout.as_ref()?;
-                            let (top, bottom) = vectorcraft_text::caret_position(layout, caret);
-                            Some([tx.xf * top, tx.xf * bottom])
-                        });
-                        if let Some(points) = caret_points {
-                            return Some(points.to_vec());
+                        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx);
+                        let text = tx.plain_text();
+                        let xf = tx.xf;
+                        let vertical = tx.vertical;
+                        let cache_key = (st.uid, st.revision, id);
+                        Some((layout, text, xf, vertical, cache_key))
+                    })
+                    .map(|(layout, text, xf, vertical, cache_key)| {
+                        let all = laid_out_character_quads(app, cache_key, (start, end), &layout, xf, vertical);
+                        if forward_caret_after_return(&layout, &text, start, end, caret) {
+                            let (top, bottom) = vectorcraft_text::caret_position(&layout, caret);
+                            return [xf * top, xf * bottom].to_vec();
                         }
-                    }
-                    let chosen = if spans_lines {
-                        let range = app
-                            .session
-                            .active()
-                            .and_then(|st| st.doc.node(id))
-                            .and_then(|n| match &n.kind {
-                                NodeKind::Text(tx) => caret_character(&tx.plain_text(), start, end, caret),
-                                _ => None,
-                            })
-                            .unwrap_or(start..end);
-                        super::alternates_bar::character_quads(app, id, (range.start, range.end))
-                            .map(|(qs, _)| qs)
-                            .filter(|qs| !qs.is_empty())
-                            .unwrap_or(quads)
-                    } else {
-                        quads
-                    };
-                    (!chosen.is_empty()).then(|| chosen.into_iter().flatten().collect::<Vec<_>>())
-                })
-                .unwrap_or_default();
+                        let chosen = if selection_spans_text_lines(&layout, start, end) {
+                            let range = caret_character(&text, start, end, caret).unwrap_or(start..end);
+                            let active = laid_out_character_quads(app, cache_key, (range.start, range.end), &layout, xf, vertical);
+                            if active.is_empty() { all } else { active }
+                        } else {
+                            all
+                        };
+                        chosen.into_iter().flatten().collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
             app.canvas.task_bar_text_anchor = Some((key, points.clone()));
             points
         };
