@@ -6,13 +6,15 @@
 //!
 //! Only a save that can't ask anything is made: the document has a file, is a native
 //! `.vectorcraft` document saved in the format it was read in (not converted from an older
-//! version, not restored by Data Recovery), and nothing is under way that the save would cut into
+//! version, not restored by Data Recovery, not a mail attachment's temporary copy), and nothing is under way that the save would cut into
 //! (a drag or another uncommitted preview, an undo group, a dialog, a Close or Quit, an action
 //! recording, a plug-in run, another save or file comparison of the same document); text being
 //! typed is saved, as by File → Save. A round that finds the app busy tries again a second later.
 //! The one question a save can still ask is the one File → Save asks too: whether to replace a file
 //! another app changed since VectorCraft read or wrote it. A location that refuses the write is
-//! reported as any failed save is, without File → Save's Save As offer. While the file of a save
+//! reported once, as any failed save is but without File → Save's Save As offer, and that document
+//! is not saved automatically to that file again until a save the user asks for. A round waits
+//! while an agent's request runs, and says so once on the status bar. While the file of a save
 //! started here is compared, anything that would make the save wait (another document in front, a
 //! Close or Quit, a dialog or file picker, a recording, script, plug-in run or undo group) cancels
 //! it instead, as does turning the preference off: an automatic save never changes the document
@@ -31,22 +33,58 @@ pub struct Timer {
     last: Option<f64>,
     /// The documents (uids) whose save this timer started and whose files are still being compared.
     started: Vec<u64>,
+    /// The documents (uids) whose automatic save has started and not yet ended, written or not.
+    saving: Vec<u64>,
+    /// The documents and files whose automatic save was refused: reported once, and not saved
+    /// automatically again until a save the user asks for.
+    refused: Vec<(u64, String)>,
+    /// A round was put off for an agent's request, and the status bar said so.
+    waited_for_agent: bool,
+    /// The timer's own save is starting: it is not a save the user asked for ([`hand_over`]).
+    starting: bool,
 }
 
 /// Whether document `uid`'s automatic save waits for the comparison of its file. Each document's
 /// save is tracked on its own, so another document's automatic save can go on meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn started(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.started.contains(&uid) && io::save::checking(app, uid)
 }
 
 /// A save the user or an agent asks for takes document `uid` over: its pending automatic save is
 /// cancelled and the document is no longer the timer's, so the new save's comparison is never
-/// taken for an automatic one.
+/// taken for an automatic one, and a document whose automatic save was refused is saved
+/// automatically again.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn hand_over(app: &mut VectorcraftApp, uid: u64) {
+    if app.autosave.starting {
+        return;
+    }
     if started(app, uid) {
         io::save::cancel_unasked(app, uid);
     }
-    app.autosave.started.retain(|u| *u != uid);
+    let timer = &mut app.autosave;
+    timer.started.retain(|u| *u != uid);
+    timer.saving.retain(|u| *u != uid);
+    timer.refused.retain(|(u, _)| *u != uid);
+}
+
+/// The save of document `uid` to `path` ended, with `failed` when it wrote nothing → whether the
+/// failure is left unreported: an automatic save that was refused before, for this document and
+/// file, says nothing again, and the timer skips the document until a save the user asks for.
+pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failed: bool) -> bool {
+    let timer = &mut app.autosave;
+    let automatic = timer.saving.contains(&uid);
+    timer.saving.retain(|u| *u != uid);
+    if !automatic || !failed {
+        return false;
+    }
+    let refused = (uid, path.to_string());
+    if timer.refused.contains(&refused) {
+        return true;
+    }
+    timer.refused.push(refused);
+    false
 }
 
 /// Whether document `uid`'s automatic save, started while nothing was under way, has been
@@ -111,9 +149,19 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     if due > 0.0 {
         return Some(due);
     }
+    if !saves_quietly(app) {
+        // Nothing to save: the next round is a whole interval away, with no frames meanwhile.
+        app.autosave.last = Some(now);
+        return Some(interval);
+    }
     if busy(app) {
+        if agents_can_act(app) && !app.autosave.waited_for_agent {
+            app.autosave.waited_for_agent = true;
+            app.status(tl!("Saving changes to the file automatically waits until the agent's request ends.").to_string());
+        }
         return Some(RETRY);
     }
+    app.autosave.waited_for_agent = false;
     app.autosave.last = Some(now);
     save_front(app);
     Some(interval)
@@ -138,18 +186,38 @@ fn busy(app: &VectorcraftApp) -> bool {
         })
 }
 
-/// Whether agents can control this window (the control channel is open). Automatic saves pause
-/// then: a save the timer starts runs with the window's own file access, not inside the agent
-/// folders, so it could write an agent's edits, or let an agent answer the changed-on-disk question,
-/// where the agent may not save. Saves the user or an agent asks for are unchanged.
+/// Whether an agent's request is being handled (a control request, input it injected, or a
+/// request put off to a later frame). Automatic saves wait then: a save the timer starts runs with
+/// the window's own file access, not inside the agent folders, so it must not start or go on in
+/// the middle of a request. Saves the user or an agent asks for are unchanged.
 fn agents_can_act(app: &VectorcraftApp) -> bool {
-    app.channel.is_some()
+    app.automation_is_acting() || app.deferred_control.is_some()
+}
+
+/// Whether `path` is a mail attachment's temporary copy, which File › Save asks about.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_mail_temp_copy(path: &str) -> bool {
+    craft::dialogs::save::is_mail_temp_copy(std::path::Path::new(path))
+}
+
+/// The web version has no mail attachment copies: it makes no automatic saves.
+#[cfg(target_arch = "wasm32")]
+fn is_mail_temp_copy(_path: &str) -> bool {
+    true
 }
 
 /// Whether the document in front has unsaved changes and a file it can be saved to without
 /// asking where or how.
+/// A mail attachment's temporary copy is left for File › Save, which asks where to save it, and
+/// so is a document whose automatic save to the same file was refused.
 fn saves_quietly(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| st.is_dirty() && st.path.is_some() && st.format == NATIVE && !st.converted && !st.recovered)
+    app.session.active().is_some_and(|st| {
+        st.is_dirty()
+            && st.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p) && !app.autosave.refused.iter().any(|(u, f)| *u == st.uid && f == p))
+            && st.format == NATIVE
+            && !st.converted
+            && !st.recovered
+    })
 }
 
 /// Saves the document in front as File → Save does, when [`saves_quietly`] allows it → whether a
@@ -159,7 +227,12 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
         return false;
     }
     let (uid, title) = app.session.active().map(|st| (st.uid, st.title())).unwrap_or_default();
-    match io::save::save_in_place_unasked(app) {
+    app.autosave.saving.retain(|u| *u != uid);
+    app.autosave.saving.push(uid);
+    app.autosave.starting = true;
+    let r = io::save::save_in_place_unasked(app);
+    app.autosave.starting = false;
+    match r {
         Ok(_) => {
             if io::save::checking(app, uid) {
                 app.autosave.started.push(uid);
@@ -167,7 +240,8 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
             true
         }
         Err(e) => {
-            let line = format!("Couldn't save {title} automatically: {e}");
+            app.autosave.saving.retain(|u| *u != uid);
+            let line = crate::i18n::fmt(tl!("Couldn't save {title} automatically: {error}"), &[("title", &title), ("error", &e)]);
             log::warn!("vectorcraft: {line}");
             app.status(line);
             false

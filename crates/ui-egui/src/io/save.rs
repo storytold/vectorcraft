@@ -1415,7 +1415,7 @@ pub(crate) fn save_in_place_unasked(app: &mut VectorcraftApp) -> Result<Value, S
     let p = json!({});
     let first = plan(app, SaveMode::Save, &acknowledged(&p))?;
     let own = !is_web(app)
-        && first.path.is_some()
+        && first.path.as_deref().is_some_and(|p| !is_mail_temp_copy(Path::new(p)))
         && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path == first.path && st.format == first.format.id);
     if !own {
         return Err(NO_FILE_TO_SAVE.into());
@@ -2222,9 +2222,11 @@ fn write_plan(
             handing.set(true);
             return r;
         }
-        // Not written: the document keeps its file, format and modified state, and the user is told.
+        // Not written: the document keeps its file, format and modified state, and the user is told,
+        // once for a refused automatic save ([`crate::autosave::save_ended`]).
+        let quiet = crate::autosave::save_ended(app, uid, &failed, r.is_err());
         let mut r = r.inspect_err(|e| {
-            if !by_control {
+            if !by_control && !quiet {
                 report_write_error(app, false, &failed, e);
             }
         })?;

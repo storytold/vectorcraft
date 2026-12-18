@@ -248,21 +248,155 @@ fn file_save_takes_over_a_waiting_automatic_save() {
 }
 
 #[test]
-fn automatic_saves_pause_while_agents_can_control_the_window() {
+fn automatic_saves_wait_only_while_an_agent_request_runs() {
     let d = dir("agents");
     let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
     let before = std::fs::read(&path).unwrap();
     app.session.prefs.save_to_file_automatically = true;
     app.session.prefs.save_to_file_interval = 1;
+    // Agents may control the window, but none is acting: the round saves.
     let (_requests, rx) = std::sync::mpsc::channel();
     app.channel = Some(craft::automation::ControlChannel::new(rx));
     tick(&mut app, 0.0);
+    rect(&mut app);
     tick(&mut app, 60.0);
-    let paused = (std::fs::read(&path).unwrap() == before, dirty(&app));
-    app.channel = None;
+    let saved_with_channel = std::fs::read(&path).unwrap() != before;
+    let between = std::fs::read(&path).unwrap();
+    // While a request is answered, the round waits, and the status bar says so once.
+    rect(&mut app);
+    app.ui.answering_control = true;
+    tick(&mut app, 120.0);
+    let waited = (std::fs::read(&path).unwrap() == between, dirty(&app));
+    let line = app.ui.status.clone();
+    app.ui.status.clear();
+    tick(&mut app, 121.0);
+    let said_once = app.ui.status.is_empty();
+    app.ui.answering_control = false;
+    tick(&mut app, 122.0);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(saved_with_channel, "an open channel alone doesn't stop automatic saves");
+    assert_eq!(waited, (true, true), "nothing is written while an agent's request runs");
+    assert!(line.contains("agent"), "the status bar says why: {line:?}");
+    assert!(said_once, "the line is shown once, not every retry");
+    assert_ne!(after, between, "the save goes on once the request ends");
+}
+
+/// A round that finds `hold` under way on the document in front writes nothing and waits.
+fn round_waits_for(tag: &str, hold: impl FnOnce(&mut VectorcraftApp), release: impl FnOnce(&mut VectorcraftApp)) {
+    let d = dir(tag);
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let before = std::fs::read(&path).unwrap();
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    hold(&mut app);
+    tick(&mut app, 60.0);
+    let held = std::fs::read(&path).unwrap() == before;
+    release(&mut app);
     tick(&mut app, 61.0);
     let after = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_dir_all(d);
-    assert_eq!(paused, (true, true), "nothing is written while agents can control the window");
-    assert_ne!(after, before, "the save goes on once they can't");
+    assert!(held, "{tag}: nothing is written while it is under way");
+    assert_ne!(after, before, "{tag}: the round saves once it ends");
+}
+
+#[test]
+fn an_open_undo_group_holds_a_round() {
+    round_waits_for(
+        "undo-group",
+        |app| app.session.begin_undo_group(),
+        |app| {
+            app.run("edit.undoGroup.end", json!({})).unwrap();
+        },
+    );
+}
+
+#[test]
+fn a_drag_in_progress_holds_a_round() {
+    round_waits_for("drag", |app| app.session.begin_interaction("Move").unwrap(), |app| app.session.cancel_interaction().unwrap());
+}
+
+#[test]
+fn a_file_another_app_changed_is_asked_about_and_cancel_leaves_it() {
+    let d = dir("changed");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let mut other = std::fs::read(&path).unwrap();
+    if let Some(last) = other.last_mut() {
+        *last ^= 0xff;
+    }
+    put_back(&path, &other);
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    app.saves.held_from_thread = true;
+    tick(&mut app, 0.0);
+    tick(&mut app, 60.0);
+    let asked = !super::picks::open_dialogs(&app).is_empty();
+    let unwritten = std::fs::read(&path).unwrap() == other;
+    if let Some(top) = super::picks::open_dialogs(&app).pop() {
+        super::picks::cancel_dialog(&mut app, top.id);
+    }
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    background::wait_all(&mut app);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(asked, "the changed-on-disk question opens");
+    assert!(unwritten, "nothing is written before the answer");
+    assert_eq!(after, other, "Cancel leaves the other app's file as it is");
+    assert!(dirty(&app), "the document keeps its changes");
+}
+
+#[test]
+fn a_refused_write_is_reported_once_and_the_document_is_skipped_until_file_save() {
+    let d = dir("refused");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let before = std::fs::read(&path).unwrap();
+    app.services.write = Some(Box::new(|_: &str, _: &[u8]| Err("the disk refused the write".to_string())));
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    tick(&mut app, 60.0);
+    let first = super::picks::open_dialogs(&app).len();
+    while let Some(top) = super::picks::open_dialogs(&app).pop() {
+        super::picks::cancel_dialog(&mut app, top.id);
+    }
+    rect(&mut app);
+    tick(&mut app, 120.0);
+    tick(&mut app, 180.0);
+    let again = super::picks::open_dialogs(&app).len();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(first, 1, "the refused write is reported");
+    assert_eq!(again, 0, "it isn't reported again: the document is skipped");
+    assert!(dirty(&app), "the document keeps its changes");
+    assert!(std::fs::read(&path).map(|b| b == before).unwrap_or(true), "the file is as it was");
+}
+
+#[test]
+fn a_mail_attachments_temporary_copy_is_left_for_file_save() {
+    assert!(!craft::dialogs::save::is_mail_temp_copy(std::path::Path::new("/home/a/b.vectorcraft")));
+    let temp = std::env::temp_dir().join("INetCache").join("Content.Outlook").join("X1Y2").join("a.vectorcraft");
+    assert!(craft::dialogs::save::is_mail_temp_copy(&temp), "{temp:?} is an Outlook attachment's copy");
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    if let Some(st) = app.session.active_mut() {
+        st.path = Some(temp.to_string_lossy().to_string());
+        st.format = "vectorcraft";
+    }
+    app.session.prefs.save_to_file_automatically = true;
+    assert!(io::save::save_in_place_unasked(&mut app).is_err(), "the unasked save refuses it");
+    assert!(!autosave::save_front(&mut app), "the timer leaves it");
+}
+
+#[test]
+fn the_file_menu_toggle_turns_automatic_saves_on_and_off() {
+    let mut app = app();
+    assert!(!app.session.prefs.save_to_file_automatically);
+    assert_eq!(app.run("file.saveToFileAutomatically", json!({})).unwrap(), json!(true));
+    assert!(app.session.prefs.save_to_file_automatically);
+    assert_eq!(crate::menus::checked(&app, "file.saveToFileAutomatically", &json!({})), Some(true));
+    assert_eq!(app.run("file.saveToFileAutomatically", json!({})).unwrap(), json!(false));
+    assert!(!app.session.prefs.save_to_file_automatically);
+    assert!(crate::menus::UI_COMMANDS.iter().any(|c| c.0 == "file.saveToFileAutomatically" && c.2.is_empty()), "assignable, no default key");
 }
