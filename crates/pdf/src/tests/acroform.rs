@@ -249,6 +249,7 @@ fn a_page_without_widgets_stays_plain_and_cannot_change_the_forms_scale() {
         opts.settings.compatibility = crate::Compatibility::Pdf17;
         opts.settings.long_pages_in_points = false;
         let output = export(&doc, &opts);
+        assert_eq!(crate::check_form_layout(&doc, &opts).is_ok(), output.is_ok(), "batch preflight must agree with the writer");
         if width > 14_400.0 {
             assert!(matches!(output, Err(crate::PdfError::BadSetting(reason)) if reason.contains("all pages")));
         } else {
@@ -273,5 +274,5 @@ fn an_incomplete_pdf_cannot_silently_skip_the_form() {
     let form = crate::acroform::Form::deserialize(&doc.unknown["pdfAcroForm"]).unwrap();
     let mut output = export(&crate::without_form(&doc), &PdfOptions::default()).unwrap();
     output.truncate(output.windows(5).position(|s| s == b"xref\n").unwrap());
-    assert!(matches!(form.write(output, &[1.0, 1.0]), Err(crate::PdfError::Write(_))));
+    assert!(matches!(form.write(output), Err(crate::PdfError::Write(_))));
 }

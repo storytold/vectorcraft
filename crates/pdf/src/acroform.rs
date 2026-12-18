@@ -321,13 +321,19 @@ impl Numbers {
     }
 }
 
-pub(crate) fn prepare(doc: &Document, pages: &[(usize, crate::marks::PageBoxes)], standard: Standard) -> Result<Option<Form>, PdfError> {
+pub(crate) fn prepare(
+    doc: &Document,
+    pages: &[(usize, crate::marks::PageBoxes)],
+    standard: Standard,
+    scaled: bool,
+) -> Result<Option<Form>, PdfError> {
     let Some(saved) = doc.unknown.get(KEY) else { return Ok(None) };
     if standard != Standard::None {
         return Err(PdfError::BadSetting("choose a regular PDF to keep interactive form fields".into()));
     }
     let form = Form::deserialize(saved).map_err(|_| PdfError::Write(UNSUPPORTED.into()))?;
-    if pages.len() != form.pages.len()
+    if scaled
+        || pages.len() != form.pages.len()
         || pages.iter().zip(&form.pages).any(|((index, boxes), page)| {
             let r = boxes.media;
             doc.artboards[*index].id != page.board || r != boxes.trim || !same_size(r, page.size)
@@ -339,10 +345,7 @@ pub(crate) fn prepare(doc: &Document, pages: &[(usize, crate::marks::PageBoxes)]
 }
 
 impl Form {
-    pub(crate) fn write(self, pdf: Vec<u8>, units: &[f64]) -> Result<Vec<u8>, PdfError> {
-        if units.iter().any(|unit| *unit != 1.0) {
-            return Err(PdfError::BadSetting(LAYOUT.into()));
-        }
+    pub(crate) fn write(self, pdf: Vec<u8>) -> Result<Vec<u8>, PdfError> {
         let parsed = linearize::parse(&pdf).map_err(|e| PdfError::Write(e.into()))?;
         let patch = self.patch(&pdf, &parsed).map_err(|e| PdfError::Write(e.into()))?;
         patch.apply(&pdf, &parsed.xref)

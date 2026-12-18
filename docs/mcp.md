@@ -2718,6 +2718,10 @@ reorder pages, XFA, signed forms, actions and forms that exceed the reader's lim
 exporting cannot preserve a digital signature. For artwork carrying a form, export refuses page
 subsets, reordering, resizing, extra bleed, printer's marks, PDF/A, PDF/X and `useArtboards: false`.
 Export Selection includes only the selected artwork and omits the document's form fields.
+Export for Screens keeps the fields in a full-document PDF or a single PDF of every original
+artboard in order. Separate PDFs and page subsets export the artwork with one warning about
+omitted form fields. A native project keeps the form in the master file. Separate artboard
+files, exporter plug-ins and the editing copies in SVG, EPS and AI files omit it.
 
 `linkPages: true` (File › Open's Import PDF dialog: Import PDF pages as links) opens each page `pages` picks as a
 placed document linked to that page of the file, as `file.place` with `link` places one, instead of as editable art.

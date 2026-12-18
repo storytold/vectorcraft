@@ -57,9 +57,9 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     // The pages come from the artboards, which baking leaves as they are. The version a long page
     // raises the file to decides whether the layers are written, so it is settled before baking.
     let pages = pages(doc, opts)?;
-    let form = crate::acroform::prepare(doc, &pages, set.standard)?;
     let raised = for_long_pages(set, &pages)?;
     let set = raised.as_ref().unwrap_or(set);
+    let form = prepare_form(doc, &pages, set)?;
     // Live geometry effects export as their result, in symbols' art too; raster effects are
     // reported below.
     // Only the layers this export writes place their instances' art (see `ex.non_printing` and
@@ -201,7 +201,7 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     settings.extend(catalog);
     let bytes = crate::post::user_units(bytes, &units)?;
     let bytes = match form {
-        Some(form) => form.write(bytes, &units)?,
+        Some(form) => form.write(bytes)?,
         None => bytes,
     };
     // A PDF 1.5 file written as PDF 1.6 keeps the encryption PDF 1.5 has (128-bit RC4).
@@ -272,6 +272,20 @@ fn user_unit(w: f64, h: f64) -> f64 {
     }
     let unit = (side / MAX_PAGE_SIDE * 1000.0).ceil() / 1000.0;
     if short >= MIN_PAGE_SIDE { unit.min((short / MIN_PAGE_SIDE * 1000.0).floor() / 1000.0).max(1.0) } else { unit }
+}
+
+/// Check the page layout before a batch writes any files. Fields keep their original
+/// coordinates, so scaling a page with a UserUnit would move its widgets.
+fn prepare_form(doc: &Document, pages: &[(usize, PageBoxes)], set: &PdfSettings) -> Result<Option<crate::acroform::Form>, PdfError> {
+    let scaled = crate::has_form(doc) && writes_user_units(set) && pages.iter().any(|(_, b)| user_unit(b.media.width(), b.media.height()) != 1.0);
+    crate::acroform::prepare(doc, pages, set.standard, scaled)
+}
+
+/// Check that the output can keep the form before other rows of a batch write files.
+pub fn check_form_layout(doc: &Document, opts: &PdfOptions) -> Result<(), PdfError> {
+    let pages = pages(doc, opts)?;
+    let raised = for_long_pages(&opts.settings, &pages)?;
+    prepare_form(doc, &pages, raised.as_ref().unwrap_or(&opts.settings)).map(drop)
 }
 
 /// Check the page sizes of `doc` exported with `opts` before anything is drawn: the error

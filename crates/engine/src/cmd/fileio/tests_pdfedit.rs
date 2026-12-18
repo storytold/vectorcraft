@@ -42,6 +42,27 @@ fn form_pdf() -> Vec<u8> {
     pdf_with_catalog(&[page], &[field, &appearance, font], catalog, None)
 }
 
+/// The editing copies in other artwork formats must not include the PDF's fields.
+#[test]
+fn artwork_attachments_leave_out_pdf_form_data() {
+    let mut s = Session::new();
+    open(&mut s, "flowers.pdf", &form_pdf());
+    let svg = b64(&s.execute("document.export", &json!({"format": "svg", "preserveEditing": true})).unwrap());
+    let data = vectorcraft_svg::editing_data(std::str::from_utf8(&svg).unwrap()).unwrap();
+    let eps = b64(&s.execute("document.export", &json!({"format": "eps"})).unwrap());
+    let saved = s.execute("file.saveCopy", &json!({"format": "ai"})).unwrap();
+    assert!(saved["warnings"].to_string().contains("form fields"));
+    let ai = b64(&saved);
+    assert!(!vectorcraft_pdf::open_pdf(&ai, None).unwrap().has_form());
+    for native in
+        [vectorcraft_format::base64_decode(&data).unwrap(), vectorcraft_eps::native(&eps).unwrap(), vectorcraft_pdf::editing(&ai).unwrap().data]
+    {
+        let art = vectorcraft_format::load(&native).unwrap();
+        assert!(!vectorcraft_pdf::has_form(&art));
+    }
+    assert!(vectorcraft_pdf::has_form(&s.doc().unwrap().doc));
+}
+
 #[test]
 fn reopening_editable_art_uses_the_current_pdf_form() {
     let mut s = Session::new();
