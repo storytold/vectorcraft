@@ -532,7 +532,7 @@ pub(crate) fn open_library(app: &mut VectorcraftApp, library: &str, item: &str) 
     let Some(dialogs) = app.dialogs() else { return };
     // Length-prefix the library ID so colons in either name cannot alias another entry.
     let key = format!("library:{}:{library}{item}", library.len());
-    let dialog = picker(app, &key, &color, matches!(color, Color::Cmyk { .. }), None);
+    let dialog = picker(app, &key, &color, matches!(color, Color::Cmyk { .. }), None).web_colors_remembered(false);
     let start = opened_on(&dialog, &color);
     let id = dialogs.with(|h| h.open(dialog));
     app.color_dialogs.pickers.retain(|o| o.id != id);

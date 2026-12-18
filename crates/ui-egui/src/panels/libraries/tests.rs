@@ -697,6 +697,32 @@ fn edited_library_colors_survive_reload_without_changing_other_items() {
 }
 
 #[test]
+#[test]
+fn library_picker_keeps_its_stored_color_when_only_web_colors_is_remembered() {
+    let ctx = crate::testing::ui_context();
+    let mut app = app();
+    app.ui_ctx = Some(ctx.clone());
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Blue", "color": "#2266aa"})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    let id = app.color_dialogs.pickers.last().unwrap().id;
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "webColors", json!(true)).unwrap());
+    assert!(app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+    crate::dialogs::color_picker::pump(&mut app, &ctx);
+    crate::dialogs::color_picker::open_library(&mut app, "Brand", "Blue");
+    let id = app.color_dialogs.pickers.last().unwrap().id;
+    assert!(app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+    crate::dialogs::color_picker::pump(&mut app, &ctx);
+    let color = app.session.libraries.get("Brand").unwrap().colors[0].color;
+    assert_eq!(color.to_hex(), "#2266aa", "the remembered web-color option does not alter the stored color");
+    crate::dialogs::color_picker::open_library(&mut app, "Brand", "Blue");
+    let id = app.color_dialogs.pickers.last().unwrap().id;
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "color", json!("#336699")).unwrap());
+    assert!(app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+    crate::dialogs::color_picker::pump(&mut app, &ctx);
+    let color = app.session.libraries.get("Brand").unwrap().colors[0].color;
+    assert_eq!(color.to_hex(), "#336699", "an explicit color choice still saves");
+}
 fn equal_library_color_edit_reconciles_the_saved_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app();
