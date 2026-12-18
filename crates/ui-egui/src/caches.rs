@@ -166,6 +166,9 @@ pub struct CanvasCache {
     pub selection_page_bounds: Option<(SelectionBoxKey, Option<vectorcraft_effects::preview::PageBoundsReadout>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
+    /// Where the Contextual Task Bar hung on the last pass, with the document's uid: a live font preview holds it
+    /// there, as the preview changes the selection's bounds under the open list ([`canvas::task_bar::offered`]).
+    pub task_bar_anchor: Option<(u64, Vec<craft_geom::Point>)>,
     /// Selection descriptions and announcements, kept with each open document.
     pub(crate) selection_descriptions: HashMap<u64, canvas::SelectionDescription>,
     /// The last live canvas's document, so returning to a visited tab announces its selection.

@@ -167,6 +167,7 @@ impl VectorcraftApp {
                 selection_box: None,
                 selection_page_bounds: None,
                 selection_bounds: None,
+                task_bar_anchor: None,
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
                 selection_marks: None,
