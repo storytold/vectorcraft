@@ -701,6 +701,9 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     entries: std::collections::HashMap<(String, bool), Entry>,
+    /// Non-owning lookup for reads evicted under memory pressure while a prepared document still
+    /// owns them. Dead weak entries are pruned during insertion.
+    active_reads: std::collections::HashMap<(String, bool), std::sync::Weak<ReadDocument>>,
     clock: u64,
 }
 
@@ -726,12 +729,15 @@ impl Cache {
     fn get(&mut self, key: &str, preview: bool, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
         self.clock += 1;
         let clock = self.clock;
-        let e = self.entries.get_mut(&(key.to_string(), preview))?;
-        if bytes.is_some_and(|b| !Arc::ptr_eq(&e.e.bytes, b)) {
-            return None;
+        let cache_key = (key.to_string(), preview);
+        if let Some(e) = self.entries.get_mut(&cache_key) {
+            if bytes.is_none_or(|b| Arc::ptr_eq(&e.e.bytes, b)) {
+                e.used = clock;
+                return Some(e.e.clone());
+            }
         }
-        e.used = clock;
-        Some(e.e.clone())
+        let e = self.active_reads.get(&cache_key)?.upgrade()?;
+        bytes.is_none_or(|b| Arc::ptr_eq(&e.bytes, b)).then_some(e)
     }
 
     fn insert(&mut self, e: Arc<ReadDocument>, retained_cost: usize) {
@@ -755,6 +761,10 @@ impl Cache {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         let key = (e.key.clone(), e.preview);
+        if self.clock % 64 == 0 {
+            self.active_reads.retain(|_, read| read.strong_count() > 0);
+        }
+        self.active_reads.insert(key.clone(), Arc::downgrade(&e));
         if e.bytes.len() > max_bytes || retained_cost > max_retained_cost {
             self.entries.remove(&key);
             return;
@@ -1348,6 +1358,20 @@ mod tests {
         assert_eq!(aggregate_limited.entries.len(), 1, "aggregate estimated cost stays bounded");
         assert!(aggregate_limited.entries.contains_key(&("newest".into(), false)), "LRU entry is evicted first");
         assert_eq!(oldest.key, "oldest", "aggregate-cost eviction preserves active readers");
+    }
+
+    #[test]
+    fn memory_eviction_keeps_active_reads_lookupable_without_retaining_them() {
+        let mut cache = Cache::default();
+        let held = cache_entry("held-read", 1);
+        let bytes = held.bytes.clone();
+        cache.insert_with_limits(held.clone(), 10, 10, usize::MAX);
+        cache.insert_with_limits(cache_entry("pressure", 1), 10, 0, usize::MAX);
+        assert!(!cache.entries.contains_key(&("held-read".into(), false)), "memory pressure evicts the strong cache entry");
+        assert!(Arc::ptr_eq(&cache.get("held-read", false, Some(&bytes)).unwrap(), &held), "an active owner can still look up its exact read");
+
+        drop(held);
+        assert!(cache.get("held-read", false, Some(&bytes)).is_none(), "the weak index does not retain an unused read");
     }
 
     #[test]
