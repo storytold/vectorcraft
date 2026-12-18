@@ -3,6 +3,7 @@
 use crate::repeater::MAX_REPEATER_CELLS;
 use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv, Shape, flatten, segments};
 use craft_geom::{BezPath, PathEl, PathSeg, Point, Vec2};
+use std::borrow::Cow;
 use std::f64::consts::TAU;
 
 const ARC_ACCURACY: f64 = 1e-4;
@@ -59,6 +60,34 @@ fn valid_guide(path: &BezPath, shift: f64) -> bool {
     shift.is_finite() && path.is_finite() && path.elements().len() <= MAX_GUIDE_POINTS
 }
 
+/// `path` with a move before each drawing element that directly follows a close. kurbo starts
+/// such an element at the closed subpath's first point without a `MoveTo`, so the guide splits
+/// there as it does at an explicit move.
+fn explicit_starts(path: &BezPath) -> Cow<'_, BezPath> {
+    let elements = path.elements();
+    if !elements.windows(2).any(|pair| matches!(pair, [PathEl::ClosePath, next] if !matches!(next, PathEl::MoveTo(_)))) {
+        return Cow::Borrowed(path);
+    }
+    let mut out = BezPath::new();
+    let mut start = None;
+    let mut after_close = false;
+    for &element in elements {
+        match element {
+            PathEl::MoveTo(at) => start = Some(at),
+            PathEl::ClosePath => {}
+            _ if after_close => {
+                if let Some(at) = start {
+                    out.move_to(at);
+                }
+            }
+            _ => {}
+        }
+        after_close = matches!(element, PathEl::ClosePath);
+        out.push(element);
+    }
+    Cow::Owned(out)
+}
+
 /// Sample the placements one at a time, in the order [`path_placements`] returns them, until
 /// `place` returns `Some(false)` or the guide ends. `None` from `place`, or a guide over the
 /// complexity limit, gives `None`.
@@ -71,6 +100,7 @@ pub(crate) fn visit_path_placements(
     if !valid_guide(path, shift) {
         return None;
     }
+    let path = explicit_starts(path);
     let mut remaining = path.elements();
     while !remaining.is_empty() {
         let next = remaining.iter().skip(1).position(|el| matches!(el, PathEl::MoveTo(_))).map_or(remaining.len(), |i| i + 1);
@@ -206,7 +236,7 @@ pub fn offset_guide(path: &BezPath, distance: f64) -> BezPath {
     let mut points = Vec::<Point>::new();
     let mut result = BezPath::new();
     let mut overflow = false;
-    flatten(path.iter(), tolerance, |el| {
+    flatten(explicit_starts(path).iter(), tolerance, |el| {
         if overflow {
             return;
         }
@@ -352,6 +382,39 @@ mod tests {
         assert_eq!(
             offset.elements(),
             [PathEl::MoveTo(Point::new(0.0, 3.0)), PathEl::LineTo(Point::new(17.0, 3.0)), PathEl::LineTo(Point::new(17.0, 20.0))]
+        );
+    }
+
+    /// A triangle from (0,0), then a line to (20,0) drawn after the close. With `explicit`, a move
+    /// to (0,0) starts the line; without it, the line starts there with no move.
+    fn triangle_then_line(explicit: bool) -> BezPath {
+        let mut guide = BezPath::new();
+        guide.move_to((0.0, 0.0));
+        guide.line_to((10.0, 0.0));
+        guide.line_to((10.0, 10.0));
+        guide.close_path();
+        if explicit {
+            guide.move_to((0.0, 0.0));
+        }
+        guide.line_to((20.0, 0.0));
+        guide
+    }
+
+    #[test]
+    fn a_line_after_a_close_is_its_own_guide_without_a_move() {
+        let implicit = path_placements(&triangle_then_line(false), PathSpacing::Count(1), 0.0, 100);
+        assert_eq!(implicit, path_placements(&triangle_then_line(true), PathSpacing::Count(1), 0.0, 100));
+        assert_eq!(implicit.len(), 2);
+        assert!(implicit[1].at.distance(Point::new(10.0, 0.0)) < 1e-9, "the open line's copy is at {:?}", implicit[1].at);
+    }
+
+    #[test]
+    fn an_offset_keeps_a_line_drawn_after_a_close_without_a_move() {
+        let implicit = offset_guide(&triangle_then_line(false), 3.0);
+        assert_eq!(implicit, offset_guide(&triangle_then_line(true), 3.0));
+        assert_eq!(
+            &implicit.elements()[implicit.elements().len() - 2..],
+            [PathEl::MoveTo(Point::new(0.0, 3.0)), PathEl::LineTo(Point::new(20.0, 3.0))]
         );
     }
 

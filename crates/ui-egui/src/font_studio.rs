@@ -20,7 +20,7 @@ use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults, collect_with_metrics,
     export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_character_set,
-    validate_png_sample,
+    validate_png_sample, validate_web_sample, web_package,
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
@@ -284,7 +284,7 @@ impl Studio {
         self.error.clear();
         self.suggestion = None;
         // Each export clears the previous size notice and save error before validation.
-        if matches!(action, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png" | "csv" | "pdf" | "ttc" | "otc") {
+        if matches!(action, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png" | "csv" | "pdf" | "web" | "ttc" | "otc") {
             self.specimen_sizes = None;
             app.ui.font_import_error = None;
         }
@@ -326,7 +326,7 @@ impl Studio {
             let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
             app.ui.font_import_error = None;
             // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
-            file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Document, |app, picked| {
+            file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Free, |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
                 show_in_panel(app, "document.exportFont", &error);
                 Err(error)
@@ -338,6 +338,9 @@ impl Studio {
         }
         if ext == "pdf" {
             check_sample_limits(&self.sample)?;
+        }
+        if ext == "web" {
+            validate_web_sample(&self.sample)?;
         }
         if ext == "import" {
             let characters = self.import_characters.clone();
@@ -435,6 +438,12 @@ impl Studio {
             PickRequest::save("font specimen").file_name(format!("{}-specimen.pdf", self.family.trim())).filter("PDF", &["pdf"])
         } else if ext == "csv" {
             spacing_csv_request()
+        } else if ext == "web" {
+            let style = self.features.style.label().replace(' ', "");
+            PickRequest::save("web font package")
+                .file_name(format!("{}-{style}-web.zip", self.family.trim()))
+                .suggested_extension("zip")
+                .filter("ZIP Archive", &["zip"])
         } else {
             let style = self.features.style.label().replace(' ', "");
             PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
@@ -452,11 +461,15 @@ impl Studio {
                 let pdf = specimen(letters, &self.family, &self.pairs, &self.sample, &self.features, None)?;
                 specimen_sizes = Some(pdf.sizes);
                 pdf.bytes
+            } else if ext == "web" {
+                let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
+                web_package(letters, &self.family, &self.pairs, sample)?
             } else {
                 export(letters, &self.family, &self.pairs, ext)?
             };
             let uid = self.uid;
-            file_asks::save_with_failures(app, request, bytes, Owner::Document, move |app, picked| {
+            // The bytes are already built, so the save does not depend on the active drawing.
+            file_asks::save_with_failures(app, request, bytes, Owner::Free, move |app, picked| {
                 if let Picked::Failed(error) = picked {
                     show_in_panel(app, command, &error);
                     return Err(error);
@@ -473,7 +486,7 @@ impl Studio {
             params["autoSpace"] = self.auto_space.into();
             params["margin"] = self.margin.into();
             params["features"] = serde_json::to_value(&self.features).map_err(|e| e.to_string())?;
-            if matches!(ext, "png" | "pdf" | "csv") {
+            if matches!(ext, "png" | "pdf" | "csv" | "web") {
                 let sample = if ext == "csv" && self.sample.is_empty() { &self.mapped } else { &self.sample };
                 params["sample"] = sample.clone().into();
             }
@@ -486,7 +499,7 @@ impl Studio {
                 app,
                 request,
                 Owner::Document,
-                (ext.to_string(), |_| false),
+                (if ext == "web" { "zip" } else { ext }.to_string(), |_| false),
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(move |app: &mut VectorcraftApp, error: &str| show_in_panel(app, command, error)),
                 move |app, path| {
@@ -1381,6 +1394,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if ui.button(tr("PDF Specimen")).clicked() {
                     action = Some("pdf");
                 }
+                if ui.button(tr("Web font package")).clicked() {
+                    action = Some("web");
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Family collection"));
@@ -1738,6 +1754,60 @@ mod tests {
         studio.perform_action(&mut app, "pdf");
         assert!(studio.error.is_empty(), "{}", studio.error);
         assert_eq!(picker.requests().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn web_font_package_checks_the_sample_and_saves_one_archive() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20., 50., 230., 200.)), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        // The desktop export runs after the picker, so the sample is checked first. Unlike a PNG
+        // proof, the specimen does not shorten a single long line.
+        let mut desktop = app_with_artboards(&[]);
+        let desktop_picker = crate::tests::picks::scripted(&mut desktop);
+        let mut studio = Studio { family: "Proof".into(), sample: "A".repeat(81), ..Default::default() };
+        studio.perform_action(&mut desktop, "web");
+        assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
+        assert!(desktop_picker.requests().is_empty());
+        // A desktop export that fails after the picker also shows in the open panel.
+        desktop.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        studio.sample = "A".into();
+        studio.perform_action(&mut desktop, "web");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        desktop.run("shape.rectangle", serde_json::json!({"x": 0, "y": 0, "width": 20, "height": 20}))?;
+        desktop_picker.answer_saved("/tmp/Proof-Regular-web.zip", None);
+        file_asks::poll(&mut desktop);
+        assert_eq!(desktop.ui.font_import_error.as_deref(), Some("The document changed. Export the font again."));
+        studio.sample = "A".repeat(81);
+
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        studio.perform_action(&mut app, "web");
+        assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
+        assert!(picker.requests().is_empty());
+        studio.sample = "A\nA".into();
+        studio.perform_action(&mut app, "web");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
+        picker.answer_saved("Proof-Regular-web.zip", None);
+        file_asks::poll(&mut app);
+        let zip = picker.file("Proof-Regular-web.zip").ok_or("Missing package")?;
+        let archive = vectorcraft_engine::cmd::fileio::zip::Archive::open(&zip, 4).map_err(|e| format!("{e:?}"))?;
+        for name in ["Proof-Regular.woff2", "Proof-Regular.woff", "Proof-Regular.css", "Proof-Regular.html"] {
+            assert!(archive.contains(name), "{name}");
+        }
+        let html = archive.read("Proof-Regular.html", 1 << 20).map_err(|e| format!("{e:?}"))?.ok_or("Missing specimen")?;
+        assert!(String::from_utf8_lossy(&html).contains("<p dir=\"auto\">A</p>\n<p dir=\"auto\">A</p>"));
+
+        // With the status bar hidden, the open panel still shows a failed save.
+        app.ui.status_bar = false;
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        studio.perform_action(&mut app, "web");
+        picker.fail("Could not save Proof-Regular-web.zip");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save Proof-Regular-web.zip"));
         Ok(())
     }
 

@@ -1129,7 +1129,8 @@ fn file_step_stem(stem: &str, number: usize) -> Cow<'_, str> {
 fn step_extension(id: &str, format: Option<&str>, default_ext: &str) -> Option<String> {
     match id {
         crate::font_specimen::COMMAND => Some("pdf".into()),
-        "document.exportFont" => format.filter(|f| crate::font_export::is_export_format(f)).map(str::to_owned),
+        // A web font package is one ZIP archive.
+        "document.exportFont" => format.filter(|f| crate::font_export::is_export_format(f)).map(|f| if f == "web" { "zip" } else { f }.to_owned()),
         _ => match format {
             Some(f) => format_extension(f),
             None => safe_extension(default_ext).then(|| default_ext.to_owned()),
