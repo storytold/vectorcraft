@@ -251,9 +251,7 @@ pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) ->
         let ctx = ctx.filter(|_| window.is_some())?;
         match &pending {
             None => commands::chord(ctx, command),
-            Some(keymap) => {
-                keymap.bindings(command).into_iter().find(|b| b.trigger.press == craft::keymap::PressKind::Single).map(|b| b.trigger.chord)
-            }
+            Some(keymap) => keymap.bindings(command).into_iter().find_map(|b| b.trigger.single_chord()),
         }
     }
 }
