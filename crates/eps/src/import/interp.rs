@@ -606,7 +606,6 @@ impl<'a> Interp<'a> {
     /// and the time to build it.
     fn charge_scanned(&mut self, o: &Obj, depth: usize) -> Res {
         match o {
-            Obj::Name(name) | Obj::Exec(name) => self.alloc(name.len().saturating_add(2 * std::mem::size_of::<usize>())),
             Obj::Str(s) => {
                 self.alloc(s.len())?;
                 self.spend_bytes(s.len())
@@ -1927,6 +1926,37 @@ mod dictionary_accounting_tests {
         let mut literal = Dict::new();
         interp.reserve_dict_entry(&mut literal, &key).unwrap();
 
-        assert_eq!(interp.allocated - after_scan, dict_raw_buckets(literal.capacity()) * dict_bucket_bytes());
+        assert_eq!(
+            interp.allocated - after_scan,
+            dict_raw_buckets(literal.capacity()) * dict_bucket_bytes() + "scanned-name".len() + 2 * std::mem::size_of::<usize>()
+        );
+    }
+
+    #[test]
+    fn resource_category_creation_and_entries_are_journaled_under_save() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        interp.saves.push(SaveMark { gstates: 0, journal: 0 });
+        let category = Obj::name("SavedResourceCategory");
+        let dict = interp.category(&category).unwrap();
+        let category_key = category.key().unwrap();
+        let entry_key = Key::name("resource");
+
+        interp.insert(&dict, entry_key.clone(), Some(Obj::Int(1))).unwrap();
+        assert_eq!(interp.journal.len(), 2);
+        assert!(interp.resources.borrow().contains_key(&category_key));
+
+        // Exercise the same reverse journal path as restore and ensure both the category mapping
+        // and its content return to their pre-save state.
+        for (d, k, old) in interp.journal.drain(..).rev() {
+            let mut d = d.borrow_mut();
+            match old {
+                Some(v) => d.insert(k, v),
+                None => d.remove(&k),
+            };
+        }
+        assert!(!interp.resources.borrow().contains_key(&category_key));
+        assert!(!dict.borrow().contains_key(&entry_key));
     }
 }
