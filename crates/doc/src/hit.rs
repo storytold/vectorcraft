@@ -2425,7 +2425,11 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         // art paints: a blend's keys and steps on a spine can reach past the keys and the spine,
         // and the strokes of an envelope's distorted contents past its bounds.
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } => {
-            if !opt.fill_only && n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
+            if !opt.fill_only
+                && !opt.path_only
+                && !opt.outline
+                && n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p))
+            {
                 return Some(HitKind::Bounds);
             }
             live_art(symbols.document(), n).iter().find_map(|g| hit_any(g, p, opt, symbols))

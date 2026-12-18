@@ -545,6 +545,34 @@ impl<'a> ThreadIndex<'a> {
     }
 }
 
+/// For each frame of `ids`, the frame before it in its story ([`Document::story_of`]), as pairs of
+/// that frame and the frame of `ids`, built in one pass over the document's threads for a command
+/// that asks it of many frames. Only the stories of `ids` have their frames looked up.
+pub(crate) fn story_links(d: &Document, ids: &[NodeId]) -> std::collections::HashSet<(NodeId, NodeId)> {
+    #[cfg(test)]
+    THREAD_SCANS.with(|c| c.set(c.get() + 1));
+    let given: Ids = ids.iter().copied().collect();
+    // A frame's story is the first thread that lists it.
+    let mut first = std::collections::HashMap::new();
+    for (i, thread) in d.text_threads.iter().enumerate() {
+        // The threads after the stories of every frame of `ids` add none.
+        if first.len() == given.0.len() {
+            break;
+        }
+        for id in thread.iter().filter(|id| given.contains(id)) {
+            first.entry(*id).or_insert(i);
+        }
+    }
+    let stories: std::collections::BTreeSet<usize> = first.values().copied().collect();
+    let mut links = std::collections::HashSet::new();
+    for i in stories {
+        let Some(thread) = d.text_threads.get(i) else { continue };
+        let frames: Vec<NodeId> = thread.iter().copied().filter(|f| text_of(d, *f).is_some()).collect();
+        links.extend(frames.windows(2).filter(|w| first.get(&w[1]) == Some(&i)).map(|w| (w[0], w[1])));
+    }
+    links
+}
+
 /// `ids` followed by the other frames of the threads they are in, each once, in thread order.
 pub(crate) fn with_threads(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let given: Ids = ids.iter().copied().collect();

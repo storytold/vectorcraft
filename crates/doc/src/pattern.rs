@@ -900,6 +900,109 @@ pub fn reflect_about(c: Point, deg: f64) -> Affine {
 /// The minimum tile pitch of a Grid Repeat, in document units.
 pub(crate) const MIN_GRID_PITCH: f64 = 1e-3;
 
+/// Reaches already found in one [`clamped_grid_reach`] walk.
+#[derive(Default)]
+struct ReachMemo {
+    /// By symbol name (`None` while that symbol's art is being walked).
+    symbols: HashMap<String, Option<f64>>,
+    /// By Repeat address and scale range, for sources shared by several Repeats.
+    repeats: HashMap<(usize, u64, u64), f64>,
+}
+
+/// How far the Grid Repeats in `nodes`, placed at a scale from `least` to `most`, can reach past
+/// their measured box placed at that scale. A Grid keeps its tiles at least [`MIN_GRID_PITCH`]
+/// apart, so below that pitch its tiles stop moving closer as the source and spacing shrink. Only
+/// a scale below 1 moves them. A nested Repeater fits its copies at a scale of its own, so the
+/// Grids in its source count at any scale below 1. Only the tiles each Grid keeps within the copy
+/// budget ([`RepeatSpec::kept`], counted with `count`) move. Symbol instances are followed into
+/// their symbol's art in the document `count` has. `memo` keeps each symbol's and Repeat's reach.
+fn clamped_grid_reach(nodes: &[Arc<Node>], least: f64, most: f64, count: &NestedCount, memo: &mut ReachMemo) -> f64 {
+    let mut reach = 0.0_f64;
+    for n in nodes {
+        reach = reach.max(node_grid_reach(n, least, most, count, memo));
+    }
+    reach
+}
+
+/// [`clamped_grid_reach`] for one node.
+fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &mut ReachMemo) -> f64 {
+    match &n.kind {
+        NodeKind::Repeat(r) => {
+            let key = (r as *const RepeatSpec as usize, least.to_bits(), most.to_bits());
+            if let Some(reach) = memo.repeats.get(&key) {
+                return *reach;
+            }
+            let reach = repeat_grid_reach(r, least, most, count, memo);
+            memo.repeats.insert(key, reach);
+            reach
+        }
+        // Each symbol's art is walked once, at any scale below 1, and its reach is kept by name;
+        // a symbol inside its own art counts as none while it is walked.
+        NodeKind::SymbolInstance { symbol, .. } => {
+            if let Some(reach) = memo.symbols.get(symbol) {
+                return reach.unwrap_or(0.0);
+            }
+            let Some(sym) = count.doc.and_then(|d| d.symbols.iter().find(|s| s.name == *symbol)) else { return 0.0 };
+            memo.symbols.insert(symbol.clone(), None);
+            let reach = node_grid_reach(&sym.art, 0.0, 1.0, count, memo);
+            memo.symbols.insert(symbol.clone(), Some(reach));
+            reach
+        }
+        // A clipping group measures as its clipping path.
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+        {
+            clamped_grid_reach(&children[..1], least, most, count, memo)
+        }
+        // Hidden layer members are not measured.
+        NodeKind::Layer { .. } => {
+            let mut reach = 0.0_f64;
+            for c in n.editing_children().iter().filter(|c| c.visible) {
+                reach = reach.max(node_grid_reach(c, least, most, count, memo));
+            }
+            reach
+        }
+        _ => n.children().map_or(0.0, |children| clamped_grid_reach(children, least, most, count, memo)),
+    }
+}
+
+/// [`clamped_grid_reach`] for one Repeat.
+fn repeat_grid_reach(r: &RepeatSpec, least: f64, most: f64, count: &NestedCount, memo: &mut ReachMemo) -> f64 {
+    match &r.kind {
+        RepeatKind::Grid { h_spacing, v_spacing, cols, grid_type, .. } => {
+            let tile = clamped_grid_reach(&r.source, least, most, count, memo);
+            // The tile's measured box, as the layout uses it, when the tile holds no Repeats to
+            // lay out; otherwise only the spacing bounds the pitch from below.
+            let plain = count.nodes(r.repeated()).instances == 0;
+            let (source, interrupted) = if plain { r.budget_source_bounds(count.geometry()) } else { (None, true) };
+            let (w, h) = source.filter(|_| !interrupted).map_or((0.0, 0.0), |b| (b.width(), b.height()));
+            // Each step of the pitch can grow by the floor's gap and by the tile's own reach.
+            let step = |pitch: f64| (MIN_GRID_PITCH - least * pitch.max(MIN_GRID_PITCH)).max(0.0) + 2.0 * tile;
+            // The steps from the first tile to the farthest kept one, row by row
+            // ([`tile_offset`]), counting a brick or hex shift of a whole step.
+            let cols = (*cols).clamp(1, 500) as usize;
+            let kept = r.kept(count, count.nodes(r.repeated())).min(r.kind.count()).max(1);
+            let (across, down) = (kept.min(cols) - 1, (kept - 1) / cols);
+            let shifts_rows = down > 0 && matches!(grid_type, TileType::BrickByRow { .. } | TileType::HexByRow);
+            let shifts_cols = across > 0 && matches!(grid_type, TileType::BrickByColumn { .. } | TileType::HexByColumn);
+            let across = (across + usize::from(shifts_rows)) as f64;
+            let down = (down + usize::from(shifts_cols)) as f64;
+            (across * step(w + h_spacing)).max(down * step(h + v_spacing)) + tile
+        }
+        // A clipped Repeater measures as its boundary.
+        RepeatKind::Repeater(g) if g.clipped => 0.0,
+        RepeatKind::Repeater(_) => clamped_grid_reach(r.repeated(), 0.0, 1.0, count, memo),
+        RepeatKind::Radial { radius, .. } => {
+            let source = clamped_grid_reach(&r.source, least, most, count, memo);
+            // A grown source moves its center, which can turn the direction from the pivot
+            // and move each copy anywhere on its circle. That needs a scale below 1.
+            if source > 0.0 { 3.0 * source + 2.0 * radius.max(0.0) * most.min(1.0) } else { 0.0 }
+        }
+        // A mirrored copy of the grown source reaches less than three times as far.
+        RepeatKind::Mirror { .. } => 3.0 * clamped_grid_reach(&r.source, least, most, count, memo),
+    }
+}
+
 /// Instance transforms of a repeat (source space → document), in paint order. Gives none for a
 /// Repeater, whose transforms come from [`RepeatSpec::transforms`].
 pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<Affine> {
@@ -1607,11 +1710,17 @@ impl RepeatSpec {
                 symbols.quickly(|| self.repeated().iter().filter_map(|n| n.geometric_bounds_with(symbols)).reduce(|a, b| a.union(b)))
             }?;
             let pad = outset();
-            self.placed_boxes(source, transforms).map(|b| to_frame.transform_rect_bbox(b).inflate(pad, pad))
+            // Copies placed at a small scale keep their nested Grids' minimum pitch. This covers
+            // copies that keep the Grids' axes and directions.
+            let scales = transforms.iter().map(|m| m.determinant().abs().sqrt());
+            let (least, most) = (scales.clone().fold(f64::INFINITY, f64::min), scales.fold(0.0, f64::max));
+            let clipped = matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped);
+            let reach = if clipped { 0.0 } else { clamped_grid_reach(self.repeated(), least, most, &count, &mut ReachMemo::default()) };
+            self.placed_boxes(source, transforms).map(|b| to_frame.transform_rect_bbox(b.inflate(reach, reach)).inflate(pad, pad))
         };
         let kept = self.kept(&count, count.nodes(self.repeated()));
         let Some(RepeatPlacements { kept: transforms, .. }) = self.laid_out_in(source, interrupted, count.geometry(), kept) else {
-            return self.interrupted_repeater_bounds(to_frame, outset);
+            return self.interrupted_repeater_bounds(to_frame, outset, &count);
         };
         if transforms.is_empty() {
             return None;
@@ -1653,11 +1762,18 @@ impl RepeatSpec {
     }
 
     /// Enclose possible copies without restarting a boundary scan. Unclipped cell centers lie
-    /// inside the boundary and their fitted artwork can extend by half a cell diagonal.
-    fn interrupted_repeater_bounds(&self, to_frame: Affine, outset: impl FnOnce() -> f64) -> Option<Rect> {
+    /// inside the boundary and their fitted artwork can extend by half a cell diagonal, plus the
+    /// reach of nested Grids held at their minimum pitch.
+    fn interrupted_repeater_bounds(&self, to_frame: Affine, outset: impl FnOnce() -> f64, count: &NestedCount) -> Option<Rect> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         let bounds = self.boundary()?.geometric_bounds()?;
-        let pad = if grid.clipped { 0.0 } else { grid.extent_w.hypot(grid.extent_h) * (grid.content / 200.0) + outset() };
+        let pad = if grid.clipped {
+            0.0
+        } else {
+            grid.extent_w.hypot(grid.extent_h) * (grid.content / 200.0)
+                + clamped_grid_reach(self.repeated(), 0.0, 1.0, count, &mut ReachMemo::default())
+                + outset()
+        };
         let estimate = to_frame.transform_rect_bbox(bounds.inflate(pad, pad));
         estimate.is_finite().then_some(estimate)
     }
@@ -1688,7 +1804,7 @@ impl RepeatSpec {
                 .reduce(|a, b| a.union(b))
         };
         let bounds = if refused {
-            self.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0)
+            self.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, count)
         } else if template.is_some() && !clipped {
             footprints(Affine::IDENTITY)
         } else if template.is_some() {
@@ -2176,6 +2292,63 @@ mod tests {
         assert!(outer.bounds_in_frame(&exact, Affine::IDENTITY, false).is_none(), "a completed point-only source cannot fit");
         assert!(!exact.geometric_work_limit_hit());
         assert!(outer.bounds_in_frame(&limited, Affine::IDENTITY, false).is_none(), "the point can still be measured without shared work");
+    }
+
+    #[test]
+    fn repeater_estimates_cover_a_nested_grid_scaled_below_the_minimum_pitch() {
+        // A 20 × 20 Grid of 10-unit squares fitted into 0.01-unit cells has a scaled pitch of at
+        // most 0.0006, below MIN_GRID_PITCH, so each drawn copy reaches past its cell. The
+        // second case has spacing.
+        for spacing in [0.0, 2.0] {
+            repeater_estimate_covers_a_small_nested_grid(spacing);
+        }
+    }
+
+    fn repeater_estimate_covers_a_small_nested_grid(spacing: f64) {
+        let doc = Document::new(200.0, 200.0);
+        let mut nested = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], spacing, spacing);
+        let RepeatKind::Grid { rows, cols, .. } = &mut nested.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (20, 20);
+        let nested = Arc::new(Node::new(NodeId(2), NodeKind::Repeat(nested)));
+        let mut outer = RepeatSpec::repeater(vec![nested], sq(0.0, 0.0, 0.05));
+        let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("expected a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y, grid.angle, grid.clipped) = (0.01, 0.01, 0.0, 0.0, 0.0, false);
+        let node = Node::new(NodeId(3), NodeKind::Repeat(outer.clone()));
+
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        let copies = outer.expand(Some(&doc));
+        assert!(!copies.is_empty());
+        let drawn = copies.iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+        assert!(!exact.geometric_work_limit_hit());
+        assert!(drawn.width() > 0.05 + 0.009, "the drawn copies reach past the cells: {drawn:?}");
+
+        // With the measurement allowance used up, the estimate still encloses every drawn copy.
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 10).unwrap();
+        let estimate = node.geometric_bounds_with(&limited).unwrap();
+        assert!(limited.geometric_work_limit_hit());
+        assert!(estimate.inflate(1e-9, 1e-9).contains_rect(drawn), "{estimate:?} {drawn:?}");
+
+        // So does the estimate made before the copies are laid out.
+        let interrupted = outer.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
+        assert!(interrupted.inflate(1e-9, 1e-9).contains_rect(drawn), "{interrupted:?} {drawn:?}");
+
+        // Leave enough work to lay the copies out but not to measure them.
+        let work = std::cell::Cell::new(0);
+        let charge = |amount| {
+            work.set(work.get() + amount);
+            Some(())
+        };
+        let meter = NestedCount::with_charge(None, Some(&charge));
+        let (source, source_interrupted) = outer.budget_source_bounds(&meter);
+        let kept = outer.kept(&meter, meter.nodes(outer.repeated()));
+        assert!(outer.laid_out_in(source, source_interrupted, &meter, kept).is_some_and(|placements| !placements.kept.is_empty()));
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - work.get()).unwrap();
+        let laid_out = node.geometric_bounds_with(&limited).unwrap();
+        assert!(limited.geometric_work_limit_hit());
+        assert_ne!(laid_out, interrupted, "the copies were laid out");
+        assert!(laid_out.inflate(1e-9, 1e-9).contains_rect(drawn), "{laid_out:?} {drawn:?}");
     }
 
     #[test]
