@@ -962,10 +962,13 @@ fn recursion_instances(
 ) -> Option<Vec<RepeatInstance>> {
     let handedness = if grid.reverse_rows { -1.0 } else { 1.0 };
     let from_layout = Affine::scale_non_uniform(1.0, handedness);
-    let tiles = checked_recursion_tiles(region, grid.recursion_options.spec(), |center| {
-        grid.backdrop_luminance_at(frame * (from_layout * center)).unwrap_or(1.0)
-    })?;
     let mut work = LayoutWork::new(MAX_REPEATER_WORK, shared);
+    // Each backdrop sample takes one unit from the shared allowance; the leaf count limits the
+    // samples a render takes.
+    let tiles = checked_recursion_tiles(region, grid.recursion_options.spec(), |center| {
+        work.prepare(1)?;
+        Some(grid.backdrop_luminance_at(frame * (from_layout * center)).unwrap_or(1.0))
+    })?;
     let mut result = Vec::new();
     let source_to_doc = grid.source_frame().inverse();
     let doc_to_boundary = frame.inverse();
@@ -2059,6 +2062,32 @@ mod tests {
             (spent.get() <= limit).then_some(())
         };
         assert_eq!(measured_repeater_transforms(&grid, source, &triangle, FillRule::NonZero, Some(short)), None);
+    }
+
+    #[test]
+    fn recursion_samples_draw_from_the_shared_allowance() {
+        let source = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let boundary = square(Rect::new(0.0, 0.0, 64.0, 64.0));
+        let layout = |min_size: f64, limit: u64| {
+            let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Recursion, clipped: false, ..RepeaterGrid::for_source(source) };
+            (grid.recursion_options.min_size, grid.recursion_options.max_size) = (min_size, 32.0);
+            let spent = std::cell::Cell::new(0u64);
+            let charge: &dyn Fn(u64) -> Option<()> = &|amount| {
+                spent.set(spent.get() + amount);
+                (spent.get() <= limit).then_some(())
+            };
+            let copies = measured_repeater_transforms(&grid, source, &boundary, FillRule::NonZero, Some(charge)).map(|copies| copies.len());
+            (copies, spent.get())
+        };
+        // 16 pt leaves: 4 by 4 samples, and the uniform tone merges them into four 32 pt tiles.
+        let (small, _) = layout(16.0, 1_000);
+        assert_eq!(small, Some(4), "a shallow partition samples fully within the allowance");
+        // 1 pt leaves: 64 by 64 samples for the same four tiles.
+        let (_, unlimited) = layout(1.0, u64::MAX);
+        assert!(unlimited >= 64 * 64, "each sample is charged: {unlimited}");
+        let (deep, deep_spent) = layout(1.0, 1_000);
+        assert_eq!(deep, None, "a partition whose samples exceed the allowance is interrupted");
+        assert_eq!(deep_spent, 1_001, "sampling stops at the first refused charge");
     }
 
     #[test]

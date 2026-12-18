@@ -335,11 +335,45 @@ fn effect_can_paint_text(node: &Node) -> bool {
         .any(|effect| effect.visible && vectorcraft_plugins::effect::plugin_id(&effect.id).is_some_and(vectorcraft_plugins::effect::paints_output))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`refreshed_backdrop`] ran on this thread.
+    static BACKDROP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many id maps [`matching_art`] built on this thread.
+    static MATCHING_ID_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`refreshed_backdrop`] has run on this thread.
+#[cfg(test)]
+pub(crate) fn backdrop_visits() -> usize {
+    BACKDROP_VISITS.get()
+}
+
+/// How many id maps [`matching_art`] has built on this thread.
+#[cfg(test)]
+pub(crate) fn matching_id_maps() -> usize {
+    MATCHING_ID_MAPS.get()
+}
+
 #[derive(Clone, Copy)]
 struct BackdropChanges {
     resources: bool,
     rendering: bool,
     fonts: bool,
+}
+
+impl BackdropChanges {
+    fn any(self) -> bool {
+        self.resources || self.rendering || self.fonts
+    }
+
+    /// Whether [`refreshed_backdrop`] would return `child` unchanged without reading it. Art the
+    /// edit kept at the same place keeps its samples unless the whole document changed. Art
+    /// without children or a mask holds no Repeater, since a Repeater keeps its source as
+    /// children, so it is passed over without the id map that a shifted sibling index needs.
+    fn keeps(self, child: &Arc<Node>, old_at_index: Option<&Arc<Node>>) -> bool {
+        (!self.any() && old_at_index.is_some_and(|old| Arc::ptr_eq(old, child))) || (child.children().is_none() && child.extras().mask.is_none())
+    }
 }
 
 fn same_backdrop_pattern(old: &PatternDef, current: &PatternDef) -> bool {
@@ -417,6 +451,9 @@ fn refresh_layer_backdrops(
     let mut old_layers_by_id = None;
     let mut updates = Vec::new();
     for (i, root) in doc.layers.iter().enumerate() {
+        if changes.keeps(root, before.layers.get(i)) {
+            continue;
+        }
         let old = matching_art(&before.layers, i, root.id, &mut old_layers_by_id);
         if let Some(new) = refreshed_backdrop(&mut sampler, root, old, changes, placed, wrap)? {
             updates.push((i, new));
@@ -595,6 +632,9 @@ fn refresh_tile_backdrops(
     let mut changed = None;
     let mut by_id = None;
     for (i, root) in tile.iter().enumerate() {
+        if changes.keeps(root, before.get(i)) {
+            continue;
+        }
         let old = matching_art(before, i, root.id, &mut by_id);
         if let Some(art) = refreshed_backdrop(sampler, root, old, changes, placed, wrap)? {
             changed.get_or_insert_with(|| tile.to_vec())[i] = art;
@@ -618,10 +658,16 @@ fn refresh_stored_wrap(art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<A
 /// Reuse the same-position root when possible. A sibling insertion, removal, or reorder
 /// can shift untouched placed artwork without changing where its boundary samples.
 fn matching_art<'a>(before: &'a [Arc<Node>], index: usize, id: NodeId, by_id: &mut Option<HashMap<NodeId, &'a Arc<Node>>>) -> Option<&'a Arc<Node>> {
-    before
-        .get(index)
-        .filter(|node| node.id == id)
-        .or_else(|| by_id.get_or_insert_with(|| before.iter().map(|node| (node.id, node)).collect()).get(&id).copied())
+    before.get(index).filter(|node| node.id == id).or_else(|| {
+        by_id
+            .get_or_insert_with(|| {
+                #[cfg(test)]
+                MATCHING_ID_MAPS.set(MATCHING_ID_MAPS.get() + 1);
+                before.iter().map(|node| (node.id, node)).collect()
+            })
+            .get(&id)
+            .copied()
+    })
 }
 
 /// Rebuild only branches that need a new sample, including artwork stored in opacity masks.
@@ -633,8 +679,10 @@ fn refreshed_backdrop(
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
 ) -> Result<Option<Arc<Node>>> {
+    #[cfg(test)]
+    BACKDROP_VISITS.set(BACKDROP_VISITS.get() + 1);
     let old = old.filter(|n| n.id == root.id);
-    if !changes.resources && !changes.rendering && !changes.fonts && old.is_some_and(|n| Arc::ptr_eq(n, root)) {
+    if !changes.any() && old.is_some_and(|n| Arc::ptr_eq(n, root)) {
         return Ok(None);
     }
     let mut result = None;
@@ -678,6 +726,9 @@ fn refreshed_backdrop(
         let before = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
         let mut old_children_by_id = None;
         for (i, child) in children.iter().enumerate() {
+            if changes.keeps(child, before.get(i)) {
+                continue;
+            }
             let old = matching_art(before, i, child.id, &mut old_children_by_id);
             if let Some(new) = refreshed_backdrop(sampler, child, old, changes, placed, wrap)?
                 && let Some(children) = result.get_or_insert_with(|| (**root).clone()).children_mut()
