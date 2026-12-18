@@ -767,7 +767,18 @@ impl Cache {
         let mut total = self.entries.values().fold(0usize, |n, x| n.saturating_add(x.e.bytes.len()));
         let mut retained = self.entries.values().fold(0usize, |n, x| n.saturating_add(x.retained_cost));
         while self.entries.len() > max_entries || total > max_bytes || retained > max_retained_cost {
-            let Some(k) = self.entries.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()) else { break };
+            let memory_pressure = total > max_bytes || retained > max_retained_cost;
+            let Some(k) = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| memory_pressure || Arc::strong_count(&entry.e) == 1)
+                .min_by_key(|(_, x)| x.used)
+                .map(|(k, _)| k.clone())
+            else {
+                // Prepared documents hold their reads independently. Keep those pinned entries
+                // available for rendering when only the soft count target is exceeded.
+                break;
+            };
             if let Some(x) = self.entries.remove(&k) {
                 total = total.saturating_sub(x.e.bytes.len());
                 retained = retained.saturating_sub(x.retained_cost);
@@ -1297,13 +1308,13 @@ mod tests {
             cache.insert_with_limits(cache_entry(&format!("tiny{i}"), 1), 3, 10, usize::MAX);
         }
         assert_eq!(cache.entries.len(), 3);
-        assert!(!cache.entries.contains_key(&("first".into(), false)));
-        assert_eq!(first.key, "first", "eviction leaves active Arc readers valid");
+        assert!(cache.entries.contains_key(&("first".into(), false)));
+        assert_eq!(first.key, "first", "count cleanup preserves active readers");
 
         let mut byte_limited = Cache::default();
         let older = cache_entry("older", 4);
-        byte_limited.insert_with_limits(older.clone(), 10, 4, usize::MAX);
-        byte_limited.insert_with_limits(cache_entry("newer", 1), 10, 4, usize::MAX);
+        byte_limited.insert_with_limits(older.clone(), 1, 4, usize::MAX);
+        byte_limited.insert_with_limits(cache_entry("newer", 1), 1, 4, usize::MAX);
         assert_eq!(byte_limited.entries.len(), 1);
         assert!(byte_limited.entries.contains_key(&("newer".into(), false)));
         assert_eq!(older.key, "older", "byte eviction leaves active Arc readers valid");
@@ -1311,8 +1322,8 @@ mod tests {
         let mut parsed_limited = Cache::default();
         let small = cache_entry("small", 1);
         let cost = retained_cost(&small);
-        parsed_limited.insert_with_limits(small.clone(), 10, 10, cost);
-        parsed_limited.insert_with_limits(cache_entry("too-large", 1), 10, 10, cost - 1);
+        parsed_limited.insert_with_limits(small.clone(), 1, 10, cost);
+        parsed_limited.insert_with_limits(cache_entry("too-large", 1), 1, 10, cost - 1);
         assert_eq!(parsed_limited.entries.len(), 1, "an oversized parsed entry bypasses cache");
         assert!(parsed_limited.entries.contains_key(&("small".into(), false)));
         assert_eq!(small.key, "small", "uncached reads remain valid for active readers");
@@ -1323,8 +1334,8 @@ mod tests {
         let oldest_cost = retained_cost(&oldest);
         let newest_cost = retained_cost(&newest);
         let combined_limit = oldest_cost.max(newest_cost);
-        aggregate_limited.insert_with_limits(oldest.clone(), 10, 10, combined_limit);
-        aggregate_limited.insert_with_limits(newest.clone(), 10, 10, combined_limit);
+        aggregate_limited.insert_with_limits(oldest.clone(), 1, 10, combined_limit);
+        aggregate_limited.insert_with_limits(newest.clone(), 1, 10, combined_limit);
         assert_eq!(aggregate_limited.entries.len(), 1, "aggregate estimated cost stays bounded");
         assert!(aggregate_limited.entries.contains_key(&("newest".into(), false)), "LRU entry is evicted first");
         assert_eq!(oldest.key, "oldest", "aggregate-cost eviction preserves active readers");
