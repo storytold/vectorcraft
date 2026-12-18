@@ -106,7 +106,9 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
         if let Some(f) = copied_file(paths, mimes) {
             return bounded(f, limit).map(Some);
         }
-        after_files(self.system(|s| s.read(&asked(mimes), limit)), file_error)
+        let asked = asked(mimes);
+        let read = self.system(|s| s.read(&asked, read_limit(&asked, limit)));
+        after_files(read.and_then(|f| f.map(|f| within_limit(f, limit)).transpose()), file_error)
     }
 
     fn read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<LaterRead>, ClipboardError> {
@@ -123,7 +125,11 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
     /// back, before the clipboard's formats.
     fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
         let (paths, file_error) = copied_paths(mimes, || self.system(|s| s.read_files(MAX_URIS)))?;
-        let rest = self.system(|s| s.try_read_later(&asked(mimes), limit)).map(|work| work.map(|work| self.serialized(work)));
+        let asked = asked(mimes);
+        let rest = self.system(|s| s.try_read_later(&asked, read_limit(&asked, limit))).map(|work| {
+            work.map(|work| -> TryLaterRead { Box::new(move || work().and_then(|f| f.map(|f| within_limit(f, limit)).transpose())) })
+                .map(|work| self.serialized(work))
+        });
         if paths.is_empty() {
             let rest = after_files(rest, file_error.clone())?;
             return Ok(rest.map(|work| Box::new(move || after_files(work(), file_error)) as TryLaterRead));
@@ -217,9 +223,30 @@ fn bounded(f: Flavour, limit: u64) -> Result<Flavor, ClipboardError> {
 }
 
 /// The most bytes a paste takes from another app (untrusted data), VectorCraft's own limit: a larger
-/// copied file is skipped, and on Windows a larger format of the clipboard's fails to read (a
-/// bitmap's pixels have their own limit).
+/// copied file is skipped, and a larger format of the clipboard's fails to read (a bitmap's pixels
+/// and a copy have their own limits: [`foreign_limit`]).
 const MAX_BYTES: usize = 64 << 20;
+
+/// The most bytes a paste takes of a format `mime` from another app: `own` for a bitmap or a copy
+/// ([`COPIES`]), which have limits of their own, and at most [`MAX_BYTES`] for any other.
+fn foreign_limit(mime: &str, own: u64) -> u64 {
+    if mime == BITMAP || mime == PNG || COPIES.contains(&mime) { own } else { own.min(MAX_BYTES as u64) }
+}
+
+/// The limit a read of the first of `mimes` runs under, given the caller's `limit`: the largest of
+/// their [`foreign_limit`]s. The format read is then held to its own ([`within_limit`]).
+fn read_limit(mimes: &[&str], limit: u64) -> u64 {
+    mimes.iter().map(|mime| foreign_limit(mime, limit)).max().unwrap_or(0)
+}
+
+/// `f`, unless it is more than its [`foreign_limit`] under the caller's `limit`.
+fn within_limit(f: Flavor, limit: u64) -> Result<Flavor, ClipboardError> {
+    let limit = foreign_limit(&f.mime, limit);
+    if f.data.len() as u64 > limit {
+        return Err(ClipboardError::TooLarge { limit });
+    }
+    Ok(f)
+}
 
 /// The most files a copied file list may name, VectorCraft's own limit: a longer list (untrusted
 /// data) names none.
@@ -1121,6 +1148,20 @@ mod tests {
         cb.system.flavors.push(Flavor::new(TEXT, b"text".to_vec()));
         cb.system.files_fail = Some(ClipboardError::Busy);
         assert_eq!(cb.read(&PASTE_ORDER, u64::MAX).err(), Some(ClipboardError::Busy));
+    }
+
+    /// Another app's PDF of more than [`MAX_BYTES`] is refused under the caller's larger limit, at
+    /// once and off the UI thread; a bitmap keeps the caller's limit.
+    #[test]
+    fn another_apps_format_over_the_limit_is_refused() {
+        let over = vec![0; MAX_BYTES + 1];
+        let fake = Fake { flavors: vec![Flavor::new(PDF, over.clone()), Flavor::new(PNG, over)], ..Fake::default() };
+        let mut cb = fake_clipboard(fake);
+        let too_large = Some(ClipboardError::TooLarge { limit: MAX_BYTES as u64 });
+        assert_eq!(cb.read(&[PDF], 1 << 30).err(), too_large);
+        let later = cb.try_read_later(&[PDF], 1 << 30).unwrap().expect("the PDF is held");
+        assert_eq!(later().err(), too_large);
+        assert_eq!(cb.read(&[PNG], 1 << 30).unwrap().map(|f| f.data.len()), Some(MAX_BYTES + 1));
     }
 
     #[test]
