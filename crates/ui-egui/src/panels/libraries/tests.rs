@@ -697,7 +697,6 @@ fn edited_library_colors_survive_reload_without_changing_other_items() {
 }
 
 #[test]
-#[test]
 fn library_picker_keeps_its_stored_color_when_only_web_colors_is_remembered() {
     let ctx = crate::testing::ui_context();
     let mut app = app();
@@ -723,6 +722,7 @@ fn library_picker_keeps_its_stored_color_when_only_web_colors_is_remembered() {
     let color = app.session.libraries.get("Brand").unwrap().colors[0].color;
     assert_eq!(color.to_hex(), "#336699", "an explicit color choice still saves");
 }
+#[test]
 fn equal_library_color_edit_reconciles_the_saved_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app();
