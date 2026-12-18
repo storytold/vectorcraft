@@ -866,7 +866,7 @@ impl<'a> Interp<'a> {
                     self.reserve_dict_entry(&mut d, &key)?;
                     d.insert(key, v.clone());
                 }
-                self.account_new_dict(&d)?;
+                self.alloc(dict_handle_bytes())?;
                 self.push(Obj::dict(d))?;
             }
             ClearToMark => {
@@ -1719,7 +1719,6 @@ mod dictionary_accounting_tests {
         assert_eq!(literal.len(), 1);
         assert_eq!(literal.get(&key), Some(&Obj::Int(2)));
         assert_eq!(interp.allocated, charged);
-        interp.account_new_dict(&literal).unwrap();
     }
 
     #[test]
