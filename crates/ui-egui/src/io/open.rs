@@ -19,7 +19,8 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 /// flattener, PDF, print, perspective grid and export presets files are imported, a shortcut set another
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
 /// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
-/// a document opened now (its `warnings` say what didn't come in as it was), else null.
+/// a document opened now (its `warnings` say what didn't come in as it was), `{dialog}` for a
+/// document waiting for its profile question ([`open_document`]), else null.
 pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) -> Result<Value, String> {
     open_bytes_with(app, name, bytes, path, &Value::Null)
 }
@@ -175,9 +176,12 @@ pub(crate) fn open_document_then(
     dialogs::profile_mismatch::open_or_ask_then(app, file, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
-/// Did an open answer that it asks a question first (`{dialog}`), so the file isn't open yet?
-pub(crate) fn asks_first(r: &Value) -> bool {
-    r.get("dialog").is_some()
+/// Does a caller of [`open_bytes`] that opens a path named `name` put it on the recent files
+/// itself? Only for a file that opens as no document ([`opens_as`]). A document opened from a path
+/// is put there as it opens ([`open_document`]): at once, once its profile question is answered,
+/// or once its import options are confirmed, and not when they are canceled.
+pub(crate) fn caller_notes_recent(name: &str) -> bool {
+    opens_as(name).is_some()
 }
 
 /// A document just opened (`r`: `document.open`'s result): the views follow, the status bar says
@@ -746,7 +750,8 @@ pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, Str
 }
 
 /// A file already open in a tab is not opened again: its tab comes to the front, unsaved edits
-/// and all (#3455), without the questions asked after an open (missing links and fonts).
+/// and all (#3455), without the questions asked after an open (missing links and fonts), and
+/// `path` goes to the top of the recent files as an open puts it there.
 /// → `{activated: true, …}` as `document.open`'s result, or None.
 fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Result<Option<Value>, String> {
     let Some(index) = document_index_for_path(app, path, canonical) else {
@@ -765,6 +770,7 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
     app.sync_views();
     // Home, shown over the document that was already active, gives way to it too.
     app.ui.home = None;
+    note_recent(app, path);
     Ok(Some(r))
 }
 
@@ -806,19 +812,30 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // File › Open, Open Recent, the Home screen, a drop and the Finder all focus a document that
     // is already open, or still being read, instead of opening a second copy. While a dialog or
     // a drag acts on the active document, its tab comes to the front once that ends
-    // ([`crate::opening::poll`]), as a file that finishes opening then does.
-    let canonical = std::fs::canonicalize(path).ok();
-    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
-    if document_index_for_path(app, path, canonical.as_deref()).is_some() && !crate::opening::may_switch(app) {
-        if !app.opening.activate.iter().any(|(p, _)| same(p)) {
+    // ([`crate::opening::poll`]), as a file that finishes opening then does. A file asked for
+    // again replaces its older requests, under the spelling and roots it was asked for last.
+    // When switching is allowed, the earlier requests come forward first, then this one. A
+    // replay, and a request while a script runs and nothing blocks switching, go straight to
+    // activation.
+    let mut canonical = std::fs::canonicalize(path).ok();
+    if !app.opening.replaying_activation
+        && ((!app.opening.activate.is_empty() && !app.session.script_running()) || !crate::opening::may_switch(app))
+        && document_index_for_path(app, path, canonical.as_deref()).is_some()
+    {
+        app.opening.activate.retain(|(p, _)| !same_file(Path::new(p), Path::new(path), canonical.as_deref()));
+        if !crate::opening::drain_activations(app) {
             let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
             app.opening.activate.push((path.to_string(), scope));
+            return Ok(Value::Null);
         }
-        return Ok(Value::Null);
+        // A link can change targets while replay waits on file I/O.
+        vectorcraft_engine::file_access::check_read(path)?;
+        canonical = std::fs::canonicalize(path).ok();
     }
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
+    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
     // A file that waits for its profile question, asked or queued, is being read too.
     if app.opening.pending.iter().any(|p| same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
@@ -859,21 +876,20 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
             return Ok(Value::Null);
         }
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
-        // several layers or with slices asks first, as at once.
+        // several layers or with slices asks first, as at once. It goes on the recent files once
+        // its options are confirmed and it opens.
         if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
             || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
         {
-            note_recent(app, path);
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
         return Ok(crate::opening::start_with(app, path, bytes, params));
     }
     let r = open_bytes_with(app, path, &bytes, Some(path.to_string()), p)?;
-    // A document that asks a question first goes on the recent files once it opens.
-    if !asks_first(&r) {
+    if caller_notes_recent(path) {
         note_recent(app, path);
     }
     Ok(r)
@@ -925,6 +941,8 @@ pub const MAX_RECENT_FILES: usize = 30;
 /// does. Hard links are separate paths and stay listed. Only `path` and those entries are resolved,
 /// each only when it may be read, and a resolved path that is not UTF-8 is not kept.
 pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
+    #[cfg(test)]
+    RECENT_NOTES.set(RECENT_NOTES.get() + 1);
     let canonical = vectorcraft_engine::file_access::check_read(path).ok().and_then(|()| std::fs::canonicalize(path).ok());
     let resolved = canonical.as_deref().and_then(Path::to_str);
     let ui = &mut app.ui;
@@ -943,6 +961,12 @@ pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
         None => keys.remove(path),
     };
     keys.retain(|p, _| files.contains(p));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`note_recent`] ran on this thread.
+    pub(crate) static RECENT_NOTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The recent files File → Open Recent Files lists.

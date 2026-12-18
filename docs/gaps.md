@@ -402,7 +402,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   up with the file's size, and blends inside a symbol's art don't count toward a blend whose keys show it.
 - **Missing:** a corpus of real-world SVG/PDF/EPS files; more Affinity versions and platforms (51 pinned files
   now, including 28 original Affinity 3.2.3 feature probes; large interacting documents and complex typography
-  missing); Windows, Linux and browser QA by hand; packaging polish (Homebrew cask #588, Flathub #554).
+  missing); Windows, Linux and browser QA by hand; packaging polish (Flathub #554).
 - **Impact:** unknown failures on users' files.
 - **Estimate:** 30–50 h (the corpus and QA part blocks beta).
 

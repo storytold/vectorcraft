@@ -403,3 +403,288 @@ fn sliding_width_profile_start_point_on_closed_path_undoes_in_one_step() {
     sc.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(sc.doc().unwrap().doc.node(sc_id).unwrap().appearance.stroke().unwrap().profile_start_norm(), 0.0);
 }
+
+#[test]
+fn select_width_edited_paths_preference_defaults_off_and_selects_when_enabled() {
+    let v = ViewInfo::default();
+    let alt_shift = vectorcraft_tools::Mods { alt: true, shift: true, ..Default::default() };
+
+    // Default (off): dragging, Alt+Shift+Click, start-handle drag, and Delete keep the prior selection.
+    let (mut s, a, (ux, uy)) = circle();
+    assert!(!s.prefs.select_width_edited_paths);
+    let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 400, "x2": 300, "y2": 400})).unwrap()["id"].as_u64().unwrap());
+    s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.select_tool("width", v).unwrap();
+    drag(&mut s, v, (200.0, 400.5), (0.0, 20.0));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a], "pref off: drag keeps `a` selected");
+    s.tool_key(vectorcraft_tools::ToolKey::Delete, Default::default(), v).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a], "pref off: Delete keeps `a` selected");
+    s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 400.5).with_mods(alt_shift), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 400.5).with_mods(alt_shift), v).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a], "pref off: Alt+Shift+Click keeps `a` selected");
+
+    // Enabled (`prefs.set selectWidthEditedPaths = true`): modifying edits select the unselected path
+    // in the same undo step across both real-time and deferred drawing.
+    for realtime in [true, false] {
+        let (mut s, a, _) = circle();
+        s.prefs.real_time_drawing = realtime;
+        s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+        let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 400, "x2": 300, "y2": 400})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.select_tool("width", v).unwrap();
+
+        // Plain non-modifying click on `b` keeps `a` selected.
+        for k in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(k, 200.0, 400.5), v).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+
+        // Dragging on `b` and canceling with Escape restores `a` and adds no undo step.
+        let undo_before = s.doc().unwrap().history.undo.len();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 400.5), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 420.0), v).unwrap();
+        s.tool_key(vectorcraft_tools::ToolKey::Escape, Default::default(), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+
+        // Dragging out a width point on `b` commits in one undo step and selects `b`; Undo puts
+        // both the stroke and `a` back, Redo puts both the stroke and `b` back.
+        drag(&mut s, v, (200.0, 400.5), (0.0, 20.0));
+        assert_eq!(s.doc().unwrap().selection.objects, vec![b], "realtime={realtime}: drag selects `b`");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a], "realtime={realtime}: undo restores `a`");
+        assert!(profile(&s, b).is_none());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![b], "realtime={realtime}: redo restores `b`");
+        assert!(profile(&s, b).is_some());
+
+        // Alt+Shift+Click on unselected `a` adds a marker and selects `a`.
+        let (ox, oy) = (-uy, ux);
+        let px = 200.0 + 100.0 * ox;
+        let py = 200.0 + 100.0 * oy;
+        s.pointer(&PointerEvent::new(PointerKind::Down, px, py).with_mods(alt_shift), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, px, py).with_mods(alt_shift), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a], "realtime={realtime}: Alt+Shift+Click selects `a`");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 2);
+    }
+}
+
+#[test]
+fn width_tool_delete_selects_unselected_path_when_preference_is_on() {
+    let v = ViewInfo::default();
+    for key in [vectorcraft_tools::ToolKey::Delete, vectorcraft_tools::ToolKey::Backspace] {
+        let (mut s, a, _) = circle();
+        s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+        let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+        s.execute("stroke.widthProfile.set", &json!({"ids": [b.0], "points": [[0.0, 1.0, 1.0], [0.5, 2.0, 2.0], [1.0, 1.0, 1.0]]})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.select_tool("width", v).unwrap();
+
+        // Click the interior width point on unselected `b` (does not change selection yet), then delete it.
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 200.0, 200.0), v).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+        let undo_before = s.doc().unwrap().history.undo.len();
+        s.tool_key(key, Default::default(), v).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![b], "{key:?} removing width point on unselected `b` selects `b`");
+        assert_eq!(profile(&s, b).unwrap().len(), 2);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 1);
+        // One undo restores both the removed width point and `a`'s selection.
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+        assert_eq!(profile(&s, b).unwrap().len(), 3);
+    }
+
+    // Deleting a matched seam point already at (1.0, 1.0) with another interior point makes no edit
+    // -> keeps prior selection and adds no undo step.
+    let (mut s, closed_id, _) = circle();
+    s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [closed_id.0], "points": [[0.0, 1.0, 1.0], [0.5, 2.0, 2.0], [1.0, 1.0, 1.0]]})).unwrap();
+    let other = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.select_tool("width", v).unwrap();
+    let seam = s.doc().unwrap().doc.node(closed_id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, seam.x, seam.y), v).unwrap();
+    }
+    let undo_before = s.doc().unwrap().history.undo.len();
+    s.tool_key(vectorcraft_tools::ToolKey::Delete, Default::default(), v).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+}
+
+#[test]
+fn width_tool_select_switch_handles_edge_cases_ancestors_and_settlement() {
+    let alt = vectorcraft_tools::Mods { alt: true, ..Default::default() };
+    let alt_shift = vectorcraft_tools::Mods { alt: true, shift: true, ..Default::default() };
+    let v = ViewInfo::default();
+
+    // Non-boolean `select` parameter is rejected on all five width commands.
+    let (mut s, cid, _) = circle();
+    s.execute("stroke.set", &json!({"ids": [cid.0], "profile": "lens"})).unwrap();
+    assert!(s.execute("stroke.widthPoint.set", &json!({"id": cid.0, "t": 0.5, "left": 5, "right": 5, "select": "yes"})).is_err());
+    assert!(s.execute("stroke.widthPoint.copy", &json!({"id": cid.0, "index": 1, "t": 0.6, "select": "yes"})).is_err());
+    assert!(s.execute("stroke.widthPoint.remove", &json!({"id": cid.0, "index": 1, "select": "yes"})).is_err());
+    assert!(s.execute("stroke.widthProfile.set", &json!({"ids": [cid.0], "points": null, "select": "yes"})).is_err());
+    assert!(s.execute("stroke.widthProfile.setStart", &json!({"id": cid.0, "start": 0.25, "select": "yes"})).is_err());
+
+    // Ancestor group coverage: editing a member of an already-selected group keeps the group selected;
+    // editing an unselected compound path selects the compound owner.
+    let mut sg = Session::new();
+    sg.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+    sg.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+    let m1 = NodeId(sg.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+    let m2 = NodeId(sg.execute("shape.line", &json!({"x1": 100, "y1": 260, "x2": 300, "y2": 260})).unwrap()["id"].as_u64().unwrap());
+    sg.execute("stroke.set", &json!({"ids": [m1.0, m2.0], "weight": 10})).unwrap();
+    sg.execute("select.set", &json!({"ids": [m1.0, m2.0]})).unwrap();
+    let gid = NodeId(sg.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    sg.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
+    sg.select_tool("width", v).unwrap();
+    drag(&mut sg, v, (200.0, 201.0), (0.0, 15.0));
+    assert_eq!(sg.doc().unwrap().selection.objects, vec![gid], "already-selected ancestor group stays selected");
+    sg.execute("select.none", &json!({})).unwrap();
+    drag(&mut sg, v, (200.0, 261.0), (0.0, 15.0));
+    assert_eq!(sg.doc().unwrap().selection.objects, vec![m2], "unselected group member becomes selected");
+
+    let (mut sc, comp, _) = compound();
+    sc.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+    let other = NodeId(sc.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+    sc.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    sc.select_tool("width", v).unwrap();
+    drag(&mut sc, v, (150.0, 301.0), (0.0, 15.0));
+    assert_eq!(sc.doc().unwrap().selection.objects, vec![comp], "editing unselected compound selects compound owner");
+
+    for realtime in [true, false] {
+        // 1. Rejected width preview (> 100_000) preserves opening selection on drag release,
+        //    release-only Alt+Shift drag, and tool deactivation.
+        #[derive(Clone, Copy, Debug)]
+        enum End {
+            Release,
+            ReleaseOnly,
+            Deactivate,
+        }
+        for mode in [End::Release, End::ReleaseOnly, End::Deactivate] {
+            let (mut s, a, _) = circle();
+            s.prefs.real_time_drawing = realtime;
+            s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.select_tool("width", v).unwrap();
+            let undo_before = s.doc().unwrap().history.undo.len();
+
+            match mode {
+                End::Release => {
+                    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+                    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 100_202.0), v).unwrap();
+                    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 100_202.0), v).unwrap();
+                }
+                End::ReleaseOnly => {
+                    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0).with_mods(alt_shift), v).unwrap();
+                    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 100_202.0).with_mods(alt_shift), v).unwrap();
+                }
+                End::Deactivate => {
+                    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+                    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 100_202.0), v).unwrap();
+                    s.select_tool("selection", v).unwrap();
+                }
+            }
+            assert_eq!(s.doc().unwrap().selection.objects, vec![a], "realtime={realtime} {mode:?}: rejected preview keeps `a` selected");
+            assert!(profile(&s, b).is_none());
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+        }
+
+        // 2. Mode::Copy replacing an identical discontinuous half makes no edit -> keeps `a` selected;
+        //    copying a single point away and back inserts a duplicate -> selects `b`.
+        for deactivate in [false, true] {
+            let (mut s, a, _) = circle();
+            s.prefs.real_time_drawing = realtime;
+            s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute(
+                "stroke.widthProfile.set",
+                &json!({"ids": [b.0], "points": [[0.0, 1.0, 1.0], [0.25, 1.0, 1.0], [0.5, 1.0, 1.0], [0.5, 2.0, 2.0], [1.0, 1.0, 1.0]]}),
+            )
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.select_tool("width", v).unwrap();
+            let undo_before = s.doc().unwrap().history.undo.len();
+
+            s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 200.0).with_mods(alt), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0).with_mods(alt), v).unwrap();
+            if deactivate {
+                s.select_tool("selection", v).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0).with_mods(alt), v).unwrap();
+            }
+            assert_eq!(s.doc().unwrap().selection.objects, vec![a], "realtime={realtime} deactivate={deactivate}: identical copy keeps `a`");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+
+            let (mut s, a, _) = circle();
+            s.prefs.real_time_drawing = realtime;
+            s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+            let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+            s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+            s.execute("stroke.widthProfile.set", &json!({"ids": [b.0], "points": [[0.0, 1.0, 1.0], [0.5, 2.0, 2.0], [1.0, 1.0, 1.0]]})).unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.select_tool("width", v).unwrap();
+            let undo_before = s.doc().unwrap().history.undo.len();
+
+            s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 200.0).with_mods(alt), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 240.0, 200.0).with_mods(alt), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0).with_mods(alt), v).unwrap();
+            if deactivate {
+                s.select_tool("selection", v).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0).with_mods(alt), v).unwrap();
+            }
+            assert_eq!(s.doc().unwrap().selection.objects, vec![b], "realtime={realtime} deactivate={deactivate}: duplicate copy selects `b`");
+            assert_eq!(profile(&s, b).unwrap().len(), 4);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 1);
+        }
+
+        // 3. Mid-drag `command.batch` settlement selects `b`, replays identically, and also works
+        //    for closed-path start-handle drags.
+        let (mut s, a, _) = circle();
+        s.prefs.real_time_drawing = realtime;
+        s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+        let b = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 200, "x2": 300, "y2": 200})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"ids": [b.0], "weight": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.select_tool("width", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 201.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 220.0), v).unwrap();
+        s.execute("command.batch", &json!({"commands": []})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![b], "realtime={realtime}: batch settlement selects `b`");
+        s.execute("stroke.set", &json!({"weight": 14})).unwrap();
+        assert!((s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().width - 14.0).abs() < 1e-9);
+        let mut replayed = Session::new();
+        for (cmd, params) in &s.journal {
+            replayed.replay(cmd, params).unwrap();
+        }
+        assert_eq!(replayed.doc().unwrap().selection.objects, vec![b]);
+        assert!((replayed.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().width - 14.0).abs() < 1e-9);
+
+        let (mut s, closed_id, (ux, uy)) = circle();
+        s.prefs.real_time_drawing = realtime;
+        s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [closed_id.0], "profile": "lens"})).unwrap();
+        let other = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        s.select_tool("width", v).unwrap();
+        let start = s.doc().unwrap().doc.node(closed_id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+        s.pointer(&PointerEvent::new(PointerKind::Move, start.x, start.y), v).unwrap();
+        let hx = start.x + 14.0 * ux;
+        let hy = start.y + 14.0 * uy;
+        s.pointer(&PointerEvent::new(PointerKind::Down, hx, hy), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0 - 100.0 * uy, 200.0 + 100.0 * ux), v).unwrap();
+        s.execute("command.batch", &json!({"commands": []})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, vec![closed_id], "realtime={realtime}: settled start drag selects path");
+    }
+}

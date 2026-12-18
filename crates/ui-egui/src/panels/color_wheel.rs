@@ -834,23 +834,27 @@ fn document_colors_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut U
 
 /// Apply a color of the Show Document Colors row as a pick does, to the inactive proxy when
 /// `behind`. A color linked to a swatch stays linked at its tint, except at a freeform gradient's
-/// point, which takes the color alone.
+/// point, which takes the color alone. A color that fails, as while a plug-in run holds the documents, shows its
+/// error in the status line.
 pub(crate) fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
     let Some((name, tint)) = &u.link else { return apply(app, tgt, u.color, Live::Released, behind) };
-    match tgt {
+    let applied = match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } if !behind => {
             let mut stops = g.gradient.stops.clone();
             if let Some(s) = stops.get_mut(*index) {
                 s.set_color(u.color, Some((name.clone(), *tint)));
             }
-            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, false, Live::Released));
+            super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, false, Live::Released))
         }
-        Target::Point { .. } if !behind => apply(app, tgt, u.color, Live::Released, behind),
+        Target::Point { .. } if !behind => return apply(app, tgt, u.color, Live::Released, behind),
         _ => {
             let mut p = super::paint_params(&u.paint());
             p["focus"] = json!(!behind);
-            super::live_run(app, "Color", super::proxy_cmd(app, behind), p, Live::Released);
+            super::try_live_run(app, "Color", super::proxy_cmd(app, behind), p, Live::Released)
         }
+    };
+    if let Err(e) = applied {
+        app.status(e);
     }
 }
 
@@ -1879,25 +1883,29 @@ fn shown_opacity(app: &VectorcraftApp, tgt: &Target) -> (f32, bool) {
 
 /// Set the opacity (0 to 1) of what the row edits for `tgt`: a stop through the Gradient panel's
 /// edit, a freeform point through `paint.freeform.setPoint`, else the fill or stroke item through
-/// `paint.setFill` or `paint.setStroke`. A drag previews and commits as one undo step.
+/// `paint.setFill` or `paint.setStroke`. A drag previews and commits as one undo step. An opacity that fails, as
+/// while a plug-in run holds the documents, shows its error in the status line.
 pub(crate) fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phase: Live) {
     let o = o.clamp(0.0, 1.0);
-    match tgt {
+    let applied = match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } => {
             let mut stops = g.gradient.stops.clone();
             if let Some(s) = stops.get_mut(*index) {
                 s.opacity = o;
             }
-            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, phase));
+            super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, phase))
         }
         Target::Point { index, .. } => {
             let p = json!({"index": index, "opacity": o, "stroke": !app.session.fill_active});
-            super::live_run(app, "Opacity", "paint.freeform.setPoint", p, phase);
+            super::try_live_run(app, "Opacity", "paint.freeform.setPoint", p, phase)
         }
         _ => {
             let cmd = super::proxy_cmd(app, false);
-            super::live_run(app, "Opacity", cmd, json!({"opacity": f64::from(o) * 100.0}), phase);
+            super::try_live_run(app, "Opacity", cmd, json!({"opacity": f64::from(o) * 100.0}), phase)
         }
+    };
+    if let Err(e) = applied {
+        app.status(e);
     }
 }
 
@@ -1971,10 +1979,11 @@ pub(crate) fn hex_text(color: Option<&Color>, o: Option<f32>) -> String {
 
 /// Apply `c`, typed into the hex field, to `tgt` in one undo step, as a pick applies a color; the
 /// alpha `alpha` (0 to 1) also sets the opacity of what the row of Show Opacity edits, when it has
-/// something to edit.
+/// something to edit. A value that fails, as while a plug-in run holds the documents, shows its error in the status
+/// line.
 pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f32>) {
     let alpha = alpha.filter(|_| shown_opacity(app, tgt).1).map(|a| a.clamp(0.0, 1.0));
-    match tgt {
+    let applied = match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } => {
             let mut stops = g.gradient.stops.clone();
             if let Some(s) = stops.get_mut(*index) {
@@ -1983,14 +1992,14 @@ pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alph
                     s.opacity = a;
                 }
             }
-            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, Live::Released));
+            super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, Live::Released))
         }
         Target::Point { index, .. } => {
             let mut p = json!({"index": index, "color": super::color_json(&c), "stroke": !app.session.fill_active, "keepModel": true});
             if let Some(a) = alpha {
                 p["opacity"] = json!(a);
             }
-            super::live_run(app, "Color", "paint.freeform.setPoint", p, Live::Released);
+            super::try_live_run(app, "Color", "paint.freeform.setPoint", p, Live::Released)
         }
         _ => {
             let cmd = super::proxy_cmd(app, false);
@@ -1998,8 +2007,11 @@ pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alph
             if let Some(a) = alpha {
                 p["opacity"] = json!(f64::from(a) * 100.0);
             }
-            super::live_run(app, "Color", cmd, p, Live::Released);
+            super::try_live_run(app, "Color", cmd, p, Live::Released)
         }
+    };
+    if let Err(e) = applied {
+        app.status(e);
     }
 }
 
