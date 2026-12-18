@@ -712,6 +712,71 @@ fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
 }
 
 #[test]
+fn a_bounded_wrap_refresh_walks_each_changed_layer_once() {
+    use crate::{Appearance, Document, Node, NodeKind};
+
+    let mut d = Document::new(300.0, 300.0);
+    let layer = d.default_layer();
+    let art = d.alloc_id();
+    d.insert(layer, usize::MAX, Node::path(art, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())).unwrap();
+    // A layer without area type.
+    let before = d.clone();
+    d.node_mut(art).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+    let mut work = 100;
+    wrap::ROOTS_WALKED.with(|c| c.set(0));
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut work), Some(vec![]));
+    assert_eq!(wrap::ROOTS_WALKED.with(|c| c.get()), 1, "the changed layer is walked once");
+    assert_eq!(work, 100);
+
+    // A layer with area type and no wrap object.
+    let frame = d.alloc_id();
+    d.insert(layer, 0, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+    let before = d.clone();
+    d.node_mut(art).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+    wrap::ROOTS_WALKED.with(|c| c.set(0));
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut work), Some(vec![]));
+    assert_eq!(wrap::ROOTS_WALKED.with(|c| c.get()), 1, "the changed layer is walked once");
+    assert_eq!(work, 100);
+}
+
+#[test]
+fn a_bounded_wrap_refresh_reflows_type_when_its_wrap_object_moves_or_goes() {
+    use crate::{Appearance, Document, Node, NodeKind};
+
+    let mut d = Document::new(300.0, 300.0);
+    let layer = d.default_layer();
+    let frame = d.alloc_id();
+    d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+    let id = d.alloc_id();
+    let mut source = Node::path(id, craft_geom::shapes::rectangle(Rect::new(60.0, 40.0, 80.0, 60.0)), Appearance::default_art());
+    source.extras_mut().wrap = Some(TextWrap::default());
+    d.insert(layer, usize::MAX, source).unwrap();
+    assert_eq!(resolve_wrap(None, &mut d), vec![frame]);
+    let wrap_of = |d: &Document| match &d.node(frame).unwrap().kind {
+        NodeKind::Text(t) => t.wrap.clone(),
+        _ => panic!("the frame is area type"),
+    };
+    let first = wrap_of(&d);
+    assert_eq!(first.len(), 1);
+
+    // Moving the wrap object reflows the type into the same shapes a full resolve gives.
+    let before = d.clone();
+    d.node_mut(id).unwrap().transform(Affine::translate((10.0, 0.0)), false);
+    let mut work = usize::MAX;
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut work), Some(vec![frame]));
+    let mut full = d.clone();
+    resolve_wrap(None, &mut full);
+    assert_eq!(wrap_of(&d), wrap_of(&full));
+    assert_ne!(wrap_of(&d), first);
+
+    // Removing it clears the type's shapes.
+    let before = d.clone();
+    d.remove(id).unwrap();
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut work), Some(vec![frame]));
+    assert!(wrap_of(&d).is_empty());
+}
+
+#[test]
 fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
     use crate::{Appearance, Document, Node, NodeKind};
     let mut d = Document::new(300.0, 300.0);

@@ -328,6 +328,63 @@ fn backdrop_refreshes_when_only_a_symbols_nine_slice_guides_change() {
 }
 
 #[test]
+fn the_backdrop_refresh_opens_only_the_changed_layer_of_shapes() {
+    let mut s = session();
+    let ids: Vec<_> = (0..20).map(|i| rect(&mut s, f64::from(i) * 4.0, 0.0, 3.0, 3.0)).collect();
+    let visits = crate::cmd::repeater::backdrop_visits();
+    s.execute("paint.setFill", &json!({"ids": [ids[10].0], "color": "#ff0000"})).unwrap();
+    assert!(crate::cmd::repeater::backdrop_visits() <= visits + 1, "at most the changed layer is opened, not its shapes");
+    let visits = crate::cmd::repeater::backdrop_visits();
+    // Removing the first object shifts every sibling after it.
+    let maps = crate::cmd::repeater::matching_id_maps();
+    s.execute("edit.clear", &json!({"ids": [ids[0].0]})).unwrap();
+    assert!(crate::cmd::repeater::backdrop_visits() <= visits + 1, "shifted shapes are not opened either");
+    assert_eq!(crate::cmd::repeater::matching_id_maps(), maps, "shifted shapes need no id map");
+}
+
+#[test]
+fn the_backdrop_refresh_passes_over_groups_the_edit_kept() {
+    let mut s = session();
+    for i in 0..5 {
+        let x = f64::from(i) * 10.0;
+        let pair = [rect(&mut s, x, 0.0, 3.0, 3.0), rect(&mut s, x + 4.0, 0.0, 3.0, 3.0)];
+        select(&mut s, &pair);
+        s.execute("object.group", &json!({})).unwrap();
+    }
+    let loose = rect(&mut s, 0.0, 50.0, 3.0, 3.0);
+    let visits = crate::cmd::repeater::backdrop_visits();
+    s.execute("paint.setFill", &json!({"ids": [loose.0], "color": "#ff0000"})).unwrap();
+    assert!(crate::cmd::repeater::backdrop_visits() <= visits + 1, "at most the changed layer is opened, not the unchanged groups");
+}
+
+fn backdrop_sample(s: &Session, r: NodeId) -> std::sync::Arc<vectorcraft_doc::repeater::BackdropSample> {
+    let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(r).unwrap().kind else { panic!("a Repeat") };
+    let RepeatKind::Repeater(g) = &spec.kind else { panic!("a Repeater") };
+    g.backdrop.sample.clone().unwrap()
+}
+
+#[test]
+fn a_grouped_repeater_resamples_after_a_boundary_edit_and_keeps_its_sample_otherwise() {
+    let mut s = session();
+    let other = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+    let (boundary, square) = shapes(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#ffffff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
+    let r = id_of(&s.execute("object.repeater.make", &json!({"colorizer": "backdropContent"})).unwrap());
+    let loose = rect(&mut s, 60.0, 60.0, 5.0, 5.0);
+    select(&mut s, &[r, loose]);
+    s.execute("object.group", &json!({})).unwrap();
+    let sample = |s: &Session| backdrop_sample(s, r);
+    let white = sample(&s);
+    // Removing an object before the group shifts the group's index among the layer's children.
+    s.execute("edit.clear", &json!({"ids": [other.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [loose.0], "color": "#00ff00"})).unwrap();
+    assert_eq!(sample(&s), white, "an edit outside the boundary keeps the sample");
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#000000"})).unwrap();
+    assert_ne!(sample(&s), white, "a boundary edit in a group resamples the boundary");
+}
+
+#[test]
 fn moving_or_copying_a_patterned_boundary_samples_its_current_tiles() {
     for (patterns, copy) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut s = session();

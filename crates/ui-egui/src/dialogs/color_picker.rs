@@ -452,13 +452,16 @@ fn script_pick(picked: &PickedColor, cmyk: bool, profiles: &(Option<String>, Opt
 
 /// `ui.colorPicker {stroke?, artboard?, color?}`: open the picker for the fill (or stroke) proxy,
 /// or for artboard `artboard`'s background color, starting from `color`, else the proxy's color
-/// or the artboard's color (white when it has none).
+/// or the artboard's color (white when it has none). An error with no document open.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     open_on(app, p, None)
 }
 
 /// [`open`], with `paint` in place of the fill (or stroke) proxy's paint: the selected characters'.
 pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>) -> Result<Value, String> {
+    if app.session.active().is_none() {
+        return Err("no document open".into());
+    }
     // Queued session edits predate this picker and belong only to dialogs already open.
     follow_swatch_renames(app);
     let stroke = p.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active);

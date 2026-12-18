@@ -163,6 +163,8 @@ pub struct VectorcraftApp {
     /// ([`display_profile`]); the desktop app reports what it reads into it.
     pub display_profile: display_profile::DisplayProfile,
     pub perf: Perf,
+    /// The parts of the main window's last finished frame, which `ui.inspect` reports.
+    pub(crate) spans: caches::FrameSpans,
     /// Docking state that lives for the session only.
     pub(crate) dock_rt: panel_docking::Runtime,
     /// macOS: the room the app bar keeps at its left for the window buttons over it, in points

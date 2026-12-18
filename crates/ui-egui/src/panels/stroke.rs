@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 mod profile_picker;
 use profile_picker::{ProfileAction, ProfileActions, ProfileOption, ProfileSample, ProfileSelect};
 
-use craft::behavior::{Codec, ColumnWidth, EditEvent, GestureId, IconId, Mixed, NumberCodec};
+use craft::behavior::{CancelReason, Codec, ColumnWidth, EditEvent, GestureId, IconId, Mixed, NumberCodec};
 use craft::draw::ui::stroke::{self as draw, StrokeEditor, StrokeField, StrokeSections};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
@@ -208,12 +208,12 @@ fn arrow_key(a: Option<&Arrowhead>) -> String {
 }
 
 /// Apply Stroke panel options (`stroke.set` params): while the Type tool edits text, to the
-/// selected characters' stroke.
+/// selected characters' stroke. An error goes to the status line.
 fn set(app: &mut VectorcraftApp, p: Value) {
     if character::text_editing(app).is_some() {
         character::range_style(app, json!({ "strokeOptions": p }));
     } else {
-        app.run("stroke.set", p).ok();
+        super::run_or_report(app, "stroke.set", p);
     }
 }
 
@@ -696,13 +696,22 @@ fn remember_gesture<T>(gesture: &mut FieldGesture, target: &EditTarget, events: 
     }
 }
 
-/// The rows of [`show`].
+/// Draws `f` dimmed unless `on`.
+fn dimmed<R>(ui: &mut Ui, on: bool, f: impl FnOnce(&mut Ui) -> R) -> R {
+    if on { f(ui) } else { craft::ui::runtime::env::with_env(ui, |env| env.enabled = Some(false), f) }
+}
+
+/// The rows of [`show`]. With no document open `stroke.set` can't run, and every control but the Profile menu, whose
+/// saved profiles can still be renamed and reordered, is dimmed. A profile picked from it then shows the error in the
+/// status line.
 fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = crate::menus::control_enabled(app, "stroke.set");
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
     let mut target = edit_target(app, ui.ctx());
-    if let Some(out) = weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight, &target).inner {
+    let weight_out = dimmed(ui, on, |ui| weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight, &target).inner);
+    if let Some(out) = weight_out {
         apply_weight(app, &out, WeightTarget::Shown);
         target = edit_target(app, ui.ctx());
     }
@@ -720,19 +729,19 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         .mixed(&mixed_of(&mixed))
         .host_labels(true)
         .edit_target(&editor_target);
-    let output = editor.show(ui);
+    let output = dimmed(ui, on, |ui| editor.show(ui));
     if let (Some(new), Some(field)) = (output.events.landed(), output.field) {
         apply_style(app, &style, new.clone(), field);
         target = edit_target(app, ui.ctx());
     }
     remember_gesture(&mut app.ui.stroke_panel.editor_gesture, &editor_target, &output.events, target.clone());
     Divider::horizontal().show(ui);
-    arrow_rows(app, ui, st.as_ref(), target);
+    dimmed(ui, on, |ui| arrow_rows(app, ui, st.as_ref(), target));
     Divider::horizontal().show(ui);
     Field::new(tl!("Profile")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             profile_select(app, ui);
-            flip_buttons(app, ui, st.as_ref());
+            dimmed(ui, on, |ui| flip_buttons(app, ui, st.as_ref()));
         });
     });
 }
@@ -770,7 +779,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
             }
             let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(st.is_some()).show(ui);
             if swap.clicked() {
-                app.run("stroke.setAdvanced", json!({"swapArrows": true})).ok();
+                super::run_or_report(app, "stroke.setAdvanced", json!({"swapArrows": true}));
                 updated = true;
             }
         });
@@ -793,7 +802,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
         app.ui.stroke_panel.scale_linked = *on;
     }
     if let Some([a, b]) = out.as_ref().and_then(|out| out.edit.events.landed()).map(|p| (*p).map(|m| m.same().copied().flatten())) {
-        app.run("stroke.setAdvanced", json!({"arrowScale": [a.unwrap_or(scale.0), b.unwrap_or(scale.1)]})).ok();
+        super::run_or_report(app, "stroke.setAdvanced", json!({"arrowScale": [a.unwrap_or(scale.0), b.unwrap_or(scale.1)]}));
         updated = true;
     }
     if let Some(out) = &out {
@@ -821,7 +830,7 @@ fn flip_buttons(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>)
     // profile along the path, while the horizontal-line icon flips it across the path.
     for (icon, label, way) in [("flip-vertical-2", tl!("Flip Along"), "along"), ("flip-horizontal-2", tl!("Flip Across"), "across")] {
         if IconButton::new(IconId::new(icon)).label(label).enabled(can_flip).show(ui).clicked() {
-            app.run("stroke.setAdvanced", json!({"flipProfile": way})).ok();
+            super::run_or_report(app, "stroke.setAdvanced", json!({"flipProfile": way}));
         }
     }
 }
@@ -1107,6 +1116,14 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
 /// row, which removes the profiles, while one has a profile. A profile no row shows is named on the closed face
 /// (its row's name, or Custom for an unsaved one) without being added to the list.
 pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // Closing the last document under a running gesture closes its edit scope and keeps the previewed defaults, as a
+    // document change does, even when the picker sends no cancel.
+    if app.session.active().is_none()
+        && let Some(gesture) = app.ui.stroke_panel.select_gesture.take_if(|gesture| gesture.select == "profile")
+    {
+        let cancel = EditEvent::<()>::cancel(gesture.id, CancelReason::HostChanged, None);
+        apply_event(app, &cancel, &EditPath::Scope, &mut |_, _, _| {});
+    }
     let shown = current_stroke(app);
     let cur = shown.as_ref().and_then(|s| s.profile.as_ref());
     // While the select's gesture runs, the list, tooltip and enabled flag stay as the gesture found them, also while it
@@ -1167,8 +1184,15 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         .enabled(brushed != Some(false))
         .tooltip(tip)
         .show(ui);
-    // A cancel puts back what the gesture changed instead of applying the empty id, which names no profile.
-    apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
+    // A cancel puts back what the gesture changed instead of applying the empty id, which names no profile. With no
+    // document open the list stays on for renaming and reordering: browsing it previews nothing, and only a confirmed
+    // pick runs, to report why it can't apply.
+    if crate::menus::control_enabled(app, "stroke.set") {
+        apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
+    } else if let Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) = out.edit.events.ended() {
+        let id = after.clone();
+        set(app, json!({"profile": id}));
+    }
     if let Some(action) = out.action {
         apply_profile_action(app, action);
     }
@@ -1813,5 +1837,65 @@ mod tests {
         // The panel shows the selected characters' stroke.
         assert_eq!(current_stroke(&app).map(|s| (s.join, s.width)), Some((LineJoin::Round, 4.0)));
         Panel::new(app, show).frame();
+    }
+
+    /// With no document open `stroke.set` can't run, so the panel's Weight field and Flip Along are dimmed while the
+    /// Profile menu stays on, browsing it previews nothing and a pick from it reports the error; a new document, and Home over it, turn them on.
+    #[test]
+    fn with_no_document_the_stroke_panel_is_dimmed() {
+        let role = craft::ui::contract::Role::SPIN_BUTTON;
+        let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), show);
+        panel.frame();
+        assert!(!panel.enabled_role("Weight", role), "no document: the Weight field is dimmed");
+        assert!(!panel.enabled("Flip Along"), "no document: Flip Along is dimmed");
+        assert!(panel.enabled("Profile"), "no document: saved profiles can still be renamed and reordered");
+        panel.click(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(panel.app().ui.status, "", "no document: browsing the list previews nothing");
+        panel.click(tl!("Lens"));
+        assert!(panel.app().ui.status.ends_with("no document open"), "no document: a picked profile reports why, {}", panel.app().ui.status);
+        panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        panel.frame();
+        assert!(panel.enabled_role("Weight", role), "a document: the Weight field takes input");
+        panel.app().run("app.home", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.enabled_role("Weight", role), "Home over a document: the Weight field takes input");
+    }
+
+    /// Closing the last document during a Uniform preview ends the gesture even though the picker still shows Uniform.
+    /// After a new document opens, an arrow key in the list still open does not resume the old gesture, and a preview
+    /// it makes runs in its own edit scope.
+    #[test]
+    fn closing_the_last_document_ends_a_keyboard_profile_preview() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("stroke.set", json!({"profile": "lens"})).unwrap();
+        let before = app.session.new_art_stroke().profile;
+        let mut panel = Panel::new(app, show);
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.key(egui::Key::ArrowUp, egui::Modifiers::NONE);
+        let preview = panel.app().session.new_art_stroke().profile;
+        assert_ne!(preview, before, "the key previews a different default profile");
+        assert!(preview.is_none(), "the preview matches the Uniform value shown without a document");
+        assert!(select_running(&panel.app(), "profile"), "the preview has an open scope");
+        let id = panel.app().ui.stroke_panel.select_gesture.as_ref().unwrap().id;
+
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        panel.frame();
+        assert!(!select_running(&panel.app(), "profile"), "the preview no longer runs");
+        assert!(panel.app().ui.stroke_panel.select_gesture.is_none(), "the gesture is cleared");
+        assert!(!panel.app().edit_scopes.contains_key(&id), "the gesture's edit scope is closed");
+        assert_eq!(panel.app().session.new_art_stroke().profile, preview, "the document change keeps the previewed default");
+
+        panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        panel.frame();
+        assert!(panel.shows(tl!("Lens")), "the profile list is still open");
+        let was = panel.app().session.paint.clone();
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        let previewed = panel.app().session.paint != was;
+        assert!(!previewed || select_running(&panel.app(), "profile"), "a preview in the new document runs in its own edit scope");
+        assert!(panel.app().ui.stroke_panel.select_gesture.as_ref().is_none_or(|gesture| gesture.id != id), "the old gesture does not resume");
     }
 }
