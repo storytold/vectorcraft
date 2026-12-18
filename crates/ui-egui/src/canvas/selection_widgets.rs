@@ -258,7 +258,7 @@ impl Layout {
             let r = (h.radius * cx.zoom) as f32;
             let circle = (centre.is_finite() && r.is_finite() && r > 0.5 && r < 20_000.0).then_some((centre, r));
             let mut mark = RadialMark { circle, handles: vec![] };
-            for (part, p) in h.parts() {
+            for (part, p) in if radial_held.is_some() { h.held_parts() } else { h.parts() } {
                 let c = at(p);
                 if !c.is_finite() {
                     continue;

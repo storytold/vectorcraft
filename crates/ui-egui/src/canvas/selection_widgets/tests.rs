@@ -390,6 +390,24 @@ fn held_radial_center_keeps_its_part_when_the_preference_is_turned_off() {
 }
 
 #[test]
+fn radial_center_keeps_its_key_at_zero_radius_during_a_radius_drag() {
+    use repeat_radial::RadialPart;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();
+    app.run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap();
+    app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": true})).unwrap();
+    app.run("object.repeat.options", json!({"radius": 0})).unwrap();
+
+    let (v, info) = (view(&app), app.view_info());
+    let (held, free) =
+        app.session.with_tool_context(info, |cx| (Layout::of(cx, &v, ALL, None, Some(RadialPart::Radius)), Layout::of(cx, &v, ALL, None, None)));
+    let is_center = |item: &Item| item.widget == Widget::Radial && item.index == radial_index(RadialPart::Center);
+    assert!(held.items.iter().any(is_center));
+    assert!(!free.items.iter().any(is_center));
+}
+
+#[test]
 fn radial_repeat_splitter_hides_instances_in_one_undo_step() {
     let mut app = app();
     app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();

@@ -198,6 +198,17 @@ impl RadialHandles {
         parts
     }
 
+    /// The controls while a drag holds one. Includes the same controls as [`Self::parts`], plus
+    /// the center handle at a radius of 0 when `center_handle` is on, so a captured press keeps
+    /// its control until release.
+    pub fn held_parts(&self) -> Vec<(RadialPart, Point)> {
+        let mut parts = self.parts();
+        if self.center_handle && self.radius == 0.0 {
+            parts.push((RadialPart::Center, self.center));
+        }
+        parts
+    }
+
     /// The control under `p` (the nearer within reach) and the repeat's controls, unless a
     /// bounding-box handle is there, which keeps its scaling. The center handle does not take a
     /// press on a shown center point (Attributes › Show Center), which moves the repeat; another
@@ -763,6 +774,16 @@ mod tests {
         // Dragging up from the center follows the radius handle's outward direction.
         let v = preview(&d.drag(Point::new(150.0, 250.0) + Vec2::new(0.0, -20.0))).cloned().unwrap();
         assert!(v.get("radius").is_some() && v.get("center").is_none(), "{v}");
+    }
+
+    #[test]
+    fn held_parts_keep_the_enabled_center_handle_at_zero_radius() {
+        let (mut doc, selection) = radial();
+        set(&mut doc, &selection, |_, r, _, _| *r = 0.0);
+        let h = RadialHandles::of(&doc, &selection, None, 1.0).unwrap();
+        let is_center = |(part, _)| part == RadialPart::Center;
+        assert!(!h.with_center(false).held_parts().into_iter().any(is_center));
+        assert!(h.with_center(true).held_parts().into_iter().any(is_center));
     }
 
     #[test]
