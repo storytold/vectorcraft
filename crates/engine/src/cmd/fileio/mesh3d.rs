@@ -506,8 +506,9 @@ fn usda(stem: &str, scene: &Scene) -> String {
 /// (`None` for a part without graphics, or whose graphics draw nothing): the part's color with its
 /// graphics drawn over it, flat and unshaded ([`vectorcraft_render::effects::mesh_graphics_art`]),
 /// over the bounds of the art points of its corners, `size` pixels along the longer side. Parts with
-/// the same color, face, graphics and bounds share one picture. `pixels` counts the pixels drawn so
-/// far, and every call of one export shares it: an error when it passes [`MAX_TEXTURE_PIXELS`].
+/// the same color, opacities, bounds and graphics on their face, whose symbols were read alike,
+/// share one picture. `pixels` counts the pixels drawn so far, and every call of one export shares
+/// it: an error when it passes [`MAX_TEXTURE_PIXELS`].
 /// The pictures read their symbols through `reads`, which every call of one export shares too
 /// ([`TextureReads`]).
 pub(crate) fn textures<'a>(
@@ -518,8 +519,6 @@ pub(crate) fn textures<'a>(
     reads: &mut TextureReads<'a>,
 ) -> Result<Vec<Option<Texture>>, String> {
     let mut renderer: Option<vectorcraft_render::Renderer> = None;
-    // Each picture drawn: the part it was drawn for, its bounds, and the PNG with its opacity map
-    // (`None`: nothing drawn).
     let mut drawn: Vec<Drawn> = vec![];
     let mut out = vec![];
     for part in parts {
@@ -534,11 +533,18 @@ pub(crate) fn textures<'a>(
         let scale = f64::from(size) / frame.width().max(frame.height());
         let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, size);
         let (w, h) = (fit(frame.width()), fit(frame.height()));
-        let same = |(p, r, _): &&Drawn| p.color == part.color && *r == frame && p.graphics.as_ref().is_some_and(|o| same_graphics(o, g));
+        // Every face reads its symbols through its effect's reader, a face whose picture was drawn
+        // already included, so the effect's faces stay within one work limit.
+        let read = vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g);
+        let on_face: Vec<&MappedGraphic> = g.graphics.iter().filter(|m| m.face == g.face).collect();
+        let colors = (part.color, g.opacity, g.object);
+        let same = |d: &&Drawn| {
+            d.colors == colors && d.frame == frame && d.center == g.center && d.read == read && d.graphics.iter().eq(on_face.iter().copied())
+        };
         let png = match drawn.iter().find(same) {
-            Some((_, _, png)) => png.clone(),
+            Some(d) => d.picture.clone(),
             None => {
-                let png = match vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g)? {
+                let picture = match vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g)? {
                     None => None,
                     Some(art) => {
                         *pixels = pixels.saturating_add(u64::from(w) * u64::from(h));
@@ -548,11 +554,12 @@ pub(crate) fn textures<'a>(
                             ));
                         }
                         let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-                        Some(picture(doc, renderer, (part.color, g.opacity, g.object), art, (frame, scale), (w, h))?)
+                        Some(picture(doc, renderer, colors, art, (frame, scale), (w, h))?)
                     }
                 };
-                drawn.push((part, frame, png.clone()));
-                png
+                let graphics = on_face.into_iter().cloned().collect();
+                drawn.push(Drawn { colors, frame, center: g.center, graphics, read, picture: picture.clone() });
+                picture
             }
         };
         out.push(png.map(|(png, opacity)| {
@@ -575,15 +582,15 @@ pub fn draws_textures(doc: &Document, parts: &[SolidMesh]) -> bool {
     })
 }
 
-/// The readers [`TextureReads`] keeps: one for each face (front, back and side) of the 3D effect
-/// whose parts are being drawn.
+/// The readers [`TextureReads`] keeps: one for each of the 3D effects whose parts were drawn last.
 const KEPT_READERS: usize = 3;
 
-/// The symbol reads of one export's texture pictures: one reader for each list of graphics on a
-/// face, so the parts that list's effect draws read each symbol once within one work limit, as the
-/// canvas reads them for the effect. An effect's parts come one after another, and only the
-/// [`KEPT_READERS`] readers used last are kept, with the art they read: the art read for earlier
-/// effects is dropped, so the export holds at most that many effects' art however many it draws.
+/// The symbol reads of one export's texture pictures: one reader for each effect's list of
+/// graphics, which every face of the effect carries ([`MeshGraphics::graphics`]), so the faces of
+/// one effect read each symbol once within one work limit, as the canvas reads them for the effect.
+/// An effect's parts come one after another, and only the [`KEPT_READERS`] readers used last are
+/// kept, with the art they read: the art read for earlier effects is dropped, so the export holds
+/// at most that many effects' art however many it draws.
 #[derive(Default)]
 pub(crate) struct TextureReads<'a> {
     /// The readers, the one used last at the end.
@@ -615,12 +622,20 @@ fn texture_frame(g: &MeshGraphics) -> Option<Rect> {
     g.art_bounds().filter(|r| r.width() > 1e-9 && r.height() > 1e-9 && r.width().is_finite() && r.height().is_finite())
 }
 
-/// A picture [`textures`] drew: the part, the bounds and the PNG with its opacity map.
-type Drawn<'a> = (&'a SolidMesh, Rect, Option<Picture>);
-
-/// Do `a` and `b` draw the same graphics on their face?
-fn same_graphics(a: &MeshGraphics, b: &MeshGraphics) -> bool {
-    a.face == b.face && a.center == b.center && a.graphics == b.graphics && a.opacity == b.opacity && a.object == b.object
+/// A picture [`textures`] drew, and what it was drawn from.
+struct Drawn {
+    /// The part's color, the opacity of its face and the opacity of its object.
+    colors: ([f32; 4], f32, f32),
+    /// The part of the art's plane the picture covers.
+    frame: Rect,
+    /// The center the graphics are placed about ([`MeshGraphics::center`]).
+    center: craft_geom::Point,
+    /// The graphics on the part's face.
+    graphics: Vec<MappedGraphic>,
+    /// Whether the symbol of each of `graphics` was read ([`vectorcraft_render::effects::mesh_graphics_read`]).
+    read: Vec<bool>,
+    /// The PNG with its opacity map; `None` when the graphics draw nothing.
+    picture: Option<Picture>,
 }
 
 /// `art` drawn over `color` as a PNG of `w` × `h` pixels whose top left is `frame`'s top left, at

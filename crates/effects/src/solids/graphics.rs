@@ -716,6 +716,9 @@ pub(super) fn face_art(
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshGraphics {
     pub face: PlanarFace,
+    /// The graphics of the whole effect, on every face: [`mesh_graphics_art`] draws those on
+    /// `face`. Every face of one effect carries the same list, so an export reads that effect's
+    /// symbols with one reader, within one work limit.
     pub graphics: Vec<MappedGraphic>,
     pub center: Point,
     /// One for each position of the mesh.
@@ -772,6 +775,14 @@ pub fn mesh_graphics_art(symbols: &mut SymbolArt<'_>, id: NodeId, graphics: &Mes
         }
     }
     Ok((!children.is_empty()).then(|| Node::group(id, children)))
+}
+
+/// Which graphics on `graphics`' face [`mesh_graphics_art`] would draw from `symbols`: for each
+/// one, in order, whether its symbol's art was read. The symbols are read as [`mesh_graphics_art`]
+/// reads them, within the same work limit, and their art is not placed. With the same `symbols`,
+/// faces with the same graphics, center and answer draw the same art.
+pub fn mesh_graphics_read(symbols: &mut SymbolArt<'_>, graphics: &MeshGraphics) -> Vec<bool> {
+    graphics.graphics.iter().filter(|g| g.face == graphics.face).map(|g| matches!(symbols.pieces(&g.symbol), Some(Ok(_)))).collect()
 }
 
 /// One area of a graphic placed on Revolve's unrolled side surface, cut into straight pieces.

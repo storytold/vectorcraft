@@ -115,7 +115,7 @@ fn a_mesh_carries_its_caps_graphics_flat_in_the_arts_plane() {
         let Some(g) = &part.graphics else { panic!("no graphics") };
         assert_eq!(g.art.len(), part.mesh.positions.len());
         assert!(close(g.art_bounds().unwrap(), Rect::new(0.0, 0.0, 100.0, 100.0)), "{:?}", g.art_bounds());
-        assert_eq!(g.graphics.len(), 1);
+        assert_eq!(g.graphics.len(), 2, "each face carries the effect's whole list");
         let art = mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g).unwrap().unwrap();
         let paths: Vec<(PathData, Paint)> = art
             .children()
