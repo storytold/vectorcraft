@@ -20,9 +20,9 @@ use craft::text::ui::character::{
 };
 use craft::text::ui::type_options::TextAntiAlias;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Lazy, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Entry, Lazy, LeastWidth, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::Divider;
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -2080,7 +2080,9 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let link = crate::panels::option_link(tl!("Character:")).show(ui).response;
     Popover::new(tl!("Character options"), Bind::kept())
         .overlay(|overlay| overlay.opened_by(&link, Trigger::Click))
-        .show(ui, |ui, _| super::popup_view::show(app, ui, show));
+        .show(ui, |ui, _| {
+            Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
+        });
     Row::new().show(ui, |ui, _| {
         font_menu::font_fields(app, ui);
         size_field(app, ui, tl!("Font Size"));

@@ -288,3 +288,26 @@ fn a_scrub_in_the_stroke_pop_up_outlives_a_docked_panel_with_hidden_options() {
     panel.frame_with(vec![Event::PointerMoved(at + vec2(24.0, 0.0))]);
     assert!(dash(&panel) > first, "the scrub goes on");
 }
+
+/// The Control bar's Character popup lays out scale fields side by side and keeps lower rows available.
+#[test]
+fn character_link_uses_the_docked_character_layout() {
+    let mut app = app_with_rect();
+    app.run("text.create", json!({"x": 20, "y": 100, "text": "Type"})).unwrap();
+    let mut docked_app = app_with_rect();
+    docked_app.run("text.create", json!({"x": 20, "y": 100, "text": "Type"})).unwrap();
+    let mut docked = Panel::new(docked_app, panels::character::show);
+    docked.room(vec2(500.0, 1200.0));
+    docked.frame();
+    let mut bar = control_bar(app);
+    bar.click_role("Character:", Role::LINK);
+    bar.frame();
+    for panel in [&docked, &bar] {
+        let horizontal = panel.rect("Horizontal scale");
+        let vertical = panel.rect("Vertical scale");
+        assert!(vertical.center().x > horizontal.center().x, "scale fields share a row");
+        assert!((vertical.center().y - horizontal.center().y).abs() < 4.0);
+        assert!(panel.shows("Baseline shift"));
+        assert!(panel.shows("Tracking"));
+    }
+}
