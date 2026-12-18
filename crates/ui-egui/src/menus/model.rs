@@ -39,9 +39,12 @@ pub(crate) const TODO_TOOLTIP: &str = "Coming soon — tracked in the parity pla
 pub(crate) struct Menus {
     key: Option<u64>,
     target: Option<Target>,
-    /// The pass number of the last frame with a pointer button or a key press ([`pressed_pass`]), `None` before the
-    /// first: the `input` of [`state_key`].
+    /// The context, viewport, and pass last classified by [`last_press`].
+    last_input_pass: Option<InputPass>,
+    /// The app-wide wrapping counter advanced when [`pressed_pass`] counts input, or `None` before the first count.
     pressed: Option<u64>,
+    /// One bit per pointer button with a press away from the canvas waiting for its release ([`pressed_pass`]).
+    presses_away_from_canvas: u8,
     /// The address of the window's keymap that the panel rows took their shortcuts from ([`keymap_addr`]), `None`
     /// before the window has one.
     keymap: Option<usize>,
@@ -95,10 +98,10 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// shortcuts, plug-ins, the Scripts folder's listing, an open file dialog and the fonts (Type › Font lists the loaded fonts
 /// until the installed ones are scanned, then all of them, #5483), the tool, whether the panels show, the open panel
 /// flyout, the dock workspace's identity and revision, the current window, whether a dialog is open or a shortcut
-/// is being recorded and whether the Home screen was chosen with the Home button. `input`, the pass of the last frame
-/// with a click away from the canvas or a key a field or a dialog took ([`last_press`]), changes once for each, which
-/// covers what the hash doesn't list (a panel's own state, a dialog's fields). While an
-/// interaction is open (for example a move, scale or shape drag, a dialog's or the font menu's
+/// is being recorded and whether the Home screen was chosen with the Home button. `input` ([`last_press`]) changes for
+/// each pass with counted input, such as a click away from the canvas or a key a field or a dialog took. This covers
+/// what the hash doesn't list (a panel's own state, a dialog's fields). While an interaction is open (for example a
+/// move, scale or shape drag, a dialog's or the font menu's
 /// preview, or a typing session), the hash takes the revision the interaction began from in place of the current one,
 /// which each of its previews changes, and changes as it ends. The hash stays the same as a tool's drag begins. An
 /// interaction that a dialog, a panel or the font menu begins changes the hash as it begins, since commands that check
@@ -227,34 +230,106 @@ fn lay_out(app: &mut VectorcraftApp, target: Target) {
     }
 }
 
-/// The pass number of the last frame with a press that [`pressed_pass`] counts, the frame `ctx` read last included: the
-/// `input` of [`state_key`]. It stays the same over the frames after that one, so each of them changes the key once.
+/// Identifies a pass across egui contexts and viewports: by the pass number [`MenuInputPass`] recorded and the input
+/// time, or by the input time alone when the context has no [`MenuInputPass`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InputPass {
+    context: u64,
+    viewport: egui::ViewportId,
+    number: Option<u64>,
+    time: u64,
+}
+
+/// Records each viewport's pass identity at the start of the pass, before egui advances the number at the end.
+pub(crate) struct MenuInputPass;
+
+impl egui::Plugin for MenuInputPass {
+    fn debug_name(&self) -> &'static str {
+        "VectorCraft menu input pass"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        let viewport = ctx.viewport_id();
+        let id = menu_input_pass_id(viewport);
+        let number = ctx.cumulative_pass_nr();
+        ctx.data_mut(|data| data.insert_temp(id, number));
+    }
+}
+
+fn menu_input_pass_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("vectorcraft-menu-input-pass", viewport))
+}
+
+/// The identity of the pass whose input `ctx` holds: the same during the pass and after it ends, until the next pass
+/// begins.
+pub(crate) fn input_pass(ctx: &egui::Context) -> InputPass {
+    let viewport = ctx.viewport_id();
+    let id = menu_input_pass_id(viewport);
+    let number = ctx.data(|data| data.get_temp::<u64>(id));
+    InputPass { context: crate::graphics::context_tag(ctx), viewport, number, time: ctx.input(|i| i.time.to_bits()) }
+}
+
+/// The app-wide input counter used as the `input` of [`state_key`], or `None` before [`pressed_pass`] first counts input.
+/// It advances with wrapping for each pass with counted input, including across context replacements.
+/// The first read of a pass's input classifies its events. Later reads of the same pass ([`input_pass`]) reuse the
+/// result and leave the waiting presses alone.
 pub(crate) fn last_press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
-    if let Some(pass) = pressed_pass(app, ctx) {
-        app.menus.pressed = Some(pass);
+    let pass = input_pass(ctx);
+    if app.menus.last_input_pass == Some(pass) {
+        return app.menus.pressed;
+    }
+    app.menus.last_input_pass = Some(pass);
+    let (pressed, presses_away_from_canvas) = pressed_pass(app, ctx, pass, app.menus.presses_away_from_canvas);
+    app.menus.presses_away_from_canvas = presses_away_from_canvas;
+    if pressed {
+        app.menus.pressed = Some(app.menus.pressed.unwrap_or_default().wrapping_add(1));
     }
     app.menus.pressed
 }
 
-/// The frame's pass number when it has a pointer button pressed or released (a click ends at the release) away from
-/// the canvas, or a key pressed while a text field, a dialog or a panel's control has the keys. A click on the canvas
-/// changes the rows only through the document, the tool or a command, and a key the canvas or the app's shortcuts take
-/// only through those, the panels shown (Tab) or a dialog it opens or closes, which [`rows_key`] reads. While the tool
-/// edits text, a click or a key on the canvas counts too: it moves the caret or the selected range, which the type rows
-/// read.
-fn pressed_pass(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+/// Classifies the pass's events when [`last_press`] needs a fresh result. Returns whether the input counts and which
+/// buttons still wait for release after a press away from the canvas (`presses_away_from_canvas` holds their bits before
+/// the pass). A key counts if the canvas did not take it or if a text field, dialog or panel control has the keys.
+/// A click away from the canvas counts at its release, so a click whose press and release come in two frames rebuilds
+/// the rows once. A release on the canvas counts when its button was pressed away from it. A click on the
+/// canvas changes the rows only through the document, the tool or a command, and a key the canvas or the app's
+/// shortcuts take only through those, the panels shown (Tab) or a dialog it opens or closes, which [`rows_key`] reads.
+/// While the tool edits text, a release or a key on the canvas counts too, and so does a press that lands on the
+/// canvas rather than on a panel over it: it moves the caret or starts the selected range at once.
+fn pressed_pass(app: &VectorcraftApp, ctx: &egui::Context, pass: InputPass, mut presses_away_from_canvas: u8) -> (bool, u8) {
     let editing = app.session.tool_wants_text();
     let typing = editing || WindowHost::of(ctx).typing() || app.any_dialog_open();
-    let pressed = ctx.input(|i| {
-        let on_canvas = !editing && app.canvas.pressed_at == Some(i.time);
-        let canvas_keys = !typing && app.canvas.keys_at == Some(i.time);
-        i.events.iter().any(|e| match e {
-            egui::Event::PointerButton { .. } => !on_canvas,
-            egui::Event::Key { pressed: true, .. } => !canvas_keys,
-            _ => false,
-        })
-    });
-    pressed.then(|| ctx.cumulative_pass_nr())
+    // A pass's input holds at most one pointer press, as its last pointer event; releases may come before it. `pressed_at`
+    // is set only when every button event of the pass lands on the canvas, so a release in a mixed pass counts even when
+    // it lands on the canvas: an extra rebuild, never a missed one.
+    let on_canvas = app.canvas.pressed_at == Some(pass);
+    let canvas_presses = app.canvas.pointer_presses_at.filter(|&(marked, _)| marked == pass).map_or(0, |(_, mask)| mask);
+    let canvas_keys = !typing && app.canvas.keys_at == Some(pass);
+    ctx.input(|i| {
+        let mut pressed = false;
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton { button, pressed: down, .. } => {
+                    let bit = 1_u8 << (*button as usize);
+                    if *down {
+                        if canvas_presses & bit != 0 {
+                            presses_away_from_canvas &= !bit;
+                            pressed |= editing;
+                        } else {
+                            presses_away_from_canvas |= bit;
+                        }
+                    } else {
+                        pressed |= editing || !on_canvas || (presses_away_from_canvas & bit) != 0;
+                        presses_away_from_canvas &= !bit;
+                    }
+                }
+                egui::Event::Key { pressed: true, .. } => pressed |= !canvas_keys,
+                _ => {}
+            }
+        }
+        (pressed, presses_away_from_canvas)
+    })
 }
 
 /// Whether Keyboard Shortcuts records a chord: menu commands wait meanwhile.

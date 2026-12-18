@@ -5,7 +5,7 @@ use craft_geom::{Affine, BezPath, Point, Rect, shapes};
 use serde::{Deserialize, Serialize};
 
 use super::{LayoutWork, RepeaterGeometry};
-use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_placements, wave_guide};
+use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_guide, wave_guide};
 
 /// The guide shape before offsets or placement. Default means the boundary for Along Path
 /// and a horizontal line for Offset Path.
@@ -113,15 +113,7 @@ impl RepeaterPath {
         let spacing = self.spacing_mode();
         // `place` charges each sampled candidate, rejected ones included, so sampling stops at
         // the work allowance or wherever `place` stops it.
-        let mut visit_guide = |guide: &BezPath, work: &mut LayoutWork<'w>| {
-            work.charge(guide.elements().len())?;
-            let mut more = true;
-            visit_path_placements(guide, spacing, self.shift, |at| {
-                more = place(at, work)?;
-                Some(more)
-            })?;
-            Some(more)
-        };
+        let mut visit_guide = |guide: &BezPath, work: &mut LayoutWork<'w>| visit_path_guide(guide, spacing, self.shift, work, &mut place);
         if geometry == RepeaterGeometry::AlongPath {
             let guide = if self.shape == GuideShape::Default { local.clone() } else { self.guide(size) };
             visit_guide(&guide, work)?;
