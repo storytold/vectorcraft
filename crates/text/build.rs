@@ -20,7 +20,7 @@
 //! there; `apps/vectorcraft-web/src/fonts.rs` fetches them). A list line the manifest lacks is left
 //! out with a warning, never an error, and never costs the desktop its fonts. Web builds also get
 //! `SERVED_FONTS`: the listed `startup` and `demand` faces as the interface font stack fetches them
-//! (`Embed::serve`, under `fonts/ui/`).
+//! (`Embed::serve`, rebound to the same content-addressed URLs as `WEB_FONTS`).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -130,14 +130,16 @@ fn main() {
         }
     }
     let mut web = String::new();
+    let mut served_url_rewrites = Vec::new();
     if let Some(dir) = &dir {
         // Separately: a bad web list must not cost the desktop build its craft fonts. A listed face
         // the checkout lacks (an older craft-fonts pin) is left out with a warning, never an error,
         // so the apps don't depend on which craft-fonts commit CI pins: that build just fetches
         // fewer fonts.
         match web_font_entries(dir) {
-            Ok((entries, missing)) => {
+            Ok((entries, missing, rewrites)) => {
                 web = entries;
+                served_url_rewrites = rewrites;
                 if !missing.is_empty() {
                     let msg = format!("{} not in CRAFT_FONTS_DIR={} (an older craft-fonts?)", missing.join(", "), dir.display());
                     println!("cargo::warning=web build won't fetch: {msg}");
@@ -154,7 +156,7 @@ fn main() {
                 .filter(move |f| faces.iter().any(|(family, style)| f.family == *family && f.style == *style))
                 .serve(out.join("served"), "fonts/ui/")
                 .write("craft_fonts_served.rs")
-                .map(drop)
+                .and_then(|_| rewrite_served_urls(&out.join("craft_fonts_served.rs"), &served_url_rewrites))
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
@@ -162,6 +164,17 @@ fn main() {
             println!("cargo::error={e}");
         }
     }
+}
+
+/// Point the interface font table at the same content-addressed site URLs as `WEB_FONTS`.
+/// `Embed::serve` still supplies its verified face metadata; only its generated URL fields change.
+fn rewrite_served_urls(path: &Path, rewrites: &[(String, String)]) -> Result<(), std::io::Error> {
+    let old = std::fs::read_to_string(path)?;
+    let src = web_fonts::shared_served_urls(&old, rewrites);
+    if old != src {
+        std::fs::write(path, src)?;
+    }
+    Ok(())
 }
 
 /// Write `src` to `path` unless it already holds it. Unchanged output keeps its mtime: rewritten
@@ -232,7 +245,7 @@ fn read_list() -> Result<String, String> {
 
 /// One `WebFont { .. }` initialiser per `web-fonts.txt` line, from its craft-fonts manifest row, and
 /// the listed faces the manifest lacks (an older craft-fonts checkout), which are left out.
-fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>), String> {
+fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>, Vec<(String, String)>), String> {
     let list = read_list()?;
     let manifest_path = dir.join("fonts/manifest.txt");
     // WEB_FONTS follows the manifest (URLs and hashes), on every target.
@@ -240,7 +253,7 @@ fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>), String> {
     let manifest = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let rows: Vec<Vec<&str>> =
         manifest.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.split(" | ").map(str::trim).collect()).collect();
-    let (mut out, mut missing) = (String::new(), Vec::new());
+    let (mut out, mut missing, mut served_url_rewrites) = (String::new(), Vec::new(), Vec::new());
     for e in web_fonts::parse_list(&list)? {
         let Some(row) = rows.iter().find(|r| r.first() == Some(&e.family) && r.get(1) == Some(&e.style)) else {
             missing.push(format!("{} {}", e.family, e.style));
@@ -251,6 +264,10 @@ fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>), String> {
         };
         let integrity = web_fonts::sri(sha).ok_or_else(|| format!("bad sha256 for {} {}", e.family, e.style))?;
         let scripts: Vec<String> = scripts.split(',').map(|s| format!("{:?}", s.trim())).collect();
+        if e.startup || e.demand {
+            let served_path = file.strip_prefix("fonts/").unwrap_or(file);
+            served_url_rewrites.push((format!("fonts/ui/{served_path}"), web_fonts::url(sha, file)));
+        }
         let _ = writeln!(
             out,
             "    WebFont {{ family: {:?}, style: {:?}, startup: {}, demand: {}, scripts: &[{}], url: {:?}, integrity: {:?} }},",
@@ -263,5 +280,5 @@ fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>), String> {
             integrity,
         );
     }
-    Ok((out, missing))
+    Ok((out, missing, served_url_rewrites))
 }

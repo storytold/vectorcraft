@@ -84,6 +84,12 @@ pub fn url(sha256: &str, file: &str) -> String {
     format!("fonts/{}/{name}", sha256.get(..16).unwrap_or(sha256))
 }
 
+/// Rebind the provider-generated interface table's URL fields to the same content-addressed URLs
+/// emitted in `WEB_FONTS`.
+pub fn shared_served_urls(src: &str, rewrites: &[(String, String)]) -> String {
+    rewrites.iter().fold(src.to_owned(), |table, (served, shared)| table.replace(&format!("url: {:?},", served), &format!("url: {:?},", shared)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +117,16 @@ mod tests {
         assert_eq!(url(sha, "fonts/noto-sans-arabic/NotoSansArabic.ttf"), "fonts/63111b5b2e074dd4/NotoSansArabic.ttf");
         assert_eq!(url(sha, "fonts\\..\\..\\NotoSansArabic.ttf"), "fonts/63111b5b2e074dd4/NotoSansArabic.ttf");
         assert!(!url(sha, "x.ttf").starts_with('/'));
+    }
+
+    #[test]
+    fn served_interface_face_uses_the_document_fallback_cache_key() {
+        let sha = "63111b5b2e074dd48cc67692e0a2726d86ee94c1c37fe8598257b7b4e87e869e";
+        let shared = url(sha, "fonts/nanum/NanumGothic.ttf");
+        let served = "fonts/ui/nanum/NanumGothic.ttf".to_owned();
+        let table = format!("ServedFace {{ url: {served:?}, size: 12 }}");
+        assert_eq!(shared_served_urls(&table, &[(served, shared.clone())]), format!("ServedFace {{ url: {shared:?}, size: 12 }}"));
+        assert!(table.contains("fonts/ui/"), "the provider's pre-rewrite URL differs");
     }
 
     #[test]

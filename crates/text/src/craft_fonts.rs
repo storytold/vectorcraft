@@ -56,7 +56,8 @@ pub struct WebFont {
     pub demand: bool,
     /// ISO 15924 scripts the face is for (its craft-fonts manifest row), e.g. `"Hang"`.
     pub scripts: &'static [&'static str],
-    /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`.
+    /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`. The interface
+    /// font table is rebound to this same content-addressed URL for startup and demand faces.
     pub url: &'static str,
     /// Subresource Integrity value, `sha256-<base64>`; the browser rejects other bytes.
     pub integrity: &'static str,
@@ -207,7 +208,7 @@ mod tests {
             assert_eq!(face.map(|f| f.scripts), Some(w.scripts), "{} {}: the manifest's scripts", w.family, w.style);
             let (dir, name) = w.url.strip_prefix("fonts/").and_then(|r| r.split_once('/')).unwrap();
             assert!(dir.len() == 16 && dir.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", w.url);
-            assert!(name.ends_with(".ttf") || name.ends_with(".otf"), "{}", w.url);
+            assert!(w.url.ends_with(".ttf") || w.url.ends_with(".otf"), "{}", w.url);
             assert!(w.integrity.starts_with("sha256-") && w.integrity.len() == "sha256-".len() + 44, "{}", w.integrity);
         }
         // Document fallbacks fetched before opening Hangul text: NanumGothic for Korean, plus Noto
@@ -242,5 +243,22 @@ mod tests {
             "demand faces stay in the interface stack"
         );
         assert!(!faces.iter().any(|(family, _)| family == "Background Only"), "background faces are excluded from the interface stack");
+    }
+
+    /// Document fallback and interface fetching must use one content-addressed browser URL.
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn startup_font_fallback_and_interface_share_the_same_url() {
+        for served in SERVED_FONTS {
+            let web = WEB_FONTS
+                .iter()
+                .find(|web| web.family == served.family && web.style == served.style)
+                .unwrap_or_else(|| panic!("served interface face {} {} is absent from WEB_FONTS", served.family, served.style));
+            assert!(web.startup || web.demand, "{} {} is not a startup or demand face", web.family, web.style);
+            assert_eq!(served.url, web.url, "{} {} uses one URL for both consumers", web.family, web.style);
+        }
+        if let Some(nanum) = WEB_FONTS.iter().find(|web| web.family == "NanumGothic" && web.startup) {
+            assert!(SERVED_FONTS.iter().any(|served| served.family == nanum.family && served.url == nanum.url));
+        }
     }
 }
