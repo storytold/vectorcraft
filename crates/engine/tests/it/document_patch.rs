@@ -974,6 +974,38 @@ fn containers_hold_only_what_they_can() {
 
 /// A Repeater's last object is its boundary: an order can't put a group there, but may reorder the
 /// rest.
+/// What a client sends is kept within the ranges a file's is: type values in range, mask art and
+/// tags with ids of their own, so the document saves and reopens as it is.
+#[test]
+fn sent_objects_are_kept_in_range_as_a_file_is() {
+    let (mut s, layer, [a, ..]) = three_rectangles();
+    let text = id(&s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Hi"})).unwrap());
+    let mut sent = s.active().unwrap().doc.node(NodeId(text)).unwrap().clone();
+    let vectorcraft_doc::NodeKind::Text(t) = &mut sent.kind else { panic!("type") };
+    t.runs[0].style.size = -5.0;
+    // Mask art with the id of rectangle a, and a tag without an id:
+    let art = s.active().unwrap().doc.node(NodeId(a)).unwrap().clone();
+    sent.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    sent.edit_attrs(|attrs| attrs.tags.push(vectorcraft_doc::ObjectTag { id: 0, name: "role".into(), value: "title".into() }));
+    s.execute("document.patch", &json!({"replace": [serde_json::to_value(&sent).unwrap()]})).unwrap();
+
+    let doc = &s.active().unwrap().doc;
+    let kept = doc.node(NodeId(text)).unwrap();
+    let vectorcraft_doc::NodeKind::Text(t) = &kept.kind else { panic!("type") };
+    assert!(t.runs[0].style.size > 0.0, "a size out of range is put back in it");
+    let mask = kept.extras().mask.as_ref().unwrap().art.id.0;
+    let mut ids = vec![];
+    doc.layers.iter().for_each(|l| l.walk(&mut |n| ids.push(n.id.0)));
+    assert!(!ids.contains(&mask), "the mask art gets an id of its own");
+    let tag = kept.extras().attrs.as_ref().unwrap().tags[0].id;
+    assert!(tag != 0 && tag < doc.peek_next_id(), "the tag gets an id of its own");
+    assert_eq!(children(&s, layer).len(), 4);
+
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save(doc, false)).unwrap();
+    let saved = |d: &vectorcraft_doc::Document| serde_json::to_value(d.node(NodeId(text)).unwrap()).unwrap();
+    assert_eq!(saved(&reopened), saved(doc), "it saves and reopens as it is");
+}
+
 #[test]
 fn a_repeater_keeps_a_path_as_its_boundary() {
     let (mut s, [a, b, c], group) = grouped();
