@@ -448,23 +448,27 @@ impl Studio {
             let style = self.features.style.label().replace(' ', "");
             PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
         };
+        let uid = app.session.active().map(|st| st.uid);
         if app.files_host().files().browser_saves() {
-            let bytes = if ext == "png" {
+            let (bytes, warnings) = if ext == "png" {
                 let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
-                image.encode_png().map_err(|e| e.to_string())?
+                (image.encode_png().map_err(|e| e.to_string())?, Vec::new())
             } else if ext == "web" {
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
-                web_package(letters, &self.family, &self.pairs, sample)?
+                (web_package(letters, &self.family, &self.pairs, sample)?, Vec::new())
             } else {
-                export(letters, &self.family, &self.pairs, ext)?
+                vectorcraft_engine::font_export::export_with_warnings(letters, &self.family, &self.pairs, ext)?
             };
             app.ui.font_import_error = None;
             // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
             // The bytes are already built, so the save does not depend on the active drawing.
-            file_asks::save_with_failures(app, request, bytes, Owner::Free, |app, picked| {
-                let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
+            file_asks::save_with_failures(app, request, bytes, Owner::Free, move |app, picked| {
+                let Picked::Failed(error) = picked else {
+                    show_export_warnings(app, uid, warnings);
+                    return Ok(serde_json::Value::Null);
+                };
                 if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
                     app.ui.font_import_error = Some(error.clone());
                 }
@@ -497,7 +501,10 @@ impl Studio {
                 if let Err(error) = &result {
                     show_in_panel(app, "document.exportFont", error);
                 }
-                result
+                let result = result?;
+                let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+                show_export_warnings(app, uid, warnings.iter().filter_map(serde_json::Value::as_str));
+                Ok(result)
             });
         }
         Ok(())
@@ -589,6 +596,26 @@ fn show_in_panel(app: &mut VectorcraftApp, cmd: &str, error: &str) {
     if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
         let prefix = vectorcraft_engine::EngineError::BadParams { cmd: cmd.into(), msg: String::new() }.to_string();
         app.ui.font_import_error = Some(error.strip_prefix(prefix.as_str()).unwrap_or(error).to_owned());
+    }
+}
+
+/// Shows what a saved export left out in the status bar and keeps it for the exporting drawing's
+/// Create Font panel. A save without warnings clears that drawing's earlier export warnings, and
+/// the status bar's export warning while the status bar still shows it.
+fn show_export_warnings<'a>(app: &mut VectorcraftApp, uid: Option<u64>, warnings: impl IntoIterator<Item = &'a str>) {
+    let warnings: Vec<_> = warnings.into_iter().collect();
+    if warnings.is_empty() {
+        let left = app.ui.font_export_status.take();
+        crate::io::clear_notes_left(app, left);
+    } else {
+        app.status_with_command_warnings(&warnings);
+        app.ui.font_export_status = Some((app.ui.status.clone(), app.ui.status_sets));
+    }
+    let Some(uid) = uid else { return };
+    if warnings.is_empty() {
+        app.ui.font_export_warnings.remove(&uid);
+    } else {
+        app.ui.font_export_warnings.insert(uid, warnings.into_iter().map(str::to_owned).collect());
     }
 }
 
@@ -966,6 +993,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
+    if !app.ui.font_export_warnings.is_empty() {
+        app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
+    }
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
         return;
     }
@@ -1156,6 +1186,42 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let sample_label = ui.label(tr("Sample"));
             changed |= ui.add(egui::TextEdit::multiline(&mut s.sample).desired_rows(2)).labelled_by(sample_label.id).changed();
             changed |= ui.add(egui::Slider::new(s.baseline.get_or_insert(800), 0..=1000).text(tr("Baseline from top (1,000 units)"))).changed();
+            ui.collapsing(tr("Font metrics"), |ui| {
+                let baseline = s.baseline.unwrap_or(800) as i16;
+                let metrics = &mut s.features.font_metrics;
+                for (caption, field, initial, range) in [
+                    ("Ascender", &mut metrics.ascent, baseline, 0..=16000),
+                    ("Descender", &mut metrics.descent, baseline - 1000, -16000..=0),
+                    ("Cap height", &mut metrics.cap_height, 700, 1..=16000),
+                    ("X-height", &mut metrics.x_height, 500, 1..=16000),
+                ] {
+                    ui.horizontal(|ui| {
+                        let mut enabled = field.is_some();
+                        let toggle = ui.checkbox(&mut enabled, tr(caption));
+                        if toggle.changed() {
+                            *field = enabled.then_some(initial.clamp(*range.start(), *range.end()));
+                            changed = true;
+                        }
+                        if let Some(value) = field {
+                            changed |= ui.add(egui::DragValue::new(value).range(range)).labelled_by(toggle.id).changed();
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr("Line gap"));
+                    changed |= ui.add(egui::DragValue::new(&mut metrics.line_gap).range(0..=16000)).labelled_by(label.id).changed();
+                });
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr("Space advance"));
+                    changed |= ui.add(egui::DragValue::new(&mut metrics.space_advance).range(0..=16000)).labelled_by(label.id).changed();
+                });
+                let line_height = i32::from(metrics.ascent.unwrap_or(baseline)) - i32::from(metrics.descent.unwrap_or(baseline - 1000))
+                    + i32::from(metrics.line_gap);
+                Notice::new(Tone::Neutral, format!("{} {line_height}", tr("Line height in font units")))
+                    .layout(NoticeLayout::Inline)
+                    .announce(Politeness::Polite)
+                    .show(ui);
+            });
             ui.collapsing(tr("Family style"), |ui| {
                 let entries = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic].map(|style| Entry::new(style, tr(style.label())));
                 let style = Select::new(tr("Style"), Bind::given(s.features.style), &entries)
@@ -1474,6 +1540,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         });
         if !s.error.is_empty() {
             show_error(ui, lang, &s.error);
+        }
+        if let Some(warnings) = uid.and_then(|uid| app.ui.font_export_warnings.get(&uid)) {
+            let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
+            Notice::new(Tone::Warn, warnings.join(" ")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         }
     });
     if add.is_some() || jump.is_some() {
@@ -1870,6 +1940,63 @@ mod tests {
         studio.spacing = None;
         assert!(studio.build(&mut app, "csv").is_err());
         assert_eq!(picker.requests().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_ufoz_shows_an_omitted_metric_in_the_open_panel() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        // The curve's control point rises past 65,535 font units above the baseline; the foot keeps
+        // the outline's center on the artboard and its descent within range.
+        let mut tall = craft_geom::BezPath::new();
+        tall.move_to((20., 220.));
+        tall.quad_to((125., -29_780.), (230., 220.));
+        tall.close_path();
+        tall.extend(Rect::new(20., 14_920., 230., 15_220.).to_path(0.1));
+        let tall_id = doc.alloc_id();
+        let node = Node::path(tall_id, craft_geom::PathData::from_bezpath(&tall), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        app.ui.status_bar = false;
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let mut studio = Studio { family: "Tall".into(), sample: "A".into(), ..Default::default() };
+        studio.build(&mut app, "ufoz")?;
+        assert!(app.ui.font_import_error.is_none(), "the panel waits for the save");
+        picker.answer_saved("Tall-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert!(picker.file("Tall-Regular.ufoz").is_some());
+        let uid = app.session.active().map(|st| st.uid).ok_or("Missing document")?;
+        assert_eq!(
+            app.ui.font_export_warnings.get(&uid).map(Vec::as_slice),
+            Some(&["UFOZ omits Windows ascent above 65,535 font units.".to_owned()][..]),
+            "the warning belongs to the exporting drawing"
+        );
+        assert!(app.ui.font_import_error.is_none(), "an export warning is not an import error");
+        assert_eq!(app.ui.status, "UFOZ omits Windows ascent above 65,535 font units.", "the status bar shows the warning");
+
+        // A later save that omits nothing clears the warning.
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.remove(tall_id).map_err(|e| e.to_string())?;
+        let short = Rect::new(20., 20., 230., 220.).to_path(0.1);
+        let node = Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(&short), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        studio.build(&mut app, "ufoz")?;
+        picker.answer_saved("Short-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert!(picker.file("Short-Regular.ufoz").is_some());
+        assert!(!app.ui.font_export_warnings.contains_key(&uid), "a clean save clears the earlier warning");
+        assert_eq!(app.ui.status, "", "a clean save clears the status bar's export warning");
+
+        // A clean save leaves a newer status message alone.
+        app.ui.font_export_status = Some(("UFOZ omits Windows ascent above 65,535 font units.".into(), app.ui.status_sets));
+        app.status("Newer message");
+        studio.build(&mut app, "ufoz")?;
+        picker.answer_saved("Short-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, "Newer message", "a newer status message stays");
         Ok(())
     }
 

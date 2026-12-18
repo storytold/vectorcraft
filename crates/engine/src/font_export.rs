@@ -1459,6 +1459,8 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     crate::font_formats::export(letters, family, pairs, format)
 }
 
+pub use crate::font_formats::export_with_warnings;
+
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     output(session, p, "document.exportFont", false)
 }
@@ -1538,6 +1540,10 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             glyph_artboards(&st.doc, text("sequence")?.unwrap_or("")).map_err(|e| bad(cmd, e))?.into_iter().map(|(ch, _)| ch).collect();
         features.glyph_metrics.retain(|ch, _| mapped.contains(ch));
     }
+    if suggest {
+        // Suggestions check the font metrics as Save Settings and export check them.
+        features.font_metrics.validate(baseline as i16).map_err(|e| bad(cmd, e))?;
+    }
     let requested = if suggest { Some(text("sample")?.unwrap_or("")) } else { None };
     let use_for = requested.map_or(OutlineUse::Output(format), OutlineUse::Kerning);
     let mut letters = collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, use_for, &features)
@@ -1564,13 +1570,15 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
         let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
-        let unmapped: String = sample.chars().take(80).filter(|ch| !matches!(ch, ' ' | '\n' | '\r') && !letters.contains_key(ch)).collect();
+        // Exported fonts give the nonbreaking space the space glyph, so neither counts as unmapped.
+        let unmapped: String =
+            sample.chars().take(80).filter(|ch| !matches!(ch, ' ' | '\u{a0}' | '\n' | '\r') && !letters.contains_key(ch)).collect();
         let count = crate::font_design::parse_pairs(&pairs).map_err(|e| bad(cmd, e))?.len();
         return Ok(json!({"pairs":pairs, "unmapped":unmapped, "atCapacity":count == crate::font_design::MAX_PAIRS}));
     }
     let family = text("family")?.ok_or_else(|| bad(cmd, "Specify a font family."))?;
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
-    let bytes = if matches!(format, "png" | "csv" | "web") {
+    let (bytes, warnings) = if matches!(format, "png" | "csv" | "web") {
         let default: String = letters.keys().take(80).collect();
         let requested_sample = text("sample")?;
         let sample = if format == "csv" && p.get("sample").is_some() {
@@ -1585,18 +1593,23 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len(),"files":names}));
         }
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
-        if format == "csv" {
+        let bytes = if format == "csv" {
             spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
         } else {
             proof_sample(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?
-        }
+        };
+        (bytes, Vec::new())
     } else {
         if p.get("sample").is_some() {
             return Err(bad(cmd, "Only PNG proofs, CSV proofs and web font packages accept sample text."));
         }
-        export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
+        export_with_warnings(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
-    fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))
+    let mut result = json!({"format":format,"glyphs":letters.len()});
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    fileio::write_or_return(path, &bytes, result)
 }
 
 /// The saved family name and style of a drawing, or `None` when it has no saved font settings.
@@ -3149,6 +3162,53 @@ mod tests {
             let bounds = face.glyph_bounding_box(glyph).ok_or_else(|| bad(command, "Missing A outline."))?;
             assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(glyph)), (30, 450, Some(600)), "auto spacing {auto_space}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_font_metrics_reach_the_export_and_report_omitted_ufo_extents() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        let low = Rect::new(0., 0., 200., 100.).to_path(0.1);
+        session.add_document(metric_artboards([('A', block.clone()), ('H', block), ('x', low)])?, None);
+        let metrics = json!({"ascent":950,"descent":-250,"lineGap":90,"spaceAdvance":420});
+        assert!(
+            session.execute("document.suggestKerning", &json!({"features":{"fontMetrics":{"ascent":-1}}})).is_err(),
+            "suggestions reject the metrics that saving rejects"
+        );
+        assert!(
+            session.execute("document.setFontSettings", &json!({"family":"Saved","features":{"fontMetrics":{"ascent":-1}}})).is_err(),
+            "an ascent below zero is rejected"
+        );
+        assert!(
+            session.execute("document.setFontSettings", &json!({"family":"Saved","features":{"fontMetrics":{"spaceAdvance":"wide"}}})).is_err(),
+            "a space advance that is not a number is rejected"
+        );
+        session.execute("document.setFontSettings", &json!({"family":"Saved","features":{"fontMetrics":metrics}}))?;
+        let result = session.execute(command, &json!({"format":"ttf"}))?;
+        assert!(result.get("warnings").is_none());
+        let bytes =
+            result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        assert_eq!((face.ascender(), face.descender(), face.line_gap()), (950, -250, 90));
+        assert_eq!(face.glyph_index(' ').and_then(|id| face.glyph_hor_advance(id)), Some(420));
+        let top = |ch: char| face.glyph_index(ch).and_then(|id| face.glyph_bounding_box(id)).map(|b| b.y_max);
+        assert!(top('x') < top('H'), "the x glyph is shorter than the H glyph");
+        assert_eq!((face.capital_height(), face.x_height()), (top('H'), top('x')), "unset heights take the H and x glyph tops");
+        let suggested = session.execute("document.suggestKerning", &json!({"sample":"A\u{a0}A B"}))?;
+        assert_eq!(suggested["unmapped"], "B", "both spaces export with the space glyph");
+
+        let mut tall = BezPath::new();
+        tall.move_to((0., 0.));
+        tall.quad_to((250., 110_000.), (500., 0.));
+        tall.close_path();
+        // A matching foot keeps the outline's center on the artboard while only the ascent overflows.
+        tall.extend(Rect::new(0., -55_000., 500., -54_000.).to_path(0.1));
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', tall)])?, None);
+        let result = session.execute(command, &json!({"format":"ufoz","family":"Tall"}))?;
+        assert_eq!(result["warnings"], json!(["UFOZ omits Windows ascent above 65,535 font units."]));
         Ok(())
     }
 
