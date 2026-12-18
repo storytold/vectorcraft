@@ -181,6 +181,13 @@ pub fn mask_centerlines_watched(
     Ok(result)
 }
 
+/// Exact squared distances (in pixels²) from each pixel of a `w` × `h` grid to the nearest `seeds`
+/// pixel, a very large value everywhere when there is none. `None` for a grid under 3 × 3 or over
+/// [`crate::MAX_PIXELS`].
+pub fn squared_distances(seeds: &[bool], w: usize, h: usize) -> Option<Vec<f32>> {
+    distance::to_seeds(seeds, w, h)
+}
+
 /// The skeleton component of each branch, as an index per branch: branches that share a node
 /// are in one component, and a branch with no nodes is a component of its own.
 fn branch_components(graph: &graph::Graph) -> Option<Vec<usize>> {
