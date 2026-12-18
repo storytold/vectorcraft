@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::LAYER_COLORS;
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use crate::{CanvasCache, VectorcraftApp};
 
@@ -124,7 +125,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 }
 
 /// What a navigator picture slot shows: document `uid`, the artboards only, dashed lines drawn as
-/// solid lines. The document's revision and the region are the picture's version
+/// solid lines. The document's revision, the region, and stroke trimming are the picture's version
 /// ([`NavThumbs::revision`]), so a new revision replaces the picture of the same slot and the old
 /// one stays as its stand-in until the new one lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -149,12 +150,14 @@ struct NavThumbs {
     doc: Arc<vectorcraft_doc::Document>,
     revision: u64,
     region: DRect,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
 }
 
 impl NavThumbs {
     /// The source of `doc` at `revision`, over `region` (document units).
     fn new(doc: &Arc<vectorcraft_doc::Document>, revision: u64, region: DRect) -> Self {
-        Self { doc: doc.clone(), revision, region }
+        Self { doc: doc.clone(), revision, region, trim: trim_key() }
     }
 }
 
@@ -163,17 +166,19 @@ impl ThumbSource<NavKey> for NavThumbs {
         let mut hasher = DefaultHasher::new();
         self.revision.hash(&mut hasher);
         [self.region.x0, self.region.y0, self.region.x1, self.region.y1].map(f64::to_bits).hash(&mut hasher);
+        self.trim.hash(&mut hasher);
         Revision::new(hasher.finish())
     }
 
     fn render(&self, key: &NavKey, request: &ThumbRequest) -> ThumbRender {
         let (doc, region, key) = (self.doc.clone(), self.region, *key);
+        let trim = self.trim & 1 != 0;
         // The longest side of the region gets `side` pixels.
         let scale = f64::from(request.side) / region.width().max(region.height()).max(f64::EPSILON);
         ThumbRender::Later(Box::new(move |_cancel| {
             let options = image_options(key);
             let renderer = if key.solid_dashes { &SOLID_RENDERER } else { &NAV_RENDERER };
-            let image = renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options));
+            let image = with_trim_inner_lobes(trim, || renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options)));
             Ok(LoadedPicture::Image(crate::canvas::color_image_owned(image)))
         }))
     }

@@ -11,6 +11,7 @@
 
 mod bounding;
 mod bridge;
+mod centerline;
 mod corners;
 #[cfg(test)]
 mod effect_tests;
@@ -23,12 +24,14 @@ mod tangents;
 mod tests;
 mod trim;
 
+pub use corners::selection_has_corner_target;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use craft_geom::{PathData, Point, SubPath};
+use craft_pathops::addons::{self as po, pathtools as pt};
 use serde_json::{Value, json};
-use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind};
-use vectorcraft_pathops::addons::{self as po, pathtools as pt};
+use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind, Selection};
 
 use super::super::draw2::{replace_with_pieces, usize_opt};
 use super::super::pathops::Beside;
@@ -43,6 +46,12 @@ const ERASE_TOLERANCE: f64 = 10.0;
 const MAX_STROKE_POINTS: usize = 100_000;
 /// Most anchors one command edits at once.
 const MAX_ANCHORS: usize = 2_000_000;
+/// The tests after which an Anchor Eraser Brush stroke is refused, counted after each anchor: one
+/// per anchor, and one per brush segment that [`Brush`] lists near an anchor and that is tried
+/// against it.
+const MAX_BRUSH_TESTS: usize = 100_000_000;
+/// Tests the Anchor Eraser Brush makes before it checks for a cancel again, at the next anchor.
+const CANCEL_EVERY: usize = 65_536;
 /// The narrowest a brush gets at the lightest pen pressure (pt).
 const MIN_RADIUS: f64 = 0.05;
 /// The widest brush (pt).
@@ -61,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Anchor Eraser Brush",
             [],
             None,
-            "{points: [[x, y] | [x, y, pressure 0..1]…] (the brush's path, at most 100000 points), diameter?: pt 0.1..2500 (20; a point's pressure scales it), tolerance?: 1..100 (10; the outline may move up to tolerance × 0.02 pt), ignoreTolerance?: bool (false: every anchor under the brush that can go goes, its neighbours refitted), plain?: bool (false: true deletes them without refitting the handles beside them), ids?: [id…] (default: the selection)} remove the anchors of the paths under the objects that the brush passes over and that can go while the outline stays within the tolerance, as one undo step; open ends stay → {ids, removed}",
+            "{points: [[x, y] | [x, y, pressure 0..1]…] (the brush's path, at most 100000 points), diameter?: pt 0.1..2500 (20; a point's pressure scales it), tolerance?: 1..100 (10; the outline may move up to tolerance × 0.02 pt), ignoreTolerance?: bool (false: every anchor under the brush that can go goes, its neighbors refitted), plain?: bool (false: true deletes them without refitting the handles beside them), ids?: [id…] (default: the selection)} remove the anchors of the paths under the objects that the brush passes over and that can go while the outline stays within the tolerance, as one undo step; open ends stay; a stroke is refused once it has made more than 100000000 tests (one per anchor, and one per brush segment near an anchor tried against it) → {ids, removed}",
             has_selection,
             erase
         ),
@@ -192,16 +201,45 @@ pub fn specs() -> Vec<CommandSpec> {
     v.extend(tangents::specs());
     v.extend(bounding::specs());
     v.extend(inscribed::specs());
+    v.extend(centerline::specs());
     v
 }
 
-/// The editable paths (not guides) under `roots`, compound path members included.
+/// The key anchor, when it is on path `id`.
+fn key_on(sel: &Selection, id: NodeId) -> Option<AnchorRef> {
+    sel.key_anchor.filter(|(key, _)| *key == id).map(|(_, r)| r)
+}
+
+/// Where anchor `(si, ai)` of `path` comes among `pieces`, the paths that take its place: the index
+/// of the piece, and the anchor of that piece. `from` gives, for each subpath of the pieces in
+/// turn, the subpath of `path` it was cut from. An anchor of a cut subpath is found by its point,
+/// among the ones there in the same order; `None` when the pieces have more anchors there, or
+/// fewer, or when a closed subpath, which a cut may start elsewhere, has more than one there.
+fn anchor_in_pieces(path: &PathData, (si, ai): AnchorRef, pieces: &[PathData], from: &[usize]) -> Option<(usize, AnchorRef)> {
+    let sp = path.subpaths.get(si)?;
+    let subpaths = pieces.iter().enumerate().flat_map(|(n, piece)| piece.subpaths.iter().enumerate().map(move |(i, q)| (n, i, q)));
+    let cut: Vec<_> = subpaths.zip(from).filter(|(_, from)| **from == si).map(|(q, _)| q).collect();
+    if let [(n, i, q)] = cut.as_slice()
+        && *q == sp
+    {
+        return Some((*n, (*i, ai)));
+    }
+    let p = sp.anchors.get(ai)?.p;
+    let at = |sp: &SubPath| -> Vec<usize> { (0..sp.anchors.len()).filter(|&k| sp.anchors.get(k).is_some_and(|a| a.p.distance(p) <= 1e-6)).collect() };
+    let was = at(sp);
+    let now: Vec<_> = cut.iter().flat_map(|(n, i, q)| at(q).into_iter().map(|k| (*n, (*i, k)))).collect();
+    let in_order = !sp.closed || was.len() == 1;
+    if in_order && was.len() == now.len() { was.iter().position(|k| *k == ai).and_then(|nth| now.get(nth).copied()) } else { None }
+}
+
+/// The distinct editable paths (not guides) under `roots`, in traversal order, compound path members included.
 fn paths_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     let editable = d.editable();
+    let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
     for n in roots.iter().filter_map(|id| d.node(*id)) {
         n.walk(&mut |c| {
-            if matches!(c.kind, NodeKind::Path { guide: false, .. }) && editable(c.id) {
+            if matches!(c.kind, NodeKind::Path { guide: false, .. }) && editable(c.id) && seen.insert(c.id) {
                 out.push(c.id);
             }
         });
@@ -244,23 +282,112 @@ fn stroke(p: &Value, radius: f64, cmd: &str) -> Result<Vec<(Point, f64)>> {
         .collect()
 }
 
-/// Does the brush, sweeping through `pts`, cover `q`?
-fn under_brush(pts: &[(Point, f64)], q: Point) -> bool {
-    let hit = |(a, ra): (Point, f64), (b, rb): (Point, f64)| {
-        let ab = b - a;
-        let len2 = ab.hypot2();
-        let t = if len2 > 0.0 { ((q - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        q.distance(a + ab * t) <= ra + (rb - ra) * t
-    };
-    match pts {
-        [only] => hit(*only, *only),
-        _ => pts.windows(2).any(|w| matches!(w, [a, b] if hit(*a, *b))),
+/// Is `q` within the brush's radius of the nearest point to it on the segment from `(a, ra)` to
+/// `(b, rb)` (point, radius), the radius there taken in proportion between `ra` and `rb`?
+fn segment_covers((a, ra): (Point, f64), (b, rb): (Point, f64), q: Point) -> bool {
+    let ab = b - a;
+    let len2 = ab.hypot2();
+    let t = if len2 > 0.0 { ((q - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    q.distance(a + ab * t) <= ra + (rb - ra) * t
+}
+
+/// The brush's sweep through its points, indexed so that an anchor is tested only against the
+/// segments near it: each segment (a lone point is one of no length) is listed in the cells of a
+/// uniform grid that its box, grown by its wider radius, overlaps. An anchor outside every such
+/// box is not under the brush.
+struct Brush {
+    segments: Vec<((Point, f64), (Point, f64))>,
+    /// The box `[x0, y0, x1, y1]` holding every point the brush covers.
+    bounds: [f64; 4],
+    /// The side of a cell, and the cells across and down.
+    cell: f64,
+    cols: usize,
+    rows: usize,
+    /// The segments listed in each cell, row by row.
+    cells: Vec<Vec<u32>>,
+}
+
+/// The cell, of `n` from `origin` each `cell` wide, that `v` falls in: the first or last when it
+/// is outside them.
+fn cell_index(v: f64, origin: f64, cell: f64, n: usize) -> usize {
+    (((v - origin) / cell).floor().max(0.0) as usize).min(n.saturating_sub(1))
+}
+
+impl Brush {
+    /// Most cells across the grid's longer side.
+    const MAX_SIDE: usize = 512;
+
+    fn new(pts: &[(Point, f64)]) -> Self {
+        let segments: Vec<_> = match pts {
+            [only] => vec![(*only, *only)],
+            _ => pts.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None }).collect(),
+        };
+        let boxes: Vec<[f64; 4]> = segments.iter().map(|&s| Self::reach(s)).collect();
+        let bounds = boxes.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[a, b, c, d], r| {
+            [a.min(r[0]), b.min(r[1]), c.max(r[2]), d.max(r[3])]
+        });
+        let [x0, y0, x1, y1] = bounds;
+        let extent = (x1 - x0).max(y1 - y0);
+        let mut side =
+            if extent.is_finite() && extent > 0.0 { (segments.len() as f64).sqrt().ceil().clamp(1.0, Self::MAX_SIDE as f64) as usize } else { 1 };
+        // Coarser cells until the segments' listings stay in proportion to their number.
+        let (cell, cols, rows) = loop {
+            let cell = extent / side as f64;
+            let span = |lo: f64, hi: f64, n: usize| cell_index(hi, lo, cell, n) + 1;
+            let (cols, rows) = if side > 1 { (span(x0, x1, side), span(y0, y1, side)) } else { (1, 1) };
+            let listed = boxes.iter().fold(0usize, |sum, r| {
+                let across = cell_index(r[2], x0, cell, cols) - cell_index(r[0], x0, cell, cols) + 1;
+                let down = cell_index(r[3], y0, cell, rows) - cell_index(r[1], y0, cell, rows) + 1;
+                sum.saturating_add(across * down)
+            });
+            if side == 1 || listed <= 16 * segments.len() + cols * rows {
+                break (cell, cols, rows);
+            }
+            side /= 2;
+        };
+        let mut cells = vec![vec![]; cols * rows];
+        for (i, r) in boxes.iter().enumerate() {
+            for row in cell_index(r[1], y0, cell, rows)..=cell_index(r[3], y0, cell, rows) {
+                for col in cell_index(r[0], x0, cell, cols)..=cell_index(r[2], x0, cell, cols) {
+                    if let Some(listing) = cells.get_mut(row * cols + col) {
+                        listing.push(i as u32);
+                    }
+                }
+            }
+        }
+        Brush { segments, bounds, cell, cols, rows, cells }
+    }
+
+    /// The box `[x0, y0, x1, y1]` holding every point the segment covers, with room for rounding.
+    fn reach(((a, ra), (b, rb)): ((Point, f64), (Point, f64))) -> [f64; 4] {
+        let r = ra.max(rb);
+        let grow = r + 1e-6 * (1.0 + r + a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs()));
+        [a.x.min(b.x) - grow, a.y.min(b.y) - grow, a.x.max(b.x) + grow, a.y.max(b.y) + grow]
+    }
+
+    /// The segments that may cover `q`: none when it is outside the brush's bounds.
+    fn near(&self, q: Point) -> &[u32] {
+        let [x0, y0, x1, y1] = self.bounds;
+        if !(x0..=x1).contains(&q.x) || !(y0..=y1).contains(&q.y) {
+            return &[];
+        }
+        let at = cell_index(q.y, y0, self.cell, self.rows) * self.cols + cell_index(q.x, x0, self.cell, self.cols);
+        self.cells.get(at).map_or(&[], Vec::as_slice)
+    }
+
+    /// Does the brush cover `q`? Adds the number of segments it tested to `tests`.
+    fn covers(&self, q: Point, tests: &mut usize) -> bool {
+        self.near(q).iter().any(|&i| {
+            *tests = tests.saturating_add(1);
+            self.segments.get(i as usize).is_some_and(|&(a, b)| segment_covers(a, b, q))
+        })
     }
 }
 
 /// The anchors of `sp` that go when the brush passes over those marked, removed without refitting
 /// the handles beside them: open ends stay, and the subpath keeps two anchors (three closed).
-fn delete_marked(sp: &SubPath, marked: &[bool]) -> SubPath {
+/// Returns the subpath and the original index of each surviving anchor.
+fn delete_marked(sp: &SubPath, marked: &[bool]) -> (SubPath, Vec<usize>) {
     let n = sp.anchors.len();
     let min = if sp.closed { 3 } else { 2 };
     let mut left = n.saturating_sub(min);
@@ -275,7 +402,8 @@ fn delete_marked(sp: &SubPath, marked: &[bool]) -> SubPath {
         .collect();
     let mut it = keep.iter();
     out.anchors.retain(|_| it.next().copied().unwrap_or(true));
-    out
+    let origin = keep.iter().enumerate().filter_map(|(i, &keep)| keep.then_some(i)).collect();
+    (out, origin)
 }
 
 fn erase(s: &mut Session, p: &Value) -> Result<Value> {
@@ -296,41 +424,64 @@ fn erase(s: &mut Session, p: &Value) -> Result<Value> {
     let paths: Vec<(NodeId, &PathData)> = ids.iter().filter_map(|id| Some((*id, d.node(*id)?.path_data()?))).collect();
     check_size(paths.iter().map(|(_, p)| *p), C)?;
     let tol = if ignore { f64::INFINITY } else { tolerance * po::PT_PER_TOLERANCE };
+    vectorcraft_doc::cancel::check()?;
+    let brush = Brush::new(&pts);
+    let (mut tests, mut next_check) = (0usize, CANCEL_EVERY);
     let mut removed = 0;
     let mut changed = vec![];
     for (id, path) in paths {
-        let subs: Vec<SubPath> = path
-            .subpaths
-            .iter()
-            .map(|sp| {
-                let marked: Vec<bool> = sp.anchors.iter().map(|a| !pts.is_empty() && under_brush(&pts, a.p)).collect();
-                match marked.contains(&true) {
-                    false => sp.clone(),
-                    true if plain => delete_marked(sp, &marked),
-                    true => po::simplify_anchors_keep_shape(sp, tol, &marked),
+        let mut key = s.doc()?.selection.key_anchor.filter(|(k, _)| *k == id).map(|(_, r)| r);
+        let mut subs = Vec::with_capacity(path.subpaths.len());
+        for (si, sp) in path.subpaths.iter().enumerate() {
+            vectorcraft_doc::cancel::check()?;
+            let mut marked = Vec::with_capacity(sp.anchors.len());
+            for a in &sp.anchors {
+                // Each anchor counts as one test too, so anchors far from the brush reach a check.
+                tests = tests.saturating_add(1);
+                if tests >= next_check {
+                    vectorcraft_doc::cancel::check()?;
+                    next_check = tests.saturating_add(CANCEL_EVERY);
                 }
-            })
-            .collect();
+                marked.push(brush.covers(a.p, &mut tests));
+                if tests > MAX_BRUSH_TESTS {
+                    return Err(bad(C, "the stroke passes over too many anchors to erase at once; use a shorter stroke or fewer paths"));
+                }
+            }
+            if !marked.contains(&true) {
+                subs.push(sp.clone());
+                continue;
+            }
+            let (out, origin) =
+                if plain { delete_marked(sp, &marked) } else { po::keep_shape::simplify_anchors_keep_shape_with_origin(sp, tol, &marked) };
+            if let Some((sub, ai)) = key
+                && sub == si
+            {
+                key = origin.iter().position(|&old| old == ai).map(|i| (si, i));
+            }
+            subs.push(out);
+        }
         let np = PathData::new(subs);
         if np != *path {
             removed += path.anchor_count().saturating_sub(np.anchor_count());
-            changed.push((id, np));
+            changed.push((id, np, key));
         }
     }
+    vectorcraft_doc::cancel::check()?;
     edit_whole(s, "Anchor Eraser Brush", changed)?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "removed": removed }))
 }
 
 /// Replace paths with the new data given, as one step (none when there is nothing to change); each
-/// is selected whole, as its anchors' indexes changed.
-fn edit_whole(s: &mut Session, label: &str, changed: Vec<(NodeId, PathData)>) -> Result<()> {
+/// is selected whole, with its key anchor at the given index, or cleared when no index is given.
+fn edit_whole(s: &mut Session, label: &str, changed: Vec<(NodeId, PathData, Option<AnchorRef>)>) -> Result<()> {
     if changed.is_empty() {
         return Ok(());
     }
     s.edit(label, |d, sel| {
-        for (id, np) in changed {
+        for (id, np, key) in changed {
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
+            sel.renumber_key_anchor(id, |_| key);
             set_path(d, id, np);
         }
         Ok(())
@@ -354,12 +505,21 @@ fn named_subpath(s: &Session, p: &Value, cmd: &str) -> Result<(NodeId, usize, Su
 
 /// Put `new` in place of the subpath `old` (from [`named_subpath`]) as one step labelled `label`
 /// (none when it is the same), with what Keep Shared Points Together moves too; the path's direct
-/// selection goes.
-fn set_subpath(s: &mut Session, label: &str, (id, si, old): (NodeId, usize, SubPath), new: SubPath) -> Result<()> {
+/// selection goes, and `key` maps its key anchor's old index to its new index, or clears it with
+/// `None`. Keys on other subpaths keep their indices.
+fn set_subpath(
+    s: &mut Session,
+    label: &str,
+    (id, si, old): (NodeId, usize, SubPath),
+    new: SubPath,
+    key: impl FnOnce(usize) -> Option<usize>,
+) -> Result<()> {
     if new == old {
         return Ok(());
     }
-    let mut np = s.doc()?.doc.node(id).and_then(|n| n.path_data()).cloned().ok_or(EngineError::NoNode(id))?;
+    let st = s.doc()?;
+    let path = st.doc.node(id).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(id))?;
+    let mut np = path.clone();
     if let Some(slot) = np.subpaths.get_mut(si) {
         *slot = new;
     }
@@ -367,6 +527,7 @@ fn set_subpath(s: &mut Session, label: &str, (id, si, old): (NodeId, usize, SubP
     s.edit(label, |d, sel| {
         sel.anchors.remove(&id);
         sel.segments.remove(&id);
+        sel.renumber_key_anchor(id, |(sub, ai)| if sub == si { key(ai).map(|ai| (si, ai)) } else { Some((sub, ai)) });
         set_path(d, id, np);
         shared_edge::move_shared(d, shared);
         Ok(())
@@ -400,7 +561,25 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`length` must be a number of at most 1000000 pt either way"));
     }
     let new = pt::extend_open(&sp, at_start, length, mode).ok_or_else(|| bad(C, "the path is too short to shorten that much"))?;
-    set_subpath(s, "Extend Path", (id, si, sp), new)?;
+    let (before, after) = (sp.anchors.len(), new.anchors.len());
+    // Shortening removes the anchors beyond the cut, including the cut end unless it lands on
+    // an original anchor. A positive extension keeps every anchor, even when its end moves.
+    let point = |sp: &SubPath, i: Option<usize>| i.and_then(|i| sp.anchors.get(i)).map(|a| a.p);
+    let cut_end_stays = length < 0.0
+        && if at_start {
+            point(&sp, before.checked_sub(after)).is_some_and(|p| Some(p) == point(&new, Some(0)))
+        } else {
+            point(&sp, after.checked_sub(1)).is_some_and(|p| Some(p) == point(&new, after.checked_sub(1)))
+        };
+    set_subpath(s, "Extend Path", (id, si, sp), new, |ai| {
+        if length >= 0.0 {
+            Some(ai + if at_start { after.saturating_sub(before) } else { 0 })
+        } else if at_start {
+            ai.checked_sub(before.saturating_sub(after)).filter(|&i| i != 0 || cut_end_stays)
+        } else {
+            (ai < after && (ai + 1 < after || cut_end_stays)).then_some(ai)
+        }
+    })?;
     Ok(json!({ "id": id.0, "length": length }))
 }
 
@@ -416,7 +595,7 @@ fn slide_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (new, strayed) =
         pt::slide_anchor(&sp, anchor, t).ok_or_else(|| bad(C, "that anchor can't slide: an end of an open path has nowhere to go"))?;
-    set_subpath(s, "Slide Anchor Along Path", (id, si, sp), new)?;
+    set_subpath(s, "Slide Anchor Along Path", (id, si, sp), new, Some)?;
     Ok(json!({ "id": id.0, "strayed": strayed }))
 }
 
@@ -459,7 +638,9 @@ fn picked_anchors(s: &Session, whole: bool) -> Result<Picked> {
     let roots = super::super::edit::selected_roots(s)?;
     let mut out = vec![];
     for id in paths_under(d, &roots) {
-        let Some(path) = d.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = d.node(id).and_then(|n| n.path_data()) else {
+            continue;
+        };
         let refs: Vec<AnchorRef> = match sel.anchors.get(&id).filter(|a| !a.is_empty()) {
             Some(set) => set.iter().copied().collect(),
             None if whole => path.anchors().map(|(si, ai, _)| (si, ai)).collect(),
@@ -488,10 +669,14 @@ fn edit_anchors(s: &mut Session, label: &str, cmd: &str, f: impl Fn(&mut SubPath
     let mut count = 0;
     let mut changed = vec![];
     for (id, by_sub) in &picked {
-        let Some(mut np) = d.node(*id).and_then(|n| n.path_data()).cloned() else { continue };
+        let Some(mut np) = d.node(*id).and_then(|n| n.path_data()).cloned() else {
+            continue;
+        };
         let before = count;
         for (si, anchors) in by_sub {
-            let Some(sp) = np.subpaths.get_mut(*si) else { continue };
+            let Some(sp) = np.subpaths.get_mut(*si) else {
+                continue;
+            };
             count += anchors.iter().filter(|&&i| f(sp, i)).count();
         }
         if count > before {
@@ -565,7 +750,9 @@ fn set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "give x, y, or a handle's length or angle"));
     }
     let n = edit_anchors(s, "Set Anchor", C, |sp, i| {
-        let Some(a) = sp.anchors.get_mut(i) else { return false };
+        let Some(a) = sp.anchors.get_mut(i) else {
+            return false;
+        };
         let before = *a;
         let to = Point::new(x.unwrap_or(a.p.x), y.unwrap_or(a.p.y));
         a.translate(to - a.p);
@@ -599,19 +786,33 @@ fn remove_keep_shape(s: &mut Session, _: &Value) -> Result<Value> {
     let mut removed = 0;
     let mut changed = vec![];
     for (id, by_sub) in &picked {
-        let Some(mut np) = d.node(*id).and_then(|n| n.path_data()).cloned() else { continue };
+        let Some(mut np) = d.node(*id).and_then(|n| n.path_data()).cloned() else {
+            continue;
+        };
+        let mut key = s.doc()?.selection.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
         for (si, anchors) in by_sub {
-            let Some(sp) = np.subpaths.get_mut(*si) else { continue };
+            let Some(sp) = np.subpaths.get_mut(*si) else {
+                continue;
+            };
             // From the last back, so the indexes left stay right.
             for &i in anchors.iter().rev() {
                 if let Some((out, _)) = po::remove_anchor_keep_shape(sp, i) {
+                    key = key.and_then(|(sub, ai)| {
+                        if sub != *si {
+                            Some((sub, ai))
+                        } else if ai == i {
+                            None
+                        } else {
+                            Some((sub, ai - usize::from(ai > i)))
+                        }
+                    });
                     *sp = out;
                     removed += 1;
                 }
             }
         }
         if np != *d.node(*id).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(*id))? {
-            changed.push((*id, np));
+            changed.push((*id, np, key));
         }
     }
     edit_whole(s, "Remove Points, Keep Shape", changed)?;
@@ -641,17 +842,33 @@ fn add_points(s: &mut Session, p: &Value) -> Result<Value> {
     let mut added = 0;
     let mut changed = vec![];
     for (id, by_sub) in &picked {
-        let Some(path) = d.node(*id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = d.node(*id).and_then(|n| n.path_data()) else {
+            continue;
+        };
         let mut np = path.clone();
+        let mut key = st.selection.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
         for (si, sp) in np.subpaths.iter_mut().enumerate() {
-            let Some(anchors) = by_sub.get(&si) else { continue };
+            let Some(anchors) = by_sub.get(&si) else {
+                continue;
+            };
             let segs = picked_segments(st.selection.segments.get(id), si, sp, anchors);
             let (out, marks) = pt::add_points(sp, Some(&segs), count as usize);
+            if let Some((sub, ai)) = &mut key
+                && *sub == si
+            {
+                // Each inserted index at or before the key pushes it one place farther along.
+                for &index in &marks {
+                    if index > *ai {
+                        break;
+                    }
+                    *ai += 1;
+                }
+            }
             added += marks.len();
             *sp = out;
         }
         if np != *path {
-            changed.push((*id, np));
+            changed.push((*id, np, key));
         }
     }
     if added == 0 {
@@ -673,7 +890,9 @@ pub(super) fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let mut closed = 0;
     let mut changed = vec![];
     for id in paths_under(d, &roots) {
-        let Some(path) = d.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = d.node(id).and_then(|n| n.path_data()) else {
+            continue;
+        };
         let mut np = path.clone();
         let n = np.subpaths.iter_mut().map(|sp| pt::close(sp, mode, r)).filter(|c| *c).count();
         if n > 0 {
@@ -720,21 +939,29 @@ fn crossings(s: &mut Session, p: &Value) -> Result<Value> {
     let places = pt::crossings(&paths, self_crossings)
         .ok_or_else(|| bad(C, "the paths are too many or too tangled to find where they cross (at most 10000 segments)"))?;
     let mut count = 0;
-    // Each path that is crossed: its new subpaths, and the anchors at the crossings on each.
-    let mut changed: Vec<(NodeId, Vec<SubPath>, Vec<BTreeSet<usize>>)> = vec![];
+    // Each crossed path keeps its new subpaths, crossing anchors, and old anchor indices mapped per subpath.
+    struct ChangedPath {
+        id: NodeId,
+        subs: Vec<SubPath>,
+        marks: Vec<BTreeSet<usize>>,
+        moved: Vec<Vec<usize>>,
+    }
+    let mut changed = vec![];
     for ((id, path), on) in ids.iter().zip(&paths).zip(places) {
         if on.is_empty() {
             continue;
         }
         let mut subs = vec![];
         let mut marks = vec![];
+        let mut moved = vec![];
         for (sp, here) in path.subpaths.iter().zip(places_by_subpath(&on, path.subpaths.len())) {
-            let (out, m) = pt::insert_at(sp, &here);
+            let (out, m, map) = pt::insert_at_mapped(sp, &here);
             count += m.len();
             subs.push(out);
             marks.push(m);
+            moved.push(map);
         }
-        changed.push((*id, subs, marks));
+        changed.push(ChangedPath { id: *id, subs, marks, moved });
     }
     if changed.is_empty() {
         return Ok(json!({ "ids": [], "crossings": 0 }));
@@ -742,27 +969,43 @@ fn crossings(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if cut { "Split at Crossings" } else { "Add Points at Crossings" };
     let out = s.edit(label, |d, sel| {
         let mut all = vec![];
-        let mut beside = Beside::replacing(d, &changed.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
-        for (id, subs, marks) in changed {
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
+        let mut beside = Beside::replacing(d, &changed.iter().map(|p| p.id).collect::<Vec<_>>());
+        for ChangedPath { id, subs, marks, moved } in changed {
             if !cut {
+                sel.renumber_key_anchor(id, |(si, ai)| moved.get(si)?.get(ai).copied().map(|ai| (si, ai)));
+                sel.anchors.remove(&id);
+                sel.segments.remove(&id);
                 set_path(d, id, PathData::new(subs));
                 all.push(id);
                 continue;
             }
-            let pieces: Vec<SubPath> = subs.iter().zip(&marks).flat_map(|(sp, m)| sp.cut_at(m)).collect();
+            let mut pieces: Vec<SubPath> = vec![];
+            let mut from = vec![];
+            for (si, (sp, m)) in subs.iter().zip(&marks).enumerate() {
+                pieces.extend(sp.cut_at(m));
+                from.resize(pieces.len(), si);
+            }
             // A path of one subpath becomes a path per piece; a compound shape's pieces stay its subpaths.
-            if subs.len() == 1 {
-                let made = replace_with_pieces(d, &mut beside, id, pieces.into_iter().map(PathData::single).collect())?;
+            let one = subs.len() == 1;
+            let pieces: Vec<PathData> = if one { pieces.into_iter().map(PathData::single).collect() } else { vec![PathData::new(pieces)] };
+            let spot = key_on(sel, id).and_then(|r| anchor_in_pieces(d.node(id)?.path_data()?, r, &pieces, &from));
+            sel.select_path_whole(id);
+            if one {
+                let made = replace_with_pieces(d, &mut beside, id, pieces)?;
+                if let Some((n, r)) = spot {
+                    sel.key_anchor = made.get(n).map(|id| (*id, r));
+                }
                 for n in &made {
                     if !sel.contains(*n) {
                         sel.add(*n);
                     }
                 }
                 all.extend(made);
-            } else {
-                set_path(d, id, PathData::new(pieces));
+            } else if let Some(piece) = pieces.into_iter().next() {
+                set_path(d, id, piece);
+                if let Some((_, r)) = spot {
+                    sel.key_anchor = Some((id, r));
+                }
                 all.push(id);
             }
         }
@@ -790,7 +1033,9 @@ fn divide_dashes(s: &mut Session, p: &Value) -> Result<Value> {
     // Each path divided: what stays of it (the subpaths not divided, as one path) and its pieces.
     let mut changed: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, by_sub) in &picked {
-        let Some(path) = d.node(*id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = d.node(*id).and_then(|n| n.path_data()) else {
+            continue;
+        };
         let (mut kept, mut pieces) = (vec![], vec![]);
         for (si, sp) in path.subpaths.iter().enumerate() {
             let segs = by_sub.get(&si).map(|anchors| picked_segments(st.selection.segments.get(id), si, sp, anchors)).unwrap_or_default();
@@ -840,7 +1085,9 @@ fn dashed_paths(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
     for id in paths_under(d, roots) {
         let compound = d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
-        let Some(n) = compound.or_else(|| d.node(id)) else { continue };
+        let Some(n) = compound.or_else(|| d.node(id)) else {
+            continue;
+        };
         let dashed = n.appearance.stroke().and_then(|st| st.dash.as_ref()).is_some_and(|dash| dash.is_dashed());
         if dashed && !matches!(n.kind, NodeKind::Path { clipping: true, .. }) && editable(n.id) && seen.insert(n.id) {
             out.push(n.id);
@@ -859,7 +1106,9 @@ fn expand_dashes(s: &mut Session, p: &Value) -> Result<Value> {
     let mut count = 0;
     for id in dashed_paths(d, &roots) {
         let Some(n) = d.node(id) else { continue };
-        let (Some(st), Some(bp)) = (n.appearance.stroke(), n.stroke_path()) else { continue };
+        let (Some(st), Some(bp)) = (n.appearance.stroke(), n.stroke_path()) else {
+            continue;
+        };
         let Some(dash) = &st.dash else { continue };
         // The line the stroke draws: the path, its ends trimmed under any arrowheads.
         let line = vectorcraft_render::effects::stroke::stroke_pieces(&bp, st).line;

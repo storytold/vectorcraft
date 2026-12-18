@@ -2,13 +2,28 @@ use super::attributes::ObjectAttributes;
 use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
-use super::{Node, PathData};
-use craft_geom::Point;
+use super::{Node, NodeId, PathData};
+use craft_geom::{Affine, Point};
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeExtras {
+    /// Temporary sampling exclusion: retain this source for shared 3D bounds, but omit its
+    /// generated wireframe edges. Documents do not save this flag.
+    pub exclude_effect_paint: bool,
+    /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
+    /// retain these through geometry changes; documents do not save them.
+    pub mesh_ink_sources: crate::PaintSources,
+    /// Export preparation kept the lobes of a stroke baked into this artwork.
+    /// Documents do not save this flag.
+    pub baked_stroke_lobes: bool,
+    /// The shared Global Edit grid token and this mesh's current linear frame.
+    /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
+    pub mesh_grid: Option<(u64, Affine)>,
+    /// The Global Edit session, its expansion model, and this expanded group's own ID.
+    /// Undo snapshots keep this identity through piece edits. Files omit it.
+    pub expanded_mesh_session: Option<(u64, NodeId, NodeId)>,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
@@ -17,6 +32,8 @@ pub struct NodeExtras {
     pub trace: Option<Box<serde_json::Value>>,
     /// Object → Text Wrap: area type below this object (in the same layer) flows around it.
     pub wrap: Option<crate::text::TextWrap>,
+    /// Number of an EPS-generated page layer while its name remains automatic.
+    pub auto_layer_name: Option<u64>,
     /// Graph object: the group's children are generated from this spec (Object → Graph).
     pub graph: Option<Box<crate::graph::GraphSpec>>,
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
@@ -32,6 +49,9 @@ pub struct NodeExtras {
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
     /// it draws; documents do not save it.
     pub converted_type: bool,
+    /// A filled text stroke on the temporary print copy. Inherited symbol effects still use
+    /// the stroke row after an Envelope maps this path. Documents do not save this flag.
+    pub outlined_text_stroke: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
     pub pixelated: bool,
@@ -50,6 +70,12 @@ pub struct NodeExtras {
     /// Dimension object: the live measurement it draws; its ordinary group children hold its
     /// exportable appearance (Object › Dimensions, the Dimension tool).
     pub dimension: Option<Box<crate::dimension::Dimension>>,
+    /// The path endpoints linked to ports on other objects, with the routing rule.
+    pub connector: Option<crate::connector::Connector>,
+    /// Local axes for generic path and compound ports, preserving shear and handedness across bounding-box resets.
+    pub port_frame: Option<craft_geom::Affine>,
+    /// The straight segment's local vector from first to last anchor before its frame became singular.
+    pub port_segment_delta: Option<craft_geom::Vec2>,
     /// Flare object: the settings its group was drawn with (the Flare tool); its ordinary group
     /// children hold its art.
     pub flare: Option<Box<crate::flare::FlareSpec>>,
@@ -68,12 +94,18 @@ pub struct NodeExtras {
     pub objects_on_path: Option<Box<crate::objects_on_path::ObjectsOnPath>>,
     /// A grayscale or 1-bit image's fill color (`paint.setFill` on the image): a solid paint that
     /// colorizes it. Each pixel is drawn in this color, as opaque as the pixel is dark, so white
-    /// pixels are transparent. `None`: the image shows its own pixels.
+    /// pixels are transparent (unless [`Self::colorize_opaque`]). `None`: the image shows its own
+    /// pixels.
     pub colorize: Option<Box<vectorcraft_color::Paint>>,
     /// Attributes panel › Overprint Fill on a colorized image: its color prints over the inks
     /// below instead of knocking them out. It counts only while [`Self::colorize`] is set
     /// ([`crate::Node::colorize_overprints`]).
     pub colorize_overprint: bool,
+    /// A colorized image that is opaque, as a PDF image in one ink is: each pixel is the
+    /// [`Self::colorize`] color at the tint the pixel's darkness gives, over paper white, so white
+    /// pixels knock out what is below instead of being clear. It counts only while
+    /// [`Self::colorize`] is set ([`crate::Node::colorize_opaque`]).
+    pub colorize_opaque: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -82,6 +114,23 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
+    /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
+    /// ordinary symbol staining so gradient paints follow direct copies too.
+    pub repeater_color: Option<Box<vectorcraft_color::Paint>>,
+    /// The source stroke paints of this instance's overrides, in the same order, while drawing
+    /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
+    pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
+    /// The source stain when this instance's colors have been separated for a print plate.
+    pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
+    /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
+    /// print plate. Brush evaluation separates it for the sampled brush strokes.
+    pub plate_repeater_color: Option<Box<vectorcraft_color::Paint>>,
+    /// Source and rebased stroke geometry for brush seeds in mounted output.
+    pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
+    /// Original transform of text and symbol instances in mounted output.
+    pub mounted_source_xf: Option<craft_geom::Affine>,
+    /// Source artwork for live geometry evaluated before the writer rebases it.
+    pub mounted_live_source: Option<std::sync::Arc<Node>>,
     /// As an envelope with margins in Edit Contents, the margins its strokes gave when Edit Contents
     /// began ([`crate::live::EnvelopeOptions::bounds_margin`]).
     pub envelope_edit_margin: Option<[f32; 4]>,
@@ -99,25 +148,51 @@ pub struct NodeExtras {
     /// are applied, one path or compound path per fill and stroke: as the clipping path of a clip group it paints
     /// those pieces as the path paints its fills and strokes ([`Node::clip_paint`]).
     pub clip_pieces: bool,
+    /// As a group made the clipping path of a clip group by Object › Clipping Mask › Make: it clips
+    /// to where all of its visible members overlap, not to their union ([`Node::clip_parts`]).
+    /// Groups without it, such as imported ones, clip to their union.
+    pub clip_intersect: bool,
+    /// Marks a clip group made by Object › Clipping Mask › Make as eligible for Release to take
+    /// apart and put its members back where it was. Groups with settings of their own, or without
+    /// this mark (such as imported ones), stay as plain groups after Release.
+    pub clip_wrapper: bool,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
     pub image_quad: Option<Box<[Point; 4]>>,
+    /// A CMYK image whose inks show through the CMYK ICC profile its file embeds instead of the
+    /// working CMYK profile: a CMYK TIFF opened as a document while Color Settings' CMYK policy is
+    /// Preserve Embedded Profiles. Its inks and profile are kept as the file has them; separations
+    /// and exports of its inks are unchanged. Unset, and for an image without a usable embedded
+    /// profile, its inks show through the working CMYK profile.
+    pub embedded_profile: bool,
     /// Generated art object: the generator plug-in and parameters its group's children were drawn
     /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
     pub generated: Option<Box<crate::generated::GeneratedArt>>,
+    /// Marked as the clipping path of the clip group or clipping layer that holds it, for an object
+    /// whose kind has no mark of its own: a compound path, type, or a group of the pieces a clipping
+    /// path's effects draw (a path keeps it in its kind). Read and set with
+    /// [`Node::is_clipping_path`] and [`Node::set_clipping_path`]. Files don't write it.
+    pub clipping: bool,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
+    exclude_effect_paint: false,
+    mesh_ink_sources: None,
+    baked_stroke_lobes: false,
+    mesh_grid: None,
+    expanded_mesh_session: None,
     mask: None,
     trace: None,
     wrap: None,
+    auto_layer_name: None,
     graph: None,
     series_index: None,
     graph_design_art: false,
     type_outlines: false,
     converted_type: false,
+    outlined_text_stroke: false,
     pixelated: false,
     shaper: None,
     graphic_style: None,
@@ -125,6 +200,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slice: None,
     perspective: None,
     dimension: None,
+    connector: None,
+    port_frame: None,
+    port_segment_delta: None,
     flare: None,
     intertwine: None,
     intertwine_tiers: Vec::new(),
@@ -132,16 +210,28 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     objects_on_path: None,
     colorize: None,
     colorize_overprint: false,
+    colorize_opaque: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
+    repeater_color: None,
+    plate_override_strokes: None,
+    plate_stain: None,
+    plate_repeater_color: None,
+    mounted_stroke_path: None,
+    mounted_source_xf: None,
+    mounted_live_source: None,
     envelope_edit_margin: None,
     pixel_aligned: false,
     color_mask: None,
     warp_piece: false,
     clip_pieces: false,
+    clip_intersect: false,
+    clip_wrapper: false,
     image_quad: None,
+    embedded_profile: false,
     generated: None,
+    clipping: false,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

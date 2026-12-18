@@ -1124,6 +1124,13 @@ fn ui_dialog_requests_on_the_script_dialog_are_checked_as_on_other_dialogs() {
     assert_eq!(r["ok"], false, "{r}");
     let r = run(&mut app, "ui.dialog.set", json!({"dialog": id, "action": "confirm"}));
     assert_eq!(r["ok"], false, "{r}");
+    // Cancel waits for that answer too.
+    let r = run(&mut app, "ui.dialog.cancel", json!({"dialog": id}));
+    assert_eq!(r["ok"], false, "{r}");
+    let r = run(&mut app, "ui.dialog.set", json!({"dialog": id, "action": "cancel"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(queued(&app).is_empty(), "the refused cancels queued nothing");
+    assert!(is_open::<CloseQuestion>(&app), "the question stays open");
     assert!(app.session.script_window().is_some(), "the script still waits at its dialog");
     cancel_close_question(&mut app);
     let r = run(&mut app, "ui.dialog.confirm", json!({}));

@@ -32,7 +32,12 @@ pub struct BrowserFetcher;
 
 impl FontFetcher for BrowserFetcher {
     fn fetch(&self, url: &'static str, integrity: &'static str, done: FetchDone) {
-        wasm_bindgen_futures::spawn_local(async move { done(fetch(url, integrity, BACKGROUND_TIMEOUT_MS).await) });
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = fetch(url, integrity, BACKGROUND_TIMEOUT_MS).await;
+            // The interface stops offering a language while the face it needs fails to load.
+            vectorcraft_ui_egui::i18n::note_served_face(url, result.is_ok());
+            done(result)
+        });
     }
 
     fn now(&self) -> f64 {

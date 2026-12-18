@@ -216,7 +216,8 @@ pub(super) fn direct_fill(p: &Paint) -> bool {
     match p {
         Paint::Solid { .. } => true,
         Paint::Gradient(g) => {
-            !matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Conic | GradientKind::Diamond) && !g.gradient.stops.is_empty()
+            !matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Conic | GradientKind::Diamond | GradientKind::Contour)
+                && !g.gradient.stops.is_empty()
         }
         _ => false,
     }

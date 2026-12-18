@@ -7,6 +7,7 @@
 
 pub mod blend;
 pub mod cms;
+pub mod contour;
 pub mod css;
 pub mod freeform;
 pub mod gradient;
@@ -19,6 +20,7 @@ pub mod swatch;
 pub mod wcag;
 
 pub use blend::BlendMode;
+pub use contour::{ContourDirection, ContourGradient};
 pub use freeform::{Freeform, FreeformMode, FreeformPoint};
 pub use gradient::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop};
 pub use libraries::SwatchLibrary;
@@ -443,6 +445,13 @@ impl Paint {
     }
     pub fn is_none(&self) -> bool {
         matches!(self, Paint::None)
+    }
+    /// The growth around the painted geometry from an outward contour gradient.
+    pub fn contour_outset(&self) -> f64 {
+        match self {
+            Paint::Gradient(g) => g.contour().filter(|c| c.direction == ContourDirection::Outward && c.valid()).map_or(0.0, |c| c.distance),
+            _ => 0.0,
+        }
     }
     pub fn color(&self) -> Option<Color> {
         match self {
