@@ -9,7 +9,7 @@ use kurbo::{Rect, Shape};
 use vectorcraft_doc::{Document, NodeKind};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 use vectorcraft_text::FontDb;
-use vectorcraft_text::test_fonts::{MATRA_FAMILY, matra_font};
+use vectorcraft_text::test_fonts::{JOINING_ALTERNATES_FAMILY, JOINING_LETTERS, MATRA_FAMILY, joining_alternates_font, matra_font};
 
 use crate::tests_import_fidelity::stream;
 use crate::*;
@@ -17,12 +17,31 @@ use crate::*;
 const KA: char = 'क';
 const SIGN_I: char = '\u{093F}';
 
-/// The test font's glyph of `c` (Source Sans 3's glyph of the Latin letter that draws it) and its
-/// advance in thousandths of an em.
-fn glyph(c: char) -> (u32, f64) {
-    let face = FontDb::global().face(MATRA_FAMILY, "Regular").expect("the test font is added");
-    let g = face.glyph_for(c);
-    (g, (face.advance(g) * 1000.0 / face.units_per_em()).round())
+/// A test font built in code, the family it is added as and the characters its ToUnicode map names.
+struct TestFont {
+    program: Vec<u8>,
+    family: &'static str,
+    chars: Vec<char>,
+}
+
+impl TestFont {
+    /// [`matra_font`]: Ka and the vowel sign I.
+    fn matra() -> Self {
+        Self { program: matra_font().expect("the test font builds"), family: MATRA_FAMILY, chars: vec![KA, SIGN_I] }
+    }
+
+    /// [`joining_alternates_font`]: beh, teh, noon and alef, each mapped to its isolated form.
+    fn arabic() -> Self {
+        Self { program: joining_alternates_font().expect("the test font builds"), family: JOINING_ALTERNATES_FAMILY, chars: JOINING_LETTERS.to_vec() }
+    }
+
+    /// The font's glyph of `c` (Source Sans 3's glyph of the Latin letter that draws it) and its
+    /// advance in thousandths of an em.
+    fn glyph(&self, c: char) -> (u32, f64) {
+        let face = FontDb::global().face(self.family, "Regular").expect("the test font is added");
+        let g = face.glyph_for(c);
+        (g, (face.advance(g) * 1000.0 / face.units_per_em()).round())
+    }
 }
 
 /// A 300 × 200 pt page showing the glyphs of `drawn`, in that order, in the test font at 40 pt
@@ -43,20 +62,33 @@ fn page_with(ops: impl Fn(&dyn Fn(char) -> String) -> String, extra: &str, objec
 
 /// [`page_with`] with the Type 0 font's encoding `encoding` (`Identity-V`: vertical writing).
 fn page_in(encoding: &str, ops: impl Fn(&dyn Fn(char) -> String) -> String, extra: &str, objects: &[String], sign_width: Option<f64>) -> Vec<u8> {
-    FontDb::global().add_font(matra_font().expect("the test font builds"));
-    let program = matra_font().unwrap();
+    page_of(&TestFont::matra(), encoding, ops, extra, objects, sign_width)
+}
+
+/// [`page_in`] in test font `font`.
+fn page_of(
+    font: &TestFont,
+    encoding: &str,
+    ops: impl Fn(&dyn Fn(char) -> String) -> String,
+    extra: &str,
+    objects: &[String],
+    sign_width: Option<f64>,
+) -> Vec<u8> {
+    FontDb::global().add_font(font.program.clone());
+    let (program, glyph) = (&font.program, |c| font.glyph(c));
+    let name = format!("{}-Regular", font.family.replace(' ', ""));
     let hex: String = program.iter().map(|b| format!("{b:02X}")).collect::<String>() + ">";
     let n = first_extra(1);
-    let rows: Vec<String> = [KA, SIGN_I].iter().map(|&c| format!("<{:04X}> <{:04X}>", glyph(c).0, c as u32)).collect();
+    let rows: Vec<String> = font.chars.iter().map(|&c| format!("<{:04X}> <{:04X}>", glyph(c).0, c as u32)).collect();
     let width = |c| sign_width.filter(|_| c == SIGN_I).unwrap_or(glyph(c).1);
-    let widths: Vec<String> = [KA, SIGN_I].iter().map(|&c| format!("{} [{}]", glyph(c).0, width(c))).collect();
+    let widths: Vec<String> = font.chars.iter().map(|&c| format!("{} [{}]", glyph(c).0, width(c))).collect();
     let objs = [
         stream(&format!("/Length1 {} /Filter /ASCIIHexDecode", program.len()), &hex),
         format!(
-            "<< /Type /FontDescriptor /FontName /MatratestSans-Regular /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1024 /Descent -400 /CapHeight 660 /StemV 80 /FontFile2 {n} 0 R >>"
+            "<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1024 /Descent -400 /CapHeight 660 /StemV 80 /FontFile2 {n} 0 R >>"
         ),
         format!(
-            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /MatratestSans-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /CIDToGIDMap /Identity /DW 1000 /W [{}] >>",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /CIDToGIDMap /Identity /DW 1000 /W [{}] >>",
             n + 1,
             widths.join(" ")
         ),
@@ -71,7 +103,7 @@ fn page_in(encoding: &str, ops: impl Fn(&dyn Fn(char) -> String) -> String, extr
     ];
     let refs: Vec<&str> = objs.iter().chain(objects).map(String::as_str).collect();
     let resources = format!(
-        "/Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /MatratestSans-Regular /Encoding /{encoding} /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >> >> {extra}",
+        "/Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /{encoding} /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >> >> {extra}",
         n + 2,
         n + 3
     );
@@ -118,6 +150,30 @@ fn letters_drawn_in_reading_order_stay_type() {
     assert_eq!(texts(&report.document), [format!("{KA}{KA}")]);
     assert_eq!(outlines(&report.document), 0);
     assert!(!report.warnings.iter().any(|w| is_outlines_note(w)), "{:?}", report.warnings);
+}
+
+const BEH: char = JOINING_LETTERS[0];
+const ALEF: char = JOINING_LETTERS[3];
+
+/// The file draws two isolated behs. Editable Arabic type joins them into initial and final
+/// forms, so its appearance may change while the text remains editable.
+#[test]
+fn an_arabic_line_whose_type_joins_differently_stays_editable() {
+    let bytes = page_of(&TestFont::arabic(), "Identity-H", |id| format!("[{}{}] TJ", id(BEH), id(BEH)), "", &[], None);
+    let report = open(&bytes);
+    assert_eq!(texts(&report.document), [format!("{BEH}{BEH}")]);
+    assert_eq!(outlines(&report.document), 0);
+    assert!(!report.warnings.iter().any(|warning| warning == RESHAPED_TEXT_NOTE));
+}
+
+/// Beh then alef, which don't join, drawn from left to right as right-to-left type sets them (alef
+/// on the right): type of them draws the same glyphs in the same places, so it stays type.
+#[test]
+fn an_arabic_line_drawn_as_its_type_sets_it_stays_type() {
+    let bytes = page_of(&TestFont::arabic(), "Identity-H", |id| format!("[{}{}] TJ", id(BEH), id(ALEF)), "", &[], None);
+    let report = open(&bytes);
+    assert_eq!(texts(&report.document), [format!("{ALEF}{BEH}")]);
+    assert_eq!(outlines(&report.document), 0);
 }
 
 /// A mark the file gives no advance (as fonts do for the signs they set over a letter) belongs to

@@ -46,7 +46,7 @@ fn geometry(s: &Session, id: NodeId) -> (PathData, FillRule) {
 
 fn area(s: &Session, id: NodeId) -> f64 {
     let (p, r) = geometry(s, id);
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 fn bounds(s: &Session, id: NodeId) -> Rect {
@@ -163,13 +163,35 @@ fn rect_cut_crops_to_real_geometry() {
 
 #[test]
 fn rect_cut_keeps_a_long_line_through_a_narrow_rectangle() {
-    // A 200 pt line used to be tested every 200 / 24 pt (at 400 and 408.33 near here), so a
-    // rectangle between two of those points kept nothing of it.
+    // With 24 even t samples, this straight cubic was sampled at x = 400 and about 412.47,
+    // so a narrow rectangle between those points kept nothing of it.
     let mut s = session();
     let line = path(&mut s, &[(300.0, 150.0), (500.0, 150.0)], false);
     select(&mut s, &[line]);
     s.execute("path.rectCut", &json!({"rect": [402, 100, 4, 100]})).unwrap();
     assert!(near(bounds(&s, line), Rect::new(402.0, 150.0, 406.0, 150.0)));
+}
+
+#[test]
+fn rect_cut_keeps_a_very_long_line_through_a_narrow_rectangle() {
+    // The straight cubic has handles on its endpoints, so its 4096 even t samples are about
+    // 3.66 pt apart near the midpoint. A 1 pt rectangle between them used to keep nothing.
+    let mut s = session();
+    let line = path(&mut s, &[(0.0, 150.0), (10000.0, 150.0)], false);
+    select(&mut s, &[line]);
+    let original = geometry(&s, line);
+    let undo = undo_depth(&s);
+    assert!(s.execute("path.rectCut", &json!({"rect": [5001, 100, 0, 100]})).is_err());
+    assert_eq!(geometry(&s, line), original, "a rejected rectangle keeps the long line");
+    assert_eq!(undo_depth(&s), undo);
+    s.execute("path.rectCut", &json!({"rect": [-1, 100, 10002, 100]})).unwrap();
+    assert_eq!(geometry(&s, line), original, "a containing rectangle keeps the long line");
+    assert_eq!(undo_depth(&s), undo);
+    s.execute("path.rectCut", &json!({"rect": [5001, 100, 1, 100]})).unwrap();
+    assert!(near(bounds(&s, line), Rect::new(5001.0, 150.0, 5002.0, 150.0)), "{:?}", bounds(&s, line));
+    assert_eq!(undo_depth(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(geometry(&s, line), original, "undo restores the long line");
 }
 
 #[test]
@@ -227,6 +249,38 @@ fn mirror_cut_closes_an_open_half() {
     assert!(pd.subpaths[0].closed);
     assert_eq!(pd.subpaths[0].anchors.len(), 4);
     assert!(near(bounds(&s, p), Rect::new(0.0, 0.0, 100.0, 100.0)));
+}
+
+/// Line Cut across a clip group whose clipping path is a compound path keeps every piece of the
+/// compound path in the clipping path, so the art each piece clips stays visible.
+#[test]
+fn line_cut_keeps_a_compound_clipping_path_whole() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 300.0, 300.0);
+    s.execute("paint.setFill", &json!({"ids": [art.0], "color": "#0000ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [art.0], "none": true})).unwrap();
+    let left = rect(&mut s, 50.0, 50.0, 90.0, 200.0);
+    let right = rect(&mut s, 160.0, 50.0, 90.0, 200.0);
+    select(&mut s, &[left, right]);
+    let mask = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    select(&mut s, &[group]);
+    let before = undo_depth(&s);
+    s.execute("path.lineCut", &json!({"from": [0, 150], "to": [300, 150]})).unwrap();
+    assert_eq!(undo_depth(&s), before + 1);
+    let doc = &s.doc().unwrap().doc;
+    let children: Vec<NodeId> = doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+    assert_eq!(children.len(), 3, "the mask and the two pieces of the art: {children:?}");
+    assert_eq!(children[0], mask, "the compound path stays the clipping path");
+    assert!(matches!(&doc.node(mask).unwrap().kind, NodeKind::Compound { children, .. } if children.len() == 4), "every piece stays in the mask");
+    let image = vectorcraft_render::Renderer::new().render(doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
+    for (x, y) in [(100, 100), (100, 200), (200, 100), (200, 200)] {
+        assert_eq!(image.pixel(x, y), [0, 0, 255, 255], "clipped art shows at ({x}, {y})");
+    }
+    for (x, y) in [(150, 100), (20, 20), (280, 280)] {
+        assert_eq!(image.pixel(x, y)[3], 0, "nothing shows outside the mask at ({x}, {y})");
+    }
 }
 
 #[test]

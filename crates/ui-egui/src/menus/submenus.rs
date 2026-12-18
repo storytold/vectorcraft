@@ -167,20 +167,22 @@ pub(super) fn effect_menu(svg_filters: &[String]) -> Vec<Node> {
         let items = items_at(&["Effect", sub_name], true);
         if items.is_empty() {
             let placeholder = match sub_name {
-                "3D and Materials" => vec![todo("Extrude & Bevel…"), todo("Revolve…"), todo("Inflate…"), todo("Rotate…"), todo("Materials…")],
+                "3D and Materials" => {
+                    vec![todo("Extrude & Bevel…"), todo("Revolve…"), todo("Inflate…"), todo("Rotate…"), c("Materials…", "ui.threeDMaterials")]
+                }
                 _ => continue,
             };
             out.push(sub(sub_name, placeholder));
         } else {
             let mut items = items;
             if sub_name == "3D and Materials" {
-                // In the panel's order of 3D types, then Materials (not built yet).
+                // In the panel's order of 3D types, then the Materials page.
                 let rank = |label: &str| ["Extrude & Bevel…", "Revolve…", "Inflate…", "Rotate…"].iter().position(|l| *l == label).unwrap_or(9);
                 items.sort_by_key(|n| match n {
                     Node::Item(it) => rank(&it.label),
                     _ => 9,
                 });
-                items.push(todo("Materials…"));
+                items.push(c("Materials…", "ui.threeDMaterials"));
                 let classic: Vec<Node> = cat.iter().filter(|e| e.menu == CLASSIC_3D).map(item).collect();
                 if !classic.is_empty() {
                     items.push(sub("3D (Classic)", classic));

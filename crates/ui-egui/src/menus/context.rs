@@ -86,8 +86,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
             v.push(c("Ungroup", "object.ungroup"));
         }
         let paths = any(|k| matches!(k, NodeKind::Path { .. }));
+        v.push(c("Join", "path.join"));
         if paths {
-            v.extend([c("Join", "path.join"), c("Average…", "path.average")]);
+            v.push(c("Average…", "path.average"));
         }
         // Outline Stroke turns strokes into filled art: offered when the command has a stroke to outline in its roots.
         if vectorcraft_engine::can_outline_stroke(st) {

@@ -58,6 +58,8 @@ pub(crate) struct SGlyph {
     /// Outline scale (font units -> points).
     pub sx: f64,
     pub sy: f64,
+    /// Em used for character spacing, unscaled in vertical type.
+    pub spacing_em: f64,
     /// Baseline shift in points (positive = up).
     pub bshift: f64,
     /// Character rotation in degrees (counter-clockwise).
@@ -1158,6 +1160,9 @@ fn source_run_at(runs: &[(Range<usize>, &CharStyle)], span: &Range<usize>, byte:
 fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
     // Exhaustive, like `shapes_alike`: compare borrowed fields without copying feature lists.
     let CharStyle {
+        // Export diagnostics do not change shaping or cluster boundaries.
+        fill_source_inks: _,
+        stroke_source_inks: _,
         font_family,
         font_style,
         file_font_id,
@@ -1294,6 +1299,9 @@ pub(crate) fn warichu_alike(a: &CharStyle, b: &CharStyle) -> bool {
 fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
     // Every field is named, so that a new attribute has to be sorted into one group or the other.
     let CharStyle {
+        // Export diagnostics do not change shaping or cluster boundaries.
+        fill_source_inks: _,
+        stroke_source_inks: _,
         font_family,
         font_style,
         file_font_id,
@@ -1481,6 +1489,7 @@ fn inline_glyph(
         // character of its run's size, whatever its scale (see `layout::glyph_em`).
         sx: if km.is_finite() { km * vs } else { 0.0 },
         sy: if km.is_finite() { km * vs } else { 0.0 },
+        spacing_em,
         bshift: if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 },
         rotation: 0.0,
         ascent: ascent.max(mid + h * 0.5),
@@ -2007,6 +2016,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             tsume: 0.0,
             sx: k * hs,
             sy: k * vs,
+            spacing_em,
             bshift: gst.baseline_shift + pos_shift,
             rotation: gst.rotation,
             ascent,
@@ -2090,7 +2100,7 @@ pub(crate) fn painted_box(db: &FontDb, g: &SGlyph) -> Option<kurbo::Rect> {
         return None;
     }
     let image_box = |image: &crate::GlyphImage| image.xf.transform_rect_bbox(image.rect());
-    let b = match db.glyph_colour(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK, None) {
+    let b = match db.glyph_colour(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK.into(), None) {
         Some(crate::colr::ColourContent::Art(art)) => art.geometric_bounds(),
         Some(crate::colr::ColourContent::Image(image)) => Some(image_box(&image)),
         None => match db.glyph_image(&g.face, g.gid) {

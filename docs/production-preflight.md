@@ -18,8 +18,9 @@ Shift+F10 on its focused row for **Select and Zoom** and any available repair ac
 A font finding can select several objects. A finding inside a symbol, pattern, brush or opacity
 mask locates its first visible canvas owner. If some artwork cannot be selected, the status bar
 reports it and the panel still locates any selectable objects. **Find Font…**, **Relink…** and
-**Update Link** open the existing repair workflows;
-they do not apply an automatic font substitution or change artwork just by checking it.
+**Update Link** open the existing repair workflows; the web build has no **Relink…**, because a
+browser pick gives no path to link to. These actions do not apply an automatic font substitution
+or change artwork just by checking it.
 
 Results refresh after document edits, Undo/Redo, document switches and changes to the panel's
 options. During an interaction the panel waits for the edit to finish. External files are

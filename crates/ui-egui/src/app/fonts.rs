@@ -39,16 +39,53 @@ impl VectorcraftApp {
         let _ = ctx;
     }
 
-    /// Once per frame: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
+    /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
     /// runs `text.rescanFonts`, so documents and lists take up the fonts it found. It reads no input, so a second pass
     /// of a frame changes nothing.
     // PLAN: contract row ty.S2 keys this on the catalog's generation; that also moves when a document's own fonts are
     // added or removed and when another app in the process rescans, which production's look at the installed fonts
     // never rescanned for, so it is keyed on what the watch found.
-    pub(super) fn follow_fonts(&mut self) {
+    pub(crate) fn follow_fonts(&mut self) {
         if self.fonts_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             // A failure shows in the status bar, as the menu item's does.
             let _ = self.run("text.rescanFonts", json!({}));
         }
+    }
+
+    /// Shows the font folder warnings this window has not shown yet in the status bar, once each
+    /// ([`Self::show_background_warnings`]). `warnings` is the whole list,
+    /// [`vectorcraft_text::font_folder_warnings`], whose earlier entries were shown before.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn report_font_folder_warnings(&mut self, mut warnings: Vec<String>) {
+        let count = warnings.len();
+        if count > self.font_folder_warnings_shown {
+            drop(warnings.drain(..self.font_folder_warnings_shown));
+            self.show_background_warnings(warnings);
+            self.font_folder_warnings_shown = count;
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::VectorcraftApp;
+
+    #[test]
+    fn font_folder_warnings_show_once_as_they_arrive() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut warnings = ["First font folder warning", "Second font folder warning"].map(str::to_owned).to_vec();
+        app.report_font_folder_warnings(warnings.clone());
+        assert_eq!(app.ui.status, "First font folder warning (+1)");
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), warnings.clone())));
+
+        let sets = app.ui.status_sets;
+        app.report_font_folder_warnings(warnings.clone());
+        assert_eq!(app.ui.status_sets, sets);
+
+        let later = "Third font folder warning";
+        warnings.push(later.to_owned());
+        app.report_font_folder_warnings(warnings);
+        assert_eq!(app.ui.status, later);
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![later.to_owned()])));
     }
 }
