@@ -923,13 +923,38 @@ pub const MAX_RECENT_FILES: usize = 30;
 /// another way: an equal path, the path `path` resolves to on disk, or an entry that resolved to that
 /// path when it was noted ([`UiState::recent_keys`](crate::state::UiState::recent_keys)) and still
 /// does. Hard links are separate paths and stay listed. Only `path` and those entries are resolved,
-/// each only when it may be read, and a resolved path that is not UTF-8 is not kept.
+/// and so are entries with no resolved path (saved before resolved paths were kept, or missing when
+/// noted) whose file name matches the file name of `path` or of its resolved path, ignoring letter
+/// case (on Windows by its file-name rules); each such entry is looked up at most once a session.
+/// Each is resolved only when it may be read, and a resolved path that is not UTF-8 is not kept.
 pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
-    let canonical = vectorcraft_engine::file_access::check_read(path).ok().and_then(|()| std::fs::canonicalize(path).ok());
+    let readable = |p: &str| vectorcraft_engine::file_access::check_read(p).is_ok();
+    let resolve = |p: &str| readable(p).then(|| std::fs::canonicalize(p).ok()).flatten();
+    let path_readable = readable(path);
+    let canonical = path_readable.then(|| std::fs::canonicalize(path).ok()).flatten();
     let resolved = canonical.as_deref().and_then(Path::to_str);
     let ui = &mut app.ui;
-    let (files, keys) = (&mut ui.recent_files, &mut ui.recent_keys);
-    let still = |p: &str, c: &Path| vectorcraft_engine::file_access::check_read(p).is_ok() && std::fs::canonicalize(p).is_ok_and(|now| now == c);
+    let (files, keys, looked_up) = (&mut ui.recent_files, &mut ui.recent_keys, &mut ui.recent_looked_up);
+    // Entries resolved just now, which need no second lookup to confirm their resolved path.
+    let mut fresh = std::collections::HashSet::new();
+    if let Some(c) = canonical.as_deref() {
+        let names: Vec<&std::ffi::OsStr> = [Path::new(path).file_name(), c.file_name()].into_iter().flatten().collect();
+        let same_name = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+            vectorcraft_engine::cmd::findfiles::same_path(Path::new(a), Path::new(b))
+                || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        };
+        for p in files.iter() {
+            let named = Path::new(p).file_name().is_some_and(|f| names.iter().any(|n| same_name(n, f)));
+            if !keys.contains_key(p) && !looked_up.contains(p) && named && readable(p) {
+                looked_up.insert(p.clone());
+                if let Some(r) = std::fs::canonicalize(p).ok().as_deref().and_then(Path::to_str) {
+                    keys.insert(p.clone(), r.to_string());
+                    fresh.insert(p.clone());
+                }
+            }
+        }
+    }
+    let still = |p: &str, c: &Path| fresh.contains(p) || resolve(p).is_some_and(|now| now == c);
     let resolves_here = |p: &String| {
         canonical
             .as_deref()
@@ -942,7 +967,11 @@ pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
         Some(resolved) => keys.insert(path.to_string(), resolved.to_string()),
         None => keys.remove(path),
     };
+    if path_readable {
+        looked_up.insert(path.to_string());
+    }
     keys.retain(|p, _| files.contains(p));
+    looked_up.retain(|p| files.contains(p));
 }
 
 /// The recent files File → Open Recent Files lists.

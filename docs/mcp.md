@@ -795,6 +795,10 @@ the suite) keep the agent to the folders you give it:
 - `file.recentFiles` and the control channel's `ui.menu.list` leave out the recent files outside the read roots. The
   other File › Open Recent Files rows keep their ids (`file.openRecent3` still opens the third file), and
   `file.openRecentN` for a file outside the roots ends with `no such recent file`, as an empty slot does.
+  Opening a file removes the entries that resolve to the same file under another spelling (a `..` segment, a
+  link). An entry saved by an earlier version, which has no recorded resolved path, is checked only when its
+  file name matches the file name of the opened path or of the path it resolves to; other such entries stay
+  listed. Read `file.recentFiles` again before reusing a `file.openRecentN` id.
 - `ui.menu.list` lists Type › Recent Fonts with one `type.recentFontN` row for each font in the recent list, at most
   Preferences › Type › Number of Recent Fonts (`recentFontsCount`), and no rows for the unused slots. While the list is
   empty, the submenu holds one disabled `No Recent Fonts` row that runs no command.

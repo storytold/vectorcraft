@@ -597,6 +597,41 @@ mod tests {
         assert!(app.ui.recent_keys.is_empty());
     }
 
+    /// Open Recent entries saved with no resolved paths (preferences from before they were kept) are
+    /// resolved when a file with the same file name is noted: another spelling of the opened file is
+    /// dropped, entries with other file names are not looked up, and a file that no longer exists
+    /// stays listed and is not looked up again in the session.
+    #[test]
+    fn open_recent_resolves_entries_saved_without_resolved_paths() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, b) = (file("a.svg"), file("b.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        let up = file("sub/../a.svg");
+        let gone = dir.path().join("gone").join("a.svg").to_string_lossy().into_owned();
+        let real = vectorcraft_engine::cmd::findfiles::real_path(&a).unwrap().to_string_lossy().into_owned();
+        assert!(up != a && up != real);
+        let mut saved = serde_json::to_value(&app.ui).unwrap();
+        saved["recent_files"] = json!([up, gone, b]);
+        saved.as_object_mut().unwrap().remove("recent_keys");
+        app.ui = serde_json::from_value(saved).unwrap();
+        assert!(app.ui.recent_keys.is_empty());
+
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files, [a.clone(), gone.clone(), b.clone()]);
+        assert_eq!(app.ui.recent_keys.keys().collect::<Vec<_>>(), [&a], "only a.svg entries are looked up");
+        note_recent(&mut app, &real);
+        assert_eq!(app.ui.recent_files, [real.clone(), gone.clone(), b.clone()]);
+        std::fs::create_dir(dir.path().join("gone")).unwrap();
+        std::fs::write(&gone, "<svg/>").unwrap();
+        note_recent(&mut app, &real);
+        assert_eq!(app.ui.recent_files, [real, gone.clone(), b]);
+        assert!(!app.ui.recent_keys.contains_key(&gone), "{:?}", app.ui.recent_keys);
+    }
+
     /// The entry that falls off the end of Open Recent takes its resolved path with it.
     #[test]
     fn open_recent_drops_the_resolved_path_when_an_entry_is_evicted() {

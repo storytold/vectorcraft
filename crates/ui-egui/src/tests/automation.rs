@@ -777,6 +777,27 @@ fn note_recent_records_the_spelling_without_a_key_when_read_is_refused() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// An Open Recent entry saved with no resolved path that a confined client may not read is left
+/// for a later lookup that may read it, and that lookup still drops it as another spelling.
+#[test]
+fn note_recent_looks_up_an_entry_refused_to_a_confined_client_later() {
+    let (mut app, _, base) = confined("recent-legacy");
+    let (inside, outside) = (s(base.join("in/a.svg")), s(base.join("outside/a.svg")));
+    std::fs::copy(&inside, &outside).unwrap();
+    let alias = s(base.join("in").join("..").join("outside").join("a.svg"));
+    app.ui.recent_files = vec![alias.clone()];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    assert_eq!(app.ui.recent_files, [inside.clone(), alias]);
+    assert!(app.ui.recent_keys.contains_key(&inside), "{:?}", app.ui.recent_keys);
+    assert_eq!(app.ui.recent_keys.len(), 1, "{:?}", app.ui.recent_keys);
+
+    crate::io::note_recent(&mut app, &outside);
+    assert_eq!(app.ui.recent_files, [outside, inside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `ui.inspect` leaves out the paths outside the read root that the person's work put in it: files
 /// still opening, recent files, a library panel's file and folder preferences, saved and in the
 /// Preferences dialog.

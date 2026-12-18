@@ -958,6 +958,10 @@ pub struct UiState {
     /// File → Open Recent Files uses matching cached paths to find entries to resolve again.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub recent_keys: HashMap<String, String>,
+    /// Entries of [`Self::recent_files`] looked up on disk this session, found or not, so an entry
+    /// with no path in [`Self::recent_keys`] is looked up at most once a session.
+    #[serde(skip)]
+    pub(crate) recent_looked_up: HashSet<String>,
     /// The folder each kind of file pick chose last, by the pick's purpose: the next pick of that
     /// kind starts there (the desktop host's file service).
     #[serde(default)]
@@ -1781,6 +1785,7 @@ impl Default for UiState {
             touch_workspace_restore: None,
             recent_files: vec![],
             recent_keys: HashMap::new(),
+            recent_looked_up: HashSet::new(),
             last_folders: HashMap::new(),
             recent_fonts: vec![],
             recent_commands: vec![],
