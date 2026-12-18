@@ -736,6 +736,11 @@ impl Panel {
         self.fixture.tree().key_of(self.look(name).node).map(str::to_owned)
     }
 
+    /// How many reported controls of the latest frame carry the automation key `key`.
+    pub(crate) fn count_keyed(&self, key: &str) -> usize {
+        self.fixture.tree().find_key(key).len()
+    }
+
     /// The value texts of the latest frame's controls, in tree order.
     pub(crate) fn values(&self) -> Vec<String> {
         let tree = self.fixture.tree();

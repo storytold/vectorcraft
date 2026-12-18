@@ -18927,8 +18927,10 @@ outside its range is refused with `` `warichuLines` must be a whole number from 
 undo step; a `text.setFormat` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
 values the selected characters share, a blank field where they differ; OK sends the values that changed and leaves a
 blank field's value alone. Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
-icons for the alignments it shares; none is pressed while the characters differ. Setting the dialog's `warichuAlign`
-field to a value that is not one of those ids is refused and leaves the field as it was. OK with a field that is not a number returns `Lines must be a number`,
+icons for the alignments it shares; the dialog opens with none pressed when the characters differ. The row's automation
+key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
+Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
+was. OK with a field that is not a number returns `Lines must be a number`,
 `Line Gap must be a number` or `Scale must be a number` and keeps the dialog open.
 
 ```json

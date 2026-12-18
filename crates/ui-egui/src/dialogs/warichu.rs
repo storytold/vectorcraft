@@ -7,8 +7,8 @@
 //!
 //! Fields: `warichuLines` (1..6), `warichuGap` (pt, 0..100), `warichuScale` (%, 10..100) and
 //! `warichuAlign`, as `text.setFormat` takes them. Alignment is a row of icon buttons, one per
-//! alignment, that show how the Warichu lines sit relative to the parent text; the alignments the
-//! Paragraph panel also has use its icons.
+//! alignment of the lines within the Warichu block; the alignments the Paragraph panel also has
+//! use its icons.
 //!
 //! Behavior reference (public documentation):
 //! <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>.
@@ -16,6 +16,7 @@
 use craft::behavior::{IconId, Mixed};
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 // PLAN: assumed path of `UnitKind`
 use craft::ui::runtime::env::UnitKind;
@@ -60,18 +61,27 @@ pub(super) fn set_shared(fields: &mut DialogFields, key: &str, shared: Option<im
     }
 }
 
-/// The icon of the Alignment button `id`: the Paragraph panel's icon for the same alignment, and
-/// its own icon for Auto.
-fn align_icon(id: &str) -> &'static str {
-    crate::panels::paragraph::ALIGNMENTS.iter().find(|(_, _, _, value)| *value == id).map_or("dc-warichu-auto", |(_, icon, _, _)| icon)
+/// The icon of the Alignment button for `align`: the Paragraph panel's icon for the same
+/// alignment, and its own icon for Auto.
+fn align_icon(align: WarichuAlign) -> &'static str {
+    match align {
+        WarichuAlign::Auto => "dc-warichu-auto",
+        WarichuAlign::Left => "dc-para-left",
+        WarichuAlign::Center => "dc-para-center",
+        WarichuAlign::Right => "dc-para-right",
+        WarichuAlign::JustifyLeft => "dc-para-justify-left",
+        WarichuAlign::JustifyCenter => "dc-para-justify-center",
+        WarichuAlign::JustifyRight => "dc-para-justify-right",
+        WarichuAlign::JustifyAll => "dc-para-justify-all",
+    }
 }
 
-/// The Alignment buttons: one icon button per alignment, named by its label, with none pressed
-/// while the characters differ. A click sets `warichuAlign` to the alignment's id. The row keeps
-/// the automation key `warichuSettings.warichuAlign`, and each button adds its id to it.
+/// The Alignment buttons: one icon button per alignment, named by its label. The dialog opens with
+/// none pressed when the characters differ. A click sets `warichuAlign` to the alignment's id. The
+/// row keeps the automation key `warichuSettings.warichuAlign`, and each button adds its id to it.
 fn align_row(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomContext) -> egui::Response {
     let entries: Vec<Entry<&'static str>> =
-        aligns().into_iter().map(|(id, label)| Entry::new(id, label).icon(IconId::new(align_icon(id))).key(id)).collect();
+        WarichuAlign::ALL.into_iter().zip(aligns()).map(|(a, (id, label))| Entry::new(id, label).icon(IconId::new(align_icon(a))).key(id)).collect();
     let shown = fields.text(KEYS[3]).and_then(|id| aligns().into_iter().find(|(held, _)| *held == id)).map(|(id, _)| id);
     let bound = shown.map_or(Mixed::Mixed, Mixed::Same);
     let mut row = Segmented::new(tl!("Alignment:"), Bind::given(bound), &entries);
@@ -87,14 +97,15 @@ fn align_row(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomContex
     shown_row.response
 }
 
-/// Sets `warichuAlign` from automation: the id of a [`WarichuAlign`], refused otherwise.
+/// Sets `warichuAlign` from automation: the id of a [`WarichuAlign`], refused otherwise with the
+/// refusal every dialog field gives a value it does not take.
 fn set_align(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
     match value.as_str().filter(|id| WarichuAlign::from_id(id).is_some()) {
         Some(id) => {
             fields.set(key, id);
             Ok(())
         }
-        None => Err(format!("{key}: expected one of {}, got {value}", WarichuAlign::ALL.map(|a| a.id()).join(", "))),
+        None => Err(FieldRefusal::Rejects(&value).message(key)),
     }
 }
 
@@ -309,6 +320,7 @@ mod tests {
         panel.click("Align center");
         panel.frame();
         assert!(pressed(&panel, "Align center"));
+        assert_eq!(panel.count_keyed("warichuSettings.warichuAlign"), 1, "the row keeps the field's automation key");
         assert_eq!(panel.automation_key("Align center").as_deref(), Some("warichuSettings.warichuAlign.center"));
         assert!(!pressed(&panel, "Justify with last line aligned right"));
         panel.click("OK");
@@ -335,7 +347,7 @@ mod tests {
         let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
         panel.app().run("ui.warichuSettings", json!({})).unwrap();
         panel.frame();
-        assert_eq!(aligns().map(|(_, label)| pressed(&panel, label)), [false; 8], "no alignment is pressed");
+        assert_eq!(aligns().map(|(_, label)| panel.toggled(label)), [Some(Mixed::Same(false)); 8], "no alignment is pressed");
         panel.click("OK");
         assert_eq!(settings(&panel.app(), id), mixed, "OK without a click keeps each run's alignment");
 
