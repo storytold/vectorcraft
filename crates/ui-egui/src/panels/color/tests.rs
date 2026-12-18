@@ -1182,6 +1182,30 @@ fn a_tint_that_fails_leaves_the_color_guide_base() {
     assert_eq!(app.ui.color_guide_base, None, "the failed tint is not the base");
 }
 
+/// While a plug-in run holds the documents, a color or tint picked in the panel is refused: the refusal shows in the
+/// status line, the fill keeps its paint and the pick does not become the Color Guide's base.
+#[test]
+fn a_pick_refused_while_a_run_holds_the_documents_shows_its_error() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+        app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    });
+    let tgt = target_now(&app);
+    let fill = app.session.paint.fill.clone();
+    app.ui.color_guide_base = None;
+    for phase in [Live::Dragging, Live::Released] {
+        app.status("");
+        choose(&mut app, &tgt, Color::rgb8(255, 0, 0), phase, false);
+        assert_eq!(app.ui.status, busy, "{phase:?}: the refused pick shows why");
+        app.status("");
+        choose_tint(&mut app, &tgt, tgt.tint().expect("the tint"), 0.3, phase);
+        assert_eq!(app.ui.status, busy, "{phase:?}: the refused tint shows why");
+    }
+    assert_eq!(app.session.paint.fill, fill, "the fill keeps its paint");
+    assert_eq!(app.ui.color_guide_base, None, "a refused pick is not the base");
+}
+
 /// The number the Cyan field of `panel` shows, without its unit.
 fn shown_cyan(panel: &crate::tests::panel_harness::Panel) -> String {
     let shown = panel.value_role("Cyan", craft::ui::contract::Role::SPIN_BUTTON).unwrap_or_default();

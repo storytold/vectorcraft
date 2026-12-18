@@ -520,18 +520,26 @@ pub(crate) fn recolor_stop(
 }
 
 /// [`apply`] a color chosen in the panel; once the pick ends, it also becomes the Color Guide's
-/// base color. A pick that fails, as with no document open, does not become the base.
+/// base color. A pick that fails, as with no document open or while a plug-in run holds the documents, does not
+/// become the base, and its error shows in the status line.
 fn choose(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind: bool) {
-    if try_apply(app, tgt, c, phase, behind).is_ok() && phase == Live::Released {
-        super::color_guide::choose_base(app, c);
+    match try_apply(app, tgt, c, phase, behind) {
+        Ok(()) if phase == Live::Released => super::color_guide::choose_base(app, c),
+        Ok(()) => {}
+        Err(e) => app.status(e),
     }
 }
 
 /// [`apply_tint`] a tint chosen with the T slider; once the drag ends, the tinted swatch also becomes the Color
-/// Guide's base color. A tint that fails, as with no document open, does not become the base.
+/// Guide's base color. A tint that fails, as with no document open or while a plug-in run holds the documents, does
+/// not become the base, and its error shows in the status line.
 fn choose_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) {
-    if apply_tint(app, tgt, tint, t, phase).is_ok() && phase == Live::Released {
-        super::color_guide::choose_linked_base(app, tint.base.tinted(t), Some((tint.swatch.clone(), t)));
+    match apply_tint(app, tgt, tint, t, phase) {
+        Ok(()) if phase == Live::Released => {
+            super::color_guide::choose_linked_base(app, tint.base.tinted(t), Some((tint.swatch.clone(), t)));
+        }
+        Ok(()) => {}
+        Err(e) => app.status(e),
     }
 }
 
