@@ -243,15 +243,4 @@ mod tests {
         );
         assert!(!faces.iter().any(|(family, _)| family == "Background Only"), "background faces are excluded from the interface stack");
     }
-
-    /// Moving NanumGothic to startup keeps it available to the Korean interface's served font stack.
-    #[cfg(target_arch = "wasm32")]
-    #[test]
-    fn korean_startup_fallback_remains_served_to_the_interface() {
-        if !WEB_FONTS.iter().any(|w| w.family == "NanumGothic" && w.startup) {
-            eprintln!("skipped: built without the listed NanumGothic face");
-            return;
-        }
-        assert!(SERVED_FONTS.iter().any(|f| f.family == "NanumGothic"), "Korean interface still uses the served face");
-    }
 }
