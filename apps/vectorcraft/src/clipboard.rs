@@ -22,7 +22,9 @@
 use std::io::Read;
 use std::path::PathBuf;
 
-use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, LaterRead, SystemClipboard, TryLaterRead};
+#[cfg(all(unix, not(target_os = "macos")))]
+use craft::platform::clipboard::TryLaterReadWithText;
+use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, LaterRead, ProcessWide, SystemClipboard, TryLaterRead};
 use vectorcraft_engine::cmd::clipboard::{BITMAP, COPIES, FILE_HEAD, Flavour, PNG, TEXT, file_flavour};
 use vectorcraft_ui_egui::sysclip::CLIPBOARD_LIMITS;
 #[cfg(windows)]
@@ -145,6 +147,13 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
         })))
     }
 
+    /// The bitmap that replaces a picture's address, with the text seen after it arrived; copied
+    /// files are not asked for.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn try_read_later_with_text(&mut self, mimes: &[&str], limit: u64, text_limit: u64) -> Result<Option<TryLaterReadWithText>, ClipboardError> {
+        self.system(|s| s.try_read_later_with_text(&asked(mimes), limit, text_limit))
+    }
+
     fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
         self.system(|s| s.read_image(limit))
     }
@@ -189,7 +198,12 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
         self.system(|s| Ok(s.owns())).ok().flatten()
     }
 
-    fn process_wide(&self) -> bool {
+    /// On Windows the wrapper itself, so `holds_write`, which opens the clipboard, holds the lock.
+    fn process_wide(&mut self) -> Option<&mut dyn ProcessWide> {
+        #[cfg(windows)]
+        if self.serialized {
+            return self.system.process_wide().is_some().then_some(self as &mut dyn ProcessWide);
+        }
         self.system.process_wide()
     }
 
@@ -199,6 +213,19 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
 
     fn take_arrived(&mut self) -> bool {
         self.system.take_arrived()
+    }
+}
+
+/// The system clipboard's numbered writes, with `holds_write` under the clipboard lock.
+#[cfg(windows)]
+impl<B: ClipboardBackend> ProcessWide for Clipboard<B> {
+    // The number is the process's own count of its writes; reading it opens no clipboard, so a busy lock can't lose it.
+    fn written_serial(&mut self) -> u64 {
+        self.system.process_wide().map_or(0, |p| p.written_serial())
+    }
+
+    fn holds_write(&mut self, serial: u64) -> Option<bool> {
+        self.system(|s| Ok(s.process_wide().and_then(|p| p.holds_write(serial)))).ok().flatten()
     }
 }
 
@@ -741,7 +768,7 @@ mod win {
     /// formats unchanged (the owner rendering a format it offered when it is read), so the same
     /// paste can read more formats after delayed rendering.
     fn with_unchanged<T>(copied: Option<&ClipboardStamp>, mode: OpenMode, read: impl FnOnce() -> T) -> Result<T, ClipboardReadError> {
-        let (rendered, session) = lock_and(mode, |_| ClipboardSession::open().ok())?;
+        let (rendered, session) = lock_and(mode, |attempts| ClipboardSession::open_attempts(attempts).ok())?;
         let mut open = Session { _session: session, rendered };
         let before = open_stamp();
         if copied.is_some_and(|copied| !same_offer(copied, &before, open.rendered.as_ref())) {
@@ -1069,6 +1096,8 @@ mod tests {
         files_fail: Option<ClipboardError>,
         flavors: Vec<Flavor>,
         file_reads: usize,
+        /// The types each read with text asked for, in order.
+        asked_with_text: Vec<Vec<String>>,
     }
 
     impl ClipboardBackend for Fake {
@@ -1092,6 +1121,20 @@ mod tests {
             mimes
                 .iter()
                 .any(|&mime| self.flavors.iter().any(|f| f.mime == mime) || (mime == craft::platform::clipboard::URI_LIST && self.files.is_some()))
+        }
+        /// The flavour with the clipboard's text, as the system clipboard observes it on Linux.
+        fn try_read_later_with_text(
+            &mut self,
+            mimes: &[&str],
+            limit: u64,
+            _: u64,
+        ) -> Result<Option<craft::platform::clipboard::TryLaterReadWithText>, ClipboardError> {
+            self.asked_with_text.push(mimes.iter().map(|&m| m.to_owned()).collect());
+            let text = self.read(&[TEXT], limit)?.map(|f| f.data);
+            Ok(self.read(mimes, limit)?.map(|flavor| {
+                Box::new(move || Ok(Some(craft::platform::clipboard::FlavorWithText { flavor, text })))
+                    as craft::platform::clipboard::TryLaterReadWithText
+            }))
         }
     }
 
@@ -1182,6 +1225,24 @@ mod tests {
         let later = cb.try_read_later(&[PDF], 1 << 30).unwrap().expect("the PDF is held");
         assert_eq!(later().err(), too_large);
         assert_eq!(cb.read(&[PNG], 1 << 30).unwrap().map(|f| f.data.len()), Some(MAX_BYTES + 1));
+    }
+
+    /// The bitmap that replaces a picture's address comes with the text seen after it, asked for as
+    /// a PNG first; the copied files are not listed.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_bitmap_read_with_text_passes_the_text_on() {
+        let fake = Fake {
+            files: Some(vec![PathBuf::from("/art.svg")]),
+            flavors: vec![Flavor::new(TEXT, b"https://example.com/a.png".to_vec()), Flavor::new(PNG, png(2, 2))],
+            ..Fake::default()
+        };
+        let mut cb = fake_clipboard(fake);
+        let read = cb.try_read_later_with_text(&[BITMAP], u64::MAX, 1024).unwrap().expect("the PNG is held");
+        let read = read().unwrap().expect("the PNG is read");
+        assert_eq!((read.flavor.mime.as_ref(), read.text.as_deref()), (PNG, Some(&b"https://example.com/a.png"[..])));
+        assert_eq!(cb.system.asked_with_text, [vec![PNG.to_owned(), BITMAP.to_owned()]]);
+        assert_eq!(cb.system.file_reads, 0, "the copied files are not listed");
     }
 
     #[test]
