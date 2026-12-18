@@ -2705,6 +2705,20 @@ empty `boxes`, and `thumbnail: 1` shows what that page prints. A page whose `Use
 opens at its size in points, the file's numbers times the `UserUnit` (one above 75,000 counts as 75,000), and
 `document.pdfInfo` gives its size and boxes in points too. A `.ai` whose editing data has its artboards in the units of
 such a page opens from that data at the page's size.
+
+To keep filled AcroForm fields, open the whole PDF as editable artwork (`linkPages: false`) and
+export all artboards in their original order and size with `document.exportPdf`. The fields stay
+interactive in PDF readers with Preserve Editing on or off. VectorCraft keeps existing appearances
+and values. It doesn't display or edit the fields on the canvas or generate missing appearances.
+After a reader changes a field, reopening the PDF takes the current values from the PDF itself.
+
+This works for unrotated pages with the selected box starting at (0, 0) and one point per unit.
+Import warns when it leaves out a form, including for linked pages, page ranges that omit or
+reorder pages, XFA, signed forms, actions and forms that exceed the reader's limits. Editing and
+exporting cannot preserve a digital signature. For artwork carrying a form, export refuses page
+subsets, reordering, resizing, extra bleed, printer's marks, PDF/A, PDF/X and `useArtboards: false`.
+Export Selection includes only the selected artwork and omits the document's form fields.
+
 `linkPages: true` (File › Open's Import PDF dialog: Import PDF pages as links) opens each page `pages` picks as a
 placed document linked to that page of the file, as `file.place` with `link` places one, instead of as editable art.
 Each page gets an artboard of its `cropTo` box (`bounding`: its art's bounds; a blank page gets its crop box), in a row from the left 36 pt apart, and

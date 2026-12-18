@@ -44,6 +44,7 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod acroform;
 mod editing;
 mod encrypt;
 mod export;
@@ -75,6 +76,7 @@ mod streams;
 mod surface;
 mod syntax;
 
+pub use acroform::{LINKED_FORM_NOTE, has_form, is_form_loss, without_form};
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
 pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};

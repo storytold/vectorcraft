@@ -57,6 +57,7 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     // The pages come from the artboards, which baking leaves as they are. The version a long page
     // raises the file to decides whether the layers are written, so it is settled before baking.
     let pages = pages(doc, opts)?;
+    let form = crate::acroform::prepare(doc, &pages, set.standard)?;
     let raised = for_long_pages(set, &pages)?;
     let set = raised.as_ref().unwrap_or(set);
     // Live geometry effects export as their result, in symbols' art too; raster effects are
@@ -199,6 +200,10 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     warnings.extend(more);
     settings.extend(catalog);
     let bytes = crate::post::user_units(bytes, &units)?;
+    let bytes = match form {
+        Some(form) => form.write(bytes, &units)?,
+        None => bytes,
+    };
     // A PDF 1.5 file written as PDF 1.6 keeps the encryption PDF 1.5 has (128-bit RC4).
     let bytes = crate::post::finish(bytes, opts, native.is_some(), &mut settings)?;
     warnings.dedup();

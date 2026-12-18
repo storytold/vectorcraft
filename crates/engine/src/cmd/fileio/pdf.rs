@@ -309,6 +309,9 @@ pub const EDITING_NEEDS_THE_ARTBOARDS: &str =
 /// artboards.
 pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(Vec<u8>, Vec<Note>)>> {
     let Some((art, mut q)) = art_page(cmd, doc, p)? else { return Ok(None) };
+    if vectorcraft_pdf::has_form(doc) {
+        return Err(bad(cmd, "use the original artboards to keep interactive PDF form fields"));
+    }
     let left_out = settings(cmd, &q)?.preserve_editing;
     if left_out && let Some(o) = q.as_object_mut() {
         o.insert("preserveEditing".into(), json!(false));
@@ -545,8 +548,11 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
     let (full, placed) = crate::cmd::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
     let mut notes: Vec<Note> = placed.into_iter().map(Note::loss).collect();
-    // The editing data leaves out an Export for Screens folder outside the read roots.
-    let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
+    // Keep the fields only in the PDF. A reader may change them without changing the art.
+    let native = || {
+        let art = vectorcraft_pdf::without_form(doc);
+        Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(&art), false))
+    };
     let private = |art: &Document| {
         let art = art.without_edit_modes();
         if !has_pasteboard_art(&art) {

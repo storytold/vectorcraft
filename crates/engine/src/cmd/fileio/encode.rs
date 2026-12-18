@@ -955,7 +955,8 @@ pub(super) fn page_rect(f: &Format, p: &Value) -> Result<Option<Rect>> {
 
 /// A copy of `doc` with one artboard, `rect` (exports of the art's or the selection's bounds).
 pub(super) fn single_artboard(doc: &Document, rect: Rect, name: &str) -> Document {
-    with_single_artboard(doc.clone(), rect, name)
+    // A selection can cover exactly the original page. It still mustn't disclose its fields.
+    with_single_artboard(vectorcraft_pdf::without_form(doc).into_owned(), rect, name)
 }
 
 /// `d` with one artboard, `rect`.
