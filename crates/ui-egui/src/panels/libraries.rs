@@ -25,7 +25,7 @@ use craft::ui::contract::{
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
+use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeAction, NoticeIcon, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -586,6 +586,7 @@ impl<'a> View<'a> {
     ) {
         for event in events {
             let act = match event {
+                CollectionEvent::Item(key, RowEvent::ThumbClicked { clicks: 2, .. }) if kind == ItemKind::Color => Some(Act::EditColor(key)),
                 CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => {
                     let rest: Vec<&str> = keys.iter().copied().filter(|key| *key != after.key).collect();
                     Some(self.moved(kind, &after.key, beside(&rest, after.to), group))
