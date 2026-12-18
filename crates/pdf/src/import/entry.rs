@@ -354,7 +354,7 @@ fn warn_missing_fonts(b: &mut Builder, doc: &Document) {
     let mut live = std::collections::HashSet::new();
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
-            live.extend(t.runs.iter().map(|r| r.style.family.clone()));
+            live.extend(t.runs.iter().map(|r| r.style.font_family.clone()));
             for font in t.file_fonts_in_use() {
                 if t.file_fonts.as_ref().and_then(|fonts| fonts.face(&font.key)).is_some() {
                     bound.insert(font.family.clone());
