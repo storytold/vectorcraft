@@ -1,4 +1,4 @@
-use super::state::{SUBJECT_COMMANDS, enabled, has_subject, waits_for_ime};
+use super::state::{SUBJECT_COMMANDS, has_subject, waits_for_ime};
 use super::{Value, VectorcraftApp, json};
 
 /// What a menu click runs: items whose label ends with "…" and that carry default params open a
@@ -74,6 +74,8 @@ pub(crate) fn graph_dialog(app: &mut VectorcraftApp, id: &str) -> Result<Value, 
     crate::dialogs::graph_type::open(app)
 }
 
+/// Runs a UI action, opening its dialog when it needs input. Menu, shortcut, and palette callers check availability
+/// before dispatch. A panel can edit a covered document and bring it back into view.
 pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     if waits_for_ime(app, id) {
         return;
@@ -89,8 +91,8 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     if vectorcraft_engine::waits_for_plugin_loads(id) {
         app.session.finish_plugin_loads();
     }
-    // A shortcut or a palette pick on a filter plug-in does nothing while its menu item is dimmed.
-    if id == "plugin.dialog" && !enabled(app, id) {
+    // A filter plug-in needs an active document.
+    if id == "plugin.dialog" && app.session.active().is_none() {
         return;
     }
     if SUBJECT_COMMANDS.contains(&id)
