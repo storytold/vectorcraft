@@ -344,6 +344,24 @@ fn key_object_transform_each_is_opt_in_and_keeps_each_objects_center() {
 }
 
 #[test]
+fn key_object_set_bounds_preview_fits_the_key_but_transforms_every_selected_root() {
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let other = rect(&mut s, 40.0, 0.0, 40.0, 20.0);
+    s.execute("select.set", &json!({"ids": [key.0, other.0]})).unwrap();
+    s.execute("select.key", &json!({"id": key.0})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": true})).unwrap();
+    s.begin_interaction("Bounding Box").unwrap();
+    s.preview("object.setBounds", &json!({"width": 40.0, "keyObjectEach": true})).unwrap();
+
+    let key_bounds = s.doc().unwrap().doc.bounds_of(&[key], false).unwrap();
+    let other_bounds = s.doc().unwrap().doc.bounds_of(&[other], false).unwrap();
+    assert_eq!(key_bounds.width(), 40.0);
+    assert_eq!(other_bounds.width(), 80.0);
+    assert_eq!((other_bounds.x0 + other_bounds.x1) / 2.0, 60.0);
+}
+
+#[test]
 fn named_transform_commands_keep_explicit_origins_while_tool_previews_use_key_centers() {
     let make = |enabled: bool| {
         let mut s = session();
