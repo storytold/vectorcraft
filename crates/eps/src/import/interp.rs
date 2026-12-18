@@ -98,6 +98,7 @@ pub(crate) struct Interp<'a> {
     /// Name allocations already charged, retained so pointer identity remains valid after source
     /// objects are dropped and aliases can be recognized without relying on reference counts.
     charged_names: Vec<Rc<str>>,
+    charged_name_ptrs: HashSet<usize>,
     seed: u32,
     /// The `save`s not restored yet, oldest first.
     saves: Vec<SaveMark>,
@@ -267,6 +268,7 @@ impl<'a> Interp<'a> {
             max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
             charged_names: Vec::new(),
+            charged_name_ptrs: HashSet::new(),
             seed: 1,
             saves: vec![],
             journal: vec![],
@@ -625,11 +627,17 @@ impl<'a> Interp<'a> {
     }
 
     fn charge_name(&mut self, name: &Rc<str>) -> Res {
-        if self.charged_names.iter().any(|known| Rc::ptr_eq(known, name)) {
+        let ptr = Rc::as_ptr(name) as *const () as usize;
+        if self.charged_name_ptrs.contains(&ptr) {
             return Ok(());
         }
-        let tracking = std::mem::size_of::<Rc<str>>();
+        // Charge the retained Rc plus a conservative allowance for both tracking containers.
+        // Lookup remains expected O(1), even when hostile input scans many distinct names.
+        let tracking = 4 * std::mem::size_of::<usize>();
         self.alloc(name.len().saturating_add(2 * std::mem::size_of::<usize>()).saturating_add(tracking))?;
+        self.charged_name_ptrs.try_reserve(1).map_err(|_| PsError::Limit("the program uses too much memory"))?;
+        self.charged_names.try_reserve(1).map_err(|_| PsError::Limit("the program uses too much memory"))?;
+        self.charged_name_ptrs.insert(ptr);
         self.charged_names.push(name.clone());
         Ok(())
     }
@@ -1922,7 +1930,7 @@ mod dictionary_accounting_tests {
         let key = Key::Name(Rc::from("temporary-string-key"));
         let before = interp.allocated;
         interp.reserve_dict_entry(&mut literal, &key).unwrap();
-        assert!(interp.allocated >= before + "temporary-string-key".len() + 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Rc<str>>());
+        assert!(interp.allocated >= before + "temporary-string-key".len() + 6 * std::mem::size_of::<usize>());
     }
 
     #[test]
@@ -1949,7 +1957,7 @@ mod dictionary_accounting_tests {
         let name = interp.scanned(Obj::Name(Rc::from("retained-name")), false).unwrap();
 
         assert!(matches!(name, Obj::Name(_)));
-        assert_eq!(interp.allocated - before, "retained-name".len() + 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Rc<str>>());
+        assert_eq!(interp.allocated - before, "retained-name".len() + 6 * std::mem::size_of::<usize>());
     }
 
     #[test]
