@@ -113,7 +113,7 @@ mod stroke;
 mod style;
 pub use style::styled_node;
 pub mod stylelib;
-mod svg_source;
+pub(crate) mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
 pub mod materials;

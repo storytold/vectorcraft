@@ -32,6 +32,21 @@ fn document(s: &mut Session) -> Value {
     s.execute("document.json", &json!({})).unwrap()
 }
 
+/// `params` with the base a patch names: `uid`, `revision` and `identity` from `base`, which is
+/// `document.inspect`'s reply or a patch's.
+fn based(mut params: Value, base: &Value) -> Value {
+    for key in ["uid", "revision", "identity"] {
+        params[key] = base[key].clone();
+    }
+    params
+}
+
+/// Sends `params` as `document.patch` made from the document as it is now.
+fn patch(s: &mut Session, params: &Value) -> vectorcraft_engine::Result<Value> {
+    let base = s.execute("document.inspect", &json!({}))?;
+    s.execute("document.patch", &based(params.clone(), &base))
+}
+
 #[test]
 fn inserts_replaces_orders_and_removes_as_one_undo_step() {
     let (mut s, layer, [a, b, c]) = three_rectangles();
@@ -44,18 +59,17 @@ fn inserts_replaces_orders_and_removes_as_one_undo_step() {
     }
     let mut moved = node(&mut s, b);
     moved["kind"]["path"]["subpaths"][0]["anchors"][0]["p"] = json!([0.0, 0.0]);
-    let result = s
-        .execute(
-            "document.patch",
-            &json!({
-                "label": "Script",
-                "insert": [{"parent": layer, "node": copy}],
-                "replace": [moved],
-                "order": [{"parent": layer, "children": [{"new": 0}, b, a]}],
-                "remove": [c],
-            }),
-        )
-        .unwrap();
+    let result = patch(
+        &mut s,
+        &json!({
+            "label": "Script",
+            "insert": [{"parent": layer, "node": copy}],
+            "replace": [moved],
+            "order": [{"parent": layer, "children": [{"new": 0}, b, a]}],
+            "remove": [c],
+        }),
+    )
+    .unwrap();
     let new = result["ids"][0].as_u64().unwrap();
     assert!(![a, b, c].contains(&new), "the insert gets a new id");
     assert_eq!(children(&s, layer), [new, b, a], "the new object is placed by {{new: 0}}");
@@ -76,7 +90,7 @@ fn a_container_sent_without_children_keeps_them() {
     let mut renamed = node(&mut s, group);
     renamed["name"] = json!("Pair");
     renamed["kind"].as_object_mut().unwrap().remove("children");
-    s.execute("document.patch", &json!({"replace": [renamed]})).unwrap();
+    patch(&mut s, &json!({"replace": [renamed]})).unwrap();
     let doc = &s.active().unwrap().doc;
     assert_eq!(doc.node(NodeId(group)).unwrap().name.as_deref(), Some("Pair"));
     assert_eq!(children(&s, group), [a, b]);
@@ -89,7 +103,7 @@ fn order_moves_objects_from_other_parents() {
     s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
     let group = id(&s.execute("object.group", &json!({})).unwrap());
     // c moves into the group, between a and b.
-    s.execute("document.patch", &json!({"order": [{"parent": group, "children": [a, c, b]}]})).unwrap();
+    patch(&mut s, &json!({"order": [{"parent": group, "children": [a, c, b]}]})).unwrap();
     assert_eq!(children(&s, group), [a, c, b]);
     assert_eq!(children(&s, layer), [group]);
 }
@@ -99,7 +113,7 @@ fn order_moves_objects_from_other_parents() {
 fn order_moves_only_layers_into_the_layer_list() {
     let (mut s, layer, [a, ..]) = three_rectangles();
     let before = document(&mut s);
-    assert!(s.execute("document.patch", &json!({"order": [{"parent": null, "children": [layer, a]}]})).is_err());
+    assert!(patch(&mut s, &json!({"order": [{"parent": null, "children": [layer, a]}]})).is_err());
     assert_eq!(document(&mut s), before);
 }
 
@@ -121,7 +135,7 @@ fn a_failing_patch_changes_nothing() {
         json!({"insert": [{"parent": layer, "node": {"kind": {"type": "nonsense"}}}]}),
     ];
     for params in failures {
-        assert!(s.execute("document.patch", &params).is_err(), "{params}");
+        assert!(patch(&mut s, &params).is_err(), "{params}");
         assert_eq!(document(&mut s), before, "{params}");
     }
 }
@@ -138,7 +152,7 @@ fn written_objects_stay_on_the_canvas() {
         anchor["p"][0] = json!(anchor["p"][0].as_f64().unwrap() + 1e7);
     }
     for params in [json!({"replace": [far]}), json!({"insert": [{"parent": layer, "node": far}]})] {
-        assert!(s.execute("document.patch", &params).is_err(), "{params}");
+        assert!(patch(&mut s, &params).is_err(), "{params}");
         assert_eq!(document(&mut s), before, "{params}");
     }
 }
@@ -159,7 +173,7 @@ fn what_written_objects_hold_stays_on_the_canvas() {
         anchor["p"][0] = json!(anchor["p"][0].as_f64().unwrap() + 1e7);
     }
     for params in [json!({"replace": [far]}), json!({"insert": [{"parent": layer, "node": far}]})] {
-        assert!(s.execute("document.patch", &params).is_err(), "{params}");
+        assert!(patch(&mut s, &params).is_err(), "{params}");
         assert_eq!(document(&mut s), before, "{params}");
     }
 }
@@ -168,14 +182,14 @@ fn what_written_objects_hold_stays_on_the_canvas() {
 #[test]
 fn extend_drops_what_was_undone() {
     let (mut s, layer, [a, b, _]) = three_rectangles();
-    let step = s.execute("document.patch", &json!({"remove": [b]})).unwrap()["step"].clone();
+    let step = patch(&mut s, &json!({"remove": [b]})).unwrap()["step"].clone();
     // An edit undone again: the patch's step is the newest one, and the edit's is to redo.
     let d = id(&s.execute("shape.rectangle", &json!({"x": 130, "y": 10, "width": 30, "height": 30})).unwrap());
     s.execute("edit.undo", &json!({})).unwrap();
     let mut renamed = node(&mut s, a);
     renamed["name"] = json!("script");
     let steps = s.active().unwrap().history.undo.len();
-    s.execute("document.patch", &json!({"replace": [renamed], "extend": step})).unwrap();
+    patch(&mut s, &json!({"replace": [renamed], "extend": step})).unwrap();
     assert_eq!(s.active().unwrap().history.undo.len(), steps, "the patch extends the step");
     let _ = s.execute("edit.redo", &json!({}));
     assert_eq!(node(&mut s, a)["name"], "script", "a redo doesn't throw the patch away");
@@ -190,7 +204,7 @@ fn a_patch_left_out_entirely_records_nothing() {
     s.execute("edit.undo", &json!({})).unwrap();
     let copy = s.active().unwrap().doc.clone();
     let params = json!({"replace": [renamed(&copy, a)], "keep": {"objects": [a], "lists": []}});
-    let result = s.execute("document.patch", &params).unwrap();
+    let result = patch(&mut s, &params).unwrap();
     assert_eq!(result["skipped"], json!([a]));
     assert!(result.get("step").is_none(), "no step: {result}");
     s.execute("edit.redo", &json!({})).unwrap();
@@ -208,8 +222,8 @@ fn extend_leaves_other_documents_undo_groups_open() {
     s.execute("file.new", &json!({})).unwrap();
     let other = s.active().unwrap().doc.layers[0].id.0;
     let insert = json!([{"parent": other, "node": rectangle}]);
-    let step = s.execute("document.patch", &json!({"insert": insert})).unwrap()["step"].clone();
-    s.execute("document.patch", &json!({"insert": insert, "extend": step})).unwrap();
+    let step = patch(&mut s, &json!({"insert": insert})).unwrap()["step"].clone();
+    patch(&mut s, &json!({"insert": insert, "extend": step})).unwrap();
     s.execute("document.activate", &json!({"index": 0})).unwrap();
     s.end_undo_group(true);
     assert!(!children(&s, layer).contains(&d), "canceling the first document's group takes back its edit");
@@ -220,10 +234,10 @@ fn extend_leaves_other_documents_undo_groups_open() {
 fn the_last_layer_stays() {
     let (mut s, layer, _) = three_rectangles();
     let before = document(&mut s);
-    assert!(s.execute("document.patch", &json!({"remove": [layer]})).is_err());
+    assert!(patch(&mut s, &json!({"remove": [layer]})).is_err());
     assert_eq!(document(&mut s), before);
     let new_layer = node(&mut s, layer);
-    let result = s.execute("document.patch", &json!({"remove": [layer], "insert": [{"parent": null, "node": new_layer}]})).unwrap();
+    let result = patch(&mut s, &json!({"remove": [layer], "insert": [{"parent": null, "node": new_layer}]})).unwrap();
     let layers: Vec<u64> = s.active().unwrap().doc.layers.iter().map(|l| l.id.0).collect();
     assert_eq!(layers, [result["ids"][0].as_u64().unwrap()]);
 }
@@ -233,8 +247,8 @@ fn extend_adds_to_the_step_the_last_patch_recorded() {
     let (mut s, _, [a, b, _]) = three_rectangles();
     let before = document(&mut s);
     let steps = s.active().unwrap().history.undo.len();
-    let step = s.execute("document.patch", &json!({"label": "Script", "remove": [a]})).unwrap()["step"].clone();
-    let step = s.execute("document.patch", &json!({"label": "Script", "remove": [b], "extend": step})).unwrap()["step"].clone();
+    let step = patch(&mut s, &json!({"label": "Script", "remove": [a]})).unwrap()["step"].clone();
+    let step = patch(&mut s, &json!({"label": "Script", "remove": [b], "extend": step})).unwrap()["step"].clone();
     assert!(step.is_u64(), "an extended step is reported for the next patch");
     assert_eq!(s.active().unwrap().history.undo.len(), steps + 1, "the second patch extends the first one's step");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -245,9 +259,9 @@ fn extend_adds_to_the_step_the_last_patch_recorded() {
 #[test]
 fn extend_leaves_an_edit_made_since_alone() {
     let (mut s, layer, [a, b, _]) = three_rectangles();
-    let step = s.execute("document.patch", &json!({"remove": [a]})).unwrap()["step"].clone();
+    let step = patch(&mut s, &json!({"remove": [a]})).unwrap()["step"].clone();
     let d = id(&s.execute("shape.rectangle", &json!({"x": 130, "y": 10, "width": 30, "height": 30})).unwrap());
-    s.execute("document.patch", &json!({"remove": [b], "extend": step})).unwrap();
+    patch(&mut s, &json!({"remove": [b], "extend": step})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(children(&s, layer).contains(&b) && children(&s, layer).contains(&d), "an undo takes back the second patch alone");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -260,7 +274,7 @@ fn locked_art_stays_as_it_was() {
     let (mut s, layer, [a, b, c]) = three_rectangles();
     let mut locked = node(&mut s, b);
     locked["locked"] = json!(true);
-    s.execute("document.patch", &json!({"replace": [locked.clone()]})).unwrap();
+    patch(&mut s, &json!({"replace": [locked.clone()]})).unwrap();
     let before = document(&mut s);
     let mut moved = locked.clone();
     moved["kind"]["path"]["subpaths"][0]["anchors"][0]["p"] = json!([0.0, 0.0]);
@@ -271,18 +285,18 @@ fn locked_art_stays_as_it_was() {
         json!({"remove": [b]}),
         json!({"insert": [{"parent": layer, "node": group}], "order": [{"parent": {"new": 0}, "children": [b]}]}),
     ] {
-        assert!(s.execute("document.patch", &params).is_err(), "{params}");
+        assert!(patch(&mut s, &params).is_err(), "{params}");
         assert_eq!(document(&mut s), before, "{params}");
     }
     // Where it stacks is the objects around it's too: they can move over it.
-    s.execute("document.patch", &json!({"order": [{"parent": layer, "children": [c, b, a]}]})).unwrap();
+    patch(&mut s, &json!({"order": [{"parent": layer, "children": [c, b, a]}]})).unwrap();
     assert_eq!(children(&s, layer), [c, b, a]);
     locked["visible"] = json!(false);
-    s.execute("document.patch", &json!({"replace": [locked.clone()]})).unwrap();
+    patch(&mut s, &json!({"replace": [locked.clone()]})).unwrap();
     locked["locked"] = json!(false);
     locked["visible"] = json!(true);
-    s.execute("document.patch", &json!({"replace": [locked]})).unwrap();
-    s.execute("document.patch", &json!({"remove": [b]})).unwrap();
+    patch(&mut s, &json!({"replace": [locked]})).unwrap();
+    patch(&mut s, &json!({"remove": [b]})).unwrap();
     assert!(!children(&s, layer).contains(&b), "unlocked, it can be removed");
 }
 
@@ -292,8 +306,8 @@ fn edit_locked_changes_locked_art() {
     let (mut s, layer, [_, b, _]) = three_rectangles();
     let mut locked = node(&mut s, b);
     locked["locked"] = json!(true);
-    s.execute("document.patch", &json!({"replace": [locked]})).unwrap();
-    s.execute("document.patch", &json!({"remove": [b], "editLocked": true})).unwrap();
+    patch(&mut s, &json!({"replace": [locked]})).unwrap();
+    patch(&mut s, &json!({"remove": [b], "editLocked": true})).unwrap();
     assert!(!children(&s, layer).contains(&b));
 }
 
@@ -305,14 +319,14 @@ fn a_locked_layers_contents_stay_as_they_were() {
     locked["kind"].as_object_mut().unwrap().remove("children");
     locked["locked"] = json!(true);
     let held = children(&s, layer);
-    s.execute("document.patch", &json!({"replace": [locked]})).unwrap();
+    patch(&mut s, &json!({"replace": [locked]})).unwrap();
     assert_eq!(children(&s, layer), held, "sent without its children, it keeps them");
     let before = document(&mut s);
     let copy = node(&mut s, a);
     let mut renamed = node(&mut s, a);
     renamed["name"] = json!("script");
     for params in [json!({"replace": [renamed]}), json!({"remove": [a]}), json!({"insert": [{"parent": layer, "node": copy}]})] {
-        assert!(s.execute("document.patch", &params).is_err(), "{params}");
+        assert!(patch(&mut s, &params).is_err(), "{params}");
         assert_eq!(document(&mut s), before, "{params}");
     }
 }
@@ -335,10 +349,7 @@ fn a_patch_during_an_interaction_applies_beneath_it() {
         n
     };
     let (moved_a, moved_b, copy) = (moved(&mut s, a), moved(&mut s, b), node(&mut s, b));
-    let result = s
-        .execute(
-            "document.patch",
-            &json!({"replace": [moved_a, moved_b], "insert": [{"parent": layer, "node": copy}], "order": [{"parent": layer, "children": [a, b, c, {"new": 0}]}]}),
+    let result = patch(&mut s, &json!({"replace": [moved_a, moved_b], "insert": [{"parent": layer, "node": copy}], "order": [{"parent": layer, "children": [a, b, c, {"new": 0}]}]}),
         )
         .unwrap();
     let new = result["ids"][0].as_u64().unwrap();
@@ -360,7 +371,7 @@ fn a_patch_beneath_a_drag_deselects_what_it_removes() {
     s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
     s.begin_interaction("Opacity").unwrap();
     s.preview("object.setProps", &json!({"ids": [a], "opacity": 50})).unwrap();
-    s.execute("document.patch", &json!({"remove": [b]})).unwrap();
+    patch(&mut s, &json!({"remove": [b]})).unwrap();
     assert_eq!(s.active().unwrap().selection.objects, [NodeId(a)]);
 }
 
@@ -373,7 +384,7 @@ fn a_patch_beneath_an_interaction_drops_what_was_undone() {
     s.begin_interaction("Move").unwrap();
     s.preview("object.move", &json!({"ids": [a], "dx": 5, "dy": 0})).unwrap();
     let copy = node(&mut s, b);
-    s.execute("document.patch", &json!({"insert": [{"parent": layer, "node": copy}]})).unwrap();
+    patch(&mut s, &json!({"insert": [{"parent": layer, "node": copy}]})).unwrap();
     s.cancel_interaction().unwrap();
     let patched = document(&mut s);
     let _ = s.execute("edit.redo", &json!({}));
@@ -395,7 +406,7 @@ fn a_patch_beneath_an_interaction_drops_the_layer_reselect_kept_for_a_redo() {
     s.begin_interaction("Move").unwrap();
     s.preview("object.move", &json!({"ids": [a], "dx": 5, "dy": 0})).unwrap();
     let copy = node(&mut s, b);
-    let result = s.execute("document.patch", &json!({"insert": [{"parent": parent, "node": copy}]})).unwrap();
+    let result = patch(&mut s, &json!({"insert": [{"parent": parent, "node": copy}]})).unwrap();
     assert_eq!(result["ids"][0], layer, "the new object has the undone layer's id");
     s.cancel_interaction().unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
@@ -410,7 +421,7 @@ fn canceling_an_interaction_leaves_out_what_a_patch_removed() {
     s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
     s.begin_interaction("Move").unwrap();
     s.preview("object.move", &json!({"ids": [a], "dx": 5, "dy": 0})).unwrap();
-    s.execute("document.patch", &json!({"remove": [b]})).unwrap();
+    patch(&mut s, &json!({"remove": [b]})).unwrap();
     s.cancel_interaction().unwrap();
     let selected = &s.active().unwrap().selection.objects;
     assert!(selected.contains(&NodeId(a)) && !selected.contains(&NodeId(b)));
@@ -437,7 +448,7 @@ fn a_patch_during_a_tool_drag_applies_beneath_it() {
     let mut renamed = node(&mut s, b);
     renamed["name"] = json!("script");
     let read = node(&mut s, a);
-    s.execute("document.patch", &json!({"replace": [read, renamed]})).unwrap();
+    patch(&mut s, &json!({"replace": [read, renamed]})).unwrap();
     assert_eq!(x0(&s, a), dragged, "a stays where the drag has it");
     assert_eq!(node(&mut s, b)["name"], "script", "the rest applies");
     pointer(&mut s, PointerKind::Drag, 45.0);
@@ -462,7 +473,7 @@ fn a_patch_beneath_a_held_back_drag_keeps_the_drag() {
     assert_eq!(x0(&s, a), 10.0, "the move waits");
     let mut renamed = node(&mut s, b);
     renamed["name"] = json!("script");
-    s.execute("document.patch", &json!({"replace": [renamed]})).unwrap();
+    patch(&mut s, &json!({"replace": [renamed]})).unwrap();
     pointer(&mut s, PointerKind::Up, 35.0);
     assert!(x0(&s, a) > 10.0, "the release moves a");
     assert_eq!(node(&mut s, b)["name"], "script");
@@ -475,7 +486,7 @@ fn assets_let_go_of_art_removed_beneath_a_drag() {
     s.execute("assets.add", &json!({"ids": [b]})).unwrap();
     s.begin_interaction("Move").unwrap();
     s.preview("object.move", &json!({"ids": [a], "dx": 5, "dy": 0})).unwrap();
-    s.execute("document.patch", &json!({"remove": [b]})).unwrap();
+    patch(&mut s, &json!({"remove": [b]})).unwrap();
     assert!(s.active().unwrap().doc.assets.is_empty(), "the preview's asset lets go of b");
     s.commit_interaction().unwrap();
     assert!(s.active().unwrap().doc.assets.is_empty());
@@ -494,7 +505,7 @@ fn keep_leaves_out_what_changed_since_the_callers_copy() {
     old_a["name"] = json!("script");
     let mut old_b = serde_json::to_value(copy.node(NodeId(b)).unwrap()).unwrap();
     old_b["name"] = json!("script");
-    let result = s.execute("document.patch", &json!({"replace": [old_a, old_b], "keep": keep})).unwrap();
+    let result = patch(&mut s, &json!({"replace": [old_a, old_b], "keep": keep})).unwrap();
     assert_eq!(result["skipped"], json!([a]));
     assert_eq!(node(&mut s, b)["name"], "script", "the rest applies");
     assert_ne!(node(&mut s, a)["name"], "script", "the newer move stays");
@@ -510,7 +521,7 @@ fn keep_leaves_out_the_order_of_a_parent_that_keeps_a_removed_object() {
     s.execute("object.move", &json!({"ids": [b], "dx": 100, "dy": 0})).unwrap();
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
     let params = json!({"remove": [b], "order": [{"parent": layer, "children": [c, a]}], "replace": [renamed(&copy, a)], "keep": keep});
-    let result = s.execute("document.patch", &params).unwrap();
+    let result = patch(&mut s, &params).unwrap();
     assert_eq!(result["skipped"], json!([b, layer]));
     assert_eq!(children(&s, layer), [a, b, c]);
     assert_eq!(node(&mut s, a)["name"], "script", "the rest applies");
@@ -532,7 +543,7 @@ fn keep_leaves_out_the_order_an_object_would_have_left() {
         "replace": [renamed(&copy, a)],
         "keep": keep,
     });
-    let result = s.execute("document.patch", &params).unwrap();
+    let result = patch(&mut s, &params).unwrap();
     assert_eq!(result["skipped"], json!([layer, group]));
     assert_eq!(children(&s, group), [a, b]);
     assert_eq!(children(&s, layer), [c, group], "the newer order stays");
@@ -558,7 +569,7 @@ fn keep_leaves_out_the_order_a_new_object_would_have_left() {
         "replace": [renamed(&copy, c)],
         "keep": keep,
     });
-    let result = s.execute("document.patch", &params).unwrap();
+    let result = patch(&mut s, &params).unwrap();
     let new = result["ids"][0].as_u64().unwrap();
     assert_eq!(result["skipped"], json!([group, layer]));
     assert_eq!(children(&s, group), [b, a], "the newer order stays");
@@ -578,7 +589,7 @@ fn keep_reports_a_layer_order_left_out() {
     let now = layers(&s);
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
     let params = json!({"order": [{"parent": null, "children": [second, first]}], "replace": [renamed(&copy, a)], "keep": keep});
-    let result = s.execute("document.patch", &params).unwrap();
+    let result = patch(&mut s, &params).unwrap();
     assert_eq!(result["skipped"], json!([]));
     assert_eq!(result["skippedLayers"], true);
     assert_eq!(layers(&s), now, "the newer layer stays");
@@ -593,10 +604,10 @@ fn keep_leaves_out_what_a_container_held_before_it_became_a_path() {
     let copy = s.active().unwrap().doc.clone();
     let mut path = node(&mut s, c);
     path["id"] = json!(group);
-    s.execute("document.patch", &json!({"replace": [path]})).unwrap();
+    patch(&mut s, &json!({"replace": [path]})).unwrap();
     assert!(s.active().unwrap().doc.node(NodeId(group)).unwrap().children().is_none(), "a path now");
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
-    let result = s.execute("document.patch", &json!({"replace": [renamed(&copy, a), renamed(&copy, c)], "keep": keep})).unwrap();
+    let result = patch(&mut s, &json!({"replace": [renamed(&copy, a), renamed(&copy, c)], "keep": keep})).unwrap();
     assert_eq!(result["skipped"], json!([a]));
     assert_eq!(node(&mut s, c)["name"], "script", "the rest applies");
 }
@@ -615,10 +626,10 @@ fn keep_follows_objects_into_their_new_parent() {
         anchor["p"][0] = json!(anchor["p"][0].as_f64().unwrap() + 100.0);
     }
     let params = json!({"insert": [{"parent": null, "node": layer}], "replace": [moved], "order": [{"parent": {"new": 0}, "children": [group]}]});
-    s.execute("document.patch", &params).unwrap();
+    patch(&mut s, &params).unwrap();
     let moved = node(&mut s, a);
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
-    let result = s.execute("document.patch", &json!({"replace": [renamed(&copy, a)], "keep": keep})).unwrap();
+    let result = patch(&mut s, &json!({"replace": [renamed(&copy, a)], "keep": keep})).unwrap();
     assert_eq!(result["skipped"], json!([a]));
     assert_eq!(node(&mut s, a), moved, "the newer move stays");
 }
@@ -641,10 +652,10 @@ fn groups_swap_nesting() {
     let layer = s.active().unwrap().doc.layers[0].id.0;
     let before = document(&mut s);
     let cycle = json!({"order": [{"parent": inner, "children": [a, b, outer]}]});
-    assert!(s.execute("document.patch", &cycle).is_err());
+    assert!(patch(&mut s, &cycle).is_err());
     assert_eq!(document(&mut s), before);
     let swapped = json!({"order": [{"parent": inner, "children": [a, b, outer]}, {"parent": layer, "children": [inner]}]});
-    s.execute("document.patch", &swapped).unwrap();
+    patch(&mut s, &swapped).unwrap();
     assert_eq!(children(&s, layer), [inner]);
     assert_eq!(children(&s, inner), [a, b, outer]);
     assert_eq!(children(&s, outer), [c]);
@@ -666,7 +677,7 @@ fn keep_leaves_out_a_container_whose_own_fields_changed() {
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
     let mut stale = renamed(&copy, group);
     stale["kind"].as_object_mut().unwrap().remove("children");
-    let result = s.execute("document.patch", &json!({"replace": [stale], "keep": keep})).unwrap();
+    let result = patch(&mut s, &json!({"replace": [stale], "keep": keep})).unwrap();
     assert_eq!(result["skipped"], json!([group]));
     assert_eq!(node(&mut s, group)["visible"], false, "the newer change stays");
 }
@@ -683,7 +694,7 @@ fn keep_leaves_out_a_container_sent_whole_when_what_it_holds_changed() {
     for params in [json!({"replace": [renamed(&copy, group)]}), json!({"remove": [group]})] {
         let mut params = params;
         params["keep"] = keep.clone();
-        let result = s.execute("document.patch", &params).unwrap();
+        let result = patch(&mut s, &params).unwrap();
         assert_eq!(result["skipped"], json!([group]), "{params}");
         assert_eq!(node(&mut s, a), moved, "{params}");
     }
@@ -691,12 +702,12 @@ fn keep_leaves_out_a_container_sent_whole_when_what_it_holds_changed() {
     s.execute("select.set", &json!({"ids": [a]})).unwrap();
     s.execute("object.arrange.bringToFront", &json!({})).unwrap();
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
-    let result = s.execute("document.patch", &json!({"replace": [renamed(&copy, group)], "keep": keep})).unwrap();
+    let result = patch(&mut s, &json!({"replace": [renamed(&copy, group)], "keep": keep})).unwrap();
     assert_eq!(result["skipped"], json!([group]));
     assert_eq!(children(&s, group), [b, a], "the newer order stays");
     let mut fields = renamed(&copy, group);
     fields["kind"].as_object_mut().unwrap().remove("children");
-    let result = s.execute("document.patch", &json!({"replace": [fields], "keep": keep})).unwrap();
+    let result = patch(&mut s, &json!({"replace": [fields], "keep": keep})).unwrap();
     assert_eq!(result["skipped"], json!([]));
     assert_eq!(node(&mut s, group)["name"], "script");
     assert_eq!(children(&s, group), [b, a]);
@@ -713,7 +724,7 @@ fn keep_leaves_out_the_order_of_a_container_it_keeps_whole() {
     let mut stale = renamed(&copy, group);
     stale["kind"]["children"].as_array_mut().unwrap().retain(|child| child["id"] == json!(a));
     let params = json!({"replace": [stale, renamed(&copy, c)], "order": [{"parent": group, "children": [a]}], "keep": keep});
-    s.execute("document.patch", &params).unwrap();
+    patch(&mut s, &params).unwrap();
     assert_eq!(children(&s, group), [a, b]);
     assert_eq!(node(&mut s, b)["name"], "newer");
     assert_eq!(node(&mut s, c)["name"], "script", "the rest applies");
@@ -723,7 +734,7 @@ fn keep_leaves_out_the_order_of_a_container_it_keeps_whole() {
 #[test]
 fn keep_is_an_object() {
     let (mut s, layer, [a, ..]) = three_rectangles();
-    assert!(s.execute("document.patch", &json!({"remove": [a], "keep": [a]})).is_err());
+    assert!(patch(&mut s, &json!({"remove": [a], "keep": [a]})).is_err());
     assert!(children(&s, layer).contains(&a));
 }
 
@@ -737,7 +748,7 @@ fn keep_leaves_out_deleted_objects() {
     s.execute("edit.clear", &json!({})).unwrap();
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
     let params = json!({"replace": [renamed(&copy, a), renamed(&copy, c)], "remove": [group], "keep": keep});
-    let result = s.execute("document.patch", &params).unwrap();
+    let result = patch(&mut s, &params).unwrap();
     assert_eq!(result["skipped"], json!([group, a]));
     assert_eq!(node(&mut s, c)["name"], "script", "the rest applies");
 }
@@ -753,9 +764,9 @@ fn keep_leaves_out_an_order_of_a_deleted_object() {
     s.execute("edit.clear", &json!({})).unwrap();
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
     let mut params = json!({"replace": [renamed(&copy, a)], "order": [{"parent": group, "children": [c, a, b]}]});
-    assert!(s.execute("document.patch", &params).is_err());
+    assert!(patch(&mut s, &params).is_err());
     params["keep"] = keep;
-    let result = s.execute("document.patch", &params).unwrap();
+    let result = patch(&mut s, &params).unwrap();
     assert_eq!(result["skipped"], json!([group]));
     assert_eq!(node(&mut s, a)["name"], "script", "the rest applies");
     assert_eq!(children(&s, layer), [group]);
@@ -769,12 +780,12 @@ fn a_container_sent_whole_holds_only_what_it_held() {
     let before = document(&mut s);
     let mut whole = node(&mut s, group);
     whole["kind"]["children"].as_array_mut().unwrap().push(node(&mut s, c));
-    assert!(s.execute("document.patch", &json!({"replace": [whole]})).is_err());
+    assert!(patch(&mut s, &json!({"replace": [whole]})).is_err());
     assert_eq!(document(&mut s), before);
     // Its own children, in another order, are fine:
     let mut whole = node(&mut s, group);
     whole["kind"]["children"].as_array_mut().unwrap().reverse();
-    s.execute("document.patch", &json!({"replace": [whole]})).unwrap();
+    patch(&mut s, &json!({"replace": [whole]})).unwrap();
 }
 
 /// A container sent with its children keeps the objects the same patch inserts into it.
@@ -784,7 +795,7 @@ fn a_container_sent_whole_keeps_what_the_patch_inserts() {
     let mut whole = node(&mut s, group);
     whole["name"] = json!("Pair");
     let copy = node(&mut s, c);
-    let result = s.execute("document.patch", &json!({"insert": [{"parent": group, "node": copy}], "replace": [whole]})).unwrap();
+    let result = patch(&mut s, &json!({"insert": [{"parent": group, "node": copy}], "replace": [whole]})).unwrap();
     let new = result["ids"][0].as_u64().unwrap();
     assert_eq!(children(&s, group), [a, b, new]);
     assert_eq!(node(&mut s, group)["name"], "Pair");
@@ -799,23 +810,22 @@ fn new_parents_take_new_and_existing_children() {
     group["kind"] = json!({"type": "group", "children": []});
     group["name"] = json!("Group");
     let copy = node(&mut s, a);
-    let result = s
-        .execute(
-            "document.patch",
-            &json!({
-                "insert": [{"parent": layer, "node": group}, {"parent": {"new": 0}, "node": copy}],
-                "order": [
-                    {"parent": layer, "children": [a, {"new": 0}]},
-                    {"parent": {"new": 0}, "children": [b, {"new": 1}, c]},
-                ],
-            }),
-        )
-        .unwrap();
+    let result = patch(
+        &mut s,
+        &json!({
+            "insert": [{"parent": layer, "node": group}, {"parent": {"new": 0}, "node": copy}],
+            "order": [
+                {"parent": layer, "children": [a, {"new": 0}]},
+                {"parent": {"new": 0}, "children": [b, {"new": 1}, c]},
+            ],
+        }),
+    )
+    .unwrap();
     let ids: Vec<u64> = result["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
     assert_eq!(children(&s, layer), [a, ids[0]]);
     assert_eq!(children(&s, ids[0]), [b, ids[1], c], "b and c moved in, keeping their ids");
     let again = node(&mut s, a);
-    assert!(s.execute("document.patch", &json!({"insert": [{"parent": {"new": 0}, "node": again}]})).is_err(), "only an earlier insert");
+    assert!(patch(&mut s, &json!({"insert": [{"parent": {"new": 0}, "node": again}]})).is_err(), "only an earlier insert");
 }
 
 /// Area type frames `a` (with more text than it holds), `b` and `c` (empty), side by side, and the
@@ -849,16 +859,16 @@ fn text(s: &Session, id: u64) -> String {
 fn threads_link_frames_and_take_them_out() {
     let (mut s, _, [a, b, c]) = three_frames();
     let story = text(&s, a);
-    s.execute("document.patch", &json!({"threads": [[a, b]]})).unwrap();
+    patch(&mut s, &json!({"threads": [[a, b]]})).unwrap();
     assert_eq!(threads(&s), [[a, b]]);
     assert!(!text(&s, b).is_empty(), "the story flows on into b");
     assert_eq!(text(&s, a) + &text(&s, b), story);
 
     // c takes a's place in front of b: a's thread loses it.
-    s.execute("document.patch", &json!({"threads": [[c, b]]})).unwrap();
+    patch(&mut s, &json!({"threads": [[c, b]]})).unwrap();
     assert_eq!(threads(&s), [[c, b]]);
 
-    s.execute("document.patch", &json!({"threads": [[b]]})).unwrap();
+    patch(&mut s, &json!({"threads": [[b]]})).unwrap();
     assert!(threads(&s).is_empty(), "a thread of one frame is none");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(threads(&s), [[c, b]], "one undo step");
@@ -869,7 +879,7 @@ fn threads_link_frames_and_take_them_out() {
 fn threads_take_new_frames() {
     let (mut s, layer, [a, b, _]) = three_frames();
     let copy = node(&mut s, b);
-    let result = s.execute("document.patch", &json!({"insert": [{"parent": layer, "node": copy}], "threads": [[a, {"new": 0}]]})).unwrap();
+    let result = patch(&mut s, &json!({"insert": [{"parent": layer, "node": copy}], "threads": [[a, {"new": 0}]]})).unwrap();
     let new = result["ids"][0].as_u64().unwrap();
     assert_eq!(threads(&s), [[a, new]]);
     assert!(!text(&s, new).is_empty(), "the story flows into the new frame");
@@ -883,7 +893,7 @@ fn threads_flow_beneath_a_drag() {
     let story = text(&s, a);
     s.begin_interaction("Move").unwrap();
     s.preview("object.move", &json!({"ids": [c], "dx": 5, "dy": 0})).unwrap();
-    s.execute("document.patch", &json!({"threads": [[a, b]]})).unwrap();
+    patch(&mut s, &json!({"threads": [[a, b]]})).unwrap();
     assert!(!text(&s, b).is_empty(), "the story flows on into b");
     assert_eq!(text(&s, a) + &text(&s, b), story);
     s.preview("object.move", &json!({"ids": [c], "dx": 10, "dy": 0})).unwrap();
@@ -903,7 +913,7 @@ fn connectors_follow_beneath_a_drag() {
     s.preview("object.move", &json!({"ids": [c], "dx": 5, "dy": 0})).unwrap();
     let mut moved = s.active().unwrap().doc.node(NodeId(a)).unwrap().clone();
     moved.transform(Affine::translate((100.0, 0.0)), Scaling::default());
-    s.execute("document.patch", &json!({"replace": [moved]})).unwrap();
+    patch(&mut s, &json!({"replace": [moved]})).unwrap();
     assert_eq!(end(&mut s), json!([125.0, 40.0]), "it follows at once");
     s.preview("object.move", &json!({"ids": [c], "dx": 10, "dy": 0})).unwrap();
     s.commit_interaction().unwrap();
@@ -919,7 +929,7 @@ fn a_connector_put_in_by_replace_follows() {
     let mut connector = node(&mut s, wire);
     s.execute("edit.undo", &json!({})).unwrap();
     connector["id"] = json!(c);
-    s.execute("document.patch", &json!({"replace": [connector]})).unwrap();
+    patch(&mut s, &json!({"replace": [connector]})).unwrap();
     s.execute("object.move", &json!({"ids": [a], "dx": 100, "dy": 0})).unwrap();
     assert_eq!(s.execute("connector.get", &json!({"id": c})).unwrap()["points"][1], json!([125.0, 40.0]));
 }
@@ -932,7 +942,7 @@ fn isolation_ends_with_an_object_removed_beneath_a_drag() {
     s.execute("object.isolate", &json!({"id": group})).unwrap();
     s.begin_interaction("Move").unwrap();
     s.preview("object.move", &json!({"ids": [c], "dx": 5, "dy": 0})).unwrap();
-    s.execute("document.patch", &json!({"remove": [group]})).unwrap();
+    patch(&mut s, &json!({"remove": [group]})).unwrap();
     assert_eq!(s.active().unwrap().isolation, None);
     s.cancel_interaction().unwrap();
     assert_eq!(s.active().unwrap().isolation, None, "canceling doesn't bring it back");
@@ -965,15 +975,49 @@ fn containers_hold_only_what_they_can() {
         json!({"insert": [{"parent": group, "node": layer_node}]}),
         json!({"insert": [{"parent": layer, "node": group_with_layer}]}),
     ] {
-        assert!(s.execute("document.patch", &params).is_err(), "{params}");
+        assert!(patch(&mut s, &params).is_err(), "{params}");
         assert_eq!(document(&mut s), before, "{params}");
     }
-    s.execute("document.patch", &json!({"insert": [{"parent": compound, "node": path}]})).unwrap();
+    patch(&mut s, &json!({"insert": [{"parent": compound, "node": path}]})).unwrap();
     assert_eq!(children(&s, compound).len(), 3);
 }
 
-/// A Repeater's last object is its boundary: an order can't put a group there, but may reorder the
-/// rest.
+/// A patch made from an older copy of the document is refused once the user changed it, unless
+/// it names what changed since (`keep`), and always after a revert: it would undo their changes.
+#[test]
+fn a_patch_from_an_older_copy_is_refused() {
+    let (mut s, layer, [a, ..]) = three_rectangles();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    // The user moves a after the client read the document.
+    s.execute("object.move", &json!({"ids": [a], "dx": 5, "dy": 0})).unwrap();
+    let before = document(&mut s);
+    let remove = based(json!({"remove": [a]}), &base);
+    assert!(s.execute("document.patch", &remove).is_err());
+    assert_eq!(document(&mut s), before, "the user's move stays");
+    // Named as changed, a is left out, and the rest of the patch applies.
+    let insert = based(json!({"insert": [{"parent": layer, "node": node(&mut s, a)}], "keep": {"objects": [a], "lists": []}}), &base);
+    let result = s.execute("document.patch", &insert).unwrap();
+    assert_eq!(children(&s, layer).len(), 4);
+    // What it returns is the base of the next patch.
+    s.execute("document.patch", &based(json!({"remove": [result["ids"][0]]}), &result)).unwrap();
+    assert_eq!(children(&s, layer).len(), 3);
+}
+
+/// After File › Revert the document is another one: a patch from before is refused, `keep` or
+/// not.
+#[test]
+fn a_patch_from_before_a_revert_is_refused() {
+    let (mut s, _, [a, ..]) = three_rectangles();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    // The same drawing again, as a revert loads it.
+    let reverted = (*s.active().unwrap().doc).clone();
+    assert!(s.replace_document(0, reverted));
+    let before = document(&mut s);
+    let params = based(json!({"remove": [a], "keep": {"objects": [], "lists": []}}), &base);
+    assert!(s.execute("document.patch", &params).is_err());
+    assert_eq!(document(&mut s), before);
+}
+
 /// What a client sends is kept within the ranges a file's is: type values in range, mask art and
 /// tags with ids of their own, so the document saves and reopens as it is.
 #[test]
@@ -987,7 +1031,7 @@ fn sent_objects_are_kept_in_range_as_a_file_is() {
     let art = s.active().unwrap().doc.node(NodeId(a)).unwrap().clone();
     sent.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
     sent.edit_attrs(|attrs| attrs.tags.push(vectorcraft_doc::ObjectTag { id: 0, name: "role".into(), value: "title".into() }));
-    s.execute("document.patch", &json!({"replace": [serde_json::to_value(&sent).unwrap()]})).unwrap();
+    patch(&mut s, &json!({"replace": [serde_json::to_value(&sent).unwrap()]})).unwrap();
 
     let doc = &s.active().unwrap().doc;
     let kept = doc.node(NodeId(text)).unwrap();
@@ -1006,6 +1050,8 @@ fn sent_objects_are_kept_in_range_as_a_file_is() {
     assert_eq!(saved(&reopened), saved(doc), "it saves and reopens as it is");
 }
 
+/// A Repeater's last object is its boundary: an order can't put a group there, but may reorder the
+/// rest.
 #[test]
 fn a_repeater_keeps_a_path_as_its_boundary() {
     let (mut s, [a, b, c], group) = grouped();
@@ -1014,9 +1060,9 @@ fn a_repeater_keeps_a_path_as_its_boundary() {
     let repeater = id(&s.execute("object.repeater.make", &params).unwrap());
     let before = document(&mut s);
     let order = |children: [u64; 3]| json!({"order": [{"parent": repeater, "children": children}]});
-    assert!(s.execute("document.patch", &order([boundary, c, group])).is_err());
+    assert!(patch(&mut s, &order([boundary, c, group])).is_err());
     assert_eq!(document(&mut s), before);
-    s.execute("document.patch", &order([c, group, boundary])).unwrap();
+    patch(&mut s, &order([c, group, boundary])).unwrap();
     assert_eq!(children(&s, repeater), [c, group, boundary]);
     assert_eq!(children(&s, group), [a, b]);
 }
@@ -1028,7 +1074,7 @@ fn ruler_guides_stay_above_the_art() {
     s.execute("guide.add", &json!({"vertical": true, "pos": 20})).unwrap();
     let guide = *children(&s, layer).last().unwrap();
     assert_ne!(guide, c);
-    s.execute("document.patch", &json!({"order": [{"parent": layer, "children": [guide, c, b, a]}]})).unwrap();
+    patch(&mut s, &json!({"order": [{"parent": layer, "children": [guide, c, b, a]}]})).unwrap();
     assert_eq!(children(&s, layer), [c, b, a, guide]);
 }
 
@@ -1040,7 +1086,7 @@ fn a_connector_inserted_with_its_target_follows_it() {
     s.execute("select.set", &json!({"ids": [a, wire]})).unwrap();
     let group = id(&s.execute("object.group", &json!({})).unwrap());
     let group = node(&mut s, group);
-    let copy = s.execute("document.patch", &json!({"insert": [{"parent": layer, "node": group}]})).unwrap()["ids"][0].as_u64().unwrap();
+    let copy = patch(&mut s, &json!({"insert": [{"parent": layer, "node": group}]})).unwrap()["ids"][0].as_u64().unwrap();
     let [target, wire]: [u64; 2] = children(&s, copy).try_into().unwrap();
     let end = |s: &mut Session| s.execute("connector.get", &json!({"id": wire})).unwrap()["points"][1].clone();
     let before = end(&mut s);
@@ -1055,10 +1101,10 @@ fn a_patch_that_changes_nothing_records_nothing() {
     let d = id(&s.execute("shape.rectangle", &json!({"x": 130, "y": 10, "width": 30, "height": 30})).unwrap());
     s.execute("edit.undo", &json!({})).unwrap();
     let same = json!({"replace": [node(&mut s, a)], "order": [{"parent": layer, "children": [a, b, c]}]});
-    assert!(s.execute("document.patch", &same).unwrap().get("step").is_none());
+    assert!(patch(&mut s, &same).unwrap().get("step").is_none());
     s.begin_interaction("Move").unwrap();
     s.preview("object.move", &json!({"ids": [c], "dx": 5, "dy": 0})).unwrap();
-    s.execute("document.patch", &same).unwrap();
+    patch(&mut s, &same).unwrap();
     s.cancel_interaction().unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(children(&s, layer).contains(&d));
@@ -1075,7 +1121,7 @@ fn canceling_a_group_brings_back_no_redo_over_a_patch() {
     s.begin_undo_group();
     s.begin_interaction("Move").unwrap();
     s.preview("object.move", &json!({"ids": [a], "dx": 5, "dy": 0})).unwrap();
-    s.execute("document.patch", &json!({"insert": [{"parent": layer, "node": copy}]})).unwrap();
+    patch(&mut s, &json!({"insert": [{"parent": layer, "node": copy}]})).unwrap();
     s.cancel_interaction().unwrap();
     s.end_undo_group(true);
     let patched = document(&mut s);
@@ -1089,12 +1135,12 @@ fn canceling_a_group_brings_back_no_redo_over_a_patch() {
 fn an_unchanged_thread_passes_the_lock_check() {
     let (mut s, _, [a, b, c]) = three_frames();
     let d = id(&s.execute("text.create", &json!({"x": 430, "y": 10, "text": "", "size": 12, "area": {"width": 100, "height": 120}})).unwrap());
-    s.execute("document.patch", &json!({"threads": [[a, b], [c, d]]})).unwrap();
+    patch(&mut s, &json!({"threads": [[a, b], [c, d]]})).unwrap();
     s.execute("object.setProps", &json!({"ids": [a, c], "locked": true})).unwrap();
-    s.execute("document.patch", &json!({"threads": [[a, b]]})).unwrap();
+    patch(&mut s, &json!({"threads": [[a, b]]})).unwrap();
     assert!(threads(&s).contains(&vec![a, b]) && threads(&s).contains(&vec![c, d]));
-    assert!(s.execute("document.patch", &json!({"threads": [[b, a]]})).is_err(), "another order is a change");
-    assert!(s.execute("document.patch", &json!({"remove": [b]})).is_err(), "so is a frame that goes");
+    assert!(patch(&mut s, &json!({"threads": [[b, a]]})).is_err(), "another order is a change");
+    assert!(patch(&mut s, &json!({"remove": [b]})).is_err(), "so is a frame that goes");
 }
 
 /// Only area type threads, and a frame is in one thread: a patch that says otherwise changes
@@ -1104,8 +1150,8 @@ fn threads_take_area_type_once() {
     let (mut s, _, [a, b, c]) = three_frames();
     let point = id(&s.execute("text.create", &json!({"x": 10, "y": 300, "text": "Point"})).unwrap());
     let before = document(&mut s);
-    assert!(s.execute("document.patch", &json!({"threads": [[a, point]]})).is_err());
-    assert!(s.execute("document.patch", &json!({"threads": [[a, b], [b, c]]})).is_err());
+    assert!(patch(&mut s, &json!({"threads": [[a, point]]})).is_err());
+    assert!(patch(&mut s, &json!({"threads": [[a, b], [b, c]]})).is_err());
     assert_eq!(document(&mut s), before);
 }
 
@@ -1125,7 +1171,7 @@ fn tile(s: &Session, name: &str) -> [f64; 4] {
 fn patterns_are_made_with_their_swatch() {
     let (mut s, _, [a, ..]) = three_rectangles();
     let art = node(&mut s, a);
-    s.execute("document.patch", &json!({"patterns": [{"name": "Dots", "art": [art]}]})).unwrap();
+    patch(&mut s, &json!({"patterns": [{"name": "Dots", "art": [art]}]})).unwrap();
     let doc = &s.active().unwrap().doc;
     assert_eq!(doc.pattern("Dots").unwrap().art.len(), 1);
     assert_ne!(doc.pattern("Dots").unwrap().art[0].id.0, a, "the art gets new ids");
@@ -1139,11 +1185,11 @@ fn patterns_keep_what_isnt_given() {
     s.execute("pattern.options", &json!({"name": "Tiles", "tileType": "brickByRow", "hSpacing": 4})).unwrap();
     let before = document(&mut s);
     let art = node(&mut s, b);
-    s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "art": [art]}]})).unwrap();
+    patch(&mut s, &json!({"patterns": [{"name": "Tiles", "art": [art]}]})).unwrap();
     let def = s.active().unwrap().doc.pattern("Tiles").unwrap().clone();
     assert_eq!(def.art[0].geometric_bounds().unwrap().x0, 50.0, "the art is b's");
     assert_eq!((def.tile_type.id(), def.h_spacing), ("brickByRow", 4.0));
-    s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "tile": [0, 0, 60, 30]}]})).unwrap();
+    patch(&mut s, &json!({"patterns": [{"name": "Tiles", "tile": [0, 0, 60, 30]}]})).unwrap();
     assert_eq!(tile(&s, "Tiles"), [0.0, 0.0, 60.0, 30.0]);
     assert_eq!(s.active().unwrap().doc.pattern("Tiles").unwrap().art, def.art, "the art stays");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1156,22 +1202,22 @@ fn patterns_take_their_options() {
     let (mut s, _) = tiles();
     let tiling = json!({"type": "brickByColumn", "offset": 0.25});
     let entry = json!({"name": "Tiles", "tileType": tiling, "overlap": {"rightInFront": true}, "hSpacing": 4, "vSpacing": 2, "sizeTileToArt": true});
-    s.execute("document.patch", &json!({"patterns": [entry]})).unwrap();
+    patch(&mut s, &json!({"patterns": [entry]})).unwrap();
     let def = s.active().unwrap().doc.pattern("Tiles").unwrap().clone();
     assert_eq!(def.tile_type, TileType::BrickByColumn { offset: 0.25 });
     assert!(def.overlap.right_in_front && !def.overlap.bottom_in_front);
     assert_eq!(tile(&s, "Tiles"), [8.0, 9.0, 34.0, 32.0], "the art's bounds and the spacing");
-    assert!(s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "tileType": "brick"}]})).is_err());
+    assert!(patch(&mut s, &json!({"patterns": [{"name": "Tiles", "tileType": "brick"}]})).is_err());
     // Too small to add up to its edges:
-    assert!(s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "tile": [1e16, 0, 1, 10]}]})).is_err());
+    assert!(patch(&mut s, &json!({"patterns": [{"name": "Tiles", "tile": [1e16, 0, 1, 10]}]})).is_err());
 }
 
 /// An overlap given with one side keeps the other.
 #[test]
 fn patterns_keep_the_overlap_side_not_given() {
     let (mut s, _) = tiles();
-    s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "overlap": {"rightInFront": true, "bottomInFront": true}}]})).unwrap();
-    s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "overlap": {"rightInFront": false}}]})).unwrap();
+    patch(&mut s, &json!({"patterns": [{"name": "Tiles", "overlap": {"rightInFront": true, "bottomInFront": true}}]})).unwrap();
+    patch(&mut s, &json!({"patterns": [{"name": "Tiles", "overlap": {"rightInFront": false}}]})).unwrap();
     let overlap = s.active().unwrap().doc.pattern("Tiles").unwrap().overlap;
     assert!(!overlap.right_in_front && overlap.bottom_in_front);
 }
@@ -1182,10 +1228,10 @@ fn patterns_sized_to_their_art_follow_it() {
     let (mut s, [_, b, c]) = tiles();
     s.execute("pattern.options", &json!({"name": "Tiles", "sizeTileToArt": true})).unwrap();
     let art = node(&mut s, b);
-    s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "art": [art]}]})).unwrap();
+    patch(&mut s, &json!({"patterns": [{"name": "Tiles", "art": [art]}]})).unwrap();
     assert_eq!(tile(&s, "Tiles"), [50.0, 10.0, 30.0, 30.0], "fitted to the new art");
     let art = node(&mut s, c);
-    s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "tile": [0, 0, 60, 30], "art": [art]}]})).unwrap();
+    patch(&mut s, &json!({"patterns": [{"name": "Tiles", "tile": [0, 0, 60, 30], "art": [art]}]})).unwrap();
     assert_eq!(tile(&s, "Tiles"), [0.0, 0.0, 60.0, 30.0]);
     assert!(!s.active().unwrap().doc.pattern("Tiles").unwrap().size_tile_to_art);
 }
@@ -1207,7 +1253,7 @@ fn failing_definitions_change_nothing() {
         json!({"symbols": [{"name": " ", "art": art}]}),
     ];
     for params in failures {
-        assert!(s.execute("document.patch", &params).is_err(), "{params}");
+        assert!(patch(&mut s, &params).is_err(), "{params}");
         assert_eq!(document(&mut s), before, "{params}");
     }
 }
@@ -1217,7 +1263,7 @@ fn a_pattern_being_edited_is_refused() {
     let (mut s, [_, b, _]) = tiles();
     s.execute("object.pattern.edit", &json!({"name": "Tiles"})).unwrap();
     let art = node(&mut s, b);
-    let error = s.execute("document.patch", &json!({"patterns": [{"name": "Tiles", "art": [art]}]})).unwrap_err();
+    let error = patch(&mut s, &json!({"patterns": [{"name": "Tiles", "art": [art]}]})).unwrap_err();
     assert!(error.to_string().contains("being edited"), "{error}");
 }
 
@@ -1231,7 +1277,7 @@ fn a_symbol_being_edited_is_refused() {
     s.execute("symbol.new", &json!({"name": "Box", "ids": [a]})).unwrap();
     s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
     let art = node(&mut s, b);
-    let error = s.execute("document.patch", &json!({"symbols": [{"name": "Box", "art": art}]})).unwrap_err();
+    let error = patch(&mut s, &json!({"symbols": [{"name": "Box", "art": art}]})).unwrap_err();
     assert!(error.to_string().contains("being edited"), "{error}");
 }
 
@@ -1250,7 +1296,7 @@ fn symbols_take_art_as_it_is() {
     };
     let xf = instance(&s);
     let art = node(&mut s, b);
-    s.execute("document.patch", &json!({"symbols": [{"name": "Box", "art": art}, {"name": "Fresh", "art": art}]})).unwrap();
+    patch(&mut s, &json!({"symbols": [{"name": "Box", "art": art}, {"name": "Fresh", "art": art}]})).unwrap();
     let doc = &s.active().unwrap().doc;
     for name in ["Box", "Fresh"] {
         let bounds = doc.symbol(name).unwrap().art.geometric_bounds().unwrap();
@@ -1272,12 +1318,9 @@ fn keep_leaves_out_definitions_changed_since_the_callers_copy() {
     let keep = vectorcraft_engine::cmd::patch::changes_between(&copy, &s.active().unwrap().doc);
     assert_eq!((&keep["patterns"], &keep["symbols"]), (&json!(["Tiles"]), &json!([])));
     let art = node(&mut s, b);
-    let result = s
-        .execute(
-            "document.patch",
-            &json!({"patterns": [{"name": "Tiles", "tile": [0, 0, 10, 10]}], "symbols": [{"name": "Box", "art": art}], "keep": keep}),
-        )
-        .unwrap();
+    let result =
+        patch(&mut s, &json!({"patterns": [{"name": "Tiles", "tile": [0, 0, 10, 10]}], "symbols": [{"name": "Box", "art": art}], "keep": keep}))
+            .unwrap();
     assert_eq!(result["skippedPatterns"], json!(["Tiles"]));
     assert!(result.get("skippedSymbols").is_none());
     assert_eq!(tile(&s, "Tiles")[2], 80.0, "the newer change stays");
@@ -1304,7 +1347,7 @@ fn images_go_in_under_their_content_keys() {
     let mut image = node(&mut s, id);
     image["kind"]["key"] = json!(key);
     let images = json!([{"mime": "image/png", "dataBase64": vectorcraft_format::base64_encode(&blue)}]);
-    s.execute("document.patch", &json!({"replace": [image], "images": images})).unwrap();
+    patch(&mut s, &json!({"replace": [image], "images": images})).unwrap();
     assert_eq!(node(&mut s, id)["kind"]["key"], json!(key));
     assert_eq!(*s.active().unwrap().doc.images[&key].bytes, blue);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1312,10 +1355,10 @@ fn images_go_in_under_their_content_keys() {
     assert!(!s.active().unwrap().doc.images.contains_key(&key));
     // An image the document has changes nothing: no step, and what was undone can be redone.
     let red = json!([{"mime": "image/png", "dataBase64": vectorcraft_format::base64_encode(&png([255, 0, 0, 255]))}]);
-    assert!(s.execute("document.patch", &json!({"images": red})).unwrap().get("step").is_none());
+    assert!(patch(&mut s, &json!({"images": red})).unwrap().get("step").is_none());
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(node(&mut s, id)["kind"]["key"], json!(key));
     for images in [json!([{"dataBase64": "AAAA"}]), json!([{"mime": "text/plain", "dataBase64": "AAAA"}]), json!([{"mime": "image/png"}])] {
-        assert!(s.execute("document.patch", &json!({"images": images})).is_err(), "{images}");
+        assert!(patch(&mut s, &json!({"images": images})).is_err(), "{images}");
     }
 }
