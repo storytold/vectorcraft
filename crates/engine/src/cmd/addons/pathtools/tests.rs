@@ -104,6 +104,79 @@ fn the_brush_removes_anchors_under_it_keeping_the_shape() {
     );
 }
 
+/// The next of a fixed run of numbers from 0 to 1, so a random case is the same on every run.
+fn next_unit(seed: &mut u64) -> f64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (*seed >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[test]
+fn the_brush_index_covers_the_same_points_as_testing_every_segment() {
+    let mut seed = 7;
+    // A wandering stroke of short steps, as a drag makes, with its pressure changing.
+    let mut pts: Vec<(Point, f64)> = vec![];
+    let mut p = Point::new(200.0, 150.0);
+    for _ in 0..300 {
+        p = Point::new(p.x + next_unit(&mut seed) * 20.0 - 10.0, p.y + next_unit(&mut seed) * 20.0 - 10.0);
+        pts.push((p, 2.0 + next_unit(&mut seed) * 12.0));
+    }
+    let brush = super::Brush::new(&pts);
+    let every = |q: Point| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    let (mut hits, mut misses, mut tests) = (0, 0, 0);
+    for _ in 0..5000 {
+        let q = Point::new(next_unit(&mut seed) * 440.0 - 20.0, next_unit(&mut seed) * 340.0 - 20.0);
+        let covered = every(q);
+        assert_eq!(brush.covers(q, &mut tests), covered, "{q:?}");
+        if covered { hits += 1 } else { misses += 1 }
+    }
+    assert!(hits > 100 && misses > 100, "{hits} hits, {misses} misses");
+    // The index leaves out most segments for each point: testing every one would take 5000 × 299.
+    assert!(tests < 5000 * 299 / 10, "{tests}");
+    // A lone point is a brush of its own radius.
+    let dot = super::Brush::new(&[(Point::new(10.0, 10.0), 5.0)]);
+    assert!(dot.covers(Point::new(14.0, 10.0), &mut tests) && !dot.covers(Point::new(16.0, 10.0), &mut tests));
+    assert!(!super::Brush::new(&[]).covers(Point::new(0.0, 0.0), &mut tests));
+}
+
+#[test]
+fn a_stroke_that_would_test_too_many_anchors_is_refused() {
+    let mut s = session();
+    // Three runs of 450 anchors: two subpaths of one path and a second path. One subpath, or the
+    // first path alone, stays under the limit; all three together go over it.
+    let zigzag = |from: i32| -> Vec<(f64, f64)> {
+        (from..from + 450).map(|k| (100.0 + f64::from(k) * 0.05, if k % 2 == 0 { 100.0 } else { 200.0 })).collect()
+    };
+    let id = compound(&mut s, &[&zigzag(0), &zigzag(450)]);
+    let other = line(&mut s, &zigzag(900), false);
+    select(&mut s, &[id, other]);
+    // Every one of the stroke's 99999 segments runs across the box around every anchor.
+    let scribble: Vec<Value> = (0..100_000).map(|k| if k % 2 == 0 { json!([100, 100]) } else { json!([200, 200]) }).collect();
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let err = s.execute("addon.pathtools.erase", &json!({"points": scribble, "diameter": 4, "plain": true})).unwrap_err();
+    assert!(err.to_string().contains("passes over too many anchors"), "{err}");
+    assert_eq!(steps(&s), n);
+    assert!(*s.doc().unwrap().doc == *before, "the document changed");
+    // A short stroke over the same path still erases.
+    s.execute("addon.pathtools.erase", &json!({"points": [[100, 100], [200, 100]], "diameter": 4, "plain": true})).unwrap();
+    assert!(path(&s, id).anchor_count() < 900);
+}
+
+#[test]
+fn a_canceled_stroke_changes_nothing() {
+    let mut s = session();
+    let e = circle(&mut s);
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let r = vectorcraft_doc::cancel::scope(&token, None, || {
+        s.execute("addon.pathtools.erase", &json!({"points": [[150, 40], [150, 160]], "diameter": 60, "plain": true}))
+    });
+    assert!(matches!(r, Err(crate::EngineError::Cancelled)), "{r:?}");
+    assert_eq!(steps(&s), n);
+    assert!(*s.doc().unwrap().doc == *before);
+    assert_eq!(path(&s, e).anchor_count(), 16);
+}
+
 #[test]
 fn the_brush_tool_is_one_undo_step_per_stroke() {
     let mut s = session();
