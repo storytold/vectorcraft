@@ -367,6 +367,91 @@ fn replayed(s: &Session) -> Session {
 }
 
 #[test]
+fn gradient_action_keeps_a_selected_text_frame_target_without_pinning_plain_edits() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+    let frame = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame target", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let other = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Other frame", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 220, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [other]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    let action = s.journal_for_action(start);
+    assert_eq!(action.len(), 1);
+    assert_eq!(action[0].0, "paint.editGradient");
+    assert_eq!(action[0].1["typePath"], json!(true));
+
+    // Replay maps the recorded frame-target kind to the currently selected second text frame.
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    s.edit("Replay fixture", |doc, _| {
+        for (id, path_color, char_color) in
+            [(frame, Color::rgb8(10, 20, 30), Color::rgb8(20, 30, 40)), (other, Color::rgb8(50, 60, 70), Color::rgb8(80, 90, 100))]
+        {
+            let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
+            let mut path = text.type_path_paint.take().expect("path paint");
+            path.set_fill(Paint::solid(path_color));
+            text.type_path_paint = Some(path);
+            for run in &mut text.runs {
+                run.style.fill = Paint::solid(char_color);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    let NodeKind::Text(first) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    assert_eq!(
+        first.type_path_paint.as_ref().unwrap().fill_paint(),
+        Paint::solid(Color::rgb8(10, 20, 30)),
+        "the originally recorded frame is unchanged"
+    );
+    let NodeKind::Text(second) = &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind else { panic!("text frame") };
+    assert!(
+        matches!(second.type_path_paint.as_ref().map(|p| p.fill_paint()), Some(Paint::Gradient(_))),
+        "the selected second frame receives the edit"
+    );
+    assert!(second.runs.iter().all(|run| run.style.fill == Paint::solid(Color::rgb8(80, 90, 100))), "frame replay leaves characters unchanged");
+
+    // Ordinary object selection does not acquire a sticky frame target.
+    s.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("typePath").is_none());
+    let before = match &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind {
+        NodeKind::Text(text) => text.runs[0].style.fill.clone(),
+        _ => panic!("text frame"),
+    };
+    s.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    assert!(s.execute(&action[0].0, &action[0].1).is_err(), "an incompatible selection is rejected");
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    assert_eq!(text.runs[0].style.fill, before, "a stale frame target errors without falling through to characters");
+
+    // Explicit character selection keeps character scope and is not recorded as a frame target.
+    s.select_tool("type", Default::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": frame, "start": 0, "end": 5}));
+    let char_before = match &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind {
+        NodeKind::Text(text) => text.runs[0].style.fill.clone(),
+        _ => panic!("text frame"),
+    };
+    assert!(s.execute(&action[0].0, &action[0].1).is_err(), "a frame action refuses to fall through to a character selection");
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    assert_eq!(text.runs[0].style.fill, char_before);
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("typePath").is_none());
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    assert!(text.runs.iter().any(|run| matches!(run.style.fill, Paint::Gradient(_))), "character selection still edits characters");
+}
+
+#[test]
 fn a_save_in_a_batch_records_its_date_and_replays_it() {
     let dir = vectorcraft_testkit::TempDir::new("journal-batch");
     let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();
