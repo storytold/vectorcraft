@@ -79,8 +79,10 @@ impl Renderer {
 
     /// `a` as it is drawn and measured in Outline view (`outline`): without its own effects, which
     /// Outline view does not draw, so it shows its original paths. Kept with `a` while `a` is drawn
-    /// ([`Renderer::outline_plain`]). `None` when `outline` is false or `a` has no effects of its own.
-    pub(crate) fn plain_in(&mut self, outline: bool, a: &Arc<Node>) -> Option<Arc<Node>> {
+    /// ([`Renderer::outline_plain`]), and with `within` while the large group or layer `a` is
+    /// measured in is drawn, as its bounds are ([`Self::bounds_with_patch`]). `None` when `outline`
+    /// is false or `a` has no effects of its own.
+    pub(crate) fn plain_in(&mut self, outline: bool, a: &Arc<Node>, within: Option<&Rc<Cell<u64>>>) -> Option<Arc<Node>> {
         if !outline || !fx::has_own_effects(a) {
             return None;
         }
@@ -90,10 +92,13 @@ impl Renderer {
             && Arc::ptr_eq(&e.0, a)
         {
             e.2 = stamp;
+            if within.is_some() {
+                e.3 = within.cloned();
+            }
             return Some(e.1.clone());
         }
         let plain = Arc::new(fx::without_own_effects(a)?);
-        self.outline_plain.insert(key, (a.clone(), plain.clone(), stamp));
+        self.outline_plain.insert(key, (a.clone(), plain.clone(), stamp, within.cloned()));
         Some(plain)
     }
 
@@ -143,8 +148,8 @@ impl Renderer {
         }
         // In Outline view an object is measured without its effects, as it is drawn there.
         let outline = LayerMode::now().is_some_and(|m| m.outline);
-        if let Some(plain) = self.plain_in(outline, a) {
-            return self.bounds_with_patch(symbols, &plain, patch, None);
+        if let Some(plain) = self.plain_in(outline, a, within) {
+            return self.bounds_with_patch(symbols, &plain, patch, within);
         }
         // Undo may restore a layer that still has cached parent geometry. Rebuild its
         // child boxes once if this is the sole large layer and it has not been checked yet.
@@ -575,7 +580,7 @@ impl Renderer {
     pub(crate) fn draw_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         // Outline view draws an object's paths without its effects. An object left out is not copied.
         if !crate::node_checks::left_out(f.opts, f.doc, a)
-            && let Some(plain) = self.plain_in(self.outline_for(f, a), a)
+            && let Some(plain) = self.plain_in(self.outline_for(f, a), a, None)
         {
             return self.draw_arc(ctx, f, &plain);
         }
@@ -640,7 +645,7 @@ impl Renderer {
 
     /// Draw an `Arc` regardless of its visibility and bounds, applying its opacity mask.
     pub(crate) fn draw_forced_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
-        if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, a), a, None) {
             return self.draw_forced_arc(ctx, f, &plain);
         }
         if !self.draw_masked_arc(ctx, f, a, true) {
@@ -1138,7 +1143,7 @@ impl Renderer {
     /// same from frame to frame while the art does. When `a` is a live object,
     /// [`Self::draw_content`] draws its evaluation from the live cache ([`Self::live_root`]).
     pub(crate) fn draw_kept_node(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
-        if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, a), a, None) {
             return self.draw_kept_node(ctx, f, &plain);
         }
         let live = vectorcraft_doc::live::is_drawn_live(a).then(|| a.clone());
@@ -1245,7 +1250,7 @@ impl Renderer {
         if crate::node_checks::left_out(f.opts, f.doc, c) {
             return;
         }
-        if let Some(plain) = self.plain_in(self.outline_for(f, c), c) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, c), c, None) {
             return self.draw_outline_member(ctx, f, &plain);
         }
         // A layer is measured in the mode its Layer Options draw it in, as in [`Self::skipped`].

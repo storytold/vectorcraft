@@ -5,7 +5,7 @@ use super::blobs::{
 use super::clock::now;
 use super::frame::{
     ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PtrMap, SliceEntry,
-    Slices, StrokeEntry,
+    Slices, StrokeEntry, last_used,
 };
 use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pixels};
 use super::node_checks::{
@@ -530,13 +530,14 @@ impl Renderer {
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path). The entries of the members of a
-        // large group or layer stay while it is drawn, in view or not ([`GeomEntry::used`]), and
-        // what it keeps about its members goes when they may have gone.
+        // large group or layer stay while it is drawn, in view or not ([`GeomEntry::used`]), as do
+        // the copies Outline view draws of those with effects ([`Self::plain_in`]), and what it
+        // keeps about its members goes when they may have gone.
         self.geom.retain(|_, e| {
             e.members.take_if(|m| g - m.drawn.get() > 3);
             g - e.used() <= 3
         });
-        self.outline_plain.retain(|_, e| g - e.2 <= 3);
+        self.outline_plain.retain(|_, e| g - last_used(e.2, e.3.as_ref()) <= 3);
         self.outline_sources.retain(|_, e| g - e.2 <= 3);
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
         let geom = &self.geom;

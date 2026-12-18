@@ -104,8 +104,15 @@ pub(crate) struct GeomEntry {
 impl GeomEntry {
     /// The last frame that used this entry, or drew the large group or layer its object is in.
     pub(crate) fn used(&self) -> u64 {
-        self.within.as_ref().map_or(0, |w| w.get()).max(self.stamp)
+        last_used(self.stamp, self.within.as_ref())
     }
+}
+
+/// The later of `stamp`, the last frame that used an entry, and the last frame that drew `within`,
+/// the large group or layer its object was measured in ([`Members::drawn`]). The entries of `geom`
+/// and `outline_plain` in [`crate::Renderer`] are kept by it.
+pub(crate) fn last_used(stamp: u64, within: Option<&Rc<Cell<u64>>>) -> u64 {
+    within.map_or(0, |w| w.get()).max(stamp)
 }
 
 /// A clipping path (kept alive so its address can't be reused), the region it clips to, and whether

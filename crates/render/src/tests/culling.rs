@@ -191,26 +191,41 @@ fn a_large_group_draws_what_its_members_draw_in_small_ones() {
 
 #[test]
 fn objects_out_of_view_in_a_large_group_keep_their_paths() {
-    for clip in [false, true] {
-        let first = document(100, clip);
-        let mut edited = first.clone();
-        edited.node_mut(members(&first)[5].id).unwrap().opacity = 0.5;
-        // Zoomed out, an edit, and undo.
-        for (what, history) in [("drawn", vec![&first, &first]), ("edited and undone", vec![&first, &first, &edited, &first])] {
-            let mut r = Renderer::new();
-            for d in history {
-                r.render(d, 60, 60, ALL, &RenderOptions::default());
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    for (view, opts) in [("Preview", RenderOptions::default()), ("Outline view", outline)] {
+        for clip in [false, true] {
+            let mut first = document(100, clip);
+            if opts.outline {
+                // Out of view zoomed in, with an effect of its own: Outline view draws and measures
+                // its copy without the effect ([`Renderer::plain_in`]).
+                let id = members(&first).last().map(|n| n.id).unwrap();
+                let params = serde_json::json!({"moveH": 20});
+                let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+                first.node_mut(id).unwrap().appearance.effects.push(effect);
             }
-            let paths = |r: &Renderer| -> Vec<_> {
-                let path = |n: &Arc<Node>| r.geom.get(&(Arc::as_ptr(n) as usize)).and_then(|e| e.path.as_ref().map(Arc::as_ptr));
-                members(&first)[usize::from(clip)..].iter().map(path).collect()
-            };
-            let before = paths(&r);
-            assert!(before.iter().all(Option::is_some), "every object is drawn zoomed out");
-            for _ in 0..8 {
-                r.render(&first, 40, 40, Affine::IDENTITY, &RenderOptions::default());
+            let mut edited = first.clone();
+            edited.node_mut(members(&first)[5].id).unwrap().opacity = 0.5;
+            // Zoomed out, an edit, and undo.
+            for (what, history) in [("drawn", vec![&first, &first]), ("edited and undone", vec![&first, &first, &edited, &first])] {
+                let mut r = Renderer::new();
+                for d in history {
+                    r.render(d, 60, 60, ALL, &opts);
+                }
+                let paths = |r: &Renderer| -> Vec<_> {
+                    let path = |n: &Arc<Node>| {
+                        // The object as drawn: in Outline view, the copy of one with effects.
+                        let drawn = r.outline_plain.get(&(Arc::as_ptr(n) as usize)).filter(|e| Arc::ptr_eq(&e.0, n)).map_or(n, |e| &e.1);
+                        r.geom.get(&(Arc::as_ptr(drawn) as usize)).and_then(|e| e.path.as_ref().map(Arc::as_ptr))
+                    };
+                    members(&first)[usize::from(clip)..].iter().map(path).collect()
+                };
+                let before = paths(&r);
+                assert!(before.iter().all(Option::is_some), "{view}: every object is drawn zoomed out");
+                for _ in 0..8 {
+                    r.render(&first, 40, 40, Affine::IDENTITY, &opts);
+                }
+                assert!(paths(&r) == before, "{view}, {what}, clip {clip}: zooming out again makes paths again");
             }
-            assert!(paths(&r) == before, "{what}, clip {clip}: zooming out again makes paths again");
         }
     }
 }
