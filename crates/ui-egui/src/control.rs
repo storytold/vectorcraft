@@ -233,7 +233,22 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "window": [r.width(), r.height()],
         "documents": app.session.documents().iter().map(|d| json!({"title": d.title(), "dirty": d.is_dirty()})).collect::<Vec<_>>(),
         "activeDocument": app.session.active_index(),
-        "perf": {"frameMs": app.perf.frame_ms, "renderMs": app.perf.render_ms, "fps": app.perf.fps},
+        // `frameMs` is the presented UI pass. The other spans describe the main window's last
+        // finished frame (`FrameSpans`): `inputMs` is the work before it, which `frameMs` leaves
+        // out, and `passesMs` adds the passes egui discarded.
+        "perf": {
+            "frameMs": app.perf.frame_ms,
+            "renderMs": app.perf.render_ms,
+            "fps": app.perf.fps,
+            "inputMs": app.spans.input_ms,
+            "inputRuns": app.spans.input_runs,
+            "dockMs": app.spans.dock_ms,
+            "canvasMs": app.spans.canvas_ms,
+            "passes": app.spans.passes,
+            "passesMs": app.spans.passes_ms,
+            "discardReasons": app.spans.discard_reasons,
+            "accesskit": app.spans.accesskit,
+        },
         "graphicsAdapter": app.graphics_adapter,
         // The menus are in the macOS menu bar rather than the window.
         "nativeMenuBar": app.services.native_menu.is_some(),
@@ -1124,12 +1139,15 @@ fn leave_out_unreadable_values(v: &mut Value, place: ParamsPlace) {
     }
 }
 
-/// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files,
-/// a library panel's file, folder preferences (saved, and in an open Preferences dialog) and the paths
-/// in recorded actions' steps, outside the read root. The UI state itself is not changed.
+/// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
+/// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
+/// an open Preferences dialog), and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
+    }
+    if let Some(Value::Object(keys)) = ui.get_mut("recent_keys") {
+        keys.retain(|entry, resolved| readable(entry) && resolved.as_str().is_some_and(readable));
     }
     if let Some(Value::Array(panels)) = ui.get_mut("library_panels") {
         for panel in panels.iter_mut().filter_map(Value::as_object_mut) {

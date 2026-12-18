@@ -34,6 +34,12 @@ fn selection_summary(s: &Selection) -> SelectionSummary {
     (counts, ends, s.symbol_part.is_some())
 }
 
+/// Font settings and glyph assignments that changed nothing are not journaled.
+fn unchanged_font_settings(id: &str, r: &Value) -> bool {
+    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs") && r.get("changed").and_then(Value::as_bool) == Some(false))
+        || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty))
+}
+
 impl Session {
     /// Run a command callback and keep warnings from every preview it settles or restores.
     pub(crate) fn command_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
@@ -445,8 +451,7 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = (id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false))
-            || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty));
+        let unchanged_settings = unchanged_font_settings(id, &r);
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled

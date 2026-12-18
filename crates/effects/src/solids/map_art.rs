@@ -13,6 +13,7 @@
 //! has one surface, its swept side (in a group, the side of the member with the longest profile).
 //! A map whose number is past the object's surfaces draws nothing.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, Nod
 use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, PlanarFace, SolidSurface, SurfaceKind, View};
 
 use super::{
-    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_SEAM, SURFACE_TOLERANCE, Unrolled, counterclockwise, map_path, pieces_of,
+    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_SEAM, SURFACE_TOLERANCE, SymbolArt, Unrolled, counterclockwise, map_path,
     straight_pieces, takes_seam, triangle_map,
 };
 
@@ -207,7 +208,7 @@ pub(crate) struct SolidLayout {
     pub(crate) ends: Option<(Rect, Extrude, View)>,
 }
 
-/// What the mapped art of one object has drawn so far, against the limits its maps share.
+/// The drawing work of the mapped art of one object, against the limits its maps share.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MapBudget {
     elements: usize,
@@ -220,7 +221,8 @@ pub(crate) struct MapBudget {
 
 /// The maps of one 3D effect, with the document whose symbols they place.
 pub(crate) struct MapArt<'a> {
-    doc: &'a Document,
+    /// Reads survive drawing budget rollbacks.
+    symbols: RefCell<SymbolArt<'a>>,
     maps: Vec<SurfaceMap>,
     /// Shade Artwork: the mapped art takes the shading of its surface.
     pub(crate) shade: bool,
@@ -234,7 +236,12 @@ impl<'a> MapArt<'a> {
     pub(crate) fn of(doc: Option<&'a Document>, id: &str, p: &Value) -> Option<Self> {
         let maps = surface_maps(p);
         let flag = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
-        (takes_map_art(id) && !maps.is_empty()).then_some(Self { doc: doc?, maps, shade: flag(MAP_SHADE), invisible: flag(MAP_INVISIBLE) })
+        (takes_map_art(id) && !maps.is_empty()).then_some(Self {
+            symbols: RefCell::new(SymbolArt::new(Some(doc?))),
+            maps,
+            shade: flag(MAP_SHADE),
+            invisible: flag(MAP_INVISIBLE),
+        })
     }
 
     fn map_of(&self, index: usize) -> Option<&SurfaceMap> {
@@ -244,10 +251,10 @@ impl<'a> MapArt<'a> {
     /// The mapped art that falls on each of `facets`, one solid's facets in drawing order, for an
     /// object with id `id`: for each facet, the nodes to draw right after it. Only facets turned
     /// toward the viewer carry art. `shade` gives a color as its facet shades it, for Shade
-    /// Artwork. A map whose symbol the document does not have, or whose art is past the limits of
-    /// a graphic's art, draws nothing. `None` when the art is past the limits the maps of one
-    /// object share, or the copies of its paints take `copies` past the object's allowance: the
-    /// solid then draws without mapped art.
+    /// Artwork. A map whose symbol is missing or fails to read draws nothing. The maps share
+    /// a work limit for reading symbols. `None` when the art is past the drawing limits the maps
+    /// of one object share, or the copies of its paints take `copies` past the object's allowance:
+    /// the solid then draws without mapped art.
     pub(crate) fn parts(
         &self,
         id: NodeId,
@@ -286,7 +293,7 @@ impl<'a> MapArt<'a> {
 
     /// The art of map `m` on planar end `end` of a solid, drawn on its facet `f` through `map`,
     /// for an end whose bounds have center `center`: one clipping group, as a graphic on a cap is
-    /// drawn. `None` past the limits.
+    /// drawn. Empty for a missing symbol or one that fails to read. `None` past the drawing limits.
     #[allow(clippy::too_many_arguments)]
     fn end_art(
         &self,
@@ -299,8 +306,7 @@ impl<'a> MapArt<'a> {
         budget: &mut MapBudget,
         copies: &mut usize,
     ) -> Option<Vec<Arc<Node>>> {
-        let Some(symbol) = self.doc.symbols.iter().find(|s| s.name == m.symbol) else { return Some(vec![]) };
-        let Ok(pieces) = pieces_of(self.doc, symbol) else { return Some(vec![]) };
+        let Some(Ok(pieces)) = self.symbols.borrow_mut().pieces(&m.symbol) else { return Some(vec![]) };
         let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { return Some(vec![]) };
         let place = m.placement(bounds, center, end == PlanarFace::Back);
         let affine = map.local_affine(center).filter(|_| map.is_affine());
@@ -314,7 +320,7 @@ impl<'a> MapArt<'a> {
         let Some(local) = local else { return Some(vec![]) };
         let gradient_map = local * place;
         let mut children = vec![];
-        for piece in pieces {
+        for piece in pieces.iter() {
             let placed = piece.path.transformed(place);
             let least: usize = placed.subpaths.iter().map(|s| s.anchors.len()).sum();
             let before = budget.elements;
@@ -353,7 +359,7 @@ impl<'a> MapArt<'a> {
             if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
                 return None;
             }
-            children.push(Arc::new(piece_node(id, piece.paint, (piece.opacity, piece.blend), (mapped, rule), gradient_map, recolor, None)));
+            children.push(Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (mapped, rule), gradient_map, recolor, None)));
         }
         if children.is_empty() {
             return Some(vec![]);
@@ -369,16 +375,14 @@ impl<'a> MapArt<'a> {
     }
 
     /// The areas of map `m`'s symbol placed on `surface` laid out flat, cut into straight pieces.
-    /// Empty for a symbol the document does not have or whose art is past the limits of a
-    /// graphic's art. `None` when the pieces of the object's maps take more than
-    /// [`MAX_ELEMENTS`] points together.
+    /// Empty for a missing symbol or one that fails to read. `None` when the pieces of the object's
+    /// maps take more than [`MAX_ELEMENTS`] points together.
     fn unrolled(&self, m: &SurfaceMap, surface: &SolidSurface, budget: &mut MapBudget) -> Option<Vec<Unrolled>> {
-        let Some(symbol) = self.doc.symbols.iter().find(|s| s.name == m.symbol) else { return Some(vec![]) };
-        let Ok(art) = pieces_of(self.doc, symbol) else { return Some(vec![]) };
+        let Some(Ok(art)) = self.symbols.borrow_mut().pieces(&m.symbol) else { return Some(vec![]) };
         let Some(bounds) = art.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { return Some(vec![]) };
         let place = m.placement(bounds, flat_center(surface), false);
         let mut pieces = vec![];
-        for piece in art {
+        for piece in art.iter() {
             let placed = place * piece.path.to_bezpath();
             let mut polygons = straight_pieces(&placed, &mut budget.input)?;
             polygons.retain(|p| p.len() >= 3 && p.iter().all(|q| q.is_finite()));
@@ -389,7 +393,7 @@ impl<'a> MapArt<'a> {
                 boxes,
                 bounds,
                 rule: piece.rule,
-                paint: piece.paint,
+                paint: piece.paint.clone(),
                 opacity: piece.opacity,
                 blend: piece.blend,
                 place,
