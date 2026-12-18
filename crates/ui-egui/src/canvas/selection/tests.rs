@@ -2279,6 +2279,32 @@ fn explicit_moves_refresh_global_centers_outside_selection_coverage() {
     assert_eq!(frames(&mut app, 2), 0, "the ordinary selected-mark fast path remains when global centers are off");
 }
 
+#[test]
+fn global_edit_peer_moves_refresh_cached_global_centers() {
+    let mut app = blank();
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap());
+    let peer = id_of(&app.run("shape.rectangle", json!({"x": 90, "y": 20, "width": 30, "height": 30})).unwrap());
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    app.run("select.globalEdit", json!({})).unwrap();
+    assert!(app.session.active().unwrap().global_edit.as_ref().unwrap().members.iter().any(|(id, _)| *id == peer));
+    app.ui.view.object_centers = true;
+
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MARKS_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        }
+        MARKS_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "initial global centers build once");
+
+    app.run("object.move", json!({"dx": 12, "dy": 0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 1, "a changed Global Edit peer invalidates cached global centers");
+    assert!(kept_marks_are_current(&app), "the canvas shows the peer's updated center");
+}
+
 /// The mesh of the anchor marks the canvas keeps.
 fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
     let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");

@@ -59,6 +59,28 @@ fn a_move_of_whole_objects_names_the_documents_and_the_distance() {
     }
 }
 
+#[test]
+fn a_global_edit_move_reports_changed_peer_roots() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 20.0), rect(&mut s, 80.0));
+    select(&mut s, &[a]);
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    assert!(s.active().unwrap().global_edit.as_ref().unwrap().members.iter().any(|(id, _)| *id == b));
+
+    let before = doc(&s);
+    s.execute("object.move", &json!({"dx": 12, "dy": -5})).unwrap();
+    let state = s.doc().unwrap();
+    let moved = state.moved.as_ref().expect("a whole-object move remains reusable");
+    assert_eq!(moved.by, Vec2::new(12.0, -5.0));
+    assert!(moved.roots.contains(&a));
+    assert!(moved.roots.contains(&b), "Global Edit changed an unselected peer root");
+    assert_ne!(
+        before.node(b).unwrap().geometric_bounds().unwrap().center(),
+        state.doc.node(b).unwrap().geometric_bounds().unwrap().center(),
+        "the peer geometry changed"
+    );
+}
+
 // A copy, a transform that is not a move, a move of patterns alone, a move that also resizes type areas, and a move
 // of part of what the selection shows name no move.
 #[test]
