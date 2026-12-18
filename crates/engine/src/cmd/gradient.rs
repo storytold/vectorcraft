@@ -1349,7 +1349,15 @@ fn gradient_edits_stroke_with_replay_targets(s: &Session, p: &Value, item: ItemT
 
 /// Prepare tool parameters, target row kind and the validated replay target together. Ordinary
 /// type-path resolution stays after parameter checks, where it may add the journal marker.
-fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<(Option<Value>, Option<Value>, ItemTarget, bool, Option<Vec<NodeId>>)> {
+struct GradientEditSetup {
+    for_tool: Option<Value>,
+    replay_params: Option<Value>,
+    item: ItemTarget,
+    stroke: bool,
+    replay_targets: Option<Vec<NodeId>>,
+}
+
+fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<GradientEditSetup> {
     let replay = p.get("typePath") == Some(&Value::Bool(true));
     let for_tool = if replay { None } else { super::paint::tool_gradient_params(s, p, cmd)? };
     let p = for_tool.as_ref().unwrap_or(p);
@@ -1386,7 +1394,7 @@ fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<(Option<
     } else {
         gradient_edits_stroke(s, p, item, cmd)?
     };
-    Ok((for_tool, replay_params, item, stroke, replay_targets))
+    Ok(GradientEditSetup { for_tool, replay_params, item, stroke, replay_targets })
 }
 
 /// Edit the targeted gradient, restoring an unpainted type path stroke's weight before fitting
@@ -1396,7 +1404,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(kind) = str_param(p, "kind").and_then(GradientKind::parse) {
         check_contour_enabled(s, kind, C)?;
     }
-    let (for_tool, replay_params, item, stroke, replay_targets) = gradient_edit_setup(s, p, C)?;
+    let GradientEditSetup { for_tool, replay_params, item, stroke, replay_targets } = gradient_edit_setup(s, p, C)?;
     let p = replay_params.as_ref().or(for_tool.as_ref()).unwrap_or(p);
     check_switches(p, &["reverse", "dither", "skipFreeform"], C)?;
     check_numbers(p, &["angle"], C)?;
