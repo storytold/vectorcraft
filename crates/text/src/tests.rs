@@ -1058,7 +1058,9 @@ fn a_run_takes_its_fallback_characters_from_one_face() {
         ids.iter().map(|id| db().face_by_id(*id).map(|f| f.family.clone())).collect::<Vec<_>>()
     );
     // Without ㈱: the first fallback, for every character.
-    assert!(faces("ABCロゴ試験")[3..].iter().all(|&id| id == kanji.id()));
+    let ids = faces("ABCロゴ試験");
+    assert_eq!(ids.len(), 7);
+    assert!(ids[3..].iter().all(|&id| id == kanji.id()));
 }
 
 /// A cluster that no face covers in full (a letter whose mark no installed font has) keeps the
