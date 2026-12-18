@@ -1,7 +1,7 @@
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, drawn_box, extent, join_pieces, letters,
-    same_type, word_pieces, words,
+    private_use, same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
 
@@ -392,7 +392,7 @@ fn page_words(o: &[Arc<Node>]) -> Vec<PageWord> {
     for n in o {
         let text = plain_text(n);
         for token in text.split_whitespace() {
-            if token.chars().any(is_private_use) {
+            if token.chars().any(private_use) {
                 words.push(PageWord::UnknownPrivateUse(word_spelling(token)));
             } else {
                 let word = spelling(token);
@@ -410,7 +410,7 @@ fn page_words(o: &[Arc<Node>]) -> Vec<PageWord> {
 fn word_spelling(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        if is_private_use(c) {
+        if private_use(c) {
             out.push(c);
         } else if let Some(letters) = unicode_ligature_letters(c) {
             out.push_str(letters);
@@ -423,10 +423,6 @@ fn word_spelling(s: &str) -> String {
 
 fn word_spellings(s: &str) -> Vec<String> {
     s.split_whitespace().map(word_spelling).filter(|w| !w.is_empty()).collect()
-}
-
-fn is_private_use(c: char) -> bool {
-    matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }
 
 fn unicode_ligature_letters(c: char) -> Option<&'static str> {
