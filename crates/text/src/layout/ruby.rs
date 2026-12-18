@@ -68,17 +68,12 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
     let mut by_byte: Vec<usize> = (0..cx.out.glyphs.len()).collect();
     by_byte.sort_by_key(|&i| byte_of(i));
     let longest = cx.out.glyphs.iter().map(|g| g.len.max(1)).max().unwrap_or(1);
+    let mut style_bytes = std::collections::HashMap::new();
     let owned_style_bytes = |i: usize| {
         cx.out.glyphs.get(i).map_or(0, |glyph| {
             let style = cx.set_style_at(glyph.byte);
-            style.font_family.len()
-                + style.font_style.len()
-                + style.font_version.as_deref().map_or(0, str::len)
-                + style.font_axes.keys().map(String::len).sum::<usize>()
-                + style.features.iter().map(String::len).sum::<usize>()
-                + style.style_name.as_deref().map_or(0, str::len)
-                + style.language.as_deref().map_or(0, str::len)
-                + style.glyph_alternate.as_ref().map_or(0, |glyph| glyph.font.len() + glyph.version.len())
+            let key = style as *const _ as usize;
+            *style_bytes.entry(key).or_insert_with(|| char_style_heap_bytes(style))
         })
     };
     if !ruby_layout_within_budget(&t.ruby, text_len, &by_byte, byte_of, owned_style_bytes, longest, MAX_RUBY_LAYOUT_WORK) {
@@ -116,12 +111,29 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
     pieces
 }
 
+fn char_style_heap_bytes(style: &vectorcraft_doc::text::CharStyle) -> usize {
+    use std::mem::size_of;
+
+    style.font_family.len()
+        + style.font_style.len()
+        + style.font_version.as_deref().map_or(0, str::len)
+        + style.font_axes.keys().map(|key| size_of::<(String, f64)>() + key.len()).sum::<usize>()
+        + style.features.len() * size_of::<String>()
+        + style.features.iter().map(String::len).sum::<usize>()
+        + style.style_name.as_deref().map_or(0, str::len)
+        + style.language.as_deref().map_or(0, str::len)
+        + style.glyph_alternate.as_ref().map_or(0, |glyph| glyph.font.len() + glyph.version.len())
+        + vectorcraft_doc::paint_heap_bytes(&style.fill)
+        + vectorcraft_doc::paint_heap_bytes(&style.stroke)
+        + style.stroke_dash.as_ref().map_or(0, |dash| dash.pattern.len() * size_of::<f64>())
+}
+
 fn ruby_layout_within_budget(
     spans: &[vectorcraft_doc::text::RubySpan],
     text_len: usize,
     by_byte: &[usize],
     byte_of: impl Fn(usize) -> usize,
-    style_name_bytes: impl Fn(usize) -> usize,
+    mut style_name_bytes: impl FnMut(usize) -> usize,
     longest: usize,
     limit: usize,
 ) -> bool {
@@ -154,7 +166,8 @@ fn ruby_layout_within_budget(
             return false;
         }
         // `ruby_piece_for_line` clones the base CharStyle into every reading piece. Charge its
-        // document-owned strings and collection keys before those clones are made. Paint source
+        // dynamic owned data before those clones are made. The caller caches this estimate by
+        // style address so gradient paint traversal happens once per distinct style. Paint source
         // vectors are Arc-backed, so their clone is a refcount increment rather than a deep copy.
         // Charging each candidate glyph is conservative because a line produces at most one piece.
         for &glyph in by_byte.get(lo..hi).unwrap_or_default() {
