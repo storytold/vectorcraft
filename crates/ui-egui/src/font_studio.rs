@@ -560,11 +560,16 @@ fn show_in_panel(app: &mut VectorcraftApp, error: &str) {
 }
 
 /// Shows what a saved export left out in the status bar and keeps it for the exporting drawing's
-/// Create Font panel. A save without warnings clears that drawing's earlier export warnings.
+/// Create Font panel. A save without warnings clears that drawing's earlier export warnings, and
+/// the status bar's export warning while the status bar still shows it.
 fn show_export_warnings<'a>(app: &mut VectorcraftApp, uid: Option<u64>, warnings: impl IntoIterator<Item = &'a str>) {
     let warnings: Vec<_> = warnings.into_iter().collect();
-    if !warnings.is_empty() {
+    if warnings.is_empty() {
+        let left = app.ui.font_export_status.take();
+        crate::io::clear_notes_left(app, left);
+    } else {
         app.status_with_command_warnings(&warnings);
+        app.ui.font_export_status = Some((app.ui.status.clone(), app.ui.status_sets));
     }
     let Some(uid) = uid else { return };
     if warnings.is_empty() {
@@ -1770,6 +1775,7 @@ mod tests {
             "the warning belongs to the exporting drawing"
         );
         assert!(app.ui.font_import_error.is_none(), "an export warning is not an import error");
+        assert_eq!(app.ui.status, "UFOZ omits Windows ascent above 65,535 font units.", "the status bar shows the warning");
 
         // A later save that omits nothing clears the warning.
         let state = app.session.active_mut().ok_or("Missing document")?;
@@ -1783,6 +1789,15 @@ mod tests {
         file_asks::poll(&mut app);
         assert!(picker.file("Short-Regular.ufoz").is_some());
         assert!(!app.ui.font_export_warnings.contains_key(&uid), "a clean save clears the earlier warning");
+        assert_eq!(app.ui.status, "", "a clean save clears the status bar's export warning");
+
+        // A clean save leaves a newer status message alone.
+        app.ui.font_export_status = Some(("UFOZ omits Windows ascent above 65,535 font units.".into(), app.ui.status_sets));
+        app.status("Newer message");
+        studio.build(&mut app, "ufoz")?;
+        picker.answer_saved("Short-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, "Newer message", "a newer status message stays");
         Ok(())
     }
 
