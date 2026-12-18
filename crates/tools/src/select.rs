@@ -759,8 +759,11 @@ pub fn key_object_each_enabled(cx: &ToolContext) -> bool {
         && cx.selection.key.is_some_and(|key| cx.selection.objects.contains(&key))
 }
 
-fn key_object_box_ids(cx: &ToolContext) -> Vec<NodeId> {
-    if key_object_each_enabled(cx) { vec![cx.selection.key.expect("checked above")] } else { cx.selection.objects.clone() }
+pub(crate) fn key_object_box_ids(cx: &ToolContext) -> Vec<NodeId> {
+    match (key_object_each_enabled(cx), cx.selection.key) {
+        (true, Some(key)) => vec![key],
+        _ => cx.selection.objects.clone(),
+    }
 }
 
 /// Bounds for the Selection box and transform tools when key-object mode applies. Other consumers

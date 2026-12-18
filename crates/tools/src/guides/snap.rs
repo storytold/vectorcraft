@@ -196,8 +196,7 @@ impl PointSnap {
     /// Selection-tool box scaling uses key-object edges only when the matching transform mode is active.
     /// Other scaling callers keep full-selection snapping.
     pub fn scaling_key_selection(cx: &ToolContext) -> Self {
-        let ids =
-            if crate::select::key_object_each_enabled(cx) { vec![cx.selection.key.expect("checked above")] } else { cx.selection.objects.clone() };
+        let ids = crate::select::key_object_box_ids(cx);
         Self::scaling_selection_for(cx, &ids)
     }
 
