@@ -607,11 +607,6 @@ fn outline_texts(d: &Document, roots: &[NodeId]) -> Result<Vec<NodeId>> {
     if texts.is_empty() {
         return Err(EngineError::Other("Create Outlines: select text objects".into()));
     }
-    for id in &texts {
-        if let Some(NodeKind::Text(text)) = d.node(*id).map(|node| &node.kind) {
-            require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text))?;
-        }
-    }
     if texts.iter().any(|id| {
         d.node(*id).is_some_and(|n| n.extras().perspective.is_some() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some()))
     }) {
@@ -752,6 +747,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             let Some(n) = d.node(tid).cloned() else { continue };
             let NodeKind::Text(t) = &n.kind else { continue };
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            require_complete_ruby_layout(&lay)?;
             let mut children = vec![];
             // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
             // run, before the runs after it, so its outlines go there too.
