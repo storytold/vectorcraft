@@ -1351,7 +1351,24 @@ impl Renderer {
     fn feather_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule, radius: f64) {
         let mask = self.silhouette(pm, frame, g, rule);
         let coverage: Vec<u8> = mask.data().iter().map(|c| c.a).collect();
-        let fade = effects::pixel::feather_fade(&coverage, pm.width() as usize, pm.height() as usize, radius).unwrap_or(coverage);
+        let (w, h) = (pm.width() as usize, pm.height() as usize);
+        // Below half scale the grid's margin is under a pixel, so an outline near the grid's edge
+        // can leave no clear pixel outside it there. Where the silhouette ends inside the grid,
+        // nothing past that edge is covered, so a clear pixel is added beyond it; an edge that
+        // cuts the silhouette is not, as the shape goes on past it.
+        let shape = frame.view.transform_rect_bbox(g.bounding_box());
+        let pad = |inside: bool| usize::from(inside);
+        let (l, t) = (pad(shape.x0 >= 0.0), pad(shape.y0 >= 0.0));
+        let (r, b) = (pad(shape.x1 <= w as f64), pad(shape.y1 <= h as f64));
+        let pw = w + l + r;
+        let mut padded = vec![0u8; pw * (h + t + b)];
+        for (y, row) in coverage.chunks_exact(w.max(1)).enumerate() {
+            let at = (y + t) * pw + l;
+            padded[at..at + w].copy_from_slice(row);
+        }
+        let fade = effects::pixel::feather_fade(&padded, pw, h + t + b, radius)
+            .map(|fade| fade.chunks_exact(pw).skip(t).take(h).flat_map(|row| row[l..l + w].to_vec()).collect::<Vec<u8>>())
+            .unwrap_or(coverage);
         scale_pixels(pm, fade);
     }
 

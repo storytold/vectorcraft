@@ -1415,6 +1415,22 @@ fn feather_fades_to_nothing_at_the_outline() {
     assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
 }
 
+/// Drawn on a grid under half the view's resolution, as a large object zoomed out is, Feather
+/// still fades to nothing at the outline on every side.
+#[test]
+fn feather_fades_to_nothing_at_the_outline_on_a_coarse_grid() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    let budget = PIXEL_CONTENT_BUDGET.replace(400.0);
+    let feather = render(&doc_with(Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK, vec![("stylize.feather", json!({"radius": 10}))]));
+    PIXEL_CONTENT_BUDGET.set(budget);
+    for (name, at) in [("left", (19, 50)), ("right", (80, 50)), ("top", (50, 19)), ("bottom", (50, 80))] {
+        let edge = lum(feather.pixel(at.0, at.1));
+        assert!(edge > WHITE * 9 / 10, "the {name} outline is nearly clear: {edge}");
+    }
+    let row: Vec<u32> = (17..=50).map(|x| lum(feather.pixel(x, 50))).collect();
+    assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
+}
+
 #[test]
 fn feather_keeps_a_silhouette_thinner_than_a_pixel() {
     // A strip under half a pixel wide covers no pixel half: it still shows, not wiped out as all outline.
