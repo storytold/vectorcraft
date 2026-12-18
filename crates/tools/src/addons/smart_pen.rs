@@ -83,6 +83,15 @@ struct Place {
     tabbed: bool,
 }
 
+/// The handle a drag last put on a type path's anchor: where it is, the anchor it was measured
+/// from and whether Shift constrained it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PulledHandle {
+    handle: Point,
+    anchor: Point,
+    shift: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     Place(Place),
@@ -110,7 +119,7 @@ enum Target {
         ai: usize,
         out: bool,
         /// The constrained handle position, even when Real-time Drawing defers the document edit.
-        pending: Option<Point>,
+        pending: Option<PulledHandle>,
     },
     /// A handle of a selected anchor at `anchor`, the handle at `h`.
     Handle {
@@ -156,6 +165,20 @@ fn xy(p: Point) -> Value {
 fn selected_alone(cx: &ToolContext, id: NodeId) -> bool {
     let sel = cx.selection.objects.as_slice();
     sel == [id] || cx.doc.parent_of(id).is_some_and(|p| sel == [p] && cx.doc.node(p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })))
+}
+
+/// Whether the subpaths `now` are the subpaths `was` moved by one offset: the same number of each,
+/// each opened or closed as before, every anchor of the same kind, and every anchor and handle
+/// offset alike.
+fn moved_whole(was: &[SubPath], now: &[SubPath]) -> bool {
+    if was.len() != now.len() || was.iter().zip(now).any(|(a, b)| a.closed != b.closed || a.anchors.len() != b.anchors.len()) {
+        return false;
+    }
+    let mut pairs = was.iter().zip(now).flat_map(|(a, b)| a.anchors.iter().zip(b.anchors.iter()));
+    let Some((a0, b0)) = pairs.next() else { return true };
+    let (dx, dy) = (b0.p.x - a0.p.x, b0.p.y - a0.p.y);
+    let alike = |a: Point, b: Point| (b.x - a.x - dx).abs() <= craft_geom::EPS && (b.y - a.y - dy).abs() <= craft_geom::EPS;
+    std::iter::once((a0, b0)).chain(pairs).all(|(a, b)| a.kind == b.kind && alike(a.p, b.p) && alike(a.h_in, b.h_in) && alike(a.h_out, b.h_out))
 }
 
 fn type_path_anchor(cx: &ToolContext, p: Point) -> Option<(Target, craft_geom::PathData)> {
@@ -413,10 +436,9 @@ impl SmartPenTool {
                 let current = cx.doc.node(id).filter(|n| crate::select::is_path_type(n)).and_then(|n| n.anchor_path());
                 // No engine interaction exists until Begin. Reject a stale index before it can be previewed.
                 if first
-                    && pr
-                        .type_path_at_down
-                        .take()
-                        .is_none_or(|(uid, baseline)| uid != cx.revision.0 || current.as_ref().is_none_or(|path| path.subpaths != baseline.subpaths))
+                    && pr.type_path_at_down.take().is_none_or(|(uid, baseline)| {
+                        uid != cx.revision.0 || current.as_ref().is_none_or(|path| !moved_whole(&baseline.subpaths, &path.subpaths))
+                    })
                 {
                     self.snap.clear();
                     return vec![];
@@ -428,10 +450,8 @@ impl SmartPenTool {
                 };
                 let at = anchor.p;
                 let h = Self::handle_to(cx, at, ev.pos, at, shift, false);
-                pr.what = Target::TypePathAnchor { id, si, ai, out, pending: Some(h) };
-                let which = if out { "out" } else { "in" };
-                let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": which, "x": h.x, "y": h.y});
-                ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
+                pr.what = Target::TypePathAnchor { id, si, ai, out, pending: Some(PulledHandle { handle: h, anchor: at, shift }) };
+                ("Move Direction Handle", Action::Preview("path.setHandle".into(), Self::type_path_handle_params(id, si, ai, out, h)))
             }
             Target::Point { id, si, ai, p, .. } => {
                 let to = if shift { p + constrain_angle_from(ev.pos - pr.at, 45.0, cx.constrain_angle) } else { p + (ev.pos - pr.at) };
@@ -470,12 +490,32 @@ impl SmartPenTool {
         out
     }
 
+    fn type_path_handle_params(id: NodeId, si: usize, ai: usize, out: bool, h: Point) -> Value {
+        let which = if out { "out" } else { "in" };
+        json!({"id": id.0, "subpath": si, "anchor": ai, "which": which, "x": h.x, "y": h.y})
+    }
+
     fn press_up(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.snap.clear();
         let Some(pr) = self.press.take() else { return vec![] };
         if pr.begun {
             if matches!(pr.what, Target::Close { .. }) {
                 self.stop();
+            }
+            // A whole-path move since the last drag moved the anchor: the handle is measured from
+            // where the anchor is now, as the next drag would.
+            if let Target::TypePathAnchor { id, si, ai, out, pending: Some(last) } = pr.what
+                && let Some(now) = cx
+                    .doc
+                    .node(id)
+                    .filter(|n| crate::select::is_path_type(n))
+                    .and_then(|n| n.anchor_path())
+                    .and_then(|path| path.subpaths.get(si).and_then(|s| s.anchors.get(ai)).map(|a| a.p))
+                && now.distance(last.anchor) > craft_geom::EPS
+            {
+                let h = Self::handle_to(cx, now, self.last, now, last.shift, false);
+                let params = Self::type_path_handle_params(id, si, ai, out, h);
+                return vec![Action::Preview("path.setHandle".into(), params), Action::Commit];
             }
             return vec![Action::Commit];
         }
@@ -630,7 +670,7 @@ impl Tool for SmartPenTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
-        if let Some(Press { what: Target::TypePathAnchor { id, si, ai, pending: Some(handle), .. }, .. }) = self.press.as_ref()
+        if let Some(Press { what: Target::TypePathAnchor { id, si, ai, pending: Some(PulledHandle { handle, .. }), .. }, .. }) = self.press.as_ref()
             && let Some(path) = cx.doc.node(*id).filter(|n| crate::select::is_path_type(n)).and_then(|n| n.anchor_path())
             && let Some(anchor) = path.subpaths.get(*si).and_then(|s| s.anchors.get(*ai))
         {

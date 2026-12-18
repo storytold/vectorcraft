@@ -9762,9 +9762,9 @@ an `anchor` or `segment` in the same way. The document does not change and no un
 keeps its kind, leave the document as it is and record no undo step.
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
-the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt and the Pen's Auto Add/Delete work
-on selected type on a path as on a path (#10862); the type lays out again along the edited path, and its brackets keep
-their fractions of the path. `path.removeAnchor` refuses to leave the type's path with fewer than two anchors, and an
+the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt, the Pen's Auto Add/Delete and the
+Smart Pen's Alt-drag work on selected type on a path as on a path (#10862); the type lays out again along the edited
+path, and its brackets keep their fractions of the path. `path.removeAnchor` refuses to leave the type's path with fewer than two anchors, and an
 edit that would put it past the canvas is refused; the document does not change. `path.insertAnchor` leaves the type
 selected whole, with no direct-selected anchors, so the arrow keys and `path.moveAnchors` move the whole type. The
 Scissors tool does not cut type on a path.
@@ -19457,6 +19457,12 @@ The tool (`smartPen`), option `next`: `"straight"` (default) or `"curved"`, the 
   one toggles its anchor.
 - Segments drag to reshape (`addon.pen.reshape`; Shift: `symmetric`, Alt: `keepAngles`); Alt-click adds an anchor
   (`path.insertAnchor`); a click on a path that isn't selected selects it.
+- With no path being drawn, an Alt-drag on an anchor of selected type on a path outside perspective pulls a direction
+  handle on its baseline (`path.setHandle` with the type's `id`; Shift: 45° from the anchor as it is when the pointer
+  moves or is released, so a move of the whole path during the drag keeps the handle at the anchor); the outgoing handle
+  is pulled, except at the last anchor of an open baseline, which has the incoming handle only. Such a press does not
+  start a marquee, and the drag is dropped when another edit changes the baseline's anchors in more than a move of the
+  whole path.
 - With no path being drawn, an Alt-drag away from paths draws a marquee that selects the points of the editable paths
   inside it (`select.anchorsMany`; with Shift, toggles them).
 
