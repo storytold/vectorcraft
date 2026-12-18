@@ -919,12 +919,30 @@ fn open_template(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Optio
 /// shows 0 to this many of them.
 pub const MAX_RECENT_FILES: usize = 30;
 
-/// Put `path` at the top of File → Open Recent Files.
+/// Put `path` at the top of File → Open Recent Files, removing every entry that spells the same path
+/// another way: an equal path, the path `path` resolves to on disk, or an entry that resolved to that
+/// path when it was noted ([`UiState::recent_keys`](crate::state::UiState::recent_keys)) and still
+/// does. Hard links are separate paths and stay listed. Only `path` and those entries are resolved,
+/// each only when it may be read, and a resolved path that is not UTF-8 is not kept.
 pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
-    let r = &mut app.ui.recent_files;
-    r.retain(|p| p != path);
-    r.insert(0, path.to_string());
-    r.truncate(MAX_RECENT_FILES);
+    let canonical = vectorcraft_engine::file_access::check_read(path).ok().and_then(|()| std::fs::canonicalize(path).ok());
+    let resolved = canonical.as_deref().and_then(Path::to_str);
+    let ui = &mut app.ui;
+    let (files, keys) = (&mut ui.recent_files, &mut ui.recent_keys);
+    let still = |p: &str, c: &Path| vectorcraft_engine::file_access::check_read(p).is_ok() && std::fs::canonicalize(p).is_ok_and(|now| now == c);
+    let resolves_here = |p: &String| {
+        canonical
+            .as_deref()
+            .is_some_and(|c| Path::new(p) == c || (resolved.is_some_and(|r| keys.get(p).map(String::as_str) == Some(r)) && still(p, c)))
+    };
+    files.retain(|p| Path::new(p) != Path::new(path) && !resolves_here(p));
+    files.insert(0, path.to_string());
+    files.truncate(MAX_RECENT_FILES);
+    match resolved {
+        Some(resolved) => keys.insert(path.to_string(), resolved.to_string()),
+        None => keys.remove(path),
+    };
+    keys.retain(|p, _| files.contains(p));
 }
 
 /// The recent files File → Open Recent Files lists.

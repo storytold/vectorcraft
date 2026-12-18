@@ -6,6 +6,7 @@ use craft::behavior::{ColumnKey, ColumnWidth, keyed};
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
     Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, announce,
 };
@@ -66,6 +67,15 @@ pub(crate) struct Studio {
     coverage: String,
     #[serde(skip)]
     coverage_filter: String,
+    #[serde(skip)]
+    assign_characters: String,
+    #[serde(skip)]
+    assign_use_names: bool,
+    #[serde(skip)]
+    assigned_artboards: Option<(u64, usize, String)>,
+    /// Whether the next frame announces the assignment result, also when the notice already shows the same text.
+    #[serde(skip)]
+    assigned_announce: bool,
     #[serde(skip)]
     coverage_page: usize,
     #[serde(skip)]
@@ -274,6 +284,7 @@ impl Studio {
             other => other.to_string(),
         })?;
         self.saved = session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+        self.assign_use_names = false;
         Ok(())
     }
 
@@ -437,23 +448,27 @@ impl Studio {
             let style = self.features.style.label().replace(' ', "");
             PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
         };
+        let uid = app.session.active().map(|st| st.uid);
         if app.files_host().files().browser_saves() {
-            let bytes = if ext == "png" {
+            let (bytes, warnings) = if ext == "png" {
                 let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
-                image.encode_png().map_err(|e| e.to_string())?
+                (image.encode_png().map_err(|e| e.to_string())?, Vec::new())
             } else if ext == "web" {
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
-                web_package(letters, &self.family, &self.pairs, sample)?
+                (web_package(letters, &self.family, &self.pairs, sample)?, Vec::new())
             } else {
-                export(letters, &self.family, &self.pairs, ext)?
+                vectorcraft_engine::font_export::export_with_warnings(letters, &self.family, &self.pairs, ext)?
             };
             app.ui.font_import_error = None;
             // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
             // The bytes are already built, so the save does not depend on the active drawing.
-            file_asks::save_with_failures(app, request, bytes, Owner::Free, |app, picked| {
-                let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
+            file_asks::save_with_failures(app, request, bytes, Owner::Free, move |app, picked| {
+                let Picked::Failed(error) = picked else {
+                    show_export_warnings(app, uid, warnings);
+                    return Ok(serde_json::Value::Null);
+                };
                 if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
                     app.ui.font_import_error = Some(error.clone());
                 }
@@ -486,7 +501,10 @@ impl Studio {
                 if let Err(error) = &result {
                     show_in_panel(app, "document.exportFont", error);
                 }
-                result
+                let result = result?;
+                let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+                show_export_warnings(app, uid, warnings.iter().filter_map(serde_json::Value::as_str));
+                Ok(result)
             });
         }
         Ok(())
@@ -578,6 +596,26 @@ fn show_in_panel(app: &mut VectorcraftApp, cmd: &str, error: &str) {
     if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
         let prefix = vectorcraft_engine::EngineError::BadParams { cmd: cmd.into(), msg: String::new() }.to_string();
         app.ui.font_import_error = Some(error.strip_prefix(prefix.as_str()).unwrap_or(error).to_owned());
+    }
+}
+
+/// Shows what a saved export left out in the status bar and keeps it for the exporting drawing's
+/// Create Font panel. A save without warnings clears that drawing's earlier export warnings, and
+/// the status bar's export warning while the status bar still shows it.
+fn show_export_warnings<'a>(app: &mut VectorcraftApp, uid: Option<u64>, warnings: impl IntoIterator<Item = &'a str>) {
+    let warnings: Vec<_> = warnings.into_iter().collect();
+    if warnings.is_empty() {
+        let left = app.ui.font_export_status.take();
+        crate::io::clear_notes_left(app, left);
+    } else {
+        app.status_with_command_warnings(&warnings);
+        app.ui.font_export_status = Some((app.ui.status.clone(), app.ui.status_sets));
+    }
+    let Some(uid) = uid else { return };
+    if warnings.is_empty() {
+        app.ui.font_export_warnings.remove(&uid);
+    } else {
+        app.ui.font_export_warnings.insert(uid, warnings.into_iter().map(str::to_owned).collect());
     }
 }
 
@@ -955,6 +993,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
+    if !app.ui.font_export_warnings.is_empty() {
+        app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
+    }
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
         return;
     }
@@ -973,7 +1014,27 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let saved = st.and_then(|st| st.doc.unknown.get(KEY));
     if s.uid != uid || saved != s.saved.as_ref() {
-        s = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
+        let before = s.saved.as_ref().and_then(serde_json::Value::as_object);
+        let after = saved.and_then(serde_json::Value::as_object);
+        let unaffected = |(key, _): &(&String, &serde_json::Value)| !matches!(key.as_str(), "sequence" | "autoSpace");
+        let only_assignment_settings =
+            s.uid == uid && before.zip(after).is_some_and(|(before, after)| before.iter().filter(unaffected).eq(after.iter().filter(unaffected)));
+        if only_assignment_settings {
+            let previous = before.and_then(|settings| settings.get("sequence")).and_then(serde_json::Value::as_str).unwrap_or("");
+            if s.sequence == previous {
+                s.sequence = after.and_then(|settings| settings.get("sequence")).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+            }
+            let fitted_spacing = |settings: Option<&serde_json::Map<String, serde_json::Value>>| {
+                settings.and_then(|settings| settings.get("autoSpace")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+            };
+            if s.auto_space == fitted_spacing(before) {
+                s.auto_space = fitted_spacing(after);
+            }
+            s.suggestion = None;
+            s.assign_use_names = false;
+        } else {
+            s = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
+        }
         s.uid = uid;
         s.saved = saved.cloned();
     }
@@ -992,6 +1053,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let mut action = None;
     let mut jump = None;
     let mut add = None;
+    let mut assign = false;
+    let picked = st.map(|st| crate::panels::artboards::tool_selection(app, st.doc.artboards.len())).unwrap_or_default();
     let active_board = st.and_then(|st| app.view().and_then(|view| st.doc.artboards.get(view.artboard)));
     if active_board.map(|board| board.id) != s.opened_glyph {
         s.opened_glyph = None;
@@ -1066,9 +1129,99 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
                 });
             }
+            ui.collapsing(tr("Assign glyph artboards"), |ui| {
+                ui.label(tr("Select artboards with the Artboard tool. Enter one character per artboard in document order."));
+                let label = tr("Characters to assign");
+                ui.label(label);
+                TextField::new(label, Bind::bound(&mut s.assign_characters)).show(ui);
+                let saved_sequence = saved.and_then(|settings| settings.get("sequence")).and_then(serde_json::Value::as_str).unwrap_or("");
+                if !saved_sequence.is_empty() {
+                    Checkbox::new(Bind::bound(&mut s.assign_use_names)).label(tr("Convert the saved character sequence to artboard names")).show(ui);
+                }
+                let draft_sequence = !s.sequence.is_empty() && s.sequence != saved_sequence;
+                if draft_sequence {
+                    ui.label(tr("Clear or save the character sequence before assigning glyphs."));
+                }
+                let saved_fitted = saved.map(|settings| settings.get("autoSpace").and_then(serde_json::Value::as_bool).unwrap_or(false));
+                if saved_fitted.is_some_and(|fitted| fitted != s.auto_space) {
+                    let note = if s.auto_space {
+                        tr("Changing the glyph mapping saves fitted spacing with the saved margin.")
+                    } else {
+                        tr("Changing the glyph mapping saves fixed spacing.")
+                    };
+                    Notice::new(Tone::Neutral, note).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                }
+                let saved_number =
+                    |key: &str, default: u64| saved.and_then(|settings| settings.get(key)).and_then(serde_json::Value::as_u64).unwrap_or(default);
+                let draft_metrics =
+                    saved_number("margin", 50) != u64::from(s.margin) || saved_number("baseline", 800) != u64::from(s.baseline.unwrap_or(800));
+                if s.auto_space && draft_metrics {
+                    let note = if saved.is_some() {
+                        tr("Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.")
+                    } else {
+                        tr("Assigning checks fitted advances with the default margin of 50 and baseline of 800 until settings are saved.")
+                    };
+                    Notice::new(Tone::Neutral, note).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                }
+                let matches = !picked.is_empty() && picked.len() == s.assign_characters.chars().count();
+                let names_active = !draft_sequence && (saved_sequence.is_empty() || s.assign_use_names);
+                assign = Button::new(tr("Assign characters")).enabled(names_active && matches).show(ui).clicked();
+                if let Some((revision, count, unchecked)) = &s.assigned_artboards
+                    && *revision == st.revision
+                {
+                    let mut message = format!("{} {count}", tr("Glyph artboards renamed"));
+                    let mut tone = Tone::Good;
+                    if !unchecked.is_empty() {
+                        message = format!("{message}\n{} {unchecked}", tr("Check the fitted advances for unfinished glyphs after drawing."));
+                        tone = Tone::Neutral;
+                    }
+                    // As with the character set notice, each assignment is announced once by the pass that shows it.
+                    if s.assigned_announce && !craft::ui::runtime::measure::active(ui.ctx()) {
+                        s.assigned_announce = false;
+                        announce(ui.ctx(), message.clone(), Politeness::Polite);
+                    }
+                    Notice::new(tone, message).layout(NoticeLayout::Inline).show(ui);
+                }
+            });
             let sample_label = ui.label(tr("Sample"));
             changed |= ui.add(egui::TextEdit::multiline(&mut s.sample).desired_rows(2)).labelled_by(sample_label.id).changed();
             changed |= ui.add(egui::Slider::new(s.baseline.get_or_insert(800), 0..=1000).text(tr("Baseline from top (1,000 units)"))).changed();
+            ui.collapsing(tr("Font metrics"), |ui| {
+                let baseline = s.baseline.unwrap_or(800) as i16;
+                let metrics = &mut s.features.font_metrics;
+                for (caption, field, initial, range) in [
+                    ("Ascender", &mut metrics.ascent, baseline, 0..=16000),
+                    ("Descender", &mut metrics.descent, baseline - 1000, -16000..=0),
+                    ("Cap height", &mut metrics.cap_height, 700, 1..=16000),
+                    ("X-height", &mut metrics.x_height, 500, 1..=16000),
+                ] {
+                    ui.horizontal(|ui| {
+                        let mut enabled = field.is_some();
+                        let toggle = ui.checkbox(&mut enabled, tr(caption));
+                        if toggle.changed() {
+                            *field = enabled.then_some(initial.clamp(*range.start(), *range.end()));
+                            changed = true;
+                        }
+                        if let Some(value) = field {
+                            changed |= ui.add(egui::DragValue::new(value).range(range)).labelled_by(toggle.id).changed();
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr("Line gap"));
+                    changed |= ui.add(egui::DragValue::new(&mut metrics.line_gap).range(0..=16000)).labelled_by(label.id).changed();
+                });
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr("Space advance"));
+                    changed |= ui.add(egui::DragValue::new(&mut metrics.space_advance).range(0..=16000)).labelled_by(label.id).changed();
+                });
+                let line_height = i32::from(metrics.ascent.unwrap_or(baseline)) - i32::from(metrics.descent.unwrap_or(baseline - 1000))
+                    + i32::from(metrics.line_gap);
+                Notice::new(Tone::Neutral, format!("{} {line_height}", tr("Line height in font units")))
+                    .layout(NoticeLayout::Inline)
+                    .announce(Politeness::Polite)
+                    .show(ui);
+            });
             ui.collapsing(tr("Family style"), |ui| {
                 let entries = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic].map(|style| Entry::new(style, tr(style.label())));
                 let style = Select::new(tr("Style"), Bind::given(s.features.style), &entries)
@@ -1388,9 +1541,39 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if !s.error.is_empty() {
             show_error(ui, lang, &s.error);
         }
+        if let Some(warnings) = uid.and_then(|uid| app.ui.font_export_warnings.get(&uid)) {
+            let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
+            Notice::new(Tone::Warn, warnings.join(" ")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        }
     });
     if add.is_some() || jump.is_some() {
         s.error.clear();
+    }
+    if assign {
+        s.error.clear();
+        s.assigned_artboards = None;
+        s.assigned_announce = false;
+        let params = serde_json::json!({"indices": picked, "characters": s.assign_characters, "useArtboardNames": s.assign_use_names, "autoSpace": s.auto_space});
+        match app.run("document.assignFontGlyphs", params) {
+            Ok(result) => {
+                let unchecked = result["uncheckedGlyphs"].as_str().unwrap_or_default().to_owned();
+                s.assigned_artboards =
+                    result["renamed"].as_array().zip(app.session.active()).map(|(items, state)| (state.revision, items.len(), unchecked));
+                s.assigned_announce = s.assigned_artboards.is_some();
+                if result["changed"] == true {
+                    s.suggestion = None;
+                }
+                if s.assign_use_names {
+                    s.sequence.clear();
+                    s.assign_use_names = false;
+                    s.saved = app.session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+                }
+            }
+            Err(error) => {
+                s.error = error.strip_prefix("invalid parameters for `document.assignFontGlyphs`: ").unwrap_or(&error).to_owned();
+            }
+        }
+        ctx.request_repaint();
     }
     if let Some(ch) = add {
         match add_glyph_artboard(app, ch, s.auto_space) {
@@ -1757,6 +1940,63 @@ mod tests {
         studio.spacing = None;
         assert!(studio.build(&mut app, "csv").is_err());
         assert_eq!(picker.requests().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_ufoz_shows_an_omitted_metric_in_the_open_panel() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        // The curve's control point rises past 65,535 font units above the baseline; the foot keeps
+        // the outline's center on the artboard and its descent within range.
+        let mut tall = craft_geom::BezPath::new();
+        tall.move_to((20., 220.));
+        tall.quad_to((125., -29_780.), (230., 220.));
+        tall.close_path();
+        tall.extend(Rect::new(20., 14_920., 230., 15_220.).to_path(0.1));
+        let tall_id = doc.alloc_id();
+        let node = Node::path(tall_id, craft_geom::PathData::from_bezpath(&tall), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        app.ui.status_bar = false;
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let mut studio = Studio { family: "Tall".into(), sample: "A".into(), ..Default::default() };
+        studio.build(&mut app, "ufoz")?;
+        assert!(app.ui.font_import_error.is_none(), "the panel waits for the save");
+        picker.answer_saved("Tall-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert!(picker.file("Tall-Regular.ufoz").is_some());
+        let uid = app.session.active().map(|st| st.uid).ok_or("Missing document")?;
+        assert_eq!(
+            app.ui.font_export_warnings.get(&uid).map(Vec::as_slice),
+            Some(&["UFOZ omits Windows ascent above 65,535 font units.".to_owned()][..]),
+            "the warning belongs to the exporting drawing"
+        );
+        assert!(app.ui.font_import_error.is_none(), "an export warning is not an import error");
+        assert_eq!(app.ui.status, "UFOZ omits Windows ascent above 65,535 font units.", "the status bar shows the warning");
+
+        // A later save that omits nothing clears the warning.
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.remove(tall_id).map_err(|e| e.to_string())?;
+        let short = Rect::new(20., 20., 230., 220.).to_path(0.1);
+        let node = Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(&short), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        studio.build(&mut app, "ufoz")?;
+        picker.answer_saved("Short-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert!(picker.file("Short-Regular.ufoz").is_some());
+        assert!(!app.ui.font_export_warnings.contains_key(&uid), "a clean save clears the earlier warning");
+        assert_eq!(app.ui.status, "", "a clean save clears the status bar's export warning");
+
+        // A clean save leaves a newer status message alone.
+        app.ui.font_export_status = Some(("UFOZ omits Windows ascent above 65,535 font units.".into(), app.ui.status_sets));
+        app.status("Newer message");
+        studio.build(&mut app, "ufoz")?;
+        picker.answer_saved("Short-Regular.ufoz", None);
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, "Newer message", "a newer status message stays");
         Ok(())
     }
 
@@ -2175,6 +2415,95 @@ mod tests {
         panel.click("Remove character set");
         panel.frame();
         assert_eq!(panel.take_said(), ["Character set removed."]);
+    }
+
+    /// Assign glyph artboards renames the artboards the Artboard tool selected, in document order, in one undo step,
+    /// and says when fitted advances are checked with saved values that differ from the panel's.
+    #[test]
+    fn assign_glyph_artboards_renames_the_artboard_tool_selection() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        app.run("document.setFontSettings", serde_json::json!({"family": "Assign", "autoSpace": true}))?;
+        app.run("type.createFont", serde_json::json!({}))?;
+        app.select_tool("artboard");
+        app.session.set_tool_option("selected", &serde_json::json!([1, 0]));
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Assign glyph artboards");
+        assert!(!panel.enabled("Assign characters"), "no characters entered");
+        let notice = "Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.";
+        assert!(!panel.shows(notice));
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.assign_characters = "XY".into();
+            studio.margin = 100;
+        }
+        panel.frame();
+        assert!(panel.shows(notice), "the panel's margin differs from the saved one");
+        panel.click("Assign characters");
+        panel.frame();
+        let names = |panel: &Panel| -> Vec<String> {
+            panel.app().session.active().map(|state| state.doc.artboards.iter().map(|board| board.name.clone()).collect()).unwrap_or_default()
+        };
+        assert_eq!(names(&panel), ["U+0058", "U+0059"]);
+        panel.app().run("edit.undo", serde_json::json!({}))?;
+        assert_eq!(names(&panel), ["A", "Reference 1"]);
+        Ok(())
+    }
+
+    /// An assignment whose result has the same text as the notice already shown is announced again.
+    #[test]
+    fn every_glyph_assignment_is_announced() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        app.run("type.createFont", serde_json::json!({}))?;
+        app.select_tool("artboard");
+        app.session.set_tool_option("selected", &serde_json::json!([1, 0]));
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Assign glyph artboards");
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.assign_characters = "XY".into();
+        }
+        panel.frame();
+        panel.take_said();
+        panel.click("Assign characters");
+        panel.frame();
+        assert_eq!(panel.take_said(), ["Glyph artboards renamed 2"]);
+        assert!(!panel.is_live("Glyph artboards renamed 2"), "the notice is not a second live region");
+        panel.click("Assign characters");
+        panel.frame();
+        assert_eq!(panel.take_said(), ["Glyph artboards renamed 0"]);
+        panel.click("Assign characters");
+        panel.frame();
+        assert!(panel.shows("Glyph artboards renamed 0"), "the notice keeps its text");
+        assert_eq!(panel.take_said(), ["Glyph artboards renamed 0"], "the repeated assignment is announced");
+        Ok(())
+    }
+
+    /// Without saved settings, the assignment says it checks fitted advances with the default margin and baseline.
+    #[test]
+    fn assign_glyph_artboards_names_the_default_margin_without_saved_settings() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[]);
+        app.run("type.createFont", serde_json::json!({}))?;
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Assign glyph artboards");
+        let notice = "Assigning checks fitted advances with the default margin of 50 and baseline of 800 until settings are saved.";
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.auto_space = true;
+        }
+        panel.frame();
+        assert!(!panel.shows(notice), "the panel shows the default margin");
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.margin = 100;
+        }
+        panel.frame();
+        assert!(panel.shows(notice));
+        Ok(())
     }
 
     #[test]

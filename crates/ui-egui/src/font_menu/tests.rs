@@ -266,6 +266,24 @@ fn the_recently_added_filter_finds_its_families_again_when_the_clock_goes_back()
     assert!(!earlier.contains(&"Seeded".to_string()), "found again a day earlier: {earlier:?}");
 }
 
+/// The recheck time is read only while the Recently Added filter is on, and it reports whether the clock is past it.
+#[test]
+fn the_recently_added_recheck_follows_the_filter_and_the_clock() {
+    let mut app = app_with_type(&[]);
+    seed_recently_added(&mut app, clock(), Some(clock() + DAY));
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), None, "the filter is off");
+    app.ui.font_filters.sets.push(super::ADDED_SET.into());
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), Some((clock() + DAY, false)), "before the recheck time");
+    assert_eq!(super::recently_added_recheck_at(&app, clock() + DAY), Some((clock() + DAY, false)), "at the recheck time");
+    assert_eq!(
+        super::recently_added_recheck_at(&app, clock() + DAY + std::time::Duration::from_nanos(1)),
+        Some((clock() + DAY, true)),
+        "one nanosecond after the recheck time"
+    );
+    seed_recently_added(&mut app, clock(), None);
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), None, "a list with no recheck time");
+}
+
 /// The size a picker writes becomes Font Preview Size, which sizes every picker's rows, and the host is asked to
 /// write the preferences file. The document is left as it was: a font previewed on the selected type stays
 /// previewed, and the change adds no undo step.
