@@ -137,7 +137,7 @@ mod tests {
         ];
         let rewrites: Vec<_> = entries.iter().map(|(_, file, sha)| (interface_url(file), url(sha, file))).collect();
         let provider_table =
-            entries.iter().map(|(_, file, _)| format!("ServedFace {{ url: {:?} }}", interface_url(file))).collect::<Vec<_>>().join("\n");
+            entries.iter().map(|(_, file, _)| format!("ServedFace {{ url: {:?}, }}", interface_url(file))).collect::<Vec<_>>().join("\n");
         let shared_table = shared_served_urls(&provider_table, &rewrites);
         for (_, file, sha) in entries {
             let shared = url(sha, file);

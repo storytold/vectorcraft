@@ -137,11 +137,11 @@ fn main() {
         // so the apps don't depend on which craft-fonts commit CI pins: that build just fetches
         // fewer fonts.
         match web_font_entries(dir) {
-            Ok((entries, missing, rewrites)) => {
-                web = entries;
-                served_url_rewrites = rewrites;
-                if !missing.is_empty() {
-                    let msg = format!("{} not in CRAFT_FONTS_DIR={} (an older craft-fonts?)", missing.join(", "), dir.display());
+            Ok(entries) => {
+                web = entries.generated;
+                served_url_rewrites = entries.served_url_rewrites;
+                if !entries.missing.is_empty() {
+                    let msg = format!("{} not in CRAFT_FONTS_DIR={} (an older craft-fonts?)", entries.missing.join(", "), dir.display());
                     println!("cargo::warning=web build won't fetch: {msg}");
                 }
             }
@@ -243,9 +243,15 @@ fn read_list() -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+struct WebFontEntries {
+    generated: String,
+    missing: Vec<String>,
+    served_url_rewrites: Vec<(String, String)>,
+}
+
 /// One `WebFont { .. }` initialiser per `web-fonts.txt` line, from its craft-fonts manifest row, and
 /// the listed faces the manifest lacks (an older craft-fonts checkout), which are left out.
-fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>, Vec<(String, String)>), String> {
+fn web_font_entries(dir: &Path) -> Result<WebFontEntries, String> {
     let list = read_list()?;
     let manifest_path = dir.join("fonts/manifest.txt");
     // WEB_FONTS follows the manifest (URLs and hashes), on every target.
@@ -279,5 +285,5 @@ fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>, Vec<(String, Str
             integrity,
         );
     }
-    Ok((out, missing, served_url_rewrites))
+    Ok(WebFontEntries { generated: out, missing, served_url_rewrites })
 }
