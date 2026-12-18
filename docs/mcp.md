@@ -21534,8 +21534,7 @@ Every-line, the default, picks the breaks of the whole paragraph together in are
 justified text gets even word spacing, ragged text (left, centre or right aligned) an even rag, so it may move a word
 that fits to the next line to avoid a lone short word on the last line or a full line next to a short one.
 Balanced, VectorCraft's own, breaks area type over the whole paragraph as Every-line does, but sets the lines of ragged
-text (left, centre or right aligned), the last line too, as close to the same length as they can be, in as many lines as
-Every-line sets; justified text fills its lines anyway and breaks as with Every-line. It is meant for headings, captions
+text (left, centre or right aligned), the last line too, as close to the same length as they can be; justified text fills its lines anyway and breaks as with Every-line. It is meant for headings, captions
 and other short paragraphs, where a long line over a short one shows.
 Single-line fills each line as far as it goes. Point type and type on a path have no line width, so every composer
 breaks their lines the same way there. A paragraph whose characters differ in line metrics (type size, font, leading or vertical
