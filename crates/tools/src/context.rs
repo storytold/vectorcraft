@@ -274,6 +274,9 @@ pub struct ToolContext<'a> {
     /// widgets to the Selection tool and the shape tools. Direct Selection's corner widgets follow
     /// [`Self::corner_widgets`] alone.
     pub shape_widgets: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats: a selected radial repeat shows a
+    /// handle at the center of its circle that moves the center ([`crate::repeat_radial`]).
+    pub radial_repeat_center: bool,
     /// Which paint proxy is in front (true = Fill): the one the Gradient tool edits.
     pub fill_active: bool,
     /// The selected gradient stop (`gradient.selectStop`), marked on the gradient annotator. For

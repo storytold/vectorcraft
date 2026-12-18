@@ -855,6 +855,7 @@ pub(crate) mod testutil {
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
             shape_widgets: true,
+            radial_repeat_center: false,
             fill_active: true,
             gradient_stop: None,
             tool_paints: false,
