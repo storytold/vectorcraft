@@ -2708,6 +2708,22 @@ fn inspect_lists_everything() {
     assert!(s.commands().len() > 100);
 }
 
+#[test]
+fn inspect_point_ruby_keeps_the_existing_point_text_shape() {
+    let mut s = session();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "漢字", "size": 24})).unwrap()["id"].as_u64().unwrap();
+    let node = s.doc_mut().unwrap().doc.node_mut(NodeId(id)).unwrap();
+    let NodeKind::Text(text) = &mut node.kind else { panic!("text.create returns point text") };
+    text.ruby = vec![vectorcraft_doc::RubySpan::new(0, "漢字".len(), "かんじ")];
+
+    let v = s.execute("document.inspect", &json!({"ids": [id]})).unwrap();
+    let summary = &v["nodes"][0];
+    assert_eq!(summary["text"], "漢字");
+    assert!(summary.get("overflow").is_none(), "point text keeps its existing summary fields: {summary}");
+    assert!(summary.get("fitScale").is_none(), "point text has no fit scale: {summary}");
+    assert!(summary.get("rubyOmitted").is_none(), "ordinary Ruby remains present in layout: {summary}");
+}
+
 /// A compound path reports the paint that lives on it, and any node reports a blend other than Normal.
 #[test]
 fn inspect_reports_compound_paint_and_blend() {
