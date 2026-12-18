@@ -179,6 +179,9 @@ fn with_no_document_the_picker_does_not_open() {
     }
     assert!(app.color_dialogs.pickers.is_empty(), "no picker opens");
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    assert!(crate::menus::enabled(&app, "ui.colorPicker"), "Home over a document leaves it on");
+    app.ui.home = None;
     assert!(crate::menus::enabled(&app, "ui.colorPicker"));
     app.run("ui.colorPicker", json!({})).unwrap();
     assert_eq!(app.color_dialogs.pickers.len(), 1, "a picker opens");
