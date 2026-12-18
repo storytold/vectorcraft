@@ -11,9 +11,9 @@ use vectorcraft_doc::{ExportAsset, NodeId};
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
-    DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, check_screen_settings, create_dir, export_crop, export_screens,
-    image_maps, mesh_file_names, mesh_files, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures,
-    with_screen_export_preset,
+    DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_screen_settings, create_dir, export_crop,
+    export_screens, image_maps, mesh_file_names, mesh_files, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings,
+    textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -313,6 +313,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let zip = switch_or(p, "zip", false, C)?;
     let size = texture_size_param(p, C)?;
     let mut pixels = 0u64;
+    let mut reads = TextureReads::default();
     // Every file's name, compared without case: a later file that would take one gets -2, -3…
     let mut taken: HashSet<String> = HashSet::new();
     let mut files: Vec<(String, Vec<u8>)> = vec![];
@@ -325,7 +326,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
         let what = &a.name;
         let parts =
             vectorcraft_render::effects::three_d_meshes_of_in(Some(d), nodes).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
-        let pictures = textures(d, &parts, size, &mut pixels).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
+        let pictures = textures(d, &parts, size, &mut pixels, &mut reads).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
         let images = image_maps(&pictures);
         let base = Some(safe_file_name(&a.name)).filter(|b| !b.is_empty()).unwrap_or_else(|| "Asset".into());
         let mut stem = base.clone();

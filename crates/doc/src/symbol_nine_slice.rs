@@ -525,7 +525,7 @@ impl NineSliceMap {
     }
 
     /// This map placing without clip groups, as [`Self::place_unclipped`] does.
-    pub(crate) fn unclipped(&self) -> Self {
+    pub fn unclipped(&self) -> Self {
         Self { clips: false, ..*self }
     }
 

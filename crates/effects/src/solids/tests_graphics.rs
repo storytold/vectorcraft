@@ -10,6 +10,12 @@ fn red() -> Color {
     Color::rgb(1.0, 0.0, 0.0)
 }
 
+/// [`pieces_in`] for `symbol` with boxes of its own, charging `work`.
+fn pieces_of(d: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Piece>, String> {
+    let boxes = d.symbol_boxes().quick();
+    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new() })
+}
+
 fn square(id: u64, r: Rect, paint: Paint) -> Node {
     Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0))
 }
@@ -109,8 +115,8 @@ fn a_mesh_carries_its_caps_graphics_flat_in_the_arts_plane() {
         let Some(g) = &part.graphics else { panic!("no graphics") };
         assert_eq!(g.art.len(), part.mesh.positions.len());
         assert!(close(g.art_bounds().unwrap(), Rect::new(0.0, 0.0, 100.0, 100.0)), "{:?}", g.art_bounds());
-        assert_eq!(g.graphics.len(), 1);
-        let art = mesh_graphics_art(&d, NodeId(9), g).unwrap().unwrap();
+        assert_eq!(g.graphics.len(), 2, "each face carries the effect's whole list");
+        let art = mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g).unwrap().unwrap();
         let paths: Vec<(PathData, Paint)> = art
             .children()
             .into_iter()
@@ -125,7 +131,7 @@ fn a_mesh_carries_its_caps_graphics_flat_in_the_arts_plane() {
     let parts = super::super::three_d_meshes_in(Some(&d), &n).unwrap();
     assert_eq!(parts.len(), 1);
     let Some(g) = &parts[0].graphics else { panic!("no graphics") };
-    assert_eq!(mesh_graphics_art(&d, NodeId(9), g), Ok(None));
+    assert_eq!(mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g), Ok(None));
 }
 
 #[test]
@@ -517,7 +523,7 @@ fn a_wireframe_is_not_refused_for_graphics_it_does_not_draw() {
     // Inflate's puffed front it is too complex.
     let straight = dense_document(false);
     let big = json!({"perspectiveAngle": 0.0, "graphics": [{"symbol": "Dense", "scale": 1000.0}]});
-    assert!(validate_symbols(&straight, &big).is_ok());
+    assert!(validate_symbols(&mut SymbolArt::new(Some(&straight)), &big).is_ok());
     let e = check(&straight, INFLATE, big.clone(), false).unwrap_err();
     assert!(e.contains("too complex"), "{e}");
     // Two copies of the curved one under a perspective are past the symbol limit on Extrude & Bevel.
@@ -645,12 +651,12 @@ fn art_nested_too_deep_is_refused_and_not_drawn() {
     // A mesh's graphics leave it out as well and draw the others.
     let parts = super::super::three_d_meshes_in(Some(&d), &both).unwrap();
     let Some(g) = parts.iter().find_map(|p| p.graphics.as_ref()) else { panic!("no graphics") };
-    let art = mesh_graphics_art(&d, NodeId(9), g).unwrap().unwrap();
+    let art = mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g).unwrap().unwrap();
     assert_eq!(art.children().map_or(0, |c| c.len()), 1);
     let deep = object(EXTRUDE, json!({"graphics": [{"symbol": "Deep"}]}));
     let parts = super::super::three_d_meshes_in(Some(&d), &deep).unwrap();
     let Some(g) = parts.iter().find_map(|p| p.graphics.as_ref()) else { panic!("no graphics") };
-    assert_eq!(mesh_graphics_art(&d, NodeId(9), g), Ok(None));
+    assert_eq!(mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g), Ok(None));
 }
 
 #[test]
@@ -671,6 +677,215 @@ fn symbols_nested_too_deep_are_refused_and_not_drawn() {
     let e = validate_three_d_in(Some(&d), &object(EXTRUDE, p.clone()), EXTRUDE, &p).unwrap_err();
     assert!(e.contains("nest"), "{e}");
     assert!(graphics_in(&solid_art_in(Some(&d), &object(EXTRUDE, p)).unwrap()).is_empty());
+}
+
+/// [`document`] with symbols `F0` to `F{levels}`: `F0` is a square with no fill or stroke, and each
+/// `F{k}` is a group of `fan` instances of `F{k-1}`. `F{levels}` repeats `F0` `fan` to the power
+/// `levels` times and paints nothing.
+fn fan_out_document(fan: usize, levels: usize) -> Document {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "F0".into(), art: Arc::new(square(0, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::None)) });
+    for k in 1..=levels {
+        let instances = (0..fan)
+            .map(|i| Arc::new(Node::new(NodeId(i as u64 + 1), NodeKind::SymbolInstance { symbol: format!("F{}", k - 1), xf: Affine::IDENTITY })))
+            .collect();
+        d.symbols.push(Symbol { dynamic: false, name: format!("F{k}"), art: Arc::new(Node::group(NodeId(fan as u64 + 1), instances)) });
+    }
+    d
+}
+
+#[test]
+fn unpainted_symbols_that_fan_out_are_refused_and_not_drawn() {
+    // Five instances at each of the most levels symbols may nest: 390,625 squares, none painted.
+    let d = fan_out_document(5, MAX_NESTING);
+    let top = format!("F{MAX_NESTING}");
+    let symbol = d.symbols.iter().find(|s| s.name == top).unwrap();
+    let mut work = 0;
+    let Err(e) = pieces_of(&d, symbol, &mut work) else { panic!("the fan-out was read in full") };
+    assert!(e.contains("too many objects"), "{e}");
+    // The count stops at the limit instead of reading the rest.
+    assert_eq!(work, MAX_WORK);
+    let p = json!({"graphics": [{"symbol": top}]});
+    let e = validate_three_d_in(Some(&d), &object(EXTRUDE, p.clone()), EXTRUDE, &p).unwrap_err();
+    assert!(e.contains("too many objects"), "{e}");
+    // The oversized symbol exhausts the budget, so the later graphic is left out too.
+    let both = object(EXTRUDE, json!({"graphics": [{"symbol": top}, {"symbol": "Mark"}]}));
+    assert!(graphics_in(&solid_art_in(Some(&d), &both).unwrap()).is_empty());
+    let parts = super::super::three_d_meshes_in(Some(&d), &both).unwrap();
+    let Some(g) = parts.iter().find_map(|p| p.graphics.as_ref()) else { panic!("no graphics") };
+    assert_eq!(mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g), Ok(None));
+}
+
+#[test]
+fn a_symbol_read_that_exhausts_the_budget_refuses_later_uncached_reads() {
+    let d = fan_out_document(5, MAX_NESTING);
+    let mut symbols = SymbolArt::new(Some(&d));
+    let top = format!("F{MAX_NESTING}");
+    for name in [top.as_str(), "Mark"] {
+        let Err(error) = symbols.pieces(name).unwrap() else { panic!("{name} fit in the remaining budget") };
+        assert_eq!(error, TOO_MANY_OBJECTS);
+        assert_eq!(symbols.work, MAX_WORK);
+    }
+    assert!(!SymbolArt::new(Some(&d)).pieces("Mark").unwrap().unwrap().is_empty());
+}
+
+#[test]
+fn the_hidden_objects_of_each_placed_symbol_count_too() {
+    // "Hidden" holds a quarter of the limit's squares in a hidden group, which draws nothing and
+    // is not visited. Each instance still counts every object of the art it copies.
+    let mut d = document();
+    let squares = (0..MAX_WORK / 4).map(|i| Arc::new(square(i as u64 + 10, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::solid(red())))).collect();
+    let mut hidden = Node::group(NodeId(1), squares);
+    hidden.visible = false;
+    let shown = square(2, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    d.symbols.push(Symbol { dynamic: false, name: "Hidden".into(), art: Arc::new(Node::group(NodeId(3), vec![Arc::new(hidden), Arc::new(shown)])) });
+    let instances = |n: usize| {
+        let list =
+            (0..n).map(|i| Arc::new(Node::new(NodeId(i as u64 + 4), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: Affine::IDENTITY })));
+        Symbol { dynamic: false, name: format!("Hidden{n}"), art: Arc::new(Node::group(NodeId(99), list.collect())) }
+    };
+    // Three copies fit the limit and draw their shown squares; five do not.
+    let three = instances(3);
+    assert_eq!(pieces_of(&d, &three, &mut 0).map(|p| p.len()), Ok(3));
+    let Err(e) = pieces_of(&d, &instances(5), &mut 0) else { panic!("the copies were read in full") };
+    assert!(e.contains("too many objects"), "{e}");
+}
+
+#[test]
+fn copying_symbol_art_charges_for_ruler_guides() {
+    let mut d = document();
+    let guide = Arc::new(Node::new(NodeId(10), NodeKind::RulerGuide { vertical: true, pos: 0.0, angle: 0.0, artboard: None }));
+    let mut hidden = Node::group(NodeId(11), vec![guide]);
+    hidden.visible = false;
+    d.symbols.push(Symbol { dynamic: false, name: "Guides".into(), art: Arc::new(hidden) });
+    let instance = Symbol {
+        dynamic: false,
+        name: "PlacedGuides".into(),
+        art: Arc::new(Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Guides".into(), xf: Affine::IDENTITY })),
+    };
+
+    // The walk visits the instance and the hidden root. The copy count also visits the root
+    // and its guide, even though the drawing walk skips the hidden root's children.
+    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 4)).unwrap().is_empty());
+    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 3)) else { panic!("the guide was not charged") };
+    assert!(e.contains("too many objects"), "{e}");
+}
+
+#[test]
+fn each_member_of_a_compound_path_counts() {
+    let compound = |members: usize| {
+        let children = (0..members).map(|i| Arc::new(square(i as u64 + 2, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None))).collect();
+        let mut c = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        c.appearance = Appearance::basic(Paint::solid(red()), Paint::None, 0.0).into();
+        Symbol { dynamic: false, name: format!("Compound{members}"), art: Arc::new(c) }
+    };
+    // A compound path paints once, with every member's subpaths.
+    assert_eq!(pieces_of(&document(), &compound(3), &mut 0).map(|p| p.len()), Ok(1));
+    let Err(e) = pieces_of(&document(), &compound(MAX_WORK), &mut 0) else { panic!("the members were read in full") };
+    assert!(e.contains("too many objects"), "{e}");
+}
+
+#[test]
+fn symbol_reads_are_cached_by_name() {
+    let d = document();
+    let mut symbols = SymbolArt::new(Some(&d));
+    let mark = symbols.pieces("Mark").unwrap().unwrap();
+    let work = symbols.work;
+    assert!(work > 0 && !mark.is_empty());
+    let again = symbols.pieces("Mark").unwrap().unwrap();
+    assert!(Arc::ptr_eq(&mark, &again));
+    assert_eq!(symbols.work, work);
+    assert!(symbols.pieces("Missing").is_none());
+    assert_eq!(symbols.work, work);
+}
+
+#[test]
+fn distinct_graphic_symbols_share_one_work_limit() {
+    let mut d = document();
+    let square = Arc::new(square(10, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None));
+    let make_symbol =
+        |i: usize| Symbol { dynamic: false, name: format!("Blank{i}"), art: Arc::new(Node::group(NodeId(11), vec![square.clone(); MAX_WORK / 3])) };
+    let first = make_symbol(0);
+    let mut work = 0;
+    assert!(pieces_of(&d, &first, &mut work).unwrap().is_empty());
+    let fit = MAX_WORK / work;
+    assert!(fit > 0 && fit < MAX_GRAPHICS);
+    d.symbols.push(first);
+    d.symbols.extend((1..=fit).map(make_symbol));
+
+    let check = |graphics: Vec<Value>| validate_symbols(&mut SymbolArt::new(Some(&d)), &json!({"graphics": graphics}));
+    let distinct = |count| (0..count).map(|i| json!({"symbol": format!("Blank{i}")})).collect();
+    assert_eq!(check(distinct(fit)), Ok(()));
+    let e = check(distinct(fit + 1)).unwrap_err();
+    assert!(e.contains("too many objects"), "{e}");
+    assert_eq!(check(vec![json!({"symbol": "Blank0"}); MAX_GRAPHICS]), Ok(()));
+}
+
+/// A document whose unpainted symbol and Mark together fill the symbol-read budget.
+fn document_with_expensive_unpainted_art() -> Document {
+    let mut d = document();
+    let room = {
+        let mut symbols = SymbolArt::new(Some(&d));
+        assert!(symbols.pieces("Mark").unwrap().is_ok());
+        MAX_WORK - symbols.work
+    };
+    // The group itself takes one step and each unpainted square takes one.
+    let square = Arc::new(square(10, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None));
+    d.symbols.push(Symbol { dynamic: false, name: "Blank".into(), art: Arc::new(Node::group(NodeId(11), vec![square; room - 1])) });
+    d
+}
+
+#[test]
+fn planar_graphics_reuse_symbol_art_across_members() {
+    let d = document_with_expensive_unpainted_art();
+    let count = 2;
+    let step = 80.0 / count as f64;
+    // Each member's blend gives it its own placement. The second placement can only draw
+    // Mark if it reuses the first placement's symbol art.
+    let members = (0..count)
+        .map(|i| {
+            let x = i as f64 * step;
+            let mut member = square(i as u64 + 2, Rect::new(x, 0.0, x + step / 2.0, 10.0), Paint::solid(Color::rgb(0.5, 0.5, 0.5)));
+            member.blend = BlendMode::Multiply;
+            Arc::new(member)
+        })
+        .collect();
+    let mut group = Node::group(NodeId(1), members);
+    let p = json!({
+        "rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "shade": false,
+        "graphics": [{"symbol": "Blank"}, {"symbol": "Mark", "scale": 1000.0}]
+    });
+    group.appearance.effects.push(crate::new_effect(EXTRUDE, &p).unwrap());
+    let drawn = graphics_in(&solid_art_in(Some(&d), &group).unwrap()).len();
+    assert_eq!(drawn, count, "one graphic for each member");
+}
+
+#[test]
+fn inflate_graphics_reuse_symbol_art_across_members() {
+    let d = document_with_expensive_unpainted_art();
+    let count = 2;
+    let step = 8.0 / count as f64;
+    // The members are disjoint and all fit under the same centered 10 × 10 Mark.
+    let bounds = |i: usize| {
+        let x = i as f64 * step;
+        Rect::new(x, 0.0, x + step / 2.0, step / 2.0)
+    };
+    let members = (0..count).map(|i| Arc::new(square(i as u64 + 2, bounds(i), Paint::solid(Color::rgb(0.5, 0.5, 0.5))))).collect();
+    let group = Node::group(NodeId(1), members);
+    let marked_members = |graphics: Value| {
+        let p = json!({
+            "rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "perspectiveAngle": 0.0, "volume": 0.0, "shade": false,
+            "graphics": graphics
+        });
+        let mut group = group.clone();
+        group.appearance.effects.push(crate::new_effect(INFLATE, &p).unwrap());
+        let art = solid_art_in(Some(&d), &group).unwrap();
+        let marks: Vec<Rect> = red_parts(&art).iter().filter_map(PathData::bounds).collect();
+        (0..count).filter(|i| marks.iter().any(|mark| bounds(*i).contains(mark.center()))).count()
+    };
+    assert_eq!(marked_members(json!([{"symbol": "Mark"}])), count);
+    let drawn = marked_members(json!([{"symbol": "Blank"}, {"symbol": "Mark"}]));
+    assert_eq!(drawn, count, "every member draws Mark");
 }
 
 #[test]
@@ -916,7 +1131,7 @@ fn a_symbol_instance_in_a_graphic_draws_as_the_canvas_shows_it() {
     changed.extras_mut().symbol_overrides =
         vec![vectorcraft_doc::symbol_overrides::SymbolOverride { fill: Some(blue.clone()), ..Default::default() }];
     d.symbols.push(Symbol { dynamic: false, name: "Changed".into(), art: Arc::new(changed) });
-    let pieces = pieces_of(&d, d.symbols.iter().find(|s| s.name == "Changed").unwrap()).unwrap();
+    let pieces = pieces_of(&d, d.symbols.iter().find(|s| s.name == "Changed").unwrap(), &mut 0).unwrap();
     assert_eq!(pieces.iter().map(|p| p.paint.clone()).collect::<Vec<_>>(), [blue]);
     // A symbol with 9-slice guides, a 100 × 100 square with a 10 × 10 one in its corner, placed
     // three times as wide: the corner keeps its width while the rest stretches.
@@ -926,7 +1141,7 @@ fn a_symbol_instance_in_a_graphic_draws_as_the_canvas_shows_it() {
     d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
     let wide = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf: Affine::scale_non_uniform(3.0, 1.0) });
     d.symbols.push(Symbol { dynamic: false, name: "Wide".into(), art: Arc::new(wide) });
-    let pieces = pieces_of(&d, d.symbols.iter().find(|s| s.name == "Wide").unwrap()).unwrap();
+    let pieces = pieces_of(&d, d.symbols.iter().find(|s| s.name == "Wide").unwrap(), &mut 0).unwrap();
     let widths: Vec<f64> = pieces.iter().map(|p| p.path.bounds().unwrap().width()).collect();
     assert_eq!(widths.len(), 2);
     assert!((widths[1] / widths[0] - 1.0 / 30.0).abs() < 1e-6, "{widths:?}");
@@ -939,9 +1154,146 @@ fn a_symbol_instance_in_a_graphic_draws_as_the_canvas_shows_it() {
     d.set_symbol_nine_slice("Shaded", Some(vectorcraft_doc::SymbolNineSlice::default()));
     let wide = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Shaded".into(), xf: Affine::scale_non_uniform(3.0, 1.0) });
     d.symbols.push(Symbol { dynamic: false, name: "WideShaded".into(), art: Arc::new(wide) });
-    let pieces = pieces_of(&d, d.symbols.iter().find(|s| s.name == "WideShaded").unwrap()).unwrap();
+    let pieces = pieces_of(&d, d.symbols.iter().find(|s| s.name == "WideShaded").unwrap(), &mut 0).unwrap();
     let area: f64 = pieces.iter().map(|p| p.path.to_bezpath().area().abs()).sum();
     assert!((area - 30_000.0).abs() < 1e-3, "{area}");
+}
+
+fn document_with_stretched_sliced_symbol() -> Document {
+    let mut d = document();
+    let mut art = square(1, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(red()));
+    let mask = square(2, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(red()));
+    art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    let name = "Sliced";
+    d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice(name, Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let xf = Affine::scale_non_uniform(3.0, 1.0);
+    let wide = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: name.into(), xf });
+    d.symbols.push(Symbol { dynamic: false, name: "Wide".into(), art: Arc::new(wide) });
+    d
+}
+
+#[test]
+fn a_sliced_symbol_instance_checks_the_placement_budget_before_placing() {
+    let d = document_with_stretched_sliced_symbol();
+    let instance = d.symbols.iter().find(|s| s.name == "Wide").unwrap();
+    let NodeKind::SymbolInstance { symbol, xf } = &instance.art.kind else { panic!("expected a symbol instance") };
+    let art = &d.symbols.iter().find(|s| s.name == *symbol).unwrap().art;
+    // The art is counted once to copy it and once for the boxes its guides are measured from.
+    let before_placement = instance.art.count() + 2 * art.count_with_masks();
+    let estimate = d.symbol_slice_map(symbol, *xf).unwrap().most_placed_unclipped(art, &d);
+    let estimate = usize::try_from(estimate).unwrap();
+    let placed = d.place_symbol_art_unclipped(symbol, art, *xf).unwrap();
+
+    // The placement estimate includes the opacity mask. The walk of the placed art skips it.
+    let mut charged = 0;
+    assert!(!pieces_of(&d, instance, &mut charged).unwrap().is_empty());
+    assert_eq!(charged, before_placement + estimate + placed.count());
+
+    let mut work = MAX_WORK - (before_placement + estimate - 1);
+    let Err(error) = pieces_of(&d, instance, &mut work) else { panic!("the placement estimate exceeded the remaining budget") };
+    assert_eq!(error, TOO_MANY_OBJECTS);
+    assert_eq!(work, MAX_WORK);
+}
+
+#[test]
+fn successful_symbol_reads_charge_the_same_work_in_either_order() {
+    let d = document_with_stretched_sliced_symbol();
+    let work_for = |name: &str| {
+        let mut symbols = SymbolArt::new(Some(&d));
+        assert!(symbols.pieces(name).unwrap().is_ok());
+        symbols.work
+    };
+    // Leave exactly enough room for the charges measured from the two individual reads.
+    let start = MAX_WORK - work_for("Wide") - work_for("Mark");
+    for order in [["Wide", "Mark"], ["Mark", "Wide"]] {
+        let mut symbols = SymbolArt::new(Some(&d));
+        symbols.work = start;
+        for name in order {
+            assert!(symbols.pieces(name).unwrap().is_ok(), "{name} should fit when reading {order:?}");
+        }
+        assert_eq!(symbols.work, MAX_WORK);
+    }
+}
+
+/// A document whose symbol "Frame", with 9-slice guides, holds a hidden instance of "Bulk"
+/// (`bulk` unpainted squares) beside a red square, and whose symbol "Frames" places `copies`
+/// instances of "Frame" three times as wide.
+fn document_with_hidden_bulk_in_a_sliced_symbol(bulk: usize, copies: usize) -> Document {
+    let mut d = document();
+    let blank = Arc::new(square(10, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None));
+    d.symbols.push(Symbol { dynamic: false, name: "Bulk".into(), art: Arc::new(Node::group(NodeId(11), vec![blank; bulk])) });
+    let mut hidden = Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Bulk".into(), xf: Affine::IDENTITY });
+    hidden.visible = false;
+    let shown = square(13, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(red()));
+    let art = Node::group(NodeId(14), vec![Arc::new(hidden), Arc::new(shown)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Frame".into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice("Frame", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let wide = Affine::scale_non_uniform(3.0, 1.0);
+    let copies = (0..copies).map(|i| Arc::new(Node::new(NodeId(i as u64 + 20), NodeKind::SymbolInstance { symbol: "Frame".into(), xf: wide })));
+    d.symbols.push(Symbol { dynamic: false, name: "Frames".into(), art: Arc::new(Node::group(NodeId(19), copies.collect())) });
+    d
+}
+
+#[test]
+fn measuring_sliced_art_charges_the_hidden_symbols_it_places() {
+    // The drawing walk skips the hidden instance, but measuring the guides' box reads its art.
+    let small = document_with_hidden_bulk_in_a_sliced_symbol(1000, 1);
+    let mut symbols = SymbolArt::new(Some(&small));
+    assert_eq!(symbols.pieces("Frames").unwrap().map(|p| p.len()), Ok(1));
+    assert!(symbols.work > 1000, "{}", symbols.work);
+    let large = document_with_hidden_bulk_in_a_sliced_symbol(MAX_WORK, 1);
+    let mut symbols = SymbolArt::new(Some(&large));
+    let Err(error) = symbols.pieces("Frames").unwrap() else { panic!("the measured art was not charged") };
+    assert_eq!(error, TOO_MANY_OBJECTS);
+}
+
+#[test]
+fn sliced_art_is_measured_and_charged_once_for_every_copy() {
+    // Charged for each copy, the hidden art would pass the limit: each copy measures through the
+    // reader's boxes instead, which measure each symbol once.
+    let measured = |copies: usize| {
+        let d = document_with_hidden_bulk_in_a_sliced_symbol(1000, copies);
+        let mut symbols = SymbolArt::new(Some(&d));
+        assert_eq!(symbols.pieces("Frames").unwrap().map(|p| p.len()), Ok(copies), "{copies} copies");
+        symbols.boxes.as_ref().map_or(0, SymbolBoxes::art_measured)
+    };
+    let once = measured(1);
+    assert!(once > 0);
+    assert_eq!(measured(300), once);
+}
+
+#[test]
+fn only_linked_masks_charge_the_symbols_the_guides_measure() {
+    // The guides measure and place a linked mask with its object, and leave an unlinked one as it is.
+    for linked in [false, true] {
+        let mut d = document_with_hidden_bulk_in_a_sliced_symbol(MAX_WORK, 1);
+        let mut shown = square(13, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(red()));
+        let bulk = Node::new(NodeId(15), NodeKind::SymbolInstance { symbol: "Bulk".into(), xf: Affine::IDENTITY });
+        let mut mask = vectorcraft_doc::OpacityMask::new(bulk, true);
+        mask.linked = linked;
+        shown.extras_mut().mask = Some(Box::new(mask));
+        let Some(frame) = d.symbols.iter_mut().find(|s| s.name == "Frame") else { panic!("no Frame") };
+        frame.art = Arc::new(shown);
+        let mut symbols = SymbolArt::new(Some(&d));
+        let read = symbols.pieces("Frames").unwrap().map(|p| p.len());
+        assert_eq!(read, if linked { Err(TOO_MANY_OBJECTS.to_owned()) } else { Ok(1) }, "linked {linked}");
+    }
+}
+
+#[test]
+fn mesh_pictures_that_share_a_reader_read_each_symbol_once() {
+    // Blank and Mark together fill the limit, so a picture after the first draws Mark only when
+    // it reuses the first picture's reads.
+    let d = document_with_expensive_unpainted_art();
+    let n = object(EXTRUDE, json!({"graphics": [{"symbol": "Blank"}, {"symbol": "Mark"}]}));
+    let parts = super::super::three_d_meshes_in(Some(&d), &n).unwrap();
+    let Some(g) = parts.iter().find_map(|p| p.graphics.as_ref()) else { panic!("no graphics") };
+    let mut symbols = SymbolArt::new(Some(&d));
+    for picture in 0..3 {
+        assert!(mesh_graphics_art(&mut symbols, NodeId(9), g).unwrap().is_some(), "picture {picture}");
+        assert_eq!(symbols.work, MAX_WORK);
+    }
 }
 
 #[test]

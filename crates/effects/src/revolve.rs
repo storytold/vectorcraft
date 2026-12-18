@@ -8,6 +8,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
 use vectorcraft_three_d::{Edge, PlanarFace, Revolve, SolidFaces};
 
+use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
     Build, Profile, Scope, is_container, members, object_profile, past_effect, profile, reshape_members, resolve_for, solid_paints, union_bounds,
@@ -171,8 +172,9 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
                 Some(s) => check_graphics(Some(doc), id, &s.path, b, ruled(s), p, &mut 0)?,
                 // With no member to carry them, the graphics' art must still fit its limits.
                 None => {
-                    crate::solids::graphics::validate_symbols(doc, p)?;
-                    crate::solids::graphics::validate_surface_symbols(doc, p, PlanarFace::Front)?;
+                    let mut symbols = SymbolArt::new(Some(doc));
+                    graphics::validate_symbols(&mut symbols, p)?;
+                    graphics::validate_surface_symbols(&mut symbols, p, PlanarFace::Front)?;
                 }
             }
         }
@@ -205,11 +207,12 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
 fn check_graphics(doc: Option<&Document>, id: &str, path: &PathData, b: Rect, options: Revolve, p: &Value, copies: &mut usize) -> Result<(), String> {
     let graphics = crate::solids::mapped_graphics(p);
     let Some(doc) = doc.filter(|_| id == REVOLVE && !graphics.is_empty()) else { return Ok(()) };
-    crate::solids::graphics::validate_symbols(doc, p)?;
-    crate::solids::graphics::validate_surface_symbols(doc, p, PlanarFace::Front)?;
+    let mut symbols = SymbolArt::new(Some(doc));
+    graphics::validate_symbols(&mut symbols, p)?;
+    graphics::validate_surface_symbols(&mut symbols, p, PlanarFace::Front)?;
     let faces = vectorcraft_three_d::revolve(path, b, options)?;
     let mut used = *copies;
-    match crate::solids::graphics::surface_parts(Some(doc), NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), &mut used) {
+    match graphics::surface_parts(&mut symbols, NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), &mut used) {
         Some(_) => {
             *copies = used;
             Ok(())
@@ -248,9 +251,10 @@ fn check_shadow<'a>(p: &Value, paths: impl IntoIterator<Item = (&'a PathData, Fi
 fn validate_map_symbols(doc: Option<&Document>, id: &str, p: &Value) -> Result<(), String> {
     match doc.filter(|_| id == CLASSIC_REVOLVE) {
         Some(doc) => {
-            crate::solids::graphics::validate_symbols(doc, p)?;
+            let mut symbols = SymbolArt::new(Some(doc));
+            graphics::validate_symbols(&mut symbols, p)?;
             // The side is surface 1, laid out about the origin; a map past it draws nothing.
-            crate::solids::graphics::validate_unrolled_symbols(doc, p, &|surface| (surface == 1).then_some(Point::ZERO))
+            graphics::validate_unrolled_symbols(&mut symbols, p, &|surface| (surface == 1).then_some(Point::ZERO))
         }
         None => Ok(()),
     }
@@ -576,7 +580,8 @@ fn surface(
     let mut parts = if graphics.is_empty() {
         vec![]
     } else {
-        match crate::solids::graphics::surface_parts(doc, n.id, (&graphics, PlanarFace::Front), &faces, &shade, &mut used) {
+        let mut symbols = SymbolArt::new(doc);
+        match graphics::surface_parts(&mut symbols, n.id, (&graphics, PlanarFace::Front), &faces, &shade, &mut used) {
             Some(parts) => {
                 copies.graphics = used;
                 parts
