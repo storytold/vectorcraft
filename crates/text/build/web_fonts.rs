@@ -8,8 +8,11 @@ pub struct Listed<'a> {
     /// `startup` (fetched before the app starts).
     pub startup: bool,
     /// `demand` (fetched when the interface needs a character of one of the face's scripts).
-    /// Neither this nor `startup`: `background`.
+    /// Neither this nor `startup`: fetched in the background.
     pub demand: bool,
+    /// Include in the browser's interface font stack. Background+interface faces are loaded both
+    /// for document fallback and on demand if the interface needs their script.
+    pub interface: bool,
     pub family: &'a str,
     pub style: &'a str,
 }
@@ -26,24 +29,25 @@ pub fn parse_list(text: &str) -> Result<Vec<Listed<'_>>, String> {
         let [when, family, style] = fields.as_slice() else {
             return Err(format!("web-fonts.txt line {}: expected `when | family | style`", i + 1));
         };
-        let (startup, demand) = match *when {
-            "startup" => (true, false),
-            "background" => (false, false),
-            "demand" => (false, true),
-            other => return Err(format!("web-fonts.txt line {}: `{other}` is not startup, background or demand", i + 1)),
+        let (startup, demand, interface) = match *when {
+            "startup" => (true, false, true),
+            "background" => (false, false, false),
+            "background+interface" => (false, false, true),
+            "demand" => (false, true, true),
+            other => return Err(format!("web-fonts.txt line {}: `{other}` is not startup, background, background+interface or demand", i + 1)),
         };
         if family.is_empty() || style.is_empty() {
             return Err(format!("web-fonts.txt line {}: empty family or style", i + 1));
         }
-        out.push(Listed { startup, demand, family, style });
+        out.push(Listed { startup, demand, interface, family, style });
     }
     Ok(out)
 }
 
-/// The faces the web build serves to the interface: startup fallbacks and the faces fetched on
-/// demand when interface text needs their scripts. Background-only faces are not part of its stack.
+/// The faces the web build serves to the interface: startup, demand, or background+interface.
+/// Background-only faces are not part of its stack.
 pub fn interface_faces(text: &str) -> Result<Vec<(String, String)>, String> {
-    Ok(parse_list(text)?.into_iter().filter(|face| face.startup || face.demand).map(|face| (face.family.to_owned(), face.style.to_owned())).collect())
+    Ok(parse_list(text)?.into_iter().filter(|face| face.interface).map(|face| (face.family.to_owned(), face.style.to_owned())).collect())
 }
 
 /// Standard base64 (RFC 4648, with padding).
@@ -126,8 +130,8 @@ mod tests {
     }
 
     #[test]
-    fn startup_and_demand_faces_share_their_content_addressed_url() {
-        let list = "startup | NanumGothic | Regular\ndemand | Noto Sans Devanagari | Regular\nbackground | Amiri | Bold\n";
+    fn interface_faces_share_their_content_addressed_url() {
+        let list = "background+interface | NanumGothic | Regular\ndemand | Noto Sans Devanagari | Regular\nbackground | Amiri | Bold\n";
         let interface_faces = interface_faces(list).unwrap();
         assert_eq!(interface_faces, [("NanumGothic".to_owned(), "Regular".to_owned()), ("Noto Sans Devanagari".to_owned(), "Regular".to_owned())]);
 
@@ -153,9 +157,9 @@ mod tests {
         assert_eq!(
             l,
             [
-                Listed { startup: true, demand: false, family: "Noto Sans Arabic", style: "Regular" },
-                Listed { startup: false, demand: false, family: "Amiri", style: "Bold Italic" },
-                Listed { startup: false, demand: true, family: "NanumGothic", style: "Regular" }
+                Listed { startup: true, demand: false, interface: true, family: "Noto Sans Arabic", style: "Regular" },
+                Listed { startup: false, demand: false, interface: false, family: "Amiri", style: "Bold Italic" },
+                Listed { startup: false, demand: true, interface: true, family: "NanumGothic", style: "Regular" }
             ]
         );
         assert!(parse_list("soon | A | B").unwrap_err().contains("line 1"));

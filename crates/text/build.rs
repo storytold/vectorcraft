@@ -19,7 +19,7 @@
 //! `fonts/<sha16>/` beside the wasm instead of embedding (`cargo xtask web-fonts` copies them
 //! there; `apps/vectorcraft-web/src/fonts.rs` fetches them). A list line the manifest lacks is left
 //! out with a warning, never an error, and never costs the desktop its fonts. Web builds also get
-//! `SERVED_FONTS`: the listed `startup` and `demand` faces as the interface font stack fetches them
+//! `SERVED_FONTS`: the listed interface faces as the interface font stack fetches them
 //! (`Embed::serve`, rebound to the same content-addressed URLs as `WEB_FONTS`).
 
 use std::fmt::Write as _;
@@ -270,7 +270,7 @@ fn web_font_entries(dir: &Path) -> Result<WebFontEntries, String> {
         };
         let integrity = web_fonts::sri(sha).ok_or_else(|| format!("bad sha256 for {} {}", e.family, e.style))?;
         let scripts: Vec<String> = scripts.split(',').map(|s| format!("{:?}", s.trim())).collect();
-        if e.startup || e.demand {
+        if e.interface {
             served_url_rewrites.push((web_fonts::interface_url(file), web_fonts::url(sha, file)));
         }
         let _ = writeln!(

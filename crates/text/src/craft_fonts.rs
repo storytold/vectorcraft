@@ -37,8 +37,8 @@ pub static INTERFACE_FACES: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
 });
 
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
-/// text needs them: the `startup` and `demand` lines of `crates/text/web-fonts.txt` (empty unless
-/// built with `CRAFT_FONTS_DIR`).
+/// text needs them: the `startup`, `demand`, and `background+interface` lines of
+/// `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`).
 #[cfg(target_arch = "wasm32")]
 pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts_served.rs"));
 
@@ -57,7 +57,7 @@ pub struct WebFont {
     /// ISO 15924 scripts the face is for (its craft-fonts manifest row), e.g. `"Hang"`.
     pub scripts: &'static [&'static str],
     /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`. The interface
-    /// font table is rebound to this same content-addressed URL for startup and demand faces.
+    /// font table is rebound to this same content-addressed URL for interface faces.
     pub url: &'static str,
     /// Subresource Integrity value, `sha256-<base64>`; the browser rejects other bytes.
     pub integrity: &'static str,
@@ -219,7 +219,7 @@ mod tests {
         let korean = WEB_FONTS.iter().find(|w| w.family == "NanumGothic" && w.style == "Regular");
         if CRAFT_FONTS.iter().any(|f| f.family == "NanumGothic" && f.style == "Regular") {
             let korean = korean.expect("the listed Korean face remains served");
-            assert!(!korean.startup && !korean.demand, "document-only Korean fallback loads in the background");
+            assert!(!korean.startup && !korean.demand, "Korean fallback loads in the background");
         }
         // Devanagari, Gujarati, Lao and Hebrew faces stay on demand, never at startup or in the
         // background queue every session runs.
@@ -233,10 +233,10 @@ mod tests {
     }
 
     #[test]
-    fn korean_document_fallback_stays_out_of_the_interface_stack() {
+    fn korean_document_fallback_stays_background_loaded_and_in_interface_stack() {
         let list = include_str!("../web-fonts.txt");
         let faces = crate::web_fonts_build::interface_faces(&list).unwrap();
-        assert!(!faces.iter().any(|(family, _)| family == "NanumGothic"), "the document fallback is not an interface face");
+        assert!(faces.iter().any(|(family, style)| family == "NanumGothic" && style == "Regular"), "Korean interface demand remains available");
         assert!(
             faces.iter().any(|(family, style)| family == "Noto Sans Devanagari" && style == "Regular"),
             "demand faces stay in the interface stack"
