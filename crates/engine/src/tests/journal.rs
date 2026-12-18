@@ -530,12 +530,24 @@ fn gradient_frame_replay_infers_item_kind_from_the_selected_frame_rows() {
     assert_eq!(action[0].1["typePath"], json!(true));
 
     s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let before_rejected_default = s.doc().unwrap().doc.clone();
+    let journal_before_rejected_default = s.journal.len();
+    for (value, expected) in [(json!(true), "cannot be combined"), (json!(null), "must be true or false")] {
+        let mut refused = action[0].1.clone();
+        refused["defaultsOnly"] = value;
+        let error = s.execute(&action[0].0, &refused).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before_rejected_default, "a refused frame replay leaves the document unchanged");
+        assert_eq!(s.journal.len(), journal_before_rejected_default, "a refused frame replay adds no journal entry");
+    }
     let outer_before = s.doc().unwrap().doc.node(NodeId(other)).unwrap().appearance.clone();
     let path_before = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
         NodeKind::Text(text) => text.type_path_paint.as_deref().unwrap().clone(),
         _ => panic!("text frame"),
     };
-    s.execute(&action[0].0, &action[0].1).unwrap();
+    let mut replay = action[0].1.clone();
+    replay["defaultsOnly"] = json!(false);
+    s.execute(&action[0].0, &replay).unwrap();
     let node = s.doc().unwrap().doc.node(NodeId(other)).unwrap();
     let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
     let path = text.type_path_paint.as_deref().unwrap();
@@ -562,6 +574,16 @@ fn gradient_frame_replay_infers_item_kind_from_the_selected_frame_rows() {
     );
     let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
     assert_eq!(text.type_path_paint.as_deref().unwrap().stroke_at(Some(1)).unwrap().paint, stroke_after);
+
+    let before_default_only = s.doc().unwrap().doc.clone();
+    let before_default_paint = s.paint.fill.clone();
+    let default_only_start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"defaultsOnly": true, "kind": "radial"})).unwrap();
+    let default_only = s.journal_for_action(default_only_start);
+    assert!(default_only[0].1.get("typePath").is_none(), "an unmarked default edit does not acquire a frame replay marker");
+    assert_eq!(default_only[0].1["defaultsOnly"], json!(true));
+    assert_eq!(s.doc().unwrap().doc, before_default_only, "ordinary defaults-only behavior leaves the selected object alone");
+    assert_ne!(s.paint.fill, before_default_paint, "ordinary defaults-only behavior still changes the default gradient");
 }
 
 #[test]
