@@ -373,6 +373,10 @@ fn plain_text(n: &Node) -> String {
     if let NodeKind::Text(t) = &n.kind { t.plain_text() } else { String::new() }
 }
 
+fn has_private_use(o: &[Arc<Node>]) -> bool {
+    o.iter().any(|n| plain_text(n).chars().any(private_use))
+}
+
 /// The words of the page's text object `o` (see [`word_pieces`]), each as its [`spelling`], the
 /// empty ones left out.
 fn object_words(o: &[Arc<Node>]) -> Vec<String> {
@@ -646,11 +650,13 @@ pub(super) fn plan(
                 // What lies where made type draws, with its words, is that type as the page draws it
                 // (in another font, maybe, and in any script).
                 let theirs = covered(object, &content, |_| true)
+                    && !has_private_use(object)
                     && has_made_words(object, &content, &spelled, &mut checks).unwrap_or_else(|| {
                         unchecked = true;
                         true
                     });
                 let hidden = !theirs
+                    && !has_private_use(object)
                     && hidden_type(object, &mut checks).unwrap_or_else(|| {
                         unchecked = true;
                         false
@@ -835,6 +841,23 @@ mod tests {
             let Content::Made(_, _, seen) = &content[0] else { panic!("made type") };
             assert!(seen, "{made}");
         }
+    }
+
+    #[test]
+    fn mixed_private_use_page_word_is_not_discarded_as_made_type() {
+        let everywhere = Rect::new(-1e4, -1e4, 1e4, 1e4);
+        let content = vec![Content::Made(Box::new(text(1, "Quality")), Some(everywhere), false)];
+        let spelled = vec!["quality".to_owned()];
+        let object = vec![Arc::new(text(2, "Qual\u{E028}y"))];
+        let mut checks = WordChecks::new();
+
+        assert!(has_made_words(&object, &content, &spelled, &mut checks).unwrap());
+        assert!(has_private_use(&object));
+        let theirs =
+            covered(&object, &content, |_| true) && !has_private_use(&object) && has_made_words(&object, &content, &spelled, &mut checks).unwrap();
+        let hidden = !theirs && !has_private_use(&object);
+        assert!(!theirs);
+        assert!(!hidden, "unmatched private-use page text must reach spare accounting");
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is
