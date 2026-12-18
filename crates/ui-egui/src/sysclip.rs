@@ -823,9 +823,6 @@ pub(crate) struct Publishing {
     /// A message that no Copy or Cut's notes replace while the status bar shows it (a recording's
     /// limit, which is named once), with [`crate::state::UiState::status_sets`] then.
     kept: Option<(String, u64)>,
-    /// The Copy or Cut ([`Session::copies`](vectorcraft_engine::Session::copies)) whose snapshot the
-    /// system clipboard was last given ([`Clipboard::own_copy`]).
-    published: Option<u64>,
 }
 
 impl Publishing {
@@ -1029,15 +1026,13 @@ impl VectorcraftApp {
             return;
         }
         let snapshot = Arc::new(self.session.clipboard.clone());
-        let copy = self.session.copies();
         if !self.clipboard.readable_any_time() {
             if self.session.prefs.copy_as_svg
                 && !svg_refused
                 && let Some(svg) = snapshot.svg()
-                // A failed or fenced write leaves the clipboard as it was, and there is no worker to tell.
-                && let Ok(Written::Written) = self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot))
             {
-                self.clipboard_publishing.published = Some(copy);
+                // A failed or fenced write leaves the clipboard as it was, and there is no worker to tell.
+                let _ = self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot));
             }
             return;
         }
@@ -1070,7 +1065,7 @@ impl VectorcraftApp {
             app.clipboard_publishing.pending = false;
             let written = r
                 .and_then(|_| made.try_recv().map_err(|e| e.to_string()))
-                .and_then(|(formats, print)| app.write_formats(formats, print, snapshot, copy, &before));
+                .and_then(|(formats, print)| app.write_formats(formats, print, snapshot, &before));
             let warnings = std::mem::take(&mut *notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             match written {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
@@ -1096,31 +1091,18 @@ impl VectorcraftApp {
     }
 
     /// Writes `formats` (`print` says what they were) to the system clipboard as one copy with
-    /// `snapshot`, the internal clipboard they were made from, which a paste in this process takes
-    /// back while the clipboard holds the copy and no newer Copy or Cut has run than `copy`
-    /// ([`Session::copies`](vectorcraft_engine::Session::copies)); `before` is the clipboard's text at
-    /// the Copy or Cut. When that fails, another app may hold the clipboard open: it keeps what it
+    /// `snapshot`, the internal clipboard they were made from, by which a paste in this process
+    /// knows the copy as its own ([`Self::take_own_copy`]); `before` is the clipboard's text at the
+    /// Copy or Cut. When that fails, another app may hold the clipboard open: it keeps what it
     /// held (or what the failed write left). Until something else is copied, Paste takes this copy,
     /// and a paste into text takes its text ([`Self::holds_unwritten_copy`]).
-    fn write_formats(
-        &mut self,
-        formats: Vec<Flavor>,
-        print: CopyPrint,
-        snapshot: Arc<InternalClipboard>,
-        copy: u64,
-        before: &Held,
-    ) -> Result<Written, String> {
+    fn write_formats(&mut self, formats: Vec<Flavor>, print: CopyPrint, snapshot: Arc<InternalClipboard>, before: &Held) -> Result<Written, String> {
         let cb = &mut self.clipboard;
         let before_write = held_text(cb);
         // Nothing copied elsewhere since the Copy or Cut.
         let current = *before == before_write;
         let e = match cb.copy(ClipCopy::new(formats.into_iter().map(CopyPart::from)).local(snapshot)) {
-            Ok(written) => {
-                if written == Written::Written {
-                    self.clipboard_publishing.published = Some(copy);
-                }
-                return Ok(written);
-            }
+            Ok(written) => return Ok(written),
             Err(e) => e,
         };
         let held = held_text(cb);
@@ -1378,16 +1360,11 @@ impl VectorcraftApp {
     }
 
     /// While the system clipboard holds this process's last copy → `true`, with no read of the
-    /// clipboard's formats. The copy's snapshot becomes the internal clipboard (another app's copy
-    /// pasted may have replaced that since), unless a Copy or Cut that published nothing (the
-    /// engine's alone, or automation's, which the clipboard never takes) has run since: the
-    /// internal clipboard is then newer.
+    /// clipboard's formats: Paste takes the internal clipboard. The copy was made from it, and
+    /// whatever has replaced it since (a Copy or Cut that published nothing, an import, the Type
+    /// tool's copy, a paste) is newer than the copy.
     fn take_own_copy(&mut self) -> bool {
-        let Some(copy) = self.clipboard.own_copy::<InternalClipboard>() else { return false };
-        if self.clipboard_publishing.published == Some(self.session.copies()) && *copy != self.session.clipboard {
-            self.session.adopt_copy(InternalClipboard::clone(&copy));
-        }
-        true
+        self.clipboard.own_copy::<InternalClipboard>().is_some()
     }
 
     /// A copy decoded from the system clipboard ([`COPIES`]) becomes the internal clipboard as it

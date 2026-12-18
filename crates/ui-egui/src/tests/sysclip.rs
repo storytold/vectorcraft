@@ -533,8 +533,6 @@ fn a_copy_offers_vectorcraft_and_craft_objects_first_and_pastes_its_snapshot_wit
     background::wait_all(&mut app);
     assert_eq!(written(&board)[..3], [PRIVATE, OBJECTS, SVG]);
     let copied = app.session.clipboard.clone();
-    // Another app's copy, pasted, replaced the internal clipboard since.
-    app.session.clipboard = InternalClipboard::default();
     board.lock().unwrap().reads.clear();
     app.adopt_system_clipboard().unwrap();
     assert_eq!(app.session.clipboard, copied);

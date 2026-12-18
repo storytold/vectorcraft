@@ -475,26 +475,32 @@ fn a_paste_of_the_apps_own_copy_keeps_a_gradient_mesh() {
     }
 }
 
-/// Once another app's copy has replaced the internal clipboard, by a paste or by a
-/// `clipboard.importSvg` command, an earlier Copy the system clipboard holds again pastes as it was
-/// copied, not what the other app copied.
+/// Another app's copy: a red square.
+const RED_SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+
+fn is_red(n: &vectorcraft_doc::Node) -> bool {
+    n.appearance.fill_paint().color() == vectorcraft_color::Color::from_hex("#ff0000")
+}
+
+/// Whatever replaces the internal clipboard after a Copy (a `clipboard.importSvg` command, or a
+/// paste of another app's copy) is newer than that Copy: Paste takes it, also while the system
+/// clipboard holds the Copy's formats.
 #[test]
-fn an_earlier_copy_the_clipboard_holds_again_pastes_exactly_after_another_apps_copy() {
+fn a_newer_internal_clipboard_pastes_over_the_copy_the_clipboard_holds() {
     use vectorcraft_engine::cmd::clipboard::SVG;
 
-    let red = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
     for by_paste in [true, false] {
         let (mut app, board) = board_app();
         copy_stroked_path(&mut app, false);
         let ours = board.lock().unwrap().clone();
         if by_paste {
-            *board.lock().unwrap() = vec![Flavor::new(SVG, red.as_bytes().to_vec())];
-            assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Path { .. }), "the other app's rectangle");
+            *board.lock().unwrap() = vec![Flavor::new(SVG, RED_SQUARE.as_bytes().to_vec())];
+            assert!(is_red(&paste_one(&mut app)), "the other app's square");
             *board.lock().unwrap() = ours;
         } else {
-            app.run("clipboard.importSvg", json!({"svg": red})).unwrap();
+            app.run("clipboard.importSvg", json!({"svg": RED_SQUARE})).unwrap();
         }
-        assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Path { .. }), "by paste: {by_paste}: the earlier copy");
+        assert!(is_red(&paste_one(&mut app)), "by paste: {by_paste}: the newer internal clipboard");
     }
 }
 
