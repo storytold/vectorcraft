@@ -122,6 +122,10 @@ impl Selection {
     pub fn contains(&self, id: NodeId) -> bool {
         self.objects.contains(&id)
     }
+    /// Whether `id` is selected directly in [`Self::objects`] or inside a selected ancestor object.
+    pub fn contains_object(&self, doc: &Document, id: NodeId) -> bool {
+        !self.objects.is_empty() && (self.contains(id) || doc.ancestry(id).is_some_and(|a| a.iter().any(|x| self.contains(*x))))
+    }
     pub fn clear(&mut self) {
         self.objects.clear();
         self.anchors.clear();
