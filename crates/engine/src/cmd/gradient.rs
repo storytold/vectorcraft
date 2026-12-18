@@ -1629,7 +1629,13 @@ fn gradient_type_path_targets(s: &mut Session, p: &Value, include_selection: boo
             if st.selection.objects.len() != 1 {
                 return Err(bad(CMD, "a recorded frame gradient needs exactly one selected text frame"));
             }
-            paths = st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(super::select::has_selectable_type_path)).collect();
+            paths = st
+                .selection
+                .objects
+                .iter()
+                .copied()
+                .filter(|id| !st.doc.is_graph_design_art(*id) && st.doc.node(*id).is_some_and(super::select::has_selectable_type_path))
+                .collect();
         }
         if paths.len() != 1 {
             return Err(bad(CMD, "a recorded frame gradient needs exactly one selected text frame"));
