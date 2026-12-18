@@ -82,11 +82,13 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject, work_limit: usize) -> Option<Vec<Ru
     by_byte.sort_by_key(|&i| byte_of(i));
     let longest = cx.out.glyphs.iter().map(|g| g.len.max(1)).max().unwrap_or(1);
     let mut style_bytes = std::collections::HashMap::new();
-    let owned_style_bytes = |i: usize| {
+    let owned_style_bytes = |i: usize, reading_chars: usize| {
         cx.out.glyphs.get(i).map_or(0, |glyph| {
             let style = cx.set_style_at(glyph.byte);
             let key = style as *const _ as usize;
-            *style_bytes.entry(key).or_insert_with(|| char_style_heap_bytes(style))
+            let bytes = *style_bytes.entry(key).or_insert_with(|| char_style_heap_bytes(style));
+            let composite = style.file_font_id.is_none() && cx.db.composite_font(&style.font_family).is_some();
+            ruby_style_work(bytes, composite, reading_chars)
         })
     };
     let glyph_info = |i: usize| {
@@ -149,7 +151,7 @@ fn ruby_layout_within_budget(
     by_byte: &[usize],
     byte_of: impl Fn(usize) -> usize,
     glyph_info: impl Fn(usize) -> Option<(usize, usize, usize, bool)>,
-    mut style_name_bytes: impl FnMut(usize) -> usize,
+    mut style_name_bytes: impl FnMut(usize, usize) -> usize,
     range: RubyLayoutRange,
     limit: usize,
 ) -> bool {
@@ -201,7 +203,7 @@ fn ruby_layout_within_budget(
             done += count;
             let upto = ruby_reading_split(reading_len, done, total);
             if upto > taken {
-                work = work.saturating_add(style_name_bytes(first_glyph));
+                work = work.saturating_add(style_name_bytes(first_glyph, upto - taken));
                 if work > limit {
                     return false;
                 }
@@ -214,6 +216,10 @@ fn ruby_layout_within_budget(
 
 fn ruby_reading_split(reading_len: usize, done: usize, total: usize) -> usize {
     if reading_len == 0 || total == 0 { 0 } else { ((reading_len as u128 * done as u128) / total as u128).min(reading_len as u128) as usize }
+}
+
+fn ruby_style_work(style_bytes: usize, composite: bool, reading_chars: usize) -> usize {
+    style_bytes.saturating_mul(if composite { reading_chars.max(1) } else { 1 })
 }
 
 fn collect_ruby_pieces_for_span(
@@ -513,7 +519,7 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
 
 #[cfg(test)]
 mod resource_budget_tests {
-    use super::{RubyLayoutRange, ruby_layout_within_budget};
+    use super::{RubyLayoutRange, ruby_layout_within_budget, ruby_style_work};
     use vectorcraft_doc::text::RubySpan;
 
     #[test]
@@ -523,7 +529,7 @@ mod resource_budget_tests {
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
 
         let disjoint = [RubySpan::new(0, 1, "a"), RubySpan::new(2, 3, "b"), RubySpan::new(4, 5, "c")];
-        let no_style_name = |_| 0;
+        let no_style_name = |_, _| 0;
         assert!(ruby_layout_within_budget(
             &disjoint,
             &by_byte,
@@ -536,7 +542,7 @@ mod resource_budget_tests {
 
         let overlapping = [RubySpan::new(0, 3, "a"), RubySpan::new(0, 3, "b")];
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
-        let no_style_name = |_| 0;
+        let no_style_name = |_, _| 0;
         assert!(!ruby_layout_within_budget(
             &overlapping,
             &by_byte,
@@ -561,7 +567,7 @@ mod resource_budget_tests {
             &by_byte,
             byte_of,
             |i| Some((i, i + 1, 0, false)),
-            |_| 2,
+            |_, _| 2,
             RubyLayoutRange { text_len: 3, longest: 1 },
             13,
         ));
@@ -571,7 +577,7 @@ mod resource_budget_tests {
             &by_byte,
             byte_of,
             |i| Some((i, i + 1, 0, false)),
-            |_| 3,
+            |_, _| 3,
             RubyLayoutRange { text_len: 3, longest: 1 },
             13,
         ));
@@ -588,7 +594,7 @@ mod resource_budget_tests {
             &by_byte,
             byte_of,
             |i| Some((i, i + 1, 0, false)),
-            |_| 4,
+            |_, _| 4,
             RubyLayoutRange { text_len: 2, longest: 1 },
             9,
         ));
@@ -598,9 +604,17 @@ mod resource_budget_tests {
             &by_byte,
             byte_of,
             |i| Some((i, i + 1, i, false)),
-            |_| 4,
+            |_, _| 4,
             RubyLayoutRange { text_len: 2, longest: 1 },
             9,
         ));
+    }
+
+    #[test]
+    fn ruby_style_budget_allows_for_bounded_composite_run_copies() {
+        assert_eq!(ruby_style_work(5, false, 3), 5, "ordinary style is one owned copy per piece");
+        assert_eq!(ruby_style_work(5, true, 3), 15, "a composite may split into at most one run per reading character");
+        assert_eq!(ruby_style_work(5, true, 0), 5, "an empty reading still charges one bounded style copy");
+        assert_eq!(ruby_style_work(usize::MAX, true, 2), usize::MAX, "style accounting saturates");
     }
 }
