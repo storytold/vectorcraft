@@ -78,7 +78,7 @@ fn ruby_budget_omission_is_reported_and_base_text_and_annotations_survive() {
     let opts = LayoutOptions::default();
     let plain = layout(db, &TextObject::point(Point::ZERO, text, style(20.0)));
 
-    let omitted = crate::layout::driver::layout_with_ruby_work_limit(db, &with_ruby, &opts, 0);
+    let omitted = crate::layout::layout_with_ruby_work_limit(db, &with_ruby, &opts, 0);
     assert!(omitted.ruby_omitted);
     assert!(omitted.ruby.is_empty());
     assert_eq!(
@@ -88,9 +88,13 @@ fn ruby_budget_omission_is_reported_and_base_text_and_annotations_survive() {
     );
     assert_eq!(with_ruby.ruby, annotations, "layout leaves the stored annotations unchanged");
 
-    let ordinary = crate::layout::driver::layout_with_ruby_work_limit(db, &with_ruby, &opts, 1_000);
+    let ordinary = crate::layout::layout_with_ruby_work_limit(db, &with_ruby, &opts, 1_000);
     assert!(!ordinary.ruby_omitted);
     assert!(!ordinary.ruby.is_empty(), "an allowed Japanese reading still renders");
+
+    let default_budget = layout(db, &with_ruby);
+    assert!(!default_budget.ruby_omitted);
+    assert!(!default_budget.ruby.is_empty(), "default proportional budget preserves ordinary disjoint readings");
 }
 
 /// Bullets: a reading over a list paragraph's first characters is centered over those characters,

@@ -243,15 +243,6 @@ struct MeasuredLayout {
 }
 
 fn layout_with_measurement(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> MeasuredLayout {
-    layout_with_measurement_and_ruby_limit(db, t, opts, None)
-}
-
-#[cfg(test)]
-pub(crate) fn layout_with_ruby_work_limit(db: &FontDb, t: &TextObject, opts: &LayoutOptions, limit: usize) -> TextLayout {
-    layout_with_measurement_and_ruby_limit(db, t, opts, Some(limit)).layout
-}
-
-fn layout_with_measurement_and_ruby_limit(db: &FontDb, t: &TextObject, opts: &LayoutOptions, ruby_work_limit: Option<usize>) -> MeasuredLayout {
     #[cfg(any(test, feature = "test-fonts"))]
     crate::test_fonts::count_layout();
     // The sizes the fits step and limit are the ones the Character panel shows (`shown`), whatever
@@ -469,6 +460,7 @@ pub(crate) fn fit_passes() -> usize {
 thread_local! {
     /// Set while [`layout_faces_per_call`] lays text out: layout keeps no run faces.
     static FACES_PER_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RUBY_WORK_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`layout`] keeping no run faces, so that every lookup of a face asks [`FontDb::style_face`]
@@ -479,6 +471,14 @@ pub(crate) fn layout_faces_per_call(db: &FontDb, t: &TextObject) -> TextLayout {
     let l = layout(db, t);
     FACES_PER_CALL.set(false);
     l
+}
+
+#[cfg(test)]
+pub(crate) fn layout_with_ruby_work_limit(db: &FontDb, t: &TextObject, opts: &LayoutOptions, limit: usize) -> TextLayout {
+    let prior = RUBY_WORK_LIMIT.with(|cell| cell.replace(Some(limit)));
+    let layout = layout_with(db, t, opts);
+    RUBY_WORK_LIMIT.with(|cell| cell.set(prior));
+    layout
 }
 
 /// One layout pass, without fitting. Warichu runs are set at their Warichu Settings Scale of
@@ -598,7 +598,10 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
     // lines into columns, so the same pass puts it above (right in vertical type) and widens the
     // lines it sits on. Type on a path has no above/below; its ruby is left out for now.
     if !is_on_path && !t.ruby.is_empty() {
-        let work_limit = ruby_work_limit.unwrap_or_else(|| work_limit_for_base_glyphs(cx.out.glyphs.len()));
+        #[cfg(test)]
+        let work_limit = RUBY_WORK_LIMIT.with(|cell| cell.get()).unwrap_or_else(|| work_limit_for_base_glyphs(cx.out.glyphs.len()));
+        #[cfg(not(test))]
+        let work_limit = work_limit_for_base_glyphs(cx.out.glyphs.len());
         ruby_layout(&mut cx, t, work_limit);
     }
     if vertical && !is_on_path {

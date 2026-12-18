@@ -1,7 +1,7 @@
 use super::driver::layout;
 use super::{Affine, CharStyle, Ctx, EPS, Point, PositionedGlyph, RubyAlign, RubyPosition, Shape, TextKind, TextObject};
 
-/// Maximum work one text object's ruby annotations may add to layout. The budget charges the
+/// Fixed work floor for one text object's ruby annotations. The budget charges the
 /// candidate glyph indices that would be copied per span and the persisted reading bytes that
 /// would be trimmed, split and shaped. This keeps malformed overlapping annotations from
 /// multiplying layout work while leaving the base text intact.
