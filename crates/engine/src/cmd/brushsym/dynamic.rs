@@ -13,7 +13,7 @@ use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Valu
 
 /// The `type` param, Symbol Options › Symbol Type: `Some(true)` for dynamic.
 pub(super) fn type_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
-    let Some(v) = p.get("type").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "type") else { return Ok(None) };
     match v.as_str() {
         Some("static") => Ok(Some(false)),
         Some("dynamic") => Ok(Some(true)),
@@ -50,7 +50,7 @@ pub(super) fn fit_overrides(d: &mut Document, ids: &[NodeId]) {
 /// be dynamic.
 fn dynamic_instance(s: &Session, p: &Value, cmd: &str) -> Result<(NodeId, Arc<Node>)> {
     let d = &s.doc()?.doc;
-    let not_one = || EngineError::Other("select a symbol instance".into());
+    let not_one = || bad(cmd, "select a symbol instance");
     let [id] = roots(s, p)?[..] else { return Err(not_one()) };
     let Some(NodeKind::SymbolInstance { symbol, .. }) = d.node(id).map(|n| &n.kind) else { return Err(not_one()) };
     let sym = d.symbols.iter().find(|x| x.name == *symbol).ok_or_else(|| bad(cmd, format!("no symbol named `{n}`", n = symbol)))?;
@@ -111,7 +111,8 @@ pub(super) fn symbol_instance_select_part(s: &mut Session, p: &Value) -> Result<
         return Err(bad(C, "the object is hidden or locked"));
     }
     if !symbol_overrides::part(&art, &path).is_some_and(symbol_overrides::takes_part_paint) {
-        return Err(part_only());
+        // Playback skips a recorded part that no longer takes paint; a live pick gets the status message.
+        return Err(if s.restoring_selection { bad(C, part_only().to_string()) } else { part_only() });
     }
     let shown = json!(path);
     s.select(|_, sel| sel.set_symbol_part(id, path))?;
@@ -234,8 +235,11 @@ fn changed(s: &Session, p: &Value, old: SymbolOverride, cmd: &str) -> Result<Sym
     if let Some(stroke) = paint_change(s, p, "stroke", cmd)? {
         o.stroke = stroke;
     }
-    check_numbers(p, &["opacity"], cmd)?;
+    // A null `opacity` takes the override back.
     if let Some(v) = p.get("opacity") {
+        if !v.is_null() {
+            check_numbers(p, &["opacity"], cmd)?;
+        }
         o.opacity = v.as_f64().map(crate::cmd::opacitymask::percent);
     }
     if let Some(v) = p.get("blend") {

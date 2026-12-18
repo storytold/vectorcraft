@@ -1,5 +1,6 @@
 //! Object → Text Wrap: area type flows around the wrap objects stacked above it in the same layer.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{PathData, shapes};
@@ -113,22 +114,45 @@ pub fn wrap_copy_units(doc: &Document) -> usize {
 }
 
 fn work(doc: &Document, count_subpaths: bool) -> usize {
+    doc.layers.iter().map(|layer| stack_work([layer.as_ref()], count_subpaths, false)).fold(0, usize::saturating_add)
+}
+
+/// Count the outline allocations and per-frame copies made by [`resolve_symbol_wrap`].
+pub fn symbol_wrap_copy_units(art: &Arc<Node>, group: bool) -> usize {
+    stack_work(symbol_wrap_roots(art, group).iter().map(Arc::as_ref), true, true)
+}
+
+/// Count outline allocations and text-space copies for layers that [`resolve_wrap`] will reflow.
+pub fn changed_wrap_copy_units(before: &Document, doc: &Document) -> usize {
+    doc.layers
+        .iter()
+        .enumerate()
+        .filter(|(index, layer)| !same_layer(before, *index, layer))
+        .map(|(_, layer)| stack_work([layer.as_ref()], true, true))
+        .fold(0, usize::saturating_add)
+}
+
+fn stack_work<'a>(roots: impl IntoIterator<Item = &'a Node>, count_subpaths: bool, count_outlines: bool) -> usize {
+    let mut items = vec![];
+    for root in roots {
+        collect(root, &mut items);
+    }
+    let Some(first_text) = items.iter().position(|item| matches!(item, Item::Text(_))) else { return 0 };
     let mut total = 0usize;
-    for layer in &doc.layers {
-        let mut items = vec![];
-        collect(layer, &mut items);
-        let mut above = 0usize;
-        for it in items.iter().rev() {
-            match it {
-                Item::Wrap(n) => {
-                    let (anchors, subpaths) = outline_size(n);
-                    if anchors > 0 {
-                        let subpaths = if count_subpaths { subpaths } else { 0 };
-                        above = above.saturating_add(anchors).saturating_add(subpaths).saturating_add(1);
-                    }
+    let mut above = 0usize;
+    for item in items[first_text..].iter().rev() {
+        match item {
+            Item::Wrap(n) => {
+                let (anchors, subpaths) = outline_size(n);
+                let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
+                if count_outlines {
+                    total = total.saturating_add(units);
                 }
-                Item::Text(_) => total = total.saturating_add(above),
+                if anchors > 0 {
+                    above = above.saturating_add(units);
+                }
             }
+            Item::Text(_) => total = total.saturating_add(above),
         }
     }
     total
@@ -137,9 +161,11 @@ fn work(doc: &Document, count_subpaths: bool) -> usize {
 /// Each area text object of `layer`, from the top down, with the wrap objects above it in the
 /// layer whose outlines aren't empty, topmost first, each with the shape its outline makes in
 /// document coordinates. Each wrap object's outline is made once.
-fn each_text<'a>(layer: &'a Node, mut f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
+fn each_text<'a>(roots: impl IntoIterator<Item = &'a Node>, mut f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
     let mut items = vec![];
-    collect(layer, &mut items);
+    for root in roots {
+        collect(root, &mut items);
+    }
     let mut above: Vec<(&Node, WrapShape)> = vec![];
     // A wrap object below every area text object of the layer wraps none of them: its outline is
     // not made.
@@ -183,7 +209,7 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
 /// [`resolve_wrap`] works them out. The copying is [`wrap_work`].
 pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
     for layer in &doc.layers {
-        each_text(layer, |n, above| {
+        each_text([layer.as_ref()], |n, above| {
             if let NodeKind::Text(t) = &n.kind
                 && !above.is_empty()
             {
@@ -197,7 +223,7 @@ pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a N
 /// objects whose outlines make them, bottom first. No shape is copied into text space.
 pub fn wrap_source_objects<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>)) {
     for layer in &doc.layers {
-        each_text(layer, |n, above| {
+        each_text([layer.as_ref()], |n, above| {
             if matches!(n.kind, NodeKind::Text(_)) && !above.is_empty() {
                 f(n, above.iter().rev().map(|(s, _)| *s).collect());
             }
@@ -205,34 +231,236 @@ pub fn wrap_source_objects<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Ve
     }
 }
 
+fn same_layer(before: &Document, index: usize, layer: &Arc<Node>) -> bool {
+    before.layers.get(index).is_some_and(|b| Arc::ptr_eq(b, layer)) || before.layers.iter().any(|b| b.id == layer.id && Arc::ptr_eq(b, layer))
+}
+
+/// Whether only artwork unrelated to a stored stack's wrap sources and area frames changed.
+pub fn same_wrap_inputs(before: &[Arc<Node>], after: &[Arc<Node>]) -> bool {
+    let inputs = |roots: &[Arc<Node>]| {
+        let mut items = Vec::new();
+        for root in roots {
+            collect(root, &mut items);
+        }
+        items
+            .into_iter()
+            .map(|item| match item {
+                Item::Wrap(node) => (true, std::ptr::from_ref(node)),
+                Item::Text(node) => (false, std::ptr::from_ref(node)),
+            })
+            .collect::<Vec<_>>()
+    };
+    inputs(before) == inputs(after)
+}
+
 /// Resolve the wrap shapes (`TextObject::wrap`, text space) of each area text object from the
 /// outlines of the wrap objects above it in its layer. With `before`, the layers it holds unchanged
 /// are skipped; without it, every layer is resolved. Returns the area text objects whose shapes
 /// changed, whose cached bounds are then out of date.
 pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId> {
-    let mut updates: Vec<(NodeId, Vec<WrapShape>)> = vec![];
-    for (idx, layer) in doc.layers.iter().enumerate() {
-        if let Some(before) = before
-            && (before.layers.get(idx).is_some_and(|b| Arc::ptr_eq(b, layer))
-                || before.layers.iter().any(|b| b.id == layer.id && Arc::ptr_eq(b, layer)))
-        {
-            continue;
+    let mut updates = Vec::new();
+    for (index, layer) in doc.layers.iter().enumerate() {
+        if !before.is_some_and(|before| same_layer(before, index, layer)) {
+            collect_layer_updates(layer, &mut updates);
         }
-        each_text(layer, |n, above| {
-            if let NodeKind::Text(t) = &n.kind {
-                let shapes = shapes_of(t, above);
-                if shapes != t.wrap {
-                    updates.push((n.id, shapes));
-                }
-            }
-        });
     }
+    apply_wrap_updates(doc, updates)
+}
+
+fn collect_layer_updates(layer: &Node, updates: &mut Vec<(NodeId, Vec<WrapShape>)>) {
+    each_text([layer], |node, above| {
+        if let NodeKind::Text(text) = &node.kind {
+            let shapes = shapes_of(text, above);
+            if shapes != text.wrap {
+                updates.push((node.id, shapes));
+            }
+        }
+    });
+}
+
+fn apply_wrap_updates(doc: &mut Document, updates: Vec<(NodeId, Vec<WrapShape>)>) -> Vec<NodeId> {
     let mut changed = Vec::with_capacity(updates.len());
     for (id, shapes) in updates {
-        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.wrap = shapes;
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) {
+            text.wrap = shapes;
             changed.push(id);
         }
     }
     changed
+}
+
+struct ReleasedWrap {
+    remaining: usize,
+    frames: Vec<(NodeId, Vec<usize>)>,
+}
+
+fn same_wrap_source(before: &Node, after: &Node) -> bool {
+    if std::ptr::eq(before, after) {
+        return true;
+    }
+    // A path's wrap uses its own contours, independent of its appearance.
+    before.id == after.id
+        && before.extras().wrap == after.extras().wrap
+        && matches!(
+            (&before.kind, &after.kind),
+            (NodeKind::Path { path: a, guide: false, .. }, NodeKind::Path { path: b, guide: false, .. }) if a == b
+        )
+}
+
+/// Text content and its measured bounds do not affect the contours stored in text space.
+fn same_wrap_frame(old: &Node, current: &Node) -> bool {
+    std::ptr::eq(old, current)
+        || (old.id == current.id && matches!((&old.kind, &current.kind), (NodeKind::Text(a), NodeKind::Text(b)) if a.xf == b.xf && a.wrap == b.wrap))
+}
+
+/// The cached shapes to remove when a full rebuild is too expensive.
+fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) -> Option<ReleasedWrap> {
+    let mut updates = Vec::new();
+    let mut old = Vec::new();
+    let mut current = Vec::new();
+    collect(old_layer, &mut old);
+    collect(layer, &mut current);
+    let mut current = current.into_iter().rev().peekable();
+    let mut slots = 0;
+    let mut removed = Vec::new();
+    for item in old.into_iter().rev() {
+        match item {
+            Item::Wrap(source) => {
+                let kept = matches!(current.peek(), Some(Item::Wrap(node)) if same_wrap_source(source, node));
+                if kept {
+                    current.next();
+                }
+                if outline_size(source).0 != 0 {
+                    if !kept {
+                        removed.push(slots);
+                    }
+                    slots += 1;
+                }
+            }
+            Item::Text(frame) => {
+                let Some(Item::Text(current)) = current.next() else { return None };
+                if !same_wrap_frame(frame, current) {
+                    return None;
+                }
+                let NodeKind::Text(text) = &frame.kind else { return None };
+                if text.wrap.len() != slots {
+                    return None;
+                }
+                if !removed.is_empty() {
+                    remaining = remaining.checked_sub(slots)?;
+                    // Obtaining the shared text node mutably clones its cached shapes.
+                    // The anchors remain shared, but their chunk tables and the subpath lists are copied.
+                    for shape in &text.wrap {
+                        remaining = remaining.checked_sub(shape.path.subpaths.len())?;
+                        for subpath in &shape.path.subpaths {
+                            remaining = remaining.checked_sub(subpath.anchors.chunk_allocations().count())?;
+                        }
+                    }
+                    updates.push((frame.id, removed.clone()));
+                }
+            }
+        }
+    }
+    if current.next().is_some() {
+        return None;
+    }
+    Some(ReleasedWrap { remaining, frames: updates })
+}
+
+/// Reflow changed layers within one edit's shared work limit. A layer with the same wrap
+/// inputs, or with only wrap sources removed, can keep matching cached shapes.
+/// The document and work balance are updated only after every affected layer fits.
+pub fn resolve_wrap_bounded(before: &Document, doc: &mut Document, work: &mut usize) -> Option<Vec<NodeId>> {
+    let mut remaining = *work;
+    let mut rebuild = Vec::new();
+    let mut releases = Vec::new();
+    for (index, layer) in doc.layers.iter().enumerate() {
+        if same_layer(before, index, layer) {
+            continue;
+        }
+        let units = stack_work([layer.as_ref()], true, true);
+        let saved = units.checked_sub(1).and_then(|cheaper| {
+            let old = before.layers.iter().find(|old| old.id == layer.id)?;
+            let allowance = remaining.min(cheaper);
+            let release = released_wrap_frames(old, layer, allowance)?;
+            Some((allowance - release.remaining, release.frames))
+        });
+        if let Some((cost, frames)) = saved {
+            remaining -= cost;
+            releases.extend(frames);
+        } else {
+            remaining = remaining.checked_sub(units)?;
+            rebuild.push(index);
+        }
+    }
+    let mut updates = Vec::new();
+    for index in rebuild {
+        collect_layer_updates(&doc.layers[index], &mut updates);
+    }
+    *work = remaining;
+    let mut changed = apply_wrap_updates(doc, updates);
+    changed.extend(apply_cached_releases(doc, releases));
+    Some(changed)
+}
+
+fn apply_cached_releases(doc: &mut Document, frames: Vec<(NodeId, Vec<usize>)>) -> Vec<NodeId> {
+    let mut changed = Vec::with_capacity(frames.len());
+    for (id, removed) in frames {
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            // Resolved shapes are stored bottom first; the old stack scan was top first.
+            let mut old_slot = text.wrap.len();
+            let mut removed = removed.into_iter().rev().peekable();
+            text.wrap.retain(|_| {
+                old_slot -= 1;
+                removed.next_if_eq(&old_slot).is_none()
+            });
+            changed.push(id);
+        }
+    }
+    changed
+}
+
+fn symbol_wrap_roots(art: &Arc<Node>, group: bool) -> &[Arc<Node>] {
+    if group { art.children().map_or(&[][..], Vec::as_slice) } else { std::slice::from_ref(art) }
+}
+
+/// Resolve Text Wrap in a symbol's own coordinate system. An editing layer for a group
+/// holds its members directly, so use those members as the wrap stack in that case.
+pub fn resolve_symbol_wrap(art: &Arc<Node>, group: bool, refresh: impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
+    fn apply(node: &Arc<Node>, updates: &mut HashMap<NodeId, Vec<WrapShape>>, refresh: &impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
+        if let Some(shapes) = updates.remove(&node.id)
+            && matches!(node.kind, NodeKind::Text(_))
+        {
+            let mut copy = (**node).clone();
+            if let NodeKind::Text(text) = &mut copy.kind {
+                text.wrap = shapes;
+                refresh(text);
+            }
+            return Some(Arc::new(copy));
+        }
+        let mut copy = None;
+        for (i, child) in node.children().into_iter().flatten().enumerate() {
+            if updates.is_empty() {
+                break;
+            }
+            if let Some(child) = apply(child, updates, refresh)
+                && let Some(children) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
+            {
+                children[i] = child;
+            }
+        }
+        copy.map(Arc::new)
+    }
+
+    let roots = symbol_wrap_roots(art, group);
+    let mut updates = HashMap::new();
+    each_text(roots.iter().map(Arc::as_ref), |n, above| {
+        if let NodeKind::Text(t) = &n.kind {
+            let shapes = shapes_of(t, above);
+            if shapes != t.wrap {
+                updates.insert(n.id, shapes);
+            }
+        }
+    });
+    if updates.is_empty() { None } else { apply(art, &mut updates, &refresh) }
 }

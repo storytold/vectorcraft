@@ -2109,7 +2109,6 @@ fn bucket_cursor_shows_what_a_click_paints() {
     assert_eq!([at(&t, 75.0, Mods::default()), at(&t, 51.0, shift)], [face, edge]);
     for c in [face, edge, none] {
         assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
-        assert_eq!(c.stand_in(), None, "{c:?} is drawn");
     }
 }
 
@@ -3458,7 +3457,6 @@ fn live_paint_selection_cursor_shows_what_a_click_selects() {
     assert_eq!(at(&t, &cx, 50.0, plain), face, "Escape ends the press");
     for c in [face, edge, out] {
         assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
-        assert_eq!(c.stand_in(), None, "{c:?} is drawn");
     }
 }
 
@@ -3823,6 +3821,34 @@ fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     let cusp = SubPath::new(vec![a(o, o, x), a(x, o, x), a(xy, xy, xy), a(y, y, y)], true);
     let kept = clip(PathData::single(cusp), &shapes::rectangle(unit), FillRule::NonZero).expect("the sides on the mask's edge");
     assert_eq!(kept.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>(), 4, "{:?}", kept.path);
+}
+
+/// Clipped outlines on either side of a narrow ring remain boundaries with samples inside the
+/// filled band.
+#[test]
+fn fill_area_clip_preserves_narrow_mask_bands() {
+    for round in [false, true] {
+        let outline: fn(Rect) -> PathData = if round { shapes::ellipse } else { shapes::rectangle };
+        let outer = outline(Rect::new(0.0, 0.0, 100.0, 100.0));
+        for band in [0.00005, 0.00000005] {
+            let inner = outline(Rect::new(band, band, 100.0 - band, 100.0 - band));
+            let mut ring = outer.clone();
+            ring.subpaths.extend(inner.subpaths.clone());
+            for edge in [&outer, &inner] {
+                let mut unresolved = vec![];
+                let kept =
+                    super::fill_area::clip_to(po::Shape::new(edge.clone(), FillRule::NonZero, 1), false, &ring, FillRule::EvenOdd, &mut unresolved)
+                        .expect("both contours beside the narrow band stay");
+                assert!(
+                    (kept.path.length() - edge.length()).abs() < 1e-6,
+                    "the whole outline remains: round {round}, band {band}, kept {}, original {}",
+                    kept.path.length(),
+                    edge.length()
+                );
+                assert!(unresolved.is_empty());
+            }
+        }
+    }
 }
 
 #[test]

@@ -17,6 +17,7 @@ use craft::ui::runtime::env::Env;
 use craft_geom::{Affine, Point};
 use egui::Ui;
 use serde_json::json;
+use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
 use super::BodyKind;
 use super::raster::{
@@ -72,7 +73,9 @@ impl ThumbSource<PaneKey> for PaneSource {
             (f.doc.clone(), f.opts.clone(), f.display.clone(), f.cms.clone(), f.cache.clone(), f.size, f.view);
         ThumbRender::Later(Box::new(move |_| {
             let mut renderer = vectorcraft_render::Renderer::new();
-            let img = render_pane(&mut renderer, (&doc, w, h, view, &opts), display.as_deref(), cms, cache.over());
+            let img = with_trim_inner_lobes(cache.trim_inner_stroke_lobes, || {
+                render_pane(&mut renderer, (&doc, w, h, view, &opts), display.as_deref(), cms, cache.over())
+            });
             Ok(LoadedPicture::Image(super::raster::color_image_owned(img)))
         }))
     }

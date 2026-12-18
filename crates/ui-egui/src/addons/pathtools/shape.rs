@@ -87,8 +87,8 @@ pub(super) fn plain_selected(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| !st.selection.is_empty()) && selected(app).is_none()
 }
 
-/// The params a number field's edits send, `to` of each number it leaves; a cleared field sends none,
-/// and its gesture still begins and ends.
+/// The params a number field's edits send, `to` of each number it leaves; an edit that carries no number
+/// sends none, and its gesture still begins and ends.
 fn number(events: EditEvents<Option<f64>>, to: impl Fn(f64) -> Value) -> EditEvents<Option<Value>> {
     events.map(|v| v.map(&to))
 }
@@ -354,6 +354,7 @@ mod tests {
         let (app, id) = app_with_shape("gear");
         let mut panel = Panel::new(app, show);
         let undo = undo_len(&panel.app());
+        let before = shape_of(&panel.app(), id);
         panel.click_role("W", Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
         panel.type_text("160");
@@ -365,7 +366,7 @@ mod tests {
         panel.key(Key::Enter, Modifiers::NONE);
         panel.frame();
         let mut app = panel.app();
-        assert_eq!(shape_of(&app, id), typed, "an empty field leaves the last width");
+        assert_eq!(shape_of(&app, id), before, "an emptied field puts back the width from before the typing");
         assert_eq!(undo_len(&app), undo + 1, "the edit is one undo step");
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
         assert_eq!(undo_len(&app), undo + 2, "the next edit is a step of its own");

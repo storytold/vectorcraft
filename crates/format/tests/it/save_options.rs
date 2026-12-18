@@ -201,6 +201,14 @@ fn the_limit_is_on_the_version_written() {
 }
 
 #[test]
+fn compressed_files_never_choose_pretty_json() {
+    let d = paths_doc(1, 4);
+    assert!(SaveOptions::default().pretty_fits(&d));
+    let compressed = SaveOptions { compress: true, ..SaveOptions::default() };
+    assert!(!compressed.pretty_fits(&d));
+}
+
+#[test]
 fn art_outside_the_layers_counts_too() {
     // Generated art kept in a symbol: one instance-sized document, a symbol full of anchors.
     let mut d = paths_doc(1, 4);

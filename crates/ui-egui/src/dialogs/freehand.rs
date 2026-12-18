@@ -15,7 +15,8 @@
 //! Angle, Roundness and Size each have a menu (`angleMode`, `roundnessMode`, `sizeMode`: `fixed`,
 //! `random`, `pressure`, `tilt`, `bearing` or `rotation`) before the field and a Variation field
 //! under it (`angleVariation` in degrees, `roundnessVariation` in percent, `sizeVariation`),
-//! greyed while the menu is Fixed.
+//! greyed while the menu is Fixed. With another mode and a Variation of 0, a line under the Variation field says the
+//! value does not change.
 
 // PLAN: the imports below assume `craft_ui` paths as the framework's own code uses them; `ui::brush_settings`
 // of the draw crate is where `TipEllipse` and `TipAngle` live.

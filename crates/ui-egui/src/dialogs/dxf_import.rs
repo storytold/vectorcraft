@@ -1318,7 +1318,7 @@ mod tests {
             let (tx, done) = std::sync::mpsc::channel();
             let result = std::mem::replace(&mut app.opening.converting[0].done, done).recv().unwrap();
             assert!(crate::menus::enabled(&app, "file.cancelOpen") && crate::menus::enabled(&app, "file.openInBackground"));
-            assert!(crate::opening::shown(&app).is_some_and(|s| s.title.contains("plan.dwg")));
+            assert!(crate::opening::shown(&mut app).is_some_and(|s| s.title.contains("plan.dwg")));
             assert_eq!(app.run("file.cancelOpen", json!({})).unwrap()["cancelled"], 1);
             assert!(app.opening.converting.is_empty() && app.ui.status.is_empty(), "{}", app.ui.status);
             assert!(!crate::menus::enabled(&app, "file.cancelOpen"));
@@ -1328,7 +1328,7 @@ mod tests {
             // Continue in Background.
             crate::io::open_file(&mut app, &plan, true).unwrap();
             assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 1);
-            assert!(crate::opening::shown(&app).is_none() && !crate::menus::enabled(&app, "file.openInBackground"));
+            assert!(crate::opening::shown(&mut app).is_none() && !crate::menus::enabled(&app, "file.openInBackground"));
             assert_eq!(app.ui.status, "Converting plan.dwg…");
             finish_conversions(&mut app);
             assert!(host::is_open(&app, KIND));

@@ -66,7 +66,7 @@ impl PolygonalLassoTool {
         if vertices.len() < 3 {
             return vec![];
         }
-        vec![lasso_select(cx, &mut self.mesh, &vertices, self.add, self.sub)]
+        lasso_select(cx, &mut self.mesh, &vertices, self.add, self.sub)
     }
 }
 
@@ -165,6 +165,9 @@ impl Tool for PolygonalLassoTool {
 
     fn options(&self) -> serde_json::Value {
         self.mesh.options()
+    }
+    fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
+        Some(self.mesh.selection())
     }
 
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).

@@ -1,0 +1,225 @@
+use super::COMMAND;
+use crate::Session;
+use serde_json::json;
+use vectorcraft_doc::NodeId;
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":400,"height":400})).unwrap();
+    s
+}
+fn rectangle(s: &mut Session, x: f64) -> u64 {
+    s.execute("shape.rectangle", &json!({"x":x,"y":40,"width":100,"height":16})).unwrap()["id"].as_u64().unwrap()
+}
+#[test]
+fn rectangle_replacement_is_stroked_at_its_thickness_and_undoable() {
+    let mut s = session();
+    let source = rectangle(&mut s, 40.0);
+    let before = s.doc().unwrap().history.undo.len();
+    let out = s.execute(COMMAND, &json!({})).unwrap();
+    assert!(out["count"].as_u64().unwrap() > 0);
+    let ids = out["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the command must return the paths it creates");
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(NodeId(source)).is_none());
+    for id in ids {
+        let n = doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        assert!(n.appearance.fill().unwrap().paint.is_none());
+        let stroke = n.appearance.stroke().unwrap();
+        assert!(stroke.width > 12.0 && stroke.width < 20.0);
+        let b = n.path_data().unwrap().bounds().unwrap();
+        assert!(b.width() > 60.0 && b.height() < 3.0, "{b:?}");
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_some());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_none());
+}
+#[test]
+fn keep_original_and_variable_width_preserve_source_and_write_profile() {
+    let mut s = session();
+    let source = s
+        .execute("path.create", &json!({"anchors":[{"x":20,"y":45},{"x":120,"y":25},{"x":120,"y":75},{"x":20,"y":55}],"closed":true}))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let out = s.execute(COMMAND, &json!({"keepOriginal":true,"variableWidth":true})).unwrap();
+    let ids = out["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the tapered outline must create stroked paths");
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_some());
+    let mut varies = false;
+    for id in ids {
+        let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        let profile = node.appearance.stroke().unwrap().profile.as_ref().unwrap();
+        assert!(profile.points.len() >= 2);
+        assert!(profile.points.iter().all(|(t, a, b)| t.is_finite() && a.is_finite() && b.is_finite() && *a > 0.0 && *b > 0.0));
+        let lo = profile.points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let hi = profile.points.iter().map(|p| p.1).fold(0.0, f64::max);
+        varies |= hi > lo * 1.5;
+    }
+    assert!(varies, "a tapered outline must produce a varying stroke profile");
+}
+#[test]
+fn unsupported_object_or_budget_error_keeps_every_source_and_history() {
+    let mut s = session();
+    let a = rectangle(&mut s, 20.0);
+    let b = rectangle(&mut s, 160.0);
+    let before = s.doc().unwrap().history.undo.len();
+    assert!(s.execute(COMMAND, &json!({"ids":[a,b],"tolerance":0.0001})).is_err());
+    assert!(s.execute(COMMAND, &json!({"ids":[a,b],"minimumBranchLength":-1})).is_err());
+    assert!(s.execute(COMMAND, &json!({"ids":[a,999999]})).is_err());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
+    assert!(s.doc().unwrap().doc.node(NodeId(a)).is_some());
+    assert!(s.doc().unwrap().doc.node(NodeId(b)).is_some());
+}
+
+#[test]
+fn empty_selection_and_cancel_do_not_create_history() {
+    let mut s = session();
+    assert!(s.execute(COMMAND, &json!({})).is_err());
+    let source = rectangle(&mut s, 40.0);
+    let before = s.doc().unwrap().history.undo.len();
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let result = vectorcraft_doc::cancel::scope(&token, None, || s.execute(COMMAND, &json!({})));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled)));
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
+}
+
+#[test]
+fn second_unsupported_shape_leaves_first_extraction_uncommitted() {
+    let mut s = session();
+    let rect = rectangle(&mut s, 40.0);
+    let text = s.execute("text.create", &json!({"x":200,"y":80,"text":"Outline first"})).unwrap()["id"].as_u64().unwrap();
+    let before = s.doc().unwrap().history.undo.len();
+    assert!(s.execute(COMMAND, &json!({"ids":[rect,text]})).is_err());
+    assert!(s.doc().unwrap().doc.node(NodeId(rect)).is_some());
+    assert!(s.doc().unwrap().doc.node(NodeId(text)).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
+}
+
+#[test]
+fn actual_sampling_budget_rejects_valid_tolerance_without_editing() {
+    let mut s = session();
+    let source = s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":1000,"height":1000})).unwrap()["id"].as_u64().unwrap();
+    let before = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"tolerance":0.5})).unwrap_err().to_string();
+    assert!(error.contains("sampling budget"), "{error}");
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
+}
+
+#[test]
+fn compound_hole_survives_and_variable_closed_profile_is_refused_atomically() {
+    let mut s = session();
+    let a = s.execute("shape.ellipse", &json!({"x":40,"y":40,"width":80,"height":80})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.ellipse", &json!({"x":55,"y":55,"width":50,"height":50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids":[a,b]})).unwrap();
+    let source = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("path.setFillRule", &json!({"ids":[source],"rule":"evenOdd"})).unwrap();
+    let before = s.doc().unwrap().history.undo.len();
+    assert!(s.execute(COMMAND, &json!({"variableWidth":true})).is_err());
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
+    let out = s.execute(COMMAND, &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(
+        out["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| { doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap().subpaths.iter().any(|sub| sub.closed) })
+    );
+}
+
+#[test]
+fn translated_multi_shape_outputs_remain_in_document_coordinates() {
+    let mut s = session();
+    let a = rectangle(&mut s, 40.0);
+    let b = rectangle(&mut s, 200.0);
+    s.execute("object.move", &json!({"ids":[a,b],"dx":100,"dy":100})).unwrap();
+    let before = s.doc().unwrap().history.undo.len();
+    let out = s.execute(COMMAND, &json!({"ids":[a,b]})).unwrap();
+    let ids = out["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the translated shapes must create stroked paths");
+    let bounds: Vec<_> =
+        ids.iter().map(|id| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap().bounds().unwrap()).collect();
+    assert!(!bounds.is_empty());
+    assert!(bounds.iter().all(|r| r.y0 > 140.0 && r.y1 < 156.0));
+    assert!(bounds.iter().any(|r| r.x0 > 140.0 && r.x0 < 200.0));
+    assert!(bounds.iter().any(|r| r.x0 > 300.0));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
+}
+
+#[test]
+fn clipping_boundary_refusal_preserves_mask_and_content() {
+    let mut s = session();
+    let a = rectangle(&mut s, 20.0);
+    let mask = rectangle(&mut s, 40.0);
+    s.execute("select.set", &json!({"ids":[a,mask]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"ids":[mask]})).unwrap_err().to_string();
+    assert!(error.contains("clipping"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}
+
+#[test]
+fn stadium_round_caps_recover_the_painted_end_extents() {
+    let mut s = session();
+    let rect = s.execute("shape.rectangle", &json!({"x":50,"y":50,"width":100,"height":20})).unwrap()["id"].as_u64().unwrap();
+    let left = s.execute("shape.ellipse", &json!({"x":40,"y":50,"width":20,"height":20})).unwrap()["id"].as_u64().unwrap();
+    let right = s.execute("shape.ellipse", &json!({"x":140,"y":50,"width":20,"height":20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids":[rect,left,right]})).unwrap();
+    s.execute("object.pathfinder.unite", &json!({})).unwrap();
+    let result = s.execute(COMMAND, &json!({})).unwrap();
+    let ids = result["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the stadium must create a stroked path");
+    let mut matches_extent = false;
+    for id in ids {
+        let n = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        let stroke = n.appearance.stroke().unwrap();
+        assert_eq!(stroke.cap, vectorcraft_doc::LineCap::Round);
+        let b = n.visual_bounds().unwrap();
+        matches_extent |= (b.x0 - 40.0).abs() < 1.0 && (b.x1 - 160.0).abs() < 1.0;
+    }
+    assert!(matches_extent, "round caps must retain both stadium ends within sampling tolerance");
+}
+
+#[test]
+fn compound_component_with_only_pruned_branches_is_refused_without_editing() {
+    let mut s = session();
+    let rect = rectangle(&mut s, 20.0);
+    let short = s.execute("shape.rectangle", &json!({"x":140,"y":45,"width":3,"height":2})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids":[rect,short]})).unwrap();
+    let source = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"minimumBranchLength":5})).unwrap_err().to_string();
+    assert!(error.contains("minimum branch length"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+    let out = s.execute(COMMAND, &json!({"minimumBranchLength":0})).unwrap();
+    assert!(out["count"].as_u64().unwrap() >= 2, "{out}");
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_none());
+}
+
+#[test]
+fn subpixel_disconnected_contour_is_not_deleted_by_replacement() {
+    let mut s = session();
+    let rect = rectangle(&mut s, 20.0);
+    let tiny = s.execute("shape.ellipse", &json!({"x":140.11,"y":45.11,"width":0.01,"height":0.01})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids":[rect,tiny]})).unwrap();
+    let source = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("interior samples"), "{error}");
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_some());
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}

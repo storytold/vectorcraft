@@ -2210,6 +2210,96 @@ fn in_place_pastes_of_art_off_the_artboards_stay_where_it_was() {
     }
 }
 
+fn pasteboard_group() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let source = doc(&s).artboards[0].rect;
+    // Both rectangles are on the pasteboard, with the source artboard between them.
+    let top = rect(&mut s, source.x0 + 20.0, source.y0 - 40.0, 20.0, 20.0);
+    let bottom = rect(&mut s, source.x0 + 20.0, source.y1 + 20.0, 20.0, 20.0);
+    sel(&mut s, &[top, bottom]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    (s, group)
+}
+
+#[test]
+fn pasteboard_group_stays_in_place_after_copy() {
+    let (mut s, group) = pasteboard_group();
+    let bounds = doc(&s).bounds_of(&[group], false).unwrap();
+    copy(&mut s, &[group]);
+    let pasted = ids_of(&s.execute("edit.pasteInPlace", &json!({"artboard": 1})).unwrap());
+    assert_eq!(doc(&s).bounds_of(&pasted, false), Some(bounds));
+}
+
+#[test]
+fn pasteboard_group_stays_in_place_when_nested() {
+    let (mut s, inner) = pasteboard_group();
+    let source = doc(&s).artboards[0].rect;
+    let beside = rect(&mut s, source.x0 + 60.0, source.y0 - 40.0, 20.0, 20.0);
+    sel(&mut s, &[inner, beside]);
+    let outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let bounds = doc(&s).bounds_of(&[outer], false).unwrap();
+    copy(&mut s, &[outer]);
+    let pasted = ids_of(&s.execute("edit.pasteInPlace", &json!({"artboard": 1})).unwrap());
+    assert_eq!(doc(&s).bounds_of(&pasted, false), Some(bounds));
+}
+
+#[test]
+fn pasteboard_group_with_an_artboard_member_pastes_relative_to_the_artboard() {
+    let (mut s, group) = pasteboard_group();
+    let source = doc(&s).artboards[0].rect;
+    let dest = doc(&s).artboards[1].rect;
+    let on_board = rect(&mut s, source.x0 + 20.0, source.y0 + 30.0, 20.0, 20.0);
+    sel(&mut s, &[group, on_board]);
+    let mixed = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let bounds = doc(&s).bounds_of(&[mixed], false).unwrap();
+    copy(&mut s, &[mixed]);
+    let pasted = ids_of(&s.execute("edit.pasteInPlace", &json!({"artboard": 1})).unwrap());
+    assert_eq!(doc(&s).bounds_of(&pasted, false), Some(bounds + (dest.origin() - source.origin())));
+}
+
+#[test]
+fn pasteboard_group_with_a_stroke_reaching_the_artboard_pastes_relative_to_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let source = doc(&s).artboards[0].rect;
+    let dest = doc(&s).artboards[1].rect;
+    let a = rect(&mut s, source.x0 + 20.0, source.y0 - 30.0, 20.0, 20.0);
+    let b = rect(&mut s, source.x0 + 60.0, source.y0 - 30.0, 20.0, 20.0);
+    let group = id_of(&s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [group.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [group.0], "index": 0, "color": "#000000", "weight": 30})).unwrap();
+    assert_eq!(doc(&s).artboard_for_bounds(doc(&s).bounds_of(&[a, b], true).unwrap()), None);
+    assert_eq!(doc(&s).artboard_for_bounds(doc(&s).bounds_of(&[group], true).unwrap()), Some(0));
+
+    let bounds = doc(&s).bounds_of(&[group], false).unwrap();
+    sel(&mut s, &[group]);
+    s.execute("edit.copy", &json!({"artboard": 0})).unwrap();
+    let pasted = ids_of(&s.execute("edit.pasteInPlace", &json!({"artboard": 1})).unwrap());
+    assert_eq!(doc(&s).bounds_of(&pasted, false), Some(bounds + (dest.origin() - source.origin())));
+}
+
+#[test]
+fn pasteboard_group_stays_in_place_after_cut() {
+    let (mut s, group) = pasteboard_group();
+    let bounds = doc(&s).bounds_of(&[group], false).unwrap();
+    sel(&mut s, &[group]);
+    s.execute("edit.cut", &json!({})).unwrap();
+    assert!(doc(&s).node(group).is_none());
+    let pasted = ids_of(&s.execute("edit.pasteInPlace", &json!({"artboard": 1})).unwrap());
+    assert_eq!(doc(&s).bounds_of(&pasted, false), Some(bounds));
+}
+
+#[test]
+fn pasteboard_group_stays_in_place_when_pasted_in_front_or_back() {
+    let (mut s, group) = pasteboard_group();
+    let bounds = doc(&s).bounds_of(&[group], false).unwrap();
+    copy(&mut s, &[group]);
+    let front = ids_of(&s.execute("edit.pasteInFront", &json!({"artboard": 1})).unwrap());
+    let back = ids_of(&s.execute("edit.pasteInBack", &json!({"artboard": 1})).unwrap());
+    assert_eq!([doc(&s).bounds_of(&front, false), doc(&s).bounds_of(&back, false)], [Some(bounds); 2]);
+}
+
 /// Art centered on an artboard's right or bottom edge is copied from that artboard: Paste in Place
 /// puts it on the active artboard where it was on that one.
 #[test]
@@ -2620,4 +2710,51 @@ fn a_symbol_without_a_recorded_natural_size_is_pasted_without_one() {
     assert!(doc(&s).symbols.iter().any(|x| x.name == "Plain"));
     assert_eq!(doc(&s).unknown.get(vectorcraft_doc::SYMBOL_SIZES).and_then(|m| m.get("Plain")), None, "no size is made up for it");
     assert!(before == render(&s), "the pasted instance draws as in the source");
+}
+
+/// A frame's sole resource references travel on copy and relink on name conflicts.
+#[test]
+fn type_path_review_clipboard_transfers_and_relinks_frame_resources() {
+    for conflict in [false, true] {
+        let mut s = session();
+        dots(&mut s, 12.0, "#ff0000");
+        let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Hi", "area": {"width": 100, "height": 80}})).unwrap());
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+        copy(&mut s, &[id]);
+        new_doc(&mut s);
+        if conflict {
+            dots(&mut s, 30.0, "#0000ff");
+        }
+        let pasted = s.execute("edit.paste", &json!({})).unwrap();
+        let NodeKind::Text(t) = node(&s, ids_of(&pasted)[0]).kind else { panic!("text") };
+        let fill = t.type_path_paint.unwrap().fill_paint();
+        let name = pattern_of(&fill).unwrap();
+        assert!(doc(&s).pattern(name).is_some());
+        assert_eq!(name == "Dots", !conflict);
+        let count = doc(&s).patterns.len();
+        s.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(doc(&s).patterns.len(), count);
+    }
+}
+
+/// A custom brush referenced only by a frame stroke is copied and renamed on a conflicting paste.
+#[test]
+fn type_path_review_clipboard_carries_custom_frame_brushes() {
+    let mut s = session();
+    s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib", "params": {"size": 9}})).unwrap();
+    let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Hi", "area": {"width": 100, "height": 80}})).unwrap());
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("stroke.setAdvanced", &json!({"brush": "Nib"})).unwrap();
+    copy(&mut s, &[id]);
+    assert!(!s.clipboard.brushes.is_empty());
+    new_doc(&mut s);
+    s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib", "params": {"size": 20}})).unwrap();
+    let pasted = s.execute("edit.paste", &json!({})).unwrap();
+    let NodeKind::Text(t) = node(&s, ids_of(&pasted)[0]).kind else { panic!("text") };
+    let ap = t.type_path_paint.unwrap();
+    let name = ap.stroke().unwrap().brush.as_deref().unwrap();
+    assert_ne!(name, "Nib");
+    assert!(vectorcraft_brush::find(doc(&s), name).is_some());
 }

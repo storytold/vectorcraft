@@ -232,6 +232,20 @@ pub const VARIABLE_WIDEN: f32 = 0.25;
 /// `Version 1.000`. `None` when it can't
 /// be built.
 pub fn variable_font() -> Option<Vec<u8>> {
+    variable_font_with(VARIABLE_FAMILY, *b"wght")
+}
+
+/// The family of [`space_axis_tag_font`].
+pub const SPACE_AXIS_TAG_FAMILY: &str = "Spacetag Sans";
+
+/// [`variable_font`] as family [`SPACE_AXIS_TAG_FAMILY`], its one axis tagged ` wgh`: a tag that starts with a
+/// space, which the OpenType tag rules do not allow but a font file can hold. `None` when it can't be built.
+pub fn space_axis_tag_font() -> Option<Vec<u8>> {
+    variable_font_with(SPACE_AXIS_TAG_FAMILY, *b" wgh")
+}
+
+/// [`variable_font`]'s face as family `family`, with `axis_tag` as its axis's tag.
+fn variable_font_with(family: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
@@ -257,7 +271,7 @@ pub fn variable_font() -> Option<Vec<u8>> {
     }
     let gvar = Gvar::new(variations, 1).ok()?;
     let axis = VariationAxisRecord {
-        axis_tag: Tag::new(b"wght"),
+        axis_tag: Tag::new(&axis_tag),
         min_value: Fixed::from_i32(400),
         default_value: Fixed::from_i32(400),
         max_value: Fixed::from_i32(700),
@@ -272,12 +286,13 @@ pub fn variable_font() -> Option<Vec<u8>> {
     };
     let instances = vec![instance(257, 400), instance(258, 550), instance(259, 700), instance(260, 600), instance(261, 650)];
     let fvar = Fvar::new(AxisInstanceArrays::new(vec![axis], instances));
+    let (full_name, postscript_name) = (format!("{family} Regular"), format!("{}-Regular", family.replace(' ', "")));
     let name = name_table(&[
-        (1, VARIABLE_FAMILY),
+        (1, family),
         (2, "Regular"),
-        (4, "Varitest Sans Regular"),
+        (4, &full_name),
         (5, "Version 1.000"),
-        (6, "VaritestSans-Regular"),
+        (6, &postscript_name),
         (256, "Weight"),
         (257, "Normal"),
         (258, "SemiBold"),
@@ -2159,6 +2174,40 @@ pub fn named_copy(inter: bool, (family, style, version, postscript): CopyNames<'
     let font = skrifa::FontRef::new(if inter { INTER } else { SOURCE }).ok()?;
     let full = format!("{family} {style}");
     let name = name_table(&[(1, family), (2, style), (4, &full), (5, version), (6, postscript)])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
+/// The bundled Source Sans 3 Regular as an installed face of `family` in `style` with PostScript
+/// name `postscript`, whose family also has the Japanese name `local` (a Windows Japanese family
+/// record, name ID 1), as fonts made for Japanese have. `None` when it can't be built.
+pub fn localized_font(family: &str, local: &str, style: &str, postscript: &str) -> Option<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    const ENGLISH: u16 = 0x0409;
+    const JAPANESE: u16 = 0x0411;
+    let font = skrifa::FontRef::new(SOURCE).ok()?;
+    let full = format!("{family} {style}");
+    let records = [(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)];
+    let n = u16::try_from(records.len()).ok()?;
+    let (mut name, mut strings) = (Vec::new(), Vec::new());
+    for v in [0, n, 6 + 12 * n] {
+        name.extend_from_slice(&v.to_be_bytes());
+    }
+    for (language, id, s) in records {
+        let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for v in [3, 1, language, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        strings.extend(bytes);
+    }
+    name.extend(strings);
     let mut builder = FontBuilder::new();
     builder.add_raw(Tag::new(b"name"), name);
     for r in font.table_directory.table_records() {

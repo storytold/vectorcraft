@@ -496,12 +496,15 @@ fn shape(n: &Node, path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -
     piece
 }
 
-/// A plain group of `children` with `n`'s id, visibility, opacity, blending mode and opacity mask.
+/// A plain group of `children` with `n`'s id, name, transparency and sampling exclusion.
 fn wrap(n: &Node, children: Vec<Arc<Node>>) -> Node {
     let mut g = Node::group(n.id, children);
     g.name = n.name.clone();
     g.opacity = n.opacity;
     g.blend = n.blend;
+    if n.extras().exclude_effect_paint {
+        g.extras_mut().exclude_effect_paint = true;
+    }
     if let Some(mask) = &n.extras().mask {
         g.extras_mut().mask = Some(mask.clone());
     }

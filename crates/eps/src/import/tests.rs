@@ -1487,6 +1487,11 @@ fn cshow_runs_its_procedure_for_each_character() {
 /// strips of `per` rows, in either byte order, as the reference app writes its EPS previews:
 /// pixel (x, y) is entry `(x + y) % 3` of a red, green, blue map, at alpha `12 x`.
 fn palette_tiff(w: u16, h: u16, per: u16, big: bool) -> Vec<u8> {
+    palette_tiff_with(w, h, per, big, &[])
+}
+
+/// [`palette_tiff`] with the short-valued fields `extra` (tag, value) added to its directory.
+fn palette_tiff_with(w: u16, h: u16, per: u16, big: bool, extra: &[(u16, u16)]) -> Vec<u8> {
     let u16b = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
     let u32b = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
     // Shorts in an entry, left-justified.
@@ -1525,7 +1530,7 @@ fn palette_tiff(w: u16, h: u16, per: u16, big: bool) -> Vec<u8> {
     let ifd = out.len() as u32;
     out[4..8].copy_from_slice(&u32b(ifd));
     let n = strips.len() as u32;
-    let entries: [(u16, u16, u32, [u8; 4]); 12] = [
+    let mut entries = vec![
         (256, 3, 1, shorts(&[w])),
         (257, 3, 1, shorts(&[h])),
         (258, 3, 2, shorts(&[8, 8])),
@@ -1539,6 +1544,8 @@ fn palette_tiff(w: u16, h: u16, per: u16, big: bool) -> Vec<u8> {
         (320, 3, 768, u32b(map_at)),
         (338, 3, 1, shorts(&[1])),
     ];
+    entries.extend(extra.iter().map(|(tag, v)| (*tag, 3, 1, shorts(&[*v]))));
+    entries.sort_by_key(|e| e.0);
     out.extend(u16b(entries.len() as u16));
     for (tag, kind, count, field) in entries {
         out.extend(u16b(tag));
@@ -1589,21 +1596,172 @@ fn a_palette_preview_with_alpha_is_placed() {
 }
 
 #[test]
+fn a_palette_alpha_preview_with_multiple_directories_keeps_its_colors() {
+    let ps = eps("0 0 1 setrgbcolor 10 10 80 80 rectfill frobnicate");
+    let mut tiff = palette_tiff(20, 10, 5, false);
+
+    let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let next_ifd = tiff.len() as u32;
+    let next_ifd_at = tiff.len() - 4;
+    tiff.extend_from_within(ifd..);
+    tiff[next_ifd_at..next_ifd_at + 4].copy_from_slice(&next_ifd.to_le_bytes());
+
+    let r = import(&crate::dos_eps(&ps, &tiff).unwrap()).unwrap();
+    assert!(r.preview);
+    let o = objects(&r.document);
+    let NodeKind::Image(im) = &o[0].kind else { panic!("{:?}", o[0].kind) };
+    assert_eq!((im.width, im.height), (20, 10));
+    let png = craft_image_codecs::decode(&r.document.images[&im.key].bytes).unwrap();
+    let png = image::RgbaImage::from_raw(png.width(), png.height(), png.to_rgba8()).unwrap();
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (19, 9), (7, 4), (3, 6)] {
+        let [r, g, b] = [[255, 0, 0], [0, 128, 0], [0, 0, 255]][((x + y) % 3) as usize];
+        assert_eq!(png.get_pixel(x, y).0, [r, g, b, (x * 12) as u8], "({x}, {y})");
+    }
+}
+
+/// The placed preview of the EPS whose program fails and whose TIFF preview is `tiff`, as RGBA.
+fn placed_preview(tiff: &[u8]) -> image::RgbaImage {
+    let ps = eps("0 0 1 setrgbcolor 10 10 80 80 rectfill frobnicate");
+    let r = import(&crate::dos_eps(&ps, tiff).unwrap()).unwrap();
+    assert!(r.preview);
+    assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
+    let o = objects(&r.document);
+    let NodeKind::Image(im) = &o[0].kind else { panic!("{:?}", o[0].kind) };
+    let png = craft_image_codecs::decode(&r.document.images[&im.key].bytes).unwrap();
+    image::RgbaImage::from_raw(png.width(), png.height(), png.to_rgba8()).unwrap()
+}
+
+/// The byte offset of the value field of `tag`'s entry in the little-endian directory at `ifd`.
+fn entry_value_at(tiff: &[u8], ifd: usize, tag: u16) -> usize {
+    let n = usize::from(u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap()));
+    (0..n).map(|i| ifd + 2 + 12 * i).find(|at| u16::from_le_bytes(tiff[*at..*at + 2].try_into().unwrap()) == tag).unwrap() + 8
+}
+
+#[test]
+fn a_palette_alpha_preview_shows_the_page_the_decoder_opens() {
+    // The first directory is a reduced-resolution copy (`NewSubfileType` 1) of the same size; the
+    // page after it has the same indexes with a blue, red, green colormap.
+    let mut tiff = palette_tiff_with(20, 10, 5, false, &[(254, 1)]);
+    let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let len = 2 + 12 * usize::from(u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap())) + 4;
+    let map_at = tiff.len() as u32;
+    for (c, full) in [0xFFFF_u16, 0x8000, 0xFFFF].into_iter().enumerate() {
+        for i in 0..256 {
+            tiff.extend((if i == (c + 1) % 3 { full } else { 0 }).to_le_bytes());
+        }
+    }
+    let page = tiff.len();
+    tiff.extend_from_within(ifd..ifd + len);
+    tiff[ifd + len - 4..ifd + len].copy_from_slice(&(page as u32).to_le_bytes());
+    let (map_field, kind_field) = (entry_value_at(&tiff, page, 320), entry_value_at(&tiff, page, 254));
+    tiff[map_field..map_field + 4].copy_from_slice(&map_at.to_le_bytes());
+    tiff[kind_field..kind_field + 2].copy_from_slice(&0_u16.to_le_bytes());
+
+    let png = placed_preview(&tiff);
+    assert_eq!(png.dimensions(), (20, 10));
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (19, 9), (7, 4), (3, 6)] {
+        let [r, g, b] = [[0, 0, 255], [255, 0, 0], [0, 128, 0]][((x + y) % 3) as usize];
+        assert_eq!(png.get_pixel(x, y).0, [r, g, b, (x * 12) as u8], "({x}, {y})");
+    }
+}
+
+#[test]
+fn a_palette_page_past_the_size_limits_leaves_the_first_directory() {
+    // A 20 × 10 reduced-resolution palette copy (`NewSubfileType` 1) in one strip, then a page one
+    // pixel wider than the decoder allows and one row high, its alpha unspecified (`ExtraSamples` 0).
+    let mut tiff = palette_tiff_with(20, 10, 10, false, &[(254, 1)]);
+    let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let len = 2 + 12 * usize::from(u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap())) + 4;
+    let wide = (1_u32 << 18) + 1;
+    let data_at = tiff.len() as u32;
+    tiff.resize(tiff.len() + 2 * wide as usize, 0);
+    let page = tiff.len();
+    tiff.extend_from_within(ifd..ifd + len);
+    tiff[ifd + len - 4..ifd + len].copy_from_slice(&(page as u32).to_le_bytes());
+    for (tag, kind, value) in [(254, 3_u16, 0), (256, 4, wide), (257, 3, 1), (273, 4, data_at), (278, 3, 1), (279, 4, 2 * wide), (338, 3, 0)] {
+        let field = entry_value_at(&tiff, page, tag);
+        tiff[field - 6..field - 4].copy_from_slice(&kind.to_le_bytes());
+        tiff[field..field + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert!(crate::tiff::palette_rgba(&tiff, Some(page), false).is_none());
+
+    let png = placed_preview(&tiff);
+    assert_eq!(png.dimensions(), (20, 10));
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (19, 9), (7, 4), (3, 6)] {
+        let [r, g, b] = [[255, 0, 0], [0, 128, 0], [0, 0, 255]][((x + y) % 3) as usize];
+        assert_eq!(png.get_pixel(x, y).0, [r, g, b, (x * 12) as u8], "({x}, {y})");
+    }
+}
+
+#[test]
+fn a_palette_alpha_preview_is_turned_upright_with_its_colors() {
+    // Each orientation with its upright size; the image is 20 × 10 as stored.
+    for (o, size) in [(2, (20, 10)), (3, (20, 10)), (6, (10, 20)), (8, (10, 20))] {
+        let png = placed_preview(&palette_tiff_with(20, 10, 5, false, &[(274, o)]));
+        assert_eq!(png.dimensions(), size, "{o}");
+        for (x, y) in [(0, 0), (1, 0), (2, 0), (size.0 - 1, size.1 - 1), (7, 4), (3, 6)] {
+            // The stored pixel upright (x, y) shows.
+            let (sx, sy) = match o {
+                2 => (19 - x, y),
+                3 => (19 - x, 9 - y),
+                6 => (y, 9 - x),
+                _ => (19 - y, x),
+            };
+            let [r, g, b] = [[255, 0, 0], [0, 128, 0], [0, 0, 255]][((sx + sy) % 3) as usize];
+            assert_eq!(png.get_pixel(x, y).0, [r, g, b, (sx * 12) as u8], "{o} ({x}, {y})");
+        }
+    }
+}
+
+/// `palette_tiff_with(20, 10, 5, false, ..)` with `Predictor` 2: each row's samples after its
+/// first pixel stored as the difference from the pixel to their left.
+fn differenced_palette_tiff() -> Vec<u8> {
+    let mut tiff = palette_tiff_with(20, 10, 5, false, &[(317, 2)]);
+    for y in 0..10 {
+        let row = 8 + y * 40;
+        for i in (2..40).rev() {
+            tiff[row + i] = tiff[row + i].wrapping_sub(tiff[row + i - 2]);
+        }
+    }
+    tiff
+}
+
+#[test]
+fn a_differenced_palette_alpha_preview_is_left_to_the_shared_decoder() {
+    // The stored differences are not read as palette indexes and alpha: the preview is what the
+    // shared decoder makes of the page.
+    let tiff = differenced_palette_tiff();
+    let decoded = craft_image_codecs::decode(&tiff).unwrap();
+    assert_eq!(placed_preview(&tiff).as_raw(), &decoded.to_rgba8());
+    for predictor in [2, 3] {
+        assert!(crate::tiff::palette_rgba(&palette_tiff_with(20, 10, 5, false, &[(317, predictor)]), None, false).is_none(), "{predictor}");
+    }
+    // A `Predictor` of 1 given twice is not the single value 1.
+    let mut twice = palette_tiff_with(20, 10, 5, false, &[(317, 1)]);
+    assert!(crate::tiff::palette_rgba(&twice, None, false).is_some());
+    let ifd = u32::from_le_bytes(twice[4..8].try_into().unwrap()) as usize;
+    let field = entry_value_at(&twice, ifd, 317);
+    twice[field - 4..field].copy_from_slice(&2_u32.to_le_bytes());
+    twice[field..field + 4].copy_from_slice(&[1, 0, 1, 0]);
+    assert!(crate::tiff::palette_rgba(&twice, None, false).is_none());
+}
+
+#[test]
 fn a_damaged_palette_preview_is_refused_without_panicking() {
     let tiff = palette_tiff(20, 10, 5, false);
-    assert!(crate::tiff::palette_rgba(&tiff).is_some());
+    assert!(crate::tiff::palette_rgba(&tiff, None, false).is_some());
     // Cut anywhere before the last entry's value (the directory is at the end): nothing.
     for cut in 0..tiff.len() - 6 {
-        assert!(crate::tiff::palette_rgba(&tiff[..cut]).is_none(), "{cut}");
+        assert!(crate::tiff::palette_rgba(&tiff[..cut], None, false).is_none(), "{cut}");
     }
     // Any byte changed: a picture or nothing.
-    for big in [false, true] {
-        let tiff = palette_tiff(20, 10, 5, big);
+    let variants = [palette_tiff(20, 10, 5, false), palette_tiff(20, 10, 5, true), differenced_palette_tiff()];
+    for tiff in variants {
         for at in 0..tiff.len() {
             for v in [0, 1, 2, 0x7f, 0x80, 0xff] {
                 let mut t = tiff.clone();
                 t[at] = v;
-                let _ = crate::tiff::palette_rgba(&t);
+                let _ = crate::tiff::palette_rgba(&t, None, false);
             }
         }
     }

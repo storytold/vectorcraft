@@ -361,6 +361,199 @@ fn cmyk_profiles_convert_into_each_other_directly() {
     assert!(generic.to_same_model_of(&device, &inks[..3], Intent::RelativeColorimetric, false).is_none());
 }
 
+#[test]
+fn tagged_srgb_uses_the_generic_press_separation_for_each_intent() {
+    let cms = Cms::default();
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let rgb = [0.24, 0.71, 0.43];
+    let separate = |intent| cms.profile_to_cmyk(&srgb, &rgb, intent).unwrap();
+    let perceptual = separate(Intent::Perceptual);
+    let saturation = separate(Intent::Saturation);
+    assert_ne!(perceptual, saturation);
+    for (intent, actual) in [(Intent::Perceptual, perceptual), (Intent::Saturation, saturation)] {
+        let expected = cms.srgb_to_cmyk(rgb, intent);
+        let [c, m, y, k] = [0, 1, 2, 3].map(|i| (actual[i] - expected[i]).abs());
+        assert!(c.max(m).max(y).max(k) < 0.01, "{intent:?}: {actual:?} vs {expected:?}");
+    }
+}
+
+#[test]
+fn assumed_srgb_and_tagged_srgb_match_in_the_shadows_of_a_loaded_press_profile() {
+    let press = icc_bytes(GENERIC_CMYK).unwrap();
+    let loaded = |bpc| Cms::new(&ColorSettings { rgb: PROPHOTO_RGB.into(), bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&press).unwrap();
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let intent = Intent::RelativeColorimetric;
+    let shadow = [0.2; 3];
+    let cms = loaded(true);
+    let assumed = cms.assumed_srgb_to_cmyk(shadow, intent);
+    let tagged = cms.profile_to_cmyk(&srgb, &shadow, intent).unwrap();
+    let uncompensated = loaded(false).assumed_srgb_to_cmyk(shadow, intent);
+    assert!(assumed.iter().zip(tagged).all(|(a, b)| (a - b).abs() < 0.005), "assumed {assumed:?}, tagged {tagged:?}");
+    assert!(assumed.iter().zip(uncompensated).any(|(a, b)| (a - b).abs() > 0.005), "compensated {assumed:?}, uncompensated {uncompensated:?}");
+}
+
+fn raised_black_rgb() -> IccProfile {
+    use moxcms::{ColorProfile, DataColorSpace, LutMultidimensionalType, LutStore, LutWarehouse, Matrix3d, ProfileClass, ToneReprCurve, Vector3d};
+
+    let mut grid_points = [0; 16];
+    grid_points[..3].fill(2);
+    // Each intent has a different black point, so reusing another intent's measurement is visible.
+    let table = |black| {
+        let clut = (0..8)
+            .flat_map(|i| {
+                let rgb = [2, 1, 0].map(|bit| if (i >> bit) & 1 == 0 { black } else { 1.0 });
+                let lab = lab::srgb_to_lab(rgb);
+                [lab.l / 100.0, (lab.a + 128.0) / 255.0, (lab.b + 128.0) / 255.0].map(|v| (v * 65_535.0).round() as u16)
+            })
+            .collect();
+        LutWarehouse::Multidimensional(LutMultidimensionalType {
+            num_input_channels: 3,
+            num_output_channels: 3,
+            grid_points,
+            clut: Some(LutStore::Store16(clut)),
+            a_curves: vec![ToneReprCurve::Parametric(vec![1.0]); 3],
+            b_curves: vec![ToneReprCurve::Parametric(vec![1.0]); 3],
+            m_curves: vec![],
+            matrix: Matrix3d::IDENTITY,
+            bias: Vector3d::default(),
+        })
+    };
+    let mut profile = ColorProfile::default();
+    profile.profile_class = ProfileClass::InputDevice;
+    profile.color_space = DataColorSpace::Rgb;
+    profile.pcs = DataColorSpace::Lab;
+    profile.white_point = moxcms::WHITE_POINT_D50.to_xyzd();
+    profile.lut_a_to_b_colorimetric = Some(table(0.35));
+    profile.lut_a_to_b_perceptual = Some(table(0.45));
+    profile.lut_a_to_b_saturation = Some(table(0.55));
+    IccProfile::from_profile(None, profile).unwrap()
+}
+
+#[test]
+fn a_forward_only_rgb_profiles_device_black_maps_to_the_press_black_with_bpc() {
+    let source = raised_black_rgb();
+    let dest = IccProfile::from_bytes(None, &icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    let intent = Intent::RelativeColorimetric;
+    let black = [0.0; 3];
+    assert!(source.from_srgb(black, intent).is_none());
+    let lightness = |inks: &[f32]| lab::srgb_to_lab(dest.to_srgb(inks, intent).unwrap()).l;
+    let press_black = lightness(&dest.from_srgb(black, intent).unwrap());
+    let separate = |bpc| lightness(&source.to_cmyk_of(&dest, &black, intent, bpc).unwrap());
+    let (on, off) = (separate(true), separate(false));
+    assert!(off > press_black + 1.0 && (on - press_black).abs() < (off - press_black) * 0.5, "with {on}, without {off}, press black {press_black}");
+}
+
+#[test]
+fn tagged_raised_black_maps_to_builtin_press_black_with_intent_specific_bpc() {
+    let source = raised_black_rgb();
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let with_bpc = Cms::default();
+    let without_bpc = Cms::new(&ColorSettings { bpc: false, ..ColorSettings::default() }).unwrap();
+    let rel = Intent::RelativeColorimetric;
+    let black = [0.0; 3];
+    let separate = |cms: &Cms, intent| cms.profile_to_cmyk(&source, &black, intent).unwrap();
+    let lightness = |inks| with_bpc.cmyk_to_lab(inks).l;
+    let mut previous_off = 0.0;
+    for intent in [rel, Intent::Perceptual, Intent::Saturation] {
+        let press_black = lightness(with_bpc.srgb_to_cmyk(black, intent));
+        let compensated = separate(&with_bpc, intent);
+        let on = lightness(compensated);
+        let off = lightness(separate(&without_bpc, intent));
+        assert!((on - press_black).abs() < 0.5 && off > press_black + 1.0, "{intent:?}: with {on}, without {off}, press black {press_black}");
+        assert!(off > previous_off + 1.0, "{intent:?}: the fixture should use a higher black point for each intent");
+        assert!(with_bpc.profile_to_cmyk(&source, &black[..2], intent).is_none());
+        assert_eq!(separate(&with_bpc, intent), compensated, "{intent:?}: reuse the measured black");
+        previous_off = off;
+    }
+    assert_eq!(separate(&with_bpc, Intent::AbsoluteColorimetric), separate(&without_bpc, Intent::AbsoluteColorimetric));
+    let shadow = [0.2; 3];
+    let tagged = with_bpc.profile_to_cmyk(&srgb, &shadow, rel).unwrap();
+    let assumed = with_bpc.srgb_to_cmyk(shadow, rel);
+    let [c, m, y, k] = [0, 1, 2, 3].map(|i| (tagged[i] - assumed[i]).abs());
+    assert!(c.max(m).max(y).max(k) < 0.005, "tagged {tagged:?}, sRGB {assumed:?}");
+}
+
+#[test]
+fn missing_cmyk_saturation_readback_preserves_wide_gamut_conversion() {
+    let source_bytes = icc_bytes(FOGRA51_CMYK).unwrap();
+    let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    profile.lut_a_to_b_saturation = None;
+    let dest_bytes = icc::encode(&profile).unwrap();
+    let loaded = |bytes, bpc| Cms::new(&ColorSettings { bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(bytes).unwrap();
+    let source = loaded(&source_bytes, true);
+    let dest = loaded(&dest_bytes, true);
+    let uncompensated = loaded(&source_bytes, false);
+    let intent = Intent::Saturation;
+    let color = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let inks = [1.0, 0.0, 0.0, 0.0];
+    let direct = uncompensated.convert_into(&dest, &color, intent);
+    let [c, m, y, k] = dest.lab_to_cmyk(source.cmyk_display_lab(inks), intent);
+    assert_ne!(direct, Color::cmyk(c, m, y, k), "the fixture distinguishes the display fallback");
+    assert_eq!(source.convert_into_with_status(&dest, &color, intent), (direct, true));
+    assert_eq!(source.convert_into(&dest, &color, intent), direct);
+    assert_eq!(uncompensated.convert_into_with_status(&dest, &color, intent), (direct, false));
+    for intent in [Intent::RelativeColorimetric, Intent::AbsoluteColorimetric] {
+        assert!(!source.convert_into_with_status(&dest, &color, intent).1);
+    }
+}
+
+#[test]
+fn cmyk_conversion_keeps_the_direct_result_when_source_black_cannot_be_measured() {
+    let bytes = icc_bytes(GENERIC_CMYK).unwrap();
+    let mut forward_only = parse(&bytes);
+    forward_only.lut_b_to_a_perceptual = None;
+    forward_only.lut_b_to_a_colorimetric = None;
+    forward_only.lut_b_to_a_saturation = None;
+    let source = IccProfile::from_profile(None, forward_only).unwrap();
+    let dest = IccProfile::from_bytes(None, &bytes).unwrap();
+    let rel = Intent::RelativeColorimetric;
+    let inks = [0.0, 0.0, 0.0, 0.5];
+    assert!(source.from_srgb([0.0; 3], rel).is_none());
+    let expected = source.to_cmyk_of(&dest, &inks, rel, false).unwrap();
+    for _ in 0..2 {
+        assert_eq!(source.to_cmyk_of_with_status(&dest, &inks, rel, true), Some((expected, true)));
+    }
+    assert!(source.to_cmyk_of_with_status(&dest, &inks[..3], rel, true).is_none());
+}
+
+#[test]
+fn reloaded_generated_press_tables_map_tagged_black_without_a_second_destination_remap() {
+    let bytes = icc_bytes(GENERIC_CMYK).unwrap();
+    let with_bpc = Cms::default().with_cmyk_icc(&bytes).unwrap();
+    let without_bpc = Cms::new(&ColorSettings { bpc: false, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
+    let press = IccProfile::from_bytes(None, &bytes).unwrap();
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let raised = raised_black_rgb();
+    let black = [0.0; 3];
+    let printed = |inks: &[f32]| lab::srgb_to_lab(press.to_srgb(inks, Intent::RelativeColorimetric).unwrap());
+    for intent in [Intent::Perceptual, Intent::Saturation] {
+        let expected = printed(&without_bpc.profile_to_cmyk(&srgb, &black, intent).unwrap());
+        let raised_uncompensated = printed(&without_bpc.profile_to_cmyk(&raised, &black, intent).unwrap());
+        assert!(raised_uncompensated.l > expected.l + 1.0, "{intent:?}: raised {raised_uncompensated:?}, press black {expected:?}");
+        for source in [&srgb, &raised] {
+            let actual = printed(&with_bpc.profile_to_cmyk(source, &black, intent).unwrap());
+            assert!(delta_e2000(actual, expected) < 0.5, "{intent:?}: {actual:?}, press black {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cmyk_description_alone_does_not_disable_destination_compensation() {
+    let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    profile.lut_b_to_a_perceptual = profile.lut_b_to_a_colorimetric.clone();
+    profile.lut_b_to_a_saturation = profile.lut_b_to_a_colorimetric.clone();
+    let bytes = icc::encode(&profile).unwrap();
+    let loaded = |bpc| Cms::new(&ColorSettings { bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let (with_bpc, without_bpc) = (loaded(true), loaded(false));
+    for intent in [Intent::Perceptual, Intent::Saturation] {
+        let sample = [0.2; 3];
+        let on = with_bpc.profile_to_cmyk(&srgb, &sample, intent).unwrap();
+        let off = without_bpc.profile_to_cmyk(&srgb, &sample, intent).unwrap();
+        assert!(on.into_iter().zip(off).any(|(a, b)| (a - b).abs() > 0.005), "{intent:?}: with {on:?}, without {off:?}");
+    }
+}
+
 /// With black-point compensation, a CMYK profile's darkest ink converts into an ink as dark as a
 /// darker profile's darkest ink, and a dark grey of a darker profile converts lighter into a
 /// profile whose black is lighter; absolute colorimetric never compensates.
@@ -396,4 +589,28 @@ fn cmyk_to_cmyk_compensates_the_black_point() {
     // White is untouched.
     let white = generic.to_same_model_of(&device, &[0.0; 4], rel, true).unwrap();
     assert!(white.len() == 4 && white.iter().all(|v| *v < 0.01), "{white:?}");
+}
+
+/// A CMYK profile taken from bytes (an image's embedded profile) shows CMYK as that profile does
+/// as a loaded working space, without registering it; other profiles are refused.
+#[test]
+fn a_cmyk_profile_from_bytes_converts_as_a_loaded_one_without_registering() {
+    let bytes = icc_bytes(FOGRA52_CMYK).unwrap();
+    let working = Cms::new(&ColorSettings::default()).unwrap();
+    let own = working.with_cmyk_icc(&bytes).unwrap();
+    let registered = || USER.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.bytes().is_ok_and(|b| b[..] == bytes[..]));
+    assert!(!registered(), "nothing registered");
+    let name = register_icc(&bytes, Some("Embedded Source Test CMYK".into())).unwrap().name;
+    let loaded = Cms::new(&ColorSettings { cmyk: name, ..ColorSettings::default() }).unwrap();
+    let magenta = [0.0, 1.0, 0.0, 0.0];
+    assert_eq!(own.cmyk_to_srgb(magenta, false), loaded.cmyk_to_srgb(magenta, false));
+    assert_eq!(own.cmyk_display_lab(magenta), loaded.cmyk_display_lab(magenta));
+    // The working CMYK shows the same inks differently: the profile is in use.
+    let de = delta_e2000(lab::srgb_to_lab(own.cmyk_to_srgb(magenta, false)), lab::srgb_to_lab(working.cmyk_to_srgb(magenta, false)));
+    assert!(de > 3.0, "ΔE {de}");
+    // The settings themselves are kept.
+    assert_eq!(own.settings(), working.settings());
+    let rgb = icc::builtin_rgb_bytes(PROPHOTO_RGB).unwrap();
+    assert!(matches!(working.with_cmyk_icc(&rgb), Err(CmsError::Unsupported(_))));
+    assert!(matches!(working.with_cmyk_icc(b"not a profile"), Err(CmsError::BadProfile(_))));
 }

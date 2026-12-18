@@ -154,7 +154,9 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
 /// One pass of the open dialog, after the shell's: the rules that tie rows together, then the live preview. Never
 /// runs a command inside the dialog host's lock.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
-    let Some(mut open) = app.command_dialog.open.take() else { return };
+    let Some(mut open) = app.command_dialog.open.take() else {
+        return;
+    };
     step(app, &mut open);
     // Nothing the step runs opens a dialog; a holder set meanwhile is the newer one.
     if app.command_dialog.open.is_none() {
@@ -169,7 +171,9 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
     let Some(dialogs) = app.dialogs() else { return };
     let id = open.id;
     let seen = dialogs.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.fields().clone(), d.is_previewing())));
-    let Some((fields, previewing)) = seen else { return };
+    let Some((fields, previewing)) = seen else {
+        return;
+    };
     let params = command_params(&open.command, &open.opening, Setting::of(app));
     let mut json = form::json_of(&params, &fields);
     let mut sets: Vec<(&str, FieldValue)> = Vec::new();
@@ -362,6 +366,7 @@ fn previews(command: &str, opening: &Map<String, Value>) -> bool {
         | crate::addons::cutting::BANNER
         | crate::addons::cutting::NEST
         | crate::addons::pathtools::BOUNDING_RECTANGLE
+        | crate::addons::pathtools::CENTERLINE
         | crate::addons::pathtools::BOUNDING_CIRCLE => true,
         _ => false,
     }
@@ -403,6 +408,7 @@ fn takes(command: &str, key: &str) -> bool {
 /// The parameters of the commands this dialog edits that are distances.
 fn lengths(command: &str) -> &'static [&'static str] {
     match command {
+        crate::addons::pathtools::CENTERLINE => &["tolerance", "minimumBranchLength"],
         "graph.create" => &["width", "height"],
         "shape.flare" => &["diameter", "pathLength"],
         "perspective.grid.set" => &["cell", "distance"],
@@ -426,6 +432,8 @@ fn lengths(command: &str) -> &'static [&'static str] {
 /// command has one: the field refuses a distance typed outside it.
 pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
     match (command, key) {
+        (crate::addons::pathtools::CENTERLINE, "tolerance") => Some(0.01..=10.0),
+        (crate::addons::pathtools::CENTERLINE, "minimumBranchLength") => Some(0.0..=1_000_000.0),
         ("object.textWrap.options", "offset") => Some(vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE),
         // The bounding shapes take an offset of 0 or more, and the command refuses one that takes
         // the shape past the canvas edge.
@@ -450,6 +458,7 @@ fn number_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64
 /// names isn't it (the rest follow, by name).
 fn order(command: &str) -> &'static [&'static str] {
     match command {
+        crate::addons::pathtools::CENTERLINE => &["tolerance", "minimumBranchLength", "keepOriginal", "variableWidth"],
         crate::addons::cutting::WEED => &["margin", "box", "direction", "count", "spacing", "gap", "weight", "swatch"],
         crate::addons::cutting::BANNER => {
             &["hem", "top", "right", "bottom", "left", "grommets", "spacing", "grommetInset", "diameter", "weight", "swatch"]
