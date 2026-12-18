@@ -1437,21 +1437,46 @@ fn the_view_toggle_keeps_deselected_shape_centers_at_anchor_size() {
 
     // The canvas paints the global centers even after `select.none`; a direct `dots` query alone
     // would miss `show`'s empty-selection early return.
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() })
+    };
     app.run("select.none", json!({})).unwrap();
-    canvas_frame(&mut app, &ctx, vec![]);
-    let out = canvas_frame(&mut app, &ctx, vec![]);
+    frame(&mut app);
+    let out = frame(&mut app);
     let center = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(30.0, 30.0));
     let painted_center = crate::tests::labels::flat_painted_shapes(&out.shapes)
         .into_iter()
-        .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(center) < 1.0));
-    assert!(painted_center, "Show Object Centers paints the deselected object's center on the canvas");
-    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(false));
-    canvas_frame(&mut app, &ctx, vec![]);
-    let out = canvas_frame(&mut app, &ctx, vec![]);
-    let hidden_center = crate::tests::labels::flat_painted_shapes(&out.shapes)
+        .find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(center) < 1.0 => Some(rect.rect),
+            _ => None,
+        })
+        .expect("Show Object Centers paints the deselected object's center on the canvas");
+
+    // Zoom changes the marks' screen position while their diameter remains tied to anchor size.
+    let zoom = app.canvas_view().unwrap().zoom;
+    app.view_mut().unwrap().zoom = zoom * 2.0;
+    frame(&mut app);
+    let zoomed = frame(&mut app);
+    let zoomed_center = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(30.0, 30.0));
+    let zoomed_mark = crate::tests::labels::flat_painted_shapes(&zoomed.shapes)
         .into_iter()
-        .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(center) < 1.0));
+        .find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(zoomed_center) < 1.0 => Some(rect.rect),
+            _ => None,
+        })
+        .expect("the global center follows the zoomed canvas view");
+    assert_ne!(zoomed_center, center, "zoom changes the center's screen coordinate");
+    assert_eq!(zoomed_mark.width(), painted_center.width(), "zoom does not resize the center mark");
+    assert_eq!(zoomed_mark.height(), painted_center.height(), "zoom does not resize the center mark");
+
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(false));
+    frame(&mut app);
+    let out = frame(&mut app);
+    let hidden_center = crate::tests::labels::flat_painted_shapes(&out.shapes).into_iter().any(
+        |shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(zoomed_center) < 1.0),
+    );
     assert!(!hidden_center, "turning Show Object Centers off hides the deselected object's center");
     assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(true));
 
