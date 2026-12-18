@@ -784,7 +784,11 @@ fn retained_cost(read: &ReadDocument) -> usize {
     for pattern in &read.doc.patterns {
         nodes = nodes.saturating_add(pattern.art.iter().fold(0usize, |n, art| n.saturating_add(art.count_with_masks())));
     }
-    let resource_bytes = read.doc.images.values().fold(0usize, |n, image| n.saturating_add(image.bytes.len()));
+    let resource_bytes = read
+        .doc
+        .images
+        .values()
+        .fold(0usize, |n, image| n.saturating_add(image.bytes.len()).saturating_add(image.proxy.as_ref().map_or(0, |proxy| proxy.len())));
     let table_bytes = read
         .doc
         .symbols
@@ -1273,6 +1277,18 @@ mod tests {
         assert_eq!(parsed_limited.entries.len(), 1, "an oversized parsed entry bypasses cache");
         assert!(parsed_limited.entries.contains_key(&("small".into(), false)));
         assert_eq!(small.key, "small", "uncached reads remain valid for active readers");
+
+        let mut aggregate_limited = Cache::default();
+        let oldest = cache_entry("oldest", 1);
+        let newest = cache_entry("newest", 1);
+        let oldest_cost = retained_cost(&oldest);
+        let newest_cost = retained_cost(&newest);
+        let combined_limit = oldest_cost.max(newest_cost);
+        aggregate_limited.insert_with_limits(oldest.clone(), 10, 10, combined_limit);
+        aggregate_limited.insert_with_limits(newest.clone(), 10, 10, combined_limit);
+        assert_eq!(aggregate_limited.entries.len(), 1, "aggregate estimated cost stays bounded");
+        assert!(aggregate_limited.entries.contains_key(&("newest".into(), false)), "LRU entry is evicted first");
+        assert_eq!(oldest.key, "oldest", "aggregate-cost eviction preserves active readers");
     }
 
     fn placed(key: &str) -> PlacedDocument {
