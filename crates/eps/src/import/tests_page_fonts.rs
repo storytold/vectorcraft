@@ -135,6 +135,23 @@ fn an_empty_run_does_not_make_an_incomplete_subset_bindable() {
 }
 
 #[test]
+fn an_empty_run_does_not_make_the_pdf_part_wanted() {
+    let postscript = "PageOnlySans-Bold";
+    let (family, style, _) = crate::import::document_font(postscript, None, None);
+    let missing = CharStyle { font_family: family, font_style: style, ..Default::default() };
+    let mut doc = Document::new(100.0, 100.0);
+    let empty = type_node(&mut doc, Point::new(10.0, 40.0), "", missing, None);
+    let id = empty.id;
+    doc.insert(Some(doc.layers[0].id), usize::MAX, empty).unwrap();
+
+    assert!(!PageFonts::wanted_by(&doc, [postscript]));
+
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a text object") };
+    t.runs[0].text.push_str("Hi");
+    assert!(PageFonts::wanted_by(&doc, [postscript]));
+}
+
+#[test]
 fn a_whitespace_only_run_takes_the_page_font() {
     let postscript = "PageOnlySans-Bold";
     let page = page(postscript, "Hi ");

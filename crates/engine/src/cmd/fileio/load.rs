@@ -450,8 +450,8 @@ pub(super) fn editing_only_attachment(opened: &vectorcraft_pdf::Opened) -> Optio
 
 /// Imports use the first carried subset that covers the thread's text in a missing family and
 /// style. Native files use a covering subset when every active binding for that family and style
-/// names its key. A native frame whose text changes uses substitutes for families and styles
-/// without a measuring subset. A frame whose text stays the same keeps its other active bindings.
+/// names its key. A native frame whose text changes uses substitutes for missing families and
+/// styles without a measuring subset. A frame whose text stays the same keeps its other active bindings.
 /// A restored editing copy keeps its saved text and recomputes the frame properties that depend on
 /// the rest of the thread.
 pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, imported: bool) {

@@ -266,14 +266,16 @@ impl PageFonts {
         Self { fonts: unambiguous_fonts(faces) }
     }
 
-    /// Is importing the PDF part worth trying? Any unavailable family and style named by
-    /// `carried` ([`vectorcraft_pdf::PageWidths::embedded`]) counts when `doc` sets type in it
-    /// without a file font. [`Self::of`] checks for collisions among the fonts import keeps.
+    /// Is importing the PDF part worth trying? An unavailable family and style named by
+    /// `carried` ([`vectorcraft_pdf::PageWidths::embedded`]) counts when a run in `doc` uses it
+    /// without a file font and contains nonempty text, including whitespace. Inline graphics
+    /// do not count. [`Self::of`] checks for collisions among the fonts import keeps.
     pub fn wanted_by<'a>(doc: &Document, carried: impl IntoIterator<Item = &'a str>) -> bool {
         fn visit(n: &Node, fonts: &HashSet<FontStyle>) -> bool {
             matches!(&n.kind, NodeKind::Text(t) if t.file_fonts.is_none()
-                && t.runs.iter().any(|r| fonts.contains(&(r.style.font_family.clone(), r.style.font_style.clone()))))
-                || n.extras().mask.as_ref().is_some_and(|mask| visit(&mask.art, fonts))
+            && t.runs.iter().any(|r| {
+                !r.text.is_empty() && r.inline.is_none() && fonts.contains(&(r.style.font_family.clone(), r.style.font_style.clone()))
+            })) || n.extras().mask.as_ref().is_some_and(|mask| visit(&mask.art, fonts))
                 || n.children().is_some_and(|c| c.iter().any(|c| visit(c, fonts)))
         }
         let db = FontDb::global();
