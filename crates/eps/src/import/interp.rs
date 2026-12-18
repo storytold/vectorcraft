@@ -631,12 +631,30 @@ impl<'a> Interp<'a> {
         if self.charged_name_ptrs.contains(&ptr) {
             return Ok(());
         }
-        // Charge the retained Rc plus a conservative allowance for both tracking containers.
-        // Lookup remains expected O(1), even when hostile input scans many distinct names.
-        let tracking = 4 * std::mem::size_of::<usize>();
-        self.alloc(name.len().saturating_add(2 * std::mem::size_of::<usize>()).saturating_add(tracking))?;
+        // Preflight capacity growth before either tracking container reserves memory. The vector
+        // grows geometrically; the set grows by hash-table buckets. Charge the realized capacity
+        // deltas below, rather than a per-name allowance that can undercount a growth step.
+        let next_len = self.charged_names.len().saturating_add(1);
+        let old_set_bytes = name_tracker_set_bytes(self.charged_name_ptrs.capacity());
+        let old_vec_capacity = self.charged_names.capacity();
+        let set_capacity_bound = if next_len > self.charged_name_ptrs.capacity() {
+            name_tracker_raw_buckets(self.charged_name_ptrs.capacity()).saturating_mul(2).max(name_tracker_raw_buckets(next_len))
+        } else {
+            name_tracker_raw_buckets(self.charged_name_ptrs.capacity())
+        };
+        let vec_capacity_bound = if next_len > old_vec_capacity { old_vec_capacity.saturating_mul(2).max(next_len).max(4) } else { old_vec_capacity };
+        let growth_bound = name_tracker_set_bytes_from_buckets(set_capacity_bound)
+            .saturating_sub(old_set_bytes)
+            .saturating_add(vec_capacity_bound.saturating_sub(old_vec_capacity).saturating_mul(std::mem::size_of::<Rc<str>>()));
+        let name_bytes = name.len().saturating_add(2 * std::mem::size_of::<usize>());
+        if self.allocated.saturating_add(name_bytes).saturating_add(growth_bound) > MAX_MEMORY {
+            return Err(PsError::Limit("the program uses too much memory"));
+        }
         self.charged_name_ptrs.try_reserve(1).map_err(|_| PsError::Limit("the program uses too much memory"))?;
         self.charged_names.try_reserve(1).map_err(|_| PsError::Limit("the program uses too much memory"))?;
+        let set_growth = name_tracker_set_bytes(self.charged_name_ptrs.capacity()).saturating_sub(old_set_bytes);
+        let vec_growth = self.charged_names.capacity().saturating_sub(old_vec_capacity).saturating_mul(std::mem::size_of::<Rc<str>>());
+        self.alloc(name_bytes.saturating_add(set_growth).saturating_add(vec_growth))?;
         self.charged_name_ptrs.insert(ptr);
         self.charged_names.push(name.clone());
         Ok(())
@@ -1596,14 +1614,10 @@ impl<'a> Interp<'a> {
 
     /// Account a freshly built map and its shared mutable handle.
     pub(crate) fn account_new_dict(&mut self, d: &Dict) -> Res {
-        let mut bytes = dict_handle_bytes().saturating_add(dict_raw_buckets(d.capacity()).saturating_mul(dict_bucket_bytes()));
-        let mut charged_names = HashSet::new();
+        let bytes = dict_handle_bytes().saturating_add(dict_raw_buckets(d.capacity()).saturating_mul(dict_bucket_bytes()));
         for key in d.keys() {
             if let Key::Name(name) = key {
-                let ptr = Rc::as_ptr(name) as *const () as usize;
-                if charged_names.insert(ptr) {
-                    bytes = bytes.saturating_add(name.len()).saturating_add(2 * std::mem::size_of::<usize>());
-                }
+                self.charge_name(name)?;
             }
         }
         self.alloc(bytes)
@@ -1632,7 +1646,11 @@ impl<'a> Interp<'a> {
         }
         self.alloc(dict_handle_bytes())?;
         let d = new_dict();
-        self.insert(&self.resources.clone(), k, Some(Obj::Dict(d.clone())))?;
+        let resources = self.resources.clone();
+        self.reserve_dict_entry(&mut resources.borrow_mut(), &k)?;
+        // Resource categories outlive a `restore`: resources defined while a category is first
+        // used remain in that category's dictionary after the save is unwound.
+        resources.borrow_mut().insert(k, Obj::Dict(d.clone()));
         Ok(d)
     }
 
@@ -1725,6 +1743,19 @@ fn dict_bucket_bytes() -> usize {
 /// HashMap reports usable entries, which can be fewer than the allocated raw buckets.
 fn dict_raw_buckets(capacity: usize) -> usize {
     capacity.saturating_mul(8).saturating_add(6) / 7
+}
+
+/// Approximate the raw buckets and control bytes allocated by the name-tracking set.
+fn name_tracker_raw_buckets(capacity: usize) -> usize {
+    if capacity == 0 { 0 } else { dict_raw_buckets(capacity).max(4) }
+}
+
+fn name_tracker_set_bytes_from_buckets(buckets: usize) -> usize {
+    if buckets == 0 { 0 } else { buckets.saturating_mul(std::mem::size_of::<usize>() + 1).saturating_add(1) }
+}
+
+fn name_tracker_set_bytes(capacity: usize) -> usize {
+    name_tracker_set_bytes_from_buckets(name_tracker_raw_buckets(capacity))
 }
 
 /// An array or string index.
@@ -1933,8 +1964,60 @@ mod dictionary_accounting_tests {
         let mut literal = Dict::new();
         let key = Key::Name(Rc::from("temporary-string-key"));
         let before = interp.allocated;
+        let set_capacity_before = interp.charged_name_ptrs.capacity();
+        let names_capacity_before = interp.charged_names.capacity();
+        let dict_capacity_before = literal.capacity();
         interp.reserve_dict_entry(&mut literal, &key).unwrap();
-        assert!(interp.allocated >= before + "temporary-string-key".len() + 6 * std::mem::size_of::<usize>());
+        let expected = "temporary-string-key".len()
+            + 2 * std::mem::size_of::<usize>()
+            + name_tracker_set_bytes(interp.charged_name_ptrs.capacity()).saturating_sub(name_tracker_set_bytes(set_capacity_before))
+            + interp.charged_names.capacity().saturating_sub(names_capacity_before).saturating_mul(std::mem::size_of::<Rc<str>>())
+            + dict_raw_buckets(literal.capacity()).saturating_sub(dict_raw_buckets(dict_capacity_before)).saturating_mul(dict_bucket_bytes());
+        assert_eq!(interp.allocated - before, expected);
+    }
+
+    #[test]
+    fn name_tracking_capacity_growth_is_charged_at_growth_boundaries() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let mut grew_set = false;
+        let mut grew_vec = false;
+
+        for index in 0..7_169 {
+            let name: Rc<str> = Rc::from(format!("tracked-name-{index}"));
+            let before = interp.allocated;
+            let old_set_capacity = interp.charged_name_ptrs.capacity();
+            let old_vec_capacity = interp.charged_names.capacity();
+            interp.charge_name(&name).unwrap();
+            let expected = name.len()
+                + 2 * std::mem::size_of::<usize>()
+                + name_tracker_set_bytes(interp.charged_name_ptrs.capacity()).saturating_sub(name_tracker_set_bytes(old_set_capacity))
+                + interp.charged_names.capacity().saturating_sub(old_vec_capacity).saturating_mul(std::mem::size_of::<Rc<str>>());
+            assert_eq!(interp.allocated - before, expected);
+            grew_set |= interp.charged_name_ptrs.capacity() > old_set_capacity;
+            grew_vec |= interp.charged_names.capacity() > old_vec_capacity;
+        }
+
+        assert!(grew_set);
+        assert!(grew_vec);
+    }
+
+    #[test]
+    fn fresh_dictionary_names_are_registered_for_shared_copies() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let key = Key::Name(Rc::from("PageSize"));
+        let source = new_dict();
+        source.borrow_mut().insert(key.clone(), Obj::Int(1));
+        interp.account_new_dict(&source.borrow()).unwrap();
+        let after_source = interp.allocated;
+
+        let mut copy = Dict::new();
+        interp.reserve_dict_entry(&mut copy, &key).unwrap();
+
+        assert_eq!(interp.allocated - after_source, dict_raw_buckets(copy.capacity()) * dict_bucket_bytes());
     }
 
     #[test]
@@ -1981,7 +2064,7 @@ mod dictionary_accounting_tests {
     }
 
     #[test]
-    fn scanned_name_retained_outside_dictionary_stays_charged() {
+    fn scanned_name_and_tracking_capacity_stay_charged() {
         let doc = vectorcraft_doc::Document::new(10.0, 10.0);
         let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
         let mut interp = Interp::new(b"", GState::default(), out);
@@ -1989,34 +2072,21 @@ mod dictionary_accounting_tests {
         let name = interp.scanned(Obj::Name(Rc::from("retained-name")), false).unwrap();
 
         assert!(matches!(name, Obj::Name(_)));
-        assert_eq!(interp.allocated - before, "retained-name".len() + 6 * std::mem::size_of::<usize>());
+        let expected = "retained-name".len()
+            + 2 * std::mem::size_of::<usize>()
+            + name_tracker_set_bytes(interp.charged_name_ptrs.capacity())
+            + interp.charged_names.capacity() * std::mem::size_of::<Rc<str>>();
+        assert_eq!(interp.allocated - before, expected);
     }
 
     #[test]
-    fn resource_category_creation_and_entries_are_journaled_under_save() {
+    fn resource_defined_in_new_category_survives_restore() {
         let doc = vectorcraft_doc::Document::new(10.0, 10.0);
         let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
-        let mut interp = Interp::new(b"", GState::default(), out);
-        interp.saves.push(SaveMark { gstates: 0, journal: 0 });
-        let category = Obj::name("SavedResourceCategory");
-        let dict = interp.category(&category).unwrap();
-        let category_key = category.key().unwrap();
-        let entry_key = Key::name("resource");
+        let source = b"save /r 123 /Form defineresource pop restore /r /Form findresource";
+        let mut interp = Interp::new(source, GState::default(), out);
+        interp.run().unwrap();
 
-        interp.insert(&dict, entry_key.clone(), Some(Obj::Int(1))).unwrap();
-        assert_eq!(interp.journal.len(), 2);
-        assert!(interp.resources.borrow().contains_key(&category_key));
-
-        // Exercise the same reverse journal path as restore and ensure both the category mapping
-        // and its content return to their pre-save state.
-        for (d, k, old) in interp.journal.drain(..).rev() {
-            let mut d = d.borrow_mut();
-            match old {
-                Some(v) => d.insert(k, v),
-                None => d.remove(&k),
-            };
-        }
-        assert!(!interp.resources.borrow().contains_key(&category_key));
-        assert!(!dict.borrow().contains_key(&entry_key));
+        assert!(matches!(interp.stack.last(), Some(Obj::Int(123))));
     }
 }
