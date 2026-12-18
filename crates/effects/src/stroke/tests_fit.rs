@@ -280,3 +280,35 @@ fn a_pattern_of_many_dots_over_many_subpaths_draws_solid_once_the_dashes_pass_th
     let d = Dash { pattern, offset: 0.0, align_corners: false };
     assert!(dash(&b, &d).is_none());
 }
+
+#[test]
+fn a_pattern_of_many_dots_on_one_subpath_stops_walking_once_the_dashes_pass_the_limit() {
+    // Far more dots than MAX_DASHES within the first point of a one-point line: the estimates pass
+    // (the long gap makes the pattern's period huge), and the walk must stop at the limit rather
+    // than walk every dot first.
+    let reps = 300_000;
+    let mut pattern: Vec<f64> = (0..reps).flat_map(|_| [0.0, 0.000002]).collect();
+    pattern.extend([0.0, 1e9]);
+    let d = Dash { pattern, offset: 0.0, align_corners: false };
+    dash::ENTRIES_WALKED.with(|n| n.set(0));
+    assert!(dash(&line(1.0), &d).is_none());
+    let walked = dash::ENTRIES_WALKED.with(|n| n.get());
+    assert!(walked < reps * 3 / 2, "stopped early: walked {walked} of the {} entries crossed", 2 * reps);
+}
+
+#[test]
+fn a_closed_subpath_ending_at_the_limit_on_dashes_draws_dashed() {
+    // One dot on each open subpath, then three on the closed one, whose last (its start dot reached
+    // again) is dropped: exactly MAX_DASHES in all.
+    let mut b = BezPath::new();
+    for i in 0..199_998 {
+        b.move_to((i as f64 * 2.0, 10.0));
+        b.line_to((i as f64 * 2.0 + 1.0, 10.0));
+    }
+    b.move_to((0.0, 0.0));
+    b.line_to((10.0, 0.0));
+    b.close_path();
+    let d = Dash { pattern: vec![0.0, 10.0], offset: 0.0, align_corners: false };
+    let out = dash(&b, &d).expect("drawn dashed, not solid");
+    assert_eq!(out.dots.len(), 200_000);
+}

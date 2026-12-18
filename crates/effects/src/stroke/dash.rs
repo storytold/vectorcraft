@@ -26,6 +26,12 @@ const MIN_RUN: f64 = 1e-6;
 /// Arc-length tolerance of the generator.
 const EPS: f64 = 1e-9;
 
+#[cfg(test)]
+thread_local! {
+    /// How many pattern entries [`dash_kept`] has walked on this thread, for the tests.
+    pub(crate) static ENTRIES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A zero-length dash: where it sits and the path's direction there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dot {
@@ -284,10 +290,13 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
             }
             let Some(rest) = budget.checked_sub(1) else { return false };
             *budget = rest;
+            #[cfg(test)]
+            ENTRIES_WALKED.with(|n| n.set(n.get() + 1));
             cuts += 1;
             // The output limit is met as it grows, not after the subpath: its entries can be millions.
-            // (A closed subpath gives back one dot or dash at most, so this is no tighter than the check after it.)
-            if out.spans.len() + out.dots.len() + dashes.len() > MAX_DASHES as usize {
+            // A closed subpath gives back one dot or dash at most after the walk (its start dot reached
+            // again, or its first and last dash joined), so it may hold one more here than the check after it allows.
+            if out.spans.len() + out.dots.len() + dashes.len() > MAX_DASHES as usize + usize::from(plan.closed) {
                 return false;
             }
             s = end;
