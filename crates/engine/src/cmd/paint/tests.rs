@@ -29,7 +29,7 @@ fn gathered() -> u64 {
     GATHERED.get()
 }
 
-/// `proxy_mixed_with` as it was when it found the selected objects by walking the whole document.
+/// Compare the proxy paints by finding the selected objects in a walk of the whole document.
 fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
     if st.selection.is_empty() {
         return (false, false);
@@ -38,30 +38,43 @@ fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -
         return (false, false);
     }
     let ids: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
-    let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
+    let mut selected = vec![];
     let covered = live_paint_covered(&st.doc, &st.selection.objects);
     st.doc.walk(|n| {
         if ids.contains(&n.id) {
             selected.push(n);
-            if !covered.contains(&n.id) {
-                painted(n, true, false, &mut fills);
-                painted(n, true, true, &mut strokes);
-            }
         }
     });
-    let first = st.selection.objects.first().and_then(|id| st.doc.node(*id));
+    let owner = |n| super::super::appearance::selected_appearance_owner(st, n);
+    let mut subjects = item.into_iter().flat_map(|_| st.appearance_selection());
+    let first = subjects.next();
+    let owners: HashSet<_> = first.into_iter().chain(subjects).map(|n| n.id).collect();
     let differ = |stroke: bool| {
-        let item = first.and_then(|f| f.appearance.item_of_kind(item, !stroke));
-        let set = if item.is_some() {
-            &selected
-        } else if stroke {
-            &strokes
-        } else {
-            &fills
-        };
-        let mut paints = set.iter().flat_map(|n| match picked_paints(n, if stroke || item.is_some() { &[] } else { points }) {
-            c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-            c => c,
+        let active = first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
+        let subjects = if active.is_some() && st.selection.target.is_some() { first.as_slice() } else { &selected };
+        let mut seen = HashSet::new();
+        let mut paints = subjects.iter().flat_map(|&n| {
+            if let Some((first, index)) = active {
+                let subject = owner(n);
+                if !owners.contains(&subject.id) || !seen.insert(std::ptr::from_ref(subject)) {
+                    return vec![];
+                }
+                if subject.appearance.items.iter().any(|row| row.is_fill() != stroke) {
+                    let row = super::aligned_row(first, &subject.appearance, index);
+                    return vec![proxy_paint(subject, stroke, Some(row))];
+                }
+            } else if covered.contains(&n.id) {
+                return vec![];
+            }
+            let mut contents = vec![];
+            painted(super::appearance_owner(&st.doc, n), true, stroke, &mut contents);
+            contents
+                .into_iter()
+                .flat_map(|child| match picked_paints(child, if stroke { &[] } else { points }) {
+                    c if c.is_empty() => vec![proxy_paint(child, stroke, None)],
+                    c => c,
+                })
+                .collect()
         });
         let Some(p0) = paints.next() else { return false };
         paints.any(|p| !same_in_proxy(&p0, &p))
@@ -165,6 +178,14 @@ fn the_question_marks_match_a_walk_of_the_document() {
         s.execute("select.all", &json!({})).unwrap();
         agree(s.active().unwrap(), &points, &format!("{what}: Select All"));
     };
+    // The child and group have different Fill colors at the same index. The group's active row
+    // belongs to the only effective Appearance target when both are selected.
+    s.execute("appearance.addFill", &json!({"id": g.0})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": g.0, "index": 0, "color": "#0000ff"})).unwrap();
+    let st = s.active_mut().unwrap();
+    st.selection.objects = vec![e, g];
+    assert!(!st.proxy_mixed_with(Some(0), &[]).0, "the covered child's color does not make the group's active Fill mixed");
+
     check(&mut s, "unique ids");
 
     // A second node with a's id and another fill, at the end of the tree.
@@ -179,6 +200,7 @@ fn the_question_marks_match_a_walk_of_the_document() {
     let st = s.active_mut().unwrap();
     st.selection.objects = vec![a];
     assert_eq!(st.proxy_mixed_with(None, &[]), (true, false), "the two places of a's id differ in fill");
+    assert_eq!(st.proxy_mixed_with(Some(0), &[]), (true, false), "the two places of a's id differ on the active Fill");
 }
 
 /// A document of `layers` layers, each with `groups` groups of `per_group` rectangles; every other
@@ -337,7 +359,7 @@ fn an_active_row_matches_only_the_targets_read() {
     assert!((s.proxy_opacity(false).unwrap() - 0.4).abs() < 1e-6, "the first object's fill opacity");
     assert!(stacks_matched() - before <= 1, "proxy_opacity matched {} stacks for {} targets", stacks_matched() - before, ids.len());
 
-    let row = ItemTarget::Item { index: fill, explicit: false, aligned: true };
+    let row = ItemTarget::active(fill);
     let before = stacks_matched();
     assert_eq!(first_edited(&s, row, None, &ids), Some((ids[0], row)));
     assert!(stacks_matched() - before <= 1, "first_edited matched {} stacks for {} targets", stacks_matched() - before, ids.len());

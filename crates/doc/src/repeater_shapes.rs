@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
 use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_guide};
+use crate::repeater_radial::GuideWork;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,14 +49,14 @@ impl RepeaterShapes {
         self.ring_spacing = self.ring_spacing.signum() * (self.ring_spacing.abs() * amount).clamp(0.001, 1e6);
     }
 
-    pub(crate) fn visit(
+    pub(crate) fn visit<W: GuideWork>(
         &self,
         boundary: &BezPath,
         bounds: Rect,
         spacing: PathSpacing,
         shift: f64,
-        work: &mut usize,
-        mut place: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
+        work: &mut W,
+        mut place: impl FnMut(PathPlacement, &mut W) -> Option<bool>,
     ) -> Option<()> {
         let limit = bounds.width().min(bounds.height()) / 2.0;
         let extent = if self.radius > 0.0 {

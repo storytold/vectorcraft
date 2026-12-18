@@ -39,19 +39,30 @@ impl RepeaterScatter {
             && coprime(self.base_x, self.base_y)
     }
 
-    pub(super) fn placements(&self, geometry: RepeaterGeometry, bounds: Rect, footprint: f64) -> Vec<PathPlacement> {
+    /// Proposes placements in `bounds` and passes each to `keep`, which places it with
+    /// `Some(true)`, rejects it with `Some(false)` or stops the layout with `None`. A candidate
+    /// that the minimum separation rejects reaches `keep` as `None`, so its attempt can be
+    /// charged. Only placed candidates count toward the scatter count. Returns `None` when `keep`
+    /// stopped the layout.
+    pub(super) fn visit(
+        &self,
+        geometry: RepeaterGeometry,
+        bounds: Rect,
+        footprint: f64,
+        mut keep: impl FnMut(Option<PathPlacement>) -> Option<bool>,
+    ) -> Option<()> {
         let sequence = match geometry {
             RepeaterGeometry::Random => ScatterSequence::Random,
             RepeaterGeometry::Dispersed => ScatterSequence::Dispersed,
             RepeaterGeometry::Halton => ScatterSequence::Halton { base_x: self.base_x, base_y: self.base_y },
             RepeaterGeometry::Hammersley => ScatterSequence::Hammersley,
             RepeaterGeometry::Scattered => ScatterSequence::Scattered,
-            _ => return vec![],
+            _ => return Some(()),
         };
         let minimum_separation =
             if sequence == ScatterSequence::Scattered { self.minimum_separation.max(footprint) } else { self.minimum_separation };
         let spec = ScatterSpec { sequence, seed: u64::from(self.seed), count: self.count as usize, minimum_separation };
-        scatter_positions(bounds, spec).into_iter().map(|at| PathPlacement { at, angle: 0.0 }).collect()
+        scatter_positions(bounds, spec, |at| keep(at.map(|at| PathPlacement { at, angle: 0.0 }))).map(|_| ())
     }
 }
 

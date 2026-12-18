@@ -238,6 +238,34 @@ fn add_over_clip(d: &mut Document, width: f64) -> Node {
 }
 
 #[test]
+fn a_flat_layer_uses_painted_pathfinder_bounds_after_becoming_mixed() {
+    let mut doc = Document::new(420.0, 100.0);
+    let layer = doc.layers[0].id;
+    let paths: Vec<_> = (0..2_050)
+        .map(|i| {
+            let x = if i == 0 { 10.0 } else { 310.0 + f64::from(i % 16) * 4.0 };
+            let path = rect(Rect::new(x, 20.0, x + 5.0, 25.0));
+            let appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node::path(doc.alloc_id(), path, appearance))
+        })
+        .collect();
+    doc.children_mut(Some(layer)).unwrap().extend(paths);
+    let options = RenderOptions::default();
+    let mut renderer = Renderer::new();
+    renderer.render(&doc, 40, 100, Affine::IDENTITY, &options);
+    assert!(renderer.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_some()));
+
+    let result = add_over_clip(&mut doc, 100.0);
+    doc.insert(Some(layer), 0, result).unwrap();
+    let pan = Affine::translate((-60.0, 0.0));
+    let updated = renderer.render(&doc, 40, 100, pan, &options);
+    let fresh = Renderer::new().render(&doc, 40, 100, pan, &options);
+    assert_eq!(updated.pixel(20, 50), BLACK, "only the result beyond the clip is in view");
+    assert!(updated.pixels == fresh.pixels);
+    assert!(renderer.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_none()));
+}
+
+#[test]
 fn rasterize_and_export_bounds_take_in_a_pathfinder_result_past_a_clip() {
     let reaches = |b: Option<Rect>| b.is_some_and(|b| b.x1 >= 100.0);
     let mut d = Document::new(100.0, 100.0);
@@ -2220,10 +2248,268 @@ fn a_narrow_outline_view_draws_an_unpainted_pathfinder_result_past_a_layers_clip
     assert!(!reaches(Renderer::new().art_bounds_on(&d, Rect::new(0.0, 0.0, 600.0, 100.0))), "artboard bounds leave out the unpainted result");
 
     // The view crosses the far rectangle's left edge and excludes the clip and painted result.
+    // Outline view draws the layer's members without its Pathfinder effect.
     let opts = RenderOptions { outline: true, background: None, ..Default::default() };
     let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
-    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the unpainted result's outline draws at x 500");
+    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the far rectangle's outline draws at x 500");
     assert_eq!(r.pixel(3, 10), CLEAR, "the outline leaves the surrounding view transparent");
+}
+
+/// Outline view draws the members of a clipping layer whole, past its clip, so a view that holds
+/// only a member's part past the clip draws it.
+#[test]
+fn a_narrow_outline_view_draws_a_clipping_layers_member_past_the_clip() {
+    let mut d = clipping_layer_with("pathfinder.divide");
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.clear();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
+    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the far rectangle's outline draws at x 500");
+    assert_eq!(r.pixel(3, 10), CLEAR, "the outline leaves the surrounding view transparent");
+}
+
+/// The clipping layer above, with its Pathfinder effect, as a sublayer whose Preview is off in a
+/// group with a Drop Shadow effect, in a layer drawn in Preview: the group's cull bounds take in
+/// the sublayer's members past the clip, which it draws in outline without the effect.
+#[test]
+fn a_group_with_a_drop_shadow_measures_an_outlined_clipping_sublayers_members_past_the_clip() {
+    let mut d = clipping_layer_with("pathfinder.divide");
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    let mut sub = layer.clone();
+    layer.appearance.effects.clear();
+    if let NodeKind::Layer { children, clip, .. } = &mut layer.kind {
+        children.clear();
+        *clip = false;
+    }
+    if let NodeKind::Layer { preview, .. } = &mut sub.kind {
+        *preview = false;
+    }
+    sub.id = d.alloc_id();
+    let shadow = serde_json::json!({"x": 0, "y": 0, "blur": 0, "opacity": 0});
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(sub)]);
+    g.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, g).unwrap();
+    let opts = RenderOptions { background: None, ..Default::default() };
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
+    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the far rectangle's outline draws at x 500");
+    assert_eq!(r.pixel(3, 10), CLEAR, "the outline leaves the surrounding view transparent");
+}
+
+/// A template sublayer in a clipping layer drawn in Outline view is drawn in Preview, with its
+/// effects: a rectangle at x 0 to 100 that a Transform effect moves 500 points right is drawn at
+/// x 500, in a view that holds only that part of the document.
+#[test]
+fn an_outlined_clipping_layer_measures_a_template_sublayer_with_its_effects() {
+    let mut d = Document::new(600.0, 100.0);
+    let l = d.layers[0].id;
+    let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    d.insert(Some(l), 0, clip).unwrap();
+    let mut r = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    r.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 500}), visible: true });
+    let mut sub = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut sub.kind {
+        children.push(Arc::new(r));
+        *template = true;
+    }
+    d.insert(Some(l), 1, sub).unwrap();
+    if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
+        *clip = true;
+    }
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
+    assert!(r.pixel(15, 10)[3] > 0, "the moved rectangle draws at x 505");
+}
+
+/// In Outline view, an instance of a symbol whose art a Transform effect moves 500 points right is
+/// drawn where it is, and another instance of it in a template layer is drawn in Preview, moved:
+/// measuring the first does not leave the second measured without the effect.
+#[test]
+fn an_outline_view_draws_a_symbols_moved_art_in_a_template_layer_after_an_outlined_instance() {
+    let mut d = Document::new(600.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 500}), visible: true });
+    let group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(group) });
+    let instance = |d: &mut Document| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    let outlined = instance(&mut d);
+    d.insert(Some(l), 0, outlined).unwrap();
+    let mut sub = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    let kept = instance(&mut d);
+    if let NodeKind::Layer { children, template, .. } = &mut sub.kind {
+        children.push(Arc::new(kept));
+        *template = true;
+    }
+    d.insert(Some(l), 1, sub).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let mut r = Renderer::new();
+    // A frame of the whole document measures the outlined instance first.
+    r.render(&d, 600, 100, Affine::IDENTITY, &opts);
+    let view = r.render(&d, 20, 20, Affine::translate((-510.0, -40.0)), &opts);
+    assert!(view.pixel(15, 10)[3] > 0, "the template's instance draws its moved art at x 525");
+}
+
+/// In Outline view, a template layer in a symbol's art is drawn in Preview, with its effects: an
+/// instance whose template layer holds a rectangle that a Transform effect moves 500 points right
+/// draws it in a view that holds only where it is moved to.
+#[test]
+fn an_outline_view_draws_the_moved_art_of_a_template_layer_in_a_symbols_art() {
+    let mut d = Document::new(600.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 500}), visible: true });
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        children.push(Arc::new(art));
+        *template = true;
+    }
+    let group = Node::group(d.alloc_id(), vec![Arc::new(template)]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Kept".into(), art: Arc::new(group) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Kept".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let view = Renderer::new().render(&d, 20, 20, Affine::translate((-510.0, -40.0)), &opts);
+    assert!(view.pixel(15, 10)[3] > 0, "the moved rectangle draws at x 525");
+}
+
+/// The same when a Transform effect on the group that holds the template layer moves the art 500
+/// points left: Outline view draws the group without its effect, so the rectangle still draws at x
+/// 500, although in Preview the two effects leave it at x 0.
+#[test]
+fn an_outline_view_draws_a_template_layers_moved_art_in_a_symbol_whose_group_moves_it_back() {
+    let mut d = Document::new(600.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 500}), visible: true });
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        children.push(Arc::new(art));
+        *template = true;
+    }
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(template)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": -500}),
+        visible: true,
+    });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Kept".into(), art: Arc::new(group) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Kept".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let view = Renderer::new().render(&d, 20, 20, Affine::translate((-510.0, -40.0)), &opts);
+    assert!(view.pixel(15, 10)[3] > 0, "the moved rectangle draws at x 525");
+}
+
+/// The same in an instance scaled to 10%, whose art also holds a rectangle at x 500 to 550 outside
+/// the template layer: the instance places the template's rectangle at x 0 to 5 before its effect
+/// moves it 500 points right, past the instance's visual bounds, which end at x 55.
+#[test]
+fn an_outline_view_draws_a_template_layers_moved_art_in_a_scaled_symbol_instance() {
+    let mut d = Document::new(600.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 500}), visible: true });
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        children.push(Arc::new(art));
+        *template = true;
+    }
+    let fixed = Node::path(d.alloc_id(), rect(Rect::new(500.0, 0.0, 550.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(template), Arc::new(fixed)]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Kept".into(), art: Arc::new(group) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Kept".into(), xf: Affine::scale(0.1) });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let view = Renderer::new().render(&d, 20, 20, Affine::translate((-495.0, -5.0)), &opts);
+    assert!((5..=10).any(|x| view.pixel(x, 2)[3] > 0), "the moved rectangle draws at x 500 to 505");
+}
+
+/// Outline view draws the members of a clip group in a symbol's art whole, past the clip that the
+/// instance's visual bounds stop at, so a view that holds only a member past the clip draws it.
+#[test]
+fn a_narrow_outline_view_draws_a_symbol_clip_groups_member_past_the_clip() {
+    let mut d = Document::new(600.0, 100.0);
+    let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let far = Node::path(d.alloc_id(), rect(Rect::new(500.0, 0.0, 600.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(far)], clip: true });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
+    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the far rectangle's outline draws at x 500");
+}
+
+/// The same for a clipping layer with a Pathfinder effect in a symbol's art: Outline view draws
+/// its members without the effect, whole, past the clip.
+#[test]
+fn a_narrow_outline_view_draws_a_symbol_clipping_layers_member_past_the_clip() {
+    let mut d = clipping_layer_with("pathfinder.divide");
+    let art = Node::group(d.alloc_id(), vec![d.layers[0].clone()]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(art) });
+    let mut host = Node::layer(d.alloc_id(), "Host", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, .. } = &mut host.kind {
+        children.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY })));
+    }
+    d.layers = vec![Arc::new(host)];
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
+    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the far rectangle's outline draws at x 500");
+}
+
+/// The same when the template layer is in the art of a symbol whose instance is in the art of the
+/// symbol the outlined instance shows.
+#[test]
+fn an_outline_view_draws_the_moved_art_of_a_template_layer_in_a_nested_symbols_art() {
+    let mut d = Document::new(600.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 500}), visible: true });
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        children.push(Arc::new(art));
+        *template = true;
+    }
+    let group = Node::group(d.alloc_id(), vec![Arc::new(template)]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Kept".into(), art: Arc::new(group) });
+    let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Kept".into(), xf: Affine::IDENTITY });
+    let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let view = Renderer::new().render(&d, 20, 20, Affine::translate((-510.0, -40.0)), &opts);
+    assert!(view.pixel(15, 10)[3] > 0, "the moved rectangle draws at x 525");
+}
+
+/// In Outline view the art of a symbol with effects is checked for template layers once, however
+/// many of its instances a layer's bounds measure.
+#[test]
+fn outline_bounds_check_a_symbols_art_for_template_layers_once() {
+    let runs = |instances: usize| {
+        let mut d = Document::new(600.0, 100.0);
+        let mut art =
+            Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 500}),
+            visible: true,
+        });
+        let group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(group) });
+        let l = d.layers[0].id;
+        for k in 0..instances {
+            let xf = Affine::translate((k as f64 * 60.0, 0.0));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf });
+            d.insert(Some(l), 0, instance).unwrap();
+        }
+        let symbols = d.symbol_boxes();
+        let _outline = crate::placed_document::LayerMode { options: false, outline: true, images: false }.enter();
+        assert!(crate::fx::cull_bounds(&symbols, &d.layers[0]).is_some(), "the layer is measured");
+        symbols.art_measured()
+    };
+    assert_eq!(runs(5), runs(1), "measures run on the symbol's art for 5 instances and for 1");
 }
 
 #[test]

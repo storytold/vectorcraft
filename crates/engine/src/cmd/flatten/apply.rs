@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 
-use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles};
+use super::analysis::{
+    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles,
+};
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
-    outline_strokes, planes_cmyk, po, separate, shape_node, shapes, unique_key,
+    planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
 
 // ---------- plan ----------
@@ -22,6 +24,7 @@ pub(super) struct Plan {
     pub(super) transparent: Vec<NodeId>,
     /// The swatches of placed documents' files that the document has none of the name of.
     swatches: Vec<Swatch>,
+    output_regions: Option<Vec<Rect>>,
 }
 
 /// One group of overlapping objects with transparency and what replaces it.
@@ -107,8 +110,9 @@ struct Raster {
 }
 
 /// The flattening of `roots` with `o`; `render` renders the images (the preview only needs where
-/// they go). Fails on cancellation or when an image can't be encoded.
-pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool) -> Result<Plan> {
+/// they go). Fails on cancellation, when a stroke in a group it flattens cannot be outlined and
+/// the object reaches an output region (or `regions` is `None`), or when an image can't be encoded.
+pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool, regions: Option<&[Rect]>) -> Result<Plan> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
     // Geometry effects first: what is left on the art are raster effects.
@@ -121,7 +125,14 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
     resources.swatch_groups = src.swatch_groups.clone();
     let mut sc = Scratch::new(resources, o.clone());
     sc.alias_swatches = true;
-    let plain: Vec<Node> = art.iter().map(|n| sc.plain(n)).collect();
+    let (plain, mut outline_errors): (Vec<_>, Vec<_>) = art
+        .iter()
+        .zip(roots)
+        .map(|(n, &id)| {
+            let plain = sc.plain_root(n, src, id, regions.map(|rs| OutlineOutput::new(rs, src, id)));
+            (plain, sc.outline_error.take())
+        })
+        .unzip();
     sc.prepare_patterns();
     sc.refresh_image_alpha();
     let o = &sc.o;
@@ -138,6 +149,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         work: vec![],
         transparent: roots.iter().zip(&see_through).filter(|(_, t)| **t).map(|(id, _)| *id).collect(),
         swatches: vec![],
+        output_regions: regions.map(<[Rect]>::to_vec),
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
@@ -198,6 +210,9 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             // it is removed.
             let hides = |i: usize| see_through[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
             let (hidden, left): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| hides(i));
+            if let Some(error) = left.iter().copied().filter(|&i| see_through[i]).find_map(|i| outline_errors[i].take()) {
+                return Err(error);
+            }
             if !hidden.is_empty() {
                 let roots = hidden.iter().map(|&i| roots[i]).collect();
                 out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None });
@@ -205,6 +220,9 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             out.kept.extend(left.iter().map(|&i| roots[i]));
             continue;
         };
+        if let Some(error) = composited.iter().find_map(|&i| outline_errors[i].take()) {
+            return Err(error);
+        }
         let raster = match area.as_ref().filter(|_| render) {
             Some(a) => {
                 // Drawn as planned: the image can land outside the clip groups and clipping layers
@@ -806,7 +824,7 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
     }
     let stops = stops.into_iter().map(|(t, c)| GradientStop { opacity: c[4], ..GradientStop::new(t, color(c)) }).collect();
     let gradient = Gradient { stops, spread: g.gradient.spread, repeats: g.gradient.repeats, ..Gradient::new(g.gradient.kind, vec![]) };
-    let paint = GradientPaint { gradient, geom: g.geom, angle: g.angle, swatch: None, freeform: None };
+    let paint = GradientPaint { geom: g.geom, angle: g.angle, ..GradientPaint::new(gradient) };
     // Writers unroll spread gradients over the region bounds. Refuse both truncated runs and
     // stop-budget reduction: either would change a fit already accepted at our tolerance.
     if paint.gradient.is_spread() {
@@ -1079,9 +1097,7 @@ pub(super) fn opaque(n: &mut Node) {
             AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, BlendMode::Normal),
         }
         if let Paint::Gradient(g) = i.paint_mut() {
-            let points = g.freeform.as_ref().filter(|f| g.gradient.kind == vectorcraft_color::GradientKind::Freeform && !f.points.is_empty());
-            let draws = points.map_or_else(|| g.gradient.stops.iter().any(|s| s.opacity > 0.0), |f| f.points.iter().any(|p| p.opacity > 0.0));
-            if !draws {
+            if !crate::cmd::paint::gradient_has_positive_opacity(g) {
                 continue;
             }
             for stop in &mut g.gradient.stops {
@@ -1144,7 +1160,7 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat.or(expanded), gradients))
 }
 
-/// Whole-document flattening with the gradient warning restricted to output pages.
+/// Whole-document flattening with outline failures and the gradient warning restricted to output pages.
 pub(crate) fn flatten_document_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, bool)> {
     let expanded = expand_transparent_tile_images(doc, o)?;
     let (flat, gradients) = flatten_expanded_noting_in(expanded.as_ref().unwrap_or(doc), o, regions)?;
@@ -1185,7 +1201,7 @@ pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat, gradients))
 }
 
-/// Like whole-document flattening, but report only gradient rasters intersecting an output page.
+/// Whole-document flattening with outline failures and gradient raster reporting limited to output pages.
 pub(crate) fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, bool)> {
     let mut gradients = false;
     let flat = flatten_expanded_with(doc, o, &mut gradients, Some(regions))?;
@@ -1209,7 +1225,7 @@ fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut boo
         let children = l.children().map_or(&[][..], Vec::as_slice);
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
-    let plan = plan(&d, &roots, o, true)?;
+    let plan = plan(&d, &roots, o, true, regions)?;
     *gradients = plan.flat.iter().filter_map(|f| f.area.as_ref()).flat_map(|a| &a.gradients).any(|path| {
         regions.is_none_or(|rs| {
             rs.iter().any(|r| {
@@ -1320,15 +1336,12 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node) -> bool {
 }
 
 fn sanitize_container_transparency(n: &mut Node) {
-    if n.is_container() {
+    // Compound paths own their paint, even though they have children.
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         clear_transparency(n);
-        if let Some(children) = n.children_mut() {
-            for c in children.iter_mut() {
-                if c.is_container() {
-                    sanitize_container_transparency(Arc::make_mut(c));
-                }
-            }
-        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        sanitize_container_transparency(Arc::make_mut(c));
     }
 }
 
@@ -1411,7 +1424,7 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
     }
     let brushes = if o.strokes_to_outlines { vectorcraft_brush::library(d) } else { vec![] };
     for k in plan.work {
-        ids.push(outline_kept(d, &brushes, k, o)?);
+        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
@@ -1605,7 +1618,7 @@ fn raster_node(d: &mut Document, r: Raster) -> Node {
 /// Do what [`Kept`] `k` found to its object of `d` (`brushes`: the document's brushes, for the
 /// stroke option): its type outlined, then the strokes of its leaf shapes, the outlines of its
 /// type included, then its overprints dropped. → the id now standing for the object.
-fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept, o: &FlattenOptions) -> Result<NodeId> {
+fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept, o: &FlattenOptions, regions: Option<&[Rect]>) -> Result<NodeId> {
     let mut root = k.id;
     let mut replaced = HashSet::new();
     let dropping = !o.preserve_overprints;
@@ -1644,8 +1657,13 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
                 Step::Text { .. } => lv,
             };
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
-                if let Some(new) = outline_strokes(d, brushes, l) {
-                    put(d, l.id, new, &mut root)?;
+                match try_outline_strokes_with_retry(d, brushes, l) {
+                    Ok((Some(new), _)) => put(d, l.id, new, &mut root)?,
+                    Err(error) if d.is_visible(l.id) && !regions.is_some_and(|rs| OutlineOutput::new(rs, d, l.id).misses(d, l)) => {
+                        return Err(error);
+                    }
+                    // A shape hidden or outside the output keeps strokes that cannot be outlined.
+                    Ok((None, _)) | Err(_) => {}
                 }
             }
         }
@@ -2306,7 +2324,7 @@ mod tests {
                 preserve_overprints: bits & 4 != 0,
                 ..FlattenOptions::default()
             };
-            let p = plan(&doc, &roots, &o, true).unwrap();
+            let p = plan(&doc, &roots, &o, true, None).unwrap();
             assert!(p.flat.is_empty(), "{o:?}");
             // In the order the plan's groups come in.
             let kept = p.kept.clone();
@@ -2364,21 +2382,21 @@ mod tests {
         s.execute("transparency.set", &json!({"ids": [t.0], "opacity": 50})).unwrap();
         let o = FlattenOptions { no_transparency: Some(Default::default()), clip_complex_regions: true, ..FlattenOptions::default() };
         let doc = &s.doc().unwrap().doc;
-        let long = plan(doc, &[d, a, t], &o, false).unwrap();
+        let long = plan(doc, &[d, a, t], &o, false, None).unwrap();
         assert!(long.kept.is_empty(), "{:?}", long.kept);
         assert_eq!(long.flat.iter().map(|f| f.roots.clone()).collect::<Vec<_>>(), vec![vec![d, a, t]]);
         // Short, the image has 300 ppi pixels: D stays.
         let short = rect(&mut s, 95.0, 40.0);
         s.execute("transparency.set", &json!({"ids": [short.0], "opacity": 50})).unwrap();
         let doc = &s.doc().unwrap().doc;
-        assert_eq!(plan(doc, &[d, a, short], &o, false).unwrap().kept, vec![d]);
+        assert_eq!(plan(doc, &[d, a, short], &o, false, None).unwrap().kept, vec![d]);
         // 100,000 pt long, its pixels are over 3 pt wide: art 3 pt away, whose reach doesn't touch
         // A's, joins too.
         let far = rect(&mut s, 40.0, 17.0);
         let longer = rect(&mut s, 95.0, 100_000.0);
         s.execute("transparency.set", &json!({"ids": [longer.0], "opacity": 50})).unwrap();
         let doc = &s.doc().unwrap().doc;
-        let p = plan(doc, &[far, a, longer], &o, false).unwrap();
+        let p = plan(doc, &[far, a, longer], &o, false, None).unwrap();
         assert!(p.kept.is_empty(), "{:?}", p.kept);
         assert_eq!(p.flat.iter().map(|f| f.roots.clone()).collect::<Vec<_>>(), vec![vec![far, a, longer]]);
     }

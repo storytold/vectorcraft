@@ -10,6 +10,9 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::*;
 use crate::tests_synthetic::key_frame;
 
+mod appearance_flyout;
+mod color_flyout;
+
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
 struct Harness {
@@ -1040,7 +1043,7 @@ fn other_function_keys_and_keyboard_guards_keep_their_routes() {
 #[test]
 fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
     let mut h = Harness::new();
-    for panel in ["align", "attributes", "character", "color", "gradient", "info", "paragraph", "stroke", "transform"] {
+    for panel in ["align", "attributes", "color", "gradient", "info", "stroke", "transform"] {
         let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
         assert_eq!(r, json!({"panel": panel, "size": 1, "sizes": 2}), "{panel}");
         let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
@@ -1059,9 +1062,154 @@ fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
         assert_eq!((r["size"].clone(), r["sizes"].clone()), (json!(size), json!(3)));
     }
     // Thumbnails hidden with the options shown matches no size, so the next step is the largest.
-    crate::panels::set_part_hidden(&mut h.app, "tr-hide-thumbs", true);
+    h.app.ui.transparency_panel.hide_thumbs = true;
     assert_eq!(h.app.run("window.panel.cycleOptions", json!({"panel": "transparency"})).unwrap()["size"], 0);
-    assert!(!crate::panels::part_hidden(&h.app, "tr-hide-thumbs"), "the largest size shows the thumbnails");
+    assert!(!h.app.ui.transparency_panel.hide_thumbs, "the largest size shows the thumbnails");
+}
+
+/// Menu state, tooltip previews and cycling must refer to the flags the panels render.
+#[test]
+fn cycle_options_uses_rendered_panel_flags() {
+    let mut h = Harness::new();
+    h.app.run("text.create", json!({"x": 20, "y": 50, "text": "Options"})).unwrap();
+    for panel in ["character", "paragraph", "stroke", "transparency"] {
+        let hidden = |app: &VectorcraftApp| match panel {
+            "character" => app.ui.character_hide_options,
+            "paragraph" => app.ui.paragraph_hide_options,
+            "stroke" => app.ui.stroke_panel.hide_options,
+            _ => app.ui.transparency_panel.hide_options,
+        };
+        match panel {
+            "character" => h.app.ui.character_hide_options = true,
+            "paragraph" => h.app.ui.paragraph_hide_options = true,
+            "stroke" => h.app.ui.stroke_panel.hide_options = true,
+            _ => h.app.ui.transparency_panel.hide_options = true,
+        }
+        // Start with the panel menu's hidden-options state, independently of the old keys.
+        let transparency = panel == "transparency";
+        let action = if transparency { "Hide thumbnails" } else { "Show all options" };
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), action, "{panel}");
+        let params = json!({"panel": panel});
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        if transparency {
+            assert!(hidden(&h.app));
+            assert!(h.app.ui.transparency_panel.hide_thumbs);
+            h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+            assert!(!h.app.ui.transparency_panel.hide_thumbs);
+        }
+        assert!(!hidden(&h.app), "{panel}: cycling restores rendered options");
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show fewer options");
+        h.app.run("window.panel.cycleOptions", params).unwrap();
+        assert!(hidden(&h.app), "{panel}: cycling hides rendered options");
+        let before = hidden(&h.app);
+        assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "unknown"})).is_err());
+        assert_eq!(hidden(&h.app), before, "a rejected command leaves options alone");
+    }
+}
+
+#[test]
+fn empty_text_panels_do_not_cycle_display_sizes() {
+    use egui::accesskit::Role;
+
+    for (panel, title) in [("character", "Character"), ("paragraph", "Paragraph")] {
+        let hidden = |app: &VectorcraftApp| {
+            if panel == "character" { app.ui.character_hide_options } else { app.ui.paragraph_hide_options }
+        };
+        let mut h = Harness::new();
+        let params = json!({"panel": panel});
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+        h.app.run("window.panel.activate", params.clone()).unwrap();
+        h.frames(3);
+        let button = |h: &Harness| {
+            let tab = h.named(title, Role::Tab).expect("the active panel tab");
+            h.nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Cycle Display Sizes"))
+                .filter_map(|(_, node)| {
+                    let b = node.bounds()?;
+                    let center = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+                    (tab.y_range().contains(center.y) && center.x <= tab.left()).then_some((node.is_disabled(), center))
+                })
+                .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+                .expect("the active panel has a display-size button")
+        };
+        let (disabled, point) = button(&h);
+        assert!(disabled, "{panel} cannot change size without selected text");
+        h.click(point);
+        assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
+        assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
+        assert!(!hidden(&h.app), "{panel} did not change its saved size");
+        let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
+        assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [id]})).unwrap();
+        h.frames(3);
+        let (disabled, point) = button(&h);
+        assert!(!disabled, "{panel} can change size with selected text");
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show fewer options");
+        h.click(point);
+        assert!(hidden(&h.app));
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show all options");
+        assert_eq!(h.app.run("window.panel.cycleOptions", params).unwrap()["size"], 0);
+    }
+}
+
+/// Text options remain available in text contexts without highlighted characters.
+#[test]
+fn text_panel_sizes_accept_caret_and_group_text_contexts() {
+    for panel in ["character", "paragraph"] {
+        let mut h = Harness::new();
+        let hidden = |app: &VectorcraftApp| {
+            if panel == "character" { app.ui.character_hide_options } else { app.ui.paragraph_hide_options }
+        };
+        let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "Context"})).unwrap()["id"].clone();
+        h.app.select_tool("type");
+        h.app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        h.app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+        assert_eq!(crate::panels::character::text_editing(&h.app).map(|(_, a, b)| (a, b)), Some((2, 2)));
+        let params = json!({"panel": panel});
+        assert!(sizes::button(&h.app, panel).unwrap().0);
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        assert!(hidden(&h.app));
+        h.app.select_tool("selection");
+        let shape = h.app.run("shape.ellipse", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [id, shape]})).unwrap();
+        h.app.run("object.group", json!({})).unwrap();
+        assert!(sizes::button(&h.app, panel).unwrap().0);
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        assert!(!hidden(&h.app));
+        h.app.run("select.none", json!({})).unwrap();
+        assert!(!sizes::button(&h.app, panel).unwrap().0);
+        assert!(h.app.run("window.panel.cycleOptions", params).is_err());
+        assert!(!hidden(&h.app));
+    }
+}
+
+#[test]
+fn panels_without_visible_options_do_not_cycle_display_sizes() {
+    let mut h = Harness::new();
+    h.app.select_tool("artboard");
+    assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).is_err());
+    assert!(!crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    assert!(!sizes::button(&h.app, "transform").unwrap().0);
+    h.app.select_tool("selection");
+    h.app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+    h.app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert!(!sizes::button(&h.app, "transform").unwrap().0);
+    assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).is_err());
+    assert!(!crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    h.app.run("guide.select", json!({"indexes": []})).unwrap();
+    assert!(sizes::button(&h.app, "transform").unwrap().0);
+    h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).unwrap();
+    assert!(crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    h.app.run("file.close", json!({})).unwrap();
+    let dialog = crate::tests::picks::open_dialogs(&h.app).last().expect("the guide edit needs a save decision").id;
+    crate::tests::picks::answer_dialog(&mut h.app, dialog, &[("choice", json!("dontSave"))], true);
+    assert!(h.app.session.active().is_none(), "the test document closed without saving");
+    for panel in ["transform", crate::panels::flattener_preview::ID] {
+        assert!(!sizes::button(&h.app, panel).unwrap().0);
+        assert!(h.app.run("window.panel.cycleOptions", json!({"panel": panel})).is_err(), "{panel} requires a document");
+    }
 }
 
 /// The tab strip's Cycle Display Sizes button is named by its label, and no button of a panel's tab
@@ -1249,21 +1397,22 @@ fn body_width(h: &Harness, title: &str) -> f32 {
         .unwrap_or_else(|| panic!("{title}'s body is drawn"))
 }
 
-/// A floating panel's side dragged in past `PANEL_MIN_WIDTH` stops at the minimum.
+/// A floating panel stops at its minimum width. Appearance reserves more width for its row controls.
 #[test]
 fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "stroke", "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
-    h.frames(3);
-    let before = body_width(&h, "Stroke");
-    assert!((before - 400.0).abs() < 1.0, "a float wider than the minimum keeps its width: {before}");
-    let rect = floating_window(&h.layout(), "stroke").expect("Stroke floats").rect;
-    // The window's right side is its resize grip; the drag goes 300 pt in, well past the minimum.
-    let grip = pos2(rect.right() - 1.0, rect.center().y);
-    h.drag(grip, grip - vec2(300.0, 0.0));
-    let after = body_width(&h, "Stroke");
-    assert!(after < before - 1.0, "the drag narrowed the window: {before} to {after}");
-    assert!(after >= PANEL_MIN_WIDTH - 0.5, "dragged in past the minimum: {after}");
+    for (panel, title, minimum) in [("stroke", "Stroke", PANEL_MIN_WIDTH), ("appearance", "Appearance", APPEARANCE_MIN_WIDTH)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.float", json!({"panel": panel, "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+        h.frames(3);
+        let before = body_width(&h, title);
+        assert!((before - 400.0).abs() < 1.0, "{title} keeps a width above its minimum: {before}");
+        let rect = floating_window(&h.layout(), panel).unwrap_or_else(|| panic!("{title} floats")).rect;
+        let grip = pos2(rect.right() - 1.0, rect.center().y);
+        h.drag(grip, grip - vec2(300.0, 0.0));
+        let after = body_width(&h, title);
+        assert!(after < before - 1.0, "the drag narrowed {title}: {before} to {after}");
+        assert!((after - minimum).abs() < 1.0, "{title} stops at {minimum} points: {after}");
+    }
 }
 
 /// A short docked Repeater form scrolls its last buttons into the visible panel body.

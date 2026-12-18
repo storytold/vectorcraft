@@ -321,6 +321,97 @@ fn add_artboard_guides_preview_keeps_an_artboard_deleted_while_it_shows() {
 }
 
 #[test]
+fn all_artboards_recovers_from_the_deleted_opening_artboard() {
+    for (preview, newer_status) in [
+        (false, None),
+        (true, None),
+        (false, Some("Another operation finished.")),
+        (true, Some("Another operation finished.")),
+        (true, Some("The artboard no longer exists.")),
+    ] {
+        let (mut app, _, _) = app();
+        app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+        app.view_mut().unwrap().artboard = 0;
+        click(&mut app, "Add Artboard Guides…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "preview", json!(preview));
+        host::frame(&mut app);
+        app.run("artboard.delete", json!({"index": 0})).unwrap();
+        host::frame(&mut app);
+        assert_eq!(app.ui.status, "The artboard no longer exists.");
+        assert!(artboard_guides(&app).is_empty());
+        let remaining = app.session.doc().unwrap().doc.artboards[0].rect;
+        let undo = steps(&app);
+
+        host::set(&app, id, "scope", json!("all"));
+        if let Some(status) = newer_status {
+            app.status(status);
+        }
+        host::frame(&mut app);
+        assert_eq!(app.ui.status, newer_status.unwrap_or_default());
+        assert_eq!(artboard_guides(&app), if preview { vec![remaining] } else { vec![] });
+        assert_eq!(steps(&app), undo);
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        assert_eq!(artboard_guides(&app), vec![remaining]);
+        assert_eq!(steps(&app), undo + 1);
+        assert_eq!(app.ui.status, newer_status.unwrap_or_default());
+    }
+}
+
+#[test]
+fn confirming_all_artboards_recovers_without_a_preview_frame() {
+    for newer_status in [None, Some("Another operation finished."), Some("The artboard no longer exists.")] {
+        let (mut app, _, _) = app();
+        app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+        app.view_mut().unwrap().artboard = 0;
+        click(&mut app, "Add Artboard Guides…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "preview", json!(false));
+        app.run("artboard.delete", json!({"index": 0})).unwrap();
+        host::frame(&mut app);
+        assert_eq!(app.ui.status, "The artboard no longer exists.");
+        assert!(artboard_guides(&app).is_empty());
+        let remaining = app.session.doc().unwrap().doc.artboards[0].rect;
+        let undo = steps(&app);
+
+        host::set(&app, id, "scope", json!("all"));
+        if let Some(status) = newer_status {
+            app.status(status);
+        }
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        assert_eq!(app.ui.status, newer_status.unwrap_or_default());
+        assert_eq!(artboard_guides(&app), vec![remaining]);
+        assert_eq!(steps(&app), undo + 1);
+    }
+}
+
+#[test]
+fn confirming_recovered_artboard_guides_reports_command_failure() {
+    let (mut app, _, _) = app();
+    app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+    app.view_mut().unwrap().artboard = 0;
+    click(&mut app, "Add Artboard Guides…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "preview", json!(false));
+    app.run("artboard.delete", json!({"index": 0})).unwrap();
+    host::frame(&mut app);
+    assert_eq!(app.ui.status, "The artboard no longer exists.");
+    let before = app.session.doc().unwrap().doc.clone();
+    let undo = steps(&app);
+
+    host::set(&app, id, "scope", json!("all"));
+    host::set(&app, id, "offset", json!(-50));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(!app.ui.status.is_empty());
+    assert_ne!(app.ui.status, "The artboard no longer exists.");
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    assert_eq!(steps(&app), undo);
+}
+
+#[test]
 fn artboard_guides_menu_dialog_is_available_without_a_selection() {
     let (mut app, _, _) = app();
     app.run("select.none", json!({})).unwrap();

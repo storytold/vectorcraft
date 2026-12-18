@@ -50,13 +50,14 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping};
+use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, painted_stroke_hit};
 use vectorcraft_doc::placed_document as placed;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, PlacedDocument};
+use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::paint_owner;
 use crate::params::color_json;
-use crate::{Action, Cursor, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
 pub struct EyedropperTool {
@@ -202,6 +203,98 @@ pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
     sample_at(cx, p, true).map(|(c, _)| c)
 }
 
+/// Opacity-mask luminance after compositing solid painted items and children. `None` means the
+/// bounded sampler could not establish coverage, so callers keep the conservative margin hit.
+pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::OpacityMask, p: Point) -> Option<f32> {
+    fn composite(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: Point) -> Option<(f32, f32)> {
+        s.spend(1)?;
+        if !n.visible || n.opacity <= 0.0 {
+            return Some((0.0, 0.0));
+        }
+        if n.extras().mask.is_some() || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            return None;
+        }
+        // Knockout children erase earlier siblings before compositing. Source-over
+        // cannot establish their coverage, including inside nested mask containers.
+        if n.knocks_out(false) {
+            return None;
+        }
+        // Sampling effects, brush art or non-normal blends as plain paint could
+        // prove a false hole. Retain the broad-phase hit when their coverage is uncertain.
+        if !n.appearance.effects.is_empty() || n.blend != vectorcraft_color::BlendMode::Normal {
+            return None;
+        }
+        if n.children().is_some() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
+            return None;
+        }
+        let mut out = (0.0, 0.0);
+        let over = |out: &mut (f32, f32), (l, a): (f32, f32)| {
+            *out = (l + out.0 * (1.0 - a), a + out.1 * (1.0 - a));
+        };
+        let contents = n.appearance.contents_at();
+        for i in 0..=n.appearance.items.len() {
+            if i == contents
+                && let Some(children) = n.children()
+            {
+                if n.clips() {
+                    return None;
+                }
+                for child in children {
+                    over(&mut out, composite(s, levels, child, p)?);
+                }
+            }
+            let Some(item) = n.appearance.items.get(i) else {
+                continue;
+            };
+            if !item.visible() || item.opacity() <= 0.0 || item.paint().is_none() {
+                continue;
+            }
+            if !item.effects().is_empty() || item.blend() != vectorcraft_color::BlendMode::Normal || !matches!(item.paint(), Paint::Solid { .. }) {
+                return None;
+            }
+            if matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.brush.is_some()) {
+                return None;
+            }
+            let mut part = n.clone();
+            part.appearance.items = vec![item.clone()];
+            if let Some(children) = part.children_mut() {
+                children.clear();
+            }
+            if let Some(c) = live_color_at(s, levels, &part, p) {
+                let l = c.to_rgb().into_iter().zip(vectorcraft_color::blend::MASK_LUM).map(|(c, w)| c * w).sum::<f32>();
+                let a = item.opacity();
+                over(&mut out, (l * a, a));
+            }
+            if s.exhausted {
+                return None;
+            }
+        }
+        Some((out.0 * n.opacity, out.1 * n.opacity))
+    }
+    let (doc, opts) = (cx.doc, HitOptions { tol: 0.0, ..sample_options(cx) });
+    // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
+    let trim = trims_inner_lobes();
+    let run = || {
+        let mut s = Sampler {
+            doc,
+            placed: &|_, _| None,
+            opts,
+            raster_sample: 1,
+            symbol_nodes: doc.symbols.iter().map(|s| s.art.count()).sum(),
+            work: MAX_WORK,
+            initial_hit: false,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
+        let mut levels = (0..MAX_NESTING).map(|_| None).collect::<Vec<_>>();
+        let (l, a) = composite(&mut s, &mut levels, &mask.art, p)?;
+        let value = l + if mask.clip { 0.0 } else { 1.0 - a };
+        Some(if mask.invert { 1.0 - value } else { value })
+    };
+    vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
+}
+
 /// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
 /// blend or envelope whose art is sampled, or an object below them that was passed over to.
 /// Each sample records newly reached placed documents. Resolve them and sample again within one
@@ -213,10 +306,12 @@ fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, Nod
 
 fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
     let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
+    // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
+    let trim = trims_inner_lobes();
     // Reads retain their source documents for the entire sample, keeping these identities stable.
     type Lookup = (usize, bool, String, String);
     let sample = |reads: &HashMap<Lookup, Option<Arc<placed::ReadDocument>>>, work, initial_hit| {
-        vectorcraft_doc::depth::with_deep_stack(|| {
+        let run = || {
             let unread = std::cell::RefCell::new(HashMap::new());
             let placed = |file: &Document, pd: &PlacedDocument| {
                 let root = std::ptr::eq(file, doc);
@@ -240,7 +335,8 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
             });
             let left = s.work;
             (c.filter(|_| !s.exhausted), unread.into_inner(), left)
-        })
+        };
+        vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
     };
     let mut reads = HashMap::new();
     let mut initial_hit = true;
@@ -400,7 +496,10 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
         None
     };
     let stroke_hit = stroke_geometry.as_ref().is_some_and(|(bp, rule)| {
-        n.appearance.items.iter().any(|it| matches!(it, vectorcraft_doc::AppearanceItem::Stroke(st) if st.visible && st.hits(bp, *rule, p, 0.0)))
+        n.appearance
+            .items
+            .iter()
+            .any(|it| matches!(it, vectorcraft_doc::AppearanceItem::Stroke(st) if st.visible && painted_stroke_hit(st, bp, *rule, p, 0.0)))
     });
     // Sample from the top so paints hidden by opaque coverage consume no work.
     // Outline hits sample the fill even outside its geometry, within hit tolerance.
@@ -411,7 +510,7 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
         if stroke_hit
             && let vectorcraft_doc::AppearanceItem::Stroke(st) = item
             && let Some((bp, rule)) = &stroke_geometry
-            && !st.hits(bp, *rule, p, 0.0)
+            && !painted_stroke_hit(st, bp, *rule, p, 0.0)
         {
             continue;
         }
@@ -677,8 +776,7 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
         && visible.len() > 1
         && let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }, Some(bp)) = (&n.kind, n.stroke_path())
     {
-        let reach =
-            |i: &usize| matches!(n.appearance.items.get(*i), Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if st.hits(&bp, *rule, p, 0.0));
+        let reach = |i: &usize| matches!(n.appearance.items.get(*i), Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if painted_stroke_hit(st, &bp, *rule, p, 0.0));
         if visible.iter().any(&reach) {
             visible.retain(&reach);
         }
@@ -864,7 +962,7 @@ fn sample_image_blob(blob: &ImageBlob, px: Point, object: (u32, u32), raster_sam
         let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
         return Some(Color::cmyk(c, m, y, k));
     }
-    let [r, g, b, _] = blob.sample_object(px.x, px.y, object, raster_sample)?;
+    let [r, g, b, _] = blob.sample_object_srgb(px.x, px.y, object, raster_sample)?;
     let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb([r, g, b].map(|v| f32::from(v) / 255.0));
     Some(Color::rgb(r, g, b))
 }
@@ -887,6 +985,10 @@ fn selected_mesh_points(cx: &ToolContext, p: Point) -> Option<(NodeId, Vec<usize
 impl Tool for EyedropperTool {
     fn id(&self) -> &'static str {
         "eyedropper"
+    }
+
+    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.text_selection.deactivate(cx)
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -982,6 +1084,9 @@ impl Tool for EyedropperTool {
             }
         }
         options
+    }
+    fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        self.text_selection.replace_text_reselection(before)
     }
 
     /// Accept a stop target, or the selection or the mesh points picked, transferred from the
@@ -1607,6 +1712,27 @@ mod tests {
         d.node_mut(id).unwrap().set_image_corners(q).unwrap();
         let left = PointerEvent::new(PointerKind::Down, 4.0, 5.0);
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &left)), "#0000ff");
+    }
+
+    #[test]
+    fn clicking_an_image_samples_its_profile_converted_color() {
+        use vectorcraft_color::cms::{self, IccProfile, Intent};
+        let raw = [200u8, 60, 40];
+        let profile = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let srgb = raw.map(|v| f32::from(v) / 255.0);
+        let converted = IccProfile::from_bytes(None, &profile).unwrap().to_srgb(&srgb, Intent::RelativeColorimetric).unwrap();
+        let converted = converted.map(|v| v.clamp(0.0, 1.0));
+        assert!(converted.iter().zip(srgb).any(|(&a, b)| (a - b).abs() > 8.0 / 255.0));
+
+        for (icc, expected) in [(Some(profile), converted), (None, srgb)] {
+            let image = craft_image_codecs::Image::from_u8(3, 3, craft_image_codecs::ChannelLayout::Rgb, raw.repeat(9)).unwrap().with_icc(icc);
+            let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+            let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &opts).unwrap();
+            let color = sample_image_blob(&ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3), 3).unwrap();
+            let Color::Rgb { r, g, b } = color else { panic!("expected RGB, got {color:?}") };
+            let actual = cms::active().rgb_to_srgb([r, g, b]);
+            assert!(actual.iter().zip(expected).all(|(&a, b)| (a - b).abs() <= 1.0 / 255.0), "sampled {actual:?}, expected {expected:?}");
+        }
     }
 
     /// A linked PDF page (a placed document) gives the color its art shows under the pointer, to a
@@ -3122,6 +3248,35 @@ mod tests {
         let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 150.0)).map(|c| c.to_hex());
         // x 100 is on both strokes; x 94 is on the blue one only.
         assert_eq!((at(100.0), at(94.0)), (Some("#ff0000".to_string()), Some("#0000ff".to_string())));
+    }
+
+    /// A lower stroke's projecting caps show through a removed lobe under opaque and translucent strokes.
+    #[test]
+    fn a_trimmed_stroke_lobe_reveals_the_stroke_below() {
+        use craft_geom::{BezPath, PathData};
+        use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, StrokeLayer};
+        use vectorcraft_effects::stroke::{curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment};
+
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
+        let center = Point::new(200.0, 150.0);
+        let mut path = BezPath::new();
+        path.move_to(center + (30.0, 0.0));
+        let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut lower = StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 150.0);
+        lower.cap = LineCap::Square;
+        let upper = StrokeLayer::new(Paint::solid(Color::rgb8(255, 0, 0)), 150.0);
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(lower), AppearanceItem::Stroke(upper)], ..Default::default() };
+        let mut d = Document::new(400.0, 300.0);
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(layer), 0, Node::path(id, PathData::from_bezpath(&path), appearance)).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let sample = |d: &Document| sample_color_at(&cx(d, &s, &p), center + (14.0, -14.0)).map(|c| c.to_hex());
+        assert_eq!(with_trim_inner_lobes(false, || sample(&d)).as_deref(), Some("#ff0000"));
+        assert_eq!(with_trim_inner_lobes(true, || sample(&d)).as_deref(), Some("#0000ff"));
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
+        assert_eq!(with_trim_inner_lobes(true, || sample(&d)).as_deref(), Some("#0000ff"));
     }
 
     /// The color of `n`'s fill (or stroke) at `p` from its measured proxy paints: the reference

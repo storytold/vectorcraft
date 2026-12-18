@@ -432,6 +432,7 @@ font-technology	Variable	Variables
 	Changes made since it was last saved will be lost.	Les modifications apportées depuis le dernier enregistrement seront perdues.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Modifier ces paramètres change l’apparence des effets pixellisés lors de l’exportation, de l’aplatissement ou de la décomposition.
 	Channel	Couche
+	Channels	Canaux
 	Character	Caractère
 	Character Alignment	Alignement des caractères
 	Character / Paragraph	Caractère / Paragraphe
@@ -4888,6 +4889,7 @@ axis	Both	Les deux
 @msg	its type is to come in as outlines, which only its page has	son texte doit être importé sous forme de contours vectorisés, que seule sa page contient
 @msg	the art on them differs from the page's in {_1}% of it	le dessin des calques diffère de celui de la page sur {_1} % de sa surface
 @msg	the art on them differs from the page's in {_1}% of it: they come from its editing data all the same	le dessin des calques diffère de celui de la page sur {_1} % de sa surface : ils proviennent malgré tout de ses données de modification
+@msg	the file's layers weren't read ({_1}): it comes in as its page, on a layer above its layers, which come in empty	les calques du fichier n’ont pas été lus ({_1}) : sa page est importée sur un calque au-dessus de ses calques, qui restent vides
 @msg	the file's layers weren't read ({_1}): it comes in as its page, in one layer	les calques du fichier n’ont pas été lus ({_1}) : il est ouvert tel que sa page, sur un seul calque
 @msg	the file's layers weren't read from its editing data ({_1}): they come from its PDF part	les calques du fichier n’ont pas été lus depuis ses données de modification ({_1}) : ils proviennent de sa partie PDF
 @msg	`to` must be "corner" or "smooth"	`to` doit être "corner" ou "smooth"

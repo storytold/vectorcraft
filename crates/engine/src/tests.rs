@@ -61,6 +61,7 @@ mod drag_tool_switch;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
+mod ease_arc_ends;
 mod editcolors;
 mod effectedit;
 mod emptytype;
@@ -137,6 +138,7 @@ mod overprint;
 mod package;
 #[cfg(not(target_arch = "wasm32"))]
 mod packs;
+mod paintbrush_click_dot;
 mod paintopacity;
 mod paintproxy;
 mod panelcmds;
@@ -264,6 +266,7 @@ mod trap;
 mod turn_direction;
 mod typearea;
 mod typeglyphbounds;
+mod typepath;
 mod typescale;
 mod typeundo;
 mod undo_during_drag;
@@ -5096,21 +5099,129 @@ fn a_panic_after_an_edit_leaves_undo_and_redo_as_they_were() {
 #[test]
 fn a_panic_rolls_back_other_documents_and_keeps_the_active_one() {
     let mut s = session();
+    let first = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let second = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let second = rect(&mut s, 40.0, 10.0, 20.0, 20.0);
+    let second_uid = s.doc().unwrap().uid;
     s.execute("document.activate", &json!({"index": 0})).unwrap();
     let first_uid = s.doc().unwrap().uid;
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    let picks = s.draw_mode_picks;
+    // Give the other document a parked target eligible to resume on the same mode pick.
+    let second_left = Some((second, picks));
+    s.docs[1].draw_inside_left = second_left;
     let second_before = s.docs[1].doc.clone();
     let steps = s.docs[1].history.undo.len();
     let r = s.run_guarded("test.panic", |s| {
-        s.docs[1].history.undo.clear();
-        Arc::make_mut(&mut s.docs[1].doc).remove(second)?;
+        s.execute("document.activate", &json!({"index": 1}))?;
+        assert_eq!(s.doc()?.uid, second_uid);
+        assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(second)));
+        assert_eq!(s.docs[0].draw_inside_left, Some((first, picks)));
+        assert_eq!(s.doc()?.draw_inside_left, None);
+        s.execute("view.drawMode", &json!({"mode": "normal"}))?;
+        let st = s.doc_mut()?;
+        st.history.undo.clear();
+        Arc::make_mut(&mut st.doc).remove(second)?;
         s.run_nested(|_| panic!("boom"))
     });
-    assert!(matches!(r, Err(EngineError::Internal { .. })));
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
     assert!(Arc::ptr_eq(&s.docs[1].doc, &second_before));
     assert_eq!(s.docs[1].history.undo.len(), steps);
     assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(first)));
+    assert_eq!(s.draw_mode_picks, picks);
+    assert_eq!(s.doc().unwrap().draw_inside_left, None);
+    assert_eq!(s.docs[1].draw_inside_left, second_left);
+}
+
+/// A document opened by a command stays open after the command panics, and its parked Draw
+/// Inside target is cleared so a later Draw Normal pick cannot bring it back on activation.
+#[test]
+fn a_panic_clears_draw_inside_parked_in_a_new_document() {
+    let mut s = session();
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.new", &json!({"width": 400, "height": 400}))?;
+        let target = rect(s, 10.0, 10.0, 20.0, 20.0);
+        s.execute("select.set", &json!({"ids": [target.0]}))?;
+        s.execute("view.drawMode", &json!({"mode": "inside"}))?;
+        s.execute("document.activate", &json!({"index": 0}))?;
+        assert_eq!(s.docs[1].draw_inside_left, Some((target, s.draw_mode_picks)));
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 2);
+    assert_eq!(s.docs[1].draw_inside_left, None);
+    s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None));
+}
+
+/// When a command closes the active document and then panics, the closed tab stays closed and
+/// the fallback tab resumes Draw Inside on its parked target.
+#[test]
+fn a_panic_resumes_draw_inside_on_the_fallback_document() {
+    let mut s = session();
+    let first_uid = s.doc().unwrap().uid;
+    let target = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    assert_eq!(s.active, Some(1));
+    assert_eq!(s.docs[0].draw_inside_left, Some((target, s.draw_mode_picks)));
+
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.close", &json!({}))?;
+        assert_eq!(s.doc()?.uid, first_uid);
+        assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(target)));
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(target)));
+    assert_eq!(s.doc().unwrap().draw_inside_left, None);
+}
+
+/// When a command closes the document in Draw Inside and then panics, the closed document stays
+/// closed and Draw Inside ends: the object with the same id in the document left in front is not
+/// drawn into.
+#[test]
+fn a_panic_discards_draw_inside_when_its_document_stays_closed() {
+    let mut s = session();
+    let first_uid = s.doc().unwrap().uid;
+    let first = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let target = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    assert_eq!(first, target);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.close", &json!({}))?;
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None));
+    let shape = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.parent_of(shape).and_then(|p| d.node(p)).is_some_and(|p| p.is_layer()));
+    assert!(matches!(d.node(first).unwrap().kind, NodeKind::Path { clipping: false, .. }));
 }
 
 /// New layers and sublayers share one "Layer N" numbering, whatever art the document holds, and
@@ -5344,6 +5455,60 @@ fn corner_widgets_pick_corners_across_paths_through_the_session() {
     assert_eq!(click(&mut s, 190.0, 110.0, shift), (Some([(0, 0), (0, 1)].into()), None));
     let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
     assert_eq!(click(&mut s, 190.0, 110.0, cmd), (Some([(0, 0)].into()), None), "a Ctrl/Cmd-click leaves the picks");
+}
+
+/// Through the session, with a rounded corner of an octagon still picked, dragging the widget of
+/// another corner rounds that corner alone: the picked corner keeps its radius, at the start of
+/// the drag and after it.
+#[test]
+fn dragging_another_corner_keeps_a_rounded_picked_corner() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let c = Point::new(400.0, 300.0);
+    let anchors: Vec<serde_json::Value> = (0..8)
+        .map(|k| {
+            let a = (22.5 + 45.0 * k as f64).to_radians();
+            json!({"x": c.x + 150.0 * a.cos(), "y": c.y + 150.0 * a.sin()})
+        })
+        .collect();
+    let id = NodeId(s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap());
+    s.select_tool("directSelection", v).unwrap();
+    let radius = |s: &Session, k: usize| vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().radius(k);
+    // The center of corner `k`'s widget, and whether it is picked.
+    let widget = |s: &Session, k: usize| {
+        let st = s.doc().unwrap();
+        let w = vectorcraft_tools::corners::CornerWidgets::of(&st.doc, &st.selection, v.zoom, true).unwrap();
+        let i = w.corners().iter().position(|&c| c == k).unwrap();
+        w.visible_on().nth(i).map(|(_, at, picked)| (at, picked)).unwrap()
+    };
+    // Presses corner `k`'s widget and drags it 20 pt toward the center in steps, checking corner
+    // `keep`'s radius after each step.
+    let drag = |s: &mut Session, k: usize, keep: Option<(usize, f64)>| {
+        let (at, _) = widget(s, k);
+        let dir = (c - at).normalize();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        for step in [5.0, 10.0, 20.0] {
+            let p = at + dir * step;
+            s.pointer(&PointerEvent::new(PointerKind::Drag, p.x, p.y), v).unwrap();
+            if let Some((other, r)) = keep {
+                assert!((radius(s, other) - r).abs() < 1e-9, "corner {other} keeps radius {r} at step {step}, not {}", radius(s, other));
+            }
+        }
+        let p = at + dir * 20.0;
+        s.pointer(&PointerEvent::new(PointerKind::Up, p.x, p.y), v).unwrap();
+    };
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    drag(&mut s, 0, None);
+    let first = radius(&s, 0);
+    assert!(first > 0.0, "the first corner rounds");
+    // Pick the rounded corner again by its anchors, as the user leaves it selected.
+    let picked: Vec<(usize, usize)> =
+        vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().anchors_of(&[0].into()).into_iter().collect();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+    assert!(widget(&s, 0).1 && !widget(&s, 2).1, "corner 0 picked, corner 2 not");
+    drag(&mut s, 2, Some((0, first)));
+    assert!(radius(&s, 2) > 0.0, "the dragged corner rounds");
+    assert!((radius(&s, 0) - first).abs() < 1e-9, "the picked corner keeps its radius");
 }
 
 #[test]

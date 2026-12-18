@@ -405,6 +405,12 @@ impl Tool for BrushPaintTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let acts = self.inner.pointer(cx, ev);
+        // A click's dot (General › Paintbrush Click Draws a Dot) is drawn only without a named
+        // brush; with one, the click draws nothing.
+        let dot = |a: &Action| matches!(a, Action::Exec(c, v) if c == "path.freehand" && v["dot"] == json!(true));
+        if acts.iter().any(dot) && self.brush_name(cx).is_some() {
+            return acts.into_iter().filter(|a| !dot(a)).collect();
+        }
         self.map(cx, acts)
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {

@@ -690,6 +690,7 @@ pub(crate) struct Saved {
     fill_active: bool,
     draw_mode: crate::DrawMode,
     draw_inside: Option<vectorcraft_doc::NodeId>,
+    draw_mode_picks: u64,
     clipboard: crate::Clipboard,
     clipboard_copied: bool,
     copies: u64,
@@ -719,6 +720,7 @@ impl Saved {
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
+            draw_mode_picks: s.draw_mode_picks,
             clipboard: s.clipboard.clone(),
             clipboard_copied: s.clipboard_copied,
             copies: s.copies,
@@ -747,11 +749,15 @@ impl Saved {
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
         s.draw_inside = self.draw_inside;
+        s.draw_mode_picks = self.draw_mode_picks;
         s.clipboard = self.clipboard;
         s.clipboard_copied = self.clipboard_copied;
         s.copies = self.copies;
         s.untitled_counter = self.untitled_counter;
         s.explicit_undo_group = self.explicit_undo_group;
+        if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
+        }
         s.prefs = self.prefs;
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
@@ -798,6 +804,7 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "object.repeater.tool",
             "prefs.set",
             "stroke.arrowheads.list",
         ] {

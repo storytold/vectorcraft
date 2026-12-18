@@ -28,6 +28,7 @@ mod images;
 pub(crate) use images::image_tint;
 mod nodes;
 mod paint;
+pub(crate) use paint::{min_display_width, uncached_outline};
 mod text;
 
 #[cfg(test)]
@@ -94,9 +95,13 @@ impl Renderer {
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
             threads: default_threads(),
             geom: PtrMap::default(),
+            outline_plain: PtrMap::default(),
+            outline_sources: PtrMap::default(),
+            flat_layer_bounds: None,
             kept: PtrMap::default(),
             symbols: vec![],
             plugin_revision: 0,
+            trim_key: 0,
             brush_library: None,
             placed_reads: vectorcraft_doc::placed_document::reads_revision(),
             layout_fonts: vectorcraft_text::layout_inputs(),
@@ -122,6 +127,7 @@ impl Renderer {
             pixel_fx: PtrMap::default(),
             ink_pan_reuse: None,
             ink_retry: false,
+            bitmap_ink_pass: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
             live: live::LiveCache::default(),
@@ -293,7 +299,7 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
-        let unseparated = opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()).then_some(doc);
+        let unseparated = opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()).then(|| doc.symbol_boxes().quick());
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
@@ -331,7 +337,8 @@ impl Renderer {
             blended_editor_marks: (display && proof::colored_plate(opts).is_some()).then_some(&blended_editor_marks),
             editor_probe: None,
             blending_editor_marks: false,
-            unseparated,
+            unseparated: unseparated.as_ref(),
+            brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             exact_pans: !display || exact_pans,
             patch,
             doc,
@@ -499,6 +506,7 @@ impl Renderer {
         self.measuring = false;
         self.inline_depth = 0;
         self.ink_retry = false;
+        self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
@@ -519,6 +527,8 @@ impl Renderer {
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path).
         self.geom.retain(|_, e| g - e.stamp <= 3);
+        self.outline_plain.retain(|_, e| g - e.2 <= 3);
+        self.outline_sources.retain(|_, e| g - e.2 <= 3);
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
         let geom = &self.geom;
         self.kept.retain(|_, e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
@@ -878,6 +888,7 @@ impl Renderer {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             blended_editor_marks: None,
             editor_probe: None,
             blending_editor_marks: false,
@@ -997,7 +1008,16 @@ impl Renderer {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
-        let b = brush_fx::cull_bounds(&doc.symbol_boxes(), n)?;
+        // Measured in the mode it is drawn in ([`Self::layer_mode`]): in Outline view, without effects.
+        let b = {
+            let mode = crate::placed_document::LayerMode {
+                options: opts.dim_templates && !opts.skip_templates,
+                outline: opts.outline,
+                images: self.host_outline_images.unwrap_or(doc.setup.outline_images),
+            };
+            let _mode = mode.enter();
+            brush_fx::cull_bounds(&doc.symbol_boxes(), n)?
+        };
         let w = size.clamp(1, MAX_CONTEXT_SIDE) as u16;
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.
         let s = (w as f64 - 2.0).max(1.0) / b.width().max(b.height()).max(1e-6);

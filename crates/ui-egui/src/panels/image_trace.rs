@@ -192,8 +192,8 @@ pub(crate) fn is_trace(n: &Node) -> bool {
         && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
 }
 
-/// What Trace acts on in the active document, and whether any selected object is an Image Trace
-/// object (wherever it is in the selection).
+/// What Trace acts on in the active document, and whether any outermost selected object is an
+/// Image Trace object.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Target {
     /// Present even with nothing selected, so Revert can retire that document's old drafts.
@@ -217,9 +217,11 @@ impl Target {
     }
 }
 
-/// Whether any selected object is an Image Trace object.
-fn any_trace_selected(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
+/// Whether the selection holds an Image Trace object that Release and Expand take: one inside another selected object
+/// does not count.
+pub(crate) fn any_trace_selected(app: &VectorcraftApp) -> bool {
+    let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
+    app.session.active().is_some_and(|st| roots.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
 }
 
 /// The image or Image Trace object `imageTrace.make` takes from the selected roots, else the
@@ -350,7 +352,9 @@ fn run_reporting(app: &mut VectorcraftApp, id: &str, params: Value) {
 /// View calls it; per the public documentation of the panel, that control is pressed and held to
 /// view the source image
 /// (<https://web.archive.org/web/20250831090623/https://helpx.adobe.com/illustrator/using/image-trace.html>).
-fn hold_source(app: &mut VectorcraftApp, down: bool) {
+/// `ctx` is the pass of the window the panel is drawn in, the main window or the panel's floating
+/// window: the canvas ends the hold when that window's primary button is up.
+fn hold_source(app: &mut VectorcraftApp, ctx: &egui::Context, down: bool) {
     let ids = app
         .session
         .active()
@@ -358,11 +362,12 @@ fn hold_source(app: &mut VectorcraftApp, down: bool) {
         .map(|st| st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(is_trace)).collect::<Vec<_>>())
         .filter(|ids| !ids.is_empty())
         .map(std::sync::Arc::new);
+    if ids.is_some() {
+        app.ui.trace_hold_viewport = ctx.viewport_id();
+    }
     if ids != app.ui.trace_hold_source {
         app.ui.trace_hold_source = ids;
-        if let Some(ctx) = &app.ui_ctx {
-            ctx.request_repaint();
-        }
+        ctx.request_repaint();
     }
 }
 
@@ -582,12 +587,17 @@ fn preset_buttons() -> [(&'static str, &'static str); 6] {
     ]
 }
 
+/// What the main part of [`trace_button`] runs: `imageTrace.make` with the Default preset, as Object › Image Trace ›
+/// Make does.
+pub(crate) fn trace_run() -> CommandRef {
+    CommandRef::with_params("imageTrace.make", json!({ "preset": "Default" }))
+}
+
 /// The Image Trace button for a selected image (Control bar, Properties): its main part traces it
 /// with the Default preset, its arrow lists the presets to trace it with.
 pub(crate) fn trace_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     let list = presets(app);
-    let trace = CommandRef::with_params("imageTrace.make", json!({ "preset": "Default" }));
-    let chosen = SplitButton::command(trace, SplitMenu::Entries(&list.entries))
+    let chosen = SplitButton::command(trace_run(), SplitMenu::Entries(&list.entries))
         .label(tl!("Image Trace"))
         .arrow_label(tl!("Tracing Presets"))
         .tooltip(tl!("Trace the image with the Default preset"))
@@ -874,7 +884,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (mut retrace, held) = settings.inner.unwrap_or_default();
     let (preview_toggled, trace_clicked, expand_clicked) = actions;
     if !ui.is_sizing_pass() {
-        hold_source(app, t.any_trace && held);
+        hold_source(app, ui.ctx(), t.any_trace && held);
     }
     if preview_toggled {
         run_reporting(app, "imageTrace.preview", json!({}));
