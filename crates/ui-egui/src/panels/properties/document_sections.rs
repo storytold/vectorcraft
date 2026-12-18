@@ -425,13 +425,16 @@ pub(super) mod tests {
     /// the document's unit.
     #[test]
     fn the_units_menu_shows_the_units_in_the_interface_language() {
-        crate::i18n::set_current(crate::i18n::Lang::from_code("pt-br").expect("pt-br registered"));
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [points, units] = ["Points", "Units"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([points, units], ["Points", "Units"], "pt-br translates Points and Units");
+        crate::i18n::set_current(pt);
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 200, "units": "Points"})).unwrap();
         let mut panel = Panel::new(app, document_sections);
         panel.room(egui::vec2(400.0, 1000.0));
-        let shown = (panel.shows_value("Pontos"), panel.shows_value("Points"));
-        panel.click_role("Unidades", Role::COMBO_BOX);
+        let shown = (panel.shows_value(points), panel.shows_value("Points"));
+        panel.click_role(units, Role::COMBO_BOX);
         panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         crate::i18n::set_current(crate::i18n::Lang::EN);

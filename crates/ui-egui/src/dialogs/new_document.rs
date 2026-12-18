@@ -1238,7 +1238,10 @@ mod tests {
     #[test]
     fn the_units_menu_shows_the_units_in_the_interface_language() {
         use crate::i18n::LangExt as _;
-        crate::i18n::set_current(crate::i18n::Lang::from_code("pt-br").expect("pt-br registered"));
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [points, units] = ["Points", "Units"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([points, units], ["Points", "Units"], "pt-br translates Points and Units");
+        crate::i18n::set_current(pt);
         let mut app = app();
         general_units(&mut app, "Points");
         let mut panel = Panel::new(app, crate::tests::picks::dialogs);
@@ -1246,8 +1249,8 @@ mod tests {
         open(&mut panel.app());
         panel.frame();
         panel.frame();
-        let shown = (panel.shows_value("Pontos"), panel.shows_value("Points"));
-        panel.click_role("Unidades", Role::COMBO_BOX);
+        let shown = (panel.shows_value(points), panel.shows_value("Points"));
+        panel.click_role(units, Role::COMBO_BOX);
         panel.key(Key::ArrowDown, Modifiers::NONE);
         panel.key(Key::Enter, Modifiers::NONE);
         crate::i18n::set_current(crate::i18n::Lang::EN);

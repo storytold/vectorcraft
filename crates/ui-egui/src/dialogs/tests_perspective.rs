@@ -261,7 +261,10 @@ fn a_highlighted_define_grid_choice_applies_only_once_it_is_chosen() {
 #[test]
 fn define_grid_shows_its_units_in_the_interface_language() {
     use crate::i18n::LangExt as _;
-    crate::i18n::set_current(crate::i18n::Lang::from_code("pt-br").expect("pt-br registered"));
+    let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+    let millimeters = crate::i18n::tr(pt, "Millimeters");
+    assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+    crate::i18n::set_current(pt);
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
     let mut panel = Panel::new(app, crate::tests::picks::dialogs);
@@ -271,7 +274,7 @@ fn define_grid_shows_its_units_in_the_interface_language() {
     set(&mut panel.app(), "units", json!("millimeters")).unwrap();
     panel.frame();
     panel.frame();
-    let shown = (panel.shows_value("Milímetros"), panel.shows_value("Millimeters"));
+    let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
     crate::i18n::set_current(crate::i18n::Lang::EN);
     assert_eq!(shown, (true, false), "{:?}", panel.values());
 }

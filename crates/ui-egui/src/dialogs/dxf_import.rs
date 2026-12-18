@@ -307,7 +307,7 @@ impl StackDialog for DxfImportDialog {
             None => (Revision::default(), None),
         };
         let picture = || image.as_ref().map_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT), |i| ColorImage::clone(i));
-        let declared = format!("DXF {} · {}", self.version, self.units);
+        let declared = format!("DXF {} · {}", self.version, tl!(&self.units));
         let (token, scale_range) = (self.file.token, *vectorcraft_cad::SCALE_RANGE.start()..=*vectorcraft_cad::SCALE_RANGE.end());
         let shown = craft::ui::patterns::form_dialogs::FormDialog::new(title, Bind::bound(&mut self.choices))
             .opening(self.opening.clone())
@@ -1042,15 +1042,22 @@ mod tests {
         canceled_choice_keeps_the_original_import("Unit");
     }
 
-    /// In a translated interface the Unit menu shows the units in that language, and the field keeps the English name.
+    /// In a translated interface the Unit menu and the drawing's declared unit under the preview show the unit in that
+    /// language, and the field keeps the English name.
     #[test]
     fn the_unit_menu_shows_the_units_in_the_interface_language() {
         use crate::i18n::LangExt as _;
-        crate::i18n::set_current(crate::i18n::Lang::from_code("pt-br").expect("pt-br registered"));
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let millimeters = crate::i18n::tr(pt, "Millimeters");
+        assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+        crate::i18n::set_current(pt);
         let panel = actual_dialog();
-        let shown = (panel.shows_value("Milímetros"), panel.shows_value("Millimeters"));
+        let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+        let texts: Vec<String> = panel.texts().into_iter().map(|(t, _)| t).collect();
         crate::i18n::set_current(crate::i18n::Lang::EN);
         assert_eq!(shown, (true, false), "{:?}", panel.values());
+        let declared: Vec<&String> = texts.iter().filter(|t| t.starts_with("DXF ") && t.contains(" · ")).collect();
+        assert!(matches!(declared[..], [d] if d.ends_with(&format!("· {millimeters}"))), "{texts:?}");
         assert_eq!(host::fields(&panel.app(), KIND)["unit"], "Millimeters");
     }
 

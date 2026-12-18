@@ -1392,7 +1392,7 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
 /// items, headers, command labels and menu paths), `tl!` literals, undo step names and their
 /// templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, PostScript error meanings, default swatch names and the words of the
+/// status and error messages, PostScript error meanings, default swatch names, unit and grid size names and the words of the
 /// Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
@@ -1439,6 +1439,13 @@ fn untranslated_report() {
         .chain([vectorcraft_color::swatch::REGISTRATION.to_string()])
         .filter(|n| !n.starts_with("K="))
         .collect();
+    // Names the menus and captions look up at run time: document units, DXF drawing units and grid sizes.
+    let unit_names: BTreeSet<&str> = vectorcraft_doc::Unit::ALL
+        .iter()
+        .map(|u| u.label())
+        .chain(vectorcraft_cad::import::UNITS_NAMES)
+        .chain(vectorcraft_doc::GridSize::ALL.iter().map(|g| g.label()))
+        .collect();
 
     for lang in Lang::all().filter(|l| l.complete_menus()) {
         let code = lang.code();
@@ -1458,6 +1465,7 @@ fn untranslated_report() {
         add(code, "render-site labels", render_site.collect());
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
         add(code, "profile question words", framework_word_gaps(&catalog, lang));
+        add(code, "unit and grid size names", unit_names.iter().filter(|n| !has(lang, n)).map(|n| n.to_string()).collect());
     }
 
     // The menu labels as the menus show them, with what menu strings don't hold: the labels

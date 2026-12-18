@@ -701,9 +701,12 @@ mod tests {
     #[test]
     fn menus_show_their_choices_in_the_interface_language() {
         use crate::i18n::LangExt as _;
-        crate::i18n::set_current(crate::i18n::Lang::from_code("pt-br").expect("pt-br registered"));
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let words = ["Points", "Medium", "RGB Color", "Units"];
+        let [points, medium, rgb, units] = words.map(|w| crate::i18n::tr(pt, w));
+        assert_eq!(words.map(|w| crate::i18n::tr(pt, w) != w), [true; 4], "pt-br translates {words:?}");
+        crate::i18n::set_current(pt);
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.session.prefs.interface_language = "pt-br".into();
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         let mut panel = Panel::new(app, crate::tests::picks::dialogs);
         panel.room(vec2(1280.0, 1100.0));
@@ -714,15 +717,15 @@ mod tests {
             panel.frame();
         };
         tab(&mut panel, "General");
-        let units_shown = (panel.shows_value("Pontos"), panel.shows_value("Points"));
-        panel.click_role("Unidades", Role::COMBO_BOX);
+        let units_shown = (panel.shows_value(points), panel.shows_value("Points"));
+        panel.click_role(units, Role::COMBO_BOX);
         panel.key(Key::ArrowDown, Modifiers::NONE);
         panel.key(Key::Enter, Modifiers::NONE);
         let picked = panel_values(&panel)["units"].clone();
         tab(&mut panel, "Transparency");
-        let size_shown = (panel.shows_value("Médio"), panel.shows_value("Medium"));
+        let size_shown = (panel.shows_value(medium), panel.shows_value("Medium"));
         tab(&mut panel, "Color");
-        let mode_shown = (panel.shows_value("Cor RGB"), panel.shows_value("RGB Color"));
+        let mode_shown = (panel.shows_value(rgb), panel.shows_value("RGB Color"));
         crate::i18n::set_current(crate::i18n::Lang::EN);
         assert_eq!([units_shown, size_shown, mode_shown], [(true, false); 3], "Units, Grid Size and Color Mode: {:?}", panel.values());
         assert_eq!(picked, json!("Picas"), "the field keeps the English unit name");
@@ -732,12 +735,15 @@ mod tests {
     #[test]
     fn an_open_dialog_follows_a_language_change() {
         use crate::i18n::LangExt as _;
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let points = crate::i18n::tr(pt, "Points");
+        assert_ne!(points, "Points", "pt-br translates Points");
         let mut panel = setup_panel("General");
-        let english = (panel.shows_value("Points"), panel.shows_value("Pontos"));
-        crate::i18n::set_current(crate::i18n::Lang::from_code("pt-br").expect("pt-br registered"));
+        let english = (panel.shows_value("Points"), panel.shows_value(points));
+        crate::i18n::set_current(pt);
         panel.frame();
         panel.frame();
-        let translated = (panel.shows_value("Pontos"), panel.shows_value("Points"));
+        let translated = (panel.shows_value(points), panel.shows_value("Points"));
         crate::i18n::set_current(crate::i18n::Lang::EN);
         assert_eq!([english, translated], [(true, false); 2], "{:?}", panel.values());
     }
