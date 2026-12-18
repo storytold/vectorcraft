@@ -212,10 +212,12 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
 - UI: `ui_fonts()` (`crates/ui-egui/src/ui_fonts.rs`) hands them to the framework's interface font
   stack, which puts the UI language's faces after the interface face (ahead of it for a script
   that face lacks and that doesn't fit a Latin row, such as Georgian), then the other scripts'
-  faces, then the installed fonts it finds for other scripts on the desktop. On the web the
-  `startup` and `demand` faces of `crates/text/web-fonts.txt` are served under `fonts/ui/`
-  instead (`cargo xtask web-fonts`, the Trunk hook, publishes them there): the stack fetches the UI
-  language's at once and the others the first time text needs them.
+  faces, then the installed fonts it finds for other scripts on the desktop. On the web, interface
+  faces from `crates/text/web-fonts.txt` use the same content-addressed `fonts/<sha16>/<file>` URL
+  in both the served-face table and `WEB_FONTS`; `cargo xtask web-fonts` publishes those files
+  there. `startup` faces are ready before the first frame, `demand` faces load when interface text
+  needs their scripts, and `background+interface` faces also load into the document font database
+  after startup while remaining available to the interface stack.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
   By default, standard-size document tab titles use this face, scaled to the x-height of the
@@ -280,7 +282,10 @@ Desktop builds load craft-fonts' Arabic families into the document font database
 Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
-it fetches from beside the wasm, `startup` (before the app starts) or `background` (after):
+it fetches from beside the wasm: `startup` before the app starts, `background` after startup,
+`demand` when interface text needs their scripts, or `background+interface` for both document
+fallback and the interface stack. Adding a face makes it available to the existing loaded-face
+fallback order; the list does not impose a new Hangul or native fallback priority:
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest).

@@ -1946,10 +1946,10 @@ fn korean_text_uses_nanum_gothic_without_changing_latin_fallback() {
     let laid_out = layout(&db, &point("한글문서", korean_style));
     assert!(!laid_out.glyphs.is_empty());
     assert!(laid_out.glyphs.iter().all(|g| g.gid != 0 && !g.outline.elements().is_empty()), "no missing Hangul glyphs");
-    let missing_family_style = CharStyle { font_family: "Noto Sans KR".into(), ..style(20.0) };
+    let missing_family_style = CharStyle { font_family: "Noto Sans KR Missing Fixture 12677".into(), ..style(20.0) };
     let fallback = layout(&db, &point("한글문서", missing_family_style));
     assert!(!fallback.glyphs.is_empty());
-    assert!(fallback.glyphs.iter().all(|g| g.gid != 0), "a missing Noto Sans KR family still draws Hangul");
+    assert!(fallback.glyphs.iter().all(|g| g.gid != 0), "a missing Korean family still draws Hangul");
     assert!(fallback.glyphs.iter().all(|g| g.font_id == hangul.id()), "missing-family Hangul uses NanumGothic");
     assert_eq!(db.face_covering('a').unwrap().family, FALLBACK_FAMILY, "Latin keeps the existing fallback");
 }
