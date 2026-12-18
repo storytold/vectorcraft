@@ -252,7 +252,23 @@ effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setPara
 `effect.apply`. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and opens a
 question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add New):
 `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
-confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it.
+confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. With several objects selected, the list is
+the backmost object's, or the first selected object's when `aligned` is true or `item` is omitted and a row is active,
+and, without `index`, the applied effect's dialog edits the effect found and its match in each other object, as
+`effect.setParams` with `aligned: true` does, and not another effect at the same place in their lists. For a row named
+by `item` without `aligned: true` it adds `itemFallback: true`, so an object with no equal row uses its row at the
+same index; the object is edited only when that row has the effect's match, and is left out otherwise. Warp Options
+without `index`, unless `aligned` is true or `item` is omitted and a row is active,
+keeps the index of the Warp found
+instead and names only the objects that have a Warp there, of whatever style: Warps of different styles are edited
+together, and an object with another effect there is left out. A dialog opened with `index`, Warp Options and the 3D
+dialogs included, adds neither the match nor that filter: it sends that index with the `item` and `aligned` its
+caller gave. When `item` is omitted and a row is active, it edits the effect in that row instead, and its match in
+each other object's equal row, else in its row at the same index (`aligned: true` and `itemFallback: true`), whatever
+`aligned` its caller gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it reads no
+`aligned` and keeps no row, and its OK runs `svgFilter.apply` on the selection with the filter's name. Opened with
+`index`, it also sends that index and the `item` its caller gave; with no `item`, `svgFilter.apply` reads the active
+row at OK. Opened without `index`, it sends the name alone, so a given `item` is not used.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders
 for `scaleH`, `scaleV` (%) and `moveH`, `moveV` (pt), an angle dial for `rotate`, then `copies`, `reflectX`,
 `reflectY`, `reference` (0–8, the 9-point grid) and `random` (each object varies its own way, the same on every redraw).
@@ -538,7 +554,8 @@ group), from the toolbar into it to remove it, or within the toolbar to move it.
 place?}`, `toolbar.removeTool {tool, group?}` and `toolbar.reset` do the same for the current Basic or Advanced
 toolbar and return its slots; the edits (`ui.toolbar_edits`) are saved with the preferences. The drawer lists
 the tools one per row (icon, name, shortcut), each flyout group framed together under its heading; its ☰ menu
-has Reset and the Basic and Advanced toolbars. Its Show section (`toolbar.show {control?, on?}`, `control` one
+has the Basic and Advanced toolbars, the one the Tools panel shows checked (`window.toolbarAdvanced {advanced}`),
+then New Toolbar and Manage Toolbars, and its footer has Restore Defaults. Its Show section (`toolbar.show {control?, on?}`, `control` one
 of `fillStroke`, `coloring`, `drawMode`, `screenMode`) shows or hides the controls under the toolbar's tools,
 saved with the preferences (`ui.toolbar_show`). The toolbar names its groups only with Preferences › User
 Interface › Show Tool Group Labels, off as it ships (#1736).
@@ -615,10 +632,12 @@ action and flip an aimed, held, or placed arc with a free starting direction (`t
 (`window.quickPenToolbar.reset`). `docs/mcp.md` (Drawing with the Quick Pen tool) says where it sits.
 
 The Compound Shapes add-on's setting, `window.pathfinder.compoundShapes` (omitted params toggle; checked while on; kept with the
-preferences; off by default), swaps what a click and an Alt-click do on the Pathfinder panel's Shape Mode buttons: on, a click makes a
-compound shape (`object.compoundShape.make`) and Alt-click gives the permanent Pathfinder result. Selected members of a compound
-shape always take the clicked mode (`object.compoundShape.setMode`). Its submenu, Object › Plug-ins › Compound Shapes, also lists
-Make, Release and Expand Compound Shape.
+preferences; off by default), swaps what a click and an Alt-click do on the Shape Mode buttons (the Pathfinder panel's, the
+Properties panel's Pathfinder buttons and Unite Quick Action, and the Contextual Task Bar's Unite): on, a click makes a compound shape
+(`object.compoundShape.make`) and Alt-click gives the permanent Pathfinder result. With members of a compound shape selected, a
+click gives them the clicked mode (`object.compoundShape.setMode`) and Alt-click makes a compound shape of the two or more
+selected objects, whether the setting is on or off. The setting's submenu, Object › Plug-ins › Compound Shapes, also lists Make, Release and Expand
+Compound Shape.
 
 While the Free Transform tool (E) is active, a small widget appears near the canvas's top left. Its placement area
 excludes the scroll bar strips in modes that show them. The widget holds Constrain above the tool's three modes,
@@ -1176,9 +1195,11 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 `channel` for Curves and Levels, `points` for Curves, `color` for Shift to Color) and they preview live; set them with
 `ui.dialog.set` and `ui.dialog.confirm` to apply (Curves also has a graph: drag its points). Object → Vector
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
-`object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
-`screening`, `minDot`, `spread`, `seed`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the
-halftone as one undo step. The `screening` field accepts `am`, `hybrid` and `scattered`; `minDot` (1 to 20 percent) shows
+`object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `cyanVisible`, `cyanAngle`,
+`magentaVisible`, `magentaAngle`, `yellowVisible`, `yellowAngle`, `blackVisible`, `blackAngle`, `color`, `invert`,
+`clip`, `screening`, `minDot`, `spread`, `seed`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm`
+keeps the halftone as one undo step. The ink fields show only with `mode` `cmyk`; the ink angles run from −180° to 180°,
+and `scattered` hides them. The `screening` field accepts `am`, `hybrid` and `scattered`; `minDot` (1 to 20 percent) shows
 only with `hybrid`, and `spread` (0 to 100 percent) and `seed` (0 to 999999) only with `scattered`, which hides `style`,
 `shape` and `angle`.
 The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`,

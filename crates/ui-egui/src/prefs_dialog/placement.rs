@@ -43,7 +43,14 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Increments", &["keyboardIncrement", "constrainAngle", "cornerRadius", "pasteOffset"]),
             section(
                 "Drawing and Editing Paths",
-                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints", "easeArcEnds"],
+                &[
+                    "disableAutoAddDelete",
+                    "interpolateControlPoints",
+                    "deleteKeepsPathsJoined",
+                    "doubleClickAddsAnchorPoints",
+                    "easeArcEnds",
+                    "paintbrushClickDrawsDot",
+                ],
             ),
             section(
                 "Objects and Transform",
@@ -177,6 +184,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "constructionGuides",
                     "constructionAngles",
                     "typePathAngleTicks",
+                    "rotationAngleTicks",
                 ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
@@ -191,7 +199,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "showCenterlineCommand"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },

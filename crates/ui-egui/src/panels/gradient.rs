@@ -1106,6 +1106,53 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     Stack::new().fill_width().show(ui, |ui, _| body(app, ui));
 }
 
+/// The active proxy and the direct controls that can change without a document edit.
+pub(crate) fn memo_inputs(app: &VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
+    use crate::dock::inputs;
+
+    let session = &app.session;
+    let edit = inputs::text_context(app, ctx);
+    let proxy = inputs::derived(
+        ctx,
+        "gradient-proxy",
+        (
+            session.active().map(|st| (st.uid, st.reverts, st.revision)),
+            inputs::selection(app, ctx),
+            inputs::editing(app, ctx),
+            inputs::tool_options(app, ctx),
+            session.tool_id(),
+            session.fill_active,
+            super::color_key(),
+            edit,
+        ),
+        || {
+            let draft = fill_draft(app).map(|draft| match draft {
+                FillDraft::Solid(paint) => Some(paint),
+                FillDraft::Mixed => None,
+            });
+            let current = draft.is_none().then(|| current(app)).flatten();
+            let stroke = (!session.fill_active && current.is_some()).then(|| session.proxy_stroke_mode()).flatten();
+            (draft, current, stroke, session.gradient_owner())
+        },
+    );
+    (
+        (part_hidden(app, HIDE_OPTIONS), part_hidden(app, HIDE_PRESETS), session.prefs.show_contour_gradient),
+        (session.selected_stop_mark(), session.shown_stop(), session.selected_midpoint_mark()),
+        session.selected_freeform_point(),
+        proxy,
+    )
+}
+
+/// Continue processing the ramp and Location field until the gesture or its restoration settles.
+pub(crate) fn memo_pending(app: &VectorcraftApp) -> bool {
+    let panel = &app.ui.gradient_panel;
+    panel.ramp.is_some()
+        || panel.location_scrub.as_ref().is_some_and(|scrub| !scrub.retired)
+        || panel.location_lost
+        || panel.location_restored
+        || panel.location_restore.is_some()
+}
+
 /// The panel's rows, top to bottom. Hide Options leaves the thumbnail, the proxy and the slider;
 /// a freeform gradient shows its section in place of the angle, aspect and slider.
 fn body(app: &mut VectorcraftApp, ui: &mut Ui) {

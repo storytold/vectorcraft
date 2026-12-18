@@ -423,6 +423,147 @@ fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
 }
 
 #[test]
+fn reselect_graphic_style_ignores_a_layer_id_reused_after_undo() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let first = rect(&mut s, 20.0, 20.0, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"id": first.0, "name": "Red"}));
+    let second = rect(&mut s, 40.0, 20.0, "#0000ff");
+    run(&mut s, "graphicStyle.new", json!({"id": second.0, "name": "Blue"}));
+
+    let layer = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "graphicStyle.apply", json!({"id": layer.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, Some(layer));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+
+    let replacement = id(&run(&mut s, "layer.new", json!({"top": true})));
+    assert_eq!(replacement, layer);
+    run(&mut s, "graphicStyle.apply", json!({"id": replacement.0, "name": "Blue"}));
+    for command in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.none", json!({}));
+    assert!(s.execute("select.reselect", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().selection, Default::default());
+}
+
+fn graphic_style_with_targeted_layer() -> (Session, NodeId, NodeId) {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let first = rect(&mut s, 20.0, 20.0, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"id": first.0, "name": "Red"}));
+
+    let layer = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "graphicStyle.apply", json!({"id": layer.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+    (s, first, layer)
+}
+
+#[test]
+fn reselect_graphic_style_restores_the_targeted_layer_after_redo() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    for command in ["edit.undo", "edit.undo"] {
+        run(&mut s, command, json!({}));
+    }
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+    for command in ["edit.redo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+}
+
+#[test]
+fn reselect_graphic_style_restores_a_layer_deleted_again_by_redo() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    run(&mut s, "layer.delete", json!({"id": layer.0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+}
+
+#[test]
+fn canceled_undo_group_preserves_the_reselect_layer_for_redo() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    for command in ["edit.undo", "edit.undo"] {
+        run(&mut s, command, json!({}));
+    }
+
+    s.begin_undo_group();
+    let replacement = id(&run(&mut s, "layer.new", json!({"top": true})));
+    assert_eq!(replacement, layer);
+    s.end_undo_group(true);
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+
+    for command in ["edit.redo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+}
+
+#[test]
+fn canceled_undo_group_does_not_rebind_a_new_reselect_layer() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    for command in ["edit.undo", "edit.undo"] {
+        run(&mut s, command, json!({}));
+    }
+
+    s.begin_undo_group();
+    let replacement = id(&run(&mut s, "layer.new", json!({"top": true, "name": "Replacement"})));
+    assert_eq!(replacement, layer);
+    run(&mut s, "graphicStyle.apply", json!({"id": replacement.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": replacement.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.node(replacement).is_none());
+    s.end_undo_group(true);
+
+    for command in ["edit.redo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.none", json!({}));
+    assert!(s.execute("select.reselect", &json!({})).is_err());
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+}
+
+#[test]
+fn canceled_undo_group_keeps_a_new_reselect_query_on_an_existing_layer() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    s.begin_undo_group();
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+
+    run(&mut s, "layer.delete", json!({"id": layer.0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+    s.end_undo_group(true);
+    assert!(s.doc().unwrap().doc.node(layer).is_some());
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+}
+
+#[test]
 fn reselect_reads_a_targeted_layer_row_from_the_layer_stack() {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 800, "height": 600}));

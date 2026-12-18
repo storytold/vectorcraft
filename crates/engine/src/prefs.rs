@@ -72,6 +72,10 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
+    /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
+    /// the click draws nothing.
+    pub paintbrush_click_draws_dot: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -265,6 +269,7 @@ pub struct Prefs {
     pub measurement_labels: bool,
     pub spacing_guides: bool,
     pub distance_guides: bool,
+    pub rotation_angle_ticks: bool,
     pub snap_to_last_location: bool,
     pub force_snap_to_grid: bool,
     pub snapping_tolerance: f64,
@@ -284,6 +289,7 @@ pub struct Prefs {
     pub fonts_folder: String,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
@@ -693,6 +699,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            paintbrush_click_draws_dot: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -796,6 +803,7 @@ impl Default for Prefs {
             measurement_labels: true,
             spacing_guides: true,
             distance_guides: true,
+            rotation_angle_ticks: false,
             snap_to_last_location: false,
             force_snap_to_grid: true,
             snapping_tolerance: 4.0,
@@ -807,6 +815,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             plugins_folder: String::new(),
+            show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
             scratch_secondary: s("None"),

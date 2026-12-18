@@ -12,6 +12,18 @@ use crate::{BatchStepGroups, DocState, EngineError};
 pub(crate) const RESTORED_SELECTION: &str = "restoredSelection";
 /// A drawing's selection restoration keeps the new-art paints set during the preview.
 pub(crate) const KEEP_NEW_ART_PAINTS: &str = "keepNewArtPaints";
+/// Journal metadata for a preview, and the commands run inside it, that a command from outside the interaction took
+/// off the document ([`crate::Session::put_back_interaction`]). A replay runs the steps and then puts back the
+/// new-art paints, the swatch change record, the selected gradient marks and Appearance row, and the art, the
+/// selection, the undo history and open undo group, the current layer, the highlighted rows and variable and the
+/// isolation of the document active when the batch began. The preview's paint does not go into Recent Colors. What the
+/// steps did elsewhere, such as a copy to the clipboard or a saved file, stays, and so does the Caps Lock override the
+/// host set. Only a replay reads it.
+pub(crate) const DISCARDED_PREVIEW: &str = "discardedPreview";
+/// Journal metadata next to [`DISCARDED_PREVIEW`]: the live preview left the art as it was, so the dates a save inside
+/// it stamped stayed on the document. A replay puts the art back and keeps the created and modified dates the steps
+/// left.
+pub(crate) const PREVIEW_KEPT_ART: &str = "previewKeptArt";
 
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
@@ -105,7 +117,16 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
         super::super::edit::settle_interaction(s)?;
         s.plugin_events_batch_settled(open);
     }
-    let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
+    let saved = (
+        s.paint.clone(),
+        s.fill_active,
+        s.draw_mode,
+        s.draw_inside,
+        s.draw_mode_picks,
+        s.clipboard.clone(),
+        s.untitled_counter,
+        s.explicit_undo_group.clone(),
+    );
     let (clipboard_copied, copies) = (s.clipboard_copied, s.copies);
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
@@ -149,7 +170,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
             s.notify_text_tool("batch.rollBack");
             s.active = active;
             s.sync_front_profiles();
-            (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
+            (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
@@ -162,20 +183,71 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
     };
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing {
-        s.remember_pending_paint();
+        let discarded = s.replaying && p.get(DISCARDED_PREVIEW) == Some(&Value::Bool(true));
+        // The live interaction dropped the preview's paint without adding it to Recent Colors.
+        if discarded {
+            s.pending_paint = None;
+        } else {
+            s.remember_pending_paint();
+        }
+        // The document whose history a discarded preview puts back: its undo tip keeps the paints it recorded.
+        let restored = if discarded { active.and_then(|i| start.get(i)).map(|st| st.uid) } else { None };
         for st in &mut s.docs {
             if let Some(mut it) = st.interaction.take() {
                 // Redo restores the new-art colors the whole batch left, not the ones right after a
                 // color-mode step.
-                if let Some((_, after)) = &mut it.color_mode_paints {
+                if let Some((_, after)) = it.color_mode_paints.as_mut().filter(|_| restored != Some(st.uid)) {
                     after.clone_from(&s.paint);
                     s.batch_paint_docs.push(st.uid);
                 }
                 st.keep_interaction(it);
             }
         }
-        if cmds.iter().any(|step| step["command"] == "select.none") {
+        // A discarded preview puts its selection back below, and the live preview never told the tool of a deselection.
+        if !discarded && cmds.iter().any(|step| step["command"] == "select.none") {
             s.notify_deselection();
+        }
+        if discarded {
+            s.batch_steps = None;
+            // The live preview's swatch edits were taken back without reaching the frontends.
+            s.swatch_renames = swatch_renames;
+            s.paint.clone_from(&saved.0);
+            s.put_gradient_marks(gradient_marks);
+            s.active_appearance_item = appearance_item;
+            // A `view.capsLock` step in the live preview left the host's override flag alone.
+            s.caps_lock_set = caps_lock.1;
+            if let Some(before) = active.and_then(|i| start.get(i))
+                && let Some(st) = s.docs.iter_mut().find(|d| d.uid == before.uid)
+            {
+                // The document from before the batch comes back, the same one the live session kept. After a preview
+                // that kept the art, the dates a save inside it stamped stay.
+                let mut back = before.doc.clone();
+                let dates = |d: &Document| (d.metadata.created, d.metadata.modified);
+                let kept_art = p.get(PREVIEW_KEPT_ART) == Some(&Value::Bool(true));
+                if kept_art && dates(&back) != dates(&st.doc) {
+                    let restored = Arc::make_mut(&mut back);
+                    (restored.metadata.created, restored.metadata.modified) = dates(&st.doc);
+                }
+                // A document that differs only in the dates a save stamped stays as the save left it, also when the save
+                // stamped the dates it already had: it is the document the save marked as saved.
+                if !(kept_art && (Arc::ptr_eq(&back, &st.doc) || *back == *st.doc)) {
+                    if st.doc.peek_next_id() > before.doc.peek_next_id() {
+                        st.rollbacks += 1;
+                    }
+                    st.doc = back;
+                }
+                st.selection.clone_from(&before.selection);
+                st.history = before.history.clone();
+                // Keeping the steps' interaction moved the open undo group's baseline; the live preview never did.
+                st.undo_group.clone_from(&before.undo_group);
+                st.active_layer = before.active_layer;
+                st.layer_rows.clone_from(&before.layer_rows);
+                st.variables_highlight.clone_from(&before.variables_highlight);
+                st.isolation = before.isolation;
+                st.isolation_changes = before.isolation_changes;
+                st.revision += 1;
+                super::super::globaledit::follow_history(st);
+            }
         }
     }
     // The batch journals itself, whichever document it ends in.
@@ -345,6 +417,13 @@ fn run_steps(
                 None => return Err(step_error(&e.to_string())),
             },
         };
+        // Capture requested steps before restored-selection prefixes are inserted or unchanged
+        // SVG edits are omitted. Nested shape trails have a different depth and keep their notes.
+        if let Some(kept) = &mut s.batch_input_notes
+            && kept.depth == s.depth
+        {
+            super::action_batch::keep_step_note(kept, c.get("params"), &noted)?;
+        }
         if keep_paints {
             // The enclosing batch inherits after its last step, so use the restored source.
             s.note_defaults_only();

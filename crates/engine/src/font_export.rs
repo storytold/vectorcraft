@@ -125,24 +125,220 @@ pub fn glyph_coverage(mapped: &[(char, usize)], sample: &str) -> Coverage {
     coverage
 }
 
+/// Built-in character sets for glyph coverage, by name, as inclusive first and last code points.
+pub const CHARACTER_SETS: [(&str, &[(char, char)]); 6] = [
+    ("Basic Latin", &[('A', 'Z'), ('a', 'z')]),
+    ("Western European", &[('\u{C0}', '\u{D6}'), ('\u{D8}', '\u{F6}'), ('\u{F8}', '\u{FF}')]),
+    ("Central European", &[('\u{100}', '\u{17F}')]),
+    ("Greek", &[('\u{386}', '\u{386}'), ('\u{388}', '\u{38A}'), ('\u{38C}', '\u{38C}'), ('\u{38E}', '\u{3A1}'), ('\u{3A3}', '\u{3CE}')]),
+    ("Cyrillic", &[('\u{400}', '\u{45F}')]),
+    ("Digits", &[('0', '9')]),
+];
+pub const MAX_CUSTOM_CHARACTER_SETS: usize = 32;
+const MAX_CHARACTER_SET_NAME: usize = 64;
+const MAX_CHARACTER_SET_LENGTH: usize = 4096;
+pub const MAX_ADDED_GLYPH_ARTBOARDS: usize = 1000;
+
+/// The characters of the built-in set `name`, in code point order.
+pub fn builtin_character_set(name: &str) -> Option<String> {
+    CHARACTER_SETS.iter().find(|(set, _)| *set == name).map(|&(_, ranges)| set_characters(ranges))
+}
+
+fn set_characters(ranges: &[(char, char)]) -> String {
+    ranges.iter().flat_map(|&(first, last)| first..=last).collect()
+}
+
+/// Checks the name and characters of a custom character set.
+pub fn validate_character_set(name: &str, characters: &str) -> Result<(), String> {
+    let count = name.chars().count();
+    if name.trim() != name || !(1..=MAX_CHARACTER_SET_NAME).contains(&count) {
+        return Err("Name each character set with 1 to 64 characters and no leading or trailing spaces.".into());
+    }
+    if CHARACTER_SETS.iter().any(|(builtin, _)| builtin.eq_ignore_ascii_case(name)) {
+        return Err(format!("A built-in character set already uses this name.\n{name}"));
+    }
+    if !(1..=MAX_CHARACTER_SET_LENGTH).contains(&characters.chars().count()) {
+        return Err(format!("Enter 1 to 4,096 characters for each character set.\n{name}"));
+    }
+    if !characters.chars().all(supported_glyph) {
+        return Err(format!("Use only characters that can have glyph artboards in a character set.\n{name}"));
+    }
+    Ok(())
+}
+
+/// The saved custom sets that pass [`validate_character_set`].
+fn saved_character_sets(doc: &Document) -> BTreeMap<String, String> {
+    let mut sets: BTreeMap<String, String> = doc
+        .unknown
+        .get(KEY)
+        .and_then(|settings| settings.get("characterSets"))
+        .and_then(|sets| serde_json::from_value(sets.clone()).ok())
+        .unwrap_or_default();
+    sets.retain(|name, characters| validate_character_set(name, characters).is_ok());
+    sets
+}
+
+/// The characters a command checks: `characters`, or the built-in or saved set `characterSet`.
+fn requested_characters(doc: &Document, p: &Value, cmd: &'static str) -> crate::Result<String> {
+    match (p.get("characters"), p.get("characterSet")) {
+        (Some(characters), None) => characters.as_str().map(str::to_owned).ok_or_else(|| bad(cmd, "Enter characters to check.")),
+        (None, Some(set)) => {
+            let name = set.as_str().ok_or_else(|| bad(cmd, "The character set must be a name."))?;
+            builtin_character_set(name)
+                .or_else(|| saved_character_sets(doc).remove(name))
+                .ok_or_else(|| bad(cmd, format!("Unknown character set: {name}")))
+        }
+        (Some(_), Some(_)) => Err(bad(cmd, "Pass characters or characterSet, not both.")),
+        (None, None) => Err(bad(cmd, "Enter characters to check.")),
+    }
+}
+
 pub(crate) fn coverage(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     const CMD: &str = "document.fontCoverage";
     let options = p.as_object().ok_or_else(|| bad(CMD, "Specify font coverage options."))?;
-    if options.keys().any(|key| !matches!(key.as_str(), "characters" | "sequence")) {
+    if options.keys().any(|key| !matches!(key.as_str(), "characters" | "characterSet" | "sequence")) {
         return Err(bad(CMD, "Unknown font coverage option."));
     }
     let doc = &session.doc()?.doc;
-    let sequence = p
-        .get("sequence")
-        .or_else(|| doc.unknown.get(KEY).and_then(|settings| settings.get("sequence")))
-        .map(|value| value.as_str().ok_or_else(|| bad(CMD, "The character sequence must be text.")))
-        .transpose()?
-        .unwrap_or("");
-    let characters = p.get("characters").and_then(Value::as_str).ok_or_else(|| bad(CMD, "Enter characters to check."))?;
+    let sequence = coverage_sequence(doc, p, CMD)?;
+    let characters = requested_characters(doc, p, CMD)?;
     let mapped = glyph_artboards(doc, sequence).map_err(|error| bad(CMD, error))?;
-    let summary = glyph_coverage(&mapped, characters);
+    let summary = glyph_coverage(&mapped, &characters);
     let glyphs: Vec<_> = mapped.iter().map(|(ch, index)| json!({"character": ch, "index": index})).collect();
     Ok(json!({"glyphs": glyphs, "missing": summary.missing, "unsupported": summary.unsupported}))
+}
+
+fn coverage_sequence<'a>(doc: &'a Document, p: &'a Value, cmd: &'static str) -> crate::Result<&'a str> {
+    Ok(p.get("sequence")
+        .or_else(|| doc.unknown.get(KEY).and_then(|settings| settings.get("sequence")))
+        .map(|value| value.as_str().ok_or_else(|| bad(cmd, "The character sequence must be text.")))
+        .transpose()?
+        .unwrap_or(""))
+}
+
+/// One row of the character set coverage report.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct SetCoverage {
+    pub name: String,
+    pub custom: bool,
+    /// Distinct supported characters in the set.
+    pub total: usize,
+    pub mapped: usize,
+    pub missing: usize,
+}
+
+/// The distinct characters of a character list that cannot be glyphs, in order. Unlike sample
+/// text, a list counts spaces and line breaks among them.
+fn listed_unsupported(characters: &str) -> Vec<char> {
+    let mut seen = BTreeSet::new();
+    characters.chars().filter(|&ch| !supported_glyph(ch) && seen.insert(ch)).collect()
+}
+
+/// Coverage of every built-in set and then every valid custom set in `custom`, by name.
+pub fn character_set_coverage(mapped: &[(char, usize)], custom: &BTreeMap<String, String>) -> Vec<SetCoverage> {
+    let builtin = CHARACTER_SETS.iter().map(|&(name, ranges)| (name.to_owned(), false, set_characters(ranges)));
+    let custom = custom
+        .iter()
+        .filter(|(name, characters)| validate_character_set(name, characters).is_ok())
+        .map(|(name, characters)| (name.clone(), true, characters.clone()));
+    builtin
+        .chain(custom)
+        .map(|(name, custom, characters)| {
+            let total = characters.chars().collect::<BTreeSet<_>>().len();
+            let missing = glyph_coverage(mapped, &characters).missing.len();
+            SetCoverage { name, custom, total, mapped: total - missing, missing }
+        })
+        .collect()
+}
+
+pub(crate) fn set_coverage(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.fontCharacterSetCoverage";
+    let options = p.as_object().ok_or_else(|| bad(CMD, "Specify character set coverage options."))?;
+    if options.keys().any(|key| key != "sequence") {
+        return Err(bad(CMD, "Unknown character set coverage option."));
+    }
+    let doc = &session.doc()?.doc;
+    let mapped = glyph_artboards(doc, coverage_sequence(doc, p, CMD)?).map_err(|error| bad(CMD, error))?;
+    Ok(json!({"sets": character_set_coverage(&mapped, &saved_character_sets(doc))}))
+}
+
+pub(crate) fn add_glyph_artboards(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.addGlyphArtboards";
+    let options = p.as_object().ok_or_else(|| bad(CMD, "Specify the characters to add."))?;
+    if options.keys().any(|key| !matches!(key.as_str(), "characters" | "characterSet" | "autoSpace")) {
+        return Err(bad(CMD, "Unknown glyph artboard option."));
+    }
+    let doc = &session.doc()?.doc;
+    let characters = requested_characters(doc, p, CMD)?;
+    let auto_space = glyph_auto_space(doc, p, CMD)?;
+    let unsupported = listed_unsupported(&characters);
+    let mut planned = plan_glyph_artboards(doc, &characters, auto_space)?;
+    // Nothing to add is never an error, even on a drawing already past the glyph limit.
+    if planned.is_empty() {
+        return Ok(json!({"indices": [], "unsupported": unsupported}));
+    }
+    // A typing session ends here as `session.edit` would end it, so that the places avoid what was typed.
+    if !session.previewing && crate::cmd::typing_in_progress(session) {
+        crate::cmd::settle_interaction(session)?;
+        planned = plan_glyph_artboards(&session.doc()?.doc, &characters, auto_space)?;
+    }
+    let indices = session.edit("Add Glyph Artboards", move |d, _| {
+        let first = d.artboards.len();
+        for mut board in planned {
+            board.id = d.next_artboard_id();
+            d.artboards.push(board);
+        }
+        Ok((first..d.artboards.len()).collect::<Vec<_>>())
+    })?;
+    Ok(json!({"indices": indices, "unsupported": unsupported}))
+}
+
+/// The artboards that map the characters of `characters` that no artboard maps yet, placed in order.
+fn plan_glyph_artboards(doc: &Document, characters: &str, auto_space: bool) -> crate::Result<Vec<vectorcraft_doc::Artboard>> {
+    const CMD: &str = "document.addGlyphArtboards";
+    let mut scratch = doc.without_edit_modes().into_owned();
+    require_saved_artboard_name_mapping(&scratch).map_err(|error| bad(CMD, error))?;
+    let mut mapped = glyph_artboards(&scratch, "").map_err(|error| bad(CMD, error))?;
+    let missing = glyph_coverage(&mapped, characters).missing;
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    if missing.len() > MAX_ADDED_GLYPH_ARTBOARDS {
+        return Err(bad(CMD, "Add at most 1,000 glyph artboards at a time."));
+    }
+    if mapped.len() + missing.len() > MAX_MAPPED_GLYPHS {
+        return Err(bad(CMD, GLYPH_LIMIT_ERROR));
+    }
+    let artwork_bounds = glyph_artwork_bounds(&scratch);
+    let mut planned = Vec::with_capacity(missing.len());
+    for &ch in &missing {
+        // Each artboard is placed as document.addGlyphArtboard would place it after the ones before it.
+        let source = glyph_source(&scratch, &mapped);
+        let (x, y, width) = glyph_artboard_place(&scratch, source, &artwork_bounds, auto_space, CMD)?;
+        let rect = Rect::new(x, y, x + width, y + source.height());
+        // The commit below assigns ids; next_artboard_id would advance the counter the clone shares.
+        let board = new_glyph_artboard(0, ch, rect);
+        let at = mapped.partition_point(|&(glyph, _)| glyph < ch);
+        mapped.insert(at, (ch, scratch.artboards.len()));
+        scratch.artboards.push(board.clone());
+        planned.push(board);
+    }
+    Ok(planned)
+}
+
+fn new_glyph_artboard(id: u32, ch: char, rect: Rect) -> vectorcraft_doc::Artboard {
+    vectorcraft_doc::Artboard {
+        id,
+        name: format!("U+{:04X}", u32::from(ch)),
+        rect,
+        locked: false,
+        show_center_mark: false,
+        show_cross_hairs: false,
+        show_video_safe_areas: false,
+        video_ruler_pixel_aspect_ratio: 1.0,
+        color: None,
+        guide_label: None,
+    }
 }
 
 /// Adding an artboard would leave a saved positional mapping one character short.
@@ -157,12 +353,21 @@ pub(crate) fn add_glyph_artboard(session: &mut crate::Session, p: &Value) -> cra
     let ch =
         chars.next().filter(|&ch| supported_glyph(ch) && chars.next().is_none()).ok_or_else(|| bad(CMD, "Enter one supported glyph character."))?;
     let doc = &session.doc()?.doc;
-    let auto_space = match p.get("autoSpace") {
-        Some(value) => value.as_bool().ok_or_else(|| bad(CMD, "Auto Space must be a boolean."))?,
-        None => doc.unknown.get(KEY).and_then(|settings| settings.get("autoSpace")).and_then(Value::as_bool).unwrap_or_default(),
-    };
-    let params = plan_glyph_artboard(doc, ch, auto_space)?;
+    let auto_space = glyph_auto_space(doc, p, CMD)?;
+    let mut params = plan_glyph_artboard(doc, ch, auto_space)?;
+    // A typing session ends here as artboard.new would end it, so that the place avoids what was typed.
+    if !session.previewing && crate::cmd::typing_in_progress(session) {
+        crate::cmd::settle_interaction(session)?;
+        params = plan_glyph_artboard(&session.doc()?.doc, ch, auto_space)?;
+    }
     crate::cmd::layer::artboard_new(session, &params)
+}
+
+fn glyph_auto_space(doc: &Document, p: &Value, cmd: &'static str) -> crate::Result<bool> {
+    Ok(match p.get("autoSpace") {
+        Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "Auto Space must be a boolean."))?,
+        None => doc.unknown.get(KEY).and_then(|settings| settings.get("autoSpace")).and_then(Value::as_bool).unwrap_or_default(),
+    })
 }
 
 fn plan_glyph_artboard(doc: &Document, ch: char, auto_space: bool) -> crate::Result<Value> {
@@ -176,16 +381,34 @@ fn plan_glyph_artboard(doc: &Document, ch: char, auto_space: bool) -> crate::Res
     if mapped.len() >= MAX_MAPPED_GLYPHS {
         return Err(bad(CMD, GLYPH_LIMIT_ERROR));
     }
-    let index = mapped.first().map_or(0, |&(_, index)| index);
-    let source = doc.artboards.get(index).map_or(Rect::new(0., 0., 612., 792.), |board| board.rect);
-    let artwork_bounds = glyph_artwork_bounds(doc);
-    let rect = glyph_artboard_room(doc, source, &artwork_bounds)?;
-    let width = glyph_copy_width(doc, source, rect, &artwork_bounds);
-    if !auto_space && !GLYPH_ADVANCE_RANGE.contains(&rounded_advance(width, source.height())) {
-        return Err(bad(CMD, "Resize the source glyph artboard or turn on Fit margins to visible outlines."));
-    }
+    let source = glyph_source(doc, &mapped);
+    let (x, y, width) = glyph_artboard_place(doc, source, &glyph_artwork_bounds(doc), auto_space, CMD)?;
     let name = format!("U+{:04X}", u32::from(ch));
-    Ok(json!({"name": name, "x": rect.x0, "y": rect.y0, "width": width, "height": source.height()}))
+    Ok(json!({"name": name, "x": x, "y": y, "width": width, "height": source.height()}))
+}
+
+/// The artboard a new glyph copies its size from: the first mapped character in Unicode order, or the first artboard.
+fn glyph_source(doc: &Document, mapped: &[(char, usize)]) -> Rect {
+    let index = mapped.first().map_or(0, |&(_, index)| index);
+    doc.artboards.get(index).map_or(Rect::new(0., 0., 612., 792.), |board| board.rect)
+}
+
+/// The top-left corner and width of a new glyph artboard copied from `source`.
+fn glyph_artboard_place(
+    doc: &Document,
+    source: Rect,
+    artwork_bounds: &[Rect],
+    auto_space: bool,
+    cmd: &'static str,
+) -> crate::Result<(f64, f64, f64)> {
+    let rect = glyph_artboard_room(doc, source, artwork_bounds)?;
+    let width = glyph_copy_width(doc, source, rect, artwork_bounds);
+    // Check the rectangle the artboard is stored with, which can round away from the requested size far from the origin.
+    let stored = Rect::new(rect.x0, rect.y0, rect.x0 + width, rect.y0 + source.height());
+    if !auto_space && !GLYPH_ADVANCE_RANGE.contains(&rounded_advance(stored.width(), stored.height())) {
+        return Err(bad(cmd, "Resize the source glyph artboard or turn on Fit margins to visible outlines."));
+    }
+    Ok((rect.x0, rect.y0, width))
 }
 
 fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[Rect]) -> f64 {
@@ -832,6 +1055,33 @@ pub fn validate_png_sample(sample: &str) -> Result<(), String> {
     proof_lines(sample, true).map(|_| ())
 }
 
+/// Checks the web font package's sample limits before a save destination is chosen.
+pub fn validate_web_sample(sample: &str) -> Result<(), String> {
+    web_sample_lines(sample).map(|_| ())
+}
+
+/// The specimen's lines. A line ends at a line feed, a carriage return or both, as it does in the
+/// HTML page.
+fn web_sample_lines(sample: &str) -> Result<Vec<&str>, String> {
+    let error = || "Use 1 to 20 proof lines of up to 80 characters each.".to_owned();
+    let mut lines = Vec::new();
+    let mut rest = sample;
+    loop {
+        if lines.len() == 20 {
+            return Err(error());
+        }
+        let end = rest.find(['\r', '\n']);
+        let line = &rest[..end.unwrap_or(rest.len())];
+        if line.chars().take(81).count() > 80 {
+            return Err(error());
+        }
+        lines.push(line);
+        let Some(end) = end else { break };
+        rest = &rest[end + if rest[end..].starts_with("\r\n") { 2 } else { 1 }..];
+    }
+    Ok(lines)
+}
+
 pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
     let lines = proof_lines(sample, true)?;
     if lines.len() == 1 {
@@ -844,6 +1094,116 @@ pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Fe
         sheet.data_mut()[start..start + row.data().len()].copy_from_slice(row.data());
     }
     Ok(sheet)
+}
+
+/// The files of a web font package: the WOFF2 and WOFF fonts, a CSS file whose `@font-face` rule
+/// lists the WOFF2 file first and the WOFF file as its fallback, and an HTML specimen that sets
+/// each sample line in the font. The specimen repeats the rule with both fonts embedded, so it
+/// opens from a local folder without a web server. The sample takes 1 to 20 lines of up to 80
+/// characters each.
+pub fn web_package_files(letters: &Letters, family: &str, pairs: &str, sample: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let lines = web_sample_lines(sample)?;
+    let crate::font_formats::WebFonts { ttf, woff2, woff } = crate::font_formats::web_fonts(letters, family, pairs)?;
+    let family = family.trim();
+    let style = letters.plan.style;
+    let stem = crate::cmd::library::file_stem_for(&format!("{family}-{}", style.label().replace(' ', "")));
+    let face = WebFace::read(&ttf, style.italic())?;
+    let url = url_path(&stem);
+    let name = css_string(family);
+    let rule = |src: &str| {
+        format!(
+            "@font-face {{\n  font-family: {name};\n  src: {src};\n  font-weight: {};\n{}  font-style: {};\n  font-display: swap;\n}}\n",
+            face.weight, face.stretch, face.style
+        )
+    };
+    let css = rule(&format!("url(\"{url}.woff2\") format(\"woff2\"), url(\"{url}.woff\") format(\"woff\")"));
+    let embedded = rule(&format!(
+        "url(\"data:font/woff2;base64,{}\") format(\"woff2\"), url(\"data:font/woff;base64,{}\") format(\"woff\")",
+        vectorcraft_format::base64_encode(&woff2),
+        vectorcraft_format::base64_encode(&woff)
+    ));
+    let title = vectorcraft_svg::xml_escape(&format!("{family} {}", style.label()));
+    let mut specimen = String::new();
+    for line in lines {
+        let text = if line.is_empty() { "&#160;".to_owned() } else { vectorcraft_svg::xml_escape(line) };
+        specimen.push_str(&format!("<p dir=\"auto\">{text}</p>\n"));
+    }
+    let shown_style = if style.italic() { "italic" } else { "normal" };
+    let html = format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<style>\n{embedded}.specimen {{ font-family: {name}; font-weight: {}; font-style: {shown_style}; font-size: 48px; line-height: 1.25; }}\n.specimen p {{ margin: 0; white-space: pre-wrap; }}\n</style>\n</head>\n<body>\n<h1>{title}</h1>\n<div class=\"specimen\">\n{specimen}</div>\n</body>\n</html>\n",
+        face.default_weight
+    );
+    Ok(vec![
+        (format!("{stem}.woff2"), woff2),
+        (format!("{stem}.woff"), woff),
+        (format!("{stem}.css"), css.into_bytes()),
+        (format!("{stem}.html"), html.into_bytes()),
+    ])
+}
+
+/// The web font package as one ZIP archive.
+pub fn web_package(letters: &Letters, family: &str, pairs: &str, sample: &str) -> Result<Vec<u8>, String> {
+    fileio::zip::store(&web_package_files(letters, family, pairs, sample)?)
+}
+
+/// The `@font-face` descriptors of a compiled face. A variable face lists its weight, width and
+/// slant axis ranges.
+struct WebFace {
+    weight: String,
+    stretch: String,
+    style: String,
+    default_weight: u16,
+}
+
+impl WebFace {
+    fn read(ttf: &[u8], italic: bool) -> Result<Self, String> {
+        use skrifa::{MetadataProvider, raw::TableProvider};
+        let font = skrifa::FontRef::new(ttf).map_err(|e| e.to_string())?;
+        let default_weight = font.os2().map_err(|e| e.to_string())?.us_weight_class();
+        let axes = font.axes();
+        let range = |tag: &[u8; 4]| axes.iter().find(|axis| axis.tag() == skrifa::Tag::new(tag)).map(|axis| (axis.min_value(), axis.max_value()));
+        let weight = range(b"wght").map_or_else(|| default_weight.to_string(), |(min, max)| format!("{min:.0} {max:.0}"));
+        let stretch = range(b"wdth").map_or_else(String::new, |(min, max)| format!("  font-stretch: {min:.0}% {max:.0}%;\n"));
+        // A negative slnt value leans to the right, which CSS writes as a positive oblique angle.
+        let style = match range(b"slnt") {
+            _ if italic => "italic".to_owned(),
+            Some((min, max)) => format!("oblique {:.0}deg {:.0}deg", 0. - max, 0. - min),
+            None => "normal".to_owned(),
+        };
+        Ok(Self { weight, stretch, style, default_weight })
+    }
+}
+
+/// A CSS string. Quotes, backslashes, angle brackets and control characters are escaped, so the
+/// string can also appear inside an HTML `style` element.
+fn css_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '<' | '>' => out.push_str(&format!("\\{:x} ", u32::from(ch))),
+            _ if ch.is_control() => out.push_str(&format!("\\{:x} ", u32::from(ch))),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A relative URL path for a file name, with every byte outside the unreserved set percent-encoded.
+fn url_path(name: &str) -> String {
+    let mut out = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
@@ -864,6 +1224,8 @@ struct Settings {
     pairs: String,
     #[serde(default)]
     sample: String,
+    #[serde(default, rename = "characterSets", skip_serializing_if = "BTreeMap::is_empty")]
+    character_sets: BTreeMap<String, String>,
 }
 
 fn default_margin() -> u16 {
@@ -886,6 +1248,12 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     if settings.margin > 500 {
         return Err(bad(CMD, "Use an integer margin from 0 to 500."));
     }
+    if settings.character_sets.len() > MAX_CUSTOM_CHARACTER_SETS {
+        return Err(bad(CMD, "Save at most 32 custom character sets."));
+    }
+    for (name, characters) in &settings.character_sets {
+        validate_character_set(name, characters).map_err(|e| bad(CMD, e))?;
+    }
     let st = session.doc()?;
     let ArtboardMapping { mut letters, .. } = map_artboards(
         &st.doc.without_edit_modes(),
@@ -897,6 +1265,17 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     )
     .map_err(|e| bad(CMD, e))?;
     settings.features.validate_draft(&mut letters, settings.auto_space).map_err(|e| bad(CMD, e))?;
+    let attaches = |ch| letters.plan.anchors.attaches(ch);
+    let first_source = crate::font_components::first_sources_until(&settings.features.components, attaches).map_err(|e| bad(CMD, e))?;
+    let fitted = |ch: char| settings.auto_space && !settings.features.glyph_metrics.contains_key(&ch);
+    let advance = |ch: char| {
+        let source = first_source(ch);
+        if attaches(source) {
+            return 0;
+        }
+        if fitted(source) { crate::font_spacing::MAX_AUTO_ADVANCE } else { letters[&source].1 }
+    };
+    crate::font_opentype::validate_ligature_caret_bounds(&letters, advance).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
         return Ok(json!({"changed":false}));
@@ -953,7 +1332,14 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(cmd, "Specify a nonempty path."))).transpose()?;
     if let Some(dest) = path {
         crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
-        if session.documents().iter().filter_map(|doc| doc.path.as_deref().or(doc.links_from.as_deref())).any(|path| fileio::same_file(path, dest)) {
+        // A drawing saved under a new name keeps the file it was read from in `links_from`.
+        if session
+            .documents()
+            .iter()
+            .flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()])
+            .flatten()
+            .any(|path| fileio::same_file(path, dest))
+        {
             return Err(bad(cmd, "Choose a font destination other than an open drawing."));
         }
         for doc in session.documents() {
@@ -1017,8 +1403,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     }
     let family = text("family")?.ok_or_else(|| bad(cmd, "Specify a font family."))?;
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
-    let bytes = if matches!(format, "png" | "csv") {
-        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+    let bytes = if matches!(format, "png" | "csv" | "web") {
         let default: String = letters.keys().take(80).collect();
         let requested_sample = text("sample")?;
         let sample = if format == "csv" && p.get("sample").is_some() {
@@ -1026,6 +1411,13 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         } else {
             requested_sample.filter(|s| !s.is_empty()).unwrap_or(&default)
         };
+        if format == "web" {
+            let files = web_package_files(&letters, family, pairs, sample).map_err(|e| bad(cmd, e))?;
+            let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+            let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
+            return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len(),"files":names}));
+        }
+        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         if format == "csv" {
             spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
         } else {
@@ -1033,11 +1425,37 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         }
     } else {
         if p.get("sample").is_some() {
-            return Err(bad(cmd, "Only PNG and CSV proofs accept sample text."));
+            return Err(bad(cmd, "Only PNG proofs, CSV proofs and web font packages accept sample text."));
         }
         export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
     fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))
+}
+
+/// The saved family name and style of a drawing, or `None` when it has no saved font settings.
+pub fn saved_family_style(doc: &Document) -> Option<(String, Style)> {
+    let settings: Settings = serde_json::from_value(doc.unknown.get(KEY)?.clone()).ok()?;
+    Some((settings.family.trim().to_owned(), settings.features.style))
+}
+
+/// Exports a drawing with its saved font settings, as `document.exportFont` does without overrides.
+pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, String> {
+    let settings: Settings = doc
+        .unknown
+        .get(KEY)
+        .and_then(|saved| serde_json::from_value(saved.clone()).ok())
+        .ok_or("Save font settings in each drawing of the collection.")?;
+    let mut letters = collect_outlines(
+        doc,
+        &settings.sequence,
+        settings.baseline,
+        settings.auto_space,
+        settings.margin,
+        OutlineUse::Output(format),
+        &settings.features,
+    )?;
+    settings.features.apply(&mut letters)?;
+    export(&letters, &settings.family, &settings.pairs, format)
 }
 
 pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters, String> {
@@ -1092,6 +1510,30 @@ struct ArtboardMapping {
     boards: Vec<GlyphBoard>,
     sampled: Option<String>,
     families: Vec<Vec<char>>,
+    /// The weight family drawings a sample or a single glyph needs, kept when the mapping leaves them out.
+    master_boards: Vec<GlyphBoard>,
+}
+
+/// The boards of every weight family linked to a glyph of `focus`. Families that share a glyph
+/// choose their contours together, so a family linked through another one is collected too.
+fn linked_master_boards(features: &Features, boards: &[GlyphBoard], focus: &str) -> Vec<GlyphBoard> {
+    let mut linked: BTreeSet<_> = focus.chars().collect();
+    let mut pending = features.weight_master_families();
+    let family_glyphs: BTreeSet<char> = pending.iter().flatten().copied().collect();
+    loop {
+        let count = pending.len();
+        pending.retain(|family| {
+            if !family.iter().any(|ch| linked.contains(ch)) {
+                return true;
+            }
+            linked.extend(family);
+            false
+        });
+        if pending.len() == count {
+            break;
+        }
+    }
+    boards.iter().filter(|(ch, _, _)| linked.contains(ch) && family_glyphs.contains(ch)).copied().collect()
 }
 
 fn needs_shared_outline(base: char, sample: Option<&str>) -> bool {
@@ -1180,9 +1622,12 @@ fn map_artboards(
             Ok::<_, String>(required.into_iter().collect::<String>())
         })
         .transpose()?;
+    // A sample or a single glyph can leave out drawings that decide which contours a weight family exports.
+    let focus = if let OutlineUse::MetricDefaults(character) = use_for { Some(character.to_string()) } else { sampled.clone() };
+    let mut master_boards = focus.map(|focus| linked_master_boards(features, &boards, &focus)).unwrap_or_default();
     let format = MetricOutline::for_use(use_for, features.true_type_bearings != Some(false));
     let families = if let OutlineUse::MetricDefaults(character) = use_for {
-        let masters = if matches!(format, MetricOutline::TrueType) { features.metric_masters()?.remove(&character) } else { None };
+        let masters = if matches!(format, MetricOutline::TrueType) { features.character_masters(character)? } else { None };
         boards.retain(|(ch, _, _)| *ch == character || masters.as_ref().is_some_and(|masters| masters.contains(ch)));
         masters.into_iter().map(|masters| std::iter::once(character).chain(masters).collect()).collect()
     } else {
@@ -1198,6 +1643,9 @@ fn map_artboards(
             }
         }
     }
+    if master_boards.iter().all(|(ch, _, _)| boards.iter().any(|(kept, _, _)| kept == ch)) {
+        master_boards.clear();
+    }
     if !auto_space && !metric_defaults {
         for (ch, r, _) in &boards {
             if sampled.as_ref().is_none_or(|sample| sample.contains(*ch))
@@ -1208,7 +1656,7 @@ fn map_artboards(
             }
         }
     }
-    Ok(ArtboardMapping { letters, boards, sampled, families })
+    Ok(ArtboardMapping { letters, boards, sampled, families, master_boards })
 }
 
 struct OutlineSource<'a> {
@@ -1499,6 +1947,163 @@ fn apply_fitted_metric_origins(
 
 type GlyphShapes = BTreeMap<char, Vec<(PathData, FillRule)>>;
 
+/// The contours a weight master family exports.
+enum FamilyContours {
+    /// Every glyph keeps its drawn contours, which already match.
+    Drawn,
+    /// Every glyph uses its resolved fill, which matches only after combining overlaps.
+    Resolved(BezPath),
+}
+
+fn resolved_fill(ch: char, paths: &[(PathData, FillRule)]) -> Result<BezPath, String> {
+    let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
+    craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
+        .map(|fill| fill.to_bezpath())
+        .map_err(|e| format!("The glyph paths could not be combined.\n{ch} {e:?}"))
+}
+
+/// Whether every path has the first path's element count and element types.
+fn matching_master_structure(paths: &[BezPath]) -> bool {
+    let Some((first, rest)) = paths.split_first() else { return false };
+    !first.is_empty()
+        && rest.iter().all(|path| {
+            path.elements().len() == first.elements().len()
+                && path.elements().iter().zip(first.elements()).all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b))
+        })
+}
+
+fn compatible_master_contours(paths: &[BezPath]) -> bool {
+    let Some((first, rest)) = paths.split_first() else { return false };
+    matching_master_structure(paths) && rest.iter().all(|path| crate::font_design::matching_master_winding(first, path))
+}
+
+/// Whether TrueType conversion keeps every drawn contour, which it can collapse where the combined fill
+/// leaves it out. Each drawing is checked where export places it. Without `fitting`, the drawings stay
+/// where their artboards put them. With `fitting`, the visible fills and margin of automatic margins,
+/// each visible fill moves to the margin. A drawing marked in `custom` has custom metrics and can also
+/// keep its artboard position, so both of its positions are checked.
+fn drawn_masters_convert(drawn: &[BezPath], fitting: Option<(&[BezPath], u16)>, custom: &[bool]) -> bool {
+    let converts = |placed: &[BezPath]| crate::font_design::masters(&placed.iter().collect::<Vec<_>>()).is_ok();
+    let Some((visible, margin)) = fitting else { return converts(drawn) };
+    let mut fitted = Vec::with_capacity(drawn.len());
+    for ((path, fill), &custom) in drawn.iter().zip(visible).zip(custom) {
+        let placed = if custom {
+            crate::font_spacing::fit_origin(path, fill, margin)
+        } else {
+            crate::font_spacing::spacing_from_visible(path, fill, margin).map(|(placed, _)| placed)
+        };
+        match placed {
+            Ok(placed) => fitted.push(placed),
+            // A drawing with custom metrics that cannot be fitted keeps its artboard position.
+            Err(_) if custom => fitted.push(path.clone()),
+            // Export fits the visible fill of a drawing that cannot be fitted itself.
+            Err(_) => return false,
+        }
+    }
+    if !converts(&fitted) {
+        return false;
+    }
+    if !custom.contains(&true) {
+        return true;
+    }
+    let kept: Vec<_> = drawn.iter().zip(fitted).zip(custom).map(|((path, placed), &custom)| if custom { path.clone() } else { placed }).collect();
+    converts(&kept)
+}
+
+/// Merges weight master families that share a glyph, since a glyph can be a master of one family and the base of another.
+fn linked_families(families: Vec<Vec<char>>) -> Vec<BTreeSet<char>> {
+    let mut groups: Vec<BTreeSet<char>> = Vec::new();
+    for family in families {
+        let mut group: BTreeSet<char> = family.into_iter().collect();
+        groups.retain(|other| {
+            if other.is_disjoint(&group) {
+                return true;
+            }
+            group.extend(other);
+            false
+        });
+        groups.push(group);
+    }
+    groups
+}
+
+/// Chooses one contour source for each group of weight master families whose glyphs are all drawn.
+/// Drawn contours are kept when they match. When their structure differs or they do not convert,
+/// the resolved fills are used if those match.
+/// `shapes` holds every drawing of the families, including drawings that a kerning sample leaves out.
+/// Without `keep_drawn`, families whose drawn contours match are left to the per-glyph choice.
+/// `margin` is the automatic margin, if automatic margins are on.
+/// `custom` tells which glyphs export places with custom metrics.
+fn family_contours(
+    shapes: &GlyphShapes,
+    families: Vec<Vec<char>>,
+    keep_drawn: bool,
+    margin: Option<u16>,
+    custom: impl Fn(char) -> bool,
+) -> BTreeMap<char, FamilyContours> {
+    let mut chosen = BTreeMap::new();
+    for group in linked_families(families) {
+        let Some(members) = group.iter().map(|ch| shapes.get(ch).map(|paths| (*ch, paths))).collect::<Option<Vec<_>>>() else { continue };
+        let drawn: Option<Vec<_>> = members
+            .iter()
+            .map(|(_, paths)| match paths.as_slice() {
+                [(p, FillRule::NonZero)] => Some(p.to_bezpath()),
+                _ => None,
+            })
+            .collect();
+        // The fills are combined only when the choice needs them.
+        let resolve = || members.iter().map(|(ch, paths)| resolved_fill(*ch, paths).ok()).collect::<Option<Vec<_>>>();
+        let mut resolved = None;
+        if let Some(drawn) = &drawn
+            && matching_master_structure(drawn)
+        {
+            if !compatible_master_contours(drawn) {
+                // Drawings that differ only in winding keep the winding check of export.
+                continue;
+            }
+            // Only automatic margins move the visible fill to a margin.
+            let fitting = match margin {
+                Some(margin) => match resolved.get_or_insert_with(resolve) {
+                    Some(visible) => Some((visible.as_slice(), margin)),
+                    // Export cannot fit drawings whose fills cannot be combined.
+                    None => continue,
+                },
+                None => None,
+            };
+            let custom: Vec<_> = group.iter().map(|&ch| custom(ch)).collect();
+            if drawn_masters_convert(drawn, fitting, &custom) {
+                if keep_drawn {
+                    chosen.extend(group.into_iter().map(|ch| (ch, FamilyContours::Drawn)));
+                }
+                continue;
+            }
+        }
+        let Some(resolved) = resolved.unwrap_or_else(resolve) else { continue };
+        if compatible_master_contours(&resolved) {
+            chosen.extend(group.into_iter().zip(resolved).map(|(ch, fill)| (ch, FamilyContours::Resolved(fill))));
+        }
+    }
+    chosen
+}
+
+/// Adds every glyph of each family that shares a glyph with `glyphs`, until no family adds more.
+fn spread_to_families<'a>(glyphs: &mut BTreeSet<char>, families: impl Iterator<Item = &'a Vec<char>> + Clone) {
+    if glyphs.is_empty() {
+        return;
+    }
+    loop {
+        let count = glyphs.len();
+        for family in families.clone() {
+            if family.iter().any(|ch| glyphs.contains(ch)) {
+                glyphs.extend(family);
+            }
+        }
+        if glyphs.len() == count {
+            return;
+        }
+    }
+}
+
 fn required_shared_glyphs(families: &[Vec<char>], sample: Option<&str>, auto_space: bool, features: &Features) -> BTreeSet<char> {
     let required_families = families.iter().filter(|family| needs_shared_outline(family[0], sample));
     let mut required: BTreeSet<_> = required_families.clone().flatten().copied().collect();
@@ -1591,9 +2196,11 @@ fn collect_outlines(
     if margin > 500 {
         return Err("Use an integer margin from 0 to 500.".into());
     }
-    features.check_composed_metrics()?;
+    let only = if let OutlineUse::MetricDefaults(character) = use_for { Some(character) } else { None };
+    features.check_composed_metrics(only)?;
     let doc = &*doc.without_edit_modes();
-    let ArtboardMapping { mut letters, boards, sampled, mut families } = map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
+    let ArtboardMapping { mut letters, boards, sampled, mut families, master_boards } =
+        map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
     let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
@@ -1608,25 +2215,48 @@ fn collect_outlines(
     let point_bearing = features.true_type_bearings != Some(false);
     let metric_outline = MetricOutline::for_use(use_for, point_bearing);
     let preserve_unspaced = !auto_space && (sample.is_none() || !point_bearing || features.kerning_uses_true_type_outlines(&letters));
-    let mut outlines = BTreeMap::new();
-    let mut visible_fallbacks = BTreeSet::new();
-    for (ch, paths) in shapes {
-        let resolve_fill = || {
-            let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
-            craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
-                .map(|fill| fill.to_bezpath())
-                .map_err(|e| format!("The glyph paths could not be combined.\n{ch} {e:?}"))
-        };
-        let (outline, visible_for_fit) = match paths.as_slice() {
+    // Kerning without TrueType measurement compares these paths directly, so it keeps the visible fill there.
+    // CFF kerning converts the outlines first and then resolves their fill, as export does.
+    let kerning_ink = matches!(use_for, OutlineUse::Kerning(_)) && point_bearing && !features.kerning_uses_true_type_outlines(&letters);
+    // Weight masters export one contour structure for the whole family, whatever the metrics and spacing.
+    let weight_families = features.weight_master_families();
+    // Drawings that the sample does not need cannot stop the suggestion, so their errors only skip the family.
+    let master_shapes = if master_boards.is_empty() { None } else { Some(collect_glyph_shapes(doc, &master_boards, |_| false)?) };
+    let family_shapes = master_shapes.as_ref().unwrap_or(&shapes);
+    // The glyph that metric defaults are for gets custom metrics when they are saved, so it uses the contours export then chooses.
+    let custom = |ch| only == Some(ch) || features.glyph_metrics.contains_key(&ch);
+    let mut master_contours = family_contours(family_shapes, weight_families.clone(), !kerning_ink, auto_space.then_some(margin), custom);
+    // The outline export uses for a glyph, and the visible fill that automatic margins fit.
+    let source = |ch: char, paths: &[(PathData, FillRule)], family: Option<FamilyContours>| {
+        let resolve_fill = || resolved_fill(ch, paths);
+        let drawn_family = matches!(family, Some(FamilyContours::Drawn));
+        match (family, paths) {
+            (Some(FamilyContours::Resolved(fill)), _) => (Ok(fill), None),
             // The reference used to initialize a bearing must match the source contour
             // reference used once the glyph has explicit metrics. Fit the visible fill
             // and move the source contours by the same amount, including for weight masters.
-            [(p, FillRule::NonZero)] if metric_defaults || preserve_metric_contours.contains(&ch) => {
+            (_, [(p, FillRule::NonZero)]) if drawn_family || metric_defaults || preserve_metric_contours.contains(&ch) => {
                 (Ok(p.to_bezpath()), auto_space.then(resolve_fill))
             }
-            [(p, FillRule::NonZero)] if preserve_unspaced && p.to_bezpath().area() != 0. => (Ok(p.to_bezpath()), None),
+            (_, [(p, FillRule::NonZero)]) if preserve_unspaced && p.to_bezpath().area() != 0. => (Ok(p.to_bezpath()), None),
             _ => (resolve_fill(), None),
-        };
+        }
+    };
+    // Whether fitting the outline fails where fitting its visible fill succeeds.
+    let needs_visible_fallback = |ch: char, outline: &BezPath, visible: &BezPath| {
+        if let Some(metric) = features.glyph_metrics.get(&ch) {
+            crate::font_spacing::fit_origin(outline, visible, margin).is_err()
+                && metric_outline.validate(outline, metric.left_bearing, point_bearing, || crate::font_design::outline(outline)).is_err()
+                && crate::font_spacing::fit_origin(visible, visible, margin).is_ok()
+        } else {
+            crate::font_spacing::spacing_from_visible(outline, visible, margin).is_err()
+                && crate::font_spacing::spacing_from_visible(visible, visible, margin).is_ok()
+        }
+    };
+    let mut outlines = BTreeMap::new();
+    let mut visible_fallbacks = BTreeSet::new();
+    for (ch, paths) in shapes {
+        let (outline, visible_for_fit) = source(ch, &paths, master_contours.remove(&ch));
         let outline = match outline {
             Ok(outline) => outline,
             Err(error) if required(ch) => return Err(error),
@@ -1634,37 +2264,26 @@ fn collect_outlines(
         };
         if let Some(Ok(visible)) = &visible_for_fit
             && !visible.is_empty()
+            && needs_visible_fallback(ch, &outline, visible)
         {
-            let use_visible = if let Some(metric) = features.glyph_metrics.get(&ch) {
-                crate::font_spacing::fit_origin(&outline, visible, margin).is_err()
-                    && metric_outline.validate(&outline, metric.left_bearing, point_bearing, || crate::font_design::outline(&outline)).is_err()
-                    && crate::font_spacing::fit_origin(visible, visible, margin).is_ok()
-            } else {
-                crate::font_spacing::spacing_from_visible(&outline, visible, margin).is_err()
-                    && crate::font_spacing::spacing_from_visible(visible, visible, margin).is_ok()
-            };
-            if use_visible {
-                visible_fallbacks.insert(ch);
-            }
+            visible_fallbacks.insert(ch);
         }
         outlines.insert(ch, (outline, visible_for_fit));
+    }
+    // A family drawing that the sample leaves out still moves its family to the visible fill, as in a full export.
+    for (ch, paths) in master_shapes.iter().flatten().filter(|(ch, _)| !outlines.contains_key(*ch)) {
+        if let (Ok(outline), Some(Ok(visible))) = source(*ch, paths, master_contours.remove(ch))
+            && !visible.is_empty()
+            && needs_visible_fallback(*ch, &outline, &visible)
+        {
+            visible_fallbacks.insert(*ch);
+        }
     }
     families.retain(|family| {
         needs_shared_outline(family[0], sample) || family.iter().all(|ch| outlines.get(ch).is_some_and(|(outline, _)| !outline.is_empty()))
     });
-    if !visible_fallbacks.is_empty() {
-        loop {
-            let count = visible_fallbacks.len();
-            for family in &families {
-                if family.iter().any(|ch| visible_fallbacks.contains(ch)) {
-                    visible_fallbacks.extend(family);
-                }
-            }
-            if visible_fallbacks.len() == count {
-                break;
-            }
-        }
-    }
+    // A drawn weight family falls back to its visible fill together, with or without custom metrics.
+    spread_to_families(&mut visible_fallbacks, families.iter().chain(&weight_families));
 
     let mut fitted_origins = BTreeMap::new();
     let mut unexportable_helpers = BTreeSet::new();
@@ -2052,6 +2671,377 @@ mod tests {
             "explicit invalid input is still rejected"
         );
         assert!(session.execute("document.exportFont", &json!({"format":"ttf","sequence":"AVC"})).is_err(), "a full export validates every metric");
+        Ok(())
+    }
+
+    struct ContourCount(usize);
+
+    impl ttf_parser::OutlineBuilder for ContourCount {
+        fn move_to(&mut self, _: f32, _: f32) {
+            self.0 += 1;
+        }
+        fn line_to(&mut self, _: f32, _: f32) {}
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn close(&mut self) {}
+    }
+
+    /// The left edge of the contours wider than 10 units, which leaves out narrow canceled contours.
+    struct VisibleLeft(f32, f32, f32);
+
+    impl VisibleLeft {
+        fn new() -> Self {
+            Self(f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY)
+        }
+        fn point(&mut self, x: f32) {
+            self.1 = self.1.min(x);
+            self.2 = self.2.max(x);
+        }
+        fn finish(&mut self) {
+            if self.2 - self.1 > 10. {
+                self.0 = self.0.min(self.1);
+            }
+            (self.1, self.2) = (f32::INFINITY, f32::NEG_INFINITY);
+        }
+    }
+
+    impl ttf_parser::OutlineBuilder for VisibleLeft {
+        fn move_to(&mut self, x: f32, _: f32) {
+            self.finish();
+            self.point(x);
+        }
+        fn line_to(&mut self, x: f32, _: f32) {
+            self.point(x);
+        }
+        fn quad_to(&mut self, x1: f32, _: f32, x: f32, _: f32) {
+            self.point(x1);
+            self.point(x);
+        }
+        fn curve_to(&mut self, x1: f32, _: f32, x2: f32, _: f32, x: f32, _: f32) {
+            self.point(x1);
+            self.point(x2);
+            self.point(x);
+        }
+        fn close(&mut self) {
+            self.finish();
+        }
+    }
+
+    fn two_contours(first: Rect, second: Rect) -> BezPath {
+        let mut path = first.to_path(0.1);
+        path.extend(second.to_path(0.1).iter());
+        path
+    }
+
+    #[test]
+    fn weight_masters_keep_matching_drawn_contours_with_automatic_margins() -> crate::Result<()> {
+        let command = "document.exportFont";
+        // The light stem overlaps itself and the heavy stems do not, so only the drawn contours match.
+        let light = two_contours(Rect::new(0., 0., 150., 200.), Rect::new(50., 0., 200., 200.));
+        let heavy = two_contours(Rect::new(0., 0., 120., 200.), Rect::new(140., 0., 260., 200.));
+        let doc = metric_artboards([('A', light), ('B', heavy), ('V', Rect::new(0., 0., 200., 200.).to_path(0.1))])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"weightMasters":"A=B"});
+        let result = session.execute(command, &json!({"format":"ttf","family":"Drawn Masters","autoSpace":true,"margin":50,"features":features}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        assert!(face.is_variable());
+        let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+        let mut contours = ContourCount(0);
+        let bounds = face.outline_glyph(a, &mut contours).ok_or_else(|| bad(command, "Missing A outline."))?;
+        // Both drawn contours are kept, and the margins are measured from the visible fill.
+        assert_eq!(contours.0, 2);
+        assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(a)), (50, 250, Some(300)));
+        let suggestions = session.execute("document.suggestKerning", &json!({"sample":"AV","autoSpace":true,"margin":50,"features":features}))?;
+        assert_eq!(suggestions["pairs"], "AV -50");
+        Ok(())
+    }
+
+    #[test]
+    fn weight_masters_use_matching_combined_fills_with_custom_metrics() -> crate::Result<()> {
+        let command = "document.exportFont";
+        // The light drawing repeats its contour, so only the combined fills match the heavy drawing.
+        let light = two_contours(Rect::new(0., 0., 200., 200.), Rect::new(0., 0., 200., 200.));
+        let doc =
+            metric_artboards([('A', light), ('B', Rect::new(0., 0., 260., 200.).to_path(0.1)), ('V', Rect::new(0., 0., 200., 200.).to_path(0.1))])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let metric = json!({"advance":600,"leftBearing":30});
+        for (metrics, pair) in [(json!({"A":metric}), "AV -440"), (json!({"B":metric}), "AV -350"), (json!({"A":metric,"B":metric}), "AV -440")] {
+            for true_type in [true, false] {
+                let features = json!({"weightMasters":"A=B","trueTypeBearings":true_type,"glyphMetrics":metrics});
+                let case = format!("metrics {metrics}, TrueType bearings {true_type}");
+                let result = session
+                    .execute(command, &json!({"format":"ttf","family":"Combined Masters","autoSpace":false,"margin":50,"features":features}))?;
+                let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+                let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+                let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+                let mut contours = ContourCount(0);
+                let bounds = face.outline_glyph(a, &mut contours).ok_or_else(|| bad(command, "Missing A outline."))?;
+                assert_eq!(contours.0, 1, "{case}");
+                if metrics.get("A").is_some() {
+                    assert_eq!((bounds.x_min, face.glyph_hor_advance(a)), (30, Some(600)), "{case}");
+                }
+                let suggestions =
+                    session.execute("document.suggestKerning", &json!({"sample":"AV","autoSpace":false,"margin":50,"features":features}))?;
+                assert_eq!(suggestions["pairs"], pair, "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a rectangle and its reverse, which cancel under the nonzero rule.
+    fn with_canceled(mut path: BezPath, canceled: Rect) -> BezPath {
+        let canceled = canceled.to_path(0.1);
+        path.extend(canceled.iter());
+        path.extend(canceled.reverse_subpaths());
+        path
+    }
+
+    fn av_suggestion(session: &mut crate::Session, params: &serde_json::Value) -> crate::Result<i16> {
+        let command = "document.suggestKerning";
+        let result = session.execute(command, params)?;
+        let pairs = result["pairs"].as_str().ok_or_else(|| bad(command, "Missing suggestions."))?;
+        crate::font_design::parse_pairs(pairs)
+            .map_err(|error| bad(command, error))?
+            .into_iter()
+            .find_map(|(left, right, delta)| (left == 'A' && right == 'V').then_some(delta))
+            .ok_or_else(|| bad(command, "Missing AV suggestion."))
+    }
+
+    #[test]
+    fn kerning_uses_the_exported_family_contours_when_the_sample_leaves_out_a_master() -> crate::Result<()> {
+        // Only the combined fills match, and the drawn light contours reach left of the visible fill.
+        let light = with_canceled(Rect::new(100., 0., 300., 200.).to_path(0.1), Rect::new(0., 0., 50., 200.));
+        let doc =
+            metric_artboards([('A', light), ('B', Rect::new(0., 0., 260., 200.).to_path(0.1)), ('V', Rect::new(0., 0., 200., 200.).to_path(0.1))])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for true_type in [true, false] {
+            let features = json!({"weightMasters":"A=B","trueTypeBearings":true_type,"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+            let params = |sample: &str| json!({"sample":sample,"autoSpace":false,"margin":50,"features":features});
+            let without_master = av_suggestion(&mut session, &params("AV"))?;
+            assert_eq!(without_master, av_suggestion(&mut session, &params("AVB"))?, "TrueType bearings {true_type}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_measures_the_visible_fill_of_drawn_weight_masters() -> crate::Result<()> {
+        let suggestion = |light: BezPath, heavy: BezPath| -> crate::Result<i16> {
+            let doc = metric_artboards([('A', light), ('B', heavy), ('V', Rect::new(0., 0., 200., 200.).to_path(0.1))])?;
+            let mut session = crate::Session::new();
+            session.add_document(doc, None);
+            av_suggestion(&mut session, &json!({"sample":"AV","autoSpace":true,"margin":50,"features":{"weightMasters":"A=B"}}))
+        };
+        let plain = suggestion(Rect::new(0., 0., 200., 200.).to_path(0.1), Rect::new(0., 0., 260., 200.).to_path(0.1))?;
+        // The drawn contours match, and each drawing has canceled contours right of its visible fill.
+        let light = with_canceled(Rect::new(0., 0., 200., 200.).to_path(0.1), Rect::new(300., 0., 350., 200.));
+        let heavy = with_canceled(Rect::new(0., 0., 260., 200.).to_path(0.1), Rect::new(400., 0., 450., 200.));
+        assert_eq!(suggestion(light, heavy)?, plain);
+        Ok(())
+    }
+
+    #[test]
+    fn weight_masters_use_combined_fills_when_drawn_contours_collapse() -> crate::Result<()> {
+        let command = "document.exportFont";
+        // The drawn contours match, but the narrow canceled contours collapse when they are rounded:
+        // in place, or only once the margin moves the visible fill from x=0.25 to a whole unit.
+        for (left, canceled) in [(0., 300.), (0.25, 300.4)] {
+            let light = with_canceled(Rect::new(left, 0., left + 200., 200.).to_path(0.1), Rect::new(canceled, 0., canceled + 0.2, 200.));
+            let heavy = with_canceled(Rect::new(left, 0., left + 260., 200.).to_path(0.1), Rect::new(canceled + 100., 0., canceled + 100.2, 200.));
+            let doc = metric_artboards([('A', light), ('B', heavy)])?;
+            let mut session = crate::Session::new();
+            session.add_document(doc, None);
+            let result = session.execute(
+                command,
+                &json!({"format":"ttf","family":"Collapsed Masters","autoSpace":true,"margin":50,"features":{"weightMasters":"A=B"}}),
+            )?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+            let mut contours = ContourCount(0);
+            let bounds = face.outline_glyph(a, &mut contours).ok_or_else(|| bad(command, "Missing A outline."))?;
+            assert_eq!((contours.0, bounds.x_min, bounds.x_max), (1, 50, 250), "left edge {left}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn weight_masters_keep_drawn_contours_that_collapse_only_at_a_fitted_margin() -> crate::Result<()> {
+        let command = "document.exportFont";
+        // The narrow canceled contours survive rounding in place and collapse only once a margin moves the visible fill.
+        let light = with_canceled(Rect::new(0.25, 0., 200.25, 200.).to_path(0.1), Rect::new(300.4, 0., 300.6, 200.));
+        let heavy = with_canceled(Rect::new(0.25, 0., 260.25, 200.).to_path(0.1), Rect::new(400.4, 0., 400.6, 200.));
+        let doc = metric_artboards([('A', light), ('B', heavy)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute(command, &json!({"format":"ttf","family":"In Place","autoSpace":false,"features":{"weightMasters":"A=B"}}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+        let mut contours = ContourCount(0);
+        face.outline_glyph(a, &mut contours).ok_or_else(|| bad(command, "Missing A outline."))?;
+        assert_eq!(contours.0, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn weight_masters_keep_drawn_contours_that_collapse_only_at_their_artboard_position() -> crate::Result<()> {
+        let command = "document.exportFont";
+        // The narrow canceled contours round to one unit where the artboard puts them and survive once the margin moves the visible fill.
+        let light = with_canceled(Rect::new(0.7, 0., 200.7, 200.).to_path(0.1), Rect::new(300.1, 0., 300.3, 200.));
+        let heavy = with_canceled(Rect::new(0.7, 0., 260.7, 200.).to_path(0.1), Rect::new(400.1, 0., 400.3, 200.));
+        let doc = metric_artboards([('A', light), ('B', heavy)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result =
+            session.execute(command, &json!({"format":"ttf","family":"Fitted","autoSpace":true,"margin":50,"features":{"weightMasters":"A=B"}}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+        let mut contours = ContourCount(0);
+        let bounds = face.outline_glyph(a, &mut contours).ok_or_else(|| bad(command, "Missing A outline."))?;
+        assert_eq!((contours.0, bounds.x_min), (3, 50));
+        Ok(())
+    }
+
+    #[test]
+    fn weight_masters_keep_wide_drawn_contours_at_their_artboard_position() -> crate::Result<()> {
+        let command = "document.exportFont";
+        // The canceled contours span 16,300 units, which fits the coordinate limits only where the artboard places them.
+        let wide = |ink: Rect| with_canceled(with_canceled(ink.to_path(0.1), Rect::new(-8000., 0., -7950., 200.)), Rect::new(8250., 0., 8300., 200.));
+        let doc = metric_artboards([('A', wide(Rect::new(0., 0., 200., 200.))), ('B', wide(Rect::new(0., 0., 260., 200.)))])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute(command, &json!({"format":"ttf","family":"Wide","autoSpace":false,"features":{"weightMasters":"A=B"}}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+        let mut contours = ContourCount(0);
+        face.outline_glyph(a, &mut contours).ok_or_else(|| bad(command, "Missing A outline."))?;
+        assert_eq!(contours.0, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn cff_kerning_converts_drawn_weight_masters_before_measuring_them() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let base = BezPath::from_svg("M0,0 L200,0 L200,4 L0,4 Z M150,0 L184,0 L224,4 L150,4 Z").map_err(|error| bad(command, error.to_string()))?;
+        let right = Rect::new(0., 0., 200., 2.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', base.clone()), ('H', base), ('V', right)])?, None);
+        // Auto Space moves the left edges to 50 and gives A an advance of 324. At the top of V,
+        // A's sloped edge is at 254 after rounding its endpoints, as the exported CFF outline has it.
+        let gap = 324 + 50 - 254;
+        let features = json!({"trueTypeBearings":false,"weightMasters":"A=H"});
+        let suggestion = session.execute(command, &json!({"sample":"AV","autoSpace":true,"margin":50,"gap":gap,"features":features}))?;
+        assert_eq!(suggestion["pairs"], "");
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_falls_back_to_visible_fill_for_a_master_the_sample_leaves_out() -> crate::Result<()> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        for (name, rect) in [("B", Rect::new(700., 0., 16720., 1000.)), ("V", Rect::new(16800., 0., 17400., 1000.))] {
+            let mut board = doc.artboards[0].clone();
+            board.id = doc.artboards.len() as u32 + 1;
+            board.name = name.into();
+            board.rect = rect;
+            doc.artboards.push(board);
+        }
+        let layer = doc.layers[0].id;
+        // A has canceled contours left of its ink. Fitting B's margin moves its canceled contour past the coordinate limit.
+        let light = with_canceled(Rect::new(100., 500., 300., 700.).to_path(0.1), Rect::new(0., 500., 50., 700.));
+        let heavy = with_canceled(Rect::new(710., 500., 970., 700.).to_path(0.1), Rect::new(700. + 15950., 500., 700. + 16000., 700.));
+        let right = Rect::new(16800., 500., 17000., 700.).to_path(0.1);
+        for (index, outline) in [light, heavy, right].into_iter().enumerate() {
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&outline), Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"weightMasters":"A=B","trueTypeBearings":false,"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        let params = |sample: &str| json!({"sample":sample,"autoSpace":true,"margin":50,"features":features});
+        assert_eq!(av_suggestion(&mut session, &params("AV"))?, av_suggestion(&mut session, &params("AVB"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn weight_masters_fall_back_to_visible_fill_together_without_custom_metrics() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut doc = Document::new(16020., 1000.);
+        doc.artboards[0].name = "A".into();
+        let mut board = doc.artboards[0].clone();
+        board.id += 1;
+        board.name = "B".into();
+        board.rect = Rect::new(16100., 0., 32120., 1000.);
+        doc.artboards.push(board);
+        let layer = doc.layers[0].id;
+        // Fitting the margin moves only the light canceled contour past the coordinate limit.
+        for (index, shift, canceled) in [(0, 0., 15950.), (1, 16100., 15000.)] {
+            let outline = with_canceled(
+                Rect::new(shift + 10., 500., shift + 210., 700.).to_path(0.1),
+                Rect::new(shift + canceled, 500., shift + canceled + 50., 700.),
+            );
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&outline), Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad(command, error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute(command, &json!({"format":"ttf","family":"Fallback","autoSpace":true,"features":{"weightMasters":"A=B"}}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+        let mut contours = ContourCount(0);
+        let bounds = face.outline_glyph(a, &mut contours).ok_or_else(|| bad(command, "Missing A outline."))?;
+        assert_eq!((contours.0, bounds.x_min, bounds.x_max), (1, 50, 250));
+        Ok(())
+    }
+
+    #[test]
+    fn metric_defaults_for_a_weight_master_use_the_exported_family_contours() -> crate::Result<()> {
+        // Only the combined fills match, and the heavy drawing has canceled contours left of its visible fill.
+        let bearing = |heavy: BezPath| -> crate::Result<i16> {
+            let doc = metric_artboards([('A', Rect::new(0., 0., 200., 200.).to_path(0.1)), ('B', heavy)])?;
+            let features = Features { weight_masters: "A=B".into(), true_type_bearings: Some(false), ..Features::default() };
+            let letters = collect_for_metric_defaults(&doc, "", 800, false, 50, &features, 'B').map_err(|error| bad("document.exportFont", error))?;
+            features.default_bearing(&letters, 'B').map_err(|error| bad("document.exportFont", error))
+        };
+        let plain = bearing(Rect::new(100., 0., 360., 200.).to_path(0.1))?;
+        assert_eq!(bearing(with_canceled(Rect::new(100., 0., 360., 200.).to_path(0.1), Rect::new(0., 0., 50., 200.)))?, plain);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_metric_defaults_keep_weight_master_ink_in_place() -> crate::Result<()> {
+        let command = "document.exportFont";
+        // Both drawings have canceled contours left of the ink. The light ones convert at both positions. The narrow
+        // heavy ones round to nothing where the artboard puts them and survive once the margin moves the visible fill.
+        let light = with_canceled(Rect::new(100.7, 0., 300.7, 200.).to_path(0.1), Rect::new(0.1, 0., 0.9, 200.));
+        let heavy = with_canceled(Rect::new(100.7, 0., 360.7, 200.).to_path(0.1), Rect::new(0.1, 0., 0.3, 200.));
+        let doc = metric_artboards([('A', light), ('B', heavy)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc.clone(), None);
+        let mut features = Features { weight_masters: "A=B".into(), ..Features::default() };
+        // The defaults of one glyph are saved while the other glyph keeps automatic margins.
+        for ch in ['A', 'B'] {
+            features.glyph_metrics.clear();
+            let letters = collect_for_metric_defaults(&doc, "", 800, true, 50, &features, ch).map_err(|error| bad(command, error))?;
+            let (_, advance) = letters.get(&ch).ok_or_else(|| bad(command, "Missing default metrics."))?;
+            let left_bearing = features.default_bearing(&letters, ch).map_err(|error| bad(command, error))?;
+            features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+            let result = session.execute(command, &json!({"format":"ttf","family":"Defaults","autoSpace":true,"margin":50,"features":features}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let id = face.glyph_index(ch).ok_or_else(|| bad(command, "Missing glyph."))?;
+            // The visible fill starts where automatic margins put it. Kept canceled contours are about one unit wide.
+            let mut visible = VisibleLeft::new();
+            face.outline_glyph(id, &mut visible).ok_or_else(|| bad(command, "Missing outline."))?;
+            assert_eq!(visible.0, 50., "after saving {ch}");
+        }
         Ok(())
     }
 
@@ -3488,6 +4478,77 @@ mod tests {
     }
 
     #[test]
+    fn kerning_suggestions_check_weight_master_rules_as_export_does() -> crate::Result<()> {
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block.clone()), ('B', block.clone()), ('C', block.clone()), ('V', block)])?, None);
+        let metrics = json!({"A":{"advance":600,"leftBearing":30}});
+        let saved = json!({"weightMasters":"A=B","intermediateMasters":{"650":"A=C"},"glyphMetrics":metrics});
+        session.execute("document.setFontSettings", &json!({"family":"Masters","features":saved}))?;
+        let stored = |session: &crate::Session| session.doc().map(|state| (state.revision, state.doc.unknown.get(KEY).cloned()));
+        let before = stored(&session)?;
+        let command = "document.suggestKerning";
+        for features in [saved.clone(), json!({"weightMasters":"A=B","glyphMetrics":metrics})] {
+            let result = session.execute(command, &json!({"sample":"AV","features":features}))?;
+            assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "{result}");
+        }
+        for (masters, intermediates) in [
+            ("AB=B", json!({})),
+            ("A=BC", json!({})),
+            ("A=B, A=C", json!({})),
+            ("A=A", json!({})),
+            ("A=B", json!({"650":"C=B"})),
+            ("A=B", json!({"650":"A=C, A=B"})),
+            ("A=B", json!({"650":"A=A"})),
+            ("A=B", json!({"650":"AC=B"})),
+        ] {
+            let features = json!({"weightMasters":masters,"intermediateMasters":intermediates,"glyphMetrics":metrics});
+            for auto_space in [false, true] {
+                let params = json!({"sample":"AV","autoSpace":auto_space,"features":features});
+                assert!(session.execute(command, &params).is_err(), "{masters} {intermediates} with auto spacing {auto_space}");
+            }
+            assert!(session.execute("document.exportFont", &json!({"family":"Masters","format":"ttf","features":features})).is_err());
+            assert_eq!(stored(&session)?, before, "{masters} {intermediates} leaves the saved settings");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metric_defaults_check_only_the_weight_rules_of_their_character() -> Result<(), String> {
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let doc = metric_artboards([('A', block.clone()), ('B', block.clone()), ('C', block.clone()), ('D', block)]).map_err(|e| e.to_string())?;
+        let default_bearing = |masters: &str, intermediates: &str| -> Result<i16, String> {
+            let mut features = Features { weight_masters: masters.into(), ..Default::default() };
+            if !intermediates.is_empty() {
+                features.intermediate_masters.insert(650, intermediates.into());
+            }
+            let letters = collect_for_metric_defaults(&doc, "", 800, false, 50, &features, 'A')?;
+            features.default_bearing(&letters, 'A')
+        };
+        let expected = default_bearing("", "")?;
+        assert_eq!(default_bearing("B=C, B=D, C=C", "D=A")?, expected, "rules for other characters are left to export");
+        let composed = Features {
+            weight_masters: "B=C, B=D".into(),
+            components: "E=C".into(),
+            glyph_metrics: BTreeMap::from([('B', GlyphMetrics { advance: 600, left_bearing: 30 })]),
+            ..Default::default()
+        };
+        let letters = collect_for_metric_defaults(&doc, "", 800, false, 50, &composed, 'A')?;
+        assert_eq!(composed.default_bearing(&letters, 'A')?, expected, "another glyph's metrics and components leave its rules to export");
+        let positions = |count: u16| Features {
+            weight_masters: "A=B, D=C".into(),
+            intermediate_masters: (0..count).map(|step| (401 + step, "A=C".to_owned())).chain([(890, "D=B".to_owned())]).collect(),
+            ..Default::default()
+        };
+        assert!(collect_for_metric_defaults(&doc, "", 800, false, 50, &positions(8), 'A').is_ok(), "other glyphs' positions are left to export");
+        assert!(collect_for_metric_defaults(&doc, "", 800, false, 50, &positions(9), 'A').is_err(), "nine positions for one glyph");
+        for (masters, intermediates) in [("A=B, A=C", ""), ("A=A", ""), ("A=BC", ""), ("B=C", "A=D"), ("A=B", "A=C, A=D"), ("A=B", "A=A")] {
+            assert!(default_bearing(masters, intermediates).is_err(), "{masters} {intermediates}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn kern_suggestions_preserve_visible_weight_masters_with_zero_signed_area() -> crate::Result<()> {
         let mut doc = Document::new(600., 1000.);
         let layer = doc.layers[0].id;
@@ -3742,6 +4803,204 @@ mod tests {
         session.execute("document.setFontSettings", &by_name).unwrap();
         assert_eq!(session.execute("document.fontCoverage", &coverage).unwrap(), before);
         assert!(session.execute("document.addGlyphArtboard", &add).is_ok());
+    }
+
+    #[test]
+    fn add_glyph_artboards_adds_every_missing_character_in_one_undo_step() {
+        let mut doc = Document::new(300., 500.);
+        doc.artboards[0].name = "A".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute("document.addGlyphArtboards", &json!({"characters": "AB C\u{7}B "})).unwrap();
+        assert_eq!(result, json!({"indices": [1, 2], "unsupported": [" ", "\u{7}"]}));
+        let revision = session.doc().unwrap().revision;
+        let boards = &session.doc().unwrap().doc.artboards;
+        assert_eq!(boards.iter().map(|board| board.name.as_str()).collect::<Vec<_>>(), ["A", "U+0042", "U+0043"]);
+        for board in &boards[1..] {
+            assert_eq!(board.rect.size(), boards[0].rect.size());
+        }
+        for (index, board) in boards.iter().enumerate() {
+            assert!(boards[index + 1..].iter().all(|other| board.rect.intersect(other.rect).size().min_side() <= 0.));
+        }
+        assert_eq!(boards.iter().map(|board| board.id).collect::<BTreeSet<_>>().len(), 3);
+        let coverage = session.execute("document.fontCoverage", &json!({"characters": "ABC"})).unwrap();
+        assert_eq!(coverage["missing"], json!([]));
+
+        let journaled = session.journal.len();
+        let unchanged = session.execute("document.addGlyphArtboards", &json!({"characters": "CAB"})).unwrap();
+        assert_eq!(unchanged["indices"], json!([]));
+        assert_eq!(session.doc().unwrap().revision, revision);
+        assert_eq!(session.journal.len(), journaled, "a call that adds nothing is not recorded");
+
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
+    }
+
+    #[test]
+    fn add_glyph_artboards_places_each_artboard_like_the_single_command() {
+        // Each new artboard copies the first mapped character's artboard, which changes as earlier ones arrive.
+        let mut doc = Document::new(300., 500.);
+        doc.artboards[0].name = "Z".into();
+        let blocker =
+            Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(310., 0., 900., 500.)), vectorcraft_doc::Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, blocker).unwrap();
+        let mut single = crate::Session::new();
+        single.add_document(doc.clone(), None);
+        for ch in ["D", "C", "B"] {
+            single.execute("document.addGlyphArtboard", &json!({"character": ch})).unwrap();
+        }
+        let mut batch = crate::Session::new();
+        batch.add_document(doc, None);
+        batch.execute("document.addGlyphArtboards", &json!({"characters": "DCB"})).unwrap();
+        let rects = |session: &crate::Session| session.doc().unwrap().doc.artboards.iter().map(|board| board.rect).collect::<Vec<_>>();
+        assert_eq!(rects(&batch), rects(&single));
+    }
+
+    #[test]
+    fn add_glyph_artboards_uses_named_and_saved_character_sets() {
+        let mut doc = Document::new(300., 500.);
+        doc.artboards[0].name = "0".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute("document.addGlyphArtboards", &json!({"characterSet": "Digits"})).unwrap();
+        assert_eq!(result["indices"].as_array().map(Vec::len), Some(9));
+        let saved = json!({"family": "Draft", "characterSets": {"Punctuation": ".,;,"}});
+        session.execute("document.setFontSettings", &saved).unwrap();
+        let coverage = session.execute("document.fontCoverage", &json!({"characterSet": "Punctuation"})).unwrap();
+        assert_eq!(coverage["missing"], json!([".", ",", ";"]));
+        let result = session.execute("document.addGlyphArtboards", &json!({"characterSet": "Punctuation"})).unwrap();
+        assert_eq!(result["indices"], json!([10, 11, 12]));
+        let report = session.execute("document.fontCharacterSetCoverage", &json!({})).unwrap();
+        let rows = report["sets"].as_array().unwrap();
+        assert_eq!(rows.len(), CHARACTER_SETS.len() + 1);
+        assert_eq!(rows[5], json!({"name": "Digits", "custom": false, "total": 10, "mapped": 10, "missing": 0}));
+        assert_eq!(rows[6], json!({"name": "Punctuation", "custom": true, "total": 3, "mapped": 3, "missing": 0}));
+        assert_eq!(rows[0], json!({"name": "Basic Latin", "custom": false, "total": 52, "mapped": 0, "missing": 52}));
+    }
+
+    #[test]
+    fn character_set_commands_reject_bad_parameters_without_changes() {
+        let mut doc = Document::new(300., 500.);
+        doc.artboards[0].name = "A".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let undo_steps = session.journal.len();
+        for (command, params, message) in [
+            ("document.addGlyphArtboards", json!({"characterSet": "Klingon"}), "Unknown character set: Klingon"),
+            ("document.addGlyphArtboards", json!({"characters": "B", "characterSet": "Digits"}), "not both"),
+            ("document.addGlyphArtboards", json!({}), "Enter characters to check."),
+            ("document.addGlyphArtboards", json!({"characters": 5}), "Enter characters to check."),
+            ("document.addGlyphArtboards", json!({"characters": "B", "autoSpace": "yes"}), "Auto Space must be a boolean."),
+            ("document.addGlyphArtboards", json!({"characters": "B", "extra": 1}), "unknown parameter `extra`"),
+            ("document.fontCoverage", json!({"characterSet": 3}), "The character set must be a name."),
+            ("document.fontCharacterSetCoverage", json!({"characters": "A"}), "unknown parameter `characters`"),
+        ] {
+            let error = session.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains(message), "{command} {params}: {error}");
+        }
+        let too_many: String = ('\u{4E00}'..).take(MAX_ADDED_GLYPH_ARTBOARDS + 1).collect();
+        let error = session.execute("document.addGlyphArtboards", &json!({"characters": too_many})).unwrap_err().to_string();
+        assert!(error.contains("at most 1,000"), "{error}");
+        for sets in [
+            json!({"Greek": "αβ"}),
+            json!({" Mine": "αβ"}),
+            json!({"": "αβ"}),
+            json!({"Mine": ""}),
+            json!({"Mine": "a b"}),
+            json!({"Mine": "a\n"}),
+            json!({"Mine": "a".repeat(4097)}),
+            json!((0..=MAX_CUSTOM_CHARACTER_SETS).map(|n| (format!("Set {n}"), "a".to_owned())).collect::<BTreeMap<_, _>>()),
+        ] {
+            assert!(session.execute("document.setFontSettings", &json!({"family": "Draft", "characterSets": sets})).is_err(), "{sets}");
+        }
+        session.execute("document.setFontSettings", &json!({"family": "Draft", "sequence": "A"})).unwrap();
+        let saved_steps = session.journal.len();
+        let error = session.execute("document.addGlyphArtboards", &json!({"characters": "B"})).unwrap_err().to_string();
+        assert!(error.contains("Rename each glyph artboard"), "{error}");
+        assert_eq!(session.journal.len(), saved_steps);
+        assert_eq!(saved_steps, undo_steps + 1);
+        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
+    }
+
+    #[test]
+    fn glyph_artboards_avoid_typing_that_real_time_drawing_left_unapplied() {
+        for command in ["document.addGlyphArtboard", "document.addGlyphArtboards"] {
+            let mut doc = Document::new(100., 100.);
+            doc.artboards[0].name = "A".into();
+            let mut session = crate::Session::new();
+            session.prefs.real_time_drawing = false;
+            session.add_document(doc, None);
+            let text_x = 100. + ARTBOARD_GAP - 40.;
+            let id = session.execute("text.create", &json!({"x": text_x, "y": 50, "text": "I"})).unwrap()["id"].as_u64().unwrap();
+            let id = vectorcraft_doc::NodeId(id);
+            let view = crate::ViewInfo::default();
+            session.select_tool("type", view).unwrap();
+            session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 1, "caret": 1}));
+            session.tool_text(&"W".repeat(48), view).unwrap();
+            let artwork = |session: &crate::Session| session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+            let short = artwork(&session);
+            assert!(crate::cmd::typing_in_progress(&session), "{command}: still typing");
+            let params = if command == "document.addGlyphArtboard" { json!({"character": "B"}) } else { json!({"characters": "B"}) };
+            session.execute(command, &params).unwrap();
+            let grown = artwork(&session);
+            assert!(grown.x1 > short.x1 + 100., "{command}: the typing is kept: {short:?} {grown:?}");
+            let board = session.doc().unwrap().doc.artboards[1].rect;
+            assert!(board.intersect(grown).area() <= 0., "{command}: {board:?} overlaps {grown:?}");
+        }
+    }
+
+    #[test]
+    fn glyph_artboards_check_the_advance_of_the_stored_rectangle() {
+        // Far from the origin, the stored height rounds away from the source's, and with it the advance.
+        for command in ["document.addGlyphArtboard", "document.addGlyphArtboards"] {
+            let mut doc = Document::new(100., 100.);
+            doc.artboards = vec![
+                new_glyph_artboard(1, 'R', Rect::new(0., 131_172., 100., 131_173.)),
+                new_glyph_artboard(2, 'A', Rect::new(0., 0., 0.000_05, 0.1)),
+                new_glyph_artboard(3, 'R', Rect::new(144., 0., 4_000_000., 100.)),
+            ];
+            doc.artboards[0].name = "Reference".into();
+            doc.artboards[2].name = "Blocker".into();
+            let mut session = crate::Session::new();
+            session.add_document(doc, None);
+            let params = if command == "document.addGlyphArtboard" {
+                json!({"character": "B", "autoSpace": false})
+            } else {
+                json!({"characters": "B", "autoSpace": false})
+            };
+            let result = session.execute(command, &params);
+            let boards = &session.doc().unwrap().doc.artboards;
+            let added: Vec<_> = boards[3..].iter().map(|board| (board.rect, rounded_advance(board.rect.width(), board.rect.height()))).collect();
+            let error = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+            assert!(error.contains("Resize the source glyph artboard"), "{command}: {result:?} stored {added:?}");
+            assert!(added.is_empty(), "{command}: the rejected command adds nothing: {added:?}");
+        }
+    }
+
+    #[test]
+    fn add_glyph_artboards_with_nothing_missing_ignores_the_glyph_limit() {
+        let mut doc = Document::new(300., 500.);
+        let rect = doc.artboards[0].rect;
+        doc.artboards = ('\u{10000}'..).take(MAX_MAPPED_GLYPHS + 1).zip(1..).map(|(ch, id)| new_glyph_artboard(id, ch, rect)).collect();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let steps = session.journal.len();
+        let result = session.execute("document.addGlyphArtboards", &json!({"characters": "\u{10000}"})).unwrap();
+        assert_eq!(result, json!({"indices": [], "unsupported": []}));
+        assert_eq!(session.journal.len(), steps);
+        assert_eq!(session.doc().unwrap().doc.artboards.len(), MAX_MAPPED_GLYPHS + 1);
+    }
+
+    #[test]
+    fn built_in_character_sets_hold_only_letters_or_digits() {
+        for (name, _) in CHARACTER_SETS {
+            let characters = builtin_character_set(name).unwrap();
+            assert!(characters.chars().all(|ch| ch.is_alphanumeric()), "{name}");
+            assert!(characters.chars().is_sorted(), "{name}");
+        }
+        assert_eq!(builtin_character_set("Greek").unwrap().chars().count(), 69);
+        assert_eq!(builtin_character_set("Cyrillic").unwrap().chars().count(), 96);
+        assert_eq!(builtin_character_set("Western European").unwrap().chars().count(), 62);
     }
 
     #[test]
@@ -4355,6 +5614,157 @@ mod tests {
         Ok(())
     }
 
+    type FontTables = Vec<([u8; 4], Vec<u8>)>;
+
+    /// The tables of a WOFF file, or of a WOFF2 file with untransformed tables, with the `head`
+    /// table's checksum adjustment and created and modified times cleared.
+    fn tables_without_times(font: &[u8]) -> Result<FontTables, String> {
+        let be32 = |at: usize| -> Result<u32, String> {
+            font.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| "Truncated font".to_owned())
+        };
+        let count = usize::from(u16::from_be_bytes([font[12], font[13]]));
+        let mut tables = Vec::new();
+        if font.starts_with(b"wOFF") {
+            for row in (0..count).map(|index| 44 + 20 * index) {
+                let (offset, length) = (be32(row + 4)? as usize, be32(row + 8)? as usize);
+                tables.push((be32(row)?.to_be_bytes(), font[offset..offset + length].to_vec()));
+            }
+        } else {
+            assert_eq!(&font[..4], b"wOF2");
+            // The directory gives each table's tag (head is known tag 1) and length, and one
+            // Brotli stream holds the tables in order.
+            let mut pos = 48;
+            let mut rows = Vec::new();
+            for _ in 0..count {
+                let flags = font[pos];
+                pos += 1;
+                let tag = match flags & 63 {
+                    63 => {
+                        pos += 4;
+                        be32(pos - 4)?.to_be_bytes()
+                    }
+                    1 => *b"head",
+                    known => [0, 0, 0, known],
+                };
+                let mut length = 0;
+                loop {
+                    let byte = font[pos];
+                    pos += 1;
+                    length = (length << 7) | usize::from(byte & 127);
+                    if byte < 128 {
+                        break;
+                    }
+                }
+                rows.push((tag, length));
+            }
+            let mut stream = Vec::new();
+            brotli::BrotliDecompress(&mut &font[pos..], &mut stream).map_err(|e| e.to_string())?;
+            let mut offset = 0;
+            for (tag, length) in rows {
+                tables.push((tag, stream[offset..offset + length].to_vec()));
+                offset += length;
+            }
+        }
+        for (tag, data) in &mut tables {
+            if tag == b"head" {
+                data[8..12].fill(0);
+                data[20..36].fill(0);
+            }
+        }
+        Ok(tables)
+    }
+
+    #[test]
+    fn web_font_package_holds_both_fonts_a_matching_rule_and_the_sample_specimen() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let outline = shapes::rectangle(Rect::new(20., 50., 280., 600.));
+        let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        session.execute("document.setFontSettings", &json!({"family":"Proof Sans","sample":"A\r\n<A&>"})).map_err(|e| e.to_string())?;
+        let mut run = |params: Value| -> Result<(Value, Vec<u8>), String> {
+            let data = session.execute("document.exportFont", &params).map_err(|e| e.to_string())?;
+            let bytes = vectorcraft_format::base64_decode(data["dataBase64"].as_str().ok_or("Missing data")?).ok_or("Invalid data")?;
+            Ok((data, bytes))
+        };
+        let (result, zip) = run(json!({"format":"web"}))?;
+        let names = ["Proof Sans-Regular.woff2", "Proof Sans-Regular.woff", "Proof Sans-Regular.css", "Proof Sans-Regular.html"];
+        assert_eq!(result["files"], json!(names));
+        assert_eq!(result["glyphs"], 1);
+        let files = fileio::zip::entries(&zip)?;
+        assert_eq!(files.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), names);
+        // The package's fonts are the files the woff2 and woff formats write, apart from the time of export.
+        assert_eq!(tables_without_times(&files[0].1)?, tables_without_times(&run(json!({"format":"woff2"}))?.1)?);
+        assert_eq!(tables_without_times(&files[1].1)?, tables_without_times(&run(json!({"format":"woff"}))?.1)?);
+        let css = std::str::from_utf8(&files[2].1).map_err(|e| e.to_string())?;
+        assert!(css.contains("font-family: \"Proof Sans\";"), "{css}");
+        assert!(css.contains(r#"src: url("Proof%20Sans-Regular.woff2") format("woff2"), url("Proof%20Sans-Regular.woff") format("woff");"#), "{css}");
+        assert!(css.contains("font-weight: 400;\n  font-style: normal;"), "{css}");
+        let html = std::str::from_utf8(&files[3].1).map_err(|e| e.to_string())?;
+        // The specimen embeds both fonts in the same order, so it opens from a folder.
+        let embedded = css.replace(
+            r#"url("Proof%20Sans-Regular.woff2") format("woff2"), url("Proof%20Sans-Regular.woff") format("woff")"#,
+            &format!(
+                "url(\"data:font/woff2;base64,{}\") format(\"woff2\"), url(\"data:font/woff;base64,{}\") format(\"woff\")",
+                vectorcraft_format::base64_encode(&files[0].1),
+                vectorcraft_format::base64_encode(&files[1].1)
+            ),
+        );
+        assert!(html.contains(&format!("<style>\n{embedded}.specimen {{")), "{html}");
+        assert!(!html.contains("<link"), "{html}");
+        assert!(html.contains("<p dir=\"auto\">A</p>\n<p dir=\"auto\">&lt;A&amp;&gt;</p>\n</div>"), "{html}");
+
+        // An explicit sample replaces the saved one, and an empty one sets the mapped characters.
+        let (_, zip) = run(json!({"format":"web","sample":""}))?;
+        let html = String::from_utf8(fileio::zip::entries(&zip)?.remove(3).1).map_err(|e| e.to_string())?;
+        assert!(html.contains("<div class=\"specimen\">\n<p dir=\"auto\">A</p>\n</div>"), "{html}");
+        let (_, zip) = run(json!({"format":"web","sample":"A\n\nA\rA"}))?;
+        let html = String::from_utf8(fileio::zip::entries(&zip)?.remove(3).1).map_err(|e| e.to_string())?;
+        // Each line takes its own direction, as in the PNG proof.
+        assert!(html.contains("<p dir=\"auto\">A</p>\n<p dir=\"auto\">&#160;</p>\n<p dir=\"auto\">A</p>\n<p dir=\"auto\">A</p>"), "{html}");
+        // The specimen takes the same limits as a proof sheet, a single line included, and a bare
+        // carriage return ends a line.
+        assert!(validate_web_sample(&format!("{}A", "A\r\n".repeat(19))).is_ok());
+        for sample in ["A".repeat(81), "A\n".repeat(20), "A\r".repeat(20)] {
+            let error = run(json!({"format":"web","sample":sample})).err().ok_or("A sample past the limits exported")?;
+            assert!(error.contains("Use 1 to 20 proof lines of up to 80 characters each."), "{error}");
+        }
+        let error = run(json!({"format":"ttf","sample":"A"})).err().ok_or("A TTF export accepted a sample")?;
+        assert!(error.contains("Only PNG proofs, CSV proofs and web font packages accept sample text."), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn web_font_rule_describes_the_style_and_variable_axes() -> Result<(), String> {
+        let rect = |w| (Rect::new(20., 0., w, 650.).to_path(0.1), 600);
+        let glyphs = || Letters::from([('A', rect(300.)), ('B', rect(500.))]);
+        let css = |features: Features| -> Result<String, String> {
+            let mut letters = glyphs();
+            features.apply(&mut letters)?;
+            let files = web_package_files(&letters, "Proof", "", "AB")?;
+            let html = String::from_utf8(files[3].1.clone()).map_err(|e| e.to_string())?;
+            Ok(format!("{}{html}", String::from_utf8(files[2].1.clone()).map_err(|e| e.to_string())?))
+        };
+        let bold = css(Features { style: Style::BoldItalic, italic_angle: -12, ..Default::default() })?;
+        assert!(bold.contains("url(\"Proof-BoldItalic.woff2\")"), "{bold}");
+        assert!(bold.contains("font-weight: 700;\n  font-style: italic;"), "{bold}");
+        assert!(bold.contains("font-weight: 700; font-style: italic;"), "{bold}");
+        let variable = css(Features { weight_masters: "A=B".into(), width_axis: true, slant_axis: true, ..Default::default() })?;
+        assert!(variable.contains("font-weight: 400 900;\n  font-stretch: 75% 100%;\n  font-style: oblique 0deg 12deg;"), "{variable}");
+        // The specimen shows the default instance.
+        assert!(variable.contains("font-weight: 400; font-style: normal;"), "{variable}");
+        Ok(())
+    }
+
+    #[test]
+    fn web_font_names_are_escaped_for_css_and_urls() {
+        assert_eq!(css_string("A \"B\" \\ </style>\n"), "\"A \\\"B\\\" \\\\ \\3c /style\\3e \\a \"");
+        assert_eq!(url_path("Proof Sans-Régular_1.~"), "Proof%20Sans-R%C3%A9gular_1.~");
+    }
+
     #[test]
     fn coverage_and_group_kerning_queries_use_the_saved_mapping() -> Result<(), String> {
         let mut doc = Document::new(600., 1000.);
@@ -4453,6 +5863,32 @@ mod tests {
         assert!(proof(&bytes, "ABA", &letters, &settings)? == proof(&bytes, "ACA", &letters, &settings)?);
         Ok(())
     }
+
+    #[test]
+    fn stylistic_alternates_and_fractions_apply_in_the_order_of_the_shaper() -> Result<(), String> {
+        let mut letters = Letters::from(['A', '1', '/', '2', '3', '½', 'क'].map(|ch| {
+            let x = 100. + f64::from(u32::from(ch) % 1000);
+            (ch, (Rect::new(20., 0., x, 600.).to_path(0.1), 500))
+        }));
+        let settings =
+            Features { fractions: "1/2=½".into(), alternates: "3=1,½=A".into(), preview_features: vec!["frac".into()], ..Default::default() };
+        settings.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let plain = |sample| proof(&bytes, sample, &letters, &settings);
+        let mut alternate = settings.clone();
+        alternate.preview_alternate = 1;
+        let draw = |sample| proof(&bytes, sample, &letters, &alternate);
+        // In a Latin run, salt applies before frac: a typed 3 becomes 1 and forms the fraction, and the fraction stays ½.
+        assert!(draw("3/2")? == plain("½")?);
+        assert!(draw("1/2")? == plain("½")?);
+        assert!(draw("½")? == plain("A")?);
+        assert!(plain("½")? != plain("A")?);
+        // The Indic shaper applies frac in an earlier stage than salt, so salt replaces the fraction output.
+        assert!(draw("क1/2")? == draw("क½")?);
+        assert!(draw("क½")? != plain("क½")?);
+        assert!(draw("क3/2")? != draw("क½")?);
+        Ok(())
+    }
     use craft_geom::{Point, Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
     #[test]
@@ -4521,6 +5957,117 @@ mod tests {
         assert_eq!(result["changed"], false);
         assert_eq!(session.journal.len(), before);
         assert!(session.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
+        Ok(())
+    }
+
+    fn ligature_caret_draft() -> crate::Session {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "ﬁ".into();
+        for (offset, name) in [(1, "f"), (2, "i")] {
+            let mut board = doc.artboards[0].clone();
+            board.id += offset;
+            board.name = name.into();
+            let x = f64::from(offset) * 650.;
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        session
+    }
+
+    #[test]
+    fn draft_ligature_caret_bounds_are_checked_for_fixed_width_settings() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let mut settings = json!({"family":"Draft","autoSpace":false,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=600"}});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret at the fixed advance was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["autoSpace"] = json!(true);
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_spaced_draft_rejects_carets_at_the_advance_limit() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let mut settings = json!({"family":"Draft","autoSpace":true,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=16000"}});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret at the auto-spacing limit was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=15999");
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_spaced_draft_checks_carets_against_custom_advances() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let features = json!({"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=150","glyphMetrics":{"ﬁ":{"advance":100,"leftBearing":0}}});
+        let mut settings = json!({"family":"Draft","autoSpace":true,"features":features});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret past a custom advance was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=99");
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn draft_checks_composed_ligature_carets_against_the_first_source() -> crate::Result<()> {
+        let mut doc =
+            component_artboards(&[('f', Some(Rect::new(0., 0., 400., 600.))), ('i', Some(Rect::new(0., 0., 40., 400.))), ('F', None), ('ﬁ', None)])?;
+        doc.artboards[3].rect.x1 = doc.artboards[3].rect.x0 + 300.;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut settings = json!({
+            "family": "Draft",
+            "autoSpace": false,
+            "features": {"ligatures": "fi=ﬁ", "ligatureCarets": "ﬁ=450", "components": "ﬁ=F+i@450:0,F=f"}
+        });
+        let saved = session.execute("document.setFontSettings", &settings).expect("The caret fits the 600-unit source advance");
+        assert_eq!(saved["changed"], true);
+
+        settings["autoSpace"] = json!(true);
+        assert_eq!(session.execute("document.setFontSettings", &settings)?["changed"], true);
+        settings["features"]["glyphMetrics"] = json!({"f": {"advance": 500, "leftBearing": 0}});
+        assert_eq!(session.execute("document.setFontSettings", &settings)?["changed"], true);
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=501");
+        let error = session.execute("document.setFontSettings", &settings).expect_err("The caret exceeds the 500-unit custom advance").to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn draft_rejects_ligature_carets_when_a_nested_first_component_attaches() -> crate::Result<()> {
+        let doc = component_artboards(&[
+            ('f', Some(Rect::new(0., 0., 400., 600.))),
+            ('i', Some(Rect::new(0., 0., 40., 400.))),
+            ('\u{300}', None),
+            ('\u{301}', None),
+        ])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        // The base anchor on U+0300 keeps it out of the mark class, so the caret check reaches the chain.
+        let settings = json!({
+            "family": "Draft",
+            "features": {
+                "ligatures": "fi=\u{300}",
+                "ligatureCarets": "\u{300}=150",
+                "components": "\u{300}=\u{301},\u{301}=f",
+                "baseAnchors": "f=top:220:700,\u{300}=top:30:700",
+                "markAnchors": "\u{301}=top:30:0",
+            }
+        });
+        let error = session
+            .execute("document.setFontSettings", &settings)
+            .expect_err("A positive caret exceeds the zero advance inherited from the attached mark")
+            .to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\n\u{300}"), "{error}");
         Ok(())
     }
 

@@ -23,8 +23,8 @@ use vectorcraft_engine::cmd::clipboard::{
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
 
-/// Notify clipboard bookkeeping after a host publishes an editor copy directly.
-/// This carries no output command: the host has already written the clipboard.
+/// Notify clipboard bookkeeping when a host publishes an editor copy directly or a label adds
+/// its copy at the end of a pass under Home. Consume the notice before applying background writes.
 pub fn editor_copy_published(ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipboard.editor-copy-published"), true));
     ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -1109,8 +1109,8 @@ impl VectorcraftApp {
         }
     }
 
-    /// Consume direct publications before background results or a subsequent paste can use
-    /// an earlier copy. A child viewport may publish after the main window's end of frame.
+    /// Consume clipboard publications reported by the host or an end-of-pass label before
+    /// background results or a subsequent paste can use an earlier copy.
     pub(crate) fn drop_formats_after_direct_editor_copy(&mut self, ctx: &egui::Context) {
         if ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("clipboard.editor-copy-published"))).unwrap_or(false) {
             self.drop_unwritten_formats();
@@ -1206,10 +1206,11 @@ impl VectorcraftApp {
 
     /// Paste `f`, which the host read from the system clipboard itself (a web page's paste carries
     /// pictures and files, egui's Paste event text only), as the paste chord `held` pastes:
-    /// unless a field or the Type tool has the keyboard, as with the paste keys. When a drawing tool's open value box
-    /// had the keyboard as the paste came (`value_box`, from [`Self::value_box_has_keys`] then) or has it now, Paste and
-    /// Paste Without Formatting take no art, as with their keys, even if the box closed while the host read the paste;
-    /// Paste in Place still pastes.
+    /// unless a field or the Type tool has the keyboard, as with the paste keys. While the Home screen covers the
+    /// document, nothing is pasted, as with the paste keys ([`crate::menus::hidden_by_home`]). When a drawing tool's open
+    /// value box had the keyboard as the paste came (`value_box`, from [`Self::value_box_has_keys`] then) or has it now,
+    /// Paste and Paste Without Formatting take no art, as with their keys, even if the box closed while the host read the
+    /// paste; Paste in Place still pastes.
     pub fn paste_from_host(&mut self, ctx: &egui::Context, f: Flavour, held: egui::Modifiers, value_box: bool) {
         if self.pastes_into_text(ctx) {
             return;
@@ -1218,15 +1219,18 @@ impl VectorcraftApp {
         let command = crate::keymap::chord_of_press(egui::Key::V, held, crate::keymap::platform())
             .and_then(|chord| craft::ui::runtime::commands::holder(ctx, &chord))
             .map(|c| c.id)
-            .filter(|id| id.starts_with("edit.paste"));
-        let command = command.as_deref().unwrap_or("edit.paste");
+            .filter(|id| id.starts_with("edit.paste"))
+            .unwrap_or_else(|| "edit.paste".to_string());
+        if crate::menus::hidden_by_home(self, &command) {
+            return;
+        }
         // The box may also have taken the keys since the paste came, from input before it.
-        if crate::canvas::value_box::takes_paste(command) && (value_box || crate::canvas::value_box::has_keys(self, ctx)) {
+        if crate::canvas::value_box::takes_paste(&command) && (value_box || crate::canvas::value_box::has_keys(self, ctx)) {
             self.status(crate::canvas::value_box::NO_TEXT);
             return;
         }
         self.clipboard_in = Some(f);
-        crate::menus::invoke(self, command, json!({}));
+        crate::menus::invoke(self, &command, json!({}));
     }
 
     /// Before a paste: what another app put on the system clipboard replaces the internal

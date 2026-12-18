@@ -12,6 +12,7 @@ fn extras_are_written_flat_in_order() {
         let mut e = n.extras_mut();
         e.mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true)));
         e.trace = Some(Box::new(serde_json::json!({"preset": "p"})));
+        e.auto_layer_name = Some(6);
         e.series_index = Some(2);
         e.graph_design_art = true;
         e.type_outlines = true;
@@ -60,6 +61,7 @@ fn extras_are_written_flat_in_order() {
         "appearance",
         "mask",
         "trace",
+        "auto_layer_name",
         "series_index",
         "graph_design_art",
         "type_outlines",
@@ -978,6 +980,39 @@ fn fields_before_the_type_are_buffered_within_the_value_budget() {
     assert!(read(reordered).is_ok(), "no budget outside a read");
 }
 
+#[test]
+fn repeat_kind_rejects_duplicate_type_tags() {
+    let read = serde_json::from_str::<crate::RepeatKind>;
+    assert!(matches!(read(r#"{"hSpacing":1,"vSpacing":2,"type":"grid","futureField":true}"#).unwrap(), crate::RepeatKind::Grid { .. }));
+    for json in [
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"type":"mirror"}"#,
+        r#"{"hSpacing":1,"type":"grid","type":"grid","vSpacing":2}"#,
+        r#"{"type":"repeater","type":"grid"}"#,
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"typ\u0065":"mirror"}"#,
+    ] {
+        let why = read(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
+}
+
+#[test]
+fn node_kind_rejects_duplicate_type_tags() {
+    let json = r#"{"id":1,"kind":{"type":"group","children":[],"type":"compound"}}"#;
+    let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+    assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+}
+
+#[test]
+fn reordered_node_rejects_duplicate_type_tags_in_buffered_maps() {
+    for json in [
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"group","children":[],"type":"compound"}}],"type":"group"}}"#,
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"repeat","kind":{"type":"mirror","hSpacing":1,"vSpacing":2,"type":"grid"},"source":[]}}],"type":"group"}}"#,
+    ] {
+        let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
+}
+
 /// A compound path's path is its members' paths one after another, open and closed, empty
 /// members and single anchors included.
 #[test]
@@ -1486,4 +1521,18 @@ fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
     q.set_clipping_path(false);
     assert!(!q.is_clipping_path() && q.extras_box().is_none());
+}
+
+#[test]
+fn automatic_layer_names_read_the_previous_wire_key() {
+    let mut layer = Node::layer(NodeId(1), "Layer 1", crate::LayerColor::Preset(0));
+    layer.extras_mut().auto_layer_name = Some(1);
+    let mut wire = serde_json::to_value(layer).unwrap();
+    let previous = wire.as_object_mut().unwrap().remove("auto_layer_name").unwrap();
+    wire.as_object_mut().unwrap().insert("eps_page_layer".into(), previous);
+    let read: Node = serde_json::from_value(wire).unwrap();
+    assert_eq!(read.extras().auto_layer_name, Some(1));
+    let saved = serde_json::to_value(read).unwrap();
+    assert_eq!(saved["auto_layer_name"], 1);
+    assert!(saved.get("eps_page_layer").is_none());
 }

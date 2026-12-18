@@ -60,9 +60,17 @@ pub struct ScreenFrame {
     pub down: Vec2,
     /// The window's size in screen pixels.
     pub size: (f64, f64),
+    /// The widths of the strips the window's scroll bars take along its right and bottom edges, in
+    /// screen pixels (zero without scroll bars).
+    pub bars: (f64, f64),
 }
 
 impl ScreenFrame {
+    /// The window's size in screen pixels without the scroll bars' strips.
+    pub fn clear_size(&self) -> (f64, f64) {
+        ((self.size.0 - self.bars.0).max(0.0), (self.size.1 - self.bars.1).max(0.0))
+    }
+
     /// The document point `x`, `y` screen pixels from the window's top-left corner.
     pub fn at(&self, x: f64, y: f64) -> Point {
         self.origin + self.right * x + self.down * y
@@ -351,6 +359,9 @@ pub struct ToolContext<'a> {
     /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
     /// Selection adds an anchor there.
     pub double_click_adds_anchor: bool,
+    /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
+    /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
+    pub paintbrush_click_dot: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
     /// with the Selection tool has armed it ([`Self::behind_armed`]), a Cmd/Ctrl-click selects the
     /// object under the selected one, the next click the one under that.
@@ -403,6 +414,10 @@ pub struct ToolContext<'a> {
     /// object shows how far the selection is from it, and over an empty part of an artboard how
     /// far it is from the artboard's edges ([`guides::distance_guides`]).
     pub distance_guides: bool,
+    /// Smart Guides → Angle Ticks While Rotating: with Smart Guides on, a rotation drag (the
+    /// bounding box, the Rotate tool, Free Transform) shows 5° angle ticks around its pivot and
+    /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
+    pub rotation_angle_ticks: bool,
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,

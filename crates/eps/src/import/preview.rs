@@ -28,21 +28,56 @@ pub(super) fn preview(bytes: &[u8], ps: &[u8], frame: Rect) -> Option<Preview> {
 /// Most pixels a TIFF preview may have: its RGBA copy is four bytes each besides the decoded image.
 const MAX_PREVIEW_PIXELS: u64 = 1 << 26;
 
-/// A TIFF preview as RGBA, the page the shared decoder picks. When that page has the size of the
-/// first directory and the first directory is a palette with an alpha sample, the colors are read
-/// by [`crate::tiff::palette_alpha_rgba`]: other apps' EPS previews tag that alpha as associated
-/// (`ExtraSamples` 1) while their colormap holds the colors as shown, and the shared decoder
-/// would brighten them.
+/// A TIFF preview as RGBA, the page the shared decoder picks. When that page is a palette with an
+/// alpha sample, the colors are read by [`crate::tiff::palette_rgba`]: other apps' EPS previews
+/// tag that alpha as associated (`ExtraSamples` 1) while their colormap holds the colors as shown,
+/// and the shared decoder would brighten them.
 fn tiff_rgba(tiff: &[u8]) -> Option<image::RgbaImage> {
     let mut opts = craft_image_codecs::DecodeOptions::default();
     opts.limits.max_pixels = MAX_PREVIEW_PIXELS;
     match craft_image_codecs::decode_as_with(craft_image_codecs::Format::Tiff, tiff, &opts) {
         Ok(img) => {
-            crate::tiff::palette_alpha_rgba(tiff, img.dimensions()).or_else(|| image::RgbaImage::from_raw(img.width(), img.height(), img.to_rgba8()))
+            let size = img.dimensions();
+            match palette_page(tiff, true).filter(|(stored, o)| upright_size(stored, *o) == size) {
+                Some((stored, o)) => {
+                    drop(img);
+                    upright(stored, o)
+                }
+                None => image::RgbaImage::from_raw(img.width(), img.height(), img.to_rgba8()),
+            }
         }
         Err(craft_image_codecs::CodecError::LimitExceeded(_)) => None,
-        Err(_) => crate::tiff::palette_rgba(tiff),
+        Err(_) => palette_page(tiff, false).and_then(|(stored, o)| upright(stored, o)).or_else(|| crate::tiff::palette_rgba(tiff, None, false)),
     }
+}
+
+/// The palette image of the page the shared decoder opens (the TIFF's default page) as stored, and
+/// that page's `Orientation`; with `alpha_only`, only a palette with an alpha sample. `None` for
+/// anything else.
+fn palette_page(tiff: &[u8], alpha_only: bool) -> Option<(image::RgbaImage, u16)> {
+    let info = craft_image_codecs::tiff_info(tiff).ok()?;
+    let index = info.default_page()?;
+    let at = usize::try_from(info.pages.get(index)?.ifd_offset).ok()?;
+    let stored = crate::tiff::palette_rgba(tiff, Some(at), alpha_only)?;
+    Some((stored, craft_image_codecs::tiff_page_orientation(tiff, index)))
+}
+
+/// The size of `stored` turned upright for orientation `o`: width and height swap for 5 to 8.
+fn upright_size(stored: &image::RgbaImage, o: u16) -> (u32, u32) {
+    let (w, h) = stored.dimensions();
+    if (5..=8).contains(&o) { (h, w) } else { (w, h) }
+}
+
+/// `stored` turned upright for orientation `o`, as the shared decoder turns a page.
+fn upright(stored: image::RgbaImage, o: u16) -> Option<image::RgbaImage> {
+    let (w, h) = stored.dimensions();
+    let raw =
+        craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, stored.into_raw())
+            .ok()?
+            .oriented(o)
+            .ok()?;
+    let (w, h) = raw.dimensions();
+    image::RgbaImage::from_raw(w, h, raw.into_data())
 }
 
 /// A document of `frame`'s size showing `img` stretched over it.
@@ -64,6 +99,8 @@ fn image_doc(img: image::RgbaImage, frame: Rect) -> Option<Document> {
         NodeKind::Image(Box::new(ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None })),
     );
     n.name = Some("Preview".into());
+    // Document::new supplies the synthetic page layer.
+    std::sync::Arc::make_mut(doc.layers.first_mut()?).extras_mut().auto_layer_name = Some(1);
     let layer = doc.layers.first().map(|l| l.id)?;
     doc.insert(Some(layer), 0, n).ok()?;
     Some(doc)
@@ -79,6 +116,13 @@ fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
     let a = Affine::translate(frame.origin().to_vec2())
         * Affine::scale_non_uniform(frame.width() / from.width(), frame.height() / from.height())
         * Affine::translate(-from.origin().to_vec2());
+    // The metafile reader creates one wrapper layer for the imported picture.
+    // Its named objects remain untouched.
+    if let Some(layer) = doc.layers.first_mut()
+        && layer.name.as_deref() == Some("Layer 1")
+    {
+        std::sync::Arc::make_mut(layer).extras_mut().auto_layer_name = Some(1);
+    }
     for layer in &mut doc.layers {
         let layer = std::sync::Arc::make_mut(layer);
         for n in layer.children_mut().into_iter().flatten() {

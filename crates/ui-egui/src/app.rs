@@ -193,6 +193,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
+                scroll_bar_strips: (0.0, 0.0),
                 committed_preview: false,
                 value_keys: vec![],
                 value_pastes: vec![],
@@ -703,6 +704,9 @@ impl VectorcraftApp {
         }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);
+        // A change to the document the Home screen covers, made by work that finished this frame or outside a command
+        // (a synchronous place, a background job), shows the document before the frame is drawn.
+        crate::menus::reveal_covered_changes(self);
         crate::scripts_menu::poll(self, ctx);
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An
@@ -827,6 +831,8 @@ impl VectorcraftApp {
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
                 app.canvas.panes.drops = floats.then(Vec::new);
+                // Tiled panes and a floating document do not draw through `canvas::show`.
+                canvas::end_released_trace_hold(app, ui.ctx());
                 if !canvas::tiled_area(app, ui) {
                     if floats {
                         let rect = ui.available_rect_before_wrap();
@@ -919,10 +925,10 @@ impl VectorcraftApp {
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
-            .title_bar_if(true, |_| None, chrome::app_bar)
+            .title_bar_if(true, |app| chrome::title_version(app, &ctx), chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
-                |_| None,
+                |app| chrome::control_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::control_bar(app, ui);
                 },
@@ -930,14 +936,14 @@ impl VectorcraftApp {
             .options_place(Bind::bound(&mut control_bar_place))
             .status(
                 self.ui.status_bar,
-                |_| None,
+                |app| chrome::status_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::status_bar(app, ui);
                 },
             )
             .bottom(
                 Slot::new(chrome::HINT_SLOT).visible(self.ui.help_bar),
-                |_| None,
+                |app| chrome::hint_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::hint_bar(app, ui);
                 },

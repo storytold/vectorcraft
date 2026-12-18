@@ -1,0 +1,175 @@
+//! Raster-medial centerlines of closed filled paths.
+use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
+use crate::{Result, Session};
+use craft_geom::kurbo::Shape;
+use craft_geom::{Affine, FillRule, PathData, Point};
+use serde_json::{Value, json};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{Appearance, LineCap, LineJoin, Node, NodeKind, WidthProfile};
+
+const COMMAND: &str = "addon.pathtools.centerline";
+#[cfg(test)]
+mod tests;
+
+pub(super) fn specs() -> Vec<CommandSpec> {
+    vec![cmd!(
+        "addon.pathtools.centerline",
+        "Centerline…",
+        ["Object", "Plug-ins", "Path Precision Tools"],
+        None,
+        "{tolerance?: pt 0.01..10 (0.5), minimumBranchLength?: pt 0..1000000 (1), keepOriginal?: false, variableWidth?: false, ids?: [id…]} approximate the medial skeleton of each closed filled path or compound path using a binary mask sampled at half tolerance, then fit curves. Terminal branches shorter than minimumBranchLength are removed; if that removes every branch of a component, the whole edit is refused. Branches become unfilled paths stroked with the source fill and their mean diameter; variableWidth keeps sampled diameters as a stroke profile. Strokes have round caps and joins. Skeleton rings remain closed; variableWidth is refused for rings. Clipping boundaries and components too small for a center path are refused. Strokes and effects of the source are ignored. Refuses unsupported or empty shapes and work exceeding 200000 source anchors, 4000000 mask cells, 512 skeleton nodes, 1024 skeleton branches or 200000 fitted anchors per object, or 200000000 cell-anchor tests per command, leaving all artwork unchanged; raise tolerance for a coarser approximation. Originals are replaced unless keepOriginal. One undo step → {ids, count}",
+        has_selection,
+        centerline
+    )]
+}
+
+fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
+    let tolerance = number_or(p, "tolerance", 0.5, COMMAND)?;
+    let minimum = number_or(p, "minimumBranchLength", 1.0, COMMAND)?;
+    if !tolerance.is_finite() || !(0.01..=10.0).contains(&tolerance) || !minimum.is_finite() || !(0.0..=1e6).contains(&minimum) {
+        return Err(bad(COMMAND, "invalid tolerance or minimum branch length"));
+    }
+    let keep = switch_or(p, "keepOriginal", false, COMMAND)?;
+    let variable = switch_or(p, "variableWidth", false, COMMAND)?;
+    let roots = checked_ids_or_selection(s, p, COMMAND)?;
+    if roots.is_empty() {
+        return Err(bad(COMMAND, "select closed filled paths"));
+    }
+    let doc = &s.doc()?.doc;
+    let mut work = 0usize;
+    let mut prepared = vec![];
+    for id in roots {
+        vectorcraft_doc::cancel::check()?;
+        if !doc.is_editable(id) {
+            return Err(bad(COMMAND, "selected object is locked or hidden"));
+        }
+        let node = doc.node(id).ok_or(crate::EngineError::NoNode(id))?;
+        if node.is_clipping_path() {
+            return Err(bad(COMMAND, "clipping boundaries cannot be converted to centerlines"));
+        }
+        let anchors = match &node.kind {
+            NodeKind::Path { path, .. } => path.anchor_count(),
+            NodeKind::Compound { children, .. } => children
+                .iter()
+                .try_fold(0usize, |count, n| n.path_data().and_then(|p| count.checked_add(p.anchor_count())))
+                .ok_or_else(|| bad(COMMAND, "invalid compound path"))?,
+            _ => return Err(bad(COMMAND, "select closed filled paths")),
+        };
+        if anchors > 200_000 {
+            return Err(bad(COMMAND, "source anchor budget exceeded"));
+        }
+        let (parent, _, _) = doc.position(id).ok_or(crate::EngineError::NoNode(id))?;
+        if parent.and_then(|id| doc.node(id)).is_some_and(|n| match &n.kind {
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                children.first().is_some_and(|first| first.id == id)
+            }
+            _ => false,
+        }) {
+            return Err(bad(COMMAND, "clipping boundaries cannot be converted to centerlines"));
+        }
+        if parent.and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+            return Err(bad(COMMAND, "select the whole compound path"));
+        }
+        let paint = node.proxy_paint_only(false, None).filter(|p| !p.is_none()).cloned().ok_or_else(|| bad(COMMAND, "select closed filled paths"))?;
+        let (paths, rule): (Vec<&PathData>, FillRule) = match &node.kind {
+            NodeKind::Path { path, rule, .. } => (vec![path], *rule),
+            NodeKind::Compound { children, rule } => (children.iter().filter_map(|n| n.path_data()).collect(), *rule),
+            _ => return Err(bad(COMMAND, "select closed filled paths")),
+        };
+        if paths.is_empty() || paths.iter().any(|p| p.subpaths.is_empty() || p.subpaths.iter().any(|sp| !sp.closed || sp.anchors.is_empty())) {
+            return Err(bad(COMMAND, "select closed filled paths"));
+        }
+        let bounds = paths.iter().filter_map(|p| p.bounds()).reduce(|a, b| a.union(b)).ok_or_else(|| bad(COMMAND, "shape has no area"))?;
+        let step = tolerance / 2.0;
+        let width = (bounds.width() / step).ceil() + 2.0;
+        let height = (bounds.height() / step).ceil() + 2.0;
+        if !width.is_finite() || !height.is_finite() || width < 3.0 || height < 3.0 || width * height > 4_000_000.0 {
+            return Err(bad(COMMAND, "shape exceeds the centerline sampling budget; raise tolerance"));
+        }
+        let (w, h) = (width as usize, height as usize);
+        let cost = w.checked_mul(h).and_then(|n| n.checked_mul(anchors)).ok_or_else(|| bad(COMMAND, "centerline work limit exceeded"))?;
+        work = work.checked_add(cost).filter(|&n| n <= 200_000_000).ok_or_else(|| bad(COMMAND, "centerline work limit exceeded; raise tolerance"))?;
+        let origin = Point::new(bounds.x0 - step, bounds.y0 - step);
+        let path = PathData::new(paths.iter().flat_map(|p| p.subpaths.iter().cloned()).collect());
+        let contours: Vec<_> = path
+            .subpaths
+            .iter()
+            .map(|sub| {
+                let mut bez = craft_geom::kurbo::BezPath::new();
+                sub.to_bezpath_into(&mut bez);
+                bez
+            })
+            .collect();
+        let mut sampled = vec![false; contours.len()];
+        let mut mask = Vec::with_capacity(w * h);
+        for i in 0..w * h {
+            if i.is_multiple_of(w) {
+                vectorcraft_doc::cancel::check()?;
+            }
+            let q = origin + craft_geom::kurbo::Vec2::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5) * step;
+            let winding: i32 = contours
+                .iter()
+                .zip(&mut sampled)
+                .map(|(contour, seen)| {
+                    let winding = contour.winding(q);
+                    *seen |= winding != 0;
+                    winding
+                })
+                .sum();
+            mask.push(match rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => winding % 2 != 0,
+            });
+        }
+        if sampled.iter().any(|seen| !seen) {
+            return Err(bad(COMMAND, "a contour has no interior samples at this tolerance; lower tolerance"));
+        }
+        let mut lines =
+            vectorcraft_trace::mask_centerlines_watched(&mask, w, h, tolerance / step, minimum / step, vectorcraft_doc::cancel::is_cancelled)
+                .map_err(|e| match e {
+                    vectorcraft_trace::TraceError::Cancelled => crate::EngineError::Cancelled,
+                    e => bad(COMMAND, e.to_string()),
+                })?;
+        vectorcraft_doc::cancel::check()?;
+        if lines.is_empty() {
+            return Err(bad(COMMAND, "shape has no centerline at this tolerance"));
+        }
+        if variable && lines.iter().any(|line| line.path.subpaths.iter().any(|sub| sub.closed)) {
+            return Err(bad(COMMAND, "variable width is not supported for closed centerline rings; turn variableWidth off"));
+        }
+        for line in &mut lines {
+            line.path.transform(Affine::translate((origin.x, origin.y)) * Affine::scale(step));
+            line.width *= step;
+        }
+        prepared.push((id, paint, lines));
+    }
+    vectorcraft_doc::cancel::check()?;
+    let ids = s.edit("Centerline", |doc, selection| {
+        let mut ids = vec![];
+        for (source, paint, lines) in &prepared {
+            let (parent, index, _) = doc.position(*source).ok_or(crate::EngineError::NoNode(*source))?;
+            for (offset, line) in lines.iter().enumerate() {
+                let id = doc.alloc_id();
+                let mut node =
+                    Node::new(id, NodeKind::Path { path: line.path.clone(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
+                let mut appearance = Appearance::basic(Paint::None, paint.clone(), line.width);
+                if let Some(stroke) = appearance.stroke_mut() {
+                    stroke.cap = LineCap::Round;
+                    stroke.join = LineJoin::Round;
+                }
+                if variable && let Some(stroke) = appearance.stroke_mut() {
+                    stroke.profile = Some(WidthProfile { points: line.widths.iter().map(|&(t, f)| (t, f, f)).collect() });
+                }
+                node.appearance = appearance.into();
+                doc.insert(parent, index + 1 + offset, node)?;
+                ids.push(id);
+            }
+            if !keep {
+                doc.remove(*source)?;
+            }
+        }
+        selection.set(ids.iter().copied());
+        Ok(ids)
+    })?;
+    Ok(json!({"count":ids.len(),"ids":ids.iter().map(|id|id.0).collect::<Vec<_>>()}))
+}

@@ -66,10 +66,10 @@ fn turn(axis: [f64; 3], degrees: f64) -> M3 {
     ]
 }
 
-/// An angle as the rotation fields hold it: above -180° up to 180°, to a hundredth of a degree.
+/// An angle as the rotation fields hold it: above -180° up to 180°, to a thousandth of a degree.
 fn tidy(degrees: f64) -> f64 {
     let wrapped = 180.0 - (180.0 - degrees).rem_euclid(360.0);
-    (wrapped * 100.0).round() / 100.0 + 0.0
+    (wrapped * 1000.0).round() / 1000.0 + 0.0
 }
 
 /// The X, Y and Z angles of rotation `m`. Of the two sets of angles that make it, the one nearest
@@ -380,7 +380,7 @@ impl Component for TrackCube<'_> {
     fn access(&self, access: &mut Access, cx: &Cx<'_, Self>) {
         let [x, y, z] = cx.value().map(degrees).unwrap_or_default();
         access.node(CUBE, Role::SLIDER).name = Name::Text(tl!("Track cube").to_owned());
-        access.node(CUBE, Role::SLIDER).value(format!("X {x:.2}°, Y {y:.2}°, Z {z:.2}°"));
+        access.node(CUBE, Role::SLIDER).value(format!("X {x:.3}°, Y {y:.3}°, Z {z:.3}°"));
     }
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {

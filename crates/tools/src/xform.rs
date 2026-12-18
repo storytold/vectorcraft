@@ -22,7 +22,7 @@ pub use artboard::{ArtboardTool, EDGE_BUTTON_TIP, EDGE_BUTTON_TIP_LOCKED};
 pub use eyedropper::EyedropperTool;
 pub use free::{DistortMode, FreeTransformTool};
 pub(crate) use free::{shear_angle, shear_cursor, shear_for_side};
-pub use gradient::GradientTool;
+pub use gradient::{GradientTool, annotatable_gradient_source, gradient_source, vector_gradient_source};
 pub(crate) use measure::end_point as measure_end_point;
 pub use measure::{MeasureTool, measure};
 pub use transform::{TransformKind, TransformTool};

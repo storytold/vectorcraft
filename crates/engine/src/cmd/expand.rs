@@ -9,7 +9,7 @@
 //! Expand changes becomes a plain group of that art, except one selected with art it measures,
 //! which Expand leaves as it is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
@@ -19,6 +19,7 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint,
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::pattern::{PatternDef, place_art};
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, TextObject};
 
 use super::dimension::EndedLink;
@@ -48,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document. With Object on and Stroke off, Expand fails if a stroke too complex to outline stops Expand Appearance and no other step changes the art), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, warning? (a stroke outline was too complex to trim, or from Expand Appearance)}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document. With Object on and Stroke off, Expand fails if a stroke too complex to outline stops Expand Appearance and no other step changes the art), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, or sampled symbol copies stayed linked)}",
             has_selection,
             expand
         ),
@@ -484,15 +485,17 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         s.edit("Expand", |d, _| super::live::expand_blends(d, &roots))?;
     }
     // Repeats too: their instances are copies of art that expands below.
-    if object && e.repeats {
+    let mut linked = if object && e.repeats {
         let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| super::patterncmds::expand_repeats(d, &roots).map(|_| ()))?;
-    }
+        s.edit_with_placed_backdrops("Expand", |d, _, placed| super::patterncmds::expand_repeats(d, &roots, placed))?
+    } else {
+        Vec::new()
+    };
     // The dimensions in the art those steps made.
     end_dimension_links(s, &mut ended)?;
     let mut appearance = AppearanceExpansion::NoWarning;
     if object && e.effects {
-        appearance = AppearanceExpansion::run(s)?;
+        appearance = AppearanceExpansion::run(s, &mut linked)?;
         // What is left to expand is in the baked art: Expand Appearance leaves strokes strokes
         // (#3089), a group's own as stroked paths among its members, which Stroke outlines below.
         e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
@@ -587,9 +590,36 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         super::live::check_mesh_document_budget(&s.doc()?.doc)?;
     }
     squash(s, from, "Expand");
-    let mut result = json!({ "ids": s.doc()?.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() });
-    appearance.add_warning(&mut result);
-    Ok(result)
+    let state = s.doc()?;
+    let mut reply = json!({ "ids": state.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() });
+    let linked = surviving_sampled_symbols(&state.doc, linked);
+    super::patterncmds::report_linked_sampled_symbols(&mut reply, &linked);
+    appearance.add_warning(&mut reply);
+    Ok(reply)
+}
+
+/// Drop candidate IDs that later expansion consumed or discarded.
+/// The document's node index covers layers and their children. Mask art lives outside it.
+fn surviving_sampled_symbols(doc: &Document, mut linked: Vec<NodeId>) -> Vec<NodeId> {
+    let mut unindexed: HashSet<_> = linked.iter().copied().filter(|id| doc.node(*id).is_none()).collect();
+    let mut in_masks = HashSet::new();
+    if !unindexed.is_empty() {
+        for layer in &doc.layers {
+            layer.walk(&mut |node| {
+                if !unindexed.is_empty()
+                    && let Some(mask) = &node.extras().mask
+                {
+                    walk_with_masks(&mask.art, &mut |art| {
+                        if matches!(art.kind, NodeKind::SymbolInstance { .. }) && unindexed.remove(&art.id) {
+                            in_masks.insert(art.id);
+                        }
+                    });
+                }
+            });
+        }
+    }
+    linked.retain(|id| in_masks.contains(id) || doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    linked
 }
 
 /// What the Expand Appearance step of Expand reported about art it left as it is.
@@ -605,9 +635,10 @@ enum AppearanceExpansion {
 }
 
 impl AppearanceExpansion {
-    /// Run the step. Effects that Expand Appearance can't expand are left as they are.
-    fn run(s: &mut Session) -> Result<Self> {
-        match run_raw(s, "effect.expandAppearance", &json!({})) {
+    /// Run the step. Effects that Expand Appearance can't expand are left as they are. `linked`
+    /// lists the sampled symbol copies that stay linked, and gets the new ids of their copies.
+    fn run(s: &mut Session, linked: &mut Vec<NodeId>) -> Result<Self> {
+        match super::effectcmd::expand_appearance_except(s, &json!({}), linked) {
             Ok(result) => Ok(result.get("warning").cloned().map_or(Self::NoWarning, Self::Warning)),
             Err(error) if matches!(&error, EngineError::Other(message) if message == STROKE_TOO_COMPLEX) => {
                 Ok(Self::Skipped { error, warning: STROKES_LEFT })
@@ -629,13 +660,17 @@ impl AppearanceExpansion {
         }
     }
 
-    /// Add what the step left as it is to Expand's `result`.
+    /// Add what the step left as it is to Expand's `result`, before a warning `result` holds.
     fn add_warning(self, result: &mut Value) {
-        match self {
-            Self::Warning(warning) => result["warning"] = warning,
-            Self::Skipped { warning, .. } => result["warning"] = json!(warning),
-            Self::NoWarning => {}
-        }
+        let warning = match self {
+            Self::Warning(warning) => warning,
+            Self::Skipped { warning, .. } => json!(warning),
+            Self::NoWarning => return,
+        };
+        result["warning"] = match (warning.as_str(), result.get("warning").and_then(Value::as_str)) {
+            (Some(step), Some(before)) => json!(format!("{step}; {before}")),
+            _ => warning,
+        };
     }
 }
 

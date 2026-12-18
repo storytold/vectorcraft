@@ -89,6 +89,129 @@ fn effects_after_a_pattern_fill_keep_their_place_and_size() {
     }
 }
 
+fn doc_with_rasterized_pattern() -> Document {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let mut art = (*d.patterns[0].art[0]).clone();
+    art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    art.opacity = 0.4;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    d.patterns[0].art = vec![Arc::new(group)];
+    d
+}
+
+#[test]
+fn a_rasterize_image_drawn_in_bands_uses_the_export_mode_inside_pattern_tiles() {
+    use crate::encode::{RasterExportOptions, RasterFormat};
+    use crate::fx::RASTERIZE_BUDGET;
+
+    let d = doc_with_rasterized_pattern();
+    let png = RasterExportOptions::default().render_options(RasterFormat::Png);
+    let export = RenderOptions { supersample: false, artboards: false, ..png };
+    let canvas = RenderOptions { rasterize_bands: false, ..export.clone() };
+    let interacting = RenderOptions { interacting: true, ..export.clone() };
+    let dragging = RenderOptions { dragging: true, ..export.clone() };
+    let mut r = Renderer::new();
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let drawn = DRAWN.get();
+    let samples = [&canvas, &export, &interacting, &dragging, &canvas, &export].map(|opts| r.render(&d, 40, 40, Affine::IDENTITY, opts).pixel(5, 5));
+    RASTERIZE_BUDGET.set(budget);
+
+    let [screen, png, live, drag, screen_again, png_again] = samples;
+    assert!(screen[3] > 0, "the canvas tile retains partially transparent black");
+    assert_eq!(png, [0; 4], "the PNG tile applies the Bitmap cutoff on its own grid");
+    assert_eq!([live, drag, screen_again], [screen; 3], "interacting and dragging use the canvas tile");
+    assert_eq!(png_again, png, "the cached export tile retains the cutoff");
+    assert_eq!(DRAWN.get() - drawn, 2, "only one tile is drawn for each effective mode");
+}
+
+/// A pattern tile drawn inside a Rasterize band draws its own large Rasterize image in bands, on
+/// the image's own grid.
+#[test]
+fn pattern_tiles_inside_a_rasterize_band_draw_large_images_on_their_own_grid() {
+    use crate::fx::RASTERIZE_BUDGET;
+
+    let mut d = doc_with_rasterized_pattern();
+    let id = d.layers[0].children().unwrap()[0].id;
+    let params = serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+    d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let before = crate::rasterize_band_fallbacks();
+    let pixel = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts).pixel(5, 5);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(crate::rasterize_band_fallbacks() - before, 0, "both Rasterize images complete in bands");
+    assert_eq!(pixel, [0; 4], "the tile applies the Bitmap cutoff on its own grid");
+}
+
+/// A pattern tile whose Rasterize image follows the document resolution is drawn again when that
+/// resolution changes.
+#[test]
+fn pattern_tiles_redraw_when_document_raster_effects_ppi_changes() {
+    let mut d = doc_with_rasterized_pattern();
+    let art = Arc::make_mut(&mut d.patterns[0].art[0]);
+    art.appearance.effects[0].params["useDocumentResolution"] = serde_json::json!(true);
+    d.raster_effects_ppi = 72.0;
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    let drawn = DRAWN.get();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert_eq!(DRAWN.get(), drawn, "the tile is reused at the same document resolution");
+
+    d.raster_effects_ppi = 144.0;
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert!(DRAWN.get() > drawn, "the document resolution change redraws the tile");
+}
+
+/// The first band draws the tile, and later bands reuse it. Each use reports the tile's Rasterize
+/// fallbacks. The next render draws the tile again.
+#[test]
+fn a_pattern_tile_reuses_its_rasterize_fallback_across_bands_in_one_render() {
+    use crate::fx::RASTERIZE_BUDGET;
+    use crate::renderer::SYMBOL_START;
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, Symbol};
+
+    let mut d = doc_with_rasterized_pattern();
+    let art = d.patterns[0].art[0].children().unwrap()[0].clone();
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    Arc::make_mut(&mut d.patterns[0].art[0]).children_mut().unwrap()[0] = Arc::new(instance);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let params = serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+    d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(80_000.0);
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES);
+    let mut r = Renderer::new();
+    let drawn = DRAWN.get();
+    let hits = HITS.get();
+    let warnings = crate::rasterize_band_fallbacks();
+    r.render(&d, 200, 200, Affine::IDENTITY, &opts);
+    let fallback_draws = DRAWN.get() - drawn;
+    let tile_hits = HITS.get() - hits;
+    let fallbacks_per_draw = LAST_DRAW_FALLBACKS.get();
+    let fallback_warnings = crate::rasterize_band_fallbacks() - warnings;
+    SYMBOL_START.set(start);
+
+    let drawn = DRAWN.get();
+    let warnings = crate::rasterize_band_fallbacks();
+    r.render(&d, 200, 200, Affine::IDENTITY, &opts);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(fallback_draws, 1, "the tile tries bands once in the render");
+    assert!(tile_hits > 0, "later bands reuse the tile");
+    assert!(fallbacks_per_draw > 0, "the tile draw reports Rasterize fallbacks");
+    assert_eq!(fallback_warnings, (fallback_draws + tile_hits) * fallbacks_per_draw, "each tile use reports all of its fallbacks");
+    assert_eq!(DRAWN.get() - drawn, 1, "the next render draws the tile again");
+    assert_eq!(crate::rasterize_band_fallbacks() - warnings, 0, "the tile's bands complete with symbol work available");
+}
+
 #[test]
 fn pattern_fill_is_periodic() {
     let d = doc_with_pattern(TileType::Grid);
