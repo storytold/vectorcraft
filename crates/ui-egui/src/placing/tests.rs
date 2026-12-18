@@ -210,6 +210,32 @@ fn a_file_read_off_the_ui_thread_places_as_one_read_at_once() {
     }
 }
 
+/// A file read off the UI thread and placed into the document the Home screen covers shows the document again; a
+/// read that fails places nothing and leaves the Home screen up.
+#[test]
+fn a_file_placed_off_the_ui_thread_under_home_shows_the_document() {
+    let mut app = app(true);
+    app.run("app.home", json!({})).unwrap();
+    let bad = json!({"path": saved("home", "broken.png", b"not a picture"), "at": [200, 150]});
+    start(&mut app, &bad, false).unwrap();
+    placed(&mut app);
+    assert!(app.ui.home.is_some(), "a failed read leaves the Home screen up");
+    let before = state(&app);
+    let good = json!({"path": saved("home", "photo.png", &picture(Png, 30, 20)), "at": [200, 150]});
+    start(&mut app, &good, false).unwrap();
+    assert!(app.ui.home.is_some(), "the Home screen stays while the file is read");
+    placed(&mut app);
+    assert!(state(&app) != before, "the file is placed");
+    assert!(app.ui.home.is_none(), "the changed document shows");
+    // Files loaded into the Place cursor are placed on the canvas: the document shows once the cursor is loaded.
+    app.run("app.home", json!({})).unwrap();
+    let photos = [saved("home", "a.png", &picture(Png, 30, 20)), saved("home", "b.png", &picture(Png, 20, 30))];
+    start_queue(&mut app, &json!({"paths": photos}), false).unwrap();
+    assert!(app.ui.home.is_some(), "the Home screen stays while the files are read");
+    placed(&mut app);
+    assert!(app.ui.home.is_none(), "the loaded cursor shows the document");
+}
+
 /// Another app's bitmap on the system clipboard, and the text beside it, read as the desktop
 /// hosts read them: with `converts`, the bitmap as the work that makes its flavour (read later),
 /// which notes the thread it runs on in `thread`. With no bitmap the work finds nothing to paste,
@@ -3117,11 +3143,12 @@ fn reselect_and_replay(app: &mut VectorcraftApp, back: &Reselect, other: NodeId)
 fn a_restored_segment_selection_replays_as_segments() {
     let mut app = app(false);
     let (mine, other) = two_rectangles(&mut app);
-    app.run("select.segments", json!({"id": mine.0, "segments": [[0, 1]]})).unwrap();
+    app.run("select.segments", json!({"id": mine.0, "segments": [[0, 1], [0, 3]]})).unwrap();
     assert!(!app.session.doc().unwrap().selection.segments.is_empty());
     let back = swapped_out(&mut app, other);
     reselect_and_replay(&mut app, &back, other);
-    assert!(app.session.doc().unwrap().selection.segments.contains_key(&mine), "the segment is selected again");
+    let segments = &app.session.doc().unwrap().selection.segments[&mine];
+    assert_eq!(segments.iter().copied().collect::<Vec<_>>(), [(0, 1), (0, 3)]);
 }
 
 #[test]

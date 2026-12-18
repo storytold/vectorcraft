@@ -440,8 +440,9 @@ back shows when it is turned past 90°. The plane has a seam ([Seams](#seams)).
 
 **Front**, **Back**, **Left**, **Right**, **Top** and **Bottom** face the art that way. **Off-Axis** tilts each 20°
 down and 25° aside, so the top and the right show. **Isometric Left/Right/Top/Bottom** lay the art on that plane
-of an isometric view (each visible axis foreshortened equally). These are our own values, from the geometry of
-each view; the dialog and the 3D and Materials panel show a preset's name when the angles match it and **Custom**
+of an isometric view (each visible axis foreshortened equally, with a tilt of atan(1/√2), about 35.264°). These are
+our own values, from the geometry of each view. The Rotation X, Y and Z rows keep an angle to a thousandth of a
+degree, and an angle within 0.005° of a preset's still shows that preset's name. The dialog and the 3D and Materials panel show a preset's name when the angles match it and **Custom**
 otherwise. Revolve has the same **Presets** menu in its **View** section, above Rotation X/Y/Z. It opens and resets
 at Front (0°, 0°, 0°); Extrude & Bevel, Inflate and Rotate open at Off-Axis Front. A preset changes only the three
 rotation angles, preserving shape, perspective, material and lighting settings.
@@ -777,8 +778,11 @@ Rotate (Classic) and the other 3D effects take no map. The command is `threeD.ma
   on, the surface is outlined in red on the artboard.
 - **Symbol**: None or one of the document's symbols. Each surface keeps one symbol.
 - The surface is shown laid out flat with the box of the mapped art on it. A drag inside the box moves the art, a
-  drag of a side or corner handle scales it about its center, and a drag just outside the box turns it. X, Y,
-  Horizontal Scale, Vertical Scale and Rotation give the same values as numbers.
+  drag of a side or corner handle scales it about its center, and a drag just outside the box turns it. The box
+  follows the pointer until the button is released. Escape while the button is held ends the drag and puts the map
+  back as it was before the press, and the dialog stays open. A drag released with the box back where the press found
+  it also leaves the map as it was. X, Y, Horizontal Scale, Vertical Scale and Rotation give the same values as
+  numbers.
 - **Scale to Fit** centers the art and scales it to fill the surface. **Clear** removes the surface's map, as None
   does, and **Clear All** removes every map.
 - **Shade Artwork** gives the mapped art the tone and highlight of the face it lies on. **Invisible Geometry**

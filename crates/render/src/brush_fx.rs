@@ -177,6 +177,12 @@ impl BrushCache {
 /// ([`crate::fx::painted_cull_bounds`]). A group or layer leaves that room past each of its
 /// members, as the renderer measures a group by its members (`Renderer::bounds_of`).
 pub(crate) fn cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    // In Outline view an object is drawn, so measured, without its effects.
+    let plain = {
+        let _mode = crate::placed_document::enter_layer(n);
+        crate::fx::plain_in_outline(n)
+    };
+    let n = plain.as_ref().unwrap_or(n);
     if let Some(b) = crate::fx::painted_cull_bounds(symbols, n) {
         return b;
     }

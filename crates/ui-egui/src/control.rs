@@ -201,6 +201,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
+        "contourGradientFallback": app.canvas.key.is_some() && app.canvas.contour_fallback,
         // The display profile the canvas is drawn through, or why none (Preferences ›
         // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
@@ -1123,12 +1124,15 @@ fn leave_out_unreadable_values(v: &mut Value, place: ParamsPlace) {
     }
 }
 
-/// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files,
-/// a library panel's file, folder preferences (saved, and in an open Preferences dialog) and the paths
-/// in recorded actions' steps, outside the read root. The UI state itself is not changed.
+/// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
+/// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
+/// an open Preferences dialog), and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
+    }
+    if let Some(Value::Object(keys)) = ui.get_mut("recent_keys") {
+        keys.retain(|entry, resolved| readable(entry) && resolved.as_str().is_some_and(readable));
     }
     if let Some(Value::Array(panels)) = ui.get_mut("library_panels") {
         for panel in panels.iter_mut().filter_map(Value::as_object_mut) {

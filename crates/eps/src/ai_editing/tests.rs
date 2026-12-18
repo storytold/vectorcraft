@@ -9566,7 +9566,34 @@ fn every_effect_setting_written_on_an_object_is_read_back() {
     });
     assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
     assert!(p.contains("(BSVariableWidthTValuesArray)") && p.contains("(BSLeftWidthsArray)") && p.contains("(BSRightWidthsArray)"), "{p}");
-    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile));
+    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile.clone()));
+    // A closed stroke with a slid profile_start rotates into path coordinates on save and reopens matching the drawn widths.
+    let mut orig_shifted = StrokeLayer::new(black_fill(), 4.0);
+    orig_shifted.profile = Some(profile.clone());
+    orig_shifted.profile_start = 0.25;
+    let (shifted_back, shifted_warnings, shifted_p) = read_one(|doc| {
+        let ap = Appearance { items: vec![AppearanceItem::Stroke(orig_shifted.clone())], effects: vec![drop_shadow()], contents_index: None };
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+    });
+    assert!(!shifted_warnings.iter().any(|w| w == writer::EFFECTS || w == writer::STROKES), "{shifted_warnings:?}");
+    assert!(shifted_p.contains("(BSVariableWidthTValuesArray)"), "{shifted_p}");
+    let back_st = shifted_back.appearance.stroke().expect("reopened stroke");
+    assert_eq!(back_st.profile_start_norm(), 0.0);
+    let back_prof = back_st.profile.as_ref().expect("reopened width profile");
+    let (sb, sa) = back_prof.seam_limits();
+    let want_seam = profile.at(0.75);
+    assert!(
+        (sb.0 - want_seam.0).abs() < 1e-3
+            && (sb.1 - want_seam.1).abs() < 1e-3
+            && (sa.0 - want_seam.0).abs() < 1e-3
+            && (sa.1 - want_seam.1).abs() < 1e-3,
+        "reopened seam limits match shifted start: got ({sb:?}, {sa:?}), want {want_seam:?}"
+    );
+    for path_t in [0.05, 0.15, 0.24, 0.26, 0.5, 0.75, 0.95] {
+        let want = orig_shifted.profile_width_at(&profile, path_t, true);
+        let got = back_prof.at(path_t);
+        assert!((got.0 - want.0).abs() < 2e-2 && (got.1 - want.1).abs() < 2e-2, "t={path_t}: got={got:?} want={want:?}");
+    }
     // A CMYK document: a CMYK and a spot fill, a CMYK stroke, and an effect's CMYK color stay as they are.
     let mut doc = Document::new(200.0, 100.0);
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
@@ -17400,4 +17427,19 @@ fn static_symbols_write_no_dynamic_entries() {
     let kids = back.layers[0].children().unwrap();
     assert_eq!(kids.len(), 2);
     assert!(kids.iter().all(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().symbol_overrides.is_empty()));
+}
+
+#[test]
+fn generated_symbol_color_is_written_as_resolved_art() {
+    for dynamic in [false, true] {
+        let mut doc = dynamic_instance_doc(|doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF), vec![]);
+        doc.symbols[0].dynamic = dynamic;
+        let color = solid(Color::rgb(1.0, 0.0, 0.0));
+        let id = doc.layers[0].children().unwrap()[0].id;
+        doc.node_mut(id).unwrap().extras_mut().repeater_color = Some(Box::new(color.clone()));
+        let (fills, _) = dynamic_instance_as_art(&doc);
+        assert!(!fills.is_empty());
+        assert!(fills.iter().all(|p| p == &color), "{fills:?}");
+        assert_ne!(doc.symbols[0].art.appearance.fill_paint(), color);
+    }
 }

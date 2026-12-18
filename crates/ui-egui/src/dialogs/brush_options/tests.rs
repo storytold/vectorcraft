@@ -1469,3 +1469,22 @@ fn object_options_follow_targeted_layers_selected_objects() {
         assert_eq!(app.run("brush.objectOptions", json!({})).is_ok(), available);
     }
 }
+
+/// A Calligraphic brush's Size on Pressure with a Variation of 0 says under its Variation field that the size does
+/// not change, until a Variation above 0 is set; values on Fixed say nothing.
+#[test]
+fn a_calligraphic_pressure_value_with_no_variation_says_it_does_not_change() {
+    use crate::tests::panel_harness::Panel;
+    let help = "At a Variation of 0, the value does not change.";
+    let mut app = app();
+    let params = json!({"variation": [0, 0, 0], "modes": ["fixed", "fixed", "pressure"]});
+    app.run("brush.options", json!({"name": "6 pt. Flat", "params": params})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "6 pt. Flat");
+    panel.frame();
+    assert_eq!(panel.painted(help).len(), 1, "only the Size row is on Pressure");
+    set(&mut panel.app(), json!({"sizeVariation": 2}));
+    panel.frame();
+    assert!(panel.painted(help).is_empty(), "a Variation above 0 takes the line away");
+}

@@ -172,15 +172,26 @@ pub(crate) fn picked_color(p: &PickedColor) -> Color {
 /// field) in the CMYK sliders goes in as CMYK, so the sliders don't switch to RGB (#11407). It goes through the front
 /// document's color settings, as the document stores an RGB colour given to it, so the colour shown is the one picked.
 /// Other modes keep the pick as picked: a colour picked in the Grayscale sliders is not made gray, and an RGB pick in
-/// the HSB or Web Safe RGB sliders is not snapped to the web-safe colours.
+/// the HSB or Web Safe RGB sliders is not snapped to the web-safe colours. With Show CMYK and Gray Percents as Whole
+/// Numbers on, a pick that goes in as CMYK takes whole percents, as the sliders show and take them.
 fn picked_in(app: &VectorcraftApp, mode: Option<ColorPanelMode>, p: &PickedColor) -> Color {
     let c = picked_color(p);
     match mode {
         Some(m) if p.model.is_none() && mode_model(m) == cms::Model::Cmyk && !holds(m, &c) => {
             let inks = app.session.active().map_or_else(cms::active, |st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc));
-            inks.convert(&c, cms::Model::Cmyk, inks.settings().intent)
+            let converted = inks.convert(&c, cms::Model::Cmyk, inks.settings().intent);
+            if app.session.prefs.whole_ink_percents { whole_percents(converted) } else { converted }
         }
         _ => c,
+    }
+}
+
+/// `c` with its CMYK inks at the nearest whole percent; a colour in another model as it is.
+fn whole_percents(c: Color) -> Color {
+    let whole = |v: f32| (v * 100.0).round() / 100.0;
+    match c {
+        Color::Cmyk { c, m, y, k } => Color::cmyk(whole(c), whole(m), whole(y), whole(k)),
+        other => other,
     }
 }
 

@@ -1,8 +1,9 @@
 //! The document walk both writers share: each visible object over the region becomes drawing
 //! operations ([`Op`]) in paint order, in document space. What a format can't hold is decided
-//! here once: with clipping (EMF), gradients become images clipped to what they paint and
-//! patterns their tiles clipped to the shape; without (WMF), clipped art is written whole and
-//! gradients and patterns as one colour.
+//! here once: with clipping (EMF), gradients other than contour become images clipped to what
+//! they paint and patterns become tiles clipped to the shape. Without clipping (WMF), clipped
+//! art is written whole and gradients and patterns as one colour. Contour gradients are written
+//! as one colour in both formats.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,12 +37,15 @@ const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) are 
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
 const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const FLAT_GRADIENTS: &str = "gradients are written as one colour, the average of their stops";
+const FLAT_CONTOUR_GRADIENTS: &str = "contour gradients in metafile output are converted to one colour, the average of their stops";
 const FLAT_PATTERNS: &str = "pattern fills are written as one colour";
 const TOO_MANY_TILES: &str = "pattern fills past 250,000 tiles in all are written as one colour";
 const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all are written as one color";
 const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
 const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
 const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
+/// A stroke whose outline could not be filled was drawn with the original pen settings.
+const STROKE_PEN: &str = "a stroke whose outline could not be filled was written with a plain pen";
 /// How far (points) art may lie past a convex clip, or a pattern's art past its tile, and still
 /// count as inside (what the device units round away).
 const INSIDE_TOL: f64 = 1e-6;
@@ -131,6 +135,8 @@ pub(crate) struct Scene<'a> {
     region: Rect,
     /// The format clips (EMF).
     clips: bool,
+    /// The writer outlines plain strokes at a minimum device width (PICT).
+    outline_pen: bool,
     ops: Vec<Op>,
     warnings: Vec<String>,
     /// Decoded images by key (`None`: can't be decoded, left out).
@@ -159,6 +165,7 @@ impl<'a> Scene<'a> {
             symbols: doc.symbol_boxes().quick(),
             region,
             clips,
+            outline_pen: false,
             ops: vec![],
             warnings: vec![],
             images: HashMap::new(),
@@ -170,6 +177,13 @@ impl<'a> Scene<'a> {
             whole_tiles: false,
             crop: None,
         }
+    }
+
+    /// The scene with plain strokes left to the writer's pen, for a writer that outlines them
+    /// itself (PICT).
+    pub fn with_outlined_pen(mut self, outline_pen: bool) -> Self {
+        self.outline_pen = outline_pen;
+        self
     }
 
     /// The scene with `px` pixels of gradient images to write in place of [`MAX_GRADIENT_PIXELS`].
@@ -227,6 +241,7 @@ impl<'a> Scene<'a> {
                 _ => {}
             }
         }
+        stroke::note_baked_lobe_fallback(n);
         self.note_losses(n);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
@@ -239,8 +254,11 @@ impl<'a> Scene<'a> {
             }
             NodeKind::Compound { children, rule } => {
                 let mut bp = BezPath::new();
-                for p in children.iter().filter_map(|c| c.path_data()) {
-                    bp.extend(p.to_bezpath());
+                for child in children {
+                    if let Some(path) = child.path_data() {
+                        stroke::note_baked_lobe_fallback(child);
+                        bp.extend(path.to_bezpath());
+                    }
                 }
                 self.shape(n, &bp, *rule);
             }
@@ -311,7 +329,7 @@ impl<'a> Scene<'a> {
         }
         let outline = if self.clips {
             // Nothing to clip by hides the clipped art (as on the canvas).
-            let Some((path, rule)) = vectorcraft_effects::clip_outline(first) else { return };
+            let Some((path, rule)) = vectorcraft_effects::clip_outline_for_output(first) else { return };
             Some((path, rule))
         } else {
             self.warn(CLIPPING);
@@ -384,7 +402,7 @@ impl<'a> Scene<'a> {
     fn fill(&mut self, bp: &BezPath, rule: FillRule, paint: &Paint, opacity: f32, bounds: Rect) {
         match paint {
             Paint::None => {}
-            Paint::Gradient(g) if self.clips => {
+            Paint::Gradient(g) if self.clips && g.gradient.kind != GradientKind::Contour => {
                 if !self.gradient(bp, rule, g, opacity, bounds) {
                     self.warn(TOO_MANY_GRADIENT_PIXELS);
                     self.flat_fill(bp, rule, paint, opacity);
@@ -407,29 +425,14 @@ impl<'a> Scene<'a> {
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
-                let mut chunks = Vec::new();
-                let (whole, left, gradient_px, warned) = (self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len());
-                self.whole_tiles = per_tile.is_some();
-                for (i, t) in tiles.iter().enumerate() {
-                    if per_tile.is_some_and(|k| k > 0 && i % k == 0) {
-                        chunks.push(self.ops.len());
-                    }
-                    self.node(t, true);
-                }
-                self.whole_tiles = whole;
-                let merged = per_tile.is_some() && merge_tiles(&mut self.ops, &chunks);
-                // Tiles that couldn't merge are written as before, their parts off the page left out.
-                if per_tile.is_some() && !merged {
-                    if let Some(&first) = chunks.first() {
-                        self.ops.truncate(first);
-                    }
-                    // Patterns and gradients inside the tiles take from their budgets once, and
-                    // only the second pass reports what it wrote.
-                    self.tiles_left = left;
-                    self.gradient_px_left = gradient_px;
-                    self.warnings.truncate(warned);
+                let merged = if let Some(per_tile) = per_tile {
+                    self.try_merge_tiles(&tiles, per_tile)
+                } else {
+                    let whole = std::mem::replace(&mut self.whole_tiles, false);
                     tiles.iter().for_each(|t| self.node(t, true));
-                }
+                    self.whole_tiles = whole;
+                    false
+                };
                 self.nest -= 1;
                 if !tiles.is_empty() {
                     self.warn(if merged { PATTERN_SHAPES } else { PATTERN_TILES });
@@ -439,6 +442,38 @@ impl<'a> Scene<'a> {
             }
             p => self.flat_fill(bp, rule, p, opacity),
         }
+    }
+
+    /// Try whole tiles first. If they cannot merge, replay the visible parts with the
+    /// original budgets and diagnostics.
+    fn try_merge_tiles(&mut self, tiles: &[Node], per_tile: usize) -> bool {
+        let (first, whole, left, gradient_px, warned) =
+            (self.ops.len(), self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len());
+        self.whole_tiles = true;
+        let mut chunks = Vec::new();
+        let (_, fallback) = stroke::without_lobe_fallback(|| {
+            stroke::with_lobe_fallback(|| {
+                for (i, tile) in tiles.iter().enumerate() {
+                    if i.is_multiple_of(per_tile) {
+                        chunks.push(self.ops.len());
+                    }
+                    self.node(tile, true);
+                }
+            })
+        });
+        self.whole_tiles = whole;
+        if merge_tiles(&mut self.ops, &chunks) {
+            if fallback {
+                stroke::note_lobe_fallback();
+            }
+            return true;
+        }
+        self.ops.truncate(first);
+        self.tiles_left = left;
+        self.gradient_px_left = gradient_px;
+        self.warnings.truncate(warned);
+        tiles.iter().for_each(|t| self.node(t, true));
+        false
     }
 
     /// Fill `bp` with one colour for `paint` at `opacity`.
@@ -455,7 +490,7 @@ impl<'a> Scene<'a> {
             Paint::None => None,
             Paint::Solid { color, .. } => Some(rgb_of(color)),
             Paint::Gradient(g) => {
-                self.warn(FLAT_GRADIENTS);
+                self.warn(if g.gradient.kind == GradientKind::Contour { FLAT_CONTOUR_GRADIENTS } else { FLAT_GRADIENTS });
                 let stops = &g.gradient.stops;
                 let n = stops.len().max(1) as f64;
                 let sum = stops.iter().map(|s| rgb_of(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
@@ -534,10 +569,14 @@ impl<'a> Scene<'a> {
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
         // filled.
         let flat_paint = matches!(st.paint, Paint::Solid { .. }) || !self.clips;
-        if !stroke::is_plain(st) || !flat_paint {
+        let plain = if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along(bp, st) };
+        if !plain || !flat_paint {
             let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st).to_bezpath();
-            self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
-            return;
+            if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
+                self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
+                return;
+            }
+            self.warn(STROKE_PEN);
         }
         let Some(rgb) = self.flat(&st.paint) else { return };
         self.check_opacity(st.opacity);
@@ -572,6 +611,7 @@ impl<'a> Scene<'a> {
             },
             None => (img, xf),
         };
+        stroke::note_raster_lobe_fallback(|| self.doc.image_blob(im).map(|blob| &blob.bytes));
         self.ops.push(Op::Image { image: img, xf, opacity: self.opacity.clamp(0.0, 1.0) });
     }
 

@@ -164,6 +164,22 @@ fn shift_tab_hides_the_panels_and_keeps_the_tools() {
     }
 }
 
+/// A tool `has_options_dialog` names opens a dialog with nothing selected, so the Properties panel's Tool Options
+/// button works for it: a Liquify, a freehand and a drawing tool, and the Blend tool, whose options also have a menu
+/// command that needs a blend. A tool without options, or whose options are a panel or need a selection, is left out.
+#[test]
+fn tools_with_an_options_dialog_open_it_with_nothing_selected() {
+    for tool in ["scallop", "paintbrush", vectorcraft_tools::circle::ID, "blend", "shapeBuilder", "eyedropper"] {
+        assert!(has_options_dialog(tool), "{tool}");
+        let mut app = windowed(app_with(300, 200));
+        open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert!(tool_dialog(&app).is_some(), "{tool} opens a dialog");
+    }
+    for tool in ["pen", "gradient", "rotate", "typeOnPath", "artboard"] {
+        assert!(!has_options_dialog(tool), "{tool}");
+    }
+}
+
 /// A double-click on a tool's button opens what `open_options` opens: the artboard's, a graph's and the tools' dialogs
 /// (each with what it needs selected), the view fits for Hand and Zoom, and a tool without options refuses.
 #[test]
@@ -216,6 +232,42 @@ fn tools_open_their_options() {
     for tool in ["lineSegment", "arc", "rectangularGrid", "polarGrid", "eyedropper"] {
         open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
     }
+}
+
+/// While Home covers the document, options that act on its art, print tiling or view refuse with a reason.
+#[test]
+fn tool_options_refuse_while_home_covers_the_document() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    for tool in ["rotate", "selection", "hand", "zoom", "rotateView", "printTiling"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool}");
+    }
+    assert!(!app.any_dialog_open(), "no dialog opened under the Home screen");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    // With nothing selected, the Home screen is still the reason given, not the empty selection.
+    app.session.execute("select.none", &json!({})).unwrap();
+    for tool in ["rotate", "selection", "typeOnPath"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool} with nothing selected");
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.ui.home = None;
+    assert_eq!(open_options(&mut app, "selection").unwrap()["dialog"], "move");
+    assert!(app.any_dialog_open(), "on the document, Move opens");
+
+    let mut graph = windowed(app_with(300, 200));
+    graph.run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150})).unwrap();
+    graph.run("app.home", json!({})).unwrap();
+    assert_eq!(open_options(&mut graph, "pieGraph"), Err("the Home screen covers the document".into()));
+    assert!(!graph.any_dialog_open());
+
+    let mut text = windowed(app_with(600, 400));
+    let path = text.run("path.create", json!({"d": "M100 200 L500 200"})).unwrap()["id"].clone();
+    let placed = text.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Along", "at": [300, 210]})).unwrap();
+    text.run("select.set", json!({"ids": [placed["id"]]})).unwrap();
+    text.run("app.home", json!({})).unwrap();
+    assert_eq!(open_options(&mut text, "typeOnPath"), Err("the Home screen covers the document".into()));
+    assert!(!text.any_dialog_open());
 }
 
 #[test]
@@ -297,6 +349,31 @@ fn double_clicking_the_rotate_view_button_resets_the_rotation() {
     click(&mut app, &ctx, 2.15, at, 2000.0);
     assert_eq!(app.view().unwrap().rotation, 0.0, "the second click resets the rotation");
     assert_eq!(state(&app), before);
+}
+
+/// Under Home, a double click on Rotate View reports why its options refuse; a double click on a tool without options
+/// leaves the status line as it was.
+#[test]
+fn double_clicking_rotate_view_under_home_reports_the_refusal() {
+    let mut app = app_with(600, 400);
+    app.run("window.toolbarAdvanced", json!({})).unwrap();
+    app.select_tool("rotateView");
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    let ctx = reader();
+    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "rotateView").center();
+    let rotation = app.view().unwrap().rotation;
+    click(&mut app, &ctx, 1.0, at, 2000.0);
+    assert_ne!(app.ui.status, super::UNDER_HOME, "a single click only selects the tool");
+    click(&mut app, &ctx, 1.15, at, 2000.0);
+    assert_eq!(app.ui.status, super::UNDER_HOME);
+    assert_eq!(app.view().unwrap().rotation, rotation);
+
+    let at = tool_rect(&settled(&mut app, &ctx, 3.0, 2000.0), "rectangle").center();
+    app.ui.status = "unchanged".into();
+    click(&mut app, &ctx, 4.0, at, 2000.0);
+    click(&mut app, &ctx, 4.15, at, 2000.0);
+    assert_eq!(app.ui.status, "unchanged", "a tool without options stays silent");
 }
 
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.

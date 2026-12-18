@@ -4,6 +4,11 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternEdit, RepeatSpec, pattern_paint};
 use vectorcraft_doc::{Appearance, ColorMode, NodeId, NodeKind};
 
+thread_local! {
+    /// Report a fallback on the next tile rasterization, independently of the path union budget.
+    pub(super) static REPORT_LOBE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A 20×20 tile with a red 10×10 square in its top-left corner.
 fn doc_with_pattern(tt: TileType) -> Document {
     let mut d = Document::new(200.0, 200.0);
@@ -82,6 +87,129 @@ fn effects_after_a_pattern_fill_keep_their_place_and_size() {
             assert_eq!(with.pixel(x, y), without.pixel(x, y), "{} at ({x}, {y})", effect.id);
         }
     }
+}
+
+fn doc_with_rasterized_pattern() -> Document {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let mut art = (*d.patterns[0].art[0]).clone();
+    art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    art.opacity = 0.4;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    d.patterns[0].art = vec![Arc::new(group)];
+    d
+}
+
+#[test]
+fn a_rasterize_image_drawn_in_bands_uses_the_export_mode_inside_pattern_tiles() {
+    use crate::encode::{RasterExportOptions, RasterFormat};
+    use crate::fx::RASTERIZE_BUDGET;
+
+    let d = doc_with_rasterized_pattern();
+    let png = RasterExportOptions::default().render_options(RasterFormat::Png);
+    let export = RenderOptions { supersample: false, artboards: false, ..png };
+    let canvas = RenderOptions { rasterize_bands: false, ..export.clone() };
+    let interacting = RenderOptions { interacting: true, ..export.clone() };
+    let dragging = RenderOptions { dragging: true, ..export.clone() };
+    let mut r = Renderer::new();
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let drawn = DRAWN.get();
+    let samples = [&canvas, &export, &interacting, &dragging, &canvas, &export].map(|opts| r.render(&d, 40, 40, Affine::IDENTITY, opts).pixel(5, 5));
+    RASTERIZE_BUDGET.set(budget);
+
+    let [screen, png, live, drag, screen_again, png_again] = samples;
+    assert!(screen[3] > 0, "the canvas tile retains partially transparent black");
+    assert_eq!(png, [0; 4], "the PNG tile applies the Bitmap cutoff on its own grid");
+    assert_eq!([live, drag, screen_again], [screen; 3], "interacting and dragging use the canvas tile");
+    assert_eq!(png_again, png, "the cached export tile retains the cutoff");
+    assert_eq!(DRAWN.get() - drawn, 2, "only one tile is drawn for each effective mode");
+}
+
+/// A pattern tile drawn inside a Rasterize band draws its own large Rasterize image in bands, on
+/// the image's own grid.
+#[test]
+fn pattern_tiles_inside_a_rasterize_band_draw_large_images_on_their_own_grid() {
+    use crate::fx::RASTERIZE_BUDGET;
+
+    let mut d = doc_with_rasterized_pattern();
+    let id = d.layers[0].children().unwrap()[0].id;
+    let params = serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+    d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let before = crate::rasterize_band_fallbacks();
+    let pixel = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts).pixel(5, 5);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(crate::rasterize_band_fallbacks() - before, 0, "both Rasterize images complete in bands");
+    assert_eq!(pixel, [0; 4], "the tile applies the Bitmap cutoff on its own grid");
+}
+
+/// A pattern tile whose Rasterize image follows the document resolution is drawn again when that
+/// resolution changes.
+#[test]
+fn pattern_tiles_redraw_when_document_raster_effects_ppi_changes() {
+    let mut d = doc_with_rasterized_pattern();
+    let art = Arc::make_mut(&mut d.patterns[0].art[0]);
+    art.appearance.effects[0].params["useDocumentResolution"] = serde_json::json!(true);
+    d.raster_effects_ppi = 72.0;
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    let drawn = DRAWN.get();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert_eq!(DRAWN.get(), drawn, "the tile is reused at the same document resolution");
+
+    d.raster_effects_ppi = 144.0;
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert!(DRAWN.get() > drawn, "the document resolution change redraws the tile");
+}
+
+/// The first band draws the tile, and later bands reuse it. Each use reports the tile's Rasterize
+/// fallbacks. The next render draws the tile again.
+#[test]
+fn a_pattern_tile_reuses_its_rasterize_fallback_across_bands_in_one_render() {
+    use crate::fx::RASTERIZE_BUDGET;
+    use crate::renderer::SYMBOL_START;
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, Symbol};
+
+    let mut d = doc_with_rasterized_pattern();
+    let art = d.patterns[0].art[0].children().unwrap()[0].clone();
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    Arc::make_mut(&mut d.patterns[0].art[0]).children_mut().unwrap()[0] = Arc::new(instance);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let params = serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+    d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(80_000.0);
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES);
+    let mut r = Renderer::new();
+    let drawn = DRAWN.get();
+    let hits = HITS.get();
+    let warnings = crate::rasterize_band_fallbacks();
+    r.render(&d, 200, 200, Affine::IDENTITY, &opts);
+    let fallback_draws = DRAWN.get() - drawn;
+    let tile_hits = HITS.get() - hits;
+    let fallbacks_per_draw = LAST_DRAW_FALLBACKS.get();
+    let fallback_warnings = crate::rasterize_band_fallbacks() - warnings;
+    SYMBOL_START.set(start);
+
+    let drawn = DRAWN.get();
+    let warnings = crate::rasterize_band_fallbacks();
+    r.render(&d, 200, 200, Affine::IDENTITY, &opts);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(fallback_draws, 1, "the tile tries bands once in the render");
+    assert!(tile_hits > 0, "later bands reuse the tile");
+    assert!(fallbacks_per_draw > 0, "the tile draw reports Rasterize fallbacks");
+    assert_eq!(fallback_warnings, (fallback_draws + tile_hits) * fallbacks_per_draw, "each tile use reports all of its fallbacks");
+    assert_eq!(DRAWN.get() - drawn, 1, "the next render draws the tile again");
+    assert_eq!(crate::rasterize_band_fallbacks() - warnings, 0, "the tile's bands complete with symbol work available");
 }
 
 #[test]
@@ -277,6 +405,27 @@ fn kept_tiles_count_the_images_they_could_not_decode() {
     assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
 }
 
+/// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
+#[test]
+fn kept_tiles_report_a_stroke_lobe_fallback() {
+    use crate::effects::stroke::with_trim_inner_lobes;
+
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (fallback, rasterized) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        with_trim_inner_lobes(true, || {
+            let d = doc_with_pattern(TileType::Grid);
+            let mut r = Renderer::new();
+            let start = tiles_rasterized();
+            REPORT_LOBE_FALLBACK.set(true);
+            frame(&mut r, &d, 1.0);
+            let (_, fallback) = with_lobe_fallback(|| frame(&mut r, &d, 1.0));
+            (fallback, tiles_rasterized() - start)
+        })
+    });
+    assert_eq!(rasterized, 1, "the second render reuses the tile");
+    assert!(fallback);
+}
+
 /// The images in a pattern's tile are drawn as the frame draws images (File Handling › Display
 /// Bitmaps as Anti-aliased Images, #10712): smoothed, a scaled-up 2×2 checker shows greys between
 /// its squares; not smoothed, every pixel is one of its own colors. Tiles drawn each way are kept
@@ -303,6 +452,53 @@ fn tiles_smooth_their_images_when_the_frame_does() {
     assert_eq!(greys(false), 0, "not smoothed: black, then white");
     assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
+}
+
+/// A black-and-white colorized image (a 1-bit image mask) in a pattern's tile is drawn as the
+/// frame draws such images ([`RenderOptions::hard_image_masks`]): magnified, hard with the option
+/// on, smoothed with it off, as the import's page check draws it, the same as a plain RGBA image of
+/// the same pixels in the tile. Tiles drawn each way are kept apart.
+#[test]
+fn tiles_draw_image_masks_as_the_frame_does() {
+    use vectorcraft_doc::{Document, ImageBlob, ImageObject};
+    let black = |x: u32, y: u32| (x + y).is_multiple_of(2);
+    let png = |img: image::DynamicImage| {
+        let mut out = vec![];
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    };
+    let mask = png(image::GrayImage::from_fn(2, 2, |x, y| image::Luma([if black(x, y) { 0 } else { 255 }])).into());
+    let plain = png(image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([0, 0, 255, if black(x, y) { 255 } else { 0 }])).into());
+    // The 2×2 image fills the 20×20 tile: the mask colorized blue (blue where it's black, clear
+    // where white), or the same pixels as a plain RGBA image, which is always smoothed.
+    let tile_of = |key: &str, png: Vec<u8>, colorized: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert(key.into(), ImageBlob::new("image/png", png));
+        let im =
+            ImageObject { key: key.into(), width: 2, height: 2, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(901), NodeKind::Image(Box::new(im)));
+        if colorized {
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        }
+        d.patterns[0].art = vec![Arc::new(n)];
+        d
+    };
+    let (d, reference) = (tile_of("mask", mask, true), tile_of("plain", plain, false));
+    let draw = |r: &mut Renderer, d: &Document, hard_image_masks: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), hard_image_masks, ..Default::default() };
+        r.render(d, 80, 80, Affine::scale(4.0), &opts)
+    };
+    // Across the first tile, 80 pixels wide at this zoom: neither the blue nor the white.
+    let blended = |out: &Rendered| (2..78).filter(|x| (16..240).contains(&out.pixel(*x, 20)[0])).count();
+    let mut r = Renderer::new();
+    assert_eq!(blended(&draw(&mut r, &d, true)), 0, "hard: blue, then white");
+    let smoothed = draw(&mut r, &reference, true);
+    assert!(blended(&smoothed) >= 4, "the plain image is smoothed");
+    let soft = draw(&mut r, &d, false);
+    assert_eq!(soft.pixels.len(), smoothed.pixels.len());
+    let apart = soft.pixels.iter().zip(&smoothed.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(apart <= 2, "hard image masks off: as the plain image draws, at most 2 apart, not {apart}");
+    assert_eq!(blended(&draw(&mut r, &d, true)), 0, "hard again: the smoothed tile is not shown");
 }
 
 /// The 3D effects in a pattern's tile draw at Low quality in a frame drawn with
@@ -883,5 +1079,35 @@ fn pattern_swatch_uses_the_brush_plate_in_each_color_mode() {
         assert!(after[0] < 40 && after[1] < 40 && after[2] < 40 && after[3] > 224, "{mode:?}: {after:?}");
         assert!(render_pattern_swatch(&doc, "Missing", 40).is_none());
         doc.brush_plate = None;
+    }
+}
+
+#[test]
+fn pattern_tiles_replay_contour_fallbacks_when_cached() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    for over_budget in [true, false] {
+        let mut doc = doc_with_pattern(TileType::Grid);
+        let def = &mut doc.patterns[0];
+        let mut path = shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0));
+        if over_budget {
+            for _ in 0..1000 {
+                path.subpaths.extend(shapes::rectangle(Rect::new(2.0, 2.0, 3.0, 3.0)).subpaths);
+            }
+        }
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        def.art = vec![Arc::new(Node::path(NodeId(901), path, Appearance::basic(paint, Paint::None, 0.0)))];
+        let mut renderer = Renderer::new();
+        let draws = DRAWN.with(std::cell::Cell::get);
+        let first = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        let fallbacks = renderer.stats.contour_fallbacks;
+        let after = DRAWN.with(std::cell::Cell::get);
+        assert!(after > draws, "the tile was rasterized");
+        assert_eq!(fallbacks > 0, over_budget);
+        let second = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        assert_eq!(DRAWN.with(std::cell::Cell::get), after, "second draw used the cached tile");
+        assert_eq!(renderer.stats.contour_fallbacks, fallbacks);
+        assert!(first.pixels == second.pixels);
     }
 }

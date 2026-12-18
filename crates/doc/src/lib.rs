@@ -38,7 +38,7 @@ mod symbol_nine_slice;
 pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
-pub use inline::{InlineMeasured, InlinePass, SYMBOL_HALF, SYMBOL_SIZES};
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
@@ -64,7 +64,7 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
@@ -75,12 +75,19 @@ pub mod rastersettings;
 mod reach;
 pub mod recolor;
 pub mod repeater;
+pub mod repeater_path;
+pub mod repeater_radial;
+pub mod repeater_recursion;
+pub mod repeater_scatter;
+pub mod repeater_shapes;
+pub mod repeater_template;
 pub mod resample;
 pub mod selection;
 pub mod separated;
 pub mod setup;
 pub mod shaper;
 pub mod slices;
+pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
@@ -103,13 +110,14 @@ pub(crate) mod skip;
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
     AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StrokeAlign, StrokeLayer, WidthProfile,
+    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, normalize_profile_start,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
 pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors};
 pub use craft_geom as geom;
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
+pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
     LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint, TickLength,
@@ -184,6 +192,15 @@ pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
 pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
+
+/// The emitted identifier for a native object after an SVG Source ID edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SvgSourceId {
+    pub node: NodeId,
+    /// The sanitized name or custom SVG ID used when this assignment was retained.
+    pub base: String,
+    pub id: String,
+}
 
 /// The ink conversion applied to generated brush art in a prepared print plate.
 #[derive(Clone)]
@@ -421,6 +438,9 @@ pub struct Document {
     /// given) SVG export links with `<script>` elements, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svg_scripts: Vec<String>,
+    /// Existing IDs the SVG Source draft kept, alongside the objects' name or custom ID inputs.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "document::read_svg_source_ids")]
+    svg_source_ids: Shared<Vec<SvgSourceId>>,
     /// Effect › SVG Filters: the SVG filters the document holds (at most [`SvgFilter::MAX`]), in
     /// the order the submenu lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

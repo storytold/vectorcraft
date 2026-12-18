@@ -49,6 +49,7 @@ pub mod script_console;
 pub mod separations;
 pub mod stroke;
 pub mod svg_interactivity;
+pub(crate) mod svg_source;
 pub mod swatch_strip;
 pub mod swatches;
 pub mod symbols;
@@ -621,6 +622,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         flattener_preview::ID => flattener_preview::show(app, ui),
         "attributes" => attributes::show(app, ui),
         svg_interactivity::ID => svg_interactivity::show(app, ui),
+        svg_source::ID => svg_source::show(app, ui),
         variables::ID => variables::show(app, ui),
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
@@ -744,11 +746,13 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!(script_console::ID, script_console),
     menu!(retype::ID, retype, run: retype::command),
     menu!("actions", actions_menu),
+    menu!("properties", quick_actions_menu, run: quick_actions_menu::command),
     menu!(crate::addons::packaging::ID, packaging_menu, run: runs_none),
 ];
 
 use crate::addons::packaging as packaging_menu;
 use actions::menu as actions_menu;
+use properties::quick_actions as quick_actions_menu;
 
 /// The rows of panel `id`'s (≡) menu; none for a panel without a menu of its own.
 pub(crate) fn panel_rows(app: &VectorcraftApp, id: &str) -> Vec<PanelRow> {
@@ -759,7 +763,7 @@ pub(crate) fn panel_rows(app: &VectorcraftApp, id: &str) -> Vec<PanelRow> {
 }
 
 /// Sets the states of every panel menu's commands, the open library panels' included, and of the
-/// Contextual Task Bar's.
+/// Contextual Task Bar's and the Edit Toolbar drawer's.
 pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for menu in PANEL_MENUS {
         (menu.states)(app, states);
@@ -769,6 +773,7 @@ pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates
         library_panel::menu_states(app, &panel, states);
     }
     crate::canvas::task_bar::menu_states(app, states);
+    crate::edit_toolbar::menu_states(app, states);
 }
 
 /// Names the panel menu rows `rows` in `states`, each by its English label shown in the UI language: a row the menu bar
@@ -1512,12 +1517,17 @@ pub(crate) enum Live {
     Released,
 }
 
-/// The reply's warning, or the first warning from its command steps, in the engine's English.
-pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
-    answer
-        .get("warning")
-        .and_then(Value::as_str)
-        .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)))
+/// The reply's main warning in the engine's English. When it is a summary of several warnings,
+/// take the individual messages from `warningDetails`.
+pub(crate) fn primary_warnings(answer: &Value) -> Vec<&str> {
+    let details: Vec<_> =
+        answer["warningDetails"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()).collect();
+    if details.is_empty() { answer["warning"].as_str().into_iter().collect() } else { details }
+}
+
+/// The reply's main warnings, or those from the first of its steps that warned.
+pub(crate) fn command_warnings(answer: &Value) -> Option<Vec<&str>> {
+    std::iter::once(answer).chain(answer["results"].as_array().into_iter().flatten()).map(primary_warnings).find(|warnings| !warnings.is_empty())
 }
 
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
@@ -1548,11 +1558,11 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
         let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
         match &edit {
             Ok(answer) => {
-                let warning = command_warning(answer);
+                let warnings = command_warnings(answer);
                 let shown = app.ui.live_warning.take();
-                if let Some(warning) = warning {
-                    app.status(warning.to_string());
-                    app.ui.live_warning = Some((cmd.to_string(), app.ui.status_sets, warning.to_string()));
+                if let Some(warnings) = warnings {
+                    app.status_with_command_warnings(&warnings);
+                    app.ui.live_warning = Some((cmd.to_string(), app.ui.status_sets, app.ui.status.clone()));
                 } else if let Some((shown_cmd, sets, text)) = shown {
                     // Only a preview of the same command rechecks what warned, and only while
                     // nothing else has written the status line since.

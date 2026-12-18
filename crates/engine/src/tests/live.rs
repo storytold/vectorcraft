@@ -4549,6 +4549,157 @@ fn mesh_create_on_an_image_keeps_alpha_and_refuses_linked_and_big_grids() {
     assert_eq!(node(&s, id).kind_label(), "Image", "left as it was");
 }
 
+/// Embed `blob` as a `w` × `h` image at the origin of the document in front, selected.
+fn embed_image(s: &mut Session, blob: vectorcraft_doc::ImageBlob, w: u32, h: u32) -> NodeId {
+    s.edit("Place", |d, sel| {
+        d.images.insert("pic".into(), blob);
+        let id = d.alloc_id();
+        let im = vectorcraft_doc::ImageObject {
+            key: "pic".into(),
+            width: w,
+            height: h,
+            xf: craft_geom::Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(im))))?;
+        sel.set([id]);
+        Ok(id)
+    })
+    .unwrap()
+}
+
+#[test]
+fn mesh_create_on_a_cmyk_image_keeps_its_ink_amounts() {
+    let mut s = session();
+    // 4 × 2: 80% cyan on the left half, 40% black on the right.
+    let data = (0..8).flat_map(|i| if i % 4 < 2 { [204, 0, 0, 0] } else { [0, 0, 0, 102] }).collect();
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&vectorcraft_doc::cmyk::Inks::new(4, 2, data).unwrap()).unwrap();
+    let id = embed_image(&mut s, blob, 4, 2);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    let m = mesh_of(&s, id);
+    let ink = |i: usize| match m.points[i].color {
+        Color::Cmyk { c, m, y, k } => [c, m, y, k].map(|v| (v * 255.0).round() as u8),
+        other => panic!("point {i} is {other:?}, not CMYK"),
+    };
+    assert_eq!([ink(0), ink(1), ink(2)], [[204, 0, 0, 0], [102, 0, 0, 51], [0, 0, 0, 102]]);
+    assert_eq!([ink(3), ink(5)], [[204, 0, 0, 0], [0, 0, 0, 102]]);
+}
+
+#[test]
+fn mesh_create_on_an_rgb_image_in_a_cmyk_document_stores_cmyk_colors() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    // The CMYK the document stores pure red as when a paint command is given it.
+    let r = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "color": "#ff0000"})).unwrap();
+    let red = node(&s, r).appearance.fill_paint().color().unwrap();
+    assert!(matches!(red, Color::Cmyk { .. }), "{red:?}");
+    let id = two_colour_image(&mut s, false, false);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let m = mesh_of(&s, id);
+    assert_eq!(m.points.len(), 4);
+    assert!(m.points.iter().all(|p| matches!(p.color, Color::Cmyk { .. })), "{:?}", m.points.iter().map(|p| p.color).collect::<Vec<_>>());
+    assert_eq!(m.points[0].color, red, "the image's red is stored as the paint command stores red");
+    assert_ne!(m.points[0].color, m.points[1].color, "the blue half is not red");
+}
+
+#[test]
+fn mesh_create_decodes_one_rgb_blob_for_repeated_placements_in_a_cmyk_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let first = two_colour_image(&mut s, false, false);
+    let shift = craft_geom::Affine::translate((30.0, 20.0));
+    let second = s
+        .edit("Place Copy", |d, sel| {
+            let mut placement = d.node(first).unwrap().clone();
+            let NodeKind::Image(im) = &mut placement.kind else { panic!("the fixture must create an image") };
+            im.xf = shift * im.xf;
+            let id = d.alloc_id();
+            placement.id = id;
+            d.insert(d.default_layer(), 0, placement)?;
+            sel.set([first, id]);
+            Ok(id)
+        })
+        .unwrap();
+
+    let decodes = vectorcraft_doc::decode::decodes;
+    let before = decodes();
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert_eq!(decodes() - before, 1);
+    let (a, b) = (mesh_of(&s, first), mesh_of(&s, second));
+    assert_eq!(a.points.len(), 6);
+    assert_eq!(a.points.len(), b.points.len());
+    for (a, b) in a.points.iter().zip(&b.points) {
+        assert_eq!((a.color, a.opacity, shift * a.p), (b.color, b.opacity, b.p));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, first).kind_label(), "Image");
+    assert_eq!(node(&s, second).kind_label(), "Image");
+}
+
+#[test]
+fn mesh_create_uses_an_rgb_images_profile_when_separating_its_colors() {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::cms;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let profile = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let values = [60, 180, 110];
+    let make_mesh = |s: &mut Session, values: &[u8], profile: Option<&[u8]>, expect_warning: bool| {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        if let Some(profile) = profile {
+            encoder.set_icc_profile(profile.to_vec()).unwrap();
+        }
+        let color = if values.len() == 1 { image::ExtendedColorType::L8 } else { image::ExtendedColorType::Rgb8 };
+        encoder.write_image(values, 1, 1, color).unwrap();
+        let id = embed_image(s, vectorcraft_doc::ImageBlob::png(bytes), 1, 1);
+        let result = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+        if expect_warning {
+            assert!(result["warning"].as_str().is_some_and(|warning| warning.contains("separated through sRGB")), "{result:?}");
+        } else {
+            assert!(result.get("warning").is_none(), "{result:?}");
+        }
+        mesh_of(s, id).points[0].color
+    };
+    let from_srgb = make_mesh(&mut s, &values, None, false);
+    let from_p3 = make_mesh(&mut s, &values, Some(&profile), false);
+    assert!(matches!(from_srgb, Color::Cmyk { .. }));
+    assert!(matches!(from_p3, Color::Cmyk { .. }));
+    assert_ne!(from_srgb, from_p3, "the same bytes in two source profiles separate differently");
+    let gray = cms::icc_bytes(cms::GRAY).unwrap();
+    assert_eq!(make_mesh(&mut s, &values, Some(&gray), true), from_srgb, "the mismatched profile must preserve green and blue");
+    assert_eq!(make_mesh(&mut s, &values, Some(b"invalid ICC"), true), from_srgb, "an unreadable profile uses the original RGB");
+    let from_gray = make_mesh(&mut s, &[120], None, false);
+    assert_eq!(make_mesh(&mut s, &[120], Some(&profile), true), from_gray, "an RGB profile cannot describe grayscale pixels");
+}
+
+#[test]
+fn mesh_create_warns_when_the_cmyk_image_uses_a_different_profile() {
+    use vectorcraft_color::cms;
+    let mut s = session();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
+    let profile = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let ink = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![204, 0, 0, 0]).unwrap();
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&ink, Some(&profile)).unwrap();
+    let id = embed_image(&mut s, blob, 1, 1);
+    let params = json!({"rows": 1, "cols": 1});
+    let result = s.execute("object.mesh.create", &params).unwrap();
+    assert!(result.get("warning").is_none(), "an inactive profile does not change the appearance");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.edit("Use Embedded Profile", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("object.mesh.create", &params).unwrap();
+    assert!(result["warning"].as_str().is_some_and(|warning| warning.contains("CMYK profile")), "{result:?}");
+    assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.0), "keep the source ink numbers");
+}
+
 /// A CMYK document with the #3232 rectangle filled C0 M40 Y60 K10, made a 4×4 mesh with `create`.
 fn cmyk_mesh(create: Value) -> (Session, NodeId) {
     let mut s = Session::new();

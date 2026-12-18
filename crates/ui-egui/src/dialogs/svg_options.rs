@@ -15,6 +15,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::SelectableText;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trim_key, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::export_host::{self, After, Export, Open};
 use super::form::{fields_of, json_of};
@@ -68,6 +69,8 @@ const UI_KEYS: [&str; 5] = ["mode", "path", "showCode", "allArtboards", "range"]
 pub(crate) struct SvgCodeKey {
     uid: u64,
     revision: u64,
+    /// The stroke trimming setting used to encode the text.
+    trim: u64,
     options: String,
     roots: Option<String>,
     path: Option<String>,
@@ -326,16 +329,19 @@ pub(super) fn preview_params(app: &VectorcraftApp, mode: Mode, selection: bool, 
     Ok(super::export_as::exported(selection, json!({ "svg": written_options(&app.session, mode, f)? })))
 }
 
+type SelectionCrop = fn(&vectorcraft_engine::DocState, &str, bool) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>;
+
 /// The SVG file that the SVG options `svg` write for one page of the document `st`, and the
 /// document it is drawn from. With `selection` (Export Selection) the page is the selection alone,
 /// cropped to it. Otherwise it is the first artboard the options choose, checked against the
 /// document's artboards as OK checks them, or what the options write without artboards (also for
 /// a document that has none). Linked scripts and images are checked against the read roots in
 /// force first.
-fn encode_page<'a>(
+pub(crate) fn encode_page<'a>(
     st: &'a vectorcraft_engine::DocState,
     svg: &Value,
     selection: bool,
+    crop: SelectionCrop,
 ) -> Result<(Cow<'a, vectorcraft_doc::Document>, fileio::Encoded), String> {
     let mut opts = svg.clone();
     if let Some(o) = opts.as_object_mut() {
@@ -360,13 +366,17 @@ fn encode_page<'a>(
     }
     let params = json!({ "svg": opts });
     fileio::check_linked_scripts("document.export", "svg", st, &params).map_err(|e| e.to_string())?;
-    let doc = if selection {
-        Cow::Owned(fileio::selection_doc(st, "document.exportSelection", false).map_err(|e| e.to_string())?.0)
+    let (doc, crop_fallback) = if selection {
+        let (cropped, fallback) = with_lobe_fallback(|| crop(st, "document.exportSelection", false));
+        (Cow::Owned(cropped.map_err(|e| e.to_string())?.0), fallback)
     } else {
-        Cow::Borrowed(&*st.doc)
+        (Cow::Borrowed(&*st.doc), false)
     };
     fileio::check_linked_images("document.export", "svg", st, &doc, &params).map_err(|e| e.to_string())?;
-    let enc = fileio::encode_all(&doc, "svg", &params).map_err(|e| e.to_string())?;
+    let mut enc = fileio::encode_all(&doc, "svg", &params).map_err(|e| e.to_string())?;
+    if crop_fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+        enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
     Ok((doc, enc))
 }
 
@@ -388,7 +398,7 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
     let (path, warnings) = {
         let st = app.session.active().ok_or("no document")?;
         let stem = fileio::file_stem(&st.doc.title);
-        let (doc, enc) = encode_page(st, &svg, selection)?;
+        let (doc, enc) = encode_page(st, &svg, selection, fileio::selection_doc)?;
         let dir = super::preview_folders::temp_folder_under(PREVIEW_ROOT)?;
         let target = format!("{dir}/{}.svg", super::preview_folders::preview_name(&stem));
         let named = enc.named(&doc, &target);
@@ -417,6 +427,7 @@ fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &Dia
     let key = SvgCodeKey {
         uid: st.uid,
         revision: st.revision,
+        trim: trim_key(),
         options: opts.to_string(),
         roots: vectorcraft_engine::file_access::current().map(|r| r.describe()),
         path: st.path.clone(),
@@ -427,7 +438,7 @@ fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &Dia
     {
         return Some(text.clone());
     }
-    let mut text = match encode_page(st, &opts, selection) {
+    let mut text = match with_trim_inner_lobes(key.trim & 1 != 0, || encode_page(st, &opts, selection, fileio::selection_doc)) {
         // Shown as text whatever the file's encoding.
         Ok((_, enc)) => enc
             .files
@@ -1013,6 +1024,34 @@ mod tests {
             vectorcraft_engine::file_access::confine(roots, || frame(app));
         }
         fields(app).text("__code").unwrap_or_default().to_string()
+    }
+
+    /// Show Code rewrites a tight arc's wide stroke when trimming changes without a document edit.
+    #[test]
+    fn show_code_refreshes_when_stroke_trimming_changes() {
+        let (mut app, _) = app();
+        let k = 10.0 * 0.552_284_749_8;
+        app.run(
+            "path.create",
+            json!({"anchors": [
+                {"x": 80, "y": 40, "out": [80, 40.0 + k]},
+                {"x": 70, "y": 50, "in": [70.0 + k, 50], "out": [70.0 - k, 50]},
+                {"x": 60, "y": 40, "in": [60, 40.0 + k], "out": [60, 40.0 - k]},
+                {"x": 70, "y": 30, "in": [70.0 - k, 30]}
+            ]}),
+        )
+        .unwrap();
+        app.run("paint.setFill", json!({"none": true})).unwrap();
+        app.run("stroke.set", json!({"weight": 50, "cap": "butt"})).unwrap();
+        start(&mut app, Mode::Export, "/tmp/code.svg", false);
+        set(&mut app, "styling", json!("presentation"));
+        set(&mut app, "showCode", json!(true));
+        let revision = app.session.active().unwrap().revision;
+        let full = with_trim_inner_lobes(false, || code(&mut app, None));
+        let trimmed = with_trim_inner_lobes(true, || code(&mut app, None));
+        assert!(full.contains("stroke-width=\"50\""), "{full}");
+        assert!(trimmed.contains("<svg ") && !trimmed.contains("stroke-width=\"50\""), "{trimmed}");
+        assert_eq!(app.session.active().unwrap().revision, revision);
     }
 
     /// Show Code under read roots draws no SVG of a document that links a JavaScript file outside

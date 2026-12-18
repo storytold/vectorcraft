@@ -46,13 +46,14 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
+use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at};
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
-use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
+use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
+use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{PointSnap, RotationEdges, Targets, distance_guides, hold_on_path};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
@@ -236,7 +237,7 @@ pub struct SelectionTool {
     /// The move snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
     guide: GuideEdit,
-    /// Smart Guides: the centre or anchor under the pointer, and its label ([`Self::hover_point`]).
+    /// Smart Guides: an object center or nearby anchor and its label.
     hover: Option<(Point, &'static str)>,
     /// Distance Guides: what Alt held over it measures the selection to ([`distance_target`]).
     distance: Option<DistanceTo>,
@@ -573,6 +574,7 @@ struct Measured {
     painted: [Option<Option<Rect>>; 2],
     /// [`selected_part_boxes`].
     part_boxes: Option<std::sync::Arc<[(NodeId, Rect)]>>,
+    anchor_boxes: Option<ScopedAnchorBoxes>,
     lone_anchors: Option<ScopedAnchors>,
     /// [`selects_behind_at`]'s last answer, with the point and settings it was for.
     behind: Option<(BehindKey, bool)>,
@@ -583,6 +585,7 @@ struct Measured {
 type HoverPoint = Option<(Point, &'static str)>;
 type HoverPoints = (HoverPoint, HoverPoint);
 type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[(NodeId, Point)]>);
+type ScopedAnchorBoxes = (Option<NodeId>, std::sync::Arc<[(NodeId, Rect)]>);
 
 struct MeasuredHoverPoint {
     key: HoverPointKey,
@@ -683,6 +686,7 @@ impl PreviewMemo {
             raster_art: HashMap::new(),
             painted: [None, None],
             part_boxes: None,
+            anchor_boxes: None,
             lone_anchors: None,
             behind: None,
             hover_point: None,
@@ -777,6 +781,60 @@ fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
 /// ([`crate::direct::over_selected_part`]).
 pub(crate) fn selected_part_boxes(cx: &ToolContext, measure: impl FnOnce() -> std::sync::Arc<[(NodeId, Rect)]>) -> std::sync::Arc<[(NodeId, Rect)]> {
     remembered(cx, |m| &mut m.part_boxes, measure)
+}
+
+/// Source control boxes are enough to reject paths whose anchors cannot be near the pointer.
+/// Measuring them never evaluates geometry effects or clipping regions.
+fn source_anchor_boxes(cx: &ToolContext) -> std::sync::Arc<[(NodeId, Rect)]> {
+    use vectorcraft_doc::{Node, NodeKind};
+
+    fn collect(n: &Node, boxes: &mut Vec<(NodeId, Rect)>) {
+        if !n.visible || n.locked || n.is_template() {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Path { guide: false, .. } | NodeKind::Text(_) => {
+                if let Some(bounds) = n.anchor_path().and_then(|path| path.control_bounds()) {
+                    boxes.push((n.id, bounds));
+                }
+            }
+            NodeKind::Layer { .. }
+            | NodeKind::Group { .. }
+            | NodeKind::Compound { .. }
+            | NodeKind::Intertwine { .. }
+            | NodeKind::Blend { .. }
+            | NodeKind::Envelope { editing: true, .. } => {
+                for child in n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some())) {
+                    collect(child, boxes);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    remembered(
+        cx,
+        |m| {
+            if m.anchor_boxes.as_ref().is_some_and(|(scope, _)| *scope != cx.isolation) {
+                m.anchor_boxes = None;
+            }
+            &mut m.anchor_boxes
+        },
+        || {
+            let mut boxes = Vec::new();
+            if let Some(scope) = cx.isolation {
+                if let Some(node) = cx.doc.node(scope) {
+                    collect(node, &mut boxes);
+                }
+            } else {
+                for layer in cx.doc.layers.iter().filter(|layer| cx.doc.pattern_edit.as_ref().is_none_or(|edit| edit.layer == layer.id)) {
+                    collect(layer, &mut boxes);
+                }
+            }
+            (cx.isolation, boxes.into())
+        },
+    )
+    .1
 }
 
 /// The positions of anchors on one-point subpaths, sorted by x for a small hover search.
@@ -1104,9 +1162,9 @@ fn raster_coverage(
                         craft_geom::FillRule::EvenOdd => w % 2 != 0,
                     }
                 }
-                // Brush pieces can paint beyond the ordinary stroke tested by hits(). The
-                // broad phase still limits their coverage to the source/effect bounds.
-                vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.brush.is_some() || stroke.hits(&bp, rule, p, 0.0),
+                // Brush pieces can paint beyond the ordinary stroke. The broad phase still
+                // limits their coverage to the source/effect bounds.
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.brush.is_some() || painted_stroke_hit(stroke, &bp, rule, p, 0.0),
             })
         })
     })
@@ -1335,6 +1393,17 @@ const ANCHOR_BUDGET: usize = 20_000;
 /// already searched). Looks at no more than `budget` anchors, and takes each anchor it looks at
 /// off `budget`.
 fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usize, skip: Option<NodeId>) -> Option<Point> {
+    anchor_near_where(n, p, reach, budget, skip, |_, _| true)
+}
+
+fn anchor_near_where(
+    n: &vectorcraft_doc::Node,
+    p: Point,
+    reach: f64,
+    budget: &mut usize,
+    skip: Option<NodeId>,
+    mut accepts: impl FnMut(NodeId, Point) -> bool,
+) -> Option<Point> {
     use vectorcraft_doc::NodeKind;
     let mut best: Option<(Point, f64)> = None;
     let mut nearest_squared = None;
@@ -1361,11 +1430,11 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
                         if squared.is_nan() || nearest_squared.is_some_and(|nearest| squared >= nearest) {
                             continue;
                         }
-                        nearest_squared = Some(squared);
                         // Only closer squared distances need a square root. Compare the rounded
                         // distance to preserve the inclusive reach and keep the first anchor on a tie.
                         let distance = squared.sqrt();
-                        if distance <= reach && best.is_none_or(|(_, previous)| distance < previous) {
+                        if distance <= reach && best.is_none_or(|(_, previous)| distance < previous) && accepts(n.id, a.p) {
+                            nearest_squared = Some(squared);
                             best = Some((a.p, distance));
                         }
                     }
@@ -1480,8 +1549,6 @@ impl SelectionTool {
         #[cfg(test)]
         tests::HOVER_POINTS_MEASURED.with(|count| count.set(count.get() + 1));
         let options = cx.selection_hit_options();
-        // Reuse the selection hit walk to find an unfilled closed path under the pointer. The
-        // resulting center is a guide label only; a press still uses the original preference.
         let probe_unfilled = cx.smart_guides && !options.unfilled_interiors && !options.path_only && !options.outline;
         // The hit and the object that a press at `p` moves, found as the press finds them: a
         // selected Shaper original shape while a mask or a pattern is edited
@@ -1499,9 +1566,6 @@ impl SelectionTool {
             None => (hit_test(cx.doc, p, options), cx.isolation, false),
         };
         let label_only_center = if interior_only { hit.as_ref().map(|h| h.top_object(scope)) } else { None };
-        // When the preference is off, a hit explicitly produced by the interior-only pass is not
-        // actionable. Painted hits (including effect-painted unfilled paths) and selected-source
-        // hits retain their ordinary press behavior.
         let hit = if interior_only { None } else { hit };
         let under = hit.as_ref().map(|h| h.top_object(scope));
         // The anchor of `n` (object `id`) near `p`: the hit path's first, when it is inside `id`,
@@ -1536,6 +1600,38 @@ impl SelectionTool {
             });
             (point, label)
         })
+    }
+
+    /// Labels also reach an anchor just outside its path, including a path with only one point.
+    fn nearby_guide_anchor(cx: &ToolContext, p: Point) -> HoverPoint {
+        if !cx.smart_guides || !cx.anchor_path_labels {
+            return None;
+        }
+        let reach = cx.tol(HOVER_REACH);
+        let opt = cx.selection_hit_options();
+        let boxes = source_anchor_boxes(cx);
+        let mut nearby =
+            boxes.iter().rev().filter(|(_, b)| p.x >= b.x0 - reach && p.x <= b.x1 + reach && p.y >= b.y0 - reach && p.y <= b.y1 + reach).peekable();
+        nearby.peek()?;
+        let editable = cx.doc.editable();
+        let mut budget = ANCHOR_BUDGET;
+        let mut visibility = vectorcraft_doc::hit::SourceAnchorVisibility::new(cx.doc, opt, ANCHOR_BUDGET);
+        let cover = vectorcraft_doc::hit::HitOptions { hide_templates: cx.hide_templates, ..opt };
+        for &(id, _) in nearby {
+            if budget == 0 {
+                break;
+            }
+            let Some(node) = cx.doc.node(id).filter(|_| editable(id)) else { continue };
+            let anchor = anchor_near_where(node, p, reach, &mut budget, None, |owner, anchor| {
+                visibility.shows(owner, anchor)
+                    && vectorcraft_doc::hit::hit_test_covering_art(cx.doc, anchor, cover)
+                        .is_none_or(|h| !crate::direct::above(cx, anchor, h.leaf, owner))
+            });
+            if let Some(anchor) = anchor {
+                return Some((anchor, "anchor"));
+            }
+        }
+        None
     }
 
     /// The point a press `ev` grabs the selection by ([`Self::hover_point`]), and whether it is an
@@ -1863,7 +1959,7 @@ impl Tool for SelectionTool {
         let m = ev.mods;
         self.hover = None;
         if matches!(ev.kind, PointerKind::Move) && matches!(self.state, State::Idle) {
-            self.hover = Self::hover_label_point(cx, p);
+            self.hover = Self::hover_point(cx, p).or_else(|| Self::nearby_guide_anchor(cx, p)).or_else(|| Self::hover_label_point(cx, p));
         }
         match (ev.kind, self.state.clone()) {
             (PointerKind::DoubleClick, _) => self.double_click(cx, p, m),
@@ -1896,7 +1992,8 @@ impl Tool for SelectionTool {
                     (a, self.guides) = t.snap_scale(cx, &bx, handle, a, m.shift, m.alt);
                 }
                 let nr = a.transform_rect_bbox(bx.rect);
-                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(nr.width(), nr.height())));
+                let (w, h) = bx.shown_size(nr);
+                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(w, h)));
                 // With Use Preview Bounds the box is the visual box, whose margins around the art
                 // (strokes, geometry effects) scale with it or stay. `object.setBounds` then gives the
                 // visual box the dragged size and keeps its opposite handle (with Alt, its center)
@@ -1921,9 +2018,10 @@ impl Tool for SelectionTool {
                 self.last_backquote = ev.backquote;
                 self.last_box_pos = Some(p);
                 self.last_box_alt = m.alt;
-                let (a, deg) = rotate_for_drag(center, start, p, m.shift);
+                let ticks = if self.cmd.suspends_snapping(m) { TickSnap::NONE } else { TickSnap::rotation(cx) };
+                let (a, deg) = rotate_for_drag_ticked(center, start, p, m.shift, ticks);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                self.guides.clear();
+                self.guides = rotation_ticks(cx, center, start, p);
                 let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.

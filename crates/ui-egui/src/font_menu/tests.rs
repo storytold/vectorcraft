@@ -266,6 +266,24 @@ fn the_recently_added_filter_finds_its_families_again_when_the_clock_goes_back()
     assert!(!earlier.contains(&"Seeded".to_string()), "found again a day earlier: {earlier:?}");
 }
 
+/// The recheck time is read only while the Recently Added filter is on, and it reports whether the clock is past it.
+#[test]
+fn the_recently_added_recheck_follows_the_filter_and_the_clock() {
+    let mut app = app_with_type(&[]);
+    seed_recently_added(&mut app, clock(), Some(clock() + DAY));
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), None, "the filter is off");
+    app.ui.font_filters.sets.push(super::ADDED_SET.into());
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), Some((clock() + DAY, false)), "before the recheck time");
+    assert_eq!(super::recently_added_recheck_at(&app, clock() + DAY), Some((clock() + DAY, false)), "at the recheck time");
+    assert_eq!(
+        super::recently_added_recheck_at(&app, clock() + DAY + std::time::Duration::from_nanos(1)),
+        Some((clock() + DAY, true)),
+        "one nanosecond after the recheck time"
+    );
+    seed_recently_added(&mut app, clock(), None);
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), None, "a list with no recheck time");
+}
+
 /// The size a picker writes becomes Font Preview Size, which sizes every picker's rows, and the host is asked to
 /// write the preferences file. The document is left as it was: a font previewed on the selected type stays
 /// previewed, and the change adds no undo step.
@@ -397,4 +415,62 @@ fn a_stale_font_picker_cannot_cancel_a_new_interaction() {
     app.begin_interaction("New edit").unwrap();
     super::apply_preview(&mut app, owner, Preview::Ended, None);
     assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().label, "New edit");
+}
+
+/// Drawing catalog samples does not load their document families on the UI thread.
+#[test]
+fn catalog_menu_samples_do_not_load_document_families_while_painting() {
+    use craft::ui::primitives::ContentPainterCx;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::SurfaceKind;
+    use craft::ui::testing::Fixture;
+
+    let families = ["Inter", "Source Sans 3", "Source Serif 4"];
+    let catalog = vectorcraft_text::FontDb::global().catalog();
+    assert!(families.iter().all(|family| catalog.resolve(family, "Regular").is_some()));
+    let mut fixture = Fixture::new(move |ui| {
+        let env = Env::of(ui);
+        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
+        for (row, family) in families.iter().enumerate() {
+            let at = ui.max_rect().min + egui::vec2(0.0, row as f32 * 30.0);
+            let rect = egui::Rect::from_min_size(at, egui::vec2(160.0, 24.0));
+            super::paint_family_sample(&cx, rect, family, "Regular", None, false);
+        }
+    });
+
+    super::SAMPLE_DB_LOOKUPS.with(|count| count.set(0));
+    fixture.settle();
+    let ui_lookups = super::SAMPLE_DB_LOOKUPS.with(|count| count.replace(0));
+    assert_eq!(ui_lookups, 0, "catalog previews need no document-family lookups while painting");
+    assert_eq!(fixture.texts().iter().filter(|text| text.text == "Sample").count(), families.len());
+}
+
+/// Preview coverage is decided before painting, with the same supported-text and fallback results.
+#[test]
+fn custom_sample_coverage_is_not_checked_while_painting() {
+    use craft::behavior::keyed;
+    use craft::ui::contract::ShowCollection as _;
+    use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
+    use craft::ui::testing::Fixture;
+
+    let mut fixture = Fixture::new(|ui| {
+        let requests = [(0, "Latin"), (1, "雅楽")];
+        let source = keyed(&requests, |(index, _)| *index);
+        List::<usize>::new("Example Font List").show_items(ui, &source, &mut |index, row| {
+            let text = requests.get(*index).map(|(_, text)| *text);
+            let text = super::covered_sample(row, "Source Serif 4", "Regular", text);
+            ListRow::new(format!("Row {index}")).thumb_aspect(ThumbSize::Medium, ThumbAspect::new(8, 1), move |cx, rect| {
+                super::SAMPLE_COVERAGE_CHECKS.with(|count| count.set(0));
+                super::paint_family_sample(cx, rect, "Source Serif 4", "Regular", text, false);
+                let ui_checks = super::SAMPLE_COVERAGE_CHECKS.with(|count| count.replace(0));
+                assert_eq!(ui_checks, 0, "the paint pass does not check the document face's character coverage");
+            })
+        });
+    });
+    let info = craft::host::AppInfo { id: "font-sample-test", name: "Font Sample Test", version: "1" };
+    fixture.host(std::sync::Arc::new(craft::host::Host::builder(info).jobs(std::sync::Arc::new(craft::host::InlineJobs)).build()));
+    fixture.settle();
+    let texts = fixture.texts();
+    assert!(texts.iter().any(|run| run.text == "Latin"), "supported text is shown: {texts:?}");
+    assert!(texts.iter().any(|run| run.text == "Sample"), "unsupported text shows the generic sample: {texts:?}");
 }

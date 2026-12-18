@@ -43,6 +43,9 @@ pub struct LoadOptions {
     pub layers: bool,
     /// A PSD or PSB file's hidden layers come in, hidden (`hiddenLayers`; else they are left out).
     pub hidden_layers: bool,
+    /// The layer comp a PSD or PSB file's layers come in as (`layerComp`, its id or name; else as
+    /// the file stores them).
+    pub layer_comp: Option<super::PsdCompChoice>,
     /// A PSD or PSB file's slices become user slices (`importSlices`; else they are left out).
     pub import_slices: bool,
     /// How a DXF drawing comes in (the `dxf` param, see [`super::dxfimport`]).
@@ -87,6 +90,7 @@ impl Default for LoadOptions {
             text_as_default: None,
             layers: true,
             hidden_layers: false,
+            layer_comp: None,
             import_slices: true,
             dxf: Default::default(),
             svg_sizing: Default::default(),
@@ -105,8 +109,8 @@ impl LoadOptions {
     /// From command params: `pages` (`"2-3, 5"`, a page number or `"all"`), `page` (one page, when
     /// `pages` isn't given), `cropTo` (or `crop`), `password`, `colorMode` (`rgb` | `cmyk`) with `grays`,
     /// `textAs` (`text` | `outlines`), `textAsDefault` (`text` | `outlines`; set aside when `textAs`
-    /// is given), `layers` (true | false), `hiddenLayers` (true | false),
-    /// `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
+    /// is given), `layers` (true | false), `hiddenLayers` (true | false), `layerComp` (a layer comp's
+    /// id, or its name), `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
     /// false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
     pub fn from_params(cmd: &str, p: &Value) -> Result<Self> {
@@ -144,6 +148,13 @@ impl LoadOptions {
         let hidden_layers = match p.get("hiddenLayers").filter(|v| !v.is_null()) {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "hiddenLayers must be true or false"))?,
+        };
+        let layer_comp = match p.get("layerComp").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(super::PsdCompChoice::Name(s.clone())),
+            Some(v) => Some(super::PsdCompChoice::Id(
+                v.as_i64().ok_or_else(|| bad(cmd, "layerComp must be a layer comp's id (a whole number) or its name"))?,
+            )),
         };
         let import_slices = match p.get("importSlices").filter(|v| !v.is_null()) {
             None => true,
@@ -187,6 +198,7 @@ impl LoadOptions {
             text_as_default,
             layers,
             hidden_layers,
+            layer_comp,
             import_slices,
             dxf,
             svg_sizing,
@@ -227,17 +239,17 @@ impl LoadOptions {
     }
 
     /// The PDF import options: `pages` resolved against the file's page count. A PDF or PDF-compatible
-    /// `.ai` with Illustrator private data opens on its trim boxes by default,
-    /// with the bleed around them. An explicit crop-box request uses its crop box.
+    /// `.ai` with Illustrator private data opens on its trim boxes by default, with the bleed
+    /// around them. A PDF with the VectorCraft attachment and PDF-form editing data uses
+    /// its crop box, as does an explicit crop-box request.
     fn import_options(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> Result<ImportOptions> {
         let pages = match &self.pages {
             None => None,
             Some(range) => Some(parse_range(range, opened.page_count()).map_err(|e| err(format!("pages: {e}")))?),
         };
-        let is_ai = !self.explicit_crop_box && self.crop == CropTo::Crop && opened.has_illustrator_data();
         Ok(ImportOptions {
             pages,
-            crop: if is_ai { CropTo::Trim } else { self.crop },
+            crop: self.page_crop(opened, editor_document),
             password: self.password.clone(),
             text_as: self.text_as,
             layers: self.layers,
@@ -245,6 +257,20 @@ impl LoadOptions {
             embedded_fonts: self.embedded_fonts,
             ..Default::default()
         })
+    }
+
+    /// The page box used for these import options. `editor_document` identifies a PDF-compatible
+    /// AI document. The Import PDF dialog uses the default options to pick its initial box.
+    pub fn page_crop(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> CropTo {
+        if !self.explicit_crop_box
+            && self.crop == CropTo::Crop
+            && opened.has_illustrator_data()
+            && (editor_document || !opened.has_editing_file() || opened.has_ai_private_data())
+        {
+            CropTo::Trim
+        } else {
+            self.crop
+        }
     }
 }
 
@@ -362,7 +388,7 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     let bounding = o.crop == CropTo::Bounding;
     // A PDF-compatible `.ai` that names no box opens on its trim boxes ([`LoadOptions::import_options`]);
     // an explicit crop-box request keeps its crop boxes.
-    let crop = if !o.explicit_crop_box && o.crop == CropTo::Crop && opened.has_illustrator_data() { CropTo::Trim } else { o.crop };
+    let crop = o.page_crop(&opened, matches!(super::extension(name).as_str(), "ai" | "ait"));
     let mut doc = Document::new(1.0, 1.0);
     let board = doc.artboards.first().cloned().ok_or_else(|| err("a new document has no artboard"))?;
     doc.artboards.clear();

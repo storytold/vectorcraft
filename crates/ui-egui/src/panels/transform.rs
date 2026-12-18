@@ -86,6 +86,8 @@ pub struct TransformUi {
     closed_by_press: bool,
     /// The point a field's running gesture turns or shears about ([`gesture_origin`]).
     gesture_origin: Value,
+    /// The reference a W or H gesture sizes from, keyed by the interaction and its baseline revision.
+    gesture_reference: Option<((u64, u64), PanelReference)>,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
     /// The document uid and revision after the Rotate field's last preview.
@@ -96,6 +98,14 @@ pub struct TransformUi {
     selection_edit_target: Option<((u64, u64), IdSalt)>,
 }
 
+/// The Control popover and the two inspectors must keep processing an open or interrupted edit.
+pub(crate) fn memo_pending(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    let panel = &app.ui.transform_panel;
+    panel.popover
+        || panel.rotate_preview_left.is_some()
+        || (panel.closed_by_press && ctx.input(|input| input.pointer.any_down() || input.pointer.any_released()))
+}
+
 impl Default for TransformUi {
     fn default() -> Self {
         TransformUi {
@@ -103,6 +113,7 @@ impl Default for TransformUi {
             popover: false,
             closed_by_press: false,
             gesture_origin: Value::Null,
+            gesture_reference: None,
             gesture_boards: Vec::new(),
             rotate_preview_left: None,
             rotate_edit_target: None,
@@ -161,7 +172,7 @@ pub fn artboard_rect(r: Rect, refi: usize, x: Option<f64>, y: Option<f64>, w: Op
 }
 
 /// Where the Transform panel and the Properties panel's Transform section measure the selection
-/// from and turn, shear and flip it about ([`panel_reference`]).
+/// from, or turn, shear and flip it about ([`panel_reference`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelReference {
     /// The reference point (0 to 8) of the selection's box that `object.setBounds` keeps in place
@@ -170,7 +181,8 @@ pub struct PanelReference {
     /// The point on the page: that reference point, or a symbol instance's registration point.
     pub point: Point,
     /// `point` less the box's reference point `index` (zero unless the registration point lies on
-    /// none of the box's nine points, as on a sheared instance).
+    /// none of the box's nine points, as on a sheared instance, or on one turned by an angle that is
+    /// not a multiple of 90° in the box square to the page).
     shift: Vec2,
 }
 
@@ -178,6 +190,12 @@ impl PanelReference {
     /// The `x` and `y` of `object.setBounds` that put [`Self::point`] at `x`, `y` on the page.
     pub fn bounds_xy(&self, x: f64, y: f64) -> (f64, f64) {
         (x - self.shift.x, y - self.shift.y)
+    }
+
+    /// The `origin` of `object.setBounds` that keeps [`Self::point`] in place while the selection is sized; `None`
+    /// when the point is the box's own reference point, which `object.setBounds` keeps.
+    fn kept_origin(&self) -> Option<serde_json::Value> {
+        (self.shift != Vec2::ZERO).then(|| self.origin())
     }
 
     /// The `origin` param of the rotations, shears and reflections: [`Self::point`].
@@ -190,14 +208,15 @@ impl PanelReference {
 /// Transform section: the shared reference point (`app.ui.transform_panel`); with Use Registration
 /// Point for Symbol on and one symbol instance selected, its symbol's registration point (Symbol
 /// Options › Registration) where the instance's transform puts it, with the box's reference point
-/// nearest it: after a flip the art's top-left corner is the box's top-right one, after a rotation
-/// the box turns with the art.
+/// nearest it: after a flip the art's top-left corner is the box's top-right one. X, Y, W and H go by
+/// the box square to the page ([`VectorcraftApp::selection_page_box`]); the rotations, shears and flips go
+/// by the bounding box, which turns with the art, so a selection turned and turned back is where it was.
 pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference {
     let Some(q) = symbol_registration(app) else {
         let index = app.ui.transform_panel.reference_point;
         return PanelReference { index, point: bx.reference_point(index), shift: Vec2::ZERO };
     };
-    // The nearest of the box's nine points, measured in the box's own (turned) frame.
+    // The nearest of the box's nine points, measured in the box's own frame.
     let (local, r) = (bx.to_local(q), bx.rect);
     let third = |v: f64, start: f64, len: f64| if len > 1e-9 { ((v - start) / len * 2.0).round().clamp(0.0, 2.0) as usize } else { 1 };
     let index = third(local.y, r.y0, r.height()) * 3 + third(local.x, r.x0, r.width());
@@ -448,9 +467,39 @@ fn apply_fields(
     }
 }
 
+/// `object.setBounds` params that give the selection the length `value` along side `key` (`width` or `height`) of
+/// its box square to the page, keeping `reference` in place; with `proportional` the other side follows.
+pub(crate) fn size_params(reference: &PanelReference, key: &str, value: f64, proportional: bool) -> Value {
+    let mut params = json!({"basis": "page", "reference": reference.index, key: value, "proportional": proportional});
+    if let Some(origin) = reference.kept_origin() {
+        params["origin"] = origin;
+    }
+    params
+}
+
+fn size_preview_key(app: &VectorcraftApp) -> Option<(u64, u64)> {
+    let interaction = app.session.active()?.interaction.as_ref()?;
+    Some((interaction.id, interaction.revision))
+}
+
+/// Continue a size gesture from its original reference. A new or rebased interaction uses the
+/// current reference.
+fn set_size_live(app: &mut VectorcraftApp, reference: PanelReference, key: &str, value: f64, intent: Intent, live: Live) {
+    let preview = size_preview_key(app);
+    let reference = match app.ui.transform_panel.gesture_reference {
+        Some((of, saved)) if Some(of) == preview => saved,
+        _ => reference,
+    };
+    let mut params = size_params(&reference, key, value, intent.proportional);
+    params["copy"] = json!(intent.copy);
+    params["clampPreview"] = json!(false);
+    live_transform(app, "object.setBounds", params, live);
+    app.ui.transform_panel.gesture_reference = size_preview_key(app).filter(|_| live == Live::Dragging).map(|of| (of, reference));
+}
+
 /// `object.setBounds` for an edit of X, Y, W or H of the selection's fields, in its phase `live`.
 fn set_object_bounds(app: &mut VectorcraftApp, source: TransformSource, row: &TransformRow, intent: Intent, live: Live) {
-    let Some(bx) = app.selection_box() else { return };
+    let Some(bx) = app.selection_page_box() else { return };
     let reference = panel_reference(app, &bx);
     let (w, h) = sides(row);
     let p = row.state.pivot;
@@ -466,31 +515,43 @@ fn set_object_bounds(app: &mut VectorcraftApp, source: TransformSource, row: &Tr
         TransformSource::Field(TransformField::H) => ("height", h, true),
         _ => return,
     };
-    let mut params = json!({"reference": reference.index, "copy": intent.copy, key: value});
     if sized {
-        params["proportional"] = json!(intent.proportional);
+        set_size_live(app, reference, key, value, intent, live);
+    } else {
+        let params = json!({"basis": "page", "reference": reference.index, "copy": intent.copy, key: value});
+        live_transform(app, "object.setBounds", params, live);
     }
-    live_transform(app, "object.setBounds", params, live);
 }
 
-/// The panel's fields of the selection's bounding box, rotated with rotated objects: W/H are its own sides, X/Y its
-/// reference point on the page. With nothing selected they are blank and disabled. `groups` picks the cells shown.
+/// The panel's fields of the selection's box square to the page, also when its bounding box is rotated: W/H are the
+/// size it takes on the page, X/Y its reference point. With nothing selected they are blank and disabled. `groups`
+/// picks the cells shown.
 pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) {
-    let bx = app.selection_box();
+    let measured = app.selection_page_readout();
+    let bx = measured.map(|readout| OrientedBox::aligned(readout.rect));
     let state = bx.as_ref().map(|b| box_state(app, b));
     let start = bx.map_or(Rect::ZERO, |b| b.rect);
     let target = selection_target(app);
     let out = fields(app, state, start, groups, false, target).show(ui);
+    show_bounds_quality(&out.response, measured.is_some_and(|result| result.approximate));
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
 }
 
-/// One set of the selection's Control bar fields. The output is absent with nothing selected and records the
-/// modifiers held when Enter applied a value.
+fn show_bounds_quality(response: &egui::Response, approximate: bool) {
+    if approximate {
+        let _ = response.clone().on_hover_text(tl!("Bounds measurement reached its work limit. The displayed bounds are approximate."));
+    }
+}
+
+/// One set of the selection's Control bar fields, measured square to the page as `object_fields` does. The output is
+/// absent with nothing selected and records the modifiers held when Enter applied a value.
 pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) -> Option<TransformFieldsOutput> {
-    let bx = app.selection_box()?;
+    let measured = app.selection_page_readout()?;
+    let bx = OrientedBox::aligned(measured.rect);
     let state = box_state(app, &bx);
     let target = selection_target(app);
     let out = fields(app, Some(state), bx.rect, groups, true, target).caption_press(LabelPress::Link).show(ui);
+    show_bounds_quality(&out.response, measured.approximate);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
     if out.link.is_some() {
