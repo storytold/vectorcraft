@@ -180,6 +180,17 @@ fn include_clip_groups_overrides_the_preference() {
     assert!(r["warning"].is_string(), "{r}");
 }
 
+/// `ids` stands in for the selection beside `includeClipGroups`, with nothing selected.
+#[test]
+fn ids_stand_in_for_the_selection_beside_include_clip_groups() {
+    let mut s = session();
+    let (c, p) = (clip_group(&mut s, 100.0), plain_group(&mut s, 300.0));
+    s.execute("select.none", &json!({})).unwrap();
+    let r = s.execute("object.ungroup", &json!({"ids": [c.0, p.0], "includeClipGroups": false})).unwrap();
+    assert!(exists(&s, c), "false keeps the clip group given in ids: {r}");
+    assert!(!exists(&s, p), "the plain group given in ids is taken apart: {r}");
+}
+
 #[test]
 fn include_clip_groups_must_be_true_or_false() {
     let mut s = session();
