@@ -25,6 +25,8 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 /// The names the menus list as rows of their own after their fixed rows.
 #[derive(Default, Hash)]
 pub struct Listed {
+    /// Whether Path Precision Tools lists its Centerline command.
+    pub show_centerline_command: bool,
     /// Window › Workspace: the saved workspaces.
     pub workspaces: Vec<String>,
     /// Window › Toolbars: the toolbars made with New Toolbar.
@@ -39,6 +41,7 @@ impl Listed {
     /// The names `app` holds now.
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
+            show_centerline_command: app.session.prefs.show_centerline_command,
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
@@ -336,6 +339,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Radial", "object.repeat.radial"),
                         c("Grid", "object.repeat.grid"),
                         c("Mirror", "object.repeat.mirror"),
+                        c("Repeater", "object.repeater.make"),
                         Sep,
                         c("Release", "object.repeat.release"),
                         c("Options…", "object.repeat.options"),
@@ -349,7 +353,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub(
                     "Blend",
                     vec![
-                        c("Make", "object.blend.make"),
+                        c("Make…", "object.blend.make"),
                         c("Release", "object.blend.release"),
                         Sep,
                         c("Blend Options…", "object.blend.options"),
@@ -455,14 +459,19 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub(
                     "Collect for Export",
                     vec![
-                        cp("As Single Asset", "assets.add", json!({"multiple": false})),
-                        cp("As Multiple Assets", "assets.add", json!({"multiple": true})),
+                        cp("As Single Asset", "ui.collectForExport", json!({"multiple": false})),
+                        cp("As Multiple Assets", "ui.collectForExport", json!({"multiple": true})),
                     ],
                 ),
                 Sep,
                 sub(
                     "Plug-ins",
-                    [crate::dialogs::plugin::last_filter_menu(), crate::addons::plugin_menu(), crate::dialogs::plugin::object_menu()].concat(),
+                    [
+                        crate::dialogs::plugin::last_filter_menu(),
+                        crate::addons::plugin_menu(listed.show_centerline_command),
+                        crate::dialogs::plugin::object_menu(),
+                    ]
+                    .concat(),
                 ),
             ],
         ),
@@ -816,11 +825,13 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Pattern Options", "patternOptions"),
                 panel("Properties", "properties"),
                 panel("Production Preflight", crate::panels::preflight::ID),
+                panel("Repeater", crate::panels::repeater::ID),
                 panel("Retype", crate::panels::retype::ID),
                 panel("Script Console", crate::panels::script_console::ID),
                 panel("Separations Preview", "separations"),
                 panel("Stroke", "stroke"),
                 panel("SVG Interactivity", crate::panels::svg_interactivity::ID),
+                panel("SVG Source", crate::panels::svg_source::ID),
                 panel("Swatch Strip", crate::panels::swatch_strip::ID),
                 panel("Swatches", "swatches"),
                 panel("Symbols", "symbols"),

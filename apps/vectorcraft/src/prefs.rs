@@ -186,6 +186,7 @@ fn chosen_settings(settings: &AppSettings) -> Option<serde_json::Value> {
     let mut settings = settings.clone();
     let ui = &mut settings.ui;
     ui.recent_files.clear();
+    ui.recent_keys.clear();
     ui.last_folders.clear();
     ui.recent_fonts.clear();
     ui.recent_commands.clear();
@@ -529,6 +530,7 @@ mod tests {
         assert_ne!(chosen_settings(&before), chosen_settings(&after));
         after = before.clone();
         after.ui.recent_files.push("drawing.svg".into());
+        after.ui.recent_keys.insert("drawing.svg".into(), "/drawings/drawing.svg".into());
         after.ui.glyphs_panel.recent.push("A".into());
         after.ui.engine_prefs["recentNewDocs"] = serde_json::json!([{"name": "Drawing"}]);
         assert_eq!(chosen_settings(&before), chosen_settings(&after), "histories at their schema paths do not count");

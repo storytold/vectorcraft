@@ -1,5 +1,7 @@
 //! The paths a cut traces: every visible path's line among the objects, flattened.
 
+use std::collections::HashSet;
+
 use craft_geom::BezPath;
 use kurbo::common::solve_quadratic;
 use kurbo::{CubicBez, ParamCurve, PathEl, Point, QuadBez};
@@ -41,6 +43,7 @@ pub fn ignored_appearance(n: &Node) -> impl Iterator<Item = &'static str> {
 
 /// The lines of the visible paths among `nodes` and inside them (groups, compound paths, layers),
 /// in paint order, each curve flattened to straight moves no further than `tolerance_pt` from it.
+/// Each node is visited only where first reached, even if also named in `nodes`.
 /// Guides, hidden objects and objects of other kinds are left out; [`Design::warnings`] names the
 /// kinds left out. [`Error::Invalid`] when `tolerance_pt` is not a positive number,
 /// [`Error::NothingToCut`] when no path has a length, [`Error::TooManyPoints`] past craft-plotter's
@@ -53,9 +56,10 @@ pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
     let mut points = 0usize;
     // Depth first, in paint order, without recursion: a selection can nest groups deeply.
     let mut stack: Vec<&Node> = nodes.iter().rev().copied().collect();
+    let mut visited = HashSet::new();
     let mut bez = BezPath::new();
     while let Some(n) = stack.pop() {
-        if !n.visible {
+        if !n.visible || !visited.insert(std::ptr::from_ref(n)) {
             continue;
         }
         for warning in ignored_appearance(n) {
@@ -185,8 +189,9 @@ fn kept(line: &[Point]) -> usize {
 
 /// For a curve `el` from `from` whose control points lie within half of `tolerance` of one line,
 /// the points to trace it by: where it turns back along the line, in order, then its end. `None`
-/// for any other curve, and for a move or a line.
-fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>> {
+/// for any other curve, and for a move or a line. [`collect`] traces such a curve through these
+/// points instead of flattening it.
+pub fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>> {
     let (points, end) = match el {
         PathEl::QuadTo(p1, p2) => (vec![from, p1, p2], p2),
         PathEl::CurveTo(p1, p2, p3) => (vec![from, p1, p2, p3], p3),

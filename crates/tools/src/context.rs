@@ -60,9 +60,17 @@ pub struct ScreenFrame {
     pub down: Vec2,
     /// The window's size in screen pixels.
     pub size: (f64, f64),
+    /// The widths of the strips the window's scroll bars take along its right and bottom edges, in
+    /// screen pixels (zero without scroll bars).
+    pub bars: (f64, f64),
 }
 
 impl ScreenFrame {
+    /// The window's size in screen pixels without the scroll bars' strips.
+    pub fn clear_size(&self) -> (f64, f64) {
+        ((self.size.0 - self.bars.0).max(0.0), (self.size.1 - self.bars.1).max(0.0))
+    }
+
     /// The document point `x`, `y` screen pixels from the window's top-left corner.
     pub fn at(&self, x: f64, y: f64) -> Point {
         self.origin + self.right * x + self.down * y
@@ -217,6 +225,9 @@ pub struct ToolContext<'a> {
     /// pending runs are current text, rather than an edit from outside the tool.
     pub deferred_text_preview: bool,
     pub selection: &'a Selection,
+    /// Works out the selection [`crate::Action::Cancel`] brings back: the one the open interaction
+    /// began with, without the guides and slices locked or hidden since. None while none is open.
+    pub cancel_selection: Option<&'a dyn Fn() -> Selection>,
     /// Screen pixels per document point.
     pub zoom: f64,
     /// Selection-tool marquee rule; other selection tools keep their own rules.
@@ -229,6 +240,8 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
+    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
     pub force_snap_to_grid: bool,
@@ -308,6 +321,9 @@ pub struct ToolContext<'a> {
     /// commit), not inserted from the Glyphs panel or a paste: a lone typed `”` may then take the
     /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]).
     pub typed_from_keyboard: bool,
+    /// Units ▸ Numbers Without Units Are Points: a bare number typed for a length in picas counts
+    /// points ([`Self::bare_unit`]).
+    pub bare_numbers_are_points: bool,
     /// View → Hide Slices: the Slice Selection tool can't pick hidden slices.
     pub slices_hidden: bool,
     /// View → Lock Slices: the Slice Selection tool leaves locked slices alone.
@@ -315,6 +331,10 @@ pub struct ToolContext<'a> {
     /// General → Disable Auto Add/Delete is off: the Pen adds an anchor on a selected path's
     /// segment and deletes one of its anchors.
     pub auto_add_delete: bool,
+    /// Selection & Anchor Display → Select Newly Drawn Objects: off, the Pen, the Curvature tool
+    /// and the type tools select again what was selected before a new path or type object once it
+    /// is finished.
+    pub select_new_art: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,
@@ -339,6 +359,9 @@ pub struct ToolContext<'a> {
     /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
     /// Selection adds an anchor there.
     pub double_click_adds_anchor: bool,
+    /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
+    /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
+    pub paintbrush_click_dot: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
     /// with the Selection tool has armed it ([`Self::behind_armed`]), a Cmd/Ctrl-click selects the
     /// object under the selected one, the next click the one under that.
@@ -391,6 +414,10 @@ pub struct ToolContext<'a> {
     /// object shows how far the selection is from it, and over an empty part of an artboard how
     /// far it is from the artboard's edges ([`guides::distance_guides`]).
     pub distance_guides: bool,
+    /// Smart Guides → Angle Ticks While Rotating: with Smart Guides on, a rotation drag (the
+    /// bounding box, the Rotate tool, Free Transform) shows 5° angle ticks around its pivot and
+    /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
+    pub rotation_angle_ticks: bool,
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
@@ -401,6 +428,10 @@ pub struct ToolContext<'a> {
     /// as seen on the page) of the lines through the point a drawn point leaves from, onto which a
     /// point near one lands ([`guides::construction_angles`]); none with the option off.
     pub construction_angles: &'static [f64],
+    /// Smart Guides → Angle Ticks for Type on a Path: with Smart Guides on, dragging a bracket of
+    /// type on a circle or an ellipse shows angle ticks around it and snaps the bracket to them
+    /// ([`crate::pathtype::BracketDrag`]). Off by default.
+    pub type_path_angle_ticks: bool,
     /// The document window (none headless): screen-fixed widgets sit in it.
     pub screen: Option<ScreenFrame>,
     /// Where the Plane Switching Widget sits (Perspective Grid Options); None while it's hidden.
@@ -443,6 +474,17 @@ impl ToolContext<'_> {
     /// How near (document units) a smart guide target pulls: Smart Guides → Snapping Tolerance.
     pub fn snap_tol(&self) -> f64 {
         self.tol(self.snapping_tolerance)
+    }
+    /// The unit a length typed without one is in, as in the General length fields: the General unit,
+    /// or points for picas with [`Self::bare_numbers_are_points`].
+    pub fn bare_unit(&self) -> Unit {
+        if self.bare_numbers_are_points && self.unit == Unit::Picas { Unit::Points } else { self.unit }
+    }
+    /// A position as measurement labels show it: `p` from the rulers' zero point, x then y, in the
+    /// General unit (`4.00 mm, -3.20 mm`).
+    pub fn position_label(&self, p: Point) -> String {
+        let d = p - self.ruler_origin;
+        format!("{}, {}", self.len(d.x), self.len(d.y))
     }
     /// A length as measurement labels show it, in the General unit (`12.50 mm`).
     pub fn len(&self, v: f64) -> String {
@@ -541,6 +583,9 @@ impl ToolContext<'_> {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            fill_only: false,
+            painted_coverage: false,
+            hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
             skip_guides: !self.guides,

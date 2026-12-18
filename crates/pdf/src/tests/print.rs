@@ -45,6 +45,23 @@ fn settings(v: serde_json::Value) -> PrintSettings {
     serde_json::from_value(v).unwrap()
 }
 
+#[test]
+fn canceled_print_returns_no_pdf_and_the_next_print_succeeds() {
+    let d = doc(100.0, 100.0, &[(Rect::new(10.0, 10.0, 90.0, 90.0), rgb(1.0, 0.0, 0.0))]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let result = vectorcraft_doc::cancel::scope(&token, None, || print(&d, &PrintOptions::default()));
+    assert!(matches!(result, Err(PdfError::Cancelled)));
+    let plans = [false, true].map(|postscript| {
+        let opts = PrintOptions { postscript, ..Default::default() };
+        let result = vectorcraft_doc::cancel::scope(&token, None, || plan(&d, &opts));
+        matches!(result, Err(PdfError::Cancelled))
+    });
+    assert_eq!(plans, [true, true]);
+    let report = print(&d, &PrintOptions::default()).unwrap();
+    assert!(!report.bytes.is_empty());
+}
+
 fn job(d: &Document, v: serde_json::Value) -> PrintReport {
     let opts = PrintOptions { settings: settings(v), created: Some(1_791_200_000), uncompressed: true, ..Default::default() };
     print(d, &opts).unwrap()
@@ -254,6 +271,57 @@ fn fit_to_letter_scales_the_artboard_into_the_paper() {
 }
 
 #[test]
+fn fit_to_page_finds_the_largest_scale_that_fits_bleed_and_marks() {
+    let mut doc = doc(200.0, 100.0, &[(Rect::new(0.0, 0.0, 200.0, 100.0), rgb(1.0, 0.0, 0.0))]);
+    let asymmetric_bleed = [49.0, 10.0, 60.0, 55.0];
+    let roman_trim = json!({"trim": true, "offset": 6, "kind": "roman"});
+    let japanese_trim = json!({"trim": true, "kind": "japanese"});
+    let cases = [
+        (asymmetric_bleed, json!({}), (100.0, 140.0), true, false),
+        (asymmetric_bleed, roman_trim, (100.0, 140.0), true, false),
+        (asymmetric_bleed, japanese_trim.clone(), (100.0, 140.0), true, false),
+        // A narrow sheet can still fit when the scaled bleed is smaller than the zero-bleed gap.
+        (asymmetric_bleed, japanese_trim.clone(), (50.0, 140.0), true, false),
+        (asymmetric_bleed, json!({"pageInfo": true}), (650.0, 350.0), false, true),
+        ([0.0; 4], japanese_trim, (100.0, 140.0), true, false),
+    ];
+    let margin = 5.0;
+    for (bleed, marks, (width, height), width_limits_scale, enlarges) in cases {
+        doc.setup.bleed = bleed;
+        let opts = json!({
+            "media": "custom", "width": width, "height": height, "autoRotate": false,
+            "scaling": "fit", "margin": margin, "marks": marks
+        });
+        let set = settings(opts.clone());
+        let pv = preview(&doc, &set).expect("the art and scaled bleed fit onto the sheet");
+        let sheet = &pv.sheets[0];
+        let s = sheet.scale[0] / 100.0;
+        assert_eq!(sheet.scale[0], sheet.scale[1]);
+        assert!(s > 0.0 && (s > 1.0) == enlarges, "{opts}: {s}");
+        let trim = Rect::from_points((sheet.trim[0], sheet.trim[1]), (sheet.trim[2], sheet.trim[3]));
+        let bleed = doc.setup.bleed.map(|side| side * s);
+        let reach = printer_marks(&set.marks).reach(bleed);
+        let room = Rect::new(margin, margin, set.width - margin, set.height - margin);
+        let extent = vectorcraft_doc::marks::outset(trim, std::array::from_fn(|i| bleed[i].max(reach[i])));
+        assert!(room.inflate(0.000001, 0.000001).contains_rect(extent), "{opts}: {extent:?} fits {room:?}");
+        let remaining = if width_limits_scale { room.width() - extent.width() } else { room.height() - extent.height() };
+        assert!(remaining.abs() < 0.000001, "{opts}: {extent:?} fills {room:?}");
+        assert!(pv.warnings.is_empty(), "{opts}: {:?}", pv.warnings);
+        assert_eq!(job(&doc, opts).pages, 1);
+    }
+
+    doc.setup.bleed = asymmetric_bleed;
+    let too_small = settings(json!({
+        "media": "custom", "width": 100, "height": 100, "autoRotate": false,
+        "scaling": "fit", "margin": 35, "marks": {"trim": true}
+    }));
+    let preview_error = preview(&doc, &too_small).expect_err("fixed marks alone cannot fit");
+    assert!(matches!(preview_error, PdfError::BadSetting(message) if message.contains("doesn't fit the paper with its bleed and marks")));
+    let opts = PrintOptions { settings: too_small, ..Default::default() };
+    assert!(matches!(print(&doc, &opts), Err(PdfError::BadSetting(_))));
+}
+
+#[test]
 fn placement_and_custom_scale() {
     let d = doc(100.0, 100.0, &[(Rect::new(0.0, 0.0, 100.0, 100.0), rgb(0.0, 0.0, 1.0))]);
     let at = |v| pages(&job(&d, v).bytes)[0].1[0].0;
@@ -309,6 +377,28 @@ fn copies_per_sheet_fill_the_page_in_a_grid() {
 }
 
 #[test]
+fn turned_copy_offsets_follow_page_axes_and_ignore_placement() {
+    let d = doc(144.0, 252.0, &[]);
+    let mut set =
+        settings(json!({"copiesPerSheet": true, "autoRotate": false, "transverse": true, "orientation": "portraitFlipped", "gutter": 1.49}));
+    let first = preview(&d, &set).unwrap();
+    set.placement.x = 200.01;
+    set.placement.y = -400.03;
+    let moved = preview(&d, &set).unwrap();
+    let (first, moved) = (&first.sheets[0], &moved.sheets[0]);
+    assert_ne!(first.copies, moved.copies, "placement moves every outline, including copies past the paper");
+    assert_eq!(first.copy_offsets, moved.copy_offsets);
+    assert_eq!(moved.copy_offsets.len(), moved.copies.len());
+    assert!(moved.copy_offsets.iter().any(|offset| offset[0] > 0.0));
+    assert!(moved.copy_offsets.iter().any(|offset| offset[1] < 0.0));
+    let origin = moved.copies[0];
+    for (offset, trim) in moved.copy_offsets.iter().zip(&moved.copies) {
+        assert!((offset[0] - (trim[0] - origin[0])).abs() < 1e-9);
+        assert!((offset[1] - (trim[1] - origin[1])).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn copies_per_sheet_is_off_by_default_and_off_prints_as_before() {
     let s = PrintSettings::default();
     assert_eq!((s.copies_per_sheet, s.gutter), (false, 0.0));
@@ -319,10 +409,10 @@ fn copies_per_sheet_is_off_by_default_and_off_prints_as_before() {
     let d = doc(144.0, 252.0, &[(Rect::new(0.0, 0.0, 144.0, 252.0), rgb(1.0, 0.0, 0.0))]);
     assert_eq!(job(&d, json!({})).bytes, job(&d, json!({"copiesPerSheet": false, "gutter": 36})).bytes);
     let pv = serde_json::to_value(preview(&d, &settings(json!({}))).unwrap()).unwrap();
-    assert!(pv["sheets"][0].get("copies").is_none(), "{pv}");
+    assert!(pv["sheets"][0].get("copies").is_none() && pv["sheets"][0].get("copyOffsets").is_none(), "{pv}");
     // Tiles print one artboard across pages: copies per sheet is left out.
     let pv = preview(&d, &settings(json!({"copiesPerSheet": true, "scaling": "tileFull"}))).unwrap();
-    assert!(pv.sheets[0].copies.is_empty() && pv.sheets[0].tile.is_some());
+    assert!(pv.sheets[0].copies.is_empty() && pv.sheets[0].copy_offsets.is_empty() && pv.sheets[0].tile.is_some());
 }
 
 #[test]
@@ -1128,6 +1218,33 @@ fn overprinting_type_leaves_the_inks_below_on_separations() {
 }
 
 #[test]
+fn composite_simulation_darkens_overprinting_character_fills_and_strokes() {
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    for (fill, stroke) in [(true, false), (false, true)] {
+        let style = vectorcraft_doc::CharStyle {
+            size: 48.0,
+            fill: if fill { yellow.clone() } else { Paint::None },
+            stroke: if stroke { yellow.clone() } else { Paint::None },
+            stroke_width: 4.0,
+            overprint_fill: fill,
+            overprint_stroke: stroke,
+            ..Default::default()
+        };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "Hi", style);
+        let d = over_cyan(vec![Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)))]);
+        let discard = job(&d, json!({"advanced": {"overprints": "discard"}}));
+        assert!(!String::from_utf8_lossy(&discard.bytes).contains("/Darken"));
+        let simulate = job(&d, json!({"advanced": {"overprints": "simulate"}}));
+        let pdf = String::from_utf8_lossy(&simulate.bytes);
+        assert!(pdf.contains("/Darken"), "the composite simulates its overprinting character fill={fill} stroke={stroke}");
+        if fill {
+            // The PDF exporter embeds filled characters and draws their strokes as paths.
+            assert!(pdf.contains("/ToUnicode"), "the simulated character fill still carries live text");
+        }
+    }
+}
+
+#[test]
 fn a_type_objects_own_black_fill_overprints_on_separations() {
     // No character fill: the type object's own fill paints the characters.
     let style = vectorcraft_doc::CharStyle { fill: Paint::None, ..Default::default() };
@@ -1355,6 +1472,24 @@ fn a_freeform_gradients_points_separate_into_plates() {
     let drawn: Vec<u8> = plan.plates.iter().map(|p| render_region(p, Rect::new(0.0, 0.0, 50.0, 50.0), 1.0).over_white(25, 25)[0]).collect();
     for (plate, (v, ink)) in drawn.iter().zip([0.0, 0.6, 0.0, 0.0, 0.0]).enumerate() {
         assert!((f32::from(*v) - 255.0 * (1.0 - ink)).abs() <= 3.0, "plate {plate}: {drawn:?}");
+    }
+}
+
+#[test]
+fn preview_marks_follow_the_listed_sheet_when_printing_in_reverse() {
+    let mut d = Document::new(300.0, 100.0);
+    let mut second = artboard(2, 400.0);
+    second.rect = Rect::new(400.0, 0.0, 500.0, 300.0);
+    d.artboards.push(second);
+    for reverse in [false, true] {
+        let set = settings(json!({"media": "letter", "reverse": reverse, "marks": {"trim": true}}));
+        let preview = crate::print::preview(&d, &set).unwrap();
+        let [first, second] = &preview.sheets[..] else { panic!("expected two sheets") };
+        assert_ne!(first.orientation, second.orientation);
+        for (index, sheet) in [first, second].into_iter().enumerate() {
+            let marks = crate::print::preview_marks(&d, &set, index).unwrap().expect("trim marks for the listed sheet");
+            assert_eq!((marks.paper.width(), marks.paper.height()), (sheet.width, sheet.height), "sheet {index}, reverse={reverse}");
+        }
     }
 }
 
@@ -1594,5 +1729,150 @@ fn ppd_square_layout_rotates_edges_for_orientation_and_transverse() {
         };
         let pv = crate::preview(&doc, &set).unwrap();
         assert_eq!(pv.sheets[0].imageable, expected, "{orientation:?}, {transverse}");
+    }
+}
+
+#[test]
+fn review_sampled_repeater_color_is_judged_before_black_overprint() {
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{NodeId, RepeatKind, RepeatSpec, Symbol};
+    let art = Arc::new(Node::path(
+        NodeId(1),
+        shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+    ));
+    let symbol = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Black".into(), xf: Default::default() }));
+    let boundary = Arc::new(Node::path(NodeId(3), shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0)), Appearance::default_art()));
+    let mut spec = RepeatSpec::repeater(vec![symbol], boundary);
+    let RepeatKind::Repeater(g) = &mut spec.kind else { panic!("grid") };
+    g.clipped = false;
+    g.fixed_tile_count = true;
+    g.backdrop.colorizer = BackdropMode::BackdropContent;
+    g.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, kurbo::Affine::scale(100.0), vec![[255, 0, 0]]).unwrap()));
+    let mut d = over_cyan(vec![Node::new(NodeId(4), NodeKind::Repeat(spec))]);
+    d.symbols.push(Symbol { name: "Black".into(), dynamic: false, art });
+    for overprint_black in [true, false] {
+        let opts =
+            PrintOptions { settings: settings(json!({"output":{"mode":"separations","overprintBlack":overprint_black}})), ..Default::default() };
+        let p = plan(&d, &opts).unwrap();
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let cyan = render_region(&p.plates[0], region, 1.0);
+        let magenta = render_region(&p.plates[1], region, 1.0);
+        assert!(cyan.over_white(20, 25)[0] > 200, "generated red knocks out cyan with Overprint Black {overprint_black}");
+        assert!(magenta.over_white(20, 25)[0] < 150, "the red copy deposits magenta with Overprint Black {overprint_black}");
+    }
+}
+
+#[test]
+fn sampled_type_path_fill_and_stroke_separate_into_plate_coverage() {
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{CharStyle, NodeId, RepeatKind, RepeatSpec, TextKind, TextObject};
+
+    let frame = shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0));
+    let mut text = TextObject::point(kurbo::Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: frame.clone() };
+    text.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 4.0)));
+    let boundary = Arc::new(Node::path(NodeId(2), frame, Appearance::default_art()));
+    let source = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+    let mut spec = RepeatSpec::repeater(vec![source], boundary);
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+    grid.clipped = false;
+    grid.fixed_tile_count = true;
+    grid.backdrop.colorizer = BackdropMode::BackdropContent;
+    grid.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, kurbo::Affine::scale(100.0), vec![[255, 0, 0]]).unwrap()));
+    let doc = over_cyan(vec![Node::new(NodeId(3), NodeKind::Repeat(spec))]);
+    let set = settings(json!({"output":{"mode":"separations"}}));
+    let cyan = crate::print::plate_document(&doc, &set, "Cyan");
+    let magenta = crate::print::plate_document(&doc, &set, "Magenta");
+    let paints = |plate: &Document| {
+        let mut paints = vec![];
+        plate.walk(|node| {
+            if let NodeKind::Text(text) = &node.kind
+                && let Some(frame) = text.type_path_appearance()
+            {
+                paints.extend([frame.fill().unwrap().paint.color().unwrap(), frame.stroke().unwrap().paint.color().unwrap()]);
+            }
+        });
+        paints
+    };
+    let cyan = paints(&cyan);
+    let magenta = paints(&magenta);
+    assert!(!cyan.is_empty());
+    assert_eq!(cyan.len(), magenta.len());
+    assert_ne!(cyan, magenta);
+    assert!(cyan.into_iter().chain(magenta).all(|color| matches!(color, Color::Gray { .. })));
+}
+
+#[test]
+fn review_separation_preserves_enclosing_repeat_layout() {
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{NodeId, RepeatKind, RepeatSpec, Symbol};
+
+    let rect = |id, r| Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance::default_art()));
+    let mut inner = RepeatSpec::repeater(vec![rect(10, Rect::new(-4.0, -4.0, 4.0, 4.0))], rect(11, Rect::new(8.0, -4.0, 16.0, 4.0)));
+    let RepeatKind::Repeater(grid) = &mut inner.kind else { panic!("grid") };
+    grid.clipped = false;
+    grid.fixed_tile_count = true;
+    (grid.space_x, grid.space_y) = (0.0, 0.0);
+    grid.backdrop.colorizer = BackdropMode::BackdropContent;
+    grid.backdrop.sample =
+        Some(Arc::new(BackdropSample::new(1, 1, kurbo::Affine::new([100.0, 0.0, 0.0, 100.0, -50.0, -50.0]), vec![[255, 0, 0]]).unwrap()));
+    let symbol = Symbol { name: "Sampled".into(), dynamic: false, art: Arc::new(Node::new(NodeId(12), NodeKind::Repeat(inner))) };
+    let instance = Arc::new(Node::new(NodeId(13), NodeKind::SymbolInstance { symbol: symbol.name.clone(), xf: Default::default() }));
+    let mut outer = RepeatSpec::repeater(vec![instance], rect(14, Rect::new(20.0, 15.0, 60.0, 35.0)));
+    let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("grid") };
+    grid.clipped = false;
+    grid.fixed_tile_count = true;
+    (grid.space_x, grid.space_y) = (0.0, 0.0);
+    let live = Node::new(NodeId(15), NodeKind::Repeat(outer));
+    let mut d = over_cyan(vec![live.clone()]);
+    d.symbols.push(symbol);
+    let expanded = vectorcraft_doc::live::expanded_group_hooks(&live, vectorcraft_doc::live::Hooks { symbols: Some(&d), ..Default::default() });
+    let mut reference = over_cyan(vec![expanded]);
+    reference.symbols.clone_from(&d.symbols);
+    for overprint_black in [false, true] {
+        let options =
+            PrintOptions { settings: settings(json!({"output":{"mode":"separations","overprintBlack":overprint_black}})), ..Default::default() };
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let actual = render_region(&plan(&d, &options).unwrap().plates[0], region, 1.0);
+        let expected = render_region(&plan(&reference, &options).unwrap().plates[0], region, 1.0);
+        assert!(expected.over_white(42, 25)[0] > 200, "the placed sampled copy knocks out cyan");
+        assert!(expected.over_white(30, 25)[0] < 100, "cyan remains outside the placed sampled copy");
+        for x in 20..70 {
+            assert_eq!(actual.over_white(x, 25), expected.over_white(x, 25), "x={x}, Overprint Black={overprint_black}");
+        }
+    }
+}
+
+#[test]
+fn separation_uses_the_paint_of_a_symbol_inside_a_warp() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{NodeId, Symbol};
+
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    let shape = Node::path(NodeId(10), shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0)), Appearance::basic(black, Paint::None, 0.0));
+    let ink = Symbol { name: "Ink".into(), dynamic: false, art: Arc::new(shape) };
+    for stain in [Paint::None, red] {
+        let mut stamp = Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: ink.name.clone(), xf: kurbo::Affine::IDENTITY });
+        stamp.appearance.set_fill(stain.clone());
+        let warp = Node::new(
+            NodeId(12),
+            NodeKind::Envelope {
+                content: vec![Arc::new(stamp)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(kurbo::Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let mut d = over_cyan(vec![warp]);
+        d.symbols.push(ink.clone());
+        let options = PrintOptions { settings: settings(json!({"output":{"mode":"separations","overprintBlack":true}})), ..Default::default() };
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let cyan = render_region(&plan(&d, &options).unwrap().plates[0], region, 1.0);
+        assert!(cyan.over_white(5, 25)[0] < 100, "the backdrop keeps its cyan outside the warp");
+        assert_eq!(cyan.over_white(20, 25)[0] > 200, !stain.is_none(), "only the red symbol knocks out the cyan");
     }
 }

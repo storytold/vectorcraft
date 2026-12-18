@@ -165,6 +165,47 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
 }
 
 #[test]
+fn the_type_menu_closes_a_submenu_when_its_row_scrolls_out_of_view() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+
+    const SUBMENU: &str = "Insert Break Character";
+    const CHILD: &str = "Forced Line Break";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let text = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.room(egui::vec2(800.0, 600.0)).frame();
+    menu.click("Type");
+
+    assert!(menu.seen_rect_role(SUBMENU, Role::MENU_ITEM).is_some(), "the Insert Break Character row starts visible");
+    menu.hover(SUBMENU);
+    menu.frame();
+    assert!(menu.count_named(CHILD) > 0, "hovering opens the real submenu");
+
+    let back = menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_BACK).expect("the Type menu overflows");
+    let forward = menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_FORWARD).expect("the lower scrolling strip");
+    let scrolled_out = |menu: &Panel| menu.count_named(SUBMENU) == 0 || menu.rect_role(SUBMENU, Role::MENU_ITEM).bottom() <= back.bottom();
+    for _ in 0..80 {
+        menu.advance(0.1);
+        menu.frame_with(vec![egui::Event::PointerMoved(forward.center())]);
+        if scrolled_out(&menu) {
+            break;
+        }
+    }
+    assert!(scrolled_out(&menu), "the Type menu scrolled the opener outside its visible rows");
+    menu.frame();
+    assert!(menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_BACK).is_some(), "the parent menu remains open");
+    assert_eq!(menu.count_named(CHILD), 0, "the submenu closes after its opener scrolls out");
+}
+
+#[test]
 fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
@@ -318,6 +359,216 @@ fn a_key_press_a_dialog_takes_rebuilds_the_menus_once() {
     assert_eq!(rebuilds(&mut app, vec![press(true), press(false)]), 1, "a key the dialog takes rebuilds the menus once");
 }
 
+/// A click away from the canvas builds the menus' states again once, at its release: the frame with its press keeps
+/// them. A click whose press and release come in one host frame builds them once too, and so does a press on the tab
+/// whose release comes on the canvas.
+#[test]
+fn a_click_away_from_the_canvas_rebuilds_the_menus_at_its_release() {
+    use egui::accesskit::Role;
+    if !crate::testing::in_own_process("menus::tests::a_click_away_from_the_canvas_rebuilds_the_menus_at_its_release") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let before = app.menus.rebuilds;
+        let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+        let out = crate::testing::app_frame(app, &ctx, raw);
+        (app.menus.rebuilds - before, out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default())
+    };
+    let (_, nodes) = frame(&mut app, vec![]);
+    // The shown panel's own tab: a click on it changes nothing the menus show.
+    let tab = nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Tab && n.label() == Some("Properties") && n.is_selected() == Some(true))
+        .and_then(|(_, n)| n.bounds())
+        .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        .expect("the selected Properties tab in the default dock has bounds");
+    assert!(!app.canvas_view().expect("the canvas is drawn").rect.contains(tab), "the tab is away from the canvas");
+    let button = |pressed| egui::Event::PointerButton { pos: tab, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, vec![egui::Event::PointerMoved(tab)]);
+    assert_eq!(frame(&mut app, vec![]).0, 0, "a frame with no input keeps the menus");
+    assert_eq!(frame(&mut app, vec![button(true)]).0, 0, "the press keeps the menus");
+    assert_eq!(frame(&mut app, vec![button(false)]).0, 1, "the release rebuilds them once");
+    assert_eq!(frame(&mut app, vec![]).0, 0, "the frame after the click keeps them");
+    // egui can hold back a release that came in the press's frame until the next pass.
+    let one_frame = frame(&mut app, vec![button(true), button(false)]).0 + frame(&mut app, vec![]).0;
+    assert_eq!(one_frame, 1, "a press and release in one frame rebuild them once");
+    // While the Type tool edits text, a press on the tab still keeps the menus: only a press on the canvas moves the
+    // caret.
+    app.select_tool("type");
+    frame(&mut app, vec![]);
+    let at = app.canvas_view().expect("the canvas is drawn").rect.center();
+    let on_canvas = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, vec![egui::Event::PointerMoved(at), on_canvas(true)]);
+    frame(&mut app, vec![on_canvas(false)]);
+    frame(&mut app, vec![]);
+    assert!(app.session.tool_wants_text(), "the click starts editing new type");
+    frame(&mut app, vec![egui::Event::PointerMoved(tab)]);
+    assert_eq!(frame(&mut app, vec![button(true)]).0, 0, "the press on the tab keeps the menus while editing");
+    assert_eq!(frame(&mut app, vec![button(false)]).0, 1, "its release rebuilds them once");
+    // A press on the tab that ends with a release on the canvas rebuilds them at that release.
+    app.select_tool("selection");
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    assert_eq!(frame(&mut app, vec![egui::Event::PointerMoved(tab), button(true)]).0, 0, "the press on the tab keeps the menus");
+    let dock = crate::panel_docking::menu_key(&app.ui);
+    // Move and release in the same pass so the tab drag does not start.
+    let (rebuilds, _) = frame(&mut app, vec![egui::Event::PointerMoved(at), on_canvas(false)]);
+    let pass = model::input_pass(&ctx);
+    assert_eq!(app.canvas.pressed_at, Some(pass), "the canvas classifies the release as its input");
+    assert_eq!(crate::panel_docking::menu_key(&app.ui), dock, "the release leaves the dock unchanged");
+    assert_eq!(rebuilds, 1, "a release on the canvas after a press on the tab rebuilds them once");
+}
+
+/// A press away from the canvas waits for its own button's release, even if another button is pressed and released on
+/// the canvas meanwhile. A click wholly on the canvas leaves the menu state unchanged.
+#[test]
+fn a_press_away_from_the_canvas_waits_for_its_own_buttons_release() {
+    if !crate::testing::in_own_process("menus::tests::a_press_away_from_the_canvas_waits_for_its_own_buttons_release") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let pos = egui::pos2(10.0, 10.0);
+    let event = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+    // Whether the pass counts input, given the canvas's classification of its pointer events.
+    let counts = |app: &mut VectorcraftApp, events: Vec<egui::Event>, on_canvas: bool, canvas_presses: u8| {
+        let before = model::last_press(app, &ctx);
+        let mut counted = false;
+        crate::testing::part_frame(app, &ctx, egui::RawInput { events, ..Default::default() }, |app, ui| {
+            let pass = model::input_pass(ui.ctx());
+            app.canvas.pressed_at = on_canvas.then_some(pass);
+            app.canvas.pointer_presses_at = (canvas_presses != 0).then_some((pass, canvas_presses));
+            counted |= model::last_press(app, ui.ctx()) != before;
+        });
+        counted
+    };
+    use egui::PointerButton::{Middle, Primary};
+    let primary_bit = 1_u8 << (Primary as usize);
+    let middle_bit = 1_u8 << (Middle as usize);
+    assert!(!counts(&mut app, vec![event(Primary, true)], true, primary_bit), "a press on the canvas");
+    assert!(!counts(&mut app, vec![event(Primary, false)], true, 0), "its release on the canvas");
+    assert!(!counts(&mut app, vec![event(Primary, true)], false, 0), "a press away from the canvas");
+    assert!(!counts(&mut app, vec![event(Middle, true)], true, middle_bit), "another button's press on the canvas");
+    assert!(!counts(&mut app, vec![event(Middle, false)], true, 0), "that button's release on the canvas");
+    assert!(counts(&mut app, vec![event(Primary, false)], true, 0), "the first button's release on the canvas");
+    assert!(!counts(&mut app, vec![], false, 0), "the pass after it");
+}
+
+/// Native menu sync reads the release during the pass, and frame input reads it again after the pass ends.
+#[test]
+fn an_off_canvas_release_counts_once_across_reads_of_the_same_pass() {
+    if !crate::testing::in_own_process("menus::tests::an_off_canvas_release_counts_once_across_reads_of_the_same_pass") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let raw = |pressed| egui::RawInput {
+        events: vec![egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    crate::testing::part_frame(&mut app, &ctx, raw(true), |_, _| {});
+    let before = model::last_press(&mut app, &ctx);
+    let mut during = None;
+    crate::testing::part_frame(&mut app, &ctx, raw(false), |app, ui| {
+        during = model::last_press(app, ui.ctx());
+    });
+    assert!(during.is_some() && during != before, "the release counts during the pass");
+    assert_eq!(model::last_press(&mut app, &ctx), during, "reading the release after the pass keeps the same value");
+}
+
+/// A release away from the canvas in a pass that asks for a rerun counts: the rerun's pass carries no events.
+#[test]
+fn an_off_canvas_release_counts_when_its_pass_is_rerun() {
+    if !crate::testing::in_own_process("menus::tests::an_off_canvas_release_counts_when_its_pass_is_rerun") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    let canvas = app.canvas_view().expect("the canvas is drawn").rect;
+    let away = egui::pos2(canvas.center().x, (canvas.min.y - 1.0).max(0.0) / 2.0);
+    assert!(!canvas.contains(away), "the point is away from the canvas");
+    let button = |pressed| egui::Event::PointerButton { pos: away, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>, rerun: bool| {
+        let mut passes = 0;
+        crate::testing::part_frame(app, &ctx, egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |app, ui| {
+            passes += 1;
+            app.tick(ui.ctx());
+            app.ui(ui);
+            if rerun && passes == 1 {
+                ui.ctx().request_discard("menus test");
+            }
+        });
+        passes
+    };
+    frame(&mut app, vec![egui::Event::PointerMoved(away), button(true)], false);
+    let before = model::last_press(&mut app, &ctx);
+    assert_eq!(frame(&mut app, vec![button(false)], true), 2, "the release's pass is rerun");
+    assert_ne!(model::last_press(&mut app, &ctx), before, "the release counts");
+}
+
+/// The first counted key in a replacement context can arrive with the same pass number as the last counted key.
+#[test]
+fn counted_input_advances_when_a_replacement_context_reuses_a_pass_number() {
+    if !crate::testing::in_own_process("menus::tests::counted_input_advances_when_a_replacement_context_reuses_a_pass_number") {
+        return;
+    }
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let count_key = |app: &mut VectorcraftApp, ctx: &egui::Context| {
+        app.adopt_context(ctx);
+        let key = egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let mut first = None;
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| {
+            first.get_or_insert_with(|| (ui.ctx().cumulative_pass_nr(), model::last_press(app, ui.ctx())));
+        });
+        out.textures_delta.clear();
+        first.expect("egui ran the input pass")
+    };
+    let ctx = crate::testing::ui_context();
+    assert_eq!(model::last_press(&mut app, &ctx), None, "no input has been counted yet");
+    let (pass, token) = count_key(&mut app, &ctx);
+    assert!(token.is_some(), "the first key counts");
+    let fresh = crate::testing::ui_context();
+    let (fresh_pass, fresh_token) = count_key(&mut app, &fresh);
+    assert_eq!(fresh_pass, pass, "the replacement context reuses the same pass number");
+    assert!(fresh_token.is_some() && fresh_token != token, "the key in the replacement context advances the counter");
+}
+
+/// A press on the canvas and a release away from it can share an input time. The release counts in its own pass.
+#[test]
+fn an_off_canvas_release_counts_in_a_new_pass_with_the_same_input_time() {
+    if !crate::testing::in_own_process("menus::tests::an_off_canvas_release_counts_in_a_new_pass_with_the_same_input_time") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let raw = |pressed| egui::RawInput {
+        time: Some(1.0),
+        events: vec![egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let before = model::last_press(&mut app, &ctx);
+    crate::testing::part_frame(&mut app, &ctx, raw(true), |app, ui| {
+        let pass = model::input_pass(ui.ctx());
+        app.canvas.pressed_at = Some(pass);
+        app.canvas.pointer_presses_at = Some((pass, 1_u8 << (egui::PointerButton::Primary as usize)));
+        assert_eq!(model::last_press(app, ui.ctx()), before, "the canvas press keeps the menus");
+    });
+    let before = model::last_press(&mut app, &ctx);
+    crate::testing::part_frame(&mut app, &ctx, raw(false), |app, ui| {
+        assert_ne!(model::last_press(app, ui.ctx()), before, "the release counts in its own pass");
+    });
+}
+
 /// Show or Hide Panels, which the framework runs itself (Tab) with no app command, takes the check marks off the Window
 /// menu's panel rows.
 #[test]
@@ -428,6 +679,22 @@ fn a_new_font_rebuilds_the_menus() {
         app_frame(&mut app, &ctx, vec![]);
     }
     assert_eq!(app.menus.rebuilds, after, "idle frames keep the menus");
+}
+
+#[test]
+fn create_font_is_available_with_or_without_an_active_drawing() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let type_menu = menu_nodes("Type");
+    assert!(command_rows(&type_menu).iter().any(|(_, id, _)| *id == "type.createFont"));
+    assert!(enabled(&app, "type.createFont"), "Create Font can import into a new drawing");
+    assert!(app.run("type.createFont", json!({"unexpected":true})).is_err());
+    app.run("type.createFont", json!({})).unwrap();
+    assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    assert!(enabled(&app, "type.createFont"));
+    app.run("type.createFont", json!({})).unwrap();
+    assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
 }
 
 #[test]
@@ -837,18 +1104,19 @@ fn effect_menu_follows_the_appearance_target() {
             is_on("effect.dialog", Some("blur.gaussian")),
             is_on("effect.applyLast", None),
             is_on("effect.last", None),
+            is_on("ui.effectGalleryDialog", None),
         ]
     };
-    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+    assert_eq!(states(&app), [false; 5], "an empty selection has no effect target");
 
     let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
     app.run("layer.target", json!({"id": layer})).unwrap();
     assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
-    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+    assert_eq!(states(&app), [true; 5], "targeting a layer makes the effects available");
 
     let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [art]})).unwrap();
-    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+    assert_eq!(states(&app), [true; 5], "ordinary artwork can take effects");
 }
 
 /// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
@@ -1903,6 +2171,25 @@ fn expand_appearance_is_an_object_menu_item_only() {
     assert_eq!(paths, [vec!["Object".to_string()]]);
 }
 
+/// Object › Blend › Make… opens Blend Options first, so its menu item and its command (the Command palette and
+/// Keyboard Shortcuts row) end with "…" and Insert Menu Item does not list it as an action step. Blend Options…
+/// stays: Make needs two or more selected objects and always makes a blend, while Blend Options… edits the selected
+/// blends' options or, with no blend selected, the options new blends start with, without making a blend.
+#[test]
+fn blend_make_is_labeled_as_opening_a_dialog_and_blend_options_stays() {
+    let object = menu_nodes("Object");
+    let blend = submenu_nodes(&object, "Blend").expect("Object › Blend");
+    assert_eq!(ids_labelled(blend, "Make…"), ["object.blend.make"]);
+    assert_eq!(vectorcraft_engine::find_command("object.blend.make").map(|c| c.label), Some("Make…"), "the command label matches the menu item");
+    let palette = crate::palette::items();
+    let in_palette = palette.iter().any(|(label, id)| (label.as_str(), id.as_str()) == ("Object › Blend › Make…", "object.blend.make"));
+    assert!(in_palette, "in the command palette");
+    let steps = crate::menus::insertable_items(true, &crate::menus::Listed::default());
+    assert!(!steps.iter().any(|item| item.command == "object.blend.make"), "an item that asks for values first is not an action step");
+    assert!(steps.iter().any(|item| item.command == "object.blend.release"), "its submenu's other items still are");
+    assert_eq!(ids_labelled(blend, "Blend Options…"), ["object.blend.options"]);
+}
+
 /// Object › Distribute follows Object › Align and lists the Align panel's Distribute Objects and
 /// Distribute Spacing buttons, each item running the button's command: dimmed with nothing
 /// selected, spacing three objects evenly, and with a key object sending the Distribute Spacing value.
@@ -2159,6 +2446,105 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
         failures.push(result);
     }
     assert_eq!(failures, vec![Err(failure.to_string()), Err(failure.to_string())], "both failed valid choices must reach the command caller");
+}
+
+#[test]
+fn selection_tools_toggle_can_keep_the_drawing_tool_for_one_modifier_hold() {
+    for os in [egui::os::OperatingSystem::Windows, egui::os::OperatingSystem::Mac] {
+        check_selection_tools_toggle_during_hold(os);
+    }
+}
+
+fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    let mut app = app_with_a_rectangle();
+    let ctx = crate::testing::ui_context();
+    ctx.set_os(os);
+    let mac_cmd = os == egui::os::OperatingSystem::Mac;
+    let hold = egui::Modifiers { ctrl: !mac_cmd, mac_cmd, command: true, ..Default::default() };
+    let cmd = Mods { cmd: true, ..Default::default() };
+    let frame = |app: &mut VectorcraftApp, modifiers, mut events: Vec<egui::Event>| {
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { events, ..Default::default() });
+    };
+    let toggle = |app: &mut VectorcraftApp| app.run("tool.switchSelectionTools", json!({})).unwrap();
+
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    frame(&mut app, hold, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "a saved preference missing the key keeps the ordinary permanent switch");
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    app.run("prefs.set", json!({"key": "keepDrawingToolDuringSelectionHold", "value": true})).unwrap();
+
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"));
+    let before = app.session.active().unwrap().history.undo.len();
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"));
+    let view = app.view_info();
+    let pointer = |kind| PointerEvent { mods: cmd, ..PointerEvent::new(kind, 20.0, 20.0) };
+    app.session.pointer(&pointer(PointerKind::Down), view).unwrap();
+    assert_eq!(app.session.tool_id(), "directSelection");
+    let _ = toggle(&mut app);
+    assert_eq!(app.session.tool_id(), "directSelection", "the held pointer keeps its tool");
+    app.session.pointer(&pointer(PointerKind::Up), view).unwrap();
+    assert_eq!(app.session.tool_id(), "rectangle");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "a pointer release is still the same modifier hold");
+
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a new hold has the usual borrowed tool");
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    frame(&mut app, hold, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::ModifiersChanged(hold)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a release and re-press in one frame start a fresh hold");
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    crate::testing::app_frame(
+        &mut app,
+        &ctx,
+        egui::RawInput { focused: false, events: vec![egui::Event::WindowFocused(false)], ..Default::default() },
+    );
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "focus loss clears a choice whose release may be missed");
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "{os:?}: the command still switches tools when the key is up");
+    frame(&mut app, hold, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "directSelection"}), "{os:?}: explicit Selection still switches permanently");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), before, "switching tools leaves artwork history intact");
+
+    let shortcut = if mac_cmd { "Cmd+Shift+F7" } else { "Ctrl+Shift+F7" };
+    app.run("shortcuts.set", json!({"id": "tool.switchSelectionTools", "shortcut": shortcut})).unwrap();
+    app.run("tool.select", json!({"tool": "pen"})).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), view).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 50.0), view).unwrap();
+    assert!(app.session.tool_ends_on_escape(view), "there is an unfinished Pen path to protect");
+    let shift_hold = egui::Modifiers { shift: true, ..hold };
+    let key = |pressed| egui::Event::Key { key: egui::Key::F7, physical_key: Some(egui::Key::F7), pressed, repeat: false, modifiers: shift_hold };
+    frame(&mut app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    frame(&mut app, egui::Modifiers::NONE, vec![key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    frame(
+        &mut app,
+        hold,
+        vec![
+            egui::Event::ModifiersChanged(shift_hold),
+            key(true),
+            key(false),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::ModifiersChanged(hold),
+        ],
+    );
+    assert_eq!(app.session.tool_id(), "pen", "a key dispatched after the modifier release cannot make a permanent switch");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "the expired shortcut cannot alter the new hold");
+    assert!(app.session.tool_ends_on_escape(view), "the same Pen path remains open");
+
+    app.run("tool.select", json!({"tool": "groupSelection"})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"));
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "Group Selection has the same switch direction as an explicit choice");
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"), "the new hold again borrows the user's normal choice");
 }
 
 #[test]

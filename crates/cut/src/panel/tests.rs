@@ -26,8 +26,9 @@ struct Mock {
     reads: usize,
     fail_close: bool,
     cancel_on_discard: Option<std::sync::Arc<Control>>,
-    /// Cancels this control after the first read.
-    cancel_after_read: Option<std::sync::Arc<Control>>,
+    /// Cancels this control during the numbered read.
+    cancel_on_read: Option<(usize, std::sync::Arc<Control>)>,
+    fail_on_read: Option<usize>,
 }
 
 impl Mock {
@@ -49,8 +50,13 @@ impl Port for &mut Mock {
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reads += 1;
-        if let Some(control) = &self.cancel_after_read {
+        if let Some((number, control)) = &self.cancel_on_read
+            && self.reads == *number
+        {
             control.cancel();
+        }
+        if self.fail_on_read == Some(self.reads) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "mock read timed out"));
         }
         let piece = match self.stale.take() {
             Some(stale) => stale,
@@ -156,7 +162,7 @@ fn a_file_cannot_answer_so_nothing_is_asked() {
 #[test]
 fn a_cancel_stops_reading_before_the_next_query() {
     let control = std::sync::Arc::new(Control::default());
-    let mut mock = Mock { cancel_after_read: Some(std::sync::Arc::clone(&control)), ..Mock::answering(&[&[MODEL], &[CONDITIONS], &[MEDIA]]) };
+    let mut mock = Mock { cancel_on_read: Some((1, std::sync::Arc::clone(&control))), ..Mock::answering(&[&[MODEL], &[CONDITIONS], &[MEDIA]]) };
     assert!(matches!(read(|| Ok(&mut mock), &control), Err(PanelError::Canceled)));
     assert_eq!(mock.wrote(), Query::Model.bytes(), "only the first query went out");
 
@@ -172,6 +178,22 @@ fn a_cancel_stops_reading_before_the_next_query() {
     );
     assert!(matches!(result, Err(PanelError::Canceled)));
     assert!(!opened, "a canceled read opens nothing");
+}
+
+#[test]
+fn cancellation_during_the_final_read_takes_precedence_over_its_result() {
+    for (case, media, fail_on_read) in [("complete reply", MEDIA, None), ("no answer", b"", None), ("read error", b"", Some(3))] {
+        let control = std::sync::Arc::new(Control::default());
+        let mut mock = Mock {
+            cancel_on_read: Some((3, std::sync::Arc::clone(&control))),
+            fail_on_read,
+            ..Mock::answering(&[&[MODEL], &[CONDITIONS], &[media]])
+        };
+        let result = read(|| Ok(&mut mock), &control);
+        assert!(matches!(result, Err(PanelError::Canceled)), "{case}: {result:?}");
+        assert_eq!(mock.reads, 3, "{case}: the final media query was read");
+        assert_eq!(mock.events.last(), Some(&Event::Closed), "{case}: the port was closed");
+    }
 }
 
 #[test]

@@ -31,6 +31,8 @@
 //! - Variables: the variable library, XML nodes of the `/Document` dictionary: its variables, data
 //!   sets, active data set and lock, without bindings; a note gives how many entries were left out
 //!   ([`VariableRead`]).
+//! - Asset Export: the `/Document` dictionary's collection of assets naming objects by the ids
+//!   their dictionaries carry, read by [`assets`].
 //! - Objects on Path: a group whose objects' dictionaries carry ids, and a record of the
 //!   `/Document` dictionary naming them, read by [`on_path`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
@@ -142,6 +144,7 @@ use super::paint::{self, Global, GradientDef, Instance, Named, ShownNames};
 use crate::ps;
 
 mod art;
+mod assets;
 mod containers;
 mod directives;
 mod document;
@@ -155,8 +158,8 @@ mod types;
 pub(crate) use art::join_and;
 use art::{included_document, preview_png};
 pub use document::{
-    BindingRef, Brushes, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette,
-    symbols, variables,
+    BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
+    palette, symbols, variables,
 };
 pub(crate) use document::{slot_frame, slot_of};
 use graph::Graph;
@@ -528,6 +531,8 @@ struct Reader<'a> {
     variables: VariableRead,
     /// The Objects on Path records of the `/Document` dictionary and the ids of the objects.
     on_path: on_path::OnPath,
+    /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
+    assets: assets::Assets,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -541,6 +546,8 @@ struct Reader<'a> {
     /// a global process colour, so these make swatches only for names no colour operator defines.
     stop_spots: Vec<Named>,
     raster: Option<Raster>,
+    /// An image was dropped or replaced before it finished.
+    images_incomplete: bool,
     /// The samples of the image being read are on `%_` lines (`%_%%BeginData`): it is the copy of
     /// a styled object there, as the other objects on those lines are.
     image_hidden: bool,
@@ -861,6 +868,7 @@ impl<'a> Reader<'a> {
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),
+            assets: assets::Assets::default(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,
@@ -870,6 +878,7 @@ impl<'a> Reader<'a> {
             spots: Vec::new(),
             stop_spots: Vec::new(),
             raster: None,
+            images_incomplete: false,
             image_hidden: false,
             image_link: None,
             place: None,

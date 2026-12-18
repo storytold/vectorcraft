@@ -47,8 +47,8 @@ pub(crate) fn gate(app: &VectorcraftApp, ctx: &egui::Context) -> Gate {
         .text_editing(crate::shortcuts::text_has_keys(app, ctx))
 }
 
-/// Once per frame, after the UI: bring the native menu up to date. A frame with a click away from
-/// the canvas or a key a field or a dialog took reads the menus again, as that input may change
+/// Once per UI pass, reruns included, after the UI: bring the native menu up to date. A pass with a click away
+/// from the canvas or a key a field or a dialog took reads the menus again, as that input may change
 /// state the key doesn't list ([`last_press`]). The model is built again first when its rows' state
 /// changed since the frame began, so a row this frame added (a recent font) is in the menus.
 pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {

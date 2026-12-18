@@ -246,6 +246,38 @@ impl WrittenStep {
         Self::prepare(app, id, params, Some(made_at), false)
     }
 
+    /// Prepares a group of file writes, checking the recording's combined step and byte limits.
+    pub(crate) fn together<const N: usize>(
+        app: &mut VectorcraftApp,
+        commands: [(&str, Value); N],
+        made_at: WriteSnapshot,
+    ) -> Result<Vec<Self>, String> {
+        let steps = commands.into_iter().map(|(id, params)| Self::new(app, id, params, made_at)).collect::<Result<Vec<_>, _>>()?;
+        let proposed: Vec<_> = steps.iter().filter(|step| step.will_record(app)).map(|step| (step.id.as_str(), &step.params)).collect();
+        if !proposed.is_empty() {
+            super::model::recording_room_for(app, &proposed)?;
+        }
+        Ok(steps)
+    }
+
+    fn will_record(&self, app: &VectorcraftApp) -> bool {
+        self.recording.is_some()
+            && self.recording == recording_id(app)
+            && !self.has_password
+            && !self.made_at.is_some_and(|snapshot| snapshot.changed(app))
+    }
+
+    /// Journals a validated group without treating its own preceding steps as intervening edits.
+    pub(crate) fn journal_together(app: &mut VectorcraftApp, steps: Vec<Self>) {
+        let unchanged: Vec<_> = steps.iter().map(|step| !step.made_at.is_some_and(|snapshot| snapshot.changed(app))).collect();
+        for (mut step, unchanged) in steps.into_iter().zip(unchanged) {
+            if unchanged && step.made_at.is_some() {
+                step.made_at = Some(WriteSnapshot::capture(app));
+            }
+            step.journal(app);
+        }
+    }
+
     /// Prepares a save step from its effective options. An in-place save plays as a plain Save.
     pub(crate) fn save(app: &mut VectorcraftApp, id: &str, params: Value, in_place: bool) -> Result<Self, String> {
         Self::prepare(app, id, params, None, in_place)

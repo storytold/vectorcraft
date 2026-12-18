@@ -234,41 +234,12 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
             .collect();
         let refs: Vec<&TextObject> = frames.iter().collect();
         let fragment = TypeFragment { runs: story, paras, ruby: vectorcraft_text::thread::story_ruby(&source_refs) };
-        let parts = vectorcraft_text::thread::distribute_fragment(vectorcraft_text::FontDb::global(), &refs, &fragment, false, Default::default());
-        let texts: Vec<String> = parts.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect()).collect();
-        let leads = first_para_leads(&texts, &parts.iter().map(|p| p.continues).collect::<Vec<_>>());
-        for ((id, part), lead) in live.iter().zip(parts).zip(leads) {
-            if let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) {
-                let mut next = (**t).clone();
-                next.runs = part.runs;
-                next.ruby = part.ruby;
-                next.set_paragraph_styles(part.paras);
-                let optical = optical.unwrap_or(t.optical_margin);
-                let vertical = vertical.unwrap_or(t.vertical);
-                let continues = part.continues;
-                if next.runs != t.runs
-                    || next.ruby != t.ruby
-                    || next.para != t.para
-                    || next.paras != t.paras
-                    || optical != t.optical_margin
-                    || vertical != t.vertical
-                    || part.list_count != t.list_count
-                    || part.list_level_counts != t.list_level_counts
-                    || continues != t.first_para_continues
-                    || lead != t.first_para_lead
-                {
-                    t.runs = next.runs;
-                    t.ruby = next.ruby;
-                    t.para = next.para;
-                    t.paras = next.paras;
-                    t.optical_margin = optical;
-                    t.vertical = vertical;
-                    t.list_count = part.list_count;
-                    t.list_level_counts = part.list_level_counts;
-                    t.first_para_continues = continues;
-                    t.first_para_lead = lead;
-                    refresh_bounds(t);
-                }
+        for (id, (part, lead)) in live.iter().zip(fitted_slices(&refs, &fragment, None)) {
+            if let Some(t) = text_of(doc, *id)
+                && let Some(next) = fitted_frame(t, part, lead, optical.unwrap_or(t.optical_margin), vertical.unwrap_or(t.vertical))
+                && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
+            {
+                **t = next;
             }
         }
         if live.len() >= 2 {
@@ -276,6 +247,55 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
     }
     doc.text_threads = kept;
+}
+
+/// Distribute a story with the target frames' layout settings.
+pub(super) fn fitted_slices(
+    frames: &[&TextObject],
+    fragment: &TypeFragment,
+    first: Option<&TextObject>,
+) -> impl Iterator<Item = (vectorcraft_text::thread::Slice, Option<char>)> + use<> {
+    let continues = first.is_some_and(|t| t.first_para_continues);
+    let counts = first.map(TextObject::list_counts).unwrap_or_default();
+    let parts = vectorcraft_text::thread::distribute_fragment(vectorcraft_text::FontDb::global(), frames, fragment, continues, counts);
+    let texts: Vec<String> = parts.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect()).collect();
+    let leads = first_para_leads(&texts, &parts.iter().map(|p| p.continues).collect::<Vec<_>>(), first.and_then(|t| t.first_para_lead));
+    parts.into_iter().zip(leads)
+}
+
+/// Build a replacement only when the fitted slice or its layout settings changed.
+pub(super) fn fitted_frame(
+    t: &TextObject,
+    part: vectorcraft_text::thread::Slice,
+    lead: Option<char>,
+    optical: bool,
+    vertical: bool,
+) -> Option<TextObject> {
+    let mut next = t.clone();
+    next.runs = part.runs;
+    next.ruby = part.ruby;
+    next.set_paragraph_styles(part.paras);
+    if next.runs == t.runs
+        && next.ruby == t.ruby
+        && next.para == t.para
+        && next.paras == t.paras
+        && optical == t.optical_margin
+        && vertical == t.vertical
+        && part.list_count == t.list_count
+        && part.list_level_counts == t.list_level_counts
+        && part.continues == t.first_para_continues
+        && lead == t.first_para_lead
+    {
+        return None;
+    }
+    next.optical_margin = optical;
+    next.vertical = vertical;
+    next.list_count = part.list_count;
+    next.list_level_counts = part.list_level_counts;
+    next.first_para_continues = part.continues;
+    next.first_para_lead = lead;
+    refresh_bounds(&mut next);
+    Some(next)
 }
 
 /// Type that is not a frame of a thread is a story of its own: its numbered list paragraphs count
@@ -364,8 +384,8 @@ pub(crate) fn share_optical_margin(doc: &mut Document) {
         let live: Vec<NodeId> = thread.into_iter().filter(|id| text_of(doc, *id).is_some()).collect();
         let Some(on) = optical_margin(doc, doc, &live) else { continue };
         for id in &live {
-            if let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
-                && t.optical_margin != on
+            if text_of(doc, *id).is_some_and(|t| t.optical_margin != on)
+                && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
             {
                 t.optical_margin = on;
                 refresh_bounds(t);
@@ -402,10 +422,10 @@ pub(crate) fn mark_continued(doc: &mut Document) {
         let frames: Vec<&TextObject> = live.iter().filter_map(|id| text_of(doc, *id)).collect();
         let marks = vectorcraft_text::thread::continued(&frames);
         let texts: Vec<String> = frames.iter().map(|t| t.plain_text()).collect();
-        let leads = first_para_leads(&texts, &marks);
+        let leads = first_para_leads(&texts, &marks, None);
         for ((id, on), lead) in live.iter().zip(marks).zip(leads) {
-            if let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
-                && (t.first_para_continues != on || t.first_para_lead != lead)
+            if text_of(doc, *id).is_some_and(|t| t.first_para_continues != on || t.first_para_lead != lead)
+                && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
             {
                 t.first_para_continues = on;
                 t.first_para_lead = lead;
@@ -419,9 +439,8 @@ pub(crate) fn mark_continued(doc: &mut Document) {
 /// whether each one's first paragraph `continues` from the frame before: the last character of
 /// that paragraph in the frames before that a repeat mark could stand for, or None. One pass over
 /// the frames: each frame's lead is carried forward to the next.
-fn first_para_leads(texts: &[String], continues: &[bool]) -> Vec<Option<char>> {
-    // The lead the next frame takes when its first paragraph continues from this one.
-    let mut carry = None;
+fn first_para_leads(texts: &[String], continues: &[bool], mut carry: Option<char>) -> Vec<Option<char>> {
+    // Carry the lead forward while the paragraph continues.
     texts
         .iter()
         .enumerate()
@@ -870,6 +889,16 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
     t.ruby.clear();
     t.set_all_paras(src.para_at(0).clone());
     t.dynamic_text = false;
+    // Paint is stored in document coordinates even though the frame is in text space.
+    let placement = craft_geom::Affine::translate(xf.translation() - src.xf.translation());
+    t.transform_type_path_paint(placement, &vectorcraft_doc::Scaling::default());
+    if let Some(ap) = t.type_path_paint.as_deref_mut() {
+        for item in &mut ap.items {
+            if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint_mut() {
+                *xf = placement * *xf;
+            }
+        }
+    }
     t.kind = kind;
     t.xf = xf;
     refresh_bounds(&mut t);

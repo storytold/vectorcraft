@@ -229,17 +229,35 @@ impl PointSnap {
     /// Where a drawn point `p` leaving `from` goes ([`Targets::snap_from`]), and the guides
     /// showing why. Pixels and the grid round it before Shift turns it onto its angle.
     pub fn snap_from(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>) {
+        let (q, guides, _) = self.drawing_hit(cx, p, from);
+        (q, guides)
+    }
+
+    /// [`Self::snap`], with whether the point landed on a target, pixel or gridline, including one
+    /// it already lay on.
+    pub(crate) fn snap_hit(&self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>, bool) {
+        self.drawing_hit(cx, p, None)
+    }
+
+    /// The point, guides and target status from the same operation. A construction line alone
+    /// supplies a direction; a slide along it onto artwork also supplies a target.
+    fn drawing_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>, bool) {
         let keep = |q: Point| from.and_then(|f| f.constrained(q)).unwrap_or(q);
         if cx.snaps_to_pixel(self.op) {
-            return (keep(Point::new(p.x.round(), p.y.round())), vec![]);
+            let q = keep(Point::new(p.x.round(), p.y.round()));
+            let hit = aligned_grid_line(q.x, 1.0).is_some() && aligned_grid_line(q.y, 1.0).is_some();
+            return (q, vec![], hit);
         }
         if cx.snap_to_grid {
-            let q = keep(cx.snap_grid_point(p));
-            return (q, grid_snap_guides(cx, [q]));
+            let raw = cx.snap_grid_point(p);
+            let q = keep(raw);
+            let step = cx.grid_step();
+            let hit = aligned_grid_line(q.x, step).is_some() || aligned_grid_line(q.y, step).is_some();
+            return (q, grid_snap_guides(cx, [q]), hit);
         }
         match &self.targets {
-            Some((t, tol)) => t.snap_from(p, from, cx.tol(*tol)),
-            None => (keep(p), vec![]),
+            Some((t, tol)) => t.drawing_hit(p, from, cx.tol(*tol)),
+            None => (keep(p), vec![], false),
         }
     }
 
@@ -410,6 +428,8 @@ pub struct DrawSnap {
     /// The targets, and what they were gathered for (none: for one drag only).
     targets: Option<(Option<SnapKey>, PointSnap)>,
     guides: Vec<Overlay>,
+    /// Whether the last snap reached a target beyond a construction direction alone.
+    target_hit: bool,
 }
 
 /// What a [`DrawSnap`]'s targets were gathered for: the document state, the art left out, the
@@ -417,6 +437,8 @@ pub struct DrawSnap {
 #[derive(PartialEq)]
 struct SnapKey {
     revision: (u64, u64),
+    /// A clipping path's live geometry can change which artwork edges are visible.
+    trim: u64,
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
@@ -431,6 +453,7 @@ impl SnapKey {
     fn of(cx: &ToolContext, exclude: &[NodeId]) -> Self {
         Self {
             revision: cx.revision,
+            trim: vectorcraft_effects::stroke::trim_key(),
             exclude: exclude.to_vec(),
             screen: cx.screen,
             isolation: cx.isolation,
@@ -597,6 +620,12 @@ impl DrawSnap {
         cx.smart_guides && !cx.snaps_to_pixel(*op) && !cx.snap_to_grid && t.snap_hit(p, from, cx.tol(*tol)).2
     }
 
+    /// Whether the last hover, press or drag landed on a target, including Snap to Point,
+    /// pixels and the grid. A construction direction alone does not count as a target.
+    pub(crate) fn lands_on_snap_target(&self) -> bool {
+        self.target_hit
+    }
+
     /// The guides of the last snap.
     pub fn guides(&self) -> &[Overlay] {
         &self.guides
@@ -610,6 +639,7 @@ impl DrawSnap {
 
     /// Hide the guides (the gesture ended).
     pub fn clear(&mut self) {
+        self.target_hit = false;
         self.guides.clear();
     }
 
@@ -639,11 +669,12 @@ impl DrawSnap {
     }
 
     fn snap(&mut self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> Point {
-        let (q, guides) = match &self.targets {
-            Some((_, t)) => t.snap_from(cx, p, from),
-            None => (p, vec![]),
+        let (q, guides, hit) = match &self.targets {
+            Some((_, t)) => t.drawing_hit(cx, p, from),
+            None => (p, vec![], false),
         };
         self.guides = guides;
+        self.target_hit = hit;
         q
     }
 }

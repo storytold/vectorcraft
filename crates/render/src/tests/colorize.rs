@@ -2027,3 +2027,138 @@ fn opaque_tint_table_scans_adapt_after_proof_settings_change() {
         }
     });
 }
+
+/// A gray PNG of `w` × `h` pixels.
+fn gray_png_of(w: u32, h: u32, pixels: Vec<u8>) -> Vec<u8> {
+    let mut png = vec![];
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, pixels).unwrap())
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png
+}
+
+/// How many pixels along row 10 of `out` (the image of [`doc`] over its green band) are neither
+/// the blue ink nor the band: the in-between colors smoothing makes at the image's edge.
+fn blended(out: &Rendered) -> usize {
+    (0..40).filter(|x| !matches!(out.pixel(*x, 10), [0, 0, 255, 255] | [0, 255, 0, 255])).count()
+}
+
+/// A black-and-white image colorized by a fill (a 1-bit image mask) keeps hard pixels drawn
+/// larger than its pixels, as PDF export asks viewers to: smoothing would show grey edges a
+/// screen print can't hold. A colorized image with grey pixels, an image that isn't colorized,
+/// and any image drawn without [`RenderOptions::hard_image_masks`] are still smoothed.
+#[test]
+fn a_black_and_white_colorized_image_keeps_hard_pixels() {
+    let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    for (what, blob) in [("1-bit", ImageBlob::new("image/tiff", bilevel_tiff())), ("black and white gray", ImageBlob::new("image/png", gray_png()))] {
+        for image_mips in [false, true] {
+            let opts = RenderOptions { image_mips, ..Default::default() };
+            let out = Renderer::new().render(&doc(blob.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &opts);
+            assert_eq!(blended(&out), 0, "{what}, mips {image_mips}: blue, then the band");
+            // The canvas's quick fill, another renderer drawing only the pixels that frame kept,
+            // draws them hard too.
+            let kept = RenderOptions { kept_images_only: true, ..opts };
+            let out = Renderer::new().render(&doc(blob.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &kept);
+            assert_eq!(blended(&out), 0, "{what}, mips {image_mips}, kept pixels: blue, then the band");
+        }
+    }
+    // Without hard image masks (the import's page checks), smoothed as other images are.
+    let opts = RenderOptions { hard_image_masks: false, ..Default::default() };
+    let out = Renderer::new().render(&doc(ImageBlob::new("image/png", gray_png()), blue.clone()), 40, 20, Affine::IDENTITY, &opts);
+    assert!(blended(&out) >= 4, "hard image masks off: smoothed");
+    // Its grey pixel isn't the ink or the band drawn hard either: compared with it drawn nearest.
+    let gray = ImageBlob::new("image/png", gray_png_of(2, 1, vec![64, 255]));
+    let out = Renderer::new().render(&doc(gray.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &RenderOptions::default());
+    let nearest = RenderOptions { smooth_images: false, ..Default::default() };
+    let hard = Renderer::new().render(&doc(gray, blue), 40, 20, Affine::IDENTITY, &nearest);
+    assert!((0..40).filter(|x| out.pixel(*x, 10) != hard.pixel(*x, 10)).count() >= 4, "a grey pixel: smoothed");
+    let out = Renderer::new().render(&doc(ImageBlob::new("image/png", gray_png()), None), 40, 20, Affine::IDENTITY, &RenderOptions::default());
+    assert!((0..40).filter(|x| (16..240).contains(&out.pixel(*x, 10)[0])).count() >= 4, "not colorized: smoothed");
+}
+
+/// Drawn far zoomed out with mips, a black-and-white colorized image is drawn from a mip, which
+/// averages its pixels, as other images are: a fine dither shows as the tone it makes, not as
+/// the few pixels a nearest sample would pick.
+#[test]
+fn a_black_and_white_colorized_image_reduced_draws_from_its_mip() {
+    let checker = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 0 } else { 255 }).collect();
+    let blob = ImageBlob::new("image/png", gray_png_of(64, 64, checker));
+    let d = doc_of(blob, Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))), (64, 64), 1.0);
+    let opts = RenderOptions { image_mips: true, ..Default::default() };
+    let out = Renderer::new().render(&d, 16, 16, Affine::scale(0.25), &opts);
+    // Below the band: the ink at about half opacity over nothing.
+    let px = out.pixel(8, 8);
+    assert!(px[2] > 100 && (100..160).contains(&px[3]), "the ink at about half, got {px:?}");
+}
+
+/// A black-and-white colorized image drawn below its own resolution, even from its full pixels
+/// (no mips), or squeezed below it one way only, is smoothed as before, as other images are: a
+/// nearest sample would alias a fine dither. Drawn above its resolution it keeps hard pixels.
+#[test]
+fn a_black_and_white_colorized_image_reduced_from_its_full_pixels_is_smoothed() {
+    let checker = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 0 } else { 255 }).collect();
+    let blob = ImageBlob::new("image/png", gray_png_of(64, 64, checker));
+    let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let soft = RenderOptions { hard_image_masks: false, ..Default::default() };
+    let draw = |view: Affine, opts: &RenderOptions| {
+        let d = doc_of(blob.clone(), blue.clone(), (64, 64), 1.0);
+        Renderer::new().render(&d, 40, 20, view, opts).pixels
+    };
+    for (what, view) in [
+        ("reduced", Affine::scale(0.3)),
+        ("squeezed one way", Affine::scale_non_uniform(4.0, 0.3)),
+        ("reduced and rotated", Affine::rotate(0.5) * Affine::scale(0.4)),
+    ] {
+        assert_eq!(draw(view, &RenderOptions::default()), draw(view, &soft), "{what}: smoothed as before");
+    }
+    for (what, view) in [("enlarged", Affine::scale(3.0)), ("enlarged and rotated", Affine::rotate(0.5) * Affine::scale(3.0))] {
+        assert_ne!(draw(view, &RenderOptions::default()), draw(view, &soft), "{what}: hard");
+    }
+}
+
+/// Whether an image is drawn magnified holds however much more one way is stretched than the
+/// other: the smaller stretch decides.
+#[test]
+fn an_image_stretched_far_more_one_way_is_magnified_by_its_smaller_stretch() {
+    use crate::images::magnified;
+    assert!(magnified(Affine::scale_non_uniform(1e9, 2.0)));
+    assert!(magnified(Affine::rotate(0.3) * Affine::scale_non_uniform(2.0, 1e9)));
+    assert!(!magnified(Affine::scale_non_uniform(1e9, 0.5)));
+    assert!(magnified(Affine::scale(1.0)) && !magnified(Affine::scale(0.99)) && !magnified(Affine::scale(0.0)));
+}
+
+/// An opaque colorized image (an image in one ink, as PDF import opens a Separation image) is not
+/// a mask: black and white and drawn magnified, it is still smoothed, as PDF export lets viewers
+/// smooth it.
+#[test]
+fn an_opaque_black_and_white_colorized_image_is_smoothed() {
+    let mut d = doc(ImageBlob::new("image/tiff", bilevel_tiff()), Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let soft = RenderOptions { hard_image_masks: false, ..Default::default() };
+    let nearest = RenderOptions { smooth_images: false, ..Default::default() };
+    let draw = |opts: &RenderOptions| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, opts).pixels;
+    assert_eq!(draw(&RenderOptions::default()), draw(&soft), "smoothed as other images are");
+    assert_ne!(draw(&RenderOptions::default()), draw(&nearest), "not drawn hard");
+}
+
+/// A black-and-white colorized image stacked on one pixel grid with a grey one (the plates of a
+/// separation, one with tints) follows the stack's rule: a stack with a grey image is smoothed,
+/// so the black-and-white plate is too.
+#[test]
+fn a_black_and_white_plate_in_a_stack_with_a_grey_one_is_smoothed() {
+    let mut d = doc(ImageBlob::new("image/png", gray_png_of(2, 1, vec![128, 255])), Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let layer = Some(d.layers[0].id);
+    d.images.insert("plate".into(), ImageBlob::new("image/tiff", bilevel_tiff()));
+    let im =
+        ImageObject { key: "plate".into(), width: 2, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+    d.insert(layer, 2, n).unwrap();
+    let soft = RenderOptions { hard_image_masks: false, ..Default::default() };
+    let draw = |opts: &RenderOptions| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, opts).pixels;
+    assert_eq!(draw(&RenderOptions::default()), draw(&soft), "smoothed with its stack");
+    // Drawn alone, the same plate keeps hard pixels.
+    let alone = doc(ImageBlob::new("image/tiff", bilevel_tiff()), Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+    assert_eq!(blended(&Renderer::new().render(&alone, 40, 20, Affine::IDENTITY, &RenderOptions::default())), 0);
+}

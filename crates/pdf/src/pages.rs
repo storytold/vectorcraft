@@ -297,6 +297,11 @@ impl Opened {
         has_private_data_keys(&self.pdf)
     }
 
+    /// Does the first page carry the `.ai` form of the editing data (`AIPrivateData` keys)?
+    pub fn has_ai_private_data(&self) -> bool {
+        self.pdf.pages().first().is_some_and(has_private_data)
+    }
+
     /// The File Info, as [`crate::file_info`] reads it.
     pub fn file_info(&self) -> crate::FileInfo {
         crate::file_info::file_info_in(&self.pdf)
@@ -329,6 +334,24 @@ impl Opened {
             user_unit: pages.first().map_or(1.0, |page| f64::from(page.user_unit())),
             bleed,
         }
+    }
+
+    /// Trim box sizes in points, in the unrotated frame of a drawing's private editing data.
+    pub fn unrotated_trim_sizes(&self) -> Vec<(f64, f64)> {
+        use craft::pdf::syntax::page::Rotation;
+
+        self.pdf
+            .pages()
+            .iter()
+            .map(|page| {
+                let trim = frame(page, CropTo::Trim).1;
+                if matches!(page.rotation(), Rotation::Horizontal | Rotation::FlippedHorizontal) {
+                    (trim.height(), trim.width())
+                } else {
+                    (trim.width(), trim.height())
+                }
+            })
+            .collect()
     }
 
     /// How far page `index`'s (0-based) bleed box reaches past its trim box, `[top, bottom, left,
