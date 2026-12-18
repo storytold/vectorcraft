@@ -425,8 +425,26 @@ impl ClipboardBackend for Marked {
         self.0.offer(flavors);
     }
 
+    fn has_in_background(&mut self, mimes: &[&str]) -> bool {
+        self.0.has_in_background(mimes)
+    }
+
+    fn formats(&mut self) -> Vec<String> {
+        let _mark = BEACON.activity(Activity::ClipboardRead);
+        self.0.formats()
+    }
+
     fn owns(&mut self) -> Option<bool> {
+        let _mark = BEACON.activity(Activity::ClipboardRead);
         self.0.owns()
+    }
+
+    fn written_image_signature(&self) -> Option<u64> {
+        self.0.written_image_signature()
+    }
+
+    fn take_arrived(&mut self) -> bool {
+        self.0.take_arrived()
     }
 
     /// Itself, so the write check, which may read the clipboard, is marked too.
@@ -692,6 +710,18 @@ mod tests {
             fn process_wide(&mut self) -> Option<&mut dyn ProcessWide> {
                 Some(self)
             }
+            fn has_in_background(&mut self, _: &[&str]) -> bool {
+                true
+            }
+            fn formats(&mut self) -> Vec<String> {
+                vec!["text/plain".into()]
+            }
+            fn written_image_signature(&self) -> Option<u64> {
+                Some(3)
+            }
+            fn take_arrived(&mut self) -> bool {
+                true
+            }
         }
         impl ProcessWide for Probe {
             fn written_serial(&mut self) -> u64 {
@@ -715,6 +745,8 @@ mod tests {
         assert_eq!(work, Some(true), "the backend's work is passed on");
         let shared = m.process_wide().map(|p| (p.written_serial(), p.holds_write(7)));
         assert_eq!(shared, Some((7, Some(true))), "the backend's process-wide writes are passed on");
+        let rest = (m.has_in_background(&[]), m.formats(), m.written_image_signature(), m.take_arrived());
+        assert_eq!(rest, (true, vec!["text/plain".to_string()], Some(3), true), "the backend's answers are passed on");
         assert_eq!(BEACON.sample().activity, Activity::None);
         assert_eq!(
             *seen.lock().unwrap(),
