@@ -1183,6 +1183,9 @@ impl<'a> Interp<'a> {
             Search | AnchorSearch => self.search_string(op)?,
             NewDict => {
                 self.pop_count()?;
+                // Even an empty dictionary has interpreter-owned storage. Entries are charged as
+                // they are added below, so the PostScript capacity hint is not charged here.
+                self.alloc(std::mem::size_of::<Dict>())?;
                 self.push(Obj::dict(Default::default()))?;
             }
             Begin => {
@@ -1509,6 +1512,13 @@ impl<'a> Interp<'a> {
     /// Put `v` under `k` in `d` (`None`: remove it), within [`MAX_ALLOC`] entries; while a `save`
     /// is open the old value is kept for `restore`.
     pub fn insert(&mut self, d: &DictRef, k: Key, v: Option<Obj>) -> Res {
+        // Charge a conservative key/value pair only when the dictionary actually grows. Do this
+        // before mutation so a memory-limit error leaves the dictionary unchanged. Replacements
+        // and removals do not grow storage and retain their existing save/restore behavior.
+        let grows = v.is_some() && !d.borrow().contains_key(&k);
+        if grows {
+            self.alloc(std::mem::size_of::<(Key, Obj)>())?;
+        }
         let old = {
             let mut dm = d.borrow_mut();
             if v.is_some() && dm.len() >= MAX_ALLOC && !dm.contains_key(&k) {
@@ -1612,6 +1622,46 @@ impl<'a> Interp<'a> {
             star = Some((st, sn + 1));
             (t, n) = (st, sn + 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod dictionary_accounting_tests {
+    use super::*;
+
+    #[test]
+    fn dictionary_growth_is_charged_once_and_replacement_does_not_grow() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let d = interp.user.clone();
+        let key = Key::name("accounting-test");
+        let before = interp.allocated;
+
+        interp.insert(&d, key.clone(), Some(Obj::Int(1))).unwrap();
+        let after_insert = interp.allocated;
+        assert_eq!(after_insert - before, std::mem::size_of::<(Key, Obj)>());
+
+        interp.insert(&d, key.clone(), Some(Obj::Int(2))).unwrap();
+        assert_eq!(interp.allocated, after_insert);
+        assert_eq!(d.borrow().get(&key), Some(&Obj::Int(2)));
+
+        interp.insert(&d, key.clone(), None).unwrap();
+        assert_eq!(interp.allocated, after_insert);
+        assert!(!d.borrow().contains_key(&key));
+    }
+
+    #[test]
+    fn dictionary_growth_limit_fails_before_mutation() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let d = interp.user.clone();
+        let key = Key::name("over-limit");
+        interp.allocated = MAX_MEMORY - std::mem::size_of::<(Key, Obj)>() + 1;
+
+        assert!(matches!(interp.insert(&d, key.clone(), Some(Obj::Int(1))), Err(PsError::Limit(_))));
+        assert!(!d.borrow().contains_key(&key));
     }
 }
 
