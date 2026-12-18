@@ -883,12 +883,17 @@ impl Document {
         let Some(sym) = self.symbols.iter().find(|s| s.name == symbol) else {
             return PlacedSymbol::Empty;
         };
-        let art = crate::symbol_overrides::instance_art(&sym.art, instance);
+        // Staining copies every object it paints, so it waits until the instance fits: it turns
+        // solid paints into solid paints and leaves the count and the 9-slice bound as they are.
+        let mut art = crate::symbol_overrides::dynamic_art(&sym.art, instance);
         let count = art.count_with_masks() as u64;
         // Placed through 9-slice guides it can make more objects than `art` holds.
         let most =
             self.symbol_slice_map(symbol, xf).map_or(count, |m| if clips { m.most_placed(&art, self) } else { m.most_placed_unclipped(&art, self) });
         match charge_symbol_art(used, most, || {
+            if let Some((c, amount)) = crate::symbol_overrides::stain(instance) {
+                crate::symbol_overrides::tint_node(&mut art, &c, amount);
+            }
             let placed = if clips { self.place_symbol_art(symbol, &art, xf) } else { self.place_symbol_art_unclipped(symbol, &art, xf) };
             let count = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
             (placed, count)
