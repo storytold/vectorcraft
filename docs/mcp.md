@@ -10209,8 +10209,9 @@ layer counts only within the bounds of its clipping path. A symbol instance coun
 and an image whose shown pixels do not take its color counts as every plate. Transparency outside the objects being
 flattened that reaches such an image counts too, whatever plates the image prints on, and so does an opaque
 colorized image whose pixels have alpha. An image with see-through pixels or pixels that cannot be decoded, an image
-colorized with Registration that PDF export would write in more than 2 GiB (512 MiB in the web app) at one byte per
-pixel for each process ink and each spot ink, or one flattened with `preserveAlpha`, is flattened as transparency. The
+that PDF export would write in more than 2 GiB (512 MiB in the web app), counting one byte per pixel for each process
+ink and each spot ink for a Registration color while there are at most 32 such inks, and four bytes per pixel
+otherwise, or one flattened with `preserveAlpha`, is flattened as transparency. The
 Flattener Preview counts such an image among the transparent objects. An image that would be larger than 64 million pixels or longer than
 32,768 pixels a side at `lineArtPpi` or `gradientPpi` is made at the highest resolution that fits, so a long area is
 rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
