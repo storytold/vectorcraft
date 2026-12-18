@@ -150,6 +150,22 @@ impl Panel {
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
     }
 
+    /// What screen readers read in the latest frame, in reading order: each node's depth, role and name.
+    pub(crate) fn read_out(&self) -> Vec<String> {
+        fn walk(tree: &craft::ui::testing::access::AccessTree, key: craft::ui::testing::access::NodeKey, depth: usize, out: &mut Vec<String>) {
+            for child in tree.seen_children_of(key) {
+                out.push(format!("{depth} {:?} {}", tree.role_of(child), tree.name_of(child).unwrap_or_default()));
+                walk(tree, child, depth + 1, out);
+            }
+        }
+        let tree = self.fixture.tree();
+        let mut out = Vec::new();
+        if let Some(root) = tree.root_key() {
+            walk(tree, root, 0, &mut out);
+        }
+        out
+    }
+
     /// The control named `name` in the latest frame.
     fn look(&self, name: &str) -> Target {
         self.fixture.by_label(name).unwrap_or_else(|| panic!("no {name:?} in {:?}", self.names()))
