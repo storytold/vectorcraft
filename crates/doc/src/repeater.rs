@@ -857,14 +857,17 @@ fn boundary_has_area_measured(path: &BezPath, rule: FillRule, shared: Option<&dy
 /// center, a corner or the middle of an edge is inside the boundary, or its box meets the bounds
 /// of a boundary segment; unclipped, only when its center is. At most [`MAX_REPEATER_CELLS`] are
 /// kept. Invalid options, an empty boundary, a source with no size or traversal over the work
-/// limit give none.
+/// limit give none, except that a scatter layout keeps its copies as
+/// [`checked_repeater_transforms`] says.
 pub fn repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: &BezPath, rule: FillRule) -> Vec<Affine> {
     checked_repeater_transforms(grid, source, boundary, rule).unwrap_or_default()
 }
 
 /// A layout whose transforms are all finite. Invalid geometry or options return `None`;
 /// traversal beyond the work limit returns `None` too, so edits cannot accept a partial layout.
-/// A valid layout with no eligible cells returns an empty vector.
+/// A scatter layout that runs out of work only after its first `count` candidates keeps the
+/// copies it placed, which can be fewer than requested. A valid layout with no eligible cells
+/// returns an empty vector.
 pub fn checked_repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: &BezPath, rule: FillRule) -> Option<Vec<Affine>> {
     measured_repeater_transforms(grid, source, boundary, rule, None)
 }
@@ -923,6 +926,8 @@ fn guide_instances(
     let aspect = grid.backdrop.tone_aspect;
     let mut work = LayoutWork::new(MAX_REPEATER_WORK, shared);
     let mut result = vec![];
+    // Set when a copy's transform is not finite, which fails the layout rather than running out of work.
+    let non_finite = std::cell::Cell::new(false);
     // The copy at a sampled placement, or `Some(None)` for one that a clipped boundary leaves out.
     // Each candidate is charged, rejected ones included.
     let instance = |place: crate::repeater_path::PathPlacement, work: &mut LayoutWork<'_>| {
@@ -943,6 +948,7 @@ fn guide_instances(
             * grid_axes.inverse();
         let transform = Affine::translate(center.to_vec2()) * turn * Affine::rotate(tangent) * Affine::scale(p.scaling / 100.0 * scale) * to_origin;
         if !transform.is_finite() {
+            non_finite.set(true);
             return None;
         }
         if !around_boundary && !on_boundary(at, work)? {
@@ -965,24 +971,25 @@ fn guide_instances(
         let footprint = source.width().hypot(source.height()) * p.scaling / 100.0 * tone_scale * tone_stretch;
         // A candidate counts toward the scatter count only once it passes the boundary test. The
         // first `count` candidates judged must fit the work limit; running out of work on the
-        // later ones, which replace candidates the boundary rejected, keeps the copies placed so far.
+        // later ones, which replace candidates the boundary or the minimum separation rejected,
+        // keeps the copies placed so far.
         let required = grid.scatter_options.count as usize;
         let mut judged = 0usize;
         let finished = grid.scatter_options.visit(grid.geometry, bounds, footprint, |place| {
+            judged += 1;
             // A candidate the minimum separation rejects is still charged.
             let Some(place) = place else {
                 work.charge(1)?;
                 return Some(false);
             };
-            judged += 1;
             let accepted = instance(place, &mut work)?;
             let kept = accepted.is_some();
             result.extend(accepted);
             Some(kept)
         });
-        // An exhausted shared allowance interrupts the measurement, so the copies found so far are
-        // not a finished layout.
-        if finished.is_none() && (judged <= required || work.interrupted) {
+        // An exhausted shared allowance interrupts the measurement, and a copy without a finite
+        // transform fails the layout, so the copies found so far are not a finished layout.
+        if finished.is_none() && (judged <= required || work.interrupted || non_finite.get()) {
             return None;
         }
         return Some(result);
@@ -1769,6 +1776,61 @@ mod tests {
         grid.scatter_options.count = 45_000;
         let copies = checked_repeater_transforms(&grid, source, &triangle, FillRule::NonZero).unwrap_or_default();
         assert!(copies.len() >= 22_500 && copies.len() < 45_000, "{} copies", copies.len());
+    }
+
+    #[test]
+    fn a_crowded_scatter_that_runs_out_of_work_keeps_the_copies_it_placed() {
+        let source = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let triangle = BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 100.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        // A separation of 2 pt fits about a thousand copies in the triangle. Once it is full, the
+        // separation rejects the candidates inside it, and the ones outside it use up the work
+        // limit before 45,000 candidates have been tried. The copies placed before that are kept.
+        let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Random, clipped: false, ..RepeaterGrid::for_source(source) };
+        grid.scatter_options.seed = 1;
+        grid.scatter_options.count = 45_000;
+        grid.scatter_options.minimum_separation = 2.0;
+        let copies = checked_repeater_transforms(&grid, source, &triangle, FillRule::NonZero).unwrap_or_default();
+        let centers: Vec<_> = copies.iter().map(|t| Point::new(t.as_coeffs()[4], t.as_coeffs()[5])).collect();
+        assert!(centers.len() >= 100 && centers.len() < 45_000, "{} copies", centers.len());
+        for (i, a) in centers.iter().enumerate() {
+            assert!(centers[i + 1..].iter().all(|b| a.distance(*b) >= 2.0 - 1e-9), "copies closer than 2 pt");
+        }
+    }
+
+    #[test]
+    fn a_scatter_retry_without_a_finite_transform_fails_the_layout() {
+        let source = Rect::new(1e10, 1e10, 1e10 + 1.0, 1e10 + 1.0);
+        let triangle = BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 100.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        // The quarter of the bounds farthest from the corner lies outside the triangle and is
+        // black, so a copy there is turned by the tone in axes stretched by 1e300, which gives it no
+        // finite transform. Copies over the white quarters keep finite transforms.
+        let white = [255u8; 3];
+        let sample = BackdropSample::new(2, 2, Affine::scale(50.0), vec![white, white, white, [0; 3]]);
+        let mut failed = 0;
+        for seed in 0..64 {
+            let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Random, clipped: false, ..RepeaterGrid::for_source(source) };
+            grid.scatter_options.seed = seed;
+            grid.scatter_options.count = 1;
+            grid.backdrop.rotate_by_tone = true;
+            grid.backdrop.tone_aspect = 1e300;
+            grid.backdrop.sample = sample.clone().map(Arc::new);
+            match checked_repeater_transforms(&grid, source, &triangle, FillRule::NonZero) {
+                None => failed += 1,
+                // Without a failed copy, one copy inside the triangle is found within 24 candidates.
+                Some(copies) => assert_eq!(copies.len(), 1, "seed {seed}"),
+            }
+        }
+        assert!(failed > 0, "no seed reached the black quarter");
     }
 
     #[test]
