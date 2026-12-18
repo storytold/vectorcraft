@@ -31,8 +31,8 @@ jobs:
     permissions:
       contents: read
       actions: write
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    # Draft pilot: pin the unmerged shared gate for this trial. Do not merge this ref.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@27e6eb6da99e4a9c20b78c52f1f4d9d860cc924a
     with:
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
@@ -64,6 +64,7 @@ jobs:
       archive-command: cargo xtask ci archive
       shard-archives: true
       after-archive-command: cargo xtask ci after-archive
+      parallel-after-archive: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fredapps/vectorcraft-parallel-after-archive-pilot' }}
       lint-command: cargo xtask ci checks
       # A pull request runs only the test shards whose crates its changes reach: the crates that
       # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
