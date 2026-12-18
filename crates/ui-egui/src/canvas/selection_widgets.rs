@@ -121,9 +121,22 @@ fn doc_rgb(rgb: [u8; 3]) -> DataColor {
     DataColor::new(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
 }
 
+fn radial_index(part: repeat_radial::RadialPart) -> u64 {
+    use repeat_radial::RadialPart;
+    match part {
+        RadialPart::Instances => 0,
+        RadialPart::Radius => 1,
+        RadialPart::Splitter => 2,
+        RadialPart::Center => 3,
+    }
+}
+
 impl Layout {
     fn item(&mut self, widget: Widget, hit: HitShape, cursor: Cursor, priority: u8) {
-        let index = self.items.len() as u64;
+        self.indexed_item(widget, self.items.len() as u64, hit, cursor, priority);
+    }
+
+    fn indexed_item(&mut self, widget: Widget, index: u64, hit: HitShape, cursor: Cursor, priority: u8) {
         self.items.push(Item { widget, index, hit, cursor, priority });
     }
 
@@ -133,8 +146,8 @@ impl Layout {
     }
 
     /// The widgets `show` allows, placed through `view`, with the parts the tool would let take a press. `radial_held`
-    /// identifies the control a radial drag holds. Until release, every available radial control stays a part even
-    /// where it would refuse a new press, and a held center stays available even if its preference is turned off.
+    /// identifies the control a radial drag holds. Until release, every available radial control is declared with
+    /// its stable key even where it would refuse a new press. A held center stays available if its preference is turned off.
     pub(super) fn of(
         cx: &ToolContext,
         view: &CanvasView,
@@ -254,18 +267,20 @@ impl Layout {
                 let bar = (part == repeat_radial::RadialPart::Splitter && across.is_finite()).then_some([c - across, c + across]);
                 mark.handles.push((c, bar));
                 let disc = HitShape::circle(c, repeat_radial::REACH as f32);
-                if radial_held.is_some() {
-                    // Keep a part for every available control, including a held center after its preference is
-                    // turned off, so the held control keeps its place among the parts and receives its release.
-                    self.item(Widget::Radial, disc, tool_cursor(repeat_radial::part_cursor(cx, &h, part)), 1);
+                let (hit, cursor) = if radial_held.is_some() {
+                    // The held control can receive its release under the same key even if it now overlaps a box handle.
+                    (disc, repeat_radial::part_cursor(cx, &h, part))
                 } else if part == repeat_radial::RadialPart::Center {
                     // The center handle takes a press anywhere in its reach except on a bounding-box handle or a shown
                     // center point, as the tool's hit test does.
                     let holes = boxes.iter().chain(centres).copied().collect();
-                    self.item(Widget::Radial, HitShape::excluding(disc, holes), tool_cursor(repeat_radial::part_cursor(cx, &h, part)), 1);
+                    (HitShape::excluding(disc, holes), repeat_radial::part_cursor(cx, &h, part))
                 } else if let Some(cursor) = repeat_radial::cursor(cx, p) {
-                    self.item(Widget::Radial, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
-                }
+                    (HitShape::excluding(disc, boxes.to_vec()), cursor)
+                } else {
+                    continue;
+                };
+                self.indexed_item(Widget::Radial, radial_index(part), hit, tool_cursor(cursor), 1);
             }
             self.radial = Some(mark);
         }

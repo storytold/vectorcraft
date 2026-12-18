@@ -170,8 +170,9 @@ pub struct Prefs {
     /// move with Real-time Drawing off still moves the box.
     pub bounding_box_while_moving_and_drawing: bool,
     /// General › Repeat › Show a Center Handle on Radial Repeats (VectorCraft's own, off by
-    /// default): a selected radial repeat shows a handle at the center of its circle, and dragging
-    /// it moves the center (`object.repeat.options` `center`) as one undo step.
+    /// default). A selected radial repeat whose radius is above 0 shows a handle at the center of
+    /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
+    /// `center`), and the instance count and radius stay the same.
     pub radial_repeat_center_handle: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
