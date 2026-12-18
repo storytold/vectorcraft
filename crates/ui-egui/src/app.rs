@@ -1122,9 +1122,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(CaptionInk::Normal);
     // Menu rows, open menu bar titles and the command palette's active row show production's hover highlight.
     root.values.set(CommandHighlight::Hover);
-    // Check boxes, radio buttons and switches that are on take the strong accent with a white mark, sliders fill their
+    // Check boxes, radio buttons and switches that are on take the accent fill with a white mark, sliders fill their
     // track to the value in the accent, and a dialog's Cancel is a filled button beside its accent answer.
-    root.values.set(ChoiceLook::Strong);
+    root.values.set(ChoiceLook::Fill);
     // Color swatches and the Fill and Stroke wells keep square corners, so a small sample shows its whole color.
     root.values.set(SwatchCorners::Square);
     // Floating panel groups and tool palettes are square palettes with a small shadow.
