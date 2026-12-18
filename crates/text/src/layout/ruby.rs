@@ -76,7 +76,21 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
             *style_bytes.entry(key).or_insert_with(|| char_style_heap_bytes(style))
         })
     };
-    if !ruby_layout_within_budget(&t.ruby, text_len, &by_byte, byte_of, owned_style_bytes, longest, MAX_RUBY_LAYOUT_WORK) {
+    let line_of = |i: usize| cx.out.glyphs.get(i).map(|glyph| glyph.line);
+    let glyph_end_of = |i: usize| cx.out.glyphs.get(i).map(|glyph| glyph.byte.saturating_add(glyph.len.max(1)));
+    let is_marker = |i: usize| cx.out.marker_of(i).is_some();
+    if !ruby_layout_within_budget(
+        &t.ruby,
+        text_len,
+        &by_byte,
+        byte_of,
+        glyph_end_of,
+        line_of,
+        is_marker,
+        owned_style_bytes,
+        longest,
+        MAX_RUBY_LAYOUT_WORK,
+    ) {
         // Keep all persisted annotations unchanged and leave the ordinary base layout visible.
         // Returning no pieces also avoids exposing a partially laid-out subset of the readings.
         return Vec::new();
@@ -133,6 +147,9 @@ fn ruby_layout_within_budget(
     text_len: usize,
     by_byte: &[usize],
     byte_of: impl Fn(usize) -> usize,
+    glyph_end_of: impl Fn(usize) -> Option<usize>,
+    line_of: impl Fn(usize) -> Option<usize>,
+    is_marker: impl Fn(usize) -> bool,
     mut style_name_bytes: impl FnMut(usize) -> usize,
     longest: usize,
     limit: usize,
@@ -165,16 +182,33 @@ fn ruby_layout_within_budget(
         if work > limit {
             return false;
         }
-        // `ruby_piece_for_line` clones the base CharStyle into every reading piece. Charge its
-        // dynamic owned data before those clones are made. The caller caches this estimate by
-        // style address so gradient paint traversal happens once per distinct style. Paint source
-        // vectors are Arc-backed, so their clone is a refcount increment rather than a deep copy.
-        // Charging each candidate glyph is conservative because a line produces at most one piece.
-        for &glyph in by_byte.get(lo..hi).unwrap_or_default() {
-            work = work.saturating_add(style_name_bytes(glyph));
-            if work > limit {
-                return false;
+        // The later grouping uses glyph order and makes at most one piece per nonempty line.
+        // Reproduce its reading split so style data is charged only for lines that receive a piece.
+        let mut hits: Vec<usize> = by_byte.get(lo..hi).unwrap_or_default().to_vec();
+        hits.sort_unstable();
+        let mut by_line = std::collections::BTreeMap::<usize, (usize, usize)>::new();
+        for i in hits {
+            if byte_of(i) >= end || glyph_end_of(i).is_none_or(|glyph_end| glyph_end <= start) || is_marker(i) {
+                continue;
             }
+            let Some(line) = line_of(i) else { continue };
+            let entry = by_line.entry(line).or_insert((0, i));
+            entry.0 += 1;
+        }
+        let reading_len = span.text.trim().chars().count();
+        let total: usize = by_line.values().map(|(count, _)| count).sum();
+        let mut taken = 0;
+        let mut done = 0;
+        for (_, (count, first_glyph)) in by_line {
+            done += count;
+            let upto = if reading_len == 0 { 0 } else { (reading_len * done / total).min(reading_len) };
+            if upto > taken {
+                work = work.saturating_add(style_name_bytes(first_glyph));
+                if work > limit {
+                    return false;
+                }
+            }
+            taken = upto;
         }
     }
     true
@@ -488,12 +522,12 @@ mod resource_budget_tests {
 
         let disjoint = [RubySpan::new(0, 1, "a"), RubySpan::new(2, 3, "b"), RubySpan::new(4, 5, "c")];
         let no_style_name = |_| 0;
-        assert!(ruby_layout_within_budget(&disjoint, 6, &by_byte, byte_of, no_style_name, 1, 9));
+        assert!(ruby_layout_within_budget(&disjoint, 6, &by_byte, byte_of, |i| Some(i + 1), |_| Some(0), |_| false, no_style_name, 1, 9));
 
         let overlapping = [RubySpan::new(0, 3, "a"), RubySpan::new(0, 3, "b")];
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
         let no_style_name = |_| 0;
-        assert!(!ruby_layout_within_budget(&overlapping, 6, &by_byte, byte_of, no_style_name, 1, 9));
+        assert!(!ruby_layout_within_budget(&overlapping, 6, &by_byte, byte_of, |i| Some(i + 1), |_| Some(0), |_| false, no_style_name, 1, 9));
         assert_eq!(overlapping.len(), 2, "the budget check does not rewrite stored annotations");
     }
 
@@ -504,8 +538,20 @@ mod resource_budget_tests {
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
         let span = [RubySpan::new(0, 3, "reading")];
 
-        assert!(ruby_layout_within_budget(&span, 3, &by_byte, byte_of, |_| 2, 1, 17));
+        assert!(ruby_layout_within_budget(&span, 3, &by_byte, byte_of, |i| Some(i + 1), |_| Some(0), |_| false, |_| 2, 1, 13));
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
-        assert!(!ruby_layout_within_budget(&span, 3, &by_byte, byte_of, |_| 3, 1, 17));
+        assert!(!ruby_layout_within_budget(&span, 3, &by_byte, byte_of, |i| Some(i + 1), |_| Some(0), |_| false, |_| 3, 1, 13));
+    }
+
+    #[test]
+    fn ruby_work_budget_charges_one_owned_style_copy_per_line_piece() {
+        let glyph_bytes = [0, 1];
+        let by_byte = [0, 1];
+        let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
+        let span = [RubySpan::new(0, 2, "rr")];
+        let no_marker = |_| false;
+        assert!(ruby_layout_within_budget(&span, 2, &by_byte, byte_of, |i| Some(i + 1), |_| Some(0), no_marker, |_| 4, 1, 9));
+        let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
+        assert!(!ruby_layout_within_budget(&span, 2, &by_byte, byte_of, |i| Some(i + 1), |i| Some(i), no_marker, |_| 4, 1, 9));
     }
 }
