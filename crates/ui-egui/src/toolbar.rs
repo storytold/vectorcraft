@@ -611,6 +611,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         // Not an error to report: a tool the command refuses stays unselected.
         app.run("tool.select", json!({ "tool": tool })).ok();
     }
+    // A refusal, such as the one while the Home screen covers the document, is shown in the status bar.
     if let Some(tool) = &out.double_clicked {
         double_click_options(app, tool);
     }
@@ -649,6 +650,15 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     rect.height()
 }
 
+/// The reason a tool's options give while the Home screen covers the document ([`not_under_home`]).
+pub(crate) const UNDER_HOME: &str = "the Home screen covers the document";
+
+/// An error when the Home screen covers the document and holds command `id` back ([`crate::menus::hidden_by_home`]),
+/// so the tool's options refuse before acting on the document.
+fn not_under_home(app: &VectorcraftApp, id: &str) -> Result<(), String> {
+    if crate::menus::hidden_by_home(app, id) { Err(UNDER_HOME.into()) } else { Ok(()) }
+}
+
 /// Open a tool's options (`tool.options`, a double-click on its button): the Gradient tool's are
 /// the Gradient panel, the Eyedropper's the Eyedropper Options dialog, a Liquify tool's its Tool
 /// Options dialog, the Blend tool's Blend
@@ -666,13 +676,19 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
     match tool {
         "dimension" => crate::dialogs::dimension::open(app),
-        "hand" => app.run("view.fitArtboard", json!({})),
-        "zoom" => app.run("view.actualSize", json!({})),
-        // As a double click on the canvas with the Rotate View tool does.
-        "rotateView" => app.run("view.rotateReset", json!({})),
+        "hand" | "zoom" | "rotateView" => {
+            let id = match tool {
+                "hand" => "view.fitArtboard",
+                "zoom" => "view.actualSize",
+                _ => "view.rotateReset",
+            };
+            not_under_home(app, id)?;
+            app.run(id, json!({}))
+        }
         "rotate" | "scale" | "reflect" | "shear" | "selection" | "directSelection" | "groupSelection" => {
             let dialog = if vectorcraft_tools::catalog::is_selection_tool(tool) { "move" } else { tool };
             let id = format!("object.{dialog}");
+            not_under_home(app, &id)?;
             if let Some(c) = vectorcraft_engine::find_command(&id) {
                 (c.enabled)(&app.session)?;
             }
@@ -688,6 +704,9 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
             Ok(json!({ "dialog": crate::dialogs::eyedropper::KIND }))
         }
         "blend" => {
+            if crate::menus::home_covers_document(app) && !app.session.selected_blend_ids().is_empty() {
+                return Err(UNDER_HOME.into());
+            }
             crate::dialogs::blend_options::open(app)?;
             Ok(json!({ "dialog": crate::dialogs::blend_options::KIND }))
         }
@@ -712,9 +731,17 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         vectorcraft_tools::three_point_arc::ID => Ok(crate::dialogs::three_point_arc_options::open(app)),
         // The Flare tool: its options, which draw the next flare (OK draws none); with flares
         // selected, the first one's settings, and OK draws the selected flares again.
-        "flare" => Ok(crate::dialogs::flare_options::open(app, None)),
+        "flare" => {
+            if crate::menus::home_covers_document(app) && crate::dialogs::flare_options::selected_flares(app).is_some() {
+                not_under_home(app, "shape.editFlare")?;
+            }
+            Ok(crate::dialogs::flare_options::open(app, None))
+        }
         // A double click on the Print Tiling tool puts the pages back where the placement puts them.
-        "printTiling" => app.run("print.tiling.set", json!({ "reset": true })),
+        "printTiling" => {
+            not_under_home(app, "print.tiling.set")?;
+            app.run("print.tiling.set", json!({ "reset": true }))
+        }
         // The Liquify tools: their Tool Options (the Global Brush Dimensions and the tool's own).
         _ if vectorcraft_tools::settings::LIQUIFY.contains(&tool) => crate::dialogs::liquify::open(app, tool),
         // The freehand tools: their Tool Options (Fidelity, fill, the tolerances, the brush size).
@@ -724,13 +751,22 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         // The Live Paint Bucket: its options (what a click paints, the highlight).
         "livePaintBucket" => crate::dialogs::live_paint_bucket::open(app),
         // The Symbolism tools: the brush they share.
-        _ if vectorcraft_tools::settings::SYMBOLISM.contains(&tool) => Ok(crate::dialogs::symbolism_options::open(app, tool)),
+        _ if vectorcraft_tools::settings::SYMBOLISM.contains(&tool) => {
+            if crate::menus::home_covers_document(app) && !crate::dialogs::symbolism_options::selected_sets(app).is_empty() {
+                not_under_home(app, "symbol.setDensity")?;
+            }
+            Ok(crate::dialogs::symbolism_options::open(app, tool))
+        }
         // The graph tools: Graph Type for the selected graph.
-        _ if vectorcraft_tools::extra::is_graph_tool(tool) => crate::menus::graph_dialog(app, "graph.setType"),
+        _ if vectorcraft_tools::extra::is_graph_tool(tool) => {
+            not_under_home(app, "graph.setType")?;
+            crate::menus::graph_dialog(app, "graph.setType")
+        }
         // The Type on a Path tools: Type on a Path Options for the selected type on a path, as
         // Type › Type on a Path › Type on a Path Options… opens it.
         "typeOnPath" | "verticalTypeOnPath" => {
             let id = "type.pathOptions";
+            not_under_home(app, id)?;
             if let Some(c) = vectorcraft_engine::find_command(id) {
                 (c.enabled)(&app.session)?;
             }
