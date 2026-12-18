@@ -607,12 +607,28 @@ fn outline_texts(d: &Document, roots: &[NodeId]) -> Result<Vec<NodeId>> {
     if texts.is_empty() {
         return Err(EngineError::Other("Create Outlines: select text objects".into()));
     }
+    for id in &texts {
+        if let Some(NodeKind::Text(text)) = d.node(*id).map(|node| &node.kind) {
+            require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text))?;
+        }
+    }
     if texts.iter().any(|id| {
         d.node(*id).is_some_and(|n| n.extras().perspective.is_some() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some()))
     }) {
         return Err(bad("type.createOutlines", "detach text with stored frame paint from perspective before creating outlines"));
     }
     Ok(texts)
+}
+
+const RUBY_LAYOUT_OMITTED: &str = "Create Outlines: Ruby readings were omitted by bounded layout; text was left editable";
+
+fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result<()> {
+    if layout.ruby_omitted { Err(EngineError::Other(RUBY_LAYOUT_OMITTED.into())) } else { Ok(()) }
+}
+
+/// Expand propagates this one refusal while leaving its prior handling of other outline errors intact.
+pub(super) fn is_ruby_layout_omission_refusal(error: &EngineError) -> bool {
+    matches!(error, EngineError::Other(message) if message == RUBY_LAYOUT_OMITTED)
 }
 
 /// Text objects among `ids` and their descendants.
@@ -1709,6 +1725,16 @@ mod headline_tests {
 #[cfg(test)]
 mod ruby_tests {
     use super::*;
+
+    #[test]
+    fn omitted_ruby_layout_refuses_outline_conversion_with_a_specific_signal() {
+        let mut layout = vectorcraft_text::TextLayout::default();
+        assert!(require_complete_ruby_layout(&layout).is_ok(), "complete ordinary output remains convertible");
+        layout.ruby_omitted = true;
+        let error = require_complete_ruby_layout(&layout).unwrap_err();
+        assert!(is_ruby_layout_omission_refusal(&error));
+        assert!(!is_ruby_layout_omission_refusal(&EngineError::Other("another outline refusal".into())));
+    }
 
     fn session_with_text() -> (Session, u64) {
         let mut s = Session::new();
