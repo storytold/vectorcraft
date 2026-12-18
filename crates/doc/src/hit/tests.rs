@@ -1648,6 +1648,55 @@ fn a_marquee_meets_blends_and_envelopes_by_their_box() {
     }
 }
 
+/// Path Only and Outline select evaluated blend/envelope art, not their broad bounds.
+#[test]
+fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let square = |id, x: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), Appearance::default_art()));
+    let blend = d.alloc_id();
+    let keys = vec![square(d.alloc_id(), 0.0), square(d.alloc_id(), 100.0)];
+    let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+
+    let between_steps = Point::new(25.0, 30.0);
+    let on_step_fill = Point::new(60.0, 30.0);
+    let on_step_outline = Point::new(60.0, 20.5);
+    assert_eq!(hit_test(&d, between_steps, HitOptions::default()).map(|h| h.leaf), Some(blend), "default retains bounding-box selection");
+    for options in [HitOptions { path_only: true, ..Default::default() }, HitOptions { outline: true, ..Default::default() }] {
+        assert_eq!(hit_test(&d, between_steps, options), None, "no evaluated step at this point");
+    }
+    assert_eq!(hit_test(&d, on_step_fill, HitOptions { path_only: true, ..Default::default() }).map(|h| h.leaf), Some(blend));
+    assert_eq!(hit_test(&d, on_step_outline, HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(blend));
+
+    let envelope = d.alloc_id();
+    let outline_art = Arc::new(Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(150.0, 20.0, 250.0, 40.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+    ));
+    d.insert(
+        Some(l),
+        0,
+        Node::new(
+            envelope,
+            NodeKind::Envelope {
+                content: vec![outline_art],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".to_string(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 100.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            },
+        ),
+    )
+    .unwrap();
+    let envelope_interior = Point::new(200.0, 30.0);
+    assert_eq!(hit_test(&d, envelope_interior, HitOptions::default()).map(|h| h.leaf), Some(envelope));
+    assert_eq!(hit_test(&d, envelope_interior, HitOptions { path_only: true, ..Default::default() }), None);
+    assert_eq!(hit_test(&d, Point::new(150.5, 30.0), HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(envelope));
+}
+
 /// A click just outside a blend's bounds, in the reach of its keys' strokes, tests only the steps
 /// whose own reach holds the point, not every step of the evaluated blend.
 #[test]
