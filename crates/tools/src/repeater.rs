@@ -14,7 +14,7 @@ use std::{cell::RefCell, sync::Arc};
 
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::{MAX_REPEATER_SHIFT, RepeaterGrid};
+use vectorcraft_doc::repeater::{MAX_REPEATER_SHIFT, RepeaterGeometry, RepeaterGrid};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, Selection};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -68,7 +68,7 @@ impl RepeaterHandles {
         let n = doc.node(*id)?;
         let NodeKind::Repeat(spec) = &n.kind else { return None };
         let RepeatKind::Repeater(grid) = &spec.kind else { return None };
-        if !grid.valid() || grid.fixed_tile_count || !doc.is_editable(*id) {
+        if grid.geometry != RepeaterGeometry::Grid || !grid.valid() || grid.fixed_tile_count || !doc.is_editable(*id) {
             return None;
         }
         let frame = spec.repeater_frame()?;
@@ -99,7 +99,8 @@ impl RepeaterHandles {
         [(RepeaterPart::Spacing, self.spacing_at), (RepeaterPart::ShiftX, self.shift_x_at), (RepeaterPart::ShiftY, self.shift_y_at)]
     }
 
-    /// The control under `p` (the nearest within reach), unless a bounding-box handle is there.
+    /// The control under `p` (the nearest within reach), unless a bounding-box handle or a shown
+    /// center point is there.
     fn hit(cx: &ToolContext, p: Point) -> Option<(Self, RepeaterPart)> {
         if !cx.show_bbox || !finite(p) {
             return None;
@@ -108,7 +109,8 @@ impl RepeaterHandles {
         let reach = cx.tol(REACH);
         let (part, _) =
             h.parts().into_iter().map(|(part, q)| (part, q.distance(p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))?;
-        (!crate::select::bbox_handle_at(cx, p)).then_some((h, part))
+        // A shown center point (Attributes › Show Center) keeps its press: it moves the Repeater.
+        (!crate::select::bbox_handle_at(cx, p) && crate::select::hit_center(cx, p, cx.point_tol()).is_none()).then_some((h, part))
     }
 
     /// The options that dragging `part` by `d` (document points) from the press gives.
@@ -123,10 +125,12 @@ impl RepeaterHandles {
             // The handle sits halfway across the gap: the spacing that keeps it under the pointer.
             RepeaterPart::Spacing => {
                 let spacing = |space: f64, extent: f64, delta: f64| {
-                    if delta == 0.0 {
+                    // An axis the drag does not move keeps its spacing unrounded.
+                    let adjustment = round(2.0 * delta);
+                    if adjustment == 0.0 {
                         return space;
                     }
-                    let rounded = round(space + 2.0 * delta);
+                    let rounded = round(space + adjustment);
                     let value = if extent + rounded < MIN_STEP { rounded.max((MIN_STEP - extent).next_up()) } else { rounded };
                     let step = extent + value;
                     if value.is_finite() && step.is_finite() && step >= MIN_STEP { value } else { space }
@@ -518,6 +522,20 @@ mod tests {
     }
 
     #[test]
+    fn a_spacing_drag_keeps_the_spacing_of_the_axis_it_does_not_move() {
+        let (mut d, s, id) = with_repeater();
+        if let Some(NodeKind::Repeat(spec)) = d.node_mut(id).map(|n| &mut n.kind)
+            && let RepeatKind::Repeater(g) = &mut spec.kind
+        {
+            (g.space_x, g.space_y) = (10.5678, 10.5678);
+        }
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        let options = h.options(RepeaterPart::Spacing, Vec2::new(5.0, 0.0));
+        assert_eq!(options["spaceY"], json!(10.5678));
+        assert_eq!(options["spaceX"], json!(20.57));
+    }
+
+    #[test]
     fn shift_drags_stop_at_both_limits_with_valid_options() {
         let (d, s, _) = with_repeater();
         let h = RepeaterHandles::of(&d, &s).unwrap();
@@ -584,6 +602,22 @@ mod tests {
         let at = RepeaterHandles::of(&d, &s).unwrap().shift_x_at;
         assert!(crate::select::bbox_handle_at(&c, at), "the shift control meets a bounding-box handle");
         assert!(RepeaterDrag::hit(&c, at, Mods::default()).is_none());
+    }
+
+    #[test]
+    fn a_shown_center_keeps_its_press() {
+        let (mut d, s, id) = with_repeater();
+        let n = d.node_mut(id).unwrap();
+        n.edit_attrs(|a| a.show_center = Some(true));
+        let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeat") };
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y) = (1.0, 1.0, 0.5, 0.5);
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let [(_, center)] = crate::select::shown_centers(&c)[..] else { panic!("one shown center") };
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        assert!(h.spacing_at.distance(center) <= c.tol(REACH), "the spacing control lies within reach of the center");
+        assert!(RepeaterDrag::hit(&c, center, Mods::default()).is_none(), "a press on the shown center moves the Repeater");
     }
 
     #[test]

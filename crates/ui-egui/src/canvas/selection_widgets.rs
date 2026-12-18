@@ -140,7 +140,7 @@ impl Layout {
         let box_reach = (select::bbox_handle_reach(cx) * std::f64::consts::SQRT_2) as f32;
         let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), box_reach)).collect();
         let centre_reach = (cx.point_tol() * cx.zoom) as f32;
-        let centres = select::shown_centers(cx).into_iter().map(|(_, p)| (at(p), centre_reach));
+        let centres: Vec<(Pos2, f32)> = select::shown_centers(cx).into_iter().map(|(_, p)| (at(p), centre_reach)).collect();
         let move_cursor = tool_cursor(vectorcraft_tools::Cursor::Move);
 
         if show.nine
@@ -164,7 +164,7 @@ impl Layout {
             l.item(Widget::Shaper, HitShape::circle(c, shaperwidget::RADIUS_PX + 1.0), arrow, 0);
         }
         if show.selecting && cx.show_bbox {
-            l.repeat_widgets(cx, view, &boxes, repeater_drag);
+            l.repeat_widgets(cx, view, &boxes, &centres, repeater_drag);
             if show.trace && !cx.outline {
                 l.trace_divider(cx, view, boxes.iter().copied().chain(centres).collect());
             }
@@ -172,7 +172,14 @@ impl Layout {
         l
     }
 
-    fn repeat_widgets(&mut self, cx: &ToolContext, view: &CanvasView, boxes: &[(Pos2, f32)], repeater_drag: Option<&repeater::RepeaterDrag>) {
+    fn repeat_widgets(
+        &mut self,
+        cx: &ToolContext,
+        view: &CanvasView,
+        boxes: &[(Pos2, f32)],
+        centres: &[(Pos2, f32)],
+        repeater_drag: Option<&repeater::RepeaterDrag>,
+    ) {
         let at = |p: Point| view.to_screen(p);
         if let Some(axis) = mirror::MirrorAxis::of(cx.doc, cx.selection, cx.zoom) {
             let (ends, centre) = (axis.ends.map(at), at(axis.center));
@@ -207,6 +214,8 @@ impl Layout {
             }
         }
         if let Some(h) = repeater::RepeaterHandles::with_drag(cx.doc, cx.selection, repeater_drag) {
+            // A shown center point keeps its press as the tool's hit test does.
+            let taken: Vec<(Pos2, f32)> = boxes.iter().chain(centres).copied().collect();
             for (_, p) in h.parts() {
                 let c = at(p);
                 if !c.is_finite() {
@@ -216,7 +225,7 @@ impl Layout {
                 {
                     let cursor = vectorcraft_tools::Cursor::Move;
                     let disc = HitShape::circle(c, repeater::REACH as f32);
-                    self.item(Widget::Repeater, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
+                    self.item(Widget::Repeater, HitShape::excluding(disc, taken.clone()), tool_cursor(cursor), 1);
                 }
             }
         }

@@ -551,4 +551,97 @@ mod tests {
         }
         assert_eq!(app.session.prefs.screen_export_presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pack", "Pack 2"]);
     }
+
+    /// Open Recent lists a file once when it is opened again by another spelling of its path; other
+    /// files stay listed, what each entry resolved to is kept with the UI state, and a file that no
+    /// longer exists matches only its own spelling.
+    #[test]
+    fn open_recent_lists_one_file_once_under_another_spelling() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, b) = (file("a.svg"), file("b.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        app.ui.recent_files = vec![file("c.svg")];
+        note_recent(&mut app, &a);
+        note_recent(&mut app, &b);
+        assert_eq!(app.ui.recent_files, [b.clone(), a.clone(), file("c.svg")]);
+        app.ui.recent_files.pop();
+
+        let dotted = file("./a.svg");
+        note_recent(&mut app, &dotted);
+        assert_eq!(app.ui.recent_files, [dotted.clone(), b.clone()]);
+        let up = file("sub/../a.svg");
+        note_recent(&mut app, &up);
+        assert_eq!(app.ui.recent_files, [up.clone(), b.clone()]);
+        // Neither spelling is the resolved path: the entry matches by what it resolved to when noted.
+        let over = file("other/../a.svg");
+        note_recent(&mut app, &over);
+        assert_eq!(app.ui.recent_files, [over.clone(), b.clone()]);
+        // What the entries resolved to is saved with the UI state, so the next session matches too.
+        app.ui = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+        note_recent(&mut app, &up);
+        assert_eq!(app.ui.recent_files, [up.clone(), b.clone()]);
+
+        let gone = file("gone.svg");
+        note_recent(&mut app, &gone);
+        note_recent(&mut app, &file("sub/../gone.svg"));
+        assert_eq!(app.ui.recent_files.len(), 4, "a missing file is not resolved: {:?}", app.ui.recent_files);
+        note_recent(&mut app, &gone);
+        assert_eq!(app.ui.recent_files[1..], [file("sub/../gone.svg"), up, b]);
+        assert_eq!(app.ui.recent_keys.len(), 2, "a missing file has no resolved path: {:?}", app.ui.recent_keys);
+        app.run("file.clearRecent", json!({})).unwrap();
+        assert!(app.ui.recent_keys.is_empty());
+    }
+
+    /// The entry that falls off the end of Open Recent takes its resolved path with it.
+    #[test]
+    fn open_recent_drops_the_resolved_path_when_an_entry_is_evicted() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |i| {
+            let path = dir.path().join(format!("{i}.svg")).to_string_lossy().into_owned();
+            std::fs::write(&path, "<svg/>").unwrap();
+            path
+        };
+        let oldest = file(0);
+        note_recent(&mut app, &oldest);
+        for i in 1..MAX_RECENT_FILES {
+            note_recent(&mut app, &file(i));
+        }
+        assert!(app.ui.recent_keys.contains_key(&oldest));
+
+        let newest = file(MAX_RECENT_FILES);
+        note_recent(&mut app, &newest);
+        assert_eq!(app.ui.recent_files.len(), MAX_RECENT_FILES);
+        assert!(!app.ui.recent_files.contains(&oldest));
+        assert!(!app.ui.recent_keys.contains_key(&oldest));
+        assert!(app.ui.recent_keys.contains_key(&newest));
+    }
+
+    /// A link in Open Recent that now leads to another file stays listed when the file it led to
+    /// before is opened.
+    #[cfg(unix)]
+    #[test]
+    fn open_recent_keeps_a_link_that_leads_elsewhere_now() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, b, link) = (file("a.svg"), file("b.svg"), file("link.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        note_recent(&mut app, &link);
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files, std::slice::from_ref(&a), "the link led to the same file");
+
+        note_recent(&mut app, &link);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files, [a, link]);
+    }
 }

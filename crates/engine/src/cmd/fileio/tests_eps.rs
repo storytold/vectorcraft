@@ -446,7 +446,7 @@ fn thumbnail_png(bytes: &[u8]) -> image::RgbaImage {
 }
 
 /// The TIFF preview of an EPS file, decoded.
-fn preview_tiff(bytes: &[u8]) -> image::RgbaImage {
+pub(super) fn preview_tiff(bytes: &[u8]) -> image::RgbaImage {
     let tiff = vectorcraft_eps::sections(bytes).unwrap().1.expect("a preview");
     craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, tiff)
         .map(|__cimg| {

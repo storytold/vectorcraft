@@ -142,6 +142,11 @@ pub struct Prefs {
     pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
+    /// General › Show CMYK and Gray Percents as Whole Numbers (off by default; #12438). On, the CMYK and Gray percent
+    /// fields show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK (such as a
+    /// spectrum pick or a hex value) stores whole percents. Off, they show and take up to two decimals. Colors already
+    /// in the document keep their values.
+    pub whole_ink_percents: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
@@ -177,6 +182,10 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
+    /// dialog modifies its variable-width stroke (off by default); off, the selection from before
+    /// stays.
+    pub select_width_edited_paths: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -730,6 +739,7 @@ impl Default for Prefs {
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
+            whole_ink_percents: false,
             trackpad_rotate_view: true,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
@@ -743,6 +753,7 @@ impl Default for Prefs {
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            select_width_edited_paths: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,

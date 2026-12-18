@@ -252,7 +252,23 @@ effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setPara
 `effect.apply`. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and opens a
 question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add New):
 `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
-confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it.
+confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. With several objects selected, the list is
+the backmost object's, or the first selected object's when `aligned` is true or `item` is omitted and a row is active,
+and, without `index`, the applied effect's dialog edits the effect found and its match in each other object, as
+`effect.setParams` with `aligned: true` does, and not another effect at the same place in their lists. For a row named
+by `item` without `aligned: true` it adds `itemFallback: true`, so an object with no equal row uses its row at the
+same index; the object is edited only when that row has the effect's match, and is left out otherwise. Warp Options
+without `index`, unless `aligned` is true or `item` is omitted and a row is active,
+keeps the index of the Warp found
+instead and names only the objects that have a Warp there, of whatever style: Warps of different styles are edited
+together, and an object with another effect there is left out. A dialog opened with `index`, Warp Options and the 3D
+dialogs included, adds neither the match nor that filter: it sends that index with the `item` and `aligned` its
+caller gave. When `item` is omitted and a row is active, it edits the effect in that row instead, and its match in
+each other object's equal row, else in its row at the same index (`aligned: true` and `itemFallback: true`), whatever
+`aligned` its caller gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it reads no
+`aligned` and keeps no row, and its OK runs `svgFilter.apply` on the selection with the filter's name. Opened with
+`index`, it also sends that index and the `item` its caller gave; with no `item`, `svgFilter.apply` reads the active
+row at OK. Opened without `index`, it sends the name alone, so a given `item` is not used.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders
 for `scaleH`, `scaleV` (%) and `moveH`, `moveV` (pt), an angle dial for `rotate`, then `copies`, `reflectX`,
 `reflectY`, `reference` (0–8, the 9-point grid) and `random` (each object varies its own way, the same on every redraw).
