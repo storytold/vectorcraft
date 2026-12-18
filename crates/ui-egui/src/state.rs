@@ -962,6 +962,10 @@ pub struct UiState {
     /// with no path in [`Self::recent_keys`] is looked up at most once a session.
     #[serde(skip)]
     pub(crate) recent_looked_up: HashSet<String>,
+    /// Entries of [`Self::recent_files`] with a background lookup that has not ended: how many were
+    /// started under automation roots, and how many without.
+    #[serde(skip)]
+    pub(crate) recent_pending: HashMap<String, [usize; 2]>,
     /// The folder each kind of file pick chose last, by the pick's purpose: the next pick of that
     /// kind starts there (the desktop host's file service).
     #[serde(default)]
@@ -1786,6 +1790,7 @@ impl Default for UiState {
             recent_files: vec![],
             recent_keys: HashMap::new(),
             recent_looked_up: HashSet::new(),
+            recent_pending: HashMap::new(),
             last_folders: HashMap::new(),
             recent_fonts: vec![],
             recent_commands: vec![],

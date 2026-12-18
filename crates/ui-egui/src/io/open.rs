@@ -922,39 +922,25 @@ pub const MAX_RECENT_FILES: usize = 30;
 /// Put `path` at the top of File → Open Recent Files, removing every entry that spells the same path
 /// another way: an equal path, the path `path` resolves to on disk, or an entry that resolved to that
 /// path when it was noted ([`UiState::recent_keys`](crate::state::UiState::recent_keys)) and still
-/// does. Hard links are separate paths and stay listed. Only `path` and those entries are resolved,
-/// and so are entries with no resolved path (saved before resolved paths were kept, or missing when
+/// does. Hard links are separate paths and stay listed. Only `path` and those entries are resolved
+/// here. Entries with no resolved path (saved before resolved paths were kept, or missing when
 /// noted) whose file name matches the file name of `path` or of its resolved path, ignoring letter
-/// case (on Windows by its file-name rules); each such entry is looked up at most once a session.
-/// Each is resolved only when it may be read, and a resolved path that is not UTF-8 is not kept.
+/// case (on Windows by its file-name rules), are looked up on a background job; each one found or
+/// found missing is not looked up again that session, and one is not looked up again while a lookup
+/// of it runs, unless that lookup runs under automation roots and this one does not. When the
+/// lookup ends, such an entry that resolves to the same path as an entry above it is removed; while
+/// it runs, the entries it may remove keep entries past [`MAX_RECENT_FILES`] listed. Each is
+/// resolved only when it may be read, and a resolved path that is not UTF-8 is not kept.
 pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
     let readable = |p: &str| vectorcraft_engine::file_access::check_read(p).is_ok();
     let resolve = |p: &str| readable(p).then(|| std::fs::canonicalize(p).ok()).flatten();
     let path_readable = readable(path);
     let canonical = path_readable.then(|| std::fs::canonicalize(path).ok()).flatten();
     let resolved = canonical.as_deref().and_then(Path::to_str);
+    let unconfined = vectorcraft_engine::file_access::current().is_none();
     let ui = &mut app.ui;
-    let (files, keys, looked_up) = (&mut ui.recent_files, &mut ui.recent_keys, &mut ui.recent_looked_up);
-    // Entries resolved just now, which need no second lookup to confirm their resolved path.
-    let mut fresh = std::collections::HashSet::new();
-    if let Some(c) = canonical.as_deref() {
-        let names: Vec<&std::ffi::OsStr> = [Path::new(path).file_name(), c.file_name()].into_iter().flatten().collect();
-        let same_name = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
-            vectorcraft_engine::cmd::findfiles::same_path(Path::new(a), Path::new(b))
-                || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-        };
-        for p in files.iter() {
-            let named = Path::new(p).file_name().is_some_and(|f| names.iter().any(|n| same_name(n, f)));
-            if !keys.contains_key(p) && !looked_up.contains(p) && named && readable(p) {
-                looked_up.insert(p.clone());
-                if let Some(r) = std::fs::canonicalize(p).ok().as_deref().and_then(Path::to_str) {
-                    keys.insert(p.clone(), r.to_string());
-                    fresh.insert(p.clone());
-                }
-            }
-        }
-    }
-    let still = |p: &str, c: &Path| fresh.contains(p) || resolve(p).is_some_and(|now| now == c);
+    let (files, keys, looked_up, pending) = (&mut ui.recent_files, &mut ui.recent_keys, &mut ui.recent_looked_up, &mut ui.recent_pending);
+    let still = |p: &str, c: &Path| resolve(p).is_some_and(|now| now == c);
     let resolves_here = |p: &String| {
         canonical
             .as_deref()
@@ -962,7 +948,6 @@ pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
     };
     files.retain(|p| Path::new(p) != Path::new(path) && !resolves_here(p));
     files.insert(0, path.to_string());
-    files.truncate(MAX_RECENT_FILES);
     match resolved {
         Some(resolved) => keys.insert(path.to_string(), resolved.to_string()),
         None => keys.remove(path),
@@ -970,8 +955,133 @@ pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
     if path_readable {
         looked_up.insert(path.to_string());
     }
-    keys.retain(|p, _| files.contains(p));
-    looked_up.retain(|p| files.contains(p));
+    let unresolved: Vec<String> = match canonical.as_deref() {
+        Some(c) => {
+            let names: Vec<&std::ffi::OsStr> = [Path::new(path).file_name(), c.file_name()].into_iter().flatten().collect();
+            let same_name = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+                vectorcraft_engine::cmd::findfiles::same_path(Path::new(a), Path::new(b))
+                    || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            };
+            let named = |p: &String| Path::new(p).file_name().is_some_and(|f| names.iter().any(|n| same_name(n, f)));
+            // A lookup still running covers this one, unless it ran under automation roots and this
+            // one does not.
+            let covered = |p: &String| pending.get(p).is_some_and(|n| n[1] > 0 || !unconfined);
+            files.iter().skip(1).filter(|p| !keys.contains_key(*p) && !looked_up.contains(*p) && !covered(p) && named(p)).cloned().collect()
+        }
+        None => vec![],
+    };
+    look_up_recent(app, unresolved, unconfined);
+    trim_recent(&mut app.ui);
+}
+
+/// Looks up the Open Recent entries `unresolved` on a background job ([`note_recent`]); `unconfined`
+/// tells whether automation roots are in force.
+fn look_up_recent(app: &mut VectorcraftApp, unresolved: Vec<String>, unconfined: bool) {
+    if unresolved.is_empty() {
+        return;
+    }
+    for p in &unresolved {
+        app.ui.recent_pending.entry(p.clone()).or_default()[usize::from(unconfined)] += 1;
+    }
+    let keyed = app.ui.recent_keys.clone();
+    let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
+    let lost = unresolved.clone();
+    let lost: crate::background::Lost = Box::new(move |app| {
+        lost.iter().for_each(|p| release_recent(&mut app.ui, p, unconfined));
+        trim_recent(&mut app.ui);
+    });
+    crate::background::look_up(app, "vectorcraft-recent", lost, move || {
+        let resolve = |p: &str| {
+            // In the form `note_recent` keeps in `recent_keys`, which these are compared with.
+            vectorcraft_engine::file_access::check_read(p)
+                .is_ok()
+                .then(|| std::fs::canonicalize(p).ok().as_deref().and_then(Path::to_str).map(str::to_string))
+        };
+        let found: Vec<(String, Option<Option<String>>)> = unresolved
+            .into_iter()
+            .map(|p| {
+                let r = resolve(&p);
+                (p, r)
+            })
+            .collect();
+        let shared = |k: &String| found.iter().any(|(_, r)| r.as_ref().and_then(Option::as_ref) == Some(k));
+        let confirmed = keyed.iter().filter(|(q, k)| shared(k) && resolve(q).flatten().as_ref() == Some(*k)).map(|(q, _)| q.clone()).collect();
+        let lookups = RecentLookups { found, keyed, confirmed, unconfined, scope };
+        Box::new(move |app: &mut VectorcraftApp| apply_recent_lookups(app, lookups))
+    });
+}
+
+/// Drops the oldest Open Recent entries past [`MAX_RECENT_FILES`], keeping one more for each listed
+/// entry a lookup may still remove, and the resolved paths and lookups of the entries dropped.
+fn trim_recent(ui: &mut crate::state::UiState) {
+    let waiting = ui.recent_files.iter().filter(|p| ui.recent_pending.contains_key(*p)).count();
+    ui.recent_files.truncate(MAX_RECENT_FILES + waiting);
+    let files = &ui.recent_files;
+    ui.recent_keys.retain(|p, _| files.contains(p));
+    ui.recent_looked_up.retain(|p| files.contains(p));
+}
+
+/// Ends one background lookup of the Open Recent entry `p`, started without automation roots when
+/// `unconfined`.
+fn release_recent(ui: &mut crate::state::UiState, p: &str, unconfined: bool) {
+    if let Some(n) = ui.recent_pending.get_mut(p) {
+        let slot = &mut n[usize::from(unconfined)];
+        *slot = slot.saturating_sub(1);
+        if *n == [0, 0] {
+            ui.recent_pending.remove(p);
+        }
+    }
+}
+
+/// What a background lookup of Open Recent entries found ([`note_recent`]).
+struct RecentLookups {
+    /// Each entry looked up, with `None` when it may not be read, else the path it resolves to
+    /// (`None` when it is missing or not UTF-8).
+    found: Vec<(String, Option<Option<String>>)>,
+    /// The resolved paths of the listed entries when the lookup started.
+    keyed: std::collections::HashMap<String, String>,
+    /// The entries of `keyed` that share a path with a found entry and still resolve to it.
+    confirmed: std::collections::HashSet<String>,
+    /// The lookup was started without automation roots.
+    unconfined: bool,
+    /// The automation roots in force when the lookup started.
+    scope: vectorcraft_engine::file_access::ScopeHandle,
+}
+
+/// Applies the lookups [`note_recent`] started, to the list as it is now: an entry still listed with
+/// no resolved path is removed when an entry above it is that path, or resolved to it and the lookup
+/// found that it still does; otherwise its resolved path is kept. An entry above it that resolved to
+/// that path after the lookup started has a new lookup, under the same automation roots, check it
+/// when no other lookup of it runs; an entry that may not be read is left for a later
+/// [`note_recent`] that may read it.
+fn apply_recent_lookups(app: &mut VectorcraftApp, lookups: RecentLookups) {
+    let RecentLookups { found, keyed, confirmed, unconfined, scope } = lookups;
+    let ui = &mut app.ui;
+    let mut again = vec![];
+    for (p, r) in found {
+        release_recent(ui, &p, unconfined);
+        let Some(at) = ui.recent_files.iter().position(|f| *f == p) else { continue };
+        if ui.recent_keys.contains_key(&p) {
+            continue;
+        }
+        let Some(r) = r else { continue };
+        let Some(r) = r else {
+            ui.recent_looked_up.insert(p);
+            continue;
+        };
+        let above = &ui.recent_files[..at];
+        let cached = |q: &&String| ui.recent_keys.get(*q) == Some(&r);
+        if above.iter().any(|q| Path::new(q) == Path::new(&r)) || above.iter().filter(cached).any(|q| confirmed.contains(q)) {
+            ui.recent_files.remove(at);
+        } else if !above.iter().filter(cached).any(|q| keyed.get(q) != Some(&r)) {
+            ui.recent_looked_up.insert(p.clone());
+            ui.recent_keys.insert(p, r);
+        } else if !ui.recent_pending.contains_key(&p) {
+            again.push(p);
+        }
+    }
+    scope.run(|| look_up_recent(app, again, unconfined));
+    trim_recent(&mut app.ui);
 }
 
 /// The recent files File → Open Recent Files lists.

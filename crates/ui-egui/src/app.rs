@@ -740,6 +740,7 @@ impl VectorcraftApp {
         }
         crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
+            || self.background.looking_up()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
