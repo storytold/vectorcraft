@@ -337,7 +337,8 @@ impl Reader {
         let v = |i: usize| c.components.get(i).copied().unwrap_or(0.0) as f32;
         match c.space {
             ColourSpace::Cmyk => Color::cmyk(v(0), v(1), v(2), v(3)),
-            ColourSpace::Gray => Color::gray(v(0)),
+            // The format's gray is lightness (0 black); VectorCraft's is ink (0 white).
+            ColourSpace::Gray => Color::gray(1.0 - v(0)),
             ColourSpace::Lab => Color::lab(v(0), v(1), v(2)),
             _ => Color::rgb(v(0), v(1), v(2)),
         }

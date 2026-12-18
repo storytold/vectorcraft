@@ -469,7 +469,8 @@ impl<'a> Writer<'a> {
         let (space, components, profile) = match *c {
             Color::Rgb { r, g, b } => (ColourSpace::Rgb, vec![r, g, b], self.profiles[0]),
             Color::Cmyk { c, m, y, k } => (ColourSpace::Cmyk, vec![c, m, y, k], self.profiles[1]),
-            Color::Gray { k } => (ColourSpace::Gray, vec![k], None),
+            // VectorCraft's gray is ink (0 white); the format's is lightness (0 black).
+            Color::Gray { k } => (ColourSpace::Gray, vec![1.0 - k], None),
             Color::Lab { l, a, b } => (ColourSpace::Lab, vec![l, a, b], None),
         };
         Colour { space, components: components.into_iter().map(f64::from).collect(), profile, spot: None }

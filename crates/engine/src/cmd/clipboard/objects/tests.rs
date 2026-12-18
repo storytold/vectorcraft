@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 use craft_objects::model::{
-    Anchor, CharAttrs, Fallback, Feature, Font, FontId, Frame, Generator, Node as CoNode, NodeId as CoId, NodeKind as CoKind, Paragraph, Run, Story,
-    StoryId, SubPath, Text,
+    Anchor, CharAttrs, Colour, ColourSpace, Fallback, Feature, Font, FontId, Frame, Generator, Node as CoNode, NodeId as CoId, NodeKind as CoKind,
+    Paint as CoPaint, Paragraph, Run, Solid, Story, StoryId, SubPath, Text,
 };
 use craft_objects::{Decoded, Limits, Payload, Report, bundle, fixtures};
 use serde_json::json;
@@ -493,4 +493,25 @@ fn closed_path_type_past_the_paths_start_round_trips() {
         assert!((e - s - run).abs() < 1e-6, "{s} {e}");
         near(at(path, e), at(&square, start + run));
     }
+}
+
+/// The format's gray is lightness (0 black, 1 white) and VectorCraft's is ink (0 white, 1 black):
+/// a payload's dark gray pastes as much ink, and much ink copies as a dark gray.
+#[test]
+fn gray_is_lightness_in_the_format_and_ink_in_vectorcraft() {
+    let dark = Colour { space: ColourSpace::Gray, components: vec![0.2], profile: None, spot: None };
+    let mut payload = fixtures::minimal();
+    let CoKind::Path(p) = &mut payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+    p.fills = vec![CoPaint::Solid(Solid { colour: dark, opacity: 1.0, swatch: None, tint: None })];
+    let bytes = bundle::encode(&payload).unwrap();
+    let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let paint = clip.nodes[0].appearance.items[0].paint();
+    assert!(matches!(paint, Paint::Solid { color: Color::Gray { k }, .. } if (k - 0.8).abs() < 1e-6), "{paint:?}");
+
+    let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::gray(0.8)))]);
+    let out = to_objects(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+    let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+    let [CoPaint::Solid(s)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+    assert_eq!(s.colour.space, ColourSpace::Gray);
+    assert!((s.colour.components[0] - 0.2).abs() < 1e-6, "{:?}", s.colour.components);
 }
