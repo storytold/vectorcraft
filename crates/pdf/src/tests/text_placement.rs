@@ -524,6 +524,17 @@ fn selective_missing_type3_font_uses_embedded_glyph_programs() {
     let installed = import_with_report(&installed_pdf, &options).unwrap().document;
     assert_eq!(texts(&installed).iter().map(TextObject::plain_text).collect::<Vec<_>>().join(""), "ab");
 
+    // A family name need not equal the installed face's PostScript name.
+    let family_pdf = page_with_named_type3(content, "", "Source Sans 3");
+    let family = import_with_report(&family_pdf, &options).unwrap().document;
+    assert_eq!(texts(&family).iter().map(TextObject::plain_text).collect::<Vec<_>>().join(""), "ab");
+
+    // A named but unavailable face must use the embedded Type 3 procedures too.
+    let missing_pdf = page_with_named_type3(content, "", "Vctest-Missing-Regular");
+    let named_missing = import_with_report(&missing_pdf, &options).unwrap().document;
+    assert!(texts(&named_missing).is_empty(), "an unavailable named Type 3 face should not remain live text");
+    assert_eq!(contours(&named_missing), contours(&full_outlines), "named missing face should retain the embedded glyph contours");
+
     let authored = page("/Span << /ActualText (XYZ) >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", "");
     let authored = import_with_report(&authored, &options).unwrap().document;
     assert_eq!(plain(&authored), ["XYZ"], "authored ActualText remains searchable");
@@ -532,7 +543,12 @@ fn selective_missing_type3_font_uses_embedded_glyph_programs() {
 /// Invisible Type 3 text (mode 3) with ToUnicode imports as searchable text.
 #[test]
 fn type3_invisible_with_to_unicode_imports_as_searchable_text() {
-    let d = open_as(&page("BT /T3U 20 Tf 3 Tr 20 50 Td (ab) Tj ET", ""), TextAs::Text);
+    let d = import_with_report(
+        &page("BT /T3U 20 Tf 3 Tr 20 50 Td (ab) Tj ET", ""),
+        &ImportOptions { text_as: TextAs::Text, outline_missing_fonts: true, ..Default::default() },
+    )
+    .unwrap()
+    .document;
     let t = texts(&d);
     assert_eq!(t.len(), 1, "Invisible Type 3 text with ToUnicode imports as searchable text");
     assert_eq!(t[0].plain_text(), "ab");

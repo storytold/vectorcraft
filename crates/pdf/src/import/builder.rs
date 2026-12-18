@@ -1786,7 +1786,7 @@ impl<'p> Builder<'p> {
         }
         let families = self.families.get_or_insert_with(Families::available);
         let (family, style, found) = families.resolve(name, None, false);
-        found && vectorcraft_text::FontDb::global().resolve(&family, &style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact)
+        !found || !vectorcraft_text::FontDb::global().resolve(&family, &style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact)
     }
 }
 
