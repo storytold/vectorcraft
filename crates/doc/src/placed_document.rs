@@ -777,14 +777,19 @@ impl Cache {
 /// allocator-exact resident-size measurement.
 fn retained_cost(read: &ReadDocument) -> usize {
     let node_cost = std::mem::size_of::<Node>().saturating_add(256);
-    let document_nodes = read.doc.layers.iter().fold(0usize, |n, layer| n.saturating_add(layer.count_with_masks()));
+    // Count every owned art root. Graph designs and mounted artwork can retain substantial
+    // trees without appearing in layers, symbols, or patterns.
+    let document_nodes = roots(&read.doc).fold(0usize, |n, root| n.saturating_add(root.count_with_masks()));
     let mut nodes = read.art.count_with_masks().saturating_add(document_nodes);
-    for symbol in &read.doc.symbols {
-        nodes = nodes.saturating_add(symbol.art.count_with_masks());
-    }
-    for pattern in &read.doc.patterns {
-        nodes = nodes.saturating_add(pattern.art.iter().fold(0usize, |n, art| n.saturating_add(art.count_with_masks())));
-    }
+    let anchors = roots(&read.doc).chain(std::iter::once(&read.art)).fold(0usize, |n, root| {
+        let mut count = 0usize;
+        walk_all(root, &mut |node| {
+            if let Some(path) = node.path_data() {
+                count = count.saturating_add(path.subpaths.iter().map(|subpath| subpath.anchors.len()).sum());
+            }
+        });
+        n.saturating_add(count)
+    });
     let resource_bytes = read
         .doc
         .images
@@ -800,9 +805,27 @@ fn retained_cost(read: &ReadDocument) -> usize {
     std::mem::size_of::<ReadDocument>()
         .saturating_add(std::mem::size_of::<Document>())
         .saturating_add(read.bytes.len())
+        .saturating_add(decoded_json_len(&read.doc))
         .saturating_add(resource_bytes)
         .saturating_add(table_bytes)
         .saturating_add(nodes.saturating_mul(node_cost))
+        .saturating_add(anchors.saturating_mul(std::mem::size_of::<craft_geom::Anchor>()))
+}
+
+/// Count serialized decoded document bytes without allocating a second document-sized buffer.
+fn decoded_json_len(doc: &Document) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    if serde_json::to_writer(&mut count, doc).is_err() { usize::MAX } else { count.0 }
 }
 
 /// `p`'s file (`bytes`) read, from the cache when it was read already: what the renderer draws a
@@ -1315,6 +1338,64 @@ mod tests {
         assert!(retained_cost(&masked) > retained_cost(&unmasked), "child mask art contributes to the estimate");
     }
 
+    #[test]
+    fn retained_cost_includes_graph_and_mounted_art() {
+        let mut doc = Document::new(1.0, 1.0);
+        let art = Arc::new(Node::group(NodeId(90), vec![Arc::new(Node::group(NodeId(91), vec![]))]));
+        let base = ReadDocument {
+            key: "graph-mounted-cost".into(),
+            preview: false,
+            bytes: Arc::new(vec![1]),
+            frame: Rect::new(0.0, 0.0, 1.0, 1.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(doc.clone()),
+        };
+        doc.graph_designs.push(crate::GraphDesign { name: "Marker".into(), art: art.clone() });
+        let graph = ReadDocument { doc: Arc::new(doc.clone()), ..base.clone() };
+        assert!(retained_cost(&graph) > retained_cost(&base), "graph design art contributes to the estimate");
+
+        doc.mounted_art.push((art, serde_json::Value::Null));
+        let mounted = ReadDocument { doc: Arc::new(doc), ..base.clone() };
+        assert!(retained_cost(&mounted) > retained_cost(&graph), "mounted art contributes to the estimate");
+    }
+
+    #[test]
+    fn retained_cost_includes_decoded_document_bytes() {
+        let base = cache_entry("decoded-json-cost", 1);
+        let mut doc = base.doc.as_ref().clone();
+        doc.title = "retained decoded document text".repeat(32);
+        let expanded = ReadDocument { doc: Arc::new(doc), ..(*base).clone() };
+        assert!(retained_cost(&expanded) > retained_cost(&base), "decoded document bytes contribute to the estimate");
+    }
+
+    #[test]
+    fn retained_cost_includes_path_anchors() {
+        let base = cache_entry("anchor-cost", 1);
+        let path = Node::new(
+            NodeId(10),
+            NodeKind::Path {
+                path: craft_geom::PathData::single(craft_geom::SubPath::polyline(
+                    &[craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(1.0, 0.0), craft_geom::Point::new(1.0, 1.0)],
+                    false,
+                )),
+                rule: Default::default(),
+                live: None,
+                clipping: false,
+                guide: false,
+            },
+        );
+        let expanded = ReadDocument {
+            doc: Arc::new({
+                let mut doc = base.doc.as_ref().clone();
+                let layer = doc.layers[0].id;
+                doc.insert(Some(layer), 0, path).unwrap();
+                doc
+            }),
+            ..(*base).clone()
+        };
+        assert!(retained_cost(&expanded) > retained_cost(&base), "path anchors contribute to the estimate");
+    }
+
     fn placed(key: &str) -> PlacedDocument {
         PlacedDocument {
             link: LinkInfo::new("/art/logo.vectorcraft"),
@@ -1723,9 +1804,9 @@ mod tests {
             d.images.insert(key.clone(), ImageBlob::new("application/json", format!("doc {i}").into_bytes()));
             d.insert(Some(layer), i, Node::new(NodeId(100 + i as u64), NodeKind::PlacedDocument(Box::new(placed(&key))))).unwrap();
         }
-        let _prepared = d.with_placed_art();
+        let prepared = d.with_placed_art();
         let mut empty = 0;
-        d.visit_placed(|n, p| empty += usize::from(p.art(n).is_empty()));
+        prepared.visit_placed(|n, p| empty += usize::from(p.art_in(n, Some(&prepared)).is_empty()));
         assert_eq!(empty, 0, "every file of the document is kept read");
     }
 
