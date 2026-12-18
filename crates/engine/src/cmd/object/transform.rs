@@ -413,7 +413,13 @@ fn moved_by(from: &Arc<Document>, st: &crate::DocState, held: &[(Vec<usize>, Arc
     if !shown.all(|id| moved.contains(&id)) {
         return None;
     }
-    Some(crate::Moved { from: Arc::downgrade(from), to: Arc::downgrade(d), by, selection: sel.clone() })
+    Some(crate::Moved {
+        from: Arc::downgrade(from),
+        to: Arc::downgrade(d),
+        by,
+        roots: held.iter().map(|(_, n)| n.id).collect(),
+        selection: sel.clone(),
+    })
 }
 
 /// Returns the copies of `roots` for a transform or a perspective edit with `copy` in an interaction

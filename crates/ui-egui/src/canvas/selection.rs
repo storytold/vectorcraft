@@ -1424,7 +1424,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let marks = match app.canvas.selection_marks.take() {
         Some(kept) if kept.key == key => kept,
         Some(kept) if kept.view == view && kept.selection == st.selection => {
-            kept.follow(st, key).unwrap_or_else(|| SelectionMarks::build(app, st, tool, tool_points, (key, view)))
+            kept.follow(st, key, app.ui.view.object_centers).unwrap_or_else(|| SelectionMarks::build(app, st, tool, tool_points, (key, view)))
         }
         _ => SelectionMarks::build(app, st, tool, tool_points, (key, view)),
     };
@@ -1506,10 +1506,13 @@ impl SelectionMarks {
     /// The marks of `st`, whose [`marks_key`] is `key`, from these marks of the same selection and view: these marks
     /// when `st` shows the same document, these marks moved by `st`'s move when it took the document they show, or the
     /// document of [`SelectionMarks::from`], to the one `st` shows, else `None`.
-    fn follow(mut self, st: &DocState, key: u64) -> Option<Self> {
+    fn follow(mut self, st: &DocState, key: u64, global_centers: bool) -> Option<Self> {
         let now = Arc::as_ptr(&st.doc);
         if self.doc.as_ptr() != now {
             let moved = st.moved.as_ref().filter(|m| m.to.as_ptr() == now && m.selection == st.selection)?;
+            if global_centers && moved.roots.iter().any(|id| !self.moving_centers.contains(id)) {
+                return None;
+            }
             let by = if moved.from.ptr_eq(&self.doc) {
                 moved.by
             } else if moved.from.ptr_eq(&self.from.0) {

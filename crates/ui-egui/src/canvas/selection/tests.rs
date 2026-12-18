@@ -2220,6 +2220,40 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     assert!(kept_marks_are_current(&app), "after an undo");
 }
 
+#[test]
+fn explicit_moves_refresh_global_centers_outside_selection_coverage() {
+    let mut app = blank();
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap());
+    let second = id_of(&app.run("shape.ellipse", json!({"x": 90, "y": 20, "width": 30, "height": 30})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    app.ui.view.object_centers = true;
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MARKS_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        }
+        MARKS_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "initial deselected global centers build once");
+
+    app.run("object.move", json!({"ids": [first.0], "dx": 15, "dy": 0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 1, "moving with no selection rebuilds global centers");
+    assert!(kept_marks_are_current(&app), "the canvas shows the explicit move's new center");
+
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    frames(&mut app, 2);
+    app.run("object.move", json!({"ids": [first.0, second.0], "dx": 8, "dy": 0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 1, "an explicit superset move rebuilds centers outside the selected root");
+    assert!(kept_marks_are_current(&app), "both moved and unmoved global centers match the current document");
+
+    app.ui.view.object_centers = false;
+    frames(&mut app, 2);
+    app.run("object.move", json!({"ids": [first.0], "dx": 4, "dy": 0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 0, "the ordinary selected-mark fast path remains when global centers are off");
+}
+
 /// The mesh of the anchor marks the canvas keeps.
 fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
     let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
