@@ -35,7 +35,7 @@ jobs:
         with:
           persist-credentials: false
       - id: rust
-        uses: storytold/craft-common-actions/actions/rust-channel@fbffb606de3d4809dea44ae6a855c4a65288a533
+        uses: storytold/craft-common-actions/actions/rust-channel@ab33d09eb84e3925c847087eb9a1cfb592f94da3
       - name: Set up Rust
         env:
           TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
