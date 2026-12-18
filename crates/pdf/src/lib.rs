@@ -156,6 +156,9 @@ pub struct ImportOptions {
     pub password: Option<String>,
     /// What text becomes.
     pub text_as: TextAs,
+    /// Turn glyphs from embedded fonts unavailable on this machine into paths while leaving
+    /// other text editable. Fonts without an embedded program cannot supply the original glyphs.
+    pub outline_missing_fonts: bool,
     /// Optional content groups become layers (else each page is one layer, without the art
     /// that is off).
     pub layers: bool,
@@ -177,6 +180,7 @@ impl Default for ImportOptions {
             crop: CropTo::default(),
             password: None,
             text_as: TextAs::default(),
+            outline_missing_fonts: false,
             layers: true,
             uncalibrated_rgb: false,
             embedded_fonts: true,

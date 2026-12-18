@@ -166,6 +166,8 @@ struct State {
     /// The box Crop To started on ([`opening_crop`] when opening). OK names the box only when
     /// it differs from this box.
     start_crop: CropTo,
+    /// Convert glyphs from embedded fonts with no installed match to paths during import.
+    outline_missing_fonts: bool,
     text_as: TextAs,
     pdf: bool,
     password: String,
@@ -196,6 +198,7 @@ impl State {
         self.place.as_ref().is_some_and(|p| p.get("link").and_then(Value::as_bool) != Some(false))
             && self.path.is_some()
             && self.password().is_none()
+            && !self.outline_missing_fonts
             && !self.text_as_given
     }
 
@@ -209,7 +212,7 @@ impl State {
     /// Can the pages open linked: [`file_can_link`](Self::file_can_link), with the text kept editable
     /// (`linkPages` refuses `textAs: outlines`).
     fn can_link(&self) -> bool {
-        self.file_can_link() && self.text_as == TextAs::Text
+        self.file_can_link() && self.text_as == TextAs::Text && !self.outline_missing_fonts
     }
 
     /// Import PDF Pages as Links as checked or cleared, or, when it is `null`, as the pages picked
@@ -275,6 +278,7 @@ impl State {
             "linksOn": self.links_on(),
             "cropTo": self.crop.id(),
             "textAs": self.text_as.id(),
+            "outlineMissingFonts": self.outline_missing_fonts,
             "password": self.password,
             "__pdf": self.pdf,
             "__locked": self.locked,
@@ -321,6 +325,9 @@ impl State {
                 let picked = text_as_of(id);
                 self.text_as_picked |= picked != self.text_as;
                 self.text_as = picked;
+            }
+            "outlineMissingFonts" => {
+                self.outline_missing_fonts = value.as_bool().ok_or("outlineMissingFonts takes true or false")?;
             }
             "password" => self.password = text()?.to_string(),
             // As production's fields took it; OK checks the file against the caller's roots.
@@ -372,7 +379,7 @@ impl ImportPdfDialog {
         if self.s.locked {
             return None;
         }
-        let revision = Revision::of(&(self.s.page(), self.s.crop.id(), self.s.preview_text_as().id()));
+        let revision = Revision::of(&(self.s.page(), self.s.crop.id(), self.s.preview_text_as().id(), self.s.outline_missing_fonts));
         (self.preview.as_ref().map(|(shown, _)| *shown) != Some(revision)).then_some(revision)
     }
 
@@ -553,6 +560,13 @@ fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<
             if s.text_as != was {
                 s.text_as_picked = true;
             }
+            if s.pdf {
+                Checkbox::new(Bind::bound(&mut s.outline_missing_fonts))
+                    .label(tl!("Convert missing embedded fonts to outlines"))
+                    .enabled(s.text_as == TextAs::Text)
+                    .show(ui);
+                Text::new(tl!("Fonts without embedded glyphs still use substitution.")).shade(Shade::Muted).show(ui);
+            }
             // Outlines alone dims the box too.
             let open = s.place.is_none();
             if linked || (open && s.text_as == TextAs::Outlines && s.file_can_link()) {
@@ -649,6 +663,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         link_pages: None,
         crop,
         start_crop: crop,
+        outline_missing_fonts: false,
         text_as: if pdf { preferred_text_as(app) } else { TextAs::Text },
         pdf,
         password: String::new(),
@@ -660,6 +675,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         text_as_picked: false,
     };
     if let Some(p) = place {
+        state.outline_missing_fonts = p.get("outlineMissingFonts").and_then(Value::as_bool).unwrap_or(false);
         // A `textAs` the place gives starts the Text choice; one that isn't a choice stays with
         // the other params, for `file.place` to refuse.
         let given = p.get("textAs").and_then(Value::as_str).filter(|id| TextAs::IDS.iter().any(|i| i.eq_ignore_ascii_case(id)));
@@ -802,13 +818,19 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);
         }
+        if s.outline_missing_fonts {
+            p["outlineMissingFonts"] = json!(true);
+            if p.get("link").and_then(Value::as_bool) != Some(false) {
+                p["link"] = json!(false);
+            }
+        }
         // A `textAs` left with the other params is one `file.place` refuses; null leaves it out.
         if !s.places_linked() && p.get("textAs").is_none_or(Value::is_null) {
             p["textAs"] = json!(s.text_as.id());
         }
         crate::place::run_for_user(app, &p).map(|_| ())
     } else {
-        let mut p = json!({"textAs": s.text_as.id()});
+        let mut p = json!({"textAs": s.text_as.id(), "outlineMissingFonts": s.outline_missing_fonts});
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);
         }
@@ -846,7 +868,13 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
 
 /// The preview of the page and boxes `s` shows; `None` for a page that can't be read.
 fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> Option<Arc<egui::ColorImage>> {
-    let opts = fileio::LoadOptions { crop: s.crop, password: s.password(), text_as: s.preview_text_as(), ..Default::default() };
+    let opts = fileio::LoadOptions {
+        crop: s.crop,
+        password: s.password(),
+        text_as: s.preview_text_as(),
+        outline_missing_fonts: s.outline_missing_fonts,
+        ..Default::default()
+    };
     let page = s.page().saturating_sub(1);
     let doc = if s.place.is_some() {
         vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)?

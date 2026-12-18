@@ -611,6 +611,18 @@ fn the_text_choice_opens_text_as_outlines_and_is_kept() {
     assert_eq!(field(&app, "linksOn"), true, "Editable: All links the pages again");
 }
 
+#[test]
+fn missing_font_outlines_are_an_import_choice_and_unembedded_fonts_keep_substitution() {
+    let mut app = app();
+    io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("/tmp/two.pdf".into())).unwrap();
+    assert_eq!(field(&app, "outlineMissingFonts"), false);
+    set(&mut app, "outlineMissingFonts", json!(true));
+    assert_eq!(field(&app, "linksOn"), false, "a linked page cannot be converted during import");
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 2, "the PDF has no embedded glyph program to convert");
+}
+
 /// Off the UI thread, OK keeps the Text choice once the file has been read and opens. A read that fails is
 /// reported, and the Import PDF Text As preference stays as it was.
 #[test]

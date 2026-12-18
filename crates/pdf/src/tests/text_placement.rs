@@ -114,8 +114,14 @@ fn type3(first: usize, upm: f64) -> Vec<String> {
 
 /// A Type 3 font with a ToUnicode CMap.
 fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
+    type3_with_to_unicode_named(first, upm, None)
+}
+
+/// A Type 3 font with a ToUnicode CMap and optional installed PostScript face name.
+fn type3_with_to_unicode_named(first: usize, upm: f64, basefont: Option<&str>) -> Vec<String> {
     let s = 1.0 / upm;
     let (h, w) = (upm * 0.5, upm);
+    let basefont = basefont.map_or_else(String::new, |name| format!("/BaseFont /{name} "));
     let a = stream("", &format!("{h} 0 0 0 {h} {upm} d1 0 0 {} {} re f", h * 0.8, upm * 0.7));
     let b = stream("", &format!("{w} 0 0 0 {w} {upm} d1 0 0 {} {} re f", w * 0.9, upm * 0.7));
     let to_u = stream(
@@ -123,7 +129,7 @@ fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /T3-UCS def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar\n<61> <0061>\n<62> <0062>\nendbfchar endcmap CMapName currentdict /CMap defineresource pop end end",
     );
     let font = format!(
-        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 {w} {w}] /FontMatrix [{s} 0 0 {s} 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [{h} {w}] /ToUnicode {} 0 R /Resources << >> >>",
+        "<< /Type /Font /Subtype /Type3 {basefont}/FontBBox [0 0 {w} {w}] /FontMatrix [{s} 0 0 {s} 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [{h} {w}] /ToUnicode {} 0 R /Resources << >> >>",
         first + 1,
         first + 2,
         first + 3
@@ -139,11 +145,19 @@ fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
 /// - `/T3`, `/T30`: Type 3 fonts of 1000 and of 100 units an em;
 /// - `/HV`: Helvetica, not embedded.
 fn page(content: &str, entries: &str) -> Vec<u8> {
-    sized_page(300.0, 200.0, content, entries)
+    sized_page_with_type3_basefont(300.0, 200.0, content, entries, None)
+}
+
+fn page_with_named_type3(content: &str, entries: &str, basefont: &str) -> Vec<u8> {
+    sized_page_with_type3_basefont(300.0, 200.0, content, entries, Some(basefont))
 }
 
 /// [`page`], `w` × `h` pt.
 fn sized_page(w: f64, h: f64, content: &str, entries: &str) -> Vec<u8> {
+    sized_page_with_type3_basefont(w, h, content, entries, None)
+}
+
+fn sized_page_with_type3_basefont(w: f64, h: f64, content: &str, entries: &str, basefont: Option<&str>) -> Vec<u8> {
     let n = first_extra(1);
     let type0 = |enc: &str, cid: usize| {
         format!(
@@ -166,7 +180,7 @@ fn sized_page(w: f64, h: f64, content: &str, entries: &str) -> Vec<u8> {
     objs.extend(type3(t3, 1000.0));
     objs.extend(type3(t3 + 3, 100.0));
     let t3u = t3 + 6;
-    objs.extend(type3_with_to_unicode(t3u, 1000.0));
+    objs.extend(type3_with_to_unicode_named(t3u, 1000.0, basefont));
     let t30u = t3u + 4;
     objs.extend(type3_with_to_unicode(t30u, 100.0));
     let refs: Vec<&str> = objs.iter().map(String::as_str).collect();
@@ -485,6 +499,34 @@ fn type3_font_with_to_unicode_imports_as_live_text() {
         });
         assert_eq!(groups, 1, "In Paths mode, Type 3 text should be grouped in <g>");
     }
+}
+
+/// Selective missing-font conversion retains embedded Type 3 glyph programs as paths, while a
+/// Type 3 face whose PostScript name is installed remains editable text.
+#[test]
+fn selective_missing_type3_font_uses_embedded_glyph_programs() {
+    let content = "BT /T3U 20 Tf 20 50 Td (ab) Tj ET";
+    let options = ImportOptions { text_as: TextAs::Text, outline_missing_fonts: true, ..Default::default() };
+    let missing = import_with_report(&page(content, ""), &options).unwrap().document;
+    assert!(texts(&missing).is_empty(), "missing Type 3 face should not remain live text");
+    let mut path_groups = 0;
+    missing.walk(|node| {
+        if matches!(&node.kind, NodeKind::Group { .. }) {
+            path_groups += 1;
+        }
+    });
+    assert!(path_groups > 0, "the embedded Type 3 charprocs should be retained as artwork");
+    let full_outlines = open_as(&page(content, ""), TextAs::Outlines);
+    assert_eq!(contours(&missing), contours(&full_outlines), "Type 3 conversion should retain the embedded glyph contours");
+
+    let installed_pdf = page_with_named_type3(content, "", "SourceSans3-Regular");
+    assert!(FontDb::global().find_postscript("SourceSans3-Regular").is_some());
+    let installed = import_with_report(&installed_pdf, &options).unwrap().document;
+    assert_eq!(texts(&installed).iter().map(TextObject::plain_text).collect::<Vec<_>>().join(""), "ab");
+
+    let authored = page("/Span << /ActualText (XYZ) >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", "");
+    let authored = import_with_report(&authored, &options).unwrap().document;
+    assert_eq!(plain(&authored), ["XYZ"], "authored ActualText remains searchable");
 }
 
 /// Invisible Type 3 text (mode 3) with ToUnicode imports as searchable text.

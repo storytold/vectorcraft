@@ -163,6 +163,15 @@ fn load_options_read_pages_crop_and_password() {
     assert_eq!(LoadOptions::from_params("x", &Value::Null).unwrap(), LoadOptions::default());
 }
 
+#[test]
+fn load_options_read_the_missing_font_outline_choice() {
+    let enabled = LoadOptions::from_params("x", &json!({"outlineMissingFonts": true})).unwrap();
+    assert!(enabled.outline_missing_fonts);
+    assert!(!LoadOptions::from_params("x", &json!({"outlineMissingFonts": false})).unwrap().outline_missing_fonts);
+    let error = LoadOptions::from_params("x", &json!({"outlineMissingFonts": "yes"})).unwrap_err().to_string();
+    assert!(error.contains("outlineMissingFonts must be true or false"), "{error}");
+}
+
 /// `cropTo` (and `crop`), `password`, `colorMode` and `textAs` given as anything but a string are an
 /// error naming the param: `document.open` opens nothing and `file.place` places nothing and records
 /// no undo step. Null is the same as leaving the param out.

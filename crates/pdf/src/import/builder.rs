@@ -59,6 +59,11 @@ impl<'p> Builder<'p> {
         self
     }
 
+    pub(super) fn with_outline_missing_fonts(mut self, on: bool) -> Self {
+        self.outline_missing_fonts = on;
+        self
+    }
+
     pub(super) fn new(next: u64, colors: Colors<'p>, text_as: TextAs, route: bool) -> Self {
         Self {
             colors,
@@ -75,6 +80,7 @@ impl<'p> Builder<'p> {
             held: vec![],
             lost: None,
             text_as,
+            outline_missing_fonts: false,
             embedded_fonts: true,
             actual: Default::default(),
             images: HashMap::new(),
@@ -1482,6 +1488,13 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
+        // A Type 3 font carries its glyph programs in the PDF. When its named face is not
+        // installed, let the device interpret that program as paths instead of retaining live
+        // text that would render with an unrelated system fallback. Authored ActualText remains
+        // searchable text, as it does for outline glyphs.
+        if self.outline_missing_fonts && !authored && paint.is_some() && self.missing_embedded_type3_font(font_key) {
+            return false;
+        }
         if authored {
             return self.actual_type3_glyph(font_key, at, look, opacity, advance);
         }
@@ -1630,6 +1643,12 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
+        // The interpreter already has the embedded glyph program here. Keep those glyphs as
+        // outlines only when the named font has no installed match. Returning false lets the
+        // device retain this glyph's actual outline, as it does for TextAs::Outlines.
+        if self.outline_missing_fonts && !authored && self.missing_embedded_font(key, o, &look) {
+            return false;
+        }
         if authored {
             return self.actual_glyph(o, m, at, look, opacity);
         }
@@ -1727,12 +1746,7 @@ impl<'p> Builder<'p> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
-        // Not the interpreter's stand-in for a font the file doesn't carry.
-        let carried = self.embedded_fonts && self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
-        let installed = self.font_names.get(&key).is_some_and(|i| i.face.is_some());
-        let available =
-            || vectorcraft_text::FontDb::global().resolve(&look.family, &look.style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-        let font = (carried && !installed && !look.family.trim().is_empty() && !available()).then(|| {
+        let font = (self.embedded_fonts && self.missing_embedded_font(key, o, look)).then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
@@ -1747,6 +1761,32 @@ impl<'p> Builder<'p> {
         });
         self.file_fonts.insert(key, font);
         font
+    }
+
+    /// The PDF carries this glyph program, but the named face is unavailable locally. This is
+    /// the exact case where the importer can preserve the file's glyphs as paths instead.
+    fn missing_embedded_font(&self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> bool {
+        let carried = self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
+        let installed = self.font_names.get(&key).is_some_and(|i| i.face.is_some());
+        let available =
+            vectorcraft_text::FontDb::global().resolve(&look.family, &look.style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
+        carried && !installed && !look.family.trim().is_empty() && !available
+    }
+
+    fn missing_embedded_type3_font(&mut self, key: u128) -> bool {
+        let Some(name) = self.fonts.get(&key).map(|f| f.name.trim()).filter(|name| !name.is_empty()) else {
+            return true;
+        };
+        let postscript = match name.split_once('+') {
+            Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest,
+            _ => name,
+        };
+        if vectorcraft_text::FontDb::global().find_postscript(postscript).is_some() {
+            return false;
+        }
+        let families = self.families.get_or_insert_with(Families::available);
+        let (family, style, found) = families.resolve(name, None, false);
+        found && vectorcraft_text::FontDb::global().resolve(&family, &style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact)
     }
 }
 

@@ -197,6 +197,22 @@ fn embedded_fonts_off_sets_type_in_the_fallback_font_with_the_warning() {
     assert_eq!(st.font_family, "Source Serif 9", "the text still names the file's font");
 }
 
+#[test]
+fn missing_embedded_fonts_can_be_outlined_without_outlining_installed_fonts() {
+    let db = FontDb::global();
+    let missing = page_pdf(uninstalled_serif());
+    let outlined = import_with_report(&missing, &ImportOptions { outline_missing_fonts: true, ..Default::default() }).unwrap();
+    let reference = import_with_report(&missing, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    assert!(texts(&outlined.document).is_empty(), "the unavailable embedded font is converted at import");
+    assert!(!outlined.document.images.values().any(|b| b.mime == FILE_FONT_MIME), "outlined glyphs do not retain an editable embedded font");
+    assert_eq!(glyph_ink(db, &outlined.document), glyph_ink(db, &reference.document), "the file's embedded outlines are preserved");
+
+    let installed =
+        import_with_report(&page_pdf(SOURCE_SERIF.to_vec()), &ImportOptions { outline_missing_fonts: true, ..Default::default() }).unwrap();
+    assert_eq!(texts(&installed.document).len(), LINES.len() + 1, "an installed font remains editable");
+    assert!(installed.document.images.values().all(|b| b.mime != FILE_FONT_MIME));
+}
+
 /// A page with the glyph of `a`, then of `b`, then of `a` again, each on its own line and each
 /// named `a` by the ToUnicode map: two different glyphs of the embedded font for one character.
 fn two_glyphs_pdf() -> Vec<u8> {

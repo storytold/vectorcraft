@@ -34,6 +34,8 @@ pub struct LoadOptions {
     pub grays: Grays,
     /// What a PDF's text becomes.
     pub text_as: TextAs,
+    /// Convert unavailable fonts with embedded glyph programs to outlines during PDF import.
+    pub outline_missing_fonts: bool,
     /// What a PDF's text becomes when the params give no `textAs` (`textAsDefault`): it applies to a
     /// PDF the reader opens that carries neither an editor's copy of its art nor a VectorCraft
     /// document and whose pages don't open as links ([`Self::text_as_for`]).
@@ -87,6 +89,7 @@ impl Default for LoadOptions {
             color_mode: None,
             grays: Grays::default(),
             text_as: TextAs::default(),
+            outline_missing_fonts: false,
             text_as_default: None,
             layers: true,
             hidden_layers: false,
@@ -108,7 +111,7 @@ impl Default for LoadOptions {
 impl LoadOptions {
     /// From command params: `pages` (`"2-3, 5"`, a page number or `"all"`), `page` (one page, when
     /// `pages` isn't given), `cropTo` (or `crop`), `password`, `colorMode` (`rgb` | `cmyk`) with `grays`,
-    /// `textAs` (`text` | `outlines`), `textAsDefault` (`text` | `outlines`; set aside when `textAs`
+    /// `textAs` (`text` | `outlines`), `outlineMissingFonts` (true | false), `textAsDefault` (`text` | `outlines`; set aside when `textAs`
     /// is given), `layers` (true | false), `hiddenLayers` (true | false), `layerComp` (a layer comp's
     /// id, or its name), `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
@@ -133,6 +136,10 @@ impl LoadOptions {
         let grays = Grays::param(cmd, p)?;
         let given_text_as = text_param(p, "textAs", cmd)?;
         let text_as = choice(cmd, "textAs", given_text_as)?;
+        let outline_missing_fonts = match p.get("outlineMissingFonts").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "outlineMissingFonts must be true or false"))?,
+        };
         // Checked even when `textAs` sets it aside.
         let text_as_default = match text_param(p, "textAsDefault", cmd)? {
             Some(id) => {
@@ -195,6 +202,7 @@ impl LoadOptions {
             color_mode,
             grays,
             text_as,
+            outline_missing_fonts,
             text_as_default,
             layers,
             hidden_layers,
@@ -234,6 +242,7 @@ impl LoadOptions {
             || self.explicit_crop_box
             || self.password.is_some()
             || !self.layers
+            || self.outline_missing_fonts
             || !self.native
             || self.link_pages
     }
@@ -252,6 +261,7 @@ impl LoadOptions {
             crop: self.page_crop(opened, editor_document),
             password: self.password.clone(),
             text_as: self.text_as,
+            outline_missing_fonts: self.outline_missing_fonts,
             layers: self.layers,
             uncalibrated_rgb: editor_document,
             embedded_fonts: self.embedded_fonts,
@@ -331,6 +341,7 @@ fn page_options(page: usize, o: &LoadOptions) -> ImportOptions {
         crop: o.crop,
         password: o.password.clone(),
         text_as: o.text_as,
+        outline_missing_fonts: o.outline_missing_fonts,
         layers: false,
         embedded_fonts: o.embedded_fonts,
         ..Default::default()
@@ -365,6 +376,9 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     let path = path.ok_or_else(|| bad(C, "linkPages needs the file's path: linked pages are read from it"))?;
     if o.password.is_some() {
         return Err(bad(C, "linkPages can't open a file with a password: linked pages are read again without it"));
+    }
+    if o.outline_missing_fonts {
+        return Err(bad(C, "linkPages can't be used with outlineMissingFonts: converting text requires importing the page"));
     }
     if o.text_as != TextAs::Text {
         return Err(bad(C, "linkPages can't be used with textAs: outlines: linked pages show the file's own type"));
