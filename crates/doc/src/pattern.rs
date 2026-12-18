@@ -1666,7 +1666,17 @@ impl RepeatSpec {
         match doc {
             None => self.measured_layout(&NestedCount::new(None)).bounds,
             Some(doc) if self.template_layout() => self.template_bounds(&doc.symbol_boxes(), Affine::IDENTITY, 0.0),
-            Some(doc) => self.copies_bounds(|| self.source_bounds(), &doc.symbol_boxes()),
+            Some(doc) => {
+                // Copies draw the authored artwork of symbol instances, not the layout's
+                // placeholder squares. Source without instances keeps the shared layout walk.
+                let symbols = doc.symbol_boxes();
+                let mut instances = false;
+                for n in self.repeated() {
+                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+                }
+                let authored = || self.repeated().iter().filter_map(|n| n.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b));
+                self.copies_bounds(|| if instances { authored() } else { self.source_bounds() }, &symbols)
+            }
         }
     }
 
@@ -3652,6 +3662,23 @@ mod tests {
         assert_eq!(r.laid_out(Some(source)), expected);
         assert_eq!(r.transforms_from(None, Some(source)), expected);
         assert!(r.laid_out(None).is_empty());
+    }
+
+    #[test]
+    fn repeater_document_bounds_measure_the_authored_symbol_art() {
+        let mut doc = Document::new(100.0, 100.0);
+        let artwork = Rect::new(-50.0, -5.0, 50.0, 5.0);
+        let art = Arc::new(Node::path(NodeId(1), shapes::rectangle(artwork), Appearance::default_art()));
+        doc.symbols.push(crate::Symbol { name: "Wide".into(), art, dynamic: false });
+        let symbol = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::translate((50.0, 50.0)) }));
+        let mut spec = RepeatSpec::repeater(vec![symbol], sq(0.0, 0.0, 100.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        let symbols = doc.symbol_boxes();
+        let expanded = spec.expand(Some(&doc)).iter().filter_map(|copy| copy.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b));
+        let expanded = expanded.expect("expanded copies");
+        let measured = spec.bounds(Some(&doc)).expect("measured copies");
+        assert!(measured.inflate(1e-9, 1e-9).contains_rect(expanded), "{measured:?} holds the expanded art's {expanded:?}");
     }
 
     #[test]
