@@ -545,6 +545,10 @@ mod resource_budget_tests {
     use super::{RubyLayoutRange, ruby_layout_within_budget, ruby_style_work};
     use vectorcraft_doc::text::RubySpan;
 
+    fn no_style_name(_: usize, _: &str) -> usize {
+        0
+    }
+
     #[test]
     fn ruby_work_budget_bounds_repeated_glyph_candidates_without_rejecting_disjoint_spans() {
         let glyph_bytes = [0, 1, 2, 3, 4, 5];
@@ -552,7 +556,6 @@ mod resource_budget_tests {
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
 
         let disjoint = [RubySpan::new(0, 1, "a"), RubySpan::new(2, 3, "b"), RubySpan::new(4, 5, "c")];
-        let no_style_name = |_, _| 0;
         assert!(ruby_layout_within_budget(
             &disjoint,
             &by_byte,
@@ -565,7 +568,6 @@ mod resource_budget_tests {
 
         let overlapping = [RubySpan::new(0, 3, "a"), RubySpan::new(0, 3, "b")];
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
-        let no_style_name = |_, _| 0;
         assert!(!ruby_layout_within_budget(
             &overlapping,
             &by_byte,
