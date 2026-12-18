@@ -10,7 +10,8 @@
 //! Pencil line at 45° steps from the Constrain Angle instead, and Alt held at the press (with Alt
 //! key toggles to Smooth Tool off) draws a straight line at any angle. The Pencil ignores Smart
 //! Guides and Snap to Point: it shows no Smart Guides, hovering or drawing, and its ends follow the
-//! hand. Snap to Grid and Snap to Pixel still move its ends (`grid_snaps`). The Paintbrush records the pen pressure of each point (a stroke a pen
+//! hand. Snap to Pixel still moves its ends, and Snap to Grid those of its straight lines only: a
+//! freehand stroke keeps its ends off the grid (`grid_snaps`, `freehand_snaps`, #2958). The Paintbrush records the pen pressure of each point (a stroke a pen
 //! pressed less than fully on sends `[x, y, pressure]` points) for pressure-sensitive brushes, and
 //! the pen's tilt, barrel rotation and airbrush finger wheel where the pen reads them (`[x, y,
 //! pressure, tiltX, tiltY, rotation, wheel]` points, `null` for what a point lacks) for brushes
@@ -966,11 +967,19 @@ impl GestureTool {
         self.id == "knife" && self.straight && cx.smart_guides && !cx.snaps_to_pixel(crate::PixelOp::Drawing) && !cx.snap_to_grid
     }
 
-    /// Do the Pencil's ends snap? Only to the grid or to pixels, with View → Snap to Grid or Snap
-    /// to Pixel on: those are separate from Smart Guides (and turn them off), and the grid case is
-    /// its own question (#2958). Smart Guides and Snap to Point never move them.
+    /// Do the ends of the Pencil's straight line snap? Only to the grid or to pixels, with View →
+    /// Snap to Grid or Snap to Pixel on: those are separate from Smart Guides (and turn them off).
+    /// Smart Guides and Snap to Point never move them.
     fn grid_snaps(&self, cx: &ToolContext) -> bool {
         self.id == "pencil" && (cx.snap_to_grid || cx.snaps_to_pixel(crate::PixelOp::Drawing))
+    }
+
+    /// Do the ends of a freehand Pencil stroke snap? Only to pixels, with Snap to Pixel on. With
+    /// Snap to Grid on the ends of a new stroke stay where the pointer was: a grid point can be
+    /// several points away, and a stroke drawn by hand would jump there at each end (#2958). A
+    /// stroke that continues a path still ends on the grid, where it can meet another path's end.
+    fn freehand_snaps(&self, cx: &ToolContext) -> bool {
+        self.grid_snaps(cx) && (!cx.snap_to_grid || self.extend.is_some())
     }
 
     /// Does the end of a straight line without Shift snap: the Pencil's Alt line's to the grid or
@@ -981,7 +990,7 @@ impl GestureTool {
 
     /// Where a stroke or straight line released at `p` ends: where it snaps when its end snaps.
     fn release_end(&mut self, cx: &ToolContext, p: Point) -> Point {
-        if (self.grid_snaps(cx) && !self.smoothing && !self.straight) || self.line_end_snaps(cx) { self.snap.drag(cx, p, None) } else { p }
+        if (self.freehand_snaps(cx) && !self.smoothing && !self.straight) || self.line_end_snaps(cx) { self.snap.drag(cx, p, None) } else { p }
     }
 
     /// Is a straight line with its end at `end` back at its press point (within a pixel), so that
@@ -1876,11 +1885,15 @@ impl Tool for GestureTool {
                 };
                 self.redraw = if self.draws_path() && !self.smoothing && self.extend.is_none() { self.find_redraw(cx, p) } else { None };
                 // A path continued starts at its end, one redrawn on it; a new one at the press,
-                // or on the grid or a pixel when they snap. A straight line is constrained from the
+                // or on a pixel when its ends snap (a straight line's on the grid too). A straight line is constrained from the
                 // end it continues, so it starts there.
                 let start = if let Some((_, _, end)) = extend.filter(|_| self.straight) {
                     end
-                } else if self.grid_snaps(cx) && !self.smoothing && self.extend.is_none() && self.redraw.is_none() {
+                } else if (if self.straight { self.grid_snaps(cx) } else { self.freehand_snaps(cx) })
+                    && !self.smoothing
+                    && self.extend.is_none()
+                    && self.redraw.is_none()
+                {
                     self.snap.press(cx, p, &[], None)
                 } else if self.knife_snaps(cx) {
                     // A straight Knife cut, its overlay and Shift's 45° steps start from the snapped point.
@@ -1905,8 +1918,8 @@ impl Tool for GestureTool {
                 self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
                 let p = self.constrained_drag(cx, p, ev.mods);
                 let mut end = p;
-                if self.grid_snaps(cx) && !self.smoothing && !self.straight {
-                    // Where the stroke would end on the grid or a pixel: taken on release.
+                if self.freehand_snaps(cx) && !self.smoothing && !self.straight {
+                    // Where the stroke would end on a pixel: taken on release.
                     end = self.snap.drag(cx, p, None);
                 }
                 let p = if self.line_end_snaps(cx) {
@@ -1933,7 +1946,7 @@ impl Tool for GestureTool {
                 } else if self.points.last().is_some_and(|l| l.distance(p) < cx.tol(1.0)) || self.points.len() >= crate::MAX_STROKE_SAMPLES {
                     // A release here keeps the last point unless it snaps (`Up`), so the ring
                     // follows the point `finish` will test.
-                    let kept = self.points.last().copied().filter(|l| l.distance(p) < cx.tol(1.0) && !self.grid_snaps(cx));
+                    let kept = self.points.last().copied().filter(|l| l.distance(p) < cx.tol(1.0) && !self.freehand_snaps(cx));
                     let release_end = kept.unwrap_or(end);
                     self.near_start = self.release_closes_near_start(cx, release_end);
                     self.connects = self.connects_at(cx, release_end).is_some();
@@ -1975,7 +1988,7 @@ impl Tool for GestureTool {
                 } else {
                     // A release within a pixel of the last step gives it the pen's pose there.
                     self.refresh_last_pose(ev);
-                    if self.grid_snaps(cx)
+                    if self.freehand_snaps(cx)
                         && !self.smoothing
                         && self.points.len() > 1
                         && let Some(last) = self.points.last_mut()
