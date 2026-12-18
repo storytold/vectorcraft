@@ -166,6 +166,16 @@ fn caret_character(text: &str, start: usize, end: usize, caret: usize) -> Option
     }
 }
 
+/// Whether selected characters occupy multiple layout lines, or a forward caret is immediately after an explicit return.
+fn selection_spans_text_lines(layout: &vectorcraft_text::TextLayout, text: &str, start: usize, end: usize, caret: usize) -> bool {
+    let selected_lines = end > start && layout.line_of(start) != layout.line_of(end - 1);
+    let caret_after_return = caret == end
+        && end > start
+        && text.get(..caret).is_some_and(|prefix| prefix.ends_with('\n') || prefix.ends_with('\u{2028}'))
+        && layout.line_of(start) != layout.line_of(end);
+    selected_lines || caret_after_return
+}
+
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
 /// centred on them, so a rotated view keeps it below): the selected artboards or the selection; on a blank canvas,
 /// which has no selection, the active artboard when part of it is in view, else the canvas's center. Empty with
@@ -198,17 +208,14 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
                     // the path and therefore do not share a common normal.
                     let line_layout = app.session.active().and_then(|st| {
                         let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
-                        Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx))
+                        Some((vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx), tx.plain_text()))
                     });
-                    let spans_lines = !on_path && line_layout.as_ref().is_some_and(|layout| layout.line_of(start) != layout.line_of(end));
+                    let spans_lines =
+                        !on_path && line_layout.as_ref().is_some_and(|(layout, text)| selection_spans_text_lines(layout, text, start, end, caret));
                     if spans_lines && caret == end {
                         let caret_points = app.session.active().and_then(|st| {
                             let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
-                            let text = tx.plain_text();
-                            if !text.get(..caret).is_some_and(|prefix| prefix.ends_with('\n') || prefix.ends_with('\u{2028}')) {
-                                return None;
-                            }
-                            let layout = line_layout.as_ref()?;
+                            let (layout, _) = line_layout.as_ref()?;
                             let (top, bottom) = vectorcraft_text::caret_position(layout, caret);
                             Some([tx.xf * top, tx.xf * bottom])
                         });
@@ -942,7 +949,8 @@ const TASK_BAR_UNITE: &str = "taskBar.unite";
 
 #[cfg(test)]
 mod tests {
-    use super::caret_character;
+    use super::{caret_character, selection_spans_text_lines};
+    use craft_geom::{Point, Rect, shapes};
 
     #[test]
     fn active_caret_character_uses_utf8_boundaries_in_both_directions() {
@@ -959,5 +967,28 @@ mod tests {
         assert_eq!(layout.lines.len(), 2);
         assert!(layout.lines[1].baseline - layout.lines[0].baseline < layout.lines[0].ascent + layout.lines[0].descent);
         assert_ne!(layout.line_of(0), layout.line_of(4), "byte ranges use actual laid-out line identities instead of a geometric gap threshold");
+    }
+
+    #[test]
+    fn selected_text_line_identity_respects_exclusive_wrap_boundaries_and_explicit_returns() {
+        let style = vectorcraft_doc::CharStyle { size: 20.0, ..Default::default() };
+        let mut wrapped = vectorcraft_doc::TextObject::point(Point::ZERO, "one two three", style.clone());
+        wrapped.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 100.0)) };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &wrapped);
+        assert!(layout.lines.len() > 1, "the narrow area wraps the text");
+        let (start, end) = (layout.lines[0].start, layout.lines[1].start);
+        assert_eq!(layout.line_of(start), layout.line_of(end - 1), "the exclusive range ends with its last selected byte on line one");
+        assert_ne!(layout.line_of(start), layout.line_of(end), "the exclusive endpoint itself belongs to line two");
+        assert!(
+            !selection_spans_text_lines(&layout, &wrapped.plain_text(), start, end, end),
+            "a range wholly on the first line stays whole at its wrapped boundary"
+        );
+
+        for text in ["one\ntwo", "one\u{2028}two"] {
+            let layout =
+                vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &vectorcraft_doc::TextObject::point(Point::ZERO, text, style.clone()));
+            let end = if text.contains('\u{2028}') { "one\u{2028}".len() } else { "one\n".len() };
+            assert!(selection_spans_text_lines(&layout, text, 0, end, end), "a forward caret after an explicit return advances to its next line");
+        }
     }
 }
