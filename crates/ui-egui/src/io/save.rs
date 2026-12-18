@@ -2060,7 +2060,7 @@ fn write_plan(
     // Capture the caller before background work leaves the request: it must never open a panel
     // or error dialog later, when answering_control has been reset.
     let by_control = app.automation_asked();
-    // The question whether the save may replace files is asked under the request's scope.
+    // Ask whether the save may replace files and resolve recent paths under the request's scope.
     let asked_scope = ScopeHandle::capture();
     // The watcher records the written file only when this scope may read it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2195,7 +2195,7 @@ fn write_plan(
         }
         let path = r["path"].as_str().unwrap_or_default().to_string();
         if retargets {
-            note_recent(app, &path);
+            asked_scope.run(|| note_recent(app, &path));
             // The files written beside the document's file, which its next save replaces.
             let beside = ["files", "linked"].iter().flat_map(|k| r[*k].as_array().into_iter().flatten()).filter_map(Value::as_str);
             let beside: Vec<String> = beside.filter(|p| *p != path).map(str::to_string).collect();

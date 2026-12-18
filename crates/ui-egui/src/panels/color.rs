@@ -32,7 +32,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, Paint};
 
-use super::{Live, active_paint, color_json, live_run, proxy_events, try_live_run};
+use super::{Live, active_paint, color_json, proxy_events, try_live_run};
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_event};
 
@@ -172,15 +172,26 @@ pub(crate) fn picked_color(p: &PickedColor) -> Color {
 /// field) in the CMYK sliders goes in as CMYK, so the sliders don't switch to RGB (#11407). It goes through the front
 /// document's color settings, as the document stores an RGB colour given to it, so the colour shown is the one picked.
 /// Other modes keep the pick as picked: a colour picked in the Grayscale sliders is not made gray, and an RGB pick in
-/// the HSB or Web Safe RGB sliders is not snapped to the web-safe colours.
+/// the HSB or Web Safe RGB sliders is not snapped to the web-safe colours. With Show CMYK and Gray Percents as Whole
+/// Numbers on, a pick that goes in as CMYK takes whole percents, as the sliders show and take them.
 fn picked_in(app: &VectorcraftApp, mode: Option<ColorPanelMode>, p: &PickedColor) -> Color {
     let c = picked_color(p);
     match mode {
         Some(m) if p.model.is_none() && mode_model(m) == cms::Model::Cmyk && !holds(m, &c) => {
             let inks = app.session.active().map_or_else(cms::active, |st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc));
-            inks.convert(&c, cms::Model::Cmyk, inks.settings().intent)
+            let converted = inks.convert(&c, cms::Model::Cmyk, inks.settings().intent);
+            if app.session.prefs.whole_ink_percents { whole_percents(converted) } else { converted }
         }
         _ => c,
+    }
+}
+
+/// `c` with its CMYK inks at the nearest whole percent; a colour in another model as it is.
+fn whole_percents(c: Color) -> Color {
+    let whole = |v: f32| (v * 100.0).round() / 100.0;
+    match c {
+        Color::Cmyk { c, m, y, k } => Color::cmyk(whole(c), whole(m), whole(y), whole(k)),
+        other => other,
     }
 }
 
@@ -509,25 +520,38 @@ pub(crate) fn recolor_stop(
 }
 
 /// [`apply`] a color chosen in the panel; once the pick ends, it also becomes the Color Guide's
-/// base color.
+/// base color. A pick that fails, as with no document open or while a plug-in run holds the documents, does not
+/// become the base, and its error shows in the status line.
 fn choose(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind: bool) {
-    if phase == Live::Released {
-        super::color_guide::choose_base(app, c);
+    match try_apply(app, tgt, c, phase, behind) {
+        Ok(()) if phase == Live::Released => super::color_guide::choose_base(app, c),
+        Ok(()) => {}
+        Err(e) => app.status(e),
     }
-    apply(app, tgt, c, phase, behind);
+}
+
+/// [`apply_tint`] a tint chosen with the T slider; once the drag ends, the tinted swatch also becomes the Color
+/// Guide's base color. A tint that fails, as with no document open or while a plug-in run holds the documents, does
+/// not become the base, and its error shows in the status line.
+fn choose_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) {
+    match apply_tint(app, tgt, tint, t, phase) {
+        Ok(()) if phase == Live::Released => {
+            super::color_guide::choose_linked_base(app, tint.base.tinted(t), Some((tint.swatch.clone(), t)));
+        }
+        Ok(()) => {}
+        Err(e) => app.status(e),
+    }
 }
 
 /// Set the target's tint of its swatch to `t` (0..1), keeping the link (the T slider).
-fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) {
+fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) -> Result<(), String> {
     match tgt {
-        Target::Stop { paint: Paint::Gradient(_), index, .. } => {
-            let _ = recolor_stop(app, *index, |app| {
-                super::gradient::edit_stop(app, *index, json!({"swatch": tint.swatch, "tint": t * 100.0}), false, None, phase)
-            });
-        }
+        Target::Stop { paint: Paint::Gradient(_), index, .. } => recolor_stop(app, *index, |app| {
+            super::gradient::edit_stop(app, *index, json!({"swatch": tint.swatch, "tint": t * 100.0}), false, None, phase)
+        }),
         _ => {
             let cmd = super::proxy_cmd(app, false);
-            live_run(app, "Color", cmd, json!({"swatch": tint.swatch, "tint": t * 100.0}), phase);
+            try_live_run(app, "Color", cmd, json!({"swatch": tint.swatch, "tint": t * 100.0}), phase)
         }
     }
 }
@@ -600,20 +624,19 @@ fn mode_changes(app: &VectorcraftApp, tgt: &Target, mode: ColorPanelMode) -> boo
 /// Invert (`invert`) or Complement, as the panel menu's items do: a gradient stop or freeform point
 /// is recolored in place, and a solid color or a "?" proxy goes through `paint.invert` or
 /// `paint.complement` (each selected object keeps its color model). Without a color or a "?"
-/// proxy nothing changes. With `behind` (Alt held) the command recolors the inactive proxy instead.
-fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) {
+/// proxy nothing changes. With `behind` (Alt held) the command recolors the inactive proxy instead. Returns the
+/// recolor's error, as with no document open.
+fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) -> Result<(), String> {
     let (cmd, f): (&str, fn(&Color) -> Color) =
         if invert { ("paint.invert", Color::invert_keep_model) } else { ("paint.complement", Color::complement_keep_model) };
     if behind {
-        app.run(cmd, json!({ "stroke": app.session.fill_active })).ok();
-        return;
+        return app.run(cmd, json!({ "stroke": app.session.fill_active })).map(drop);
     }
     match (tgt, tgt.color()) {
-        (Target::Stop { .. } | Target::Point { .. }, Some(c)) => apply(app, tgt, f(&c), Live::Released, false),
-        (_, color) if color.is_some() || mixed_now(app) => {
-            app.run(cmd, json!({})).ok();
-        }
-        _ => {}
+        (Target::Stop { .. } | Target::Point { .. }, Some(c)) => try_apply(app, tgt, f(&c), Live::Released, false),
+        // With no document open the command gives its error, whatever the proxy shows.
+        (_, color) if color.is_some() || mixed_now(app) || app.session.active().is_none() => app.run(cmd, json!({})).map(drop),
+        _ => Ok(()),
     }
 }
 
@@ -652,19 +675,17 @@ fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: 
     }
     if let (Some(event), Some(tint)) = (&out.tint, tgt.tint()) {
         apply_event(app, event, &EditPath::Preview, &mut |app, percent: &f32, phase| {
-            let t = (percent / 100.0).clamp(0.0, 1.0);
-            if phase == Live::Released {
-                super::color_guide::choose_linked_base(app, tint.base.tinted(t), Some((tint.swatch.clone(), t)));
-            }
-            apply_tint(app, tgt, tint, t, phase);
+            choose_tint(app, tgt, tint, (percent / 100.0).clamp(0.0, 1.0), phase);
         });
     }
     if let Some(which) = out.none {
         let cmd = super::proxy_cmd(app, which != active);
-        app.run(cmd, json!({"none": true})).ok();
+        super::run_or_report(app, cmd, json!({"none": true}));
     }
-    if let Some(r) = out.recolor {
-        recolor(app, tgt, r.invert, r.other);
+    if let Some(r) = out.recolor
+        && let Err(e) = recolor(app, tgt, r.invert, r.other)
+    {
+        app.status(e);
     }
     if let Some(pair) = &out.pair {
         proxy_events(app, pair);
@@ -776,7 +797,7 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
     let recent_labels: Vec<_> = stored.iter().map(|color| Some(super::libraries::own_value(color).into())).collect();
     let before = place.settings(&app.ui);
     let mut settings = before;
-    let out = ColorPanel::new(Bind::bound(&mut settings), [fill_color, stroke_color])
+    let panel = ColorPanel::new(Bind::bound(&mut settings), [fill_color, stroke_color])
         .layout(LAYOUT)
         .wells(wells, Bind::given(active))
         .edited(edited)
@@ -791,8 +812,13 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
         .working_rgb(&WorkingRgb)
         // A double click right of an R, G or B field switches percent and 0 to 255. The units buttons also
         // take Enter, Space and accessibility activation; `ui.colorRgbPercent` remains a shortcut path.
-        .rgb_units_cell(true)
-        .show(ui);
+        .rgb_units_cell(true);
+    // With no document open the panel has nothing to paint: its wells, sliders and chips are dimmed.
+    let out = if super::paint_controls_enabled(app) {
+        panel.show(ui)
+    } else {
+        craft::ui::runtime::env::with_env(ui, |env| env.enabled = Some(false), |ui| panel.show(ui))
+    };
     place.keep(&mut app.ui, settings);
     apply_with(app, &tgt, active_target, &out, shown_mode);
     let now = app.ui.color_panel.mode;
@@ -812,8 +838,8 @@ fn carry_out(app: &mut VectorcraftApp, tgt: &Target, action: ColorPanelAction) -
                 ctx.copy_text(text);
             }
         }
-        ColorPanelAction::Invert => recolor(app, tgt, true, false),
-        ColorPanelAction::Complement => recolor(app, tgt, false, false),
+        ColorPanelAction::Invert => recolor(app, tgt, true, false)?,
+        ColorPanelAction::Complement => recolor(app, tgt, false, false)?,
         ColorPanelAction::NewSwatch => {
             if app.session.active().is_none() {
                 return Err(tl!("No document").into());
@@ -861,8 +887,13 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let rows = shown(app, &tgt);
     for place in [Place::Panel, Place::Popup] {
         for (command, state) in ColorPanelMenu::states(LAYOUT, &place.settings(&app.ui), &rows, has_color) {
-            let state =
-                if command == ColorPanelCommand::NewSwatch && !crate::menus::enabled(app, "swatch.new") { state.enabled(false) } else { state };
+            // With no document open Invert and Complement have nothing to paint.
+            let off = match command {
+                ColorPanelCommand::NewSwatch => !crate::menus::enabled(app, "swatch.new"),
+                ColorPanelCommand::Invert | ColorPanelCommand::Complement => !super::paint_controls_enabled(app),
+                _ => false,
+            };
+            let state = if off { state.enabled(false) } else { state };
             states.set(place.command(command), state);
         }
     }

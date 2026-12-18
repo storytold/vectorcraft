@@ -73,6 +73,17 @@ fn oklch_sliders_follow_the_active_documents_rgb_space() {
     assert_eq!(p.app().ui.color_wheel.sliders, super::color_wheel::Sliders::Oklch);
 }
 
+/// With no document open the panel has nothing to paint, so its wheel is dimmed; a new document turns it on.
+#[test]
+fn with_no_document_the_color_wheel_is_dimmed() {
+    let mut panel = crate::tests::panel_harness::Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
+    panel.frame();
+    assert!(!panel.enabled("Color wheel"), "no document: the wheel is dimmed");
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Color wheel"), "a document: the wheel takes input");
+}
+
 /// The app shown through the panel's `show`, driven by the parts' names and keys.
 // PLAN: sh.SH4 `crate::testing::ui_context()` has no entry point on `Fixture` here, so the app's fonts are not installed.
 pub(super) struct Panel {

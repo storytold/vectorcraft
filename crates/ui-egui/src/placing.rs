@@ -576,7 +576,10 @@ pub fn poll(app: &mut VectorcraftApp) {
         let r = p.ready.take().unwrap_or_else(|| Err("the file stopped being read (please report this bug)".to_string()));
         // The status bar no longer says it is placing.
         clear_status(app, &p);
+        // A file placed into the document the Home screen covers shows the document again.
+        let covered = crate::menus::covered_document(app);
         p.scope.clone().run(|| finish(app, &p, r));
+        crate::menus::reveal_changed(app, covered);
         if let Some(chain) = p.chain
             && !app.placing.swatch_paste.as_ref().is_some_and(|waiting| waiting.chain == chain)
         {

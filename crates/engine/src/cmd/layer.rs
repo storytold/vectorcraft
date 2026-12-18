@@ -353,6 +353,9 @@ fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
             }
         } else {
             let name = if xml_id { vectorcraft_doc::xml_id::to_object_name(v) } else { v.to_string() };
+            if n.extras().auto_layer_name.is_some() {
+                n.extras_mut().auto_layer_name = None;
+            }
             n.name = Some(name.chars().take(512).collect());
         }
     }
@@ -410,7 +413,11 @@ fn changes_options(n: &Node, p: &Value, xml_id: bool) -> bool {
         NodeKind::Layer { color, template, printable, preview, dim_images, .. } => Some((*color, *template, *printable, *preview, *dim_images)),
         _ => None,
     };
-    after.name != n.name || after.visible != n.visible || after.locked != n.locked || options(&after) != options(n)
+    after.extras().auto_layer_name != n.extras().auto_layer_name
+        || after.name != n.name
+        || after.visible != n.visible
+        || after.locked != n.locked
+        || options(&after) != options(n)
 }
 
 /// Bad values in Layer Options params, as an error for `cmd`.
@@ -730,12 +737,21 @@ fn highlight(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.setProps";
     let xml_id = s.prefs.identify_objects_by == "xmlId";
-    check_options(C, p, xml_id)?;
     // A ruler guide's row takes visible and locked: its own eye and lock.
     let ids = rows_or_guides_param(s, p, C, true)?;
     if ids.is_empty() {
         return Err(bad(C, "no rows"));
     }
+    // An explicit assignment of the stored name makes an automatic name authored.
+    // It needs no XML ID conversion, even when the stored name contains spaces.
+    let same_automatic_name = str_param(p, "name").is_some_and(|name| {
+        s.doc().is_ok_and(|st| {
+            ids.iter().all(|id| st.doc.node(*id).is_some_and(|n| n.name.as_deref() == Some(name)))
+                && ids.iter().any(|id| st.doc.node(*id).is_some_and(|n| n.extras().auto_layer_name.is_some()))
+        })
+    });
+    let xml_id = xml_id && !same_automatic_name;
+    check_options(C, p, xml_id)?;
     if let Some(v) = str_param(p, "name").filter(|v| !v.trim().is_empty()) {
         let name = if xml_id { vectorcraft_doc::xml_id::to_object_name(v) } else { v.to_string() };
         super::buildcmds::check_part_name(&s.doc()?.doc, &ids, &name)?;

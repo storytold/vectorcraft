@@ -359,6 +359,216 @@ fn a_key_press_a_dialog_takes_rebuilds_the_menus_once() {
     assert_eq!(rebuilds(&mut app, vec![press(true), press(false)]), 1, "a key the dialog takes rebuilds the menus once");
 }
 
+/// A click away from the canvas builds the menus' states again once, at its release: the frame with its press keeps
+/// them. A click whose press and release come in one host frame builds them once too, and so does a press on the tab
+/// whose release comes on the canvas.
+#[test]
+fn a_click_away_from_the_canvas_rebuilds_the_menus_at_its_release() {
+    use egui::accesskit::Role;
+    if !crate::testing::in_own_process("menus::tests::a_click_away_from_the_canvas_rebuilds_the_menus_at_its_release") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let before = app.menus.rebuilds;
+        let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+        let out = crate::testing::app_frame(app, &ctx, raw);
+        (app.menus.rebuilds - before, out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default())
+    };
+    let (_, nodes) = frame(&mut app, vec![]);
+    // The shown panel's own tab: a click on it changes nothing the menus show.
+    let tab = nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Tab && n.label() == Some("Properties") && n.is_selected() == Some(true))
+        .and_then(|(_, n)| n.bounds())
+        .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        .expect("the selected Properties tab in the default dock has bounds");
+    assert!(!app.canvas_view().expect("the canvas is drawn").rect.contains(tab), "the tab is away from the canvas");
+    let button = |pressed| egui::Event::PointerButton { pos: tab, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, vec![egui::Event::PointerMoved(tab)]);
+    assert_eq!(frame(&mut app, vec![]).0, 0, "a frame with no input keeps the menus");
+    assert_eq!(frame(&mut app, vec![button(true)]).0, 0, "the press keeps the menus");
+    assert_eq!(frame(&mut app, vec![button(false)]).0, 1, "the release rebuilds them once");
+    assert_eq!(frame(&mut app, vec![]).0, 0, "the frame after the click keeps them");
+    // egui can hold back a release that came in the press's frame until the next pass.
+    let one_frame = frame(&mut app, vec![button(true), button(false)]).0 + frame(&mut app, vec![]).0;
+    assert_eq!(one_frame, 1, "a press and release in one frame rebuild them once");
+    // While the Type tool edits text, a press on the tab still keeps the menus: only a press on the canvas moves the
+    // caret.
+    app.select_tool("type");
+    frame(&mut app, vec![]);
+    let at = app.canvas_view().expect("the canvas is drawn").rect.center();
+    let on_canvas = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, vec![egui::Event::PointerMoved(at), on_canvas(true)]);
+    frame(&mut app, vec![on_canvas(false)]);
+    frame(&mut app, vec![]);
+    assert!(app.session.tool_wants_text(), "the click starts editing new type");
+    frame(&mut app, vec![egui::Event::PointerMoved(tab)]);
+    assert_eq!(frame(&mut app, vec![button(true)]).0, 0, "the press on the tab keeps the menus while editing");
+    assert_eq!(frame(&mut app, vec![button(false)]).0, 1, "its release rebuilds them once");
+    // A press on the tab that ends with a release on the canvas rebuilds them at that release.
+    app.select_tool("selection");
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    assert_eq!(frame(&mut app, vec![egui::Event::PointerMoved(tab), button(true)]).0, 0, "the press on the tab keeps the menus");
+    let dock = crate::panel_docking::menu_key(&app.ui);
+    // Move and release in the same pass so the tab drag does not start.
+    let (rebuilds, _) = frame(&mut app, vec![egui::Event::PointerMoved(at), on_canvas(false)]);
+    let pass = model::input_pass(&ctx);
+    assert_eq!(app.canvas.pressed_at, Some(pass), "the canvas classifies the release as its input");
+    assert_eq!(crate::panel_docking::menu_key(&app.ui), dock, "the release leaves the dock unchanged");
+    assert_eq!(rebuilds, 1, "a release on the canvas after a press on the tab rebuilds them once");
+}
+
+/// A press away from the canvas waits for its own button's release, even if another button is pressed and released on
+/// the canvas meanwhile. A click wholly on the canvas leaves the menu state unchanged.
+#[test]
+fn a_press_away_from_the_canvas_waits_for_its_own_buttons_release() {
+    if !crate::testing::in_own_process("menus::tests::a_press_away_from_the_canvas_waits_for_its_own_buttons_release") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let pos = egui::pos2(10.0, 10.0);
+    let event = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+    // Whether the pass counts input, given the canvas's classification of its pointer events.
+    let counts = |app: &mut VectorcraftApp, events: Vec<egui::Event>, on_canvas: bool, canvas_presses: u8| {
+        let before = model::last_press(app, &ctx);
+        let mut counted = false;
+        crate::testing::part_frame(app, &ctx, egui::RawInput { events, ..Default::default() }, |app, ui| {
+            let pass = model::input_pass(ui.ctx());
+            app.canvas.pressed_at = on_canvas.then_some(pass);
+            app.canvas.pointer_presses_at = (canvas_presses != 0).then_some((pass, canvas_presses));
+            counted |= model::last_press(app, ui.ctx()) != before;
+        });
+        counted
+    };
+    use egui::PointerButton::{Middle, Primary};
+    let primary_bit = 1_u8 << (Primary as usize);
+    let middle_bit = 1_u8 << (Middle as usize);
+    assert!(!counts(&mut app, vec![event(Primary, true)], true, primary_bit), "a press on the canvas");
+    assert!(!counts(&mut app, vec![event(Primary, false)], true, 0), "its release on the canvas");
+    assert!(!counts(&mut app, vec![event(Primary, true)], false, 0), "a press away from the canvas");
+    assert!(!counts(&mut app, vec![event(Middle, true)], true, middle_bit), "another button's press on the canvas");
+    assert!(!counts(&mut app, vec![event(Middle, false)], true, 0), "that button's release on the canvas");
+    assert!(counts(&mut app, vec![event(Primary, false)], true, 0), "the first button's release on the canvas");
+    assert!(!counts(&mut app, vec![], false, 0), "the pass after it");
+}
+
+/// Native menu sync reads the release during the pass, and frame input reads it again after the pass ends.
+#[test]
+fn an_off_canvas_release_counts_once_across_reads_of_the_same_pass() {
+    if !crate::testing::in_own_process("menus::tests::an_off_canvas_release_counts_once_across_reads_of_the_same_pass") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let raw = |pressed| egui::RawInput {
+        events: vec![egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    crate::testing::part_frame(&mut app, &ctx, raw(true), |_, _| {});
+    let before = model::last_press(&mut app, &ctx);
+    let mut during = None;
+    crate::testing::part_frame(&mut app, &ctx, raw(false), |app, ui| {
+        during = model::last_press(app, ui.ctx());
+    });
+    assert!(during.is_some() && during != before, "the release counts during the pass");
+    assert_eq!(model::last_press(&mut app, &ctx), during, "reading the release after the pass keeps the same value");
+}
+
+/// A release away from the canvas in a pass that asks for a rerun counts: the rerun's pass carries no events.
+#[test]
+fn an_off_canvas_release_counts_when_its_pass_is_rerun() {
+    if !crate::testing::in_own_process("menus::tests::an_off_canvas_release_counts_when_its_pass_is_rerun") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    let canvas = app.canvas_view().expect("the canvas is drawn").rect;
+    let away = egui::pos2(canvas.center().x, (canvas.min.y - 1.0).max(0.0) / 2.0);
+    assert!(!canvas.contains(away), "the point is away from the canvas");
+    let button = |pressed| egui::Event::PointerButton { pos: away, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>, rerun: bool| {
+        let mut passes = 0;
+        crate::testing::part_frame(app, &ctx, egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |app, ui| {
+            passes += 1;
+            app.tick(ui.ctx());
+            app.ui(ui);
+            if rerun && passes == 1 {
+                ui.ctx().request_discard("menus test");
+            }
+        });
+        passes
+    };
+    frame(&mut app, vec![egui::Event::PointerMoved(away), button(true)], false);
+    let before = model::last_press(&mut app, &ctx);
+    assert_eq!(frame(&mut app, vec![button(false)], true), 2, "the release's pass is rerun");
+    assert_ne!(model::last_press(&mut app, &ctx), before, "the release counts");
+}
+
+/// The first counted key in a replacement context can arrive with the same pass number as the last counted key.
+#[test]
+fn counted_input_advances_when_a_replacement_context_reuses_a_pass_number() {
+    if !crate::testing::in_own_process("menus::tests::counted_input_advances_when_a_replacement_context_reuses_a_pass_number") {
+        return;
+    }
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let count_key = |app: &mut VectorcraftApp, ctx: &egui::Context| {
+        app.adopt_context(ctx);
+        let key = egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let mut first = None;
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| {
+            first.get_or_insert_with(|| (ui.ctx().cumulative_pass_nr(), model::last_press(app, ui.ctx())));
+        });
+        out.textures_delta.clear();
+        first.expect("egui ran the input pass")
+    };
+    let ctx = crate::testing::ui_context();
+    assert_eq!(model::last_press(&mut app, &ctx), None, "no input has been counted yet");
+    let (pass, token) = count_key(&mut app, &ctx);
+    assert!(token.is_some(), "the first key counts");
+    let fresh = crate::testing::ui_context();
+    let (fresh_pass, fresh_token) = count_key(&mut app, &fresh);
+    assert_eq!(fresh_pass, pass, "the replacement context reuses the same pass number");
+    assert!(fresh_token.is_some() && fresh_token != token, "the key in the replacement context advances the counter");
+}
+
+/// A press on the canvas and a release away from it can share an input time. The release counts in its own pass.
+#[test]
+fn an_off_canvas_release_counts_in_a_new_pass_with_the_same_input_time() {
+    if !crate::testing::in_own_process("menus::tests::an_off_canvas_release_counts_in_a_new_pass_with_the_same_input_time") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let raw = |pressed| egui::RawInput {
+        time: Some(1.0),
+        events: vec![egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let before = model::last_press(&mut app, &ctx);
+    crate::testing::part_frame(&mut app, &ctx, raw(true), |app, ui| {
+        let pass = model::input_pass(ui.ctx());
+        app.canvas.pressed_at = Some(pass);
+        app.canvas.pointer_presses_at = Some((pass, 1_u8 << (egui::PointerButton::Primary as usize)));
+        assert_eq!(model::last_press(app, ui.ctx()), before, "the canvas press keeps the menus");
+    });
+    let before = model::last_press(&mut app, &ctx);
+    crate::testing::part_frame(&mut app, &ctx, raw(false), |app, ui| {
+        assert_ne!(model::last_press(app, ui.ctx()), before, "the release counts in its own pass");
+    });
+}
+
 /// Show or Hide Panels, which the framework runs itself (Tab) with no app command, takes the check marks off the Window
 /// menu's panel rows.
 #[test]
@@ -1562,6 +1772,117 @@ fn update_selection_follows_save_selection_and_needs_a_recall() {
     invoke(&mut app, "select.update", json!({}));
     app.run("select.none", json!({})).unwrap();
     assert_eq!(app.run("select.recall1", json!({})).unwrap()["count"], 2);
+}
+
+/// #8521: Type > Change Case while the Type tool has characters selected changes those
+/// characters only; with a caret alone it changes the whole object, as with the object selected.
+#[test]
+fn change_case_from_the_menu_changes_the_characters_the_type_tool_selects() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("text.create", json!({"x": 40, "y": 40, "text": "hello world"})).unwrap()["id"].as_u64().unwrap();
+    let plain = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 11}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "hello WORLD");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 3, "caret": 3}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "HELLO WORLD");
+}
+
+/// #8521: a case can be shorter in bytes (`ſ` upper case is `S`): after Change Case the Type tool
+/// still selects the characters it changed, so a second Change Case leaves the next one alone.
+#[test]
+fn change_case_from_the_menu_keeps_the_changed_characters_selected() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("text.create", json!({"x": 40, "y": 40, "text": "ſx"})).unwrap()["id"].as_u64().unwrap();
+    let plain = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    app.session.select_tool("type", Default::default()).unwrap();
+    // Selected from the end back: the anchor stays at the end.
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 0}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "Sx");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(id), 0, 1)));
+    assert_eq!(app.session.tool_options()["anchor"], json!(1));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "Sx", "the x was never selected");
+    // Undo leaves a caret, as after any change the Type tool did not make.
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 2}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "SX");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(id), 1, 2)));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain(&app), "Sx");
+    let (_, a, b) = crate::panels::character::text_editing(&app).unwrap();
+    assert_eq!(a, b, "nothing selected after Undo");
+}
+
+/// #8521: in threaded text, Type > Change Case keeps exactly the changed characters selected, when
+/// the case makes them wider and the characters after them flow into the next frame, and when it
+/// makes them narrower and characters flow back.
+#[test]
+fn change_case_from_the_menu_keeps_the_selection_while_threaded_text_flows() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("text.thread.create", json!({})).unwrap();
+    let plain = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    // "the quick brown fox jumps over the lazy dog and keeps ", in the first frame.
+    let word = 54;
+    assert!(plain(&app, a).len() > word);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": word}));
+    let held = plain(&app, a).len();
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert!(plain(&app, a).len() < held, "the capitals are wider: text flows into the second frame");
+    assert_eq!(plain(&app, a)[..word], story[..word].to_uppercase());
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(a), 0, word)));
+    let held = plain(&app, a).len();
+    invoke(&mut app, "type.changeCase", json!({"case": "lower"}));
+    assert!(plain(&app, a).len() > held, "the small letters are narrower: text flows back");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(a), 0, word)));
+    assert_eq!(plain(&app, a) + &plain(&app, b), story, "only the selected characters changed");
+}
+
+/// #8521: after Select All in a frame of threaded text, Type > Change Case changes every frame of
+/// the story, not only the frame the Type tool edits.
+#[test]
+fn change_case_from_the_menu_after_select_all_changes_every_frame_of_a_threaded_story() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("text.thread.create", json!({})).unwrap();
+    let plain = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    assert!(!plain(&app, b).trim().is_empty(), "the story runs on into the second frame");
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+    app.run("select.all", json!({})).unwrap();
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app, a) + &plain(&app, b), story.to_uppercase());
 }
 
 #[test]

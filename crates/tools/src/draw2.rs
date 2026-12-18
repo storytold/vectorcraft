@@ -96,6 +96,21 @@ pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
     (size + variation * (2.0 * pressure.clamp(0.0, 1.0) - 1.0)).max(MIN_BRUSH_SIZE)
 }
 
+/// The status message when a stroke that varies with pressure could not follow the pen because it
+/// read full pressure at every point, as with a mouse or a pen whose driver sends no pressure.
+pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings";
+
+/// Show [`NO_PEN_PRESSURE`] when a released stroke that varies with pressure read full pressure at
+/// every point (`Some(false)`). Clear it when any point
+/// read less (`Some(true)`). Return no action when the release kept no pressure samples (`None`).
+/// The input comes from [`GestureTool::released_light`].
+pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
+    match released_light? {
+        false => Some(Action::Status(NO_PEN_PRESSURE.into())),
+        true => Some(Action::ClearStatus(NO_PEN_PRESSURE.into())),
+    }
+}
+
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
 pub const MIN_BRUSH_SIZE: f64 = 0.1;
 

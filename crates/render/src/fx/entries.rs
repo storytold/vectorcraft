@@ -1,4 +1,4 @@
-use super::raster::ViewCrop;
+use super::raster::{BandRasterRequest, ViewCrop};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
     Rect, Size, Weak, effects,
@@ -57,14 +57,15 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
     /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
     /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
-    /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback
-    /// and contour fallbacks.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool, usize),
+    /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback,
+    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
     /// document space. The remaining values record decode failures, omitted images, draft fallback
-    /// pixels, a stroke lobe fallback and contour fallbacks.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool, usize),
+    /// pixels, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether they
+    /// depend on the frame's allowance.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool, usize, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -93,6 +94,12 @@ pub(crate) struct ShadowEntry {
     pub(super) failed: u64,
     /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
     pub(super) lobe_fallback: bool,
+    /// How many Rasterize band fallbacks each reuse of this shadow reports.
+    pub(super) rasterize_band_fallbacks: u64,
+    /// The banded request, the reach of effects above the shadow, and their crop.
+    pub(super) band_request: Option<(BandRasterRequest, f64, Option<Rect>)>,
+    /// Source pixels the request plans for Rasterize bands in the silhouette.
+    pub(super) banded_pixels: u64,
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,
@@ -105,6 +112,8 @@ pub(super) struct Shadow {
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
     /// Whether the silhouette contains draft fallback pixels.
     pub(super) showed_still: bool,
+    /// Whether the silhouette depends on the frame's remaining Rasterize band work.
+    pub(super) band_work_fallback: bool,
     /// Raster to view pixels.
     pub(super) at: Affine,
     pub(super) mode: vectorcraft_doc::color::BlendMode,

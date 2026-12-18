@@ -46,6 +46,12 @@ const ERASE_TOLERANCE: f64 = 10.0;
 const MAX_STROKE_POINTS: usize = 100_000;
 /// Most anchors one command edits at once.
 const MAX_ANCHORS: usize = 2_000_000;
+/// The tests after which an Anchor Eraser Brush stroke is refused, counted after each anchor: one
+/// per anchor, and one per brush segment that [`Brush`] lists near an anchor and that is tried
+/// against it.
+const MAX_BRUSH_TESTS: usize = 100_000_000;
+/// Tests the Anchor Eraser Brush makes before it checks for a cancel again, at the next anchor.
+const CANCEL_EVERY: usize = 65_536;
 /// The narrowest a brush gets at the lightest pen pressure (pt).
 const MIN_RADIUS: f64 = 0.05;
 /// The widest brush (pt).
@@ -64,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Anchor Eraser Brush",
             [],
             None,
-            "{points: [[x, y] | [x, y, pressure 0..1]…] (the brush's path, at most 100000 points), diameter?: pt 0.1..2500 (20; a point's pressure scales it), tolerance?: 1..100 (10; the outline may move up to tolerance × 0.02 pt), ignoreTolerance?: bool (false: every anchor under the brush that can go goes, its neighbours refitted), plain?: bool (false: true deletes them without refitting the handles beside them), ids?: [id…] (default: the selection)} remove the anchors of the paths under the objects that the brush passes over and that can go while the outline stays within the tolerance, as one undo step; open ends stay → {ids, removed}",
+            "{points: [[x, y] | [x, y, pressure 0..1]…] (the brush's path, at most 100000 points), diameter?: pt 0.1..2500 (20; a point's pressure scales it), tolerance?: 1..100 (10; the outline may move up to tolerance × 0.02 pt), ignoreTolerance?: bool (false: every anchor under the brush that can go goes, its neighbors refitted), plain?: bool (false: true deletes them without refitting the handles beside them), ids?: [id…] (default: the selection)} remove the anchors of the paths under the objects that the brush passes over and that can go while the outline stays within the tolerance, as one undo step; open ends stay; a stroke is refused once it has made more than 100000000 tests (one per anchor, and one per brush segment near an anchor tried against it) → {ids, removed}",
             has_selection,
             erase
         ),
@@ -276,17 +282,105 @@ fn stroke(p: &Value, radius: f64, cmd: &str) -> Result<Vec<(Point, f64)>> {
         .collect()
 }
 
-/// Does the brush, sweeping through `pts`, cover `q`?
-fn under_brush(pts: &[(Point, f64)], q: Point) -> bool {
-    let hit = |(a, ra): (Point, f64), (b, rb): (Point, f64)| {
-        let ab = b - a;
-        let len2 = ab.hypot2();
-        let t = if len2 > 0.0 { ((q - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        q.distance(a + ab * t) <= ra + (rb - ra) * t
-    };
-    match pts {
-        [only] => hit(*only, *only),
-        _ => pts.windows(2).any(|w| matches!(w, [a, b] if hit(*a, *b))),
+/// Is `q` within the brush's radius of the nearest point to it on the segment from `(a, ra)` to
+/// `(b, rb)` (point, radius), the radius there taken in proportion between `ra` and `rb`?
+fn segment_covers((a, ra): (Point, f64), (b, rb): (Point, f64), q: Point) -> bool {
+    let ab = b - a;
+    let len2 = ab.hypot2();
+    let t = if len2 > 0.0 { ((q - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    q.distance(a + ab * t) <= ra + (rb - ra) * t
+}
+
+/// The brush's sweep through its points, indexed so that an anchor is tested only against the
+/// segments near it: each segment (a lone point is one of no length) is listed in the cells of a
+/// uniform grid that its box, grown by its wider radius, overlaps. An anchor outside every such
+/// box is not under the brush.
+struct Brush {
+    segments: Vec<((Point, f64), (Point, f64))>,
+    /// The box `[x0, y0, x1, y1]` holding every point the brush covers.
+    bounds: [f64; 4],
+    /// The side of a cell, and the cells across and down.
+    cell: f64,
+    cols: usize,
+    rows: usize,
+    /// The segments listed in each cell, row by row.
+    cells: Vec<Vec<u32>>,
+}
+
+/// The cell, of `n` from `origin` each `cell` wide, that `v` falls in: the first or last when it
+/// is outside them.
+fn cell_index(v: f64, origin: f64, cell: f64, n: usize) -> usize {
+    (((v - origin) / cell).floor().max(0.0) as usize).min(n.saturating_sub(1))
+}
+
+impl Brush {
+    /// Most cells across the grid's longer side.
+    const MAX_SIDE: usize = 512;
+
+    fn new(pts: &[(Point, f64)]) -> Self {
+        let segments: Vec<_> = match pts {
+            [only] => vec![(*only, *only)],
+            _ => pts.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None }).collect(),
+        };
+        let boxes: Vec<[f64; 4]> = segments.iter().map(|&s| Self::reach(s)).collect();
+        let bounds = boxes.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[a, b, c, d], r| {
+            [a.min(r[0]), b.min(r[1]), c.max(r[2]), d.max(r[3])]
+        });
+        let [x0, y0, x1, y1] = bounds;
+        let extent = (x1 - x0).max(y1 - y0);
+        let mut side =
+            if extent.is_finite() && extent > 0.0 { (segments.len() as f64).sqrt().ceil().clamp(1.0, Self::MAX_SIDE as f64) as usize } else { 1 };
+        // Coarser cells until the segments' listings stay in proportion to their number.
+        let (cell, cols, rows) = loop {
+            let cell = extent / side as f64;
+            let span = |lo: f64, hi: f64, n: usize| cell_index(hi, lo, cell, n) + 1;
+            let (cols, rows) = if side > 1 { (span(x0, x1, side), span(y0, y1, side)) } else { (1, 1) };
+            let listed = boxes.iter().fold(0usize, |sum, r| {
+                let across = cell_index(r[2], x0, cell, cols) - cell_index(r[0], x0, cell, cols) + 1;
+                let down = cell_index(r[3], y0, cell, rows) - cell_index(r[1], y0, cell, rows) + 1;
+                sum.saturating_add(across * down)
+            });
+            if side == 1 || listed <= 16 * segments.len() + cols * rows {
+                break (cell, cols, rows);
+            }
+            side /= 2;
+        };
+        let mut cells = vec![vec![]; cols * rows];
+        for (i, r) in boxes.iter().enumerate() {
+            for row in cell_index(r[1], y0, cell, rows)..=cell_index(r[3], y0, cell, rows) {
+                for col in cell_index(r[0], x0, cell, cols)..=cell_index(r[2], x0, cell, cols) {
+                    if let Some(listing) = cells.get_mut(row * cols + col) {
+                        listing.push(i as u32);
+                    }
+                }
+            }
+        }
+        Brush { segments, bounds, cell, cols, rows, cells }
+    }
+
+    /// The box `[x0, y0, x1, y1]` holding every point the segment covers, with room for rounding.
+    fn reach(((a, ra), (b, rb)): ((Point, f64), (Point, f64))) -> [f64; 4] {
+        let r = ra.max(rb);
+        let grow = r + 1e-6 * (1.0 + r + a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs()));
+        [a.x.min(b.x) - grow, a.y.min(b.y) - grow, a.x.max(b.x) + grow, a.y.max(b.y) + grow]
+    }
+
+    /// The segments that may cover `q`: none when it is outside the brush's bounds.
+    fn near(&self, q: Point) -> &[u32] {
+        let [x0, y0, x1, y1] = self.bounds;
+        if !(x0..=x1).contains(&q.x) || !(y0..=y1).contains(&q.y) {
+            return &[];
+        }
+        let at = cell_index(q.y, y0, self.cell, self.rows) * self.cols + cell_index(q.x, x0, self.cell, self.cols);
+        self.cells.get(at).map_or(&[], Vec::as_slice)
+    }
+
+    /// Does the brush cover `q`? Adds the number of segments it tested to `tests`.
+    fn covers(&self, q: Point, tests: &mut usize) -> bool {
+        self.near(q).iter().any(|&i| {
+            *tests = tests.saturating_add(1);
+            self.segments.get(i as usize).is_some_and(|&(a, b)| segment_covers(a, b, q))
+        })
     }
 }
 
@@ -330,35 +424,49 @@ fn erase(s: &mut Session, p: &Value) -> Result<Value> {
     let paths: Vec<(NodeId, &PathData)> = ids.iter().filter_map(|id| Some((*id, d.node(*id)?.path_data()?))).collect();
     check_size(paths.iter().map(|(_, p)| *p), C)?;
     let tol = if ignore { f64::INFINITY } else { tolerance * po::PT_PER_TOLERANCE };
+    vectorcraft_doc::cancel::check()?;
+    let brush = Brush::new(&pts);
+    let (mut tests, mut next_check) = (0usize, CANCEL_EVERY);
     let mut removed = 0;
     let mut changed = vec![];
     for (id, path) in paths {
         let mut key = s.doc()?.selection.key_anchor.filter(|(k, _)| *k == id).map(|(_, r)| r);
-        let subs: Vec<SubPath> = path
-            .subpaths
-            .iter()
-            .enumerate()
-            .map(|(si, sp)| {
-                let marked: Vec<bool> = sp.anchors.iter().map(|a| !pts.is_empty() && under_brush(&pts, a.p)).collect();
-                if !marked.contains(&true) {
-                    return sp.clone();
+        let mut subs = Vec::with_capacity(path.subpaths.len());
+        for (si, sp) in path.subpaths.iter().enumerate() {
+            vectorcraft_doc::cancel::check()?;
+            let mut marked = Vec::with_capacity(sp.anchors.len());
+            for a in &sp.anchors {
+                // Each anchor counts as one test too, so anchors far from the brush reach a check.
+                tests = tests.saturating_add(1);
+                if tests >= next_check {
+                    vectorcraft_doc::cancel::check()?;
+                    next_check = tests.saturating_add(CANCEL_EVERY);
                 }
-                let (out, origin) =
-                    if plain { delete_marked(sp, &marked) } else { po::keep_shape::simplify_anchors_keep_shape_with_origin(sp, tol, &marked) };
-                if let Some((sub, ai)) = key
-                    && sub == si
-                {
-                    key = origin.iter().position(|&old| old == ai).map(|i| (si, i));
+                marked.push(brush.covers(a.p, &mut tests));
+                if tests > MAX_BRUSH_TESTS {
+                    return Err(bad(C, "the stroke passes over too many anchors to erase at once; use a shorter stroke or fewer paths"));
                 }
-                out
-            })
-            .collect();
+            }
+            if !marked.contains(&true) {
+                subs.push(sp.clone());
+                continue;
+            }
+            let (out, origin) =
+                if plain { delete_marked(sp, &marked) } else { po::keep_shape::simplify_anchors_keep_shape_with_origin(sp, tol, &marked) };
+            if let Some((sub, ai)) = key
+                && sub == si
+            {
+                key = origin.iter().position(|&old| old == ai).map(|i| (si, i));
+            }
+            subs.push(out);
+        }
         let np = PathData::new(subs);
         if np != *path {
             removed += path.anchor_count().saturating_sub(np.anchor_count());
             changed.push((id, np, key));
         }
     }
+    vectorcraft_doc::cancel::check()?;
     edit_whole(s, "Anchor Eraser Brush", changed)?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "removed": removed }))
 }
