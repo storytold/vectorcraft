@@ -1953,8 +1953,9 @@ mod tests {
         let d: String = std::iter::once("M 0 0".to_owned()).chain((1..=2_100).map(|i| format!(" L {} {}", i % 190, (i * 7) % 190))).collect();
         panel.app().run("path.create", json!({ "d": d })).unwrap();
         runs_in(&mut panel, 12);
-        assert!(jobs.waiting() > 0, "the long path's thumbnail is queued as a job");
+        assert!(jobs.waiting() > 0, "a Layers thumbnail of the long path is queued as a job");
         assert!(runs_in(&mut panel, 1) > 0, "the body runs while its thumbnail waits");
+        assert!(!panel.next_frame_asked(), "the panel asks for no frame while the job waits");
         jobs.run_all();
         assert!(panel.next_frame_asked(), "the job's end asks for the frame that shows its picture");
         finish_requested_frames(&mut panel, "layers");
