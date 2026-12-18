@@ -10207,8 +10207,10 @@ without Preserve CMYK Numbers, a process color counts as printing on every proce
 ink converted to process counts as printing on every process plate too). Art inside a clip group or clipping
 layer counts only within the bounds of its clipping path. A symbol instance counts where its art draws, art with effects counts where the effects draw it, a brushed stroke counts as far as its brush art can paint,
 and an image whose shown pixels do not take its color counts as every plate. Transparency outside the objects being
-flattened that reaches such an image counts too. An image with see-through pixels, or flattened with
-`preserveAlpha`, is flattened as transparency. The
+flattened that reaches such an image counts too, whatever plates the image prints on, and so does an opaque
+colorized image whose pixels have alpha. An image with see-through pixels or pixels that cannot be decoded, an image
+colorized with Registration that PDF export would write in more than 2 GiB (512 MiB in the web app) at one byte per
+pixel for each process ink and each spot ink, or one flattened with `preserveAlpha`, is flattened as transparency. The
 Flattener Preview counts such an image among the transparent objects. An image that would be larger than 64 million pixels or longer than
 32,768 pixels a side at `lineArtPpi` or `gradientPpi` is made at the highest resolution that fits, so a long area is
 rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups

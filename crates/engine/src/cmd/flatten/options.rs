@@ -192,26 +192,32 @@ impl FlattenOptions {
     /// `white`, the document's Discard White Overprint ([`image_overprints_whole`]), on grayscale
     /// or 1-bit pixels that take it, and the image is not opaque ([`Node::colorize_opaque`]) yet.
     /// Made opaque, its white pixels put down no ink and, overprinting, leave the inks below on
-    /// every plate but its own. With Preserve Alpha the image stays transparency. `pixels` keeps
-    /// the pixel check of each image key, for images without pixels of their own.
-    pub(crate) fn keeps_overprinting_colorize(&self, d: &Document, n: &Node, white: &DiscardWhite, pixels: &mut HashMap<String, bool>) -> bool {
+    /// every plate but its own. With Preserve Alpha the image stays transparency. Pixels that
+    /// can't be decoded, and an image too large for the PDF writer to write in its color
+    /// ([`written_fits`]), are flattened. `pixels` keeps the pixel check of each image key, for
+    /// images without pixels of their own.
+    pub(crate) fn keeps_overprinting_colorize(
+        &self,
+        d: &Document,
+        n: &Node,
+        white: &DiscardWhite,
+        pixels: &mut HashMap<String, Option<(u32, u32)>>,
+    ) -> bool {
         let NodeKind::Image(im) = &n.kind else { return false };
+        let Some(color @ Paint::Solid { .. }) = n.extras().colorize.as_deref() else { return false };
         if !self.preserve_overprints
             || self.preserve_alpha
             || !image_overprints_whole(n, white, &d.images)
             || n.colorize_opaque()
-            || !matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }))
             || !self.counts_colorize(d, n)
         {
             return false;
         }
         // Pixels with alpha stay see-through when the image is made opaque, so they are flattened.
         let shown = d.shown_image(n, im);
-        let check = || d.image_blob(&shown).is_some_and(|b| b.takes_colorize() && b.gray_source().is_some() && !b.has_transparency());
-        if shown.pixels.is_some() || shown.link.is_some() {
-            return check();
-        }
-        *pixels.entry(shown.key.clone()).or_insert_with(check)
+        let check = || d.image_blob(&shown).filter(|b| b.takes_colorize() && b.gray_source().is_some()).and_then(opaque_size);
+        let size = if shown.pixels.is_some() || shown.link.is_some() { check() } else { *pixels.entry(shown.key.clone()).or_insert_with(check) };
+        size.is_some_and(|(w, h)| written_fits(written_samples(d, color), w, h))
     }
 
     /// The visible images under object `root` of `d` (itself included) that
@@ -225,7 +231,7 @@ impl FlattenOptions {
         d: &Document,
         root: NodeId,
         white: &DiscardWhite,
-        pixels: &mut HashMap<String, bool>,
+        pixels: &mut HashMap<String, Option<(u32, u32)>>,
         out: &mut HashMap<NodeId, String>,
     ) {
         let Some(n) = d.node(root) else { return };
@@ -247,7 +253,7 @@ impl FlattenOptions {
         n: &Node,
         white: &DiscardWhite,
         (knockout, inside): (bool, bool),
-        pixels: &mut HashMap<String, bool>,
+        pixels: &mut HashMap<String, Option<(u32, u32)>>,
         out: &mut HashMap<NodeId, String>,
     ) {
         if !n.visible {
@@ -345,11 +351,42 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     Ok(out)
 }
 
+/// The width and height of image `b` when every pixel decodes fully opaque; `None` when a pixel
+/// has alpha or the image can't be decoded.
+fn opaque_size(b: &vectorcraft_doc::ImageBlob) -> Option<(u32, u32)> {
+    b.alpha().filter(|(_, _, alpha)| alpha.iter().all(|&a| a == u8::MAX)).map(|(w, h, _)| (w, h))
+}
+
+/// How many color samples a pixel the PDF writer can write for an opaque image of `d` colorized
+/// in `color`: a Registration color has one for each process ink and each of the document's spot
+/// inks while PDF's DeviceN color space holds them all (32 colorants), any other color at most
+/// four.
+fn written_samples(d: &Document, color: &Paint) -> usize {
+    let inks = 4 + d.swatches_iter().filter(|w| w.spot).count();
+    if color.is_registration() && inks <= 32 { inks } else { 4 }
+}
+
+/// Whether a `width` × `height` image with `samples` color samples a pixel fits the bytes the PDF
+/// writer can write for one image ([`vectorcraft_doc::MAX_RASTER_ALLOC`]).
+fn written_fits(samples: usize, width: u32, height: u32) -> bool {
+    u64::try_from(samples)
+        .ok()
+        .and_then(|s| s.checked_mul(u64::from(width) * u64::from(height)))
+        .is_some_and(|bytes| bytes <= vectorcraft_doc::MAX_RASTER_ALLOC)
+}
+
 /// The plates of [`plates`]: C, M, Y and K bits and a spot ink name; `None` for any plate.
 type Plates = Option<(u8, Option<String>)>;
 
-/// One object of [`Painters`]: its id, where it can paint and the plates of each of its paints.
-type Painter = (NodeId, Rect, Vec<Plates>);
+/// One object of [`Painters`]: its id, where it can paint, the plates of each of its paints and
+/// whether it shows transparency.
+type Painter = (NodeId, Rect, Vec<Plates>, bool);
+
+/// [`Painters`]' index of its objects along one axis: tiers of indexes into its objects by their
+/// size along the axis. Each tier holds the objects between half its largest size and that size
+/// (the first tier, those up to 1 pt), with that largest size and each object's start along the
+/// axis, sorted by those starts.
+type Tiers = Vec<(f64, Vec<(f64, usize)>)>;
 
 /// The visible art of `d` outside template layers that puts down ink, each object with where it
 /// can paint and the plates of each of its paints (`spots`: the document's spot ink names;
@@ -360,10 +397,12 @@ type Painter = (NodeId, Rect, Vec<Plates>);
 pub(super) struct Painters<'a> {
     /// The objects as [`Self::add`] finds them.
     art: Vec<Painter>,
-    /// The objects by the width of where each can paint, from [`Self::art`]: each tier holds the
-    /// boxes between half its widest box's width and that width (the first tier, those up to 1 pt
-    /// wide), with the widest width and the boxes sorted by their left edges.
-    tiers: Vec<(f64, Vec<Painter>)>,
+    /// [`Self::art`] by the width of where each can paint, starting at its left edge.
+    columns: Tiers,
+    /// [`Self::art`] by the height of where each can paint, starting at its top edge.
+    rows: Tiers,
+    /// [`Self::opaque_pixels`] of each image key.
+    opaque: HashMap<String, bool>,
     spots: BTreeSet<String>,
     converts: bool,
     converted_spots: &'a BTreeSet<String>,
@@ -377,24 +416,21 @@ impl<'a> Painters<'a> {
     /// image made opaque would change what they composite with.
     pub(super) fn of(d: &'a Document, converts: bool, converted_spots: &'a BTreeSet<String>, transparent: &dyn Fn(&Node) -> bool) -> Self {
         let spots = d.spot_ink_names();
-        let mut out = Painters { art: vec![], tiers: vec![], spots, converts, converted_spots, symbols: d.symbol_boxes().with_brush_art() };
+        let mut out = Painters {
+            art: vec![],
+            columns: vec![],
+            rows: vec![],
+            opaque: HashMap::new(),
+            spots,
+            converts,
+            converted_spots,
+            symbols: d.symbol_boxes().with_brush_art(),
+        };
         for layer in &d.layers {
             out.add(layer, transparent, None);
         }
-        // Tier k holds the boxes more than 2^(k-1) and at most 2^k points wide.
-        let mut tiers: std::collections::BTreeMap<i32, Vec<Painter>> = Default::default();
-        for p in std::mem::take(&mut out.art) {
-            let w = p.1.x1 - p.1.x0;
-            let k = if w > 1.0 { w.log2().ceil().min(1024.0) as i32 } else { 0 };
-            tiers.entry(k).or_default().push(p);
-        }
-        out.tiers = tiers
-            .into_values()
-            .map(|mut art| {
-                art.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0));
-                (art.iter().map(|(_, r, _)| r.x1 - r.x0).fold(0.0, f64::max), art)
-            })
-            .collect();
+        out.columns = tiers(&out.art, |r| (r.x0, r.x1 - r.x0));
+        out.rows = tiers(&out.art, |r| (r.y0, r.y1 - r.y0));
         out
     }
 
@@ -477,6 +513,9 @@ impl<'a> Painters<'a> {
                 drawn_elsewhere = true;
             }
         }
+        // An opaque colorized image whose pixels are not all opaque (one relinked to such a file)
+        // composites those pixels with the art below it.
+        let see_through = see_through || n.colorize_opaque() && !self.opaque_pixels(n);
         if see_through {
             paints.push(None);
         }
@@ -488,7 +527,7 @@ impl<'a> Painters<'a> {
             (r, _) => r,
         };
         if let Some(r) = reach {
-            self.art.push((n.id, r, paints));
+            self.art.push((n.id, r, paints, see_through));
         }
     }
 
@@ -496,6 +535,19 @@ impl<'a> Painters<'a> {
     fn takes_colorize(&self, n: &Node, im: &vectorcraft_doc::ImageObject) -> bool {
         let d = self.symbols.document();
         d.image_blob(&d.shown_image(n, im)).is_some_and(|b| b.takes_colorize())
+    }
+
+    /// Whether every pixel image `n` shows decodes fully opaque ([`opaque_size`]), checked once for
+    /// each image key shown by images without pixels of their own.
+    fn opaque_pixels(&mut self, n: &Node) -> bool {
+        let d = self.symbols.document();
+        let NodeKind::Image(im) = &n.kind else { return false };
+        let shown = d.shown_image(n, im);
+        let check = || d.image_blob(&shown).and_then(opaque_size).is_some();
+        if shown.pixels.is_some() || shown.link.is_some() {
+            return check();
+        }
+        *self.opaque.entry(shown.key.clone()).or_insert_with(check)
     }
 
     /// [`plates`] of `p`, with a process color on every process plate when [`Self::converts`], and
@@ -512,23 +564,60 @@ impl<'a> Painters<'a> {
     /// Whether other art that reaches colorized image `n` can put ink on a plate the image's color
     /// prints on. Made opaque, the image's white pixels would print 0% on those plates and hide
     /// that ink. Art whose plates are not known (gradients, patterns, brushes, type, effects, other
-    /// images, symbols and blends) counts as reaching every plate.
+    /// images, symbols and blends) counts as reaching every plate, and art that shows transparency
+    /// counts whatever the image's plates are.
     pub(super) fn share_plates_with(&self, n: &Node) -> bool {
         let (Some(own), Some(at)) = (n.extras().colorize.as_deref().map(|p| self.plates(p)), self.reach(n, false)) else { return true };
-        self.near(at).any(|(id, r, paints)| {
-            *id != n.id && at.x0 <= r.x1 && r.y0 <= at.y1 && at.y0 <= r.y1 && paints.iter().any(|p| plates_meet(own.as_ref(), p.as_ref()))
+        self.near(at).any(|(id, r, paints, see_through)| {
+            *id != n.id
+                && at.x0 <= r.x1
+                && r.x0 <= at.x1
+                && r.y0 <= at.y1
+                && at.y0 <= r.y1
+                && (*see_through || paints.iter().any(|p| plates_meet(own.as_ref(), p.as_ref())))
         })
     }
 
-    /// The objects whose boxes start at or left of `at`'s right edge and within their tier's
-    /// widest width left of its left edge: the only ones that can reach `at`.
+    /// The objects that can reach `at`, from whichever of [`Self::columns`] and [`Self::rows`]
+    /// gives fewer: those whose boxes start at or before `at`'s far edge along the axis and within
+    /// their tier's largest size before its near edge.
     fn near(&self, at: Rect) -> impl Iterator<Item = &Painter> {
-        self.tiers.iter().flat_map(move |(widest, art)| {
-            let first = art.partition_point(|(_, r, _)| r.x0 < at.x0 - widest);
-            let last = art.partition_point(|(_, r, _)| r.x0 <= at.x1).max(first);
-            &art[first..last]
-        })
+        let columns = slices(&self.columns, at.x0, at.x1);
+        let rows = slices(&self.rows, at.y0, at.y1);
+        let count = |s: &[&[(f64, usize)]]| s.iter().map(|s| s.len()).sum::<usize>();
+        let fewer = if count(&columns) <= count(&rows) { columns } else { rows };
+        fewer.into_iter().flatten().map(|(_, i)| &self.art[*i])
     }
+}
+
+/// [`Tiers`] of `art` along the axis `extent` gives each box's start and size on.
+fn tiers(art: &[Painter], extent: impl Fn(&Rect) -> (f64, f64)) -> Tiers {
+    // Tier k holds the boxes more than 2^(k-1) and at most 2^k points in size.
+    let mut tiers: std::collections::BTreeMap<i32, Vec<(f64, f64, usize)>> = Default::default();
+    for (i, (_, r, _, _)) in art.iter().enumerate() {
+        let (start, size) = extent(r);
+        let k = if size > 1.0 { size.log2().ceil().min(1024.0) as i32 } else { 0 };
+        tiers.entry(k).or_default().push((start, size, i));
+    }
+    tiers
+        .into_values()
+        .map(|mut boxes| {
+            boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            (boxes.iter().map(|b| b.1).fold(0.0, f64::max), boxes.into_iter().map(|(start, _, i)| (start, i)).collect())
+        })
+        .collect()
+}
+
+/// The part of each tier of `tiers` that can reach from `from` to `to` along its axis.
+fn slices(tiers: &Tiers, from: f64, to: f64) -> Vec<&[(f64, usize)]> {
+    tiers
+        .iter()
+        .map(|(largest, boxes)| {
+            let first = boxes.partition_point(|(start, _)| *start < from - largest);
+            let last = boxes.partition_point(|(start, _)| *start <= to).max(first);
+            &boxes[first..last]
+        })
+        .collect()
 }
 
 /// The plates paint `p` puts ink on, as C, M, Y and K bits and the spot ink of `spots` it is
@@ -594,6 +683,45 @@ mod tests {
         assert!(near <= 4, "{near} candidates");
         let found: Vec<NodeId> = painters.near(Rect::new(-9_000.0, 0.0, -8_990.0, 5.0)).map(|p| p.0).collect();
         assert_eq!(found.len(), 1, "the wide box reaches far left");
+    }
+
+    #[test]
+    fn a_stack_of_boxes_with_one_left_edge_is_looked_up_by_rows() {
+        let mut d = Document::new(200.0, 200.0);
+        for i in 0..1000 {
+            let y = 10.0 * f64::from(i);
+            filled(&mut d, Rect::new(0.0, y, 5.0, y + 5.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        }
+        let none = BTreeSet::new();
+        let painters = Painters::of(&d, false, &none, &|_| false);
+        let near = painters.near(Rect::new(0.0, 5_000.0, 5.0, 5_005.0)).count();
+        // The few boxes above and below the query, not the whole column.
+        assert!(near <= 4, "{near} candidates");
+        let found: Vec<NodeId> = painters.near(Rect::new(0.0, 9_990.0, 5.0, 9_995.0)).map(|p| p.0).collect();
+        assert_eq!(found.len(), 1, "the last box");
+    }
+
+    #[test]
+    fn a_registration_image_too_large_for_the_pdf_writer_does_not_fit() {
+        let mut d = Document::new(200.0, 200.0);
+        for name in ["A", "B", "C", "D", "E"] {
+            d.swatches.push(vectorcraft_color::Swatch {
+                name: name.into(),
+                paint: Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)),
+                global: true,
+                spot: true,
+            });
+        }
+        let samples = written_samples(&d, &Paint::registration());
+        assert_eq!(samples, 9, "four process inks and five spot inks");
+        // An eighth of the limit in pixels: nine bytes a pixel are over it, four are within it.
+        let width = u32::try_from(vectorcraft_doc::MAX_RASTER_ALLOC / 8).unwrap();
+        assert!(!written_fits(samples, width, 1), "over the limit");
+        assert!(written_fits(written_samples(&d, &Paint::solid(Color::BLACK)), width, 1), "within it");
+        for i in 0..24 {
+            d.swatches.push(vectorcraft_color::Swatch { name: format!("Spot {i}"), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+        }
+        assert_eq!(written_samples(&d, &Paint::registration()), 4, "CMYK past DeviceN's 32 colorants");
     }
 
     #[test]

@@ -920,6 +920,53 @@ fn flatten_transparency_leaves_an_overprinting_colorized_image_under_unselected_
     assert!(colorized_images(&s.doc().unwrap().doc).iter().all(|(_, _, opaque)| !opaque), "not made opaque");
 }
 
+/// An overprinting colorized image whose header reads but whose pixels can't be decoded is not
+/// made opaque: its pixels were never checked for alpha.
+#[test]
+fn flatten_transparency_leaves_an_overprinting_colorized_image_it_cannot_decode() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    crate::tests::menucmds::cut_pixels(&mut s, id);
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    assert!(colorized_images(&s.doc().unwrap().doc).iter().all(|(_, _, opaque)| !opaque), "not made opaque");
+}
+
+/// Translucent art over a white overprinting colorized image keeps it transparency, although the
+/// white puts down no ink.
+#[test]
+fn flatten_transparency_leaves_a_white_overprinting_colorized_image_under_unselected_transparency() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"discardWhiteOverprint": false})).unwrap();
+    let id = overprinting_image(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 0, "m": 0, "y": 0, "k": 0}})).unwrap();
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [square], "opacity": 50})).unwrap();
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    assert!(colorized_images(&s.doc().unwrap().doc).iter().all(|(_, _, opaque)| !opaque), "not made opaque");
+}
+
+/// An opaque colorized image whose pixels have alpha (one relinked to such a file) composites
+/// them with the art below, so an overprinting colorized image under it stays transparency.
+#[test]
+fn flatten_transparency_leaves_an_overprinting_colorized_image_under_an_opaque_image_with_alpha() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Other", "color": {"c": 0, "m": 0, "y": 100, "k": 0}, "spot": true})).unwrap();
+    let id = overprinting_image(&mut s);
+    let above = image(&mut s, "alpha", gray(true));
+    s.execute("paint.setFill", &json!({"swatch": "Other"})).unwrap();
+    s.edit("Opaque", |d, _| {
+        d.node_mut(above).unwrap().extras_mut().colorize_opaque = true;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    let images = colorized_images(&s.doc().unwrap().doc);
+    assert!(images.contains(&(above, false, true)), "the image above is left as it is: {images:?}");
+    assert!(!images.iter().any(|(n, _, opaque)| *n != above && *opaque), "not made opaque: {images:?}");
+}
+
 /// Preserve Overprints keeps only an image whose color really overprints: a white color that
 /// Discard White Overprint knocks out is rasterized, and the image is not made opaque.
 #[test]
