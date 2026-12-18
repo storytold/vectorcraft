@@ -1595,11 +1595,16 @@ impl<'a> Interp<'a> {
     /// The resources of `category`.
     pub fn category(&mut self, category: &Obj) -> Res<DictRef> {
         let k = category.key().ok_or(PsError::Ps("typecheck", String::new()))?;
-        let mut all = self.resources.borrow_mut();
-        Ok(all.entry(k).or_insert_with(|| Obj::Dict(new_dict())).clone()).and_then(|o| match o {
-            Obj::Dict(d) => Ok(d),
-            _ => ps_err("typecheck", ""),
-        })
+        if let Some(o) = self.resources.borrow().get(&k).cloned() {
+            return match o {
+                Obj::Dict(d) => Ok(d),
+                _ => ps_err("typecheck", ""),
+            };
+        }
+        self.alloc(dict_handle_bytes())?;
+        let d = new_dict();
+        self.insert(&self.resources.clone(), k, Some(Obj::Dict(d.clone())))?;
+        Ok(d)
     }
 
     /// Is `o` the standard encoding (`Some(false)`) or the ISO Latin-1 encoding (`Some(true)`)
@@ -1775,6 +1780,34 @@ mod dictionary_accounting_tests {
         interp.reserve_dict_entry(&mut literal, &alias).unwrap();
         literal.insert(alias.clone(), Obj::Int(1));
         assert!(matches!(literal.get(&alias), Some(Obj::Int(1))));
+    }
+
+    #[test]
+    fn resource_categories_account_creation_once() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let before = interp.allocated;
+        let category = Obj::name("AccountingTestCategory");
+        let first = interp.category(&category).unwrap();
+        let after_first = interp.allocated;
+        let second = interp.category(&category).unwrap();
+
+        assert!(first.same(&second));
+        assert!(after_first > before);
+        assert_eq!(interp.allocated, after_first);
+    }
+
+    #[test]
+    fn unique_string_key_storage_is_charged() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let mut literal = Dict::new();
+        let key = Key::Name(Rc::from("temporary-string-key"));
+        let before = interp.allocated;
+        interp.reserve_dict_entry(&mut literal, &key).unwrap();
+        assert!(interp.allocated >= before + "temporary-string-key".len());
     }
 }
 
