@@ -96,8 +96,20 @@ pub fn interface_url(file: &str) -> String {
 
 /// Rebind the provider-generated interface table's URL fields to the same content-addressed URLs
 /// emitted in `WEB_FONTS`.
-pub fn shared_served_urls(src: &str, rewrites: &[(String, String)]) -> String {
-    rewrites.iter().fold(src.to_owned(), |table, (served, shared)| table.replace(&format!("url: {:?},", served), &format!("url: {:?},", shared)))
+pub fn shared_served_urls(src: &str, rewrites: &[(String, String)]) -> Result<String, String> {
+    let mut table = src.to_owned();
+    for (served, shared) in rewrites {
+        let old = format!("url: {:?},", served);
+        let matches = table.match_indices(&old).count();
+        if matches != 1 {
+            return Err(format!("expected one {old:?} in the generated interface table, found {matches}"));
+        }
+        table = table.replacen(&old, &format!("url: {:?},", shared), 1);
+    }
+    if table.contains("\"fonts/ui/") {
+        return Err("generated interface table still contains a fonts/ui URL".into());
+    }
+    Ok(table)
 }
 
 #[cfg(test)]
@@ -142,12 +154,26 @@ mod tests {
         let rewrites: Vec<_> = entries.iter().map(|(_, file, sha)| (interface_url(file), url(sha, file))).collect();
         let provider_table =
             entries.iter().map(|(_, file, _)| format!("ServedFace {{ url: {:?}, }}", interface_url(file))).collect::<Vec<_>>().join("\n");
-        let shared_table = shared_served_urls(&provider_table, &rewrites);
+        let shared_table = shared_served_urls(&provider_table, &rewrites).unwrap();
         for (_, file, sha) in entries {
             let shared = url(sha, file);
             assert!(shared_table.contains(&format!("url: {shared:?}")), "provider URL was not rebound to {shared}");
         }
-        assert!(!shared_table.contains("fonts/ui/"), "the second URL namespace is eliminated");
+        assert!(!shared_table.contains("\"fonts/ui/"), "the second URL namespace is eliminated");
+    }
+
+    #[test]
+    fn shared_served_urls_rejects_missing_duplicate_and_residual_urls() {
+        let mapping = [("fonts/ui/a.ttf".to_owned(), "fonts/1234567890abcdef/a.ttf".to_owned())];
+        assert!(shared_served_urls("ServedFace { url: \"fonts/ui/b.ttf\", }", &mapping).is_err(), "zero matches");
+        assert!(
+            shared_served_urls("ServedFace { url: \"fonts/ui/a.ttf\", }\nServedFace { url: \"fonts/ui/a.ttf\", }", &mapping).is_err(),
+            "duplicate matches"
+        );
+        assert!(
+            shared_served_urls("ServedFace { url: \"fonts/ui/a.ttf\", }\nServedFace { url: \"fonts/ui/leftover.ttf\", }", &mapping).is_err(),
+            "leftover URL"
+        );
     }
 
     #[test]

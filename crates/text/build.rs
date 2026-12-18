@@ -157,7 +157,7 @@ fn main() {
                 .serve(out.join("served"), "fonts/ui/")
                 .write("craft_fonts_served.rs")
                 .map_err(|e| e.to_string())
-                .and_then(|_| rewrite_served_urls(&out.join("craft_fonts_served.rs"), &served_url_rewrites).map_err(|e| e.to_string())),
+                .and_then(|_| rewrite_served_urls(&out.join("craft_fonts_served.rs"), &served_url_rewrites)),
             Err(e) => Err(e),
         };
         if let Err(e) = served {
@@ -168,11 +168,11 @@ fn main() {
 
 /// Point the interface font table at the same content-addressed site URLs as `WEB_FONTS`.
 /// `Embed::serve` still supplies its verified face metadata; only its generated URL fields change.
-fn rewrite_served_urls(path: &Path, rewrites: &[(String, String)]) -> Result<(), std::io::Error> {
-    let old = std::fs::read_to_string(path)?;
-    let src = web_fonts::shared_served_urls(&old, rewrites);
+fn rewrite_served_urls(path: &Path, rewrites: &[(String, String)]) -> Result<(), String> {
+    let old = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let src = web_fonts::shared_served_urls(&old, rewrites)?;
     if old != src {
-        std::fs::write(path, src)?;
+        std::fs::write(path, src).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
 }
