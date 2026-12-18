@@ -692,6 +692,9 @@ impl VectorcraftApp {
         }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);
+        // A change to the document the Home screen covers, made by work that finished this frame or outside a command
+        // (a synchronous place, a background job), shows the document before the frame is drawn.
+        crate::menus::reveal_covered_changes(self);
         crate::scripts_menu::poll(self, ctx);
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An

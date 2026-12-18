@@ -20,7 +20,7 @@ use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults, collect_with_metrics,
     export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_character_set,
-    validate_png_sample,
+    validate_png_sample, validate_web_sample, web_package,
 };
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -318,7 +318,7 @@ impl Studio {
             let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
             app.ui.font_import_error = None;
             // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
-            file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Document, |app, picked| {
+            file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Free, |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
                 if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
                     app.ui.font_import_error = Some(error.clone());
@@ -330,6 +330,9 @@ impl Studio {
         if ext == "png" {
             validate_png_sample(&self.sample)?;
         }
+        if ext == "web" {
+            validate_web_sample(&self.sample)?;
+        }
         if ext == "import" {
             let characters = self.import_characters.clone();
             if characters.is_empty() || characters.chars().take(257).count() > 256 {
@@ -339,7 +342,8 @@ impl Studio {
                 return Err("No file picker is available.".into());
             }
             let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
-            let pending = file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
+            let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
+            let pending = file_asks::ask_reading_at_most(app, request, limit, Owner::Free, move |app, picked| {
                 let result = import_picked_font(app, &characters, picked);
                 if let Err(error) = &result
                     && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open)
@@ -423,6 +427,12 @@ impl Studio {
             PickRequest::save("font proof").file_name("font-proof.png").filter("PNG Image", &["png"])
         } else if ext == "csv" {
             spacing_csv_request()
+        } else if ext == "web" {
+            let style = self.features.style.label().replace(' ', "");
+            PickRequest::save("web font package")
+                .file_name(format!("{}-{style}-web.zip", self.family.trim()))
+                .suggested_extension("zip")
+                .filter("ZIP Archive", &["zip"])
         } else {
             let style = self.features.style.label().replace(' ', "");
             PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
@@ -433,30 +443,50 @@ impl Studio {
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
                 image.encode_png().map_err(|e| e.to_string())?
+            } else if ext == "web" {
+                let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
+                web_package(letters, &self.family, &self.pairs, sample)?
             } else {
                 export(letters, &self.family, &self.pairs, ext)?
             };
-            file_asks::save(app, request, bytes, Owner::Document, |_, _| Ok(serde_json::Value::Null));
+            app.ui.font_import_error = None;
+            // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
+            // The bytes are already built, so the save does not depend on the active drawing.
+            file_asks::save_with_failures(app, request, bytes, Owner::Free, |app, picked| {
+                let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
+                if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
+                    app.ui.font_import_error = Some(error.clone());
+                }
+                Err(error)
+            });
         } else {
             let mut params = serde_json::json!({"format":ext,"family":self.family,"sequence":self.sequence,"baseline":self.baseline.unwrap_or(800),"pairs":self.pairs});
             params["autoSpace"] = self.auto_space.into();
             params["margin"] = self.margin.into();
             params["features"] = serde_json::to_value(&self.features).map_err(|e| e.to_string())?;
-            if matches!(ext, "png" | "csv") {
+            if matches!(ext, "png" | "csv" | "web") {
                 let sample = if ext == "csv" && self.sample.is_empty() { &self.mapped } else { &self.sample };
                 params["sample"] = sample.clone().into();
             }
             let revision = app.session.active().map(|st| st.revision);
+            app.ui.font_import_error = None;
             file_asks::ask(app, request, Owner::Document, move |app, picked| {
                 let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
-                if app.session.tool_editing() {
-                    return Err("Finish the current tool edit before working with the font.".into());
+                let result = if app.session.tool_editing() {
+                    Err("Finish the current tool edit before working with the font.".into())
+                } else if app.session.active().map(|st| st.revision) != revision {
+                    Err("The document changed. Export the font again.".into())
+                } else if let Some(path) = path.to_str() {
+                    params["path"] = path.into();
+                    app.run("document.exportFont", params)
+                } else {
+                    Err("Choose a Unicode file name.".into())
+                };
+                // A failed export also shows in the panel, which stays readable when the status bar is hidden.
+                if let Err(error) = &result {
+                    show_in_panel(app, "document.exportFont", error);
                 }
-                if app.session.active().map(|st| st.revision) != revision {
-                    return Err("The document changed. Export the font again.".into());
-                }
-                params["path"] = path.to_str().ok_or("Choose a Unicode file name.")?.into();
-                app.run("document.exportFont", params)
+                result
             });
         }
         Ok(())
@@ -501,7 +531,7 @@ impl Studio {
             // A failed save also shows in the panel, which stays readable when the status bar is hidden.
             file_asks::save_with_failures(app, request, collection.bytes, Owner::Free, |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
-                show_in_panel(app, &error);
+                show_in_panel(app, "document.exportFontCollection", &error);
                 Err(error)
             });
             return Ok(());
@@ -518,7 +548,7 @@ impl Studio {
         // The collection names its drawings, so the request outlives a change of the active drawing.
         file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
             if let Picked::Failed(error) = picked {
-                show_in_panel(app, &error);
+                show_in_panel(app, "document.exportFontCollection", &error);
                 return Err(error);
             }
             let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
@@ -534,7 +564,7 @@ impl Studio {
                 }
             };
             if let Err(error) = &result {
-                show_in_panel(app, error);
+                show_in_panel(app, "document.exportFontCollection", error);
             }
             result
         });
@@ -542,11 +572,11 @@ impl Studio {
     }
 }
 
-/// Shows a failed collection save in the open Create Font panel as well as in the status bar. The
-/// panel drops the parameter-error prefix and translates the command's message.
-fn show_in_panel(app: &mut VectorcraftApp, error: &str) {
+/// Shows a failed font or collection save in the open Create Font panel as well as in the status
+/// bar. The panel drops `cmd`'s parameter-error prefix and translates the command's message.
+fn show_in_panel(app: &mut VectorcraftApp, cmd: &str, error: &str) {
     if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
-        let prefix = vectorcraft_engine::EngineError::BadParams { cmd: "document.exportFontCollection".into(), msg: String::new() }.to_string();
+        let prefix = vectorcraft_engine::EngineError::BadParams { cmd: cmd.into(), msg: String::new() }.to_string();
         app.ui.font_import_error = Some(error.strip_prefix(prefix.as_str()).unwrap_or(error).to_owned());
     }
 }
@@ -556,11 +586,16 @@ fn spacing_csv_request() -> PickRequest {
 }
 
 fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked) -> Result<serde_json::Value, String> {
+    let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
     if let Picked::Failed(error) = picked {
+        // The browser picker refuses a file over the read limit before reading it, with its own English sentence.
+        if error.starts_with(&format!("Choose a file no larger than {limit} bytes.")) {
+            return Err("Choose a font file of at most 32 MiB.".into());
+        }
         return Err(error);
     }
     if let Picked::Contents(files) = &picked
-        && files.first().is_some_and(|(_, bytes)| bytes.len() > vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES)
+        && files.first().is_some_and(|(_, bytes)| bytes.len() > limit)
     {
         return Err("Choose a font file of at most 32 MiB.".into());
     }
@@ -1294,6 +1329,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if ui.button(tr("PNG Proof")).clicked() {
                     action = Some("png");
                 }
+                if ui.button(tr("Web font package")).clicked() {
+                    action = Some("web");
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Family collection"));
@@ -1624,6 +1662,60 @@ mod tests {
         studio.perform_action(&mut app, "png");
         assert!(studio.error.is_empty(), "{}", studio.error);
         assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn web_font_package_checks_the_sample_and_saves_one_archive() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20., 50., 230., 200.)), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        // The desktop export runs after the picker, so the sample is checked first. Unlike a PNG
+        // proof, the specimen does not shorten a single long line.
+        let mut desktop = app_with_artboards(&[]);
+        let desktop_picker = crate::tests::picks::scripted(&mut desktop);
+        let mut studio = Studio { family: "Proof".into(), sample: "A".repeat(81), ..Default::default() };
+        studio.perform_action(&mut desktop, "web");
+        assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
+        assert!(desktop_picker.requests().is_empty());
+        // A desktop export that fails after the picker also shows in the open panel.
+        desktop.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        studio.sample = "A".into();
+        studio.perform_action(&mut desktop, "web");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        desktop.run("shape.rectangle", serde_json::json!({"x": 0, "y": 0, "width": 20, "height": 20}))?;
+        desktop_picker.answer(&["/tmp/Proof-Regular-web.zip"]);
+        file_asks::poll(&mut desktop);
+        assert_eq!(desktop.ui.font_import_error.as_deref(), Some("The document changed. Export the font again."));
+        studio.sample = "A".repeat(81);
+
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        studio.perform_action(&mut app, "web");
+        assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
+        assert!(picker.requests().is_empty());
+        studio.sample = "A\nA".into();
+        studio.perform_action(&mut app, "web");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
+        picker.answer_saved("Proof-Regular-web.zip", None);
+        file_asks::poll(&mut app);
+        let zip = picker.file("Proof-Regular-web.zip").ok_or("Missing package")?;
+        let archive = vectorcraft_engine::cmd::fileio::zip::Archive::open(&zip, 4).map_err(|e| format!("{e:?}"))?;
+        for name in ["Proof-Regular.woff2", "Proof-Regular.woff", "Proof-Regular.css", "Proof-Regular.html"] {
+            assert!(archive.contains(name), "{name}");
+        }
+        let html = archive.read("Proof-Regular.html", 1 << 20).map_err(|e| format!("{e:?}"))?.ok_or("Missing specimen")?;
+        assert!(String::from_utf8_lossy(&html).contains("<p dir=\"auto\">A</p>\n<p dir=\"auto\">A</p>"));
+
+        // With the status bar hidden, the open panel still shows a failed save.
+        app.ui.status_bar = false;
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        studio.perform_action(&mut app, "web");
+        picker.fail("Could not save Proof-Regular-web.zip");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save Proof-Regular-web.zip"));
         Ok(())
     }
 
@@ -2539,6 +2631,97 @@ mod tests {
         panel.frame();
         assert_eq!(panel.app().ui.status, previous);
         assert!(!panel.shows_role(&previous, Role::ALERT));
+    }
+
+    /// A file service that records the read limit of each pick and leaves the answers to a [`ScriptedFiles`].
+    struct ReadLimits {
+        files: std::sync::Arc<craft::host::ScriptedFiles>,
+        limits: std::sync::Mutex<Vec<Option<usize>>>,
+    }
+
+    impl ReadLimits {
+        fn limits(&self) -> Vec<Option<usize>> {
+            self.limits.lock().map(|limits| limits.clone()).unwrap_or_default()
+        }
+
+        fn record(&self, limit: Option<usize>) {
+            if let Ok(mut limits) = self.limits.lock() {
+                limits.push(limit);
+            }
+        }
+    }
+
+    impl craft::host::Files for ReadLimits {
+        fn pick(&self, request: PickRequest) -> craft::host::PickId {
+            self.record(None);
+            self.files.pick(request)
+        }
+        fn pick_with_read_limit(&self, request: PickRequest, limit: usize) -> craft::host::PickId {
+            self.record(Some(limit));
+            self.files.pick(request)
+        }
+        fn take_answer(&self, id: craft::host::PickId) -> Option<Picked> {
+            self.files.take_answer(id)
+        }
+        fn forget(&self, id: craft::host::PickId) {
+            self.files.forget(id);
+        }
+        fn pending_pick(&self) -> Option<craft::host::PendingPick> {
+            self.files.pending_pick()
+        }
+        fn read(&self, path: &std::path::Path) -> Result<Vec<u8>, craft::host::FileError> {
+            self.files.read(path)
+        }
+        fn write(&self, path: &std::path::Path, bytes: &[u8], intent: craft::host::WriteIntent) -> Result<bool, craft::host::FileError> {
+            self.files.write(path, bytes, intent)
+        }
+        fn last_folder(&self, purpose: &str) -> Option<std::path::PathBuf> {
+            self.files.last_folder(purpose)
+        }
+        fn save(&self, request: PickRequest, bytes: Vec<u8>) -> craft::host::PickId {
+            self.files.save(request, bytes)
+        }
+        fn can_pick(&self) -> bool {
+            self.files.can_pick()
+        }
+        fn browser_saves(&self) -> bool {
+            self.files.browser_saves()
+        }
+    }
+
+    #[test]
+    fn outline_import_asks_the_picker_to_refuse_a_font_over_32_mib_before_reading_it() {
+        use crate::tests::panel_harness::Panel;
+        use craft::host::ScriptedFiles;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let picker = Arc::new(ScriptedFiles::held().in_browser());
+        let files = Arc::new(ReadLimits { files: Arc::clone(&picker), limits: Default::default() });
+        let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
+        app.host.with_files(files.clone()).install(&ctx);
+        app.run("type.createFont", json!({})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 800.));
+        panel.type_into("Characters to import", "A");
+        let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
+
+        panel.click("Choose TTF, OTF, or WOFF");
+        assert_eq!(files.limits(), [Some(limit)]);
+        picker.answer(Picked::Failed(format!("Choose a file no larger than {limit} bytes. large.ttf exceeds this limit.")));
+        file_asks::poll(&mut panel.app());
+        panel.frame();
+        assert_eq!(panel.app().ui.font_import_error.as_deref(), Some("Choose a font file of at most 32 MiB."));
+        assert!(panel.app().session.documents().is_empty());
+
+        panel.click("Choose TTF, OTF, or WOFF");
+        assert_eq!(files.limits(), [Some(limit), Some(limit)]);
+        picker.answer(Picked::Cancelled);
+        file_asks::poll(&mut panel.app());
+        panel.frame();
+        assert!(panel.app().session.documents().is_empty());
     }
 
     #[test]

@@ -97,10 +97,11 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// its revision (edits, selection and view changes), history and clipboard, the filter plug-in that ran last, the language,
 /// shortcuts, plug-ins, the Scripts folder's listing, an open file dialog and the fonts (Type › Font lists the loaded fonts
 /// until the installed ones are scanned, then all of them, #5483), the tool, whether the panels show, the open panel
-/// flyout, the dock workspace's identity and revision, the current window and whether a dialog is open or a shortcut
-/// is being recorded. `input` ([`last_press`]) changes for each pass with counted input, such as a click away from the
-/// canvas or a key a field or a dialog took. This covers what the hash doesn't list (a panel's own state, a dialog's
-/// fields). While an interaction is open (for example a move, scale or shape drag, a dialog's or the font menu's
+/// flyout, the dock workspace's identity and revision, the current window, whether a dialog is open or a shortcut
+/// is being recorded and whether the Home screen was chosen with the Home button. `input` ([`last_press`]) changes for
+/// each pass with counted input, such as a click away from the canvas or a key a field or a dialog took. This covers
+/// what the hash doesn't list (a panel's own state, a dialog's fields). While an interaction is open (for example a
+/// move, scale or shape drag, a dialog's or the font menu's
 /// preview, or a typing session), the hash takes the revision the interaction began from in place of the current one,
 /// which each of its previews changes, and changes as it ends. The hash stays the same as a tool's drag begins. An
 /// interaction that a dialog, a panel or the font menu begins changes the hash as it begins, since commands that check
@@ -138,7 +139,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
     (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
-    (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open).hash(&mut h);
+    (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open, app.ui.home.is_some()).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
     let fonts = vectorcraft_text::FontDb::global();

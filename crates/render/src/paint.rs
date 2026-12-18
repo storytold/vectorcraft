@@ -725,6 +725,11 @@ pub(crate) fn add_decode_failures(n: u64) {
     DECODE_FAILURES.with(|c| c.set(c.get() + n));
 }
 
+/// Restore the failure count before a discarded draw.
+pub(crate) fn restore_decode_failures(n: u64) {
+    DECODE_FAILURES.set(n);
+}
+
 /// An RGBA image as a premultiplied pixmap.
 fn pixmap_of(img: image::RgbaImage) -> Option<vello_cpu::Pixmap> {
     let (w, h) = img.dimensions();

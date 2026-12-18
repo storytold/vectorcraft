@@ -168,6 +168,11 @@ pub(crate) struct HeldInteraction {
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
+    /// The journal's length before the command's selection steps and the command's own entries, or `None` once the
+    /// command took entries of the interaction's document made before that out of the journal (a canceled undo group).
+    pub(crate) journal_start: Option<usize>,
+    /// The document had an open undo group when the command began.
+    pub(crate) undo_grouped: bool,
     /// The command returned an error.
     pub(crate) refused: bool,
 }
