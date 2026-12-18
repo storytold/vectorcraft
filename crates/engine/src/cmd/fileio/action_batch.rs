@@ -110,6 +110,66 @@ struct Run<'a> {
     dataset_file_naming: &'a str,
     resolved: Option<&'a Value>,
     captured: &'a std::cell::RefCell<Capture>,
+    written: &'a std::rc::Rc<std::cell::RefCell<Written>>,
+}
+
+/// The files the redirected steps of a batch run wrote, by [`written_key`], each with the source
+/// whose pass wrote it and whether a save step wrote it.
+#[cfg(not(target_arch = "wasm32"))]
+type Written = std::collections::HashMap<String, (String, bool)>;
+
+/// What the write guard of a pass knows about the step that runs: whether Override Save or Export
+/// points it into the destination folder, whether it is a save, and the files it has asked to
+/// write, by key, each with its path and the [`stamp`] of the file before the step wrote it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct StepWrites {
+    redirected: bool,
+    save: bool,
+    seen: std::collections::HashMap<String, (std::path::PathBuf, Stamp)>,
+}
+
+/// A file's modification time, length and, on Unix, inode number, which a file written in place
+/// of it by renaming a new file over it changes; `None` when there is no file at the path.
+#[cfg(not(target_arch = "wasm32"))]
+type Stamp = Option<(Option<std::time::SystemTime>, u64, u64)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stamp(path: &std::path::Path) -> Stamp {
+    #[cfg(unix)]
+    let inode = |m: &std::fs::Metadata| std::os::unix::fs::MetadataExt::ino(m);
+    #[cfg(not(unix))]
+    let inode = |_: &std::fs::Metadata| 0;
+    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| (m.modified().ok(), m.len(), inode(&m)))
+}
+
+/// The key a file is compared by in [`Written`]: the file with links followed when it exists, else
+/// its folder with links followed and its name, with the name in lower case, as the data set and
+/// source file names are compared ([`dataset_stems`], [`StemPicker`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn written_key(path: &std::path::Path) -> String {
+    let real = std::fs::canonicalize(path).ok().or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)));
+    let real = real.unwrap_or_else(|| path.to_path_buf());
+    match (real.parent(), real.file_name()) {
+        (Some(folder), Some(name)) => folder.join(name.to_string_lossy().to_lowercase()).to_string_lossy().into_owned(),
+        _ => real.to_string_lossy().into_owned(),
+    }
+}
+
+/// Whether step `c` is a Save or Save As step.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_save(c: &Value) -> bool {
+    matches!(c.get("command").and_then(Value::as_str), Some("document.save" | "file.saveAs"))
+}
+
+/// Whether Override Save or Override Export points step `c` into the destination folder
+/// ([`rewrite_paths`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn redirects(run: &Run<'_>, c: &Value) -> bool {
+    let id = c.get("command").and_then(Value::as_str).unwrap_or("");
+    run.dest_folder.is_some()
+        && ((run.override_save && matches!(id, "document.save" | "file.saveAs"))
+            || (run.override_export && matches!(id, "document.export" | "document.exportForScreens" | "document.exportSelection" | "assets.export")))
 }
 
 /// Play `commands` on each source file or data set.
@@ -175,6 +235,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         captured.charge(json_heap_bytes(given))?;
     }
     let captured = std::cell::RefCell::new(captured);
+    let written = std::rc::Rc::new(std::cell::RefCell::new(Written::new()));
     let run = Run {
         label: &label,
         steps: cmds,
@@ -186,6 +247,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         dataset_file_naming,
         resolved: s.replaying().then(|| p.get(RESOLVED_STEPS)).flatten(),
         captured: &captured,
+        written: &written,
     };
     let result = match source {
         "folder" => batch_folder(s, C, p, override_open, &run),
@@ -457,7 +519,9 @@ fn filter_steps(cmds: &[Value], drop_open: bool) -> (Vec<Value>, Vec<usize>) {
 /// fails, the error names it by its place in the caller's `commands`, from 1, counting the Open
 /// steps the batch skipped (`places` gives the index there of each step of `run`):
 /// ``action step 3 (`object.move`) failed: …``. Any other error, such as one about the whole batch,
-/// stays as it is.
+/// stays as it is. A save step that Override Save points into the destination folder fails before
+/// it writes a file when one of its files is a file that an earlier step wrote
+/// ([`play_checking_saves`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], mut commands: Vec<Value>, source: &str) -> Result<Value> {
     if let Some(recorded) = run.resolved.and_then(|rows| rows.get(source)) {
@@ -484,7 +548,12 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], mut commands: Ve
         let remaining = run.captured.borrow().remaining;
         s.batch_input_notes.replace(crate::BatchInputNotes { depth: s.depth + 1, notes: Vec::new(), remaining })
     };
-    let result = s.execute("command.batch", &json!({"label": run.label, "commands": commands, "requireSavePath": true}));
+    let params = json!({"label": run.label, "commands": commands, "requireSavePath": true});
+    let result = if run.steps.iter().any(|c| is_save(c) && redirects(run, c)) {
+        play_checking_saves(s, run, &params, source)
+    } else {
+        s.execute("command.batch", &params)
+    };
     let kept = s.batch_input_notes.take();
     s.batch_input_notes = outer;
     let notes = match kept {
@@ -523,6 +592,52 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], mut commands: Ve
         captured.remaining = captured.remaining.map(|remaining| remaining + freed);
     }
     Ok(result)
+}
+
+/// Runs the `command.batch` with `params` of the pass over `source`, keeping in [`Run::written`] the
+/// files that the steps Override Save or Override Export points into the destination folder make or
+/// change. Such a save step fails, before it writes a file, when one of its files, named as the step
+/// runs (after an artboard rename), is a file that such an export step of the run wrote, or that
+/// such a save step of another source's pass wrote. A save step may write again the files an earlier
+/// save step of its own pass wrote.
+#[cfg(not(target_arch = "wasm32"))]
+fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &str) -> Result<Value> {
+    use super::batch::batch_with;
+
+    let step = std::rc::Rc::new(std::cell::RefCell::new(StepWrites::default()));
+    let (checked, written, pass) = (step.clone(), run.written.clone(), source.to_string());
+    let guard: crate::file_access::WriteGuard = std::rc::Rc::new(move |path: &std::path::Path| {
+        let mut step = checked.borrow_mut();
+        if !step.redirected {
+            return Ok(());
+        }
+        let key = written_key(path);
+        let earlier = |(by, by_save): &(String, bool)| !*by_save || *by != pass;
+        if step.save && written.borrow().get(&key).is_some_and(earlier) {
+            let name = path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
+            return Err(format!("the save would replace {name}, which an earlier step of this batch wrote"));
+        }
+        step.seen.entry(key).or_insert_with(|| (path.to_path_buf(), stamp(path)));
+        Ok(())
+    });
+    // The files the step that ran last made or changed. A file it only checked, or one it did not
+    // write after all (an export that asks before it replaces a file), keeps its stamp.
+    let keep_writes = || {
+        let mut step = step.borrow_mut();
+        let save = step.save;
+        let wrote = step.seen.drain().filter(|(_, (path, before))| stamp(path).is_some_and(|now| Some(now) != *before));
+        run.written.borrow_mut().extend(wrote.map(|(key, _)| (key, (source.to_string(), save))));
+    };
+    let result = crate::file_access::with_write_guard(guard, || {
+        s.execute_with("command.batch", params, |s, _, p| {
+            batch_with(s, p, |command| {
+                keep_writes();
+                *step.borrow_mut() = StepWrites { redirected: redirects(run, command), save: is_save(command), seen: Default::default() };
+            })
+        })
+    });
+    keep_writes();
+    result
 }
 
 /// The text naming the member at `index` of an `action.batch`'s `commands`, counted from 1, with
@@ -1989,6 +2104,7 @@ mod tests {
             dataset_file_naming: "fileDataSetName",
             resolved: None,
             captured: &std::cell::RefCell::new(Capture::default()),
+            written: &Default::default(),
         };
         let stems = dataset_stems(&names, "source", "fileNumber", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap();
         for n in [1, 2, 10, 100, 500] {
@@ -2016,6 +2132,7 @@ mod tests {
             dataset_file_naming: "fileDataSetName",
             resolved: None,
             captured: &std::cell::RefCell::new(Capture::default()),
+            written: &Default::default(),
         };
         assert_eq!(dataset_stems(&[String::new()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
         assert_eq!(dataset_stems(&["   ".to_string()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
@@ -2221,6 +2338,56 @@ mod tests {
     }
 
     #[test]
+    fn batch_redirected_save_does_not_replace_an_earlier_redirected_export() {
+        let dest = tmp("save-over-export");
+        let mut s = with_data_sets(&["Alpha"]);
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName", "stopOnError": false,
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "document.export", "params": {"format": "pdf"}},
+                        {"command": "file.saveAs", "params": {"format": "pdf"}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("action step 2 (`file.saveAs`) failed: the save would replace Alpha.pdf"), "{error}");
+        assert_eq!(file_names(&dest), ["Alpha.pdf"]);
+    }
+
+    #[test]
+    fn batch_redirected_save_checks_artboard_files_named_after_a_rename() {
+        let dest = tmp("save-after-rename");
+        let mut s = with_data_sets(&["Alpha", "Alpha-Notes"]);
+        // The stems are planned with the artboard named `Artboard 1`, so `Alpha-Notes` keeps its name.
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName", "stopOnError": false,
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "artboard.rename", "params": {"index": 0, "name": "Notes"}},
+                        {"command": "file.saveAs", "params": {"separateArtboards": true}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][1]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("the save would replace Alpha-Notes.vectorcraft"), "{error}");
+        assert_eq!(file_names(&dest), ["Alpha-Notes.vectorcraft", "Alpha.vectorcraft"]);
+        let mut opened = Session::new();
+        opened.execute("document.open", &json!({"path": dest.join("Alpha-Notes.vectorcraft").to_string_lossy()})).unwrap();
+        assert_eq!(opened.doc().unwrap().doc.artboards.len(), 1);
+    }
+
+    #[test]
     fn batch_does_not_probe_a_denied_destination() {
         let allowed = tmp("probe-allowed");
         let denied = tmp("probe-denied");
@@ -2239,6 +2406,7 @@ mod tests {
             dataset_file_naming: "fileDataSetName",
             resolved: None,
             captured: &std::cell::RefCell::new(Capture::default()),
+            written: &Default::default(),
         };
         crate::file_access::confine(Some(&roots), || {
             assert_eq!(
@@ -2280,6 +2448,7 @@ mod tests {
                 dataset_file_naming: "fileDataSetName",
                 resolved: None,
                 captured: &std::cell::RefCell::new(Capture::default()),
+                written: &Default::default(),
             };
             assert_eq!(
                 dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0))
@@ -2309,6 +2478,7 @@ mod tests {
             dataset_file_naming: "fileDataSetName",
             resolved: None,
             captured: &std::cell::RefCell::new(Capture::default()),
+            written: &Default::default(),
         };
         assert_eq!(
             dataset_stems(&[".".into(), "..".into()], ".", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap(),
