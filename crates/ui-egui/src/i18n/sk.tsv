@@ -1191,7 +1191,7 @@
 	Columns:	Stĺpce:
 	Column…	Stĺpec…
 	Combine	Spojiť
-	Combine Point Text	Spojiť bodový text
+	Combine Point Text	Zlúčiť časti bodového textu
 	Combine Slices	Spojiť výrezy
 	Coming soon — tracked in the parity plan	Už čoskoro – zahrnuté v pláne zjednotenia funkcií
 	Command	Príkaz
@@ -1806,7 +1806,7 @@
 	Distance from Object	Vzdialenosť od objektu
 	Distance from the media's top edge.	Vzdialenosť od horného okraja média.
 	Distance:	Vzdialenosť:
-	Distort	Deformovať
+	Distort	Skresliť
 	Distort & Transform	Deformácia a transformácia
 	Distort Appearance	Deformovať vzhľad
 	Distort Linear Gradients	Deformovať lineárne prechody
@@ -3293,7 +3293,7 @@
 	JavaScript:	JavaScript:
 	Join	Spojiť
 	Join Our Discord	Pripojte sa k nám na Discorde
-	Join Point Text	Spojiť bodový text
+	Join Point Text	Spojiť riadky bodového textu
 	Join Tool	Nástroj Spájanie
 	Join our Discord	Pridajte sa k nám na Discorde
 	Join the ArtCraft Discord	Pridajte sa na Discord ArtCraft
@@ -4448,7 +4448,7 @@
 	Origin:	Počiatok:
 	Original	Originál
 	Original: click to restore	Pôvodné: obnovte kliknutím
-	Ornamental	Ozdobné
+	Ornamental	Ornamentálne
 	Ornaments	Ornamenty
 	Other	Iné
 	Other Layers	Ostatné vrstvy
@@ -7165,7 +7165,7 @@
 	Triangle (open)	Trojuholník (otvorený)
 	Triangle to Bar	Trojuholník k priečke
 	Triangles	Trojuholníky
-	Trim	Orezať
+	Trim	Odstrániť prekryté časti
 	Trim Mark Weight:	Hrúbka orezových značiek:
 	Trim Marks	Orezové značky
 	Trim View	Orezané zobrazenie
