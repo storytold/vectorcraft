@@ -11,7 +11,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use vectorcraft_geom::{PathData, PathEl, Point, Shape as _};
+use craft_geom::{PathData, PathEl, Point, Shape as _};
 
 use super::{Blank, base_panel, point_in};
 
@@ -421,7 +421,7 @@ pub fn polygon(path: &PathData, tolerance: f64) -> Option<Vec<Vec<Point>>> {
     let mut rings: Vec<Vec<Point>> = vec![];
     let mut count = 0usize;
     let mut fits = true;
-    vectorcraft_geom::flatten(path.to_bezpath(), tolerance, |el| {
+    craft_geom::flatten(path.to_bezpath(), tolerance, |el| {
         if !fits {
             return;
         }
@@ -522,7 +522,7 @@ fn crossings(rings: &[Vec<V3>], normal: V3, offset: f64, u: V3, tolerance: f64) 
 #[cfg(test)]
 mod side_tests {
     use super::*;
-    use vectorcraft_geom::SubPath;
+    use craft_geom::SubPath;
 
     #[test]
     fn a_nearby_probe_at_another_position_precedes_a_remote_probe_at_the_hinge() {

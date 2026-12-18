@@ -8,6 +8,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -250,6 +251,70 @@ class TarLauncher(unittest.TestCase):
         source = (HERE / "nightly.sh").read_text(encoding="utf-8")
         self.assertIn('"$ROOT/packaging/linux/nightly-tar-launch.sh" "$STAGE/vectorcraft"', source)
         self.assertNotIn('"$ROOT/packaging/linux/nightly-launch.sh" "$STAGE/vectorcraft"', source)
+
+
+# Stand-ins for the producer run. `cargo` builds a GUI only in the nightly profile, where Cargo puts
+# it; `strip` drops the GUI's symbol line, so the archive shows which copy was stripped.
+PRODUCER_TOOLS = {
+    "uname": '#!/bin/sh\n[ "${1:-}" = -s ] && echo Linux || echo x86_64\n',
+    "cargo": (
+        '#!/bin/sh\nset -eu\n'
+        'case " $* " in *" --profile nightly "*) ;; *) echo "not a nightly-profile build: $*" >&2; exit 9 ;; esac\n'
+        'gui="$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/nightly/vectorcraft"\n'
+        'mkdir -p "$(dirname "$gui")"\n'
+        "printf '#!/bin/sh\\n# symbols\\necho \"VectorCraft %s (nightly-v1)\"\\n' \"$VECTORCRAFT_VERSION\" >\"$gui\"\n"
+        'chmod 755 "$gui"\n'
+    ),
+    "strip": '#!/bin/sh\nset -eu\ngrep -v "^# symbols$" "$1" >"$1.stripped"\nmv "$1.stripped" "$1"\n',
+}
+
+
+class TarProducer(unittest.TestCase):
+    """packaging/linux/nightly.sh from a clean fixture checkout, with stand-in tools and no Cargo build."""
+
+    def test_the_tar_holds_the_stripped_nightly_profile_gui(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name).resolve()
+        tools = root / "bin"
+        tools.mkdir()
+        for name, body in PRODUCER_TOOLS.items():
+            (tools / name).write_text(body)
+            (tools / name).chmod(0o755)
+        source = HERE.parents[1]
+        checkout = root / "source"
+        for relative in ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md",
+                         "packaging/env.sh", "packaging/nightly-common.sh", "packaging/nightly_paths.py",
+                         "packaging/nightly-archive.py", "packaging/linux/nightly.sh",
+                         "packaging/linux/nightly-tar-launch.sh", "assets/app-icon/vectorcraft-nightly.png"):
+            (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
+            (checkout / relative).write_bytes((source / relative).read_bytes())
+        env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(root)}
+
+        def git(*args):
+            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
+                                  cwd=checkout, env=env, check=True, capture_output=True, text=True, timeout=30).stdout
+
+        git("init", "-q")
+        git("add", "--", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Packaging fixture")
+        commit = git("rev-parse", "HEAD").strip()
+        version = f"0.23.1-nightly.20261123.4567.1.g{commit[:12]}"
+        dist = root / "dist"
+        target = root / "target"
+        result = subprocess.run(
+            ["bash", str(checkout / "packaging/linux/nightly.sh"), "--arch", "x86_64"], cwd=root,
+            env={**env, "DIST": str(dist), "CARGO_TARGET_DIR": str(target), "VECTORCRAFT_BUILD_CHANNEL": "nightly-v1",
+                 "VECTORCRAFT_VERSION": version, "VECTORCRAFT_BUILD_SHA": commit, "VECTORCRAFT_BUILD_DATE": "2026-11-23"},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        with tarfile.open(dist / f"vectorcraft-{version}-linux-x86_64-nightly.tar.gz") as archive:
+            gui = next(m for m in archive.getmembers() if m.name.rsplit("/", 1)[-1] == "vectorcraft-bin")
+            data = archive.extractfile(gui).read()
+        self.assertIn(f"VectorCraft {version} (nightly-v1)".encode(), data)
+        self.assertNotIn(b"# symbols", data, "the staged GUI is stripped")
+        built = target / "nightly-v1/linux-x86_64/x86_64-unknown-linux-gnu/nightly/vectorcraft"
+        self.assertIn(b"# symbols", built.read_bytes(), "strip runs on the staged copy, not the build output")
 
 
 if __name__ == "__main__":

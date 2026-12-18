@@ -3,36 +3,37 @@
 //! outside the document, the menu commands it runs, the document-model members it uses, its
 //! directives and includes, and its problems, in the framework's hosted report with its Copy and OK.
 //! `ui.checkScript {path? | data? | dataBase64?, name?}` opens it; a path also checks the files
-//! the script's `#include` lines name. Without a file it asks for one, and File › Open of a `.jsx`,
-//! `.jsxinc` or `.jsxbin` file opens it too.
+//! the script's `#include` lines name. Without a file it asks for one. File › Open also shows the
+//! report for `.js`, `.mjs`, `.jsx`, `.jsxinc` and `.jsxbin` files.
 
+use craft::host::{PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::patterns::form_dialogs::{HostedReport, ReportGroup, ReportNote};
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::scripts;
 
-// PLAN: assumed `craft::host::PickRequest` and `crate::file_asks::{ask, open_params, Owner}` (fl.A3, fl.A23)
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
-use craft::host::PickRequest;
 
 /// `ui.checkScript`: check the script at `path` (and the files it includes) or given as `data` or
-/// `dataBase64`, and show the report; without any of them, ask for a `.jsx`, `.jsxinc` or `.jsxbin`
-/// file and show the report when it is picked.
+/// `dataBase64`, and show the report; without any of them, ask for a script. The picker offers
+/// `.js`, `.mjs`, `.jsx`, `.jsxinc` and `.jsxbin` files.
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if ["path", "data", "dataBase64"].iter().any(|k| p.get(k).is_some()) {
-        return check(app, p);
+        return check(app, p.clone());
     }
-    let request = PickRequest::open("script").filter("Scripts", vectorcraft_engine::cmd::scripts::EXTS);
-    Ok(file_asks::ask(app, request, Owner::Free, |app, picked| match file_asks::open_params(&picked) {
-        Some(params) => check(app, &Value::Object(params)),
-        // A cancelled pick runs nothing.
-        None => Ok(Value::Null),
+    let request = PickRequest::open("script").filter("Scripts", scripts::EXTS);
+    Ok(file_asks::ask(app, request, Owner::Free, |app, picked| {
+        let params = match picked {
+            Picked::Contents(files) => files.first().map(|(name, bytes)| scripts::check_bytes_params(name, bytes)),
+            picked => file_asks::open_params(&picked).map(Value::Object),
+        };
+        params.map_or(Ok(Value::Null), |params| check(app, params))
     }))
 }
 
-/// Runs `script.check` on `p` (a path also checks its includes) and opens its report.
-fn check(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let mut params = p.clone();
+/// Runs `script.check` and opens its report. A path enables include checking by default.
+pub(crate) fn check(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, String> {
     if params.get("path").is_some()
         && let Some(o) = params.as_object_mut()
     {

@@ -1,7 +1,7 @@
 //! What the tool in use gives the Info panel to show ([`crate::Tool::readout`]).
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Vec2};
 
 /// The Info panel's values for the tool in use. Lengths and points are in document units, and
 /// angles are in degrees as the matching command takes them: counter-clockwise for

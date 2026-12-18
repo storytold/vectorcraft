@@ -2,7 +2,7 @@
 //! items as the framework palette's entries, with their search index.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
@@ -480,10 +480,10 @@ fn home_bar(app: &VectorcraftApp) -> std::borrow::Cow<'_, MenuBar> {
 }
 
 /// The kind of result `id` is: the icon its row starts with, and the word for the kind in the UI
-/// language. A tool shows its own icon.
-fn kind_of(id: &str) -> (&'static str, &'static str) {
+/// language. A tool shows its own icon, from the set `tools` (Tool Icons).
+fn kind_of(id: &str, tools: crate::icons::ToolIcons) -> (&'static str, &'static str) {
     match id.split_once(':') {
-        Some(("tool", tool)) => (vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| crate::icons::tool_icon(t.icon)), tl!("Tool")),
+        Some(("tool", tool)) => (vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| tools.tool_icon(t.icon)), tl!("Tool")),
         Some(("panel", _)) => ("layout-grid", tl!("Panel")),
         Some(("effect", _)) => ("dc-fx", tl!("Effect")),
         Some(("plugin", _)) => ("dc-filter", tl!("Filter")),
@@ -584,6 +584,7 @@ fn is_tool(e: &HelpEntry) -> bool {
 /// the menu bar as it is shown now.
 fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
     let homes = menu_homes(&home_bar(app));
+    let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
     drafts
@@ -615,7 +616,7 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
                 .with_english(plain.clone())
                 .with_path(segments)
                 .with_home(home_text(app, d, home))
-                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id).0)))
+                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id, tools).0)))
                 .with_ids(std::iter::once(d.id.clone()).chain(wrapped))
                 .with_tie_order(tie_order(&d.id, home.is_some()));
             // The name in English matches too where the manifest's own text differs from it.
@@ -647,16 +648,24 @@ pub(crate) struct Built {
     tool_homes: Vec<String>,
     /// Where each result id is in `entries`.
     by_id: Arc<HashMap<String, usize>>,
+    /// The menu bar's items that a toolbar can hold and the palette does not list
+    /// ([`crate::custom_toolbars::items`]), with their index, made by the first [`command_matches`].
+    menu_items: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
 }
 
 /// The entries in the UI language and their index, which `ui`'s words fold and expand.
 fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
     let entries = entries(app, crate::i18n::current());
+    let index = index_of(ui, &entries);
+    let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
+    Built { entries, index: Arc::new(index), tool_homes: tool_homes(app), by_id: Arc::new(by_id), menu_items: Arc::default() }
+}
+
+/// The index of `entries`, which `ui`'s words fold and expand.
+fn index_of(ui: &egui::Ui, entries: &[HelpEntry]) -> SearchIndex {
     let env = Env::of(ui);
     let view = env.view();
-    let index = SearchIndex::new(&view, &entries, &Synonyms::of(&view.words::<SearchWords>()));
-    let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
-    Built { entries, index: Arc::new(index), tool_homes: tool_homes(app), by_id: Arc::new(by_id) }
+    SearchIndex::new(&view, entries, &Synonyms::of(&view.words::<SearchWords>()))
 }
 
 /// What a command button on a toolbar made with New Toolbar shows for the result `id`
@@ -696,8 +705,7 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, ids: &[Strin
 /// [`ButtonText`] of the entry `e`.
 fn button_text_of(e: &HelpEntry) -> ButtonText {
     let label = e.label().as_str().trim_end();
-    let label = label.rsplit(" › ").next().unwrap_or(label);
-    let label = label.strip_suffix('…').or_else(|| label.strip_suffix("...")).unwrap_or(label).trim_end();
+    let label = without_ellipsis(label.rsplit(" › ").next().unwrap_or(label));
     let path: Vec<&str> = e.path().iter().map(|p| p.as_str()).collect();
     // A label that already starts with its menu path (a plug-in command's) is the full name.
     let joined = path.join(" › ");
@@ -706,23 +714,40 @@ fn button_text_of(e: &HelpEntry) -> ButtonText {
     ButtonText { label: label.to_string(), name, command: e.command().clone() }
 }
 
-/// The results a toolbar made with New Toolbar can hold as command buttons that the query `q`
-/// matches, best first, at most `most`: the results [`is_command`] allows. Each is its id and its
-/// name in the interface language ([`ButtonText::name`]).
+/// `label` without the … or ... at its end.
+pub(crate) fn without_ellipsis(label: &str) -> &str {
+    label.strip_suffix('…').or_else(|| label.strip_suffix("...")).unwrap_or(label).trim_end()
+}
+
+/// What a toolbar made with New Toolbar can hold as command buttons that the query `q` matches, at
+/// most `most`: the results [`is_command`] allows, best first, then the menu bar's items that are
+/// no results of the palette, best first, which take up to half of the list. Each is its id and
+/// its name in the interface language ([`ButtonText::name`]).
 pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, most: usize) -> Vec<(String, String)> {
     if q.trim().is_empty() {
         return Vec::new();
     }
     let built = kept_build(app, ui);
-    let mut seen = std::collections::HashSet::new();
-    craft::ui::menu::rank(&built.index, q, &[], &|_| 0)
-        .into_iter()
-        .filter_map(|at| built.entries.get(at))
-        .filter_map(|e| Some((e.ids().first()?.clone(), e)))
-        .filter(|(id, _)| is_command(id) && seen.insert(id.clone()))
-        .take(most)
-        .map(|(id, e)| (id, button_text_of(e).name))
-        .collect()
+    let found = |entries: &[HelpEntry], index: &SearchIndex, allowed: fn(&str) -> bool, most: usize| -> Vec<(String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        craft::ui::menu::rank(index, q, &[], &|_| 0)
+            .into_iter()
+            .filter_map(|at| entries.get(at))
+            .filter_map(|e| Some((e.ids().first()?.clone(), e)))
+            .filter(|(id, _)| allowed(id) && seen.insert(id.clone()))
+            .take(most)
+            .map(|(id, e)| (id, button_text_of(e).name))
+            .collect()
+    };
+    let (items, items_index) = built.menu_items.get_or_init(|| {
+        let items = crate::custom_toolbars::items::search_entries(crate::i18n::current());
+        let index = index_of(ui, &items);
+        (items, index)
+    });
+    let items = found(items, items_index, |_| true, most / 2);
+    let mut out = found(&built.entries, &built.index, is_command, most - items.len());
+    out.extend(items);
+    out
 }
 
 /// Can a toolbar made with New Toolbar hold the result `id` as a command button now: is it a
@@ -1753,8 +1778,8 @@ mod tests {
     /// the menu bar, and commands that need a value no menu item gives, with a menu path of their own
     /// or without one. A pick of each one it leaves
     /// out (with no document, one object selected or several) changes neither the document, its
-    /// selection, history and layer state, nor the interface. Every [`PICK_RUNS`] query is still
-    /// listed.
+    /// selection, history and layer state, the tool's state, nor the interface. Every [`PICK_RUNS`]
+    /// query is still listed.
     #[test]
     fn the_palette_leaves_out_the_commands_a_pick_cannot_run() {
         let ui_ids: std::collections::HashSet<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).collect();
@@ -1785,15 +1810,32 @@ mod tests {
                 (st.doc.clone(), format!("{:?}", st.selection), st.history.undo.len(), st.revision, st.active_layer, st.layer_rows.clone())
             });
             // A modeless dialog (Find and Replace) blocks nothing, so `any_dialog_open` leaves it out: the host lists it.
-            (doc, app.session.script_console().lines().len(), (app.any_dialog_open(), crate::tests::picks::open_dialogs(app).len()), ui)
+            // The tool's own state: the tool, a gesture or an input method's text in progress, and an interaction the
+            // session holds open.
+            let tool = (app.session.tool_id().to_owned(), app.session.tool_composing(), app.session.pointer_held(), app.session.in_interaction());
+            (doc, app.session.script_console().lines().len(), (app.any_dialog_open(), crate::tests::picks::open_dialogs(app).len()), ui, tool)
         };
-        let acts = |id: &str| {
-            [Session::new(), Fixture::Single.session(), Fixture::Multi.session()].into_iter().any(|session| {
-                let mut app = app_on(session);
-                let before = look(&app);
-                pick(&mut app, id);
-                look(&app) != before
+        // One app for each of the three cases, picked in one after another while a pick changes nothing that `look`
+        // sees; a pick that changes something is recorded, and its case starts again from a new app.
+        let fresh = |case: usize| {
+            app_on(match case {
+                0 => Session::new(),
+                1 => Fixture::Single.session(),
+                _ => Fixture::Multi.session(),
             })
+        };
+        let mut apps: Vec<VectorcraftApp> = (0..3).map(fresh).collect();
+        let mut acts = |id: &str| {
+            let mut changed = false;
+            for (case, app) in apps.iter_mut().enumerate() {
+                let before = look(app);
+                pick(app, id);
+                if look(app) != before {
+                    changed = true;
+                    *app = fresh(case);
+                }
+            }
+            changed
         };
         let changed: Vec<&str> = ids.iter().copied().filter(|id| acts(id)).collect();
         assert!(changed.is_empty(), "a pick of these does something: {changed:?}");
@@ -2155,6 +2197,34 @@ mod tests {
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
     }
 
+    /// A Recent Fonts row the menu adds after the palette's results were built is found in Type › Recent Fonts.
+    #[test]
+    fn a_recent_font_row_added_later_has_its_menu_home() {
+        crate::i18n::set_current(Lang::EN);
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        let ctx = crate::testing::ui_context();
+        let home = |app: &mut VectorcraftApp, id: &str| {
+            let mut home = String::new();
+            let _ = crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| {
+                crate::menus::model::refresh(app, ui.ctx());
+                let built = kept_build(app, ui);
+                home = entry(&built.entries, id).home().map(|h| h.as_str().to_string()).unwrap_or_default();
+            });
+            home
+        };
+        let path = format!("{} › {}", tl!("Type"), tl!("Recent Fonts"));
+        app.ui.recent_fonts = vec!["Font A".into()];
+        let first = home(&mut app, "type.recentFont1");
+        assert!(first.starts_with(&path), "{first}");
+        assert_eq!(home(&mut app, "type.recentFont2"), tl!("No menu item"));
+        app.ui.recent_fonts.insert(0, "Font B".into());
+        let second = home(&mut app, "type.recentFont2");
+        assert!(second.starts_with(&path), "{second}");
+        app.ui.recent_fonts.swap(0, 1);
+        assert_eq!(home(&mut app, "type.recentFont1"), format!("{path} › Font A"));
+        assert_eq!(home(&mut app, "type.recentFont2"), format!("{path} › Font B"));
+    }
+
     /// eval-menus must-fix 18: no two results' rows show the same kind, label and home, in any
     /// language.
     #[test]
@@ -2166,7 +2236,8 @@ mod tests {
             crate::menus::model::refresh(&mut app, &crate::testing::ui_context());
             let mut seen = std::collections::HashMap::new();
             for e in &entries(&app, lang) {
-                let row = (kind_of(id_of(e)).0, e.label().as_str().to_string(), e.home().map(|h| h.as_str().to_string()));
+                let row =
+                    (kind_of(id_of(e), crate::icons::ToolIcons::Current).0, e.label().as_str().to_string(), e.home().map(|h| h.as_str().to_string()));
                 if let Some(other) = seen.insert(row.clone(), id_of(e).to_string())
                     && other != id_of(e)
                 {
@@ -2767,6 +2838,19 @@ mod tests {
                 // Typing, a pick, a close, an open and a state the catalog does not read.
                 assert_eq!(k0, k1, "step {}: nothing the catalog reads changed", i + 1);
             }
+        }
+    }
+
+    /// Smooth Bridge is part of Common Tangents (#10465): the palette lists Common Tangents once, a search for
+    /// "metaball" or "smooth bridge" finds it, and Smooth Bridge's own command is no result.
+    #[test]
+    fn a_search_for_metaball_finds_common_tangents_and_not_smooth_bridge() {
+        let app = app_on(Session::new());
+        let built = built_for(&app);
+        assert!(built.entries.iter().all(|e| !e.ids().iter().any(|id| id == "addon.pathtools.bridge")), "Smooth Bridge is no result");
+        for query in ["metaball", "smooth bridge"] {
+            let found = ranked(&built, query);
+            assert_eq!(found.first().map(String::as_str), Some(crate::addons::pathtools::COMMON_TANGENTS), "{query}: {found:?}");
         }
     }
 }

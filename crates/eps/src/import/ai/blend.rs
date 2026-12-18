@@ -28,11 +28,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::blend::{blend_expand, blend_steps};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{AppearanceItem, Node, NodeId, NodeKind};
-use vectorcraft_geom::{ParamCurve, PathData, Point, SubPath};
 
 /// The plugin that writes blends.
 pub(crate) const PLUGIN: &str = "Adobe Path Blends"; // brand-ok: the plugin name the files use
@@ -618,10 +618,10 @@ mod tests {
     /// and the roles naming its parts.
     fn two_keys() -> (Node, Node, Roles) {
         let square = |id: u64, x: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, 40.0, x + 20.0, 60.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 20.0, 60.0));
             Arc::new(Node::path(NodeId(id), path, Default::default()))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(10.0, 50.0), Point::new(110.0, 50.0));
+        let spine = craft_geom::shapes::line(Point::new(10.0, 50.0), Point::new(110.0, 50.0));
         let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
         let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![square(1, 0.0), square(2, 100.0), spine], clip: false });
         let steps = (0..5u32).map(|i| square(20 + u64::from(i), f64::from(i) * 25.0)).collect();
@@ -714,7 +714,7 @@ mod tests {
     #[test]
     fn each_laid_step_matches_one_drawn_step() {
         let square = |x: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
             Node::path(NodeId(0), path, Default::default())
         };
         // `laid` against the objects `drawn` as the check compares them.
@@ -728,14 +728,14 @@ mod tests {
         // Sizes and outlines count only when asked for: a wider rectangle with the same center, and
         // a triangle turned a half turn.
         let wide = |x: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x - 5.0, 2.5, x + 15.0, 7.5));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x - 5.0, 2.5, x + 15.0, 7.5));
             Node::path(NodeId(0), path, Default::default())
         };
         assert!(check(&laid, &[wide(0.0), wide(50.0)], false).is_some());
         assert!(check(&laid, &[wide(0.0), wide(50.0)], true).is_none());
         // Steps on one center match by their size, in whichever order they are drawn.
         let big = |x: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x - 5.0, -5.0, x + 15.0, 15.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x - 5.0, -5.0, x + 15.0, 15.0));
             Node::path(NodeId(0), path, Default::default())
         };
         assert!(check(&[square(0.0), big(0.0)], &[big(0.0), square(0.0)], true).is_some());
@@ -743,7 +743,7 @@ mod tests {
         let reds = |x: f64, order: [usize; 3]| {
             let member = |k: usize| {
                 let left = x + k as f64 * 10.0;
-                let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(left, 0.0, left + 8.0, 8.0));
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(left, 0.0, left + 8.0, 8.0));
                 let red = [0.25, 0.265, 0.28].get(k).copied().unwrap_or(0.0);
                 Arc::new(Node::path(NodeId(0), path, vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(red, 0.0, 0.0)), Paint::None, 0.0)))
             };
@@ -754,7 +754,7 @@ mod tests {
         let polygon = |points: &[Point]| Node::path(NodeId(0), PathData::single(SubPath::polyline(points, true)), Default::default());
         let triangle = |x: f64, turn: f64| {
             let mut n = polygon(&[Point::new(x, 0.0), Point::new(x, 10.0), Point::new(x + 10.0, 5.0)]);
-            n.transform(vectorcraft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
+            n.transform(craft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
             n
         };
         let laid = [triangle(0.0, 0.0), triangle(50.0, 0.0)];
@@ -782,13 +782,13 @@ mod tests {
         let bent = |x: f64, turn: f64| {
             let (tl, tr) = (Point::new(x, 0.0), Point::new(x + 10.0, 0.0));
             let anchors = vec![
-                vectorcraft_geom::Anchor::with_handles(tl, tl, Point::new(x + 3.0, 4.0)),
-                vectorcraft_geom::Anchor::with_handles(tr, Point::new(x + 7.0, 4.0), tr),
-                vectorcraft_geom::Anchor::corner(Point::new(x + 10.0, 10.0)),
-                vectorcraft_geom::Anchor::corner(Point::new(x, 10.0)),
+                craft_geom::Anchor::with_handles(tl, tl, Point::new(x + 3.0, 4.0)),
+                craft_geom::Anchor::with_handles(tr, Point::new(x + 7.0, 4.0), tr),
+                craft_geom::Anchor::corner(Point::new(x + 10.0, 10.0)),
+                craft_geom::Anchor::corner(Point::new(x, 10.0)),
             ];
             let mut n = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, true)), Default::default());
-            n.transform(vectorcraft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
+            n.transform(craft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
             n
         };
         let upright = [bent(0.0, 0.0), bent(50.0, 0.0)];
@@ -816,7 +816,7 @@ mod tests {
             let b = SubPath::polyline(&[Point::new(x, 6.0), Point::new(x, 10.0), Point::new(x + 4.0, 8.0)], true);
             let subpaths = if flip { vec![b, a] } else { vec![a, b] };
             let mut n = Node::path(NodeId(0), PathData::new(subpaths), Default::default());
-            n.transform(vectorcraft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
+            n.transform(craft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
             n
         };
         let laid = [pair(0.0, false, 0.0), pair(50.0, false, 0.0)];
@@ -855,7 +855,7 @@ mod tests {
             let points = [Point::new(x, 0.0), Point::new(x, 10.0), Point::new(x + 20.0, 5.0)];
             Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Default::default()))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(110.0, 5.0), Point::new(10.0, 5.0));
+        let spine = craft_geom::shapes::line(Point::new(110.0, 5.0), Point::new(10.0, 5.0));
         let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
         let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![triangle(1, 100.0), triangle(2, 0.0), spine], clip: false });
         let steps = (0..5u32).map(|i| triangle(20 + u64::from(i), 100.0 - f64::from(i) * 25.0)).collect();
@@ -883,7 +883,7 @@ mod tests {
             let points = [Point::new(x, 0.0), Point::new(x, 10.0), Point::new(x + 20.0, 5.0)];
             Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Default::default()))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(11.0, 5.0), Point::new(10.0, 5.0));
+        let spine = craft_geom::shapes::line(Point::new(11.0, 5.0), Point::new(10.0, 5.0));
         let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
         let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![triangle(1, 1.0), triangle(2, 0.0), spine], clip: false });
         let steps = (0..1000u32).map(|i| triangle(20 + u64::from(i), 1.0 - f64::from(i) / 999.0)).collect();
@@ -908,14 +908,14 @@ mod tests {
     #[test]
     fn the_records_orientation_must_keep_each_member_where_it_is_drawn() {
         let square = |id: u64, x: f64, color: Color| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
             Arc::new(Node::path(NodeId(id), path, vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
         };
         let pair = |id: u64, x: f64| {
             let children = vec![square(id * 10, x, Color::rgb(1.0, 0.0, 0.0)), square(id * 10 + 1, x + 10.0, Color::rgb(0.0, 0.0, 1.0))];
             Arc::new(Node::new(NodeId(id), NodeKind::Group { children, clip: false }))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(110.0, 5.0), Point::new(10.0, 5.0));
+        let spine = craft_geom::shapes::line(Point::new(110.0, 5.0), Point::new(10.0, 5.0));
         let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
         let edit = Node::new(NodeId(4), NodeKind::Group { children: vec![pair(1, 100.0), pair(2, 0.0), spine], clip: false });
         let steps = (0..5u32).map(|i| pair(30 + u64::from(i), 100.0 - f64::from(i) * 25.0)).collect();
@@ -954,10 +954,10 @@ mod tests {
     #[test]
     fn the_records_orientation_must_lay_the_steps_out_at_their_drawn_sizes() {
         let rect = |id: u64, y: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, y, 20.0, y + 10.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, y, 20.0, y + 10.0));
             Arc::new(Node::path(NodeId(id), path, Default::default()))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(10.0, 5.0), Point::new(10.0, 105.0));
+        let spine = craft_geom::shapes::line(Point::new(10.0, 5.0), Point::new(10.0, 105.0));
         let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
         let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![rect(1, 0.0), rect(2, 100.0), spine], clip: false });
         let steps = (0..5u32).map(|i| rect(20 + u64::from(i), f64::from(i) * 25.0)).collect();

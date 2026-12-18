@@ -1,0 +1,1 @@
+Legacy effect aliases keep object-level targeting unless an appearance item is supplied. Distribution spacing, swatch tint, rasterization options, and paint defaults reject live null parameters before changing state. The Align panel omits default spacing. Saved steps keep their omission behavior, and opacity-mask tests verify that an omitted flag survives replay.

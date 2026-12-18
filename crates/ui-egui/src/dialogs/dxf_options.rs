@@ -2,11 +2,13 @@
 //! cutting software and shows Custom again once one is changed), version, scale (1 unit of the
 //! art = N drawing units) and lineweights, number of colours, the format of placed images and
 //! Include Placed Images, Preserve Appearance or Maximize Editability, and Export Selected Art
-//! Only, Alter Paths for Appearance, Outline Text and Include Fill Hatches.
+//! Only, Alter Paths for Appearance, Outline Text, Include Fill Hatches and Always Export Group as
+//! Block Reference (not set by a preset). DWG Options (Export As → DWG) is the same dialog for a DWG
+//! file of the same drawing, offering the versions from 2000.
 //!
-//! Fields: `document.export` params (`format: dxf`, `path?`, the artboard choice) and the DXF
-//! options of `document.exportDxf`. OK remembers the options for next time and writes the file
-//! (asking where when there is no path); bad options keep the dialog open.
+//! Fields: `document.export` params (`format: dxf|dwg`, `path?`, the artboard choice) and the DXF
+//! options of `document.exportDxf`. OK remembers the options for next time (DXF and DWG share them)
+//! and writes the file (asking where when there is no path); bad options keep the dialog open.
 
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
@@ -27,7 +29,7 @@ use crate::{VectorcraftApp, io};
 pub(super) const KIND: &str = "dxfOptions";
 
 /// Fields that are not remembered between exports (they belong to one export).
-const PER_EXPORT: [&str; 7] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly"];
+const PER_EXPORT: [&str; 8] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", io::EXPORT_SELECTION];
 
 /// The preset field (the `dxfPreset` param).
 const PRESET: &str = "dxfPreset";
@@ -37,6 +39,7 @@ fn defaults() -> Map<String, Value> {
     let mut m = preset_fields(DxfPreset::Custom);
     m.insert(PRESET.into(), json!(DxfPreset::Custom.id()));
     m.insert("selectedOnly".into(), json!(false));
+    m.insert("groupBlocks".into(), json!(DxfPreset::Custom.options().group_blocks));
     m
 }
 
@@ -69,7 +72,12 @@ fn dialog_fields(map: &Map<String, Value>) -> DialogFields {
 
 /// The rows as far as their kinds go, for reading values to and from JSON.
 fn kinds() -> Vec<Param> {
-    rows(false, false, false)
+    rows(false, false, false, false)
+}
+
+/// Is `format` (an id or extension) DWG?
+fn is_dwg(format: Option<&str>) -> bool {
+    format.and_then(fileio::format).is_some_and(|f| f.id == "dwg")
 }
 
 /// Gives the dialog the fields the current preset sets and the others have lost (a change of the preset row removes
@@ -104,12 +112,14 @@ pub(super) fn check_param(key: &str, label: &'static str) -> Param {
 }
 
 /// The rows. Export Selection leaves Export Selected Art Only out, as it writes the selected art alone;
-/// without a selection that row is off. `note` shows the true-colour note.
-fn rows(selection: bool, has_selection: bool, note: bool) -> Vec<Param> {
+/// without a selection that row is off. `note` shows the true-colour note; `dwg` offers the versions a
+/// DWG file is written as.
+fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Param> {
     let keys: Vec<String> = preset_fields(DxfPreset::Custom).keys().cloned().collect();
+    let versions = DxfVersion::ALL.iter().filter(|v| !dwg || vectorcraft_cad::dwg::writes(**v));
     let mut rows = vec![
         choice_param(PRESET, tl!("Preset:"), DxfPreset::ALL.iter().map(|p| (p.id(), p.label()))).resets(keys),
-        choice_param("version", tl!("Version:"), DxfVersion::ALL.iter().map(|v| (v.id(), v.label()))),
+        choice_param("version", tl!("Version:"), versions.map(|v| (v.id(), v.label()))),
         scale_param(None),
         check_param("scaleLineweights", tl!("Scale Lineweights")),
         choice_param("colors", tl!("Number of Colors:"), ColorDepth::ALL.iter().map(|c| (c.id(), c.label()))),
@@ -132,6 +142,7 @@ fn rows(selection: bool, has_selection: bool, note: bool) -> Vec<Param> {
         // Preserve Appearance always outlines type.
         check_param("outlineText", tl!("Outline Text")).enabled_when("preserve", FieldValue::Text(Preserve::Editability.id().into())),
         check_param("includeHatches", tl!("Include Fill Hatches")),
+        check_param("groupBlocks", tl!("Always Export Group as Block Reference")),
     ]);
     rows
 }
@@ -179,9 +190,28 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) {
 
 /// [`open`] for Export Selection when `selection` is set: the options then write the selected art alone.
 pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
+    // Export Selection's flag in `params` says what the options write: it is no option. A flag
+    // that is not true or false stays, for the export to refuse.
+    let mut params = params.clone();
+    let asked = params.get(io::EXPORT_SELECTION).and_then(Value::as_bool);
+    if asked.is_some()
+        && let Some(o) = params.as_object_mut()
+    {
+        o.remove(io::EXPORT_SELECTION);
+    }
+    let selection = selection || asked == Some(true);
+    let params = &params;
+    let dwg = is_dwg(params.get("format").and_then(Value::as_str));
     let mut fields = defaults();
     if let Some(o) = app.ui.dxf_options.as_object() {
         fields.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    // DWG Options start on the default version when the version used last is one a DWG isn't
+    // written as; a version `params` gives is kept, for OK to refuse.
+    // `version` may be a number: 2018 and "2018" alike.
+    let version = fields.get("version").and_then(|v| DxfVersion::from_id(&v.as_str().map_or_else(|| v.to_string(), str::to_string)));
+    if dwg && !version.is_some_and(vectorcraft_cad::dwg::writes) {
+        fields.insert("version".into(), json!(DxfVersion::default().id()));
     }
     if let Some(o) = params.as_object() {
         if let Some(p) = o.get(PRESET).and_then(Value::as_str).and_then(DxfPreset::from_id) {
@@ -189,7 +219,7 @@ pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
         }
         fields.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    fields.insert("format".into(), json!("dxf"));
+    fields.insert("format".into(), json!(if dwg { "dwg" } else { "dxf" }));
     let mut values = dialog_fields(&fields);
     settle(&mut values);
     let has_selection = app.session.active().is_some_and(|st| !st.selection.is_empty());
@@ -198,10 +228,9 @@ pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
         settle(fields);
         let note = fields.text("colors").and_then(ColorDepth::from_id) == Some(ColorDepth::True)
             && fields.text("version").and_then(DxfVersion::from_id).unwrap_or_default() < DxfVersion::R2004;
-        ParamDialog::new(KIND, tl!("DXF Options"), rows(selection, has_selection, note))
-            .values(Bind::bound(fields))
-            .ok_label(tl!("Export").into())
-            .below(|ui, fields| {
+        let heading = if dwg { tl!("DWG Options") } else { tl!("DXF Options") };
+        ParamDialog::new(KIND, heading, rows(selection, has_selection, note, dwg)).values(Bind::bound(fields)).ok_label(tl!("Export").into()).below(
+            |ui, fields| {
                 Text::new(match fields.text("preserve").and_then(Preserve::from_id).unwrap_or_default() {
                     Preserve::Appearance => tl!("Type becomes outlines, and strokes a CAD line can't draw become filled shapes."),
                     Preserve::Editability => tl!("Type stays text, and every stroke is a line with its lineweight and dashes."),
@@ -209,7 +238,8 @@ pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
                 .role(TypeRole::Caption)
                 .shade(Shade::Muted)
                 .show(ui);
-            })
+            },
+        )
     });
     export_host::open(app, Export::Dxf, selection, dialog);
 }
@@ -220,7 +250,8 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     // drawing) counts as drawn.
     let mut fields = fields.clone();
     settle(&mut fields);
-    let map = form::json_of(&rows(open.selection, true, false), &fields);
+    let format = if is_dwg(fields.text("format")) { "dwg" } else { "dxf" };
+    let map = form::json_of(&rows(open.selection, true, false, false), &fields);
     let params = Value::Object(map.clone());
     fileio::dxf::check(&params)?;
     // Nothing selected keeps the dialog open too.
@@ -229,5 +260,5 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     }
     app.ui.dxf_options = Value::Object(map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect());
     let path = fields.text("path").map(str::to_string);
-    io::export(app, Some("dxf"), path, &super::export_as::exported(open.selection, params)).map(|_| None)
+    io::export(app, Some(format), path, &super::export_as::exported(open.selection, params)).map(|_| None)
 }

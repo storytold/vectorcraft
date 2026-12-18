@@ -9,10 +9,10 @@
 //! axis foreshortens by the distance from the viewer to its vanishing point, which keeps the grid
 //! cells square in the scene whatever the angle.
 
+use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_doc::{Document, Unit};
-use vectorcraft_geom::Rect;
 
 use super::{PerspectiveGrid, Plane};
 
@@ -394,8 +394,8 @@ impl PerspectiveGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Point;
     use serde_json::json;
-    use vectorcraft_geom::Point;
 
     const AB: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
 

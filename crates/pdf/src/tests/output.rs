@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Dict, Name, ObjectIdentifier, Stream};
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK, SRGB};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::*;
 
@@ -818,4 +818,38 @@ fn the_cmyk_document_warning_counts_only_rgb_images_that_are_written() {
     let w = w.unwrap();
     assert!(w.contains("1 RGB image") && w.contains("written in RGB"), "{w}");
     assert!(!w.contains("converted to CMYK"), "{w}");
+}
+
+/// A CMYK document's RGB image and RGB fill converted to a CMYK destination follow the Profile
+/// Inclusion Policy: the destination profile tags both with `destination` and `all`, and neither
+/// with `none`, `taggedSource` (the document has no assigned profile) or the default.
+#[test]
+fn a_cmyk_destination_tags_converted_images_and_colors_as_profiles_says() {
+    let mut d = image_doc(png([200, 30, 30]));
+    d.color_mode = ColorMode::Cmyk;
+    let l = d.layers[0].id;
+    let n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(50.0, 50.0, 70.0, 70.0)),
+        Appearance::basic(Paint::solid(Color::Rgb { r: 0.1, g: 0.5, b: 0.1 }), Paint::None, 0.0),
+    );
+    d.insert(Some(l), 1, n).unwrap();
+    let destination = cms::icc_bytes(DEVICE_CMYK).unwrap().to_vec();
+    for (profiles, tagged) in [("none", false), ("destination", true), ("all", true), ("taggedSource", false), ("default", false)] {
+        let r = pdf(&d, json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK, "profiles": profiles}}));
+        let text = String::from_utf8_lossy(&r.bytes).into_owned();
+        let image = text.split("/Subtype/Image").nth(1).unwrap();
+        let space = image.split("/ColorSpace").nth(1).unwrap();
+        let fills: Vec<String> = colours(&r.bytes).into_iter().map(|c| c.0).collect();
+        if tagged {
+            assert_eq!(icc_profiles(&r.bytes), [(4, destination.clone())], "{profiles}");
+            assert!(!space.starts_with("/DeviceCMYK"), "{profiles}: the image is tagged");
+            assert_eq!(fills, ["scn"], "{profiles}");
+        } else {
+            assert!(icc_profiles(&r.bytes).is_empty(), "{profiles}");
+            assert!(space.starts_with("/DeviceCMYK"), "{profiles}: {space:.40}");
+            assert_eq!(fills, ["k"], "{profiles}");
+        }
+        assert!(!r.warnings.iter().any(|w| w.contains("written in RGB")), "{profiles}: {:?}", r.warnings);
+    }
 }

@@ -49,7 +49,7 @@ pub const DESIGN: &str = "graphDesign";
 pub const COLUMN: &str = "graphColumn";
 pub const MARKER: &str = "graphMarker";
 
-/// The rows the design list shows before it scrolls.
+/// The rows the design list shows, empty or not, before it scrolls.
 const LIST_ROWS: u16 = 7;
 
 /// The side of the square a design's preview is drawn at, in pixels.
@@ -612,6 +612,7 @@ fn design_list(kind: Kind, selection: &mut Selection<RowKey>) -> List<'_, RowKey
         .id_salt(kind.key())
         .surface(SurfaceKind::Sunken)
         .pad(Pad::Control)
+        .min_rows(LIST_ROWS)
         .max_rows(LIST_ROWS)
         .selection(Bind::bound(selection));
     if kind == Kind::Design { list } else { list.select(SelectMode::Single).allow_empty(false) }
@@ -657,8 +658,13 @@ fn column_options(ui: &mut egui::Ui, options: &mut ColumnOptions) {
 /// The design `key` drawn in the preview's square, or an empty square without one.
 fn preview(ui: &mut egui::Ui, lists: &Lists, key: Option<&DesignKey>) {
     let shown = key.and_then(|key| lists.art(key));
-    let revision = shown.as_ref().map(|(.., revision)| *revision).unwrap_or_default();
-    let image = || shown.as_ref().map_or_else(blank, |(doc, art, _)| thumbnail(doc, art));
+    let trim = vectorcraft_render::effects::stroke::trim_key();
+    let revision = shown.as_ref().map(|(.., revision)| Revision::of(&(revision.get(), trim))).unwrap_or_default();
+    let image = || {
+        shown
+            .as_ref()
+            .map_or_else(blank, |(doc, art, _)| vectorcraft_render::effects::stroke::with_trim_inner_lobes(trim & 1 != 0, || thumbnail(doc, art)))
+    };
     Picture::new("", Revision::of(&key).get(), &image).revision(revision).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
 }
 
@@ -672,8 +678,8 @@ fn thumbnail(doc: &Document, art: &Node) -> egui::ColorImage {
         static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
     }
     RENDERER
-        .with(|r| r.borrow_mut().render_node_thumbnail(doc, art, PREVIEW_PX, Some([255, 255, 255, 255])))
-        .map_or_else(blank, |img| crate::canvas::color_image(&img))
+        .with(|r| r.borrow_mut().render_node_thumbnail_words(doc, art, PREVIEW_PX, Some([255, 255, 255, 255])))
+        .map_or_else(blank, crate::canvas::color_image_owned)
 }
 
 /// The designs among `selection`'s rows.
@@ -907,6 +913,57 @@ mod tests {
     fn select_graph(app: &mut VectorcraftApp, kind: &str) {
         let g = app.run("graph.create", json!({"type": kind, "x": 100, "y": 100, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap();
         app.run("select.set", json!({"ids": [g]})).unwrap();
+    }
+
+    /// A design's preview holds the pixels it was rendered into.
+    #[test]
+    fn a_designs_preview_is_handed_to_its_image_without_a_copy() {
+        let (app, _ctx) = app_with_design();
+        let doc = &app.session.active().unwrap().doc;
+        let design = doc.graph_designs.first().expect("the new design");
+        crate::canvas::clear_handed_over();
+        let image = super::thumbnail(doc, &design.art);
+        assert_eq!(image.size, [super::PREVIEW_PX as usize; 2], "the preview's size");
+        crate::canvas::assert_handed_over(&image, "the design's preview");
+    }
+
+    /// The designs list is as tall with no designs as with one, and as with all the rows it shows.
+    #[test]
+    fn the_designs_list_keeps_its_height_however_few_designs_it_holds() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            super::pump(app, ui.ctx());
+        }
+
+        let list_height = |designs: u16| {
+            let (mut app, _) = app_with_design();
+            if designs == 0 {
+                app.run("graph.design", json!({"delete": "New Design"})).unwrap();
+            }
+            for _ in 1..designs {
+                app.run("graph.design", json!({"new": true})).unwrap();
+            }
+            assert_eq!(super::names(&app).unwrap().len(), usize::from(designs));
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(900.0, 700.0));
+            super::open_design(&mut panel.app()).unwrap();
+            panel.frame();
+            panel.frame();
+            let list = panel.rect_role(tl!("Designs"), Role::LIST);
+            let name = panel.rect_role(tl!("Name:"), Role::TEXT_INPUT);
+            assert!(name.top() >= list.bottom(), "the Name field is under the list: {list:?} over {name:?}");
+            list.height()
+        };
+        let full = list_height(super::LIST_ROWS);
+        for designs in [0, 1] {
+            assert_eq!(list_height(designs), full, "{designs} designs");
+        }
     }
 
     /// The open dialog's fields, as automation lists them.

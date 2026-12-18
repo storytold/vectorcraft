@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use vectorcraft_geom::{PathData, Rect};
+use craft_geom::{PathData, Rect};
 
 use super::{Deserialize, Serialize};
 
@@ -120,7 +120,7 @@ impl CustomArrowhead {
     /// finite points within [`Self::MAX_UNITS`] only.
     pub fn fits(path: &PathData) -> bool {
         let anchors = path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>();
-        let near = |p: vectorcraft_geom::Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= Self::MAX_UNITS && p.y.abs() <= Self::MAX_UNITS;
+        let near = |p: craft_geom::Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= Self::MAX_UNITS && p.y.abs() <= Self::MAX_UNITS;
         anchors <= Self::MAX_ANCHORS
             && path.subpaths.len() <= Self::MAX_ANCHORS
             && path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| near(a.p) && near(a.h_in) && near(a.h_out))

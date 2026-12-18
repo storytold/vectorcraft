@@ -31,6 +31,8 @@
 //! - Variables: the variable library, XML nodes of the `/Document` dictionary: its variables, data
 //!   sets, active data set and lock, without bindings; a note gives how many entries were left out
 //!   ([`VariableRead`]).
+//! - Asset Export: the `/Document` dictionary's collection of assets naming objects by the ids
+//!   their dictionaries carry, read by [`assets`].
 //! - Objects on Path: a group whose objects' dictionaries carry ids, and a record of the
 //!   `/Document` dictionary naming them, read by [`on_path`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
@@ -123,6 +125,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::{AnchorKind, FillRule, PathData};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect};
 use vectorcraft_color::gradient::Gradient;
 use vectorcraft_color::swatch::Swatch;
@@ -132,7 +135,6 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, ColorMode, CustomArrowhead, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor,
     LineCap, LineJoin, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PatternDef, StrokeLayer, Unit,
 };
-use vectorcraft_geom::{AnchorKind, FillRule, PathData};
 
 use super::super::ate::CANVAS_CENTRE;
 use super::super::graphics::HAIRLINE;
@@ -142,6 +144,7 @@ use super::paint::{self, Global, GradientDef, Instance, Named, ShownNames};
 use crate::ps;
 
 mod art;
+mod assets;
 mod containers;
 mod directives;
 mod document;
@@ -155,8 +158,8 @@ mod types;
 pub(crate) use art::join_and;
 use art::{included_document, preview_png};
 pub use document::{
-    BindingRef, Brushes, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette,
-    symbols, variables,
+    BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
+    palette, symbols, variables,
 };
 pub(crate) use document::{slot_frame, slot_of};
 use graph::Graph;
@@ -173,7 +176,7 @@ pub(crate) use types::MAX_NODES;
 use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, LINKED_PLACEHOLDERS, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{PlacedEps, PlacedPage};
+pub use types::{PlacedEps, PlacedPage, STYLES_UNREAD};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -245,9 +248,13 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
-    /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id: `None` for an
-    /// id two objects have.
+    /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id, and the slot of
+    /// a story's first frame by the story's XML id (`AI11_StoryUID`): `None` for an id two objects
+    /// have.
     pub xml_ids: HashMap<String, Option<NodeId>>,
+    /// The group of a styled text object and its look, by the text object's slot id. The group,
+    /// not the type in it, is hidden or locked where the text object was.
+    pub text_looks: HashMap<NodeId, NodeId>,
     /// The objects the variable library binds to its variables, by their XML ids: the importer
     /// binds those it keeps.
     pub bindings: Vec<BindingRef>,
@@ -524,6 +531,8 @@ struct Reader<'a> {
     variables: VariableRead,
     /// The Objects on Path records of the `/Document` dictionary and the ids of the objects.
     on_path: on_path::OnPath,
+    /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
+    assets: assets::Assets,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -537,6 +546,8 @@ struct Reader<'a> {
     /// a global process colour, so these make swatches only for names no colour operator defines.
     stop_spots: Vec<Named>,
     raster: Option<Raster>,
+    /// An image was dropped or replaced before it finished.
+    images_incomplete: bool,
     /// The samples of the image being read are on `%_` lines (`%_%%BeginData`): it is the copy of
     /// a styled object there, as the other objects on those lines are.
     image_hidden: bool,
@@ -664,8 +675,9 @@ struct Reader<'a> {
     ruler_guides: HashMap<NodeId, (Point, Point)>,
     /// Legacy compound member groups, even when followed by the generic `9 () XW` marker.
     compound_groups: HashSet<NodeId>,
-    /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look.
-    text_looks: HashSet<NodeId>,
+    /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
+    /// with the text object's slot id.
+    text_looks: HashMap<NodeId, NodeId>,
     /// Objects followed by samples of the pen (`(…) Xt n XD`), which aren't read: such an object
     /// whose style has a Calligraphic brush that varies with the pen keeps its drawn look (see
     /// [`Self::style_marker`]).
@@ -676,6 +688,9 @@ struct Reader<'a> {
     styles: HashMap<String, super::style::ArtStyle>,
     /// The style list (`%AI9_BeginArtStyleList`): the Graphic Styles panel's names, in its order.
     style_list: Vec<Vec<u8>>,
+    /// `None` until the style list is read; then whether it holds something other than white space,
+    /// whether or not that reads as names.
+    style_list_filled: Option<bool>,
     /// The objects read as themselves with the style their `1 (style) XW` names: their id and the
     /// style's name, as written.
     style_links: Vec<(NodeId, String)>,
@@ -708,6 +723,9 @@ struct Reader<'a> {
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
     xml_id_bytes: usize,
+    /// The story of each first-frame text slot that has a story XML id, by the slot's id: it tells
+    /// the story's other copy from another object with that id.
+    story_slots: HashMap<NodeId, u32>,
     /// The artboard's size and centre in files without artboards or crop marks.
     art_size: Option<(f64, f64)>,
     template_center: Option<(f64, f64)>,
@@ -850,6 +868,7 @@ impl<'a> Reader<'a> {
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),
+            assets: assets::Assets::default(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,
@@ -859,6 +878,7 @@ impl<'a> Reader<'a> {
             spots: Vec::new(),
             stop_spots: Vec::new(),
             raster: None,
+            images_incomplete: false,
             image_hidden: false,
             image_link: None,
             place: None,
@@ -911,7 +931,7 @@ impl<'a> Reader<'a> {
             looks: HashSet::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
-            text_looks: HashSet::new(),
+            text_looks: HashMap::new(),
             pen_samples: HashSet::new(),
             group_ended: false,
             mesh_ended: false,
@@ -920,6 +940,7 @@ impl<'a> Reader<'a> {
             container_undo: None,
             styles: HashMap::new(),
             style_list: vec![],
+            style_list_filled: None,
             style_links: vec![],
             palette: super::palette::Palette::default(),
             restyled: vec![],
@@ -937,6 +958,7 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
+            story_slots: HashMap::new(),
             art_size: None,
             template_center: None,
             legacy_ai: false,

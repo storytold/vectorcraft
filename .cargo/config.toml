@@ -7,3 +7,14 @@ xtask = "run --package xtask --"
 # these flags.
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128"]
+
+# Apple silicon macOS: rustc's default asynchronous unwind tables add epilogue CFI that the arm64
+# compact unwind format cannot encode, so almost every function gets a DWARF __eh_frame entry. In
+# the 0.26.0-rc.6 release binary that section was 24.3 MiB, past the 16 MiB the compact unwind
+# table can address, and ld warned "__eh_frame section too large". Without forced tables, every
+# function that can unwind still gets CFI, but only for its prologue, so panics and catch_unwind
+# work as before. Most of those prologues fit the compact format; the rest keep a DWARF entry (in
+# regex-syntax built alone, __eh_frame went from 24,016 to 8,152 bytes). A RUSTFLAGS environment
+# variable replaces these flags.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "force-unwind-tables=no"]

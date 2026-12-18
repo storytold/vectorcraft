@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use craft_geom::{ArcPath, PathData};
 use kurbo::{Affine, BezPath, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use unicode_bidi::{BidiInfo, Level};
 use vectorcraft_doc::text::{Kashida, ListAlign};
@@ -10,7 +11,6 @@ use vectorcraft_doc::{
     Burasagari, CharStyle, HyphenationOptions, InlineArt, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection, ParaStyle,
     PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, TextKind, TextObject,
 };
-use vectorcraft_geom::{ArcPath, PathData};
 
 use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
@@ -40,14 +40,14 @@ pub(crate) use breaking::is_hanging_punctuation;
 use breaking::tab_advance;
 #[cfg(test)]
 use breaking::{break_line, candidates};
-pub use driver::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_with, scaled};
+pub use driver::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_and_ink, layout_for_proof, layout_with, scaled};
 #[cfg(test)]
 pub(crate) use driver::{fit_passes, layout_faces_per_call};
 #[cfg(test)]
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
 use vertical::{TcyStyle, stands_upright, tate_chu_yoko, upright_cell, upright_centre, upright_extent, whole_character_widths};
 
-pub use driver::{envelope_ink, layout_inputs, register_envelope_ink};
+pub use driver::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 
 const EPS: f64 = 1e-6;
 
@@ -421,7 +421,8 @@ impl Ctx<'_> {
         let pen = left + para.first_line_indent + marker.iter().map(|g| g.adv).sum::<f64>();
         let to_indent = left - pen;
         let stop_before_indent = para.tabs.iter().any(|t| t.position > pen + EPS && t.position < left - EPS);
-        tab.adv = if to_indent > EPS && !stop_before_indent { to_indent } else { tab_advance(&para.tabs, 0.0, pen, sg.iter()).0 };
+        tab.adv =
+            if to_indent > EPS && !stop_before_indent { to_indent } else { tab_advance(&para.tabs, para.tab_interval(), 0.0, pen, sg.iter()).0 };
         if para.list.is_some_and(|l| l.align == ListAlign::Right) {
             marker.insert(0, tab);
         } else {
@@ -445,28 +446,35 @@ impl Ctx<'_> {
         if self.places_own_width(g) { shift } else { 0.0 }
     }
 
+    /// Select color art with the run's proof foreground, then fall back to bitmap glyphs.
+    fn glyph_colour(&self, g: &SGlyph) -> Option<crate::colr::ColourContent> {
+        let colour_of = |p: &vectorcraft_doc::color::Paint| match p {
+            vectorcraft_doc::color::Paint::Solid { color, .. } => Some(*color),
+            _ => None,
+        };
+        let st = self.style_at(g.byte);
+        let foreground = crate::colr::Foreground::from_paint(&st.fill, self.opts.color_glyph_ink_links);
+        let stroke = colour_of(&st.stroke).filter(|_| st.has_stroke());
+        self.db
+            .glyph_colour(&g.face, g.gid, foreground, stroke)
+            .or_else(|| self.db.glyph_image(&g.face, g.gid).map(crate::colr::ColourContent::Image))
+    }
+
     fn emit(&mut self, g: &SGlyph, pre: Affine, origin: Point, angle: f64, advance: f64, line: usize) {
         // Only the glyph right after an upright glyph can continue its cluster.
         let cluster = self.upright_cluster.take();
         // Control characters (tabs) and soft hyphens draw nothing (fonts map them to .notdef).
         // Joiners and direction marks are format controls: no ink either, whatever glyph the font maps.
         let blank = g.is_soft_hyphen() || g.ch.is_control() || g.ch == '\u{2028}' || crate::justify::is_format_control(g.ch);
-        // A colour glyph draws its art (COLR layers, an SVG document) or its image (a bitmap, or
-        // COLR paints documents have no form for), not its outline; COLR, then SVG, then bitmaps.
-        // Art in the text's colours takes the run's fill (black when it isn't a colour) and
-        // stroke.
+        // A color glyph draws its art (COLR layers, an SVG document) or its image (a bitmap,
+        // or COLR paints documents have no form for), not its outline. Try COLR, then SVG, then bitmaps.
+        // Art in the text's colors takes the run's fill (black when it isn't a color) and stroke.
+        // Inline art and blank controls draw their outline path instead.
         let plain = g.inline.is_some() || blank;
-        let colour_of = |p: &vectorcraft_doc::color::Paint| match p {
-            vectorcraft_doc::color::Paint::Solid { color, .. } => Some(*color),
-            _ => None,
-        };
-        let st = self.style_at(g.byte);
-        let foreground = colour_of(&st.fill).unwrap_or(vectorcraft_doc::color::Color::BLACK);
-        let stroke = colour_of(&st.stroke).filter(|_| st.has_stroke());
-        let (colour, image) = match (!plain).then(|| self.db.glyph_colour(&g.face, g.gid, foreground, stroke)).flatten() {
+        let (colour, image) = match (!plain).then(|| self.glyph_colour(g)).flatten() {
             Some(crate::colr::ColourContent::Art(art)) => (Some(art), None),
             Some(crate::colr::ColourContent::Image(image)) => (None, Some(image)),
-            None => (None, (!plain).then(|| self.db.glyph_image(&g.face, g.gid)).flatten()),
+            None => (None, None),
         };
         let src = if g.inline.is_some() || image.is_some() || colour.is_some() {
             std::sync::Arc::new(BezPath::new())
@@ -799,6 +807,7 @@ mod emit_kashida_mark_last {
             tsume: 0.0,
             sx: face.upem.recip() * 48.0,
             sy: face.upem.recip() * 48.0,
+            spacing_em: 48.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 40.0,
@@ -867,6 +876,7 @@ mod emit_kashida_mark_last {
             tsume: 0.0,
             sx: face.upem.recip() * 48.0,
             sy: face.upem.recip() * 48.0,
+            spacing_em: 48.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 40.0,

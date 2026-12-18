@@ -81,14 +81,17 @@ impl Interp {
         Ok(self.heap.alloc_object(Object::new(Class::IterRecord(Box::new(record)), None)))
     }
 
-    /// The record of a [`Walk`] over an array, an `arguments` object, a string or a `String`
-    /// object, for a realm without `Symbol.iterator`; any other value is not iterable there. A
-    /// `String` object is converted to a string first, as the string iterator does. A
-    /// concatenated string's flattened copy is counted against the heap before it is made.
+    /// The record of a [`Walk`] over an array, a proxy whose target is an array, an `arguments`
+    /// object, a string or a `String` object, for a realm without `Symbol.iterator`; any other
+    /// value is not iterable there. A proxy of an array is walked through its traps, its `length`
+    /// read again at each step. A `String` object is converted to a string first, as the string
+    /// iterator does. A concatenated string's flattened copy is counted against the heap before it
+    /// is made.
     fn walk_record(&mut self, v: &Value) -> JsResult<ObjId> {
         let walk = match v {
             Value::String(s) => Walk::String(Str::from_rc(crate::string_builtins::flat_charged(self, s)?), 0),
             Value::Object(o) if matches!(self.object(*o)?.class, Class::Array { .. } | Class::Arguments(_)) => Walk::Array(*o, 0.0),
+            Value::Object(o) if self.is_proxy(*o) && self.is_array(v)? => Walk::Array(*o, 0.0),
             Value::Object(o) if matches!(self.object(*o)?.class, Class::String(_)) => {
                 let s = self.to_str(v)?;
                 Walk::String(Str::from_rc(crate::string_builtins::flat_charged(self, &s)?), 0)

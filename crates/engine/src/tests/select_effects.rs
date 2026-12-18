@@ -2,9 +2,9 @@
 //! (drop shadows, glows, blurs) paint beyond an object: there they reach the object under the
 //! effect, or nothing. Clicks and marquees take art where its geometry effects draw it.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -39,7 +39,7 @@ fn shadow(s: &mut Session, id: NodeId, dx: f64) {
 fn pixel(s: &Session, x: u32, y: u32) -> [u8; 4] {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(x, y)
+    vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(x, y)
 }
 
 fn press(s: &mut Session, tool: &str, from: (f64, f64), to: (f64, f64), mods: Mods) -> Vec<NodeId> {
@@ -121,7 +121,7 @@ fn a_click_on_an_outer_glow_or_a_gaussian_blur_outside_the_path_selects_what_is_
 fn painted_in(s: &Session, (x0, y0, x1, y1): (u32, u32, u32, u32)) -> Option<(f64, f64)> {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let img = vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let img = vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts);
     (y0..y1)
         .flat_map(|y| (x0..x1).map(move |x| (x, y)))
         .find(|&(x, y)| img.pixel(x, y) != WHITE)
@@ -238,6 +238,173 @@ fn shift_click_direct_selection_and_hover_on_a_drop_shadow_pass_through_it() {
     assert_eq!(s.cursor(Point::new(50.0, 50.0), Mods::default(), v), Cursor::SelectionMove);
     assert_eq!(s.cursor(Point::new(110.0, 50.0), Mods::default(), v), Cursor::Arrow);
     assert_eq!(s.cursor(Point::new(92.0, 50.0), Mods::default(), v), Cursor::Arrow);
+}
+
+#[test]
+fn selection_edge_raster_margins_pass_through_but_unpainted_strips_still_shear() {
+    for (effect, params) in [
+        ("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0})),
+        ("stylize.outerGlow", json!({"blur": 20, "mode": "normal"})),
+        ("blur.gaussian", json!({"radius": 20})),
+    ] {
+        let mut s = session();
+        let a = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        run(&mut s, "effect.apply", json!({"effect": effect, "ids": [a.0], "params": params, "item": null}));
+        let v = ViewInfo::default();
+        s.select_tool("selection", v).unwrap();
+        let before = s.doc().unwrap().doc.node(a).unwrap().clone();
+        assert_ne!(pixel(&s, 92, 40), WHITE, "{effect}");
+        assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::Arrow, "{effect}");
+        assert!(press(&mut s, "selection", (92.0, 40.0), (96.0, 45.0), Mods::default()).is_empty(), "{effect}");
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap(), &before, "{effect}");
+        if effect == "stylize.dropShadow" {
+            run(&mut s, "select.set", json!({"ids": [a.0]}));
+            assert_eq!(pixel(&s, 8, 40), WHITE);
+            assert_eq!(s.cursor(Point::new(8.0, 40.0), Mods::default(), v), Cursor::ShearV);
+            assert_eq!(press(&mut s, "selection", (8.0, 40.0), (8.0, 50.0), Mods::default()), [a]);
+            assert_ne!(s.doc().unwrap().doc.node(a).unwrap(), &before);
+        }
+    }
+}
+
+#[test]
+fn selection_edge_stacked_shadows_pass_through_the_accumulated_margin() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, a, 6.0);
+    shadow(&mut s, a, 6.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(a).unwrap().clone();
+    assert_ne!(pixel(&s, 90, 40), WHITE, "the second shadow reaches beyond the first");
+    assert_eq!(s.cursor(Point::new(90.0, 40.0), Mods::default(), v), Cursor::Arrow);
+    assert!(press(&mut s, "selection", (90.0, 40.0), (94.0, 45.0), Mods::default()).is_empty());
+    assert_eq!(s.doc().unwrap().doc.node(a).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_gap_before_a_displaced_shadow_still_shears() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, a, 100.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(a).unwrap().clone();
+    assert_eq!(pixel(&s, 92, 40), WHITE, "the source and its displaced shadow leave a gap");
+    assert_ne!(pixel(&s, 132, 40), WHITE, "the displaced shadow still paints");
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [a]);
+    assert_ne!(s.doc().unwrap().doc.node(a).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_fill_shadow_does_not_inherit_an_unaffected_strokes_width() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    run(&mut s, "paint.setStroke", json!({"ids": [a.0], "color": "#000000"}));
+    run(&mut s, "stroke.set", json!({"ids": [a.0], "weight": 40}));
+    let fill = s.doc().unwrap().doc.node(a).unwrap().appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [a.0], "params": {"x": 20, "y": 0, "blur": 0}, "item": fill}));
+    s.prefs.use_preview_bounds = true;
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(a).unwrap().clone();
+    assert_eq!(pixel(&s, 112, 40), WHITE, "the stroke and fill shadow both end at x=100");
+    assert_eq!(s.cursor(Point::new(112.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (112.0, 40.0), (112.0, 50.0), Mods::default()), [a]);
+    assert_ne!(s.doc().unwrap().doc.node(a).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_zero_opacity_effects_leave_the_blank_strip_shearing() {
+    for (effect, params) in [
+        ("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 0})),
+        ("stylize.outerGlow", json!({"blur": 20, "mode": "normal", "opacity": 0})),
+    ] {
+        let mut s = session();
+        let a = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        run(&mut s, "effect.apply", json!({"effect": effect, "ids": [a.0], "params": params, "item": null}));
+        let v = ViewInfo::default();
+        s.select_tool("selection", v).unwrap();
+        let before = s.doc().unwrap().doc.node(a).unwrap().clone();
+        assert_eq!(pixel(&s, 92, 40), WHITE, "{effect}");
+        assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV, "{effect}");
+        assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [a], "{effect}");
+        assert_ne!(s.doc().unwrap().doc.node(a).unwrap(), &before, "{effect}");
+    }
+}
+
+#[test]
+fn selection_edge_clipped_shadow_does_not_block_shear() {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, art, 40.0);
+    let mask = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#000000");
+    run(&mut s, "select.set", json!({"ids": [art.0, mask.0]}));
+    let group = id_of(&run(&mut s, "object.clippingMask.make", json!({})));
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+    assert_eq!(pixel(&s, 92, 40), WHITE);
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [group]);
+    assert_ne!(s.doc().unwrap().doc.node(group).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_hidden_subgroup_shadow_does_not_block_shear() {
+    selection_edge_unpainted_subgroup_still_shears(true);
+}
+
+#[test]
+fn selection_edge_transparent_subgroup_shadow_does_not_block_shear() {
+    selection_edge_unpainted_subgroup_still_shears(false);
+}
+
+fn selection_edge_unpainted_subgroup_still_shears(hidden: bool) {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    let child = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, child, 40.0);
+    let subgroup = id_of(&run(&mut s, "object.group", json!({"ids": [child.0]})));
+    let group = id_of(&run(&mut s, "object.group", json!({"ids": [art.0, subgroup.0]})));
+    assert_ne!(pixel(&s, 92, 40), WHITE, "the child's shadow reaches the strip before hiding");
+    if hidden {
+        run(&mut s, "object.hide", json!({"ids": [subgroup.0]}));
+    } else {
+        run(&mut s, "transparency.set", json!({"ids": [subgroup.0], "opacity": 0}));
+    }
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+    assert_ne!(pixel(&s, 50, 40), WHITE, "the sibling artwork remains visible");
+    assert_eq!(pixel(&s, 92, 40), WHITE);
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [group]);
+    assert_ne!(s.doc().unwrap().doc.node(group).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_group_without_own_paint_keeps_child_shadow_margin() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Appearance;
+
+    for appearance in [Appearance::default(), Appearance::basic(Paint::None, Paint::None, 0.0)] {
+        let mut s = session();
+        let child = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        shadow(&mut s, child, 40.0);
+        let group = id_of(&run(&mut s, "object.group", json!({"ids": [child.0]})));
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap().appearance = appearance.into();
+        let v = ViewInfo::default();
+        s.select_tool("selection", v).unwrap();
+        let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+        assert_ne!(pixel(&s, 92, 40), WHITE, "the child paints through the group's empty/None appearance");
+        assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::Arrow);
+        assert!(press(&mut s, "selection", (92.0, 40.0), (96.0, 45.0), Mods::default()).is_empty());
+        assert_eq!(s.doc().unwrap().doc.node(group).unwrap(), &before);
+    }
 }
 
 #[test]
@@ -526,4 +693,162 @@ fn a_marquee_takes_a_groups_own_fill_inside_a_painted_layer() {
     let doc = &s.doc().unwrap().doc;
     assert_eq!(vectorcraft_doc::hit::marquee(doc, Rect::new(10.0, 130.0, 30.0, 150.0), None, true), [g]);
     assert_eq!(vectorcraft_doc::hit::marquee(doc, Rect::new(10.0, 30.0, 30.0, 50.0), None, true), [b]);
+}
+
+#[test]
+fn selection_edge_diagonal_shadow_leaves_blank_corner_shearing() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [a.0], "params": {"x": 40, "y": 40, "blur": 0}, "item": null}));
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(a).unwrap().clone();
+    assert_eq!(pixel(&s, 92, 40), WHITE, "the diagonal shadow leaves this corner blank");
+    assert_ne!(pixel(&s, 92, 70), WHITE, "the overlapping diagonal shadow paints below the corner");
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [a]);
+    assert_ne!(s.doc().unwrap().doc.node(a).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_group_shadow_casts_from_child_shadow() {
+    let mut s = session();
+    let child = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, child, 6.0);
+    let group = id_of(&run(&mut s, "object.group", json!({"ids": [child.0]})));
+    shadow(&mut s, group, 6.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+    assert_ne!(pixel(&s, 90, 40), WHITE, "the group shadow casts from the child shadow through x=92");
+    assert_eq!(s.cursor(Point::new(90.0, 40.0), Mods::default(), v), Cursor::Arrow);
+    assert!(press(&mut s, "selection", (90.0, 40.0), (94.0, 45.0), Mods::default()).is_empty());
+    assert_eq!(s.doc().unwrap().doc.node(group).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_group_shadow_does_not_cast_from_clipped_child_shadow() {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, art, 40.0);
+    let mask = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#000000");
+    run(&mut s, "select.set", json!({"ids": [art.0, mask.0]}));
+    let group = id_of(&run(&mut s, "object.clippingMask.make", json!({})));
+    shadow(&mut s, group, 6.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+    assert_eq!(pixel(&s, 92, 40), WHITE, "the clipped source and group shadow end before the strip");
+    assert_ne!(pixel(&s, 83, 40), WHITE, "the group's own shadow still paints past the clip");
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [group]);
+    assert_ne!(s.doc().unwrap().doc.node(group).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_moved_group_does_not_leave_child_shadow_at_original_position() {
+    let mut s = session();
+    let child = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, child, 40.0);
+    let group = id_of(&run(&mut s, "object.group", json!({"ids": [child.0]})));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "ids": [group.0], "params": {"moveH": 100}, "item": null}));
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+    assert_eq!(pixel(&s, 92, 40), WHITE, "the group and child shadow moved away from the strip");
+    assert_ne!(pixel(&s, 192, 40), WHITE, "the child shadow paints at its moved position");
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [group]);
+    assert_ne!(s.doc().unwrap().doc.node(group).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_opacity_mask_applies_after_the_outer_shadow() {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, art, 40.0);
+    let mask = rect(&mut s, 85.0, 20.0, 35.0, 60.0, "#ffffff");
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0], "clip": true, "invert": false}));
+    run(&mut s, "select.set", json!({"ids": [art.0]}));
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(art).unwrap().clone();
+    assert_ne!(pixel(&s, 92, 40), WHITE, "the mask reveals the shadow even though it hides all source geometry");
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::Arrow);
+    assert!(press(&mut s, "selection", (92.0, 40.0), (96.0, 45.0), Mods::default()).is_empty());
+    assert_eq!(s.doc().unwrap().doc.node(art).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_group_shadow_preserves_gaps_between_members() {
+    let mut s = session();
+    let top = rect(&mut s, 20.0, 20.0, 60.0, 10.0, "#ff0000");
+    let bottom = rect(&mut s, 20.0, 70.0, 60.0, 10.0, "#ff0000");
+    let group = id_of(&run(&mut s, "object.group", json!({"ids": [top.0, bottom.0]})));
+    shadow(&mut s, group, 40.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+    assert_eq!(pixel(&s, 92, 40), WHITE, "the group shadow leaves the gap between members blank");
+    assert_ne!(pixel(&s, 92, 25), WHITE, "the top member casts the group shadow");
+    assert_ne!(pixel(&s, 92, 75), WHITE, "the bottom member casts the group shadow");
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [group]);
+    assert_ne!(s.doc().unwrap().doc.node(group).unwrap(), &before);
+}
+
+#[test]
+fn selection_edge_pending_shear_drops_after_external_translation() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 200.0, 160.0, "#ff0000");
+    let original = s.doc().unwrap().doc.node(a).unwrap().clone();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    assert_eq!(s.cursor(Point::new(160.0, 92.0), Mods::default(), v), Cursor::ShearH);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), v).unwrap();
+    run(&mut s, "object.transform", json!({"matrix": [1, 0, 0, 1, 0, 20], "copy": false}));
+    let translated = s.doc().unwrap().doc.node(a).unwrap().clone();
+    assert_ne!(translated, original);
+    for kind in [PointerKind::Drag, PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 180.0, 92.0), v).unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap(), &translated, "{kind:?} must leave the translated art unchanged");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.node(a).unwrap(), &original, "no shear undo step was added");
+}
+
+#[test]
+fn selection_edge_hidden_appearance_leaf_shadow_leaves_blank_strip_shearing() {
+    selection_edge_unpainted_leaf_shadow_still_shears(true);
+}
+
+#[test]
+fn selection_edge_no_paint_leaf_shadow_leaves_blank_strip_shearing() {
+    selection_edge_unpainted_leaf_shadow_still_shears(false);
+}
+
+fn selection_edge_unpainted_leaf_shadow_still_shears(hidden: bool) {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    shadow(&mut s, a, 40.0);
+    assert_ne!(pixel(&s, 92, 40), WHITE, "the painted leaf initially casts a shadow");
+    let count = s.doc().unwrap().doc.node(a).unwrap().appearance.items.len();
+    if hidden {
+        for index in 0..count {
+            run(&mut s, "appearance.setItem", json!({"ids": [a.0], "index": index, "visible": false}));
+        }
+    } else {
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(a).unwrap();
+        for item in &mut node.appearance.items {
+            *item.paint_mut() = vectorcraft_color::Paint::None;
+        }
+    }
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let before = s.doc().unwrap().doc.node(a).unwrap().clone();
+    assert!(before.children().is_none());
+    assert_eq!(pixel(&s, 92, 40), WHITE, "an unpainted leaf supplies no shadow source");
+    assert_eq!(s.cursor(Point::new(92.0, 40.0), Mods::default(), v), Cursor::ShearV);
+    assert_eq!(press(&mut s, "selection", (92.0, 40.0), (92.0, 50.0), Mods::default()), [a]);
+    assert_ne!(s.doc().unwrap().doc.node(a).unwrap(), &before);
 }

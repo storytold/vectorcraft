@@ -31,7 +31,7 @@ use crate::panel_drag::PanelDrag;
 /// The side of the square of a row whose art is selected.
 const SQUARE_SIDE: f32 = 7.0;
 /// The side of the square of a row that holds selected art.
-const HELD_SIDE: f32 = 4.0;
+const HELD_SIDE: f32 = 6.0;
 
 /// The selected art a row's selection square carries to another row in the same document.
 /// `document` is the document's uid and revert count: File › Revert keeps the uid but replaces the drawing.

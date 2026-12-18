@@ -268,29 +268,7 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
 /// JSON leaves out at their defaults (the Hyphenation and Justification options, the Every-line Composer, no tab
 /// stops, no list, Auto direction…) are written out, as [`char_attrs`] does for characters.
 pub fn para_attrs(v: &ParaStyle) -> Map<String, Value> {
-    let mut m = to_attrs(v);
-    for (k, x) in [
-        ("hyphenation", json!(v.hyphenation)),
-        ("justification", json!(v.justification)),
-        ("composer", json!(v.composer)),
-        ("tabs", json!(v.tabs)),
-        ("list", json!(v.list)),
-        ("mojikumi", json!(v.mojikumi)),
-        ("direction", json!(v.direction)),
-        ("leading_model", json!(v.leading_model)),
-        ("burasagari", json!(v.burasagari)),
-        ("kinsoku", json!(v.kinsoku)),
-        ("kinsoku_set", json!(v.kinsoku_set)),
-        ("kinsoku_type", json!(v.kinsoku_type)),
-        ("bunri_kinshi", json!(v.bunri_kinshi)),
-        ("kurikaeshi_moji_shori", json!(v.kurikaeshi_moji_shori)),
-        ("roman_hanging", json!(v.roman_hanging)),
-        ("kashida", json!(v.kashida)),
-        ("korean_line_break_anywhere", json!(v.korean_line_break_anywhere)),
-    ] {
-        m.insert(k.into(), x);
-    }
-    m
+    v.style_attrs()
 }
 
 /// Every attribute name `T` reads, including those its JSON leaves out at their defaults (Auto

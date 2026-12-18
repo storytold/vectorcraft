@@ -2,10 +2,10 @@
 //! type its font, gradients `linear-gradient()`/`radial-gradient()`, and every property both write
 //! reads as SVG export writes it.
 
+use craft_geom::shapes::{self, CornerKind};
+use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, Point, Rect};
 use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, export};
 
 fn doc() -> Document {

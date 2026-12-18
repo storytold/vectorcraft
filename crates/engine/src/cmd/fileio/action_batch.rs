@@ -14,6 +14,8 @@ use super::super::{Result, Session, bad};
 use super::super::{check_switches, find_command, switch_or, text_param};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::EngineError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::journal::{Journal, json_heap_bytes, json_member_overhead};
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn action_batch(_: &mut Session, _: &Value) -> Result<Value> {
@@ -26,6 +28,75 @@ const MAX_BATCH_FILES: usize = 500;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BATCH_DEPTH: usize = 8;
 
+#[cfg(not(target_arch = "wasm32"))]
+const RESOLVED_STEPS: &str = "resolvedBatchSteps";
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static CAPTURE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(Journal::MAX_BYTES) };
+}
+
+/// Resolved values retained for replay across all sources. A missing remainder marks a fatal overflow.
+#[cfg(not(target_arch = "wasm32"))]
+struct Capture {
+    rows: serde_json::Map<String, Value>,
+    remaining: Option<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for Capture {
+    fn default() -> Self {
+        #[cfg(test)]
+        let limit = CAPTURE_LIMIT.get();
+        #[cfg(not(test))]
+        let limit = Journal::MAX_BYTES;
+        Self { rows: serde_json::Map::new(), remaining: Some(limit) }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Capture {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        charge(&mut self.remaining, bytes)
+    }
+}
+
+/// Takes `bytes` from the replay capture's `remaining` estimate, or fails and leaves it `None`
+/// (a fatal overflow) when it holds less.
+fn charge(remaining: &mut Option<usize>, bytes: usize) -> Result<()> {
+    *remaining = remaining.and_then(|remaining| remaining.checked_sub(bytes));
+    if remaining.is_none() {
+        return Err(crate::EngineError::Other(format!(
+            "action.batch replay capture exceeds the {} MiB limit. Source edits or files may already have changed",
+            crate::journal::Journal::MAX_BYTES >> 20
+        )));
+    }
+    Ok(())
+}
+
+/// Keeps what a step of an action batch pass resolved beyond its `requested` params, leaving out
+/// the `path` and `folder` that Override Save and Export rewrite. Each value, and the step's key
+/// when it keeps any, is charged to the pass's replay capture before it is kept, so a source whose
+/// steps resolve large values stops at the step that passes the limit.
+pub(super) fn keep_step_note(kept: &mut crate::BatchInputNotes, requested: Option<&Value>, noted: &Value) -> Result<()> {
+    let mut step = serde_json::Map::new();
+    if let Value::Object(noted) = noted {
+        for (key, value) in noted {
+            if matches!(key.as_str(), "path" | "folder") || requested.and_then(|p| p.get(key.as_str())) == Some(value) {
+                continue;
+            }
+            if step.is_empty() {
+                // The step's key is its place in the action, below 256: at most three digits.
+                charge(&mut kept.remaining, crate::journal::json_member_overhead(3))?;
+            }
+            charge(&mut kept.remaining, crate::journal::json_member_overhead(key.len()) + crate::journal::json_heap_bytes(value))?;
+            step.insert(key.clone(), value.clone());
+        }
+    }
+    kept.notes.push(if step.is_empty() { Value::Null } else { Value::Object(step) });
+    Ok(())
+}
+
 /// Shared Batch options for one run.
 #[cfg(not(target_arch = "wasm32"))]
 struct Run<'a> {
@@ -37,6 +108,8 @@ struct Run<'a> {
     destination: &'a str,
     dest_folder: Option<&'a str>,
     dataset_file_naming: &'a str,
+    resolved: Option<&'a Value>,
+    captured: &'a std::cell::RefCell<Capture>,
 }
 
 /// Play `commands` on each source file or data set.
@@ -94,6 +167,14 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         may_write(folder)?;
         std::fs::create_dir_all(folder).map_err(|e| bad(C, format!("{folder}: {e}")))?;
     }
+    let mut captured = Capture::default();
+    captured.charge(json_member_overhead(RESOLVED_STEPS.len()))?;
+    // The journal entry also keeps the rows the params give: [`Session::noted`] merges them over
+    // the new ones, so a replay that adds sources holds both.
+    if let Some(given) = p.get(RESOLVED_STEPS).filter(|rows| !rows.is_null()) {
+        captured.charge(json_heap_bytes(given))?;
+    }
+    let captured = std::cell::RefCell::new(captured);
     let run = Run {
         label: &label,
         steps: cmds,
@@ -103,8 +184,10 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         destination,
         dest_folder: dest_folder.as_deref(),
         dataset_file_naming,
+        resolved: s.replaying().then(|| p.get(RESOLVED_STEPS)).flatten(),
+        captured: &captured,
     };
-    match source {
+    let result = match source {
         "folder" => batch_folder(s, C, p, override_open, &run),
         "datasets" => {
             let one_file = batch_overwrites_one_file(s, p);
@@ -115,7 +198,9 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(r)
         }
         _ => Err(bad(C, "`source` must be `folder` or `datasets`")),
-    }
+    }?;
+    s.note_journal(RESOLVED_STEPS, Value::Object(captured.into_inner().rows));
+    Ok(result)
 }
 
 /// The `warning` of a Data Sets batch for which [`batch_overwrites_one_file`] holds.
@@ -127,12 +212,12 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// after every data set, unless a Save step that Override Save points into `destinationFolder`
 /// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
-/// Export Selection, PDF, EPS, DXF, Save for Web or Save for Office Documents step that gives a
+/// Export Selection, PDF, EPS, DXF, Save for Web, Save for Office Documents or Export Cut File step that gives a
 /// `path`; a Save step without a `path` when the document has a file of its own (saved, and not
 /// converted from an older version or restored by Data Recovery) and the step gives no `format` or
 /// the document's own; an Export for Screens step whose `folder`, given or from its
 /// `exportPreset`, names a folder, when Override Export does not give each data set its own folder.
-/// Other steps return their data instead of writing a file.
+/// Other save steps fail without writing a file, and other export steps return their data.
 pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
     if p.get("source").and_then(Value::as_str) != Some("datasets") {
         return false;
@@ -160,7 +245,12 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             "file.saveCopy" | "file.saveAsTemplate" => path,
             "document.export" | "document.exportSelection" => !export && path,
             // The batch does not point these exports into `destinationFolder`.
-            "document.exportPdf" | "document.exportEps" | "document.exportDxf" | "document.exportForWeb" | "document.exportForOffice" => path,
+            "document.exportPdf"
+            | "document.exportEps"
+            | "document.exportDxf"
+            | "document.exportForWeb"
+            | "document.exportForOffice"
+            | "cut.export" => path,
             // Override Export gives Export for Screens a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
             _ => false,
@@ -231,6 +321,7 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
         };
         match process_one_file(s, &run, &places, path, &ext, pick) {
             Ok(row) => processed.push(row),
+            Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
                 failed += 1;
                 processed.push(json!({"path": path, "error": e.to_string()}));
@@ -271,9 +362,11 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>) -> Result<Value> {
     let run = Run { steps: &steps, ..*run };
     let mut processed = Vec::new();
     let mut failed = 0usize;
-    for (name, stem) in names.iter().zip(&stems) {
-        match process_one_dataset(s, &run, &places, name, stem) {
+    let keys = capture_keys(&names);
+    for ((name, stem), key) in names.iter().zip(&stems).zip(&keys) {
+        match process_one_dataset(s, &run, &places, key, name, stem) {
             Ok(row) => processed.push(row),
+            Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
                 failed += 1;
                 processed.push(json!({"dataset": name, "error": e.to_string()}));
@@ -359,14 +452,53 @@ fn filter_steps(cmds: &[Value], drop_open: bool) -> (Vec<Value>, Vec<usize>) {
         .unzip()
 }
 
-/// Plays `commands`, the steps of `run` with their paths rewritten, as one `command.batch`. When a
-/// step fails, the error names it by its place in the caller's `commands`, from 1, counting the Open
+/// Plays `commands`, the steps of `run` with their paths rewritten, as one `command.batch`, in which
+/// a save step that writes no file fails, as when the Actions panel plays the action. When a step
+/// fails, the error names it by its place in the caller's `commands`, from 1, counting the Open
 /// steps the batch skipped (`places` gives the index there of each step of `run`):
 /// ``action step 3 (`object.move`) failed: …``. Any other error, such as one about the whole batch,
 /// stays as it is.
 #[cfg(not(target_arch = "wasm32"))]
-fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], commands: Vec<Value>) -> Result<Value> {
-    s.execute("command.batch", &json!({"label": run.label, "commands": commands})).map_err(|e| {
+fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], mut commands: Vec<Value>, source: &str) -> Result<Value> {
+    if let Some(recorded) = run.resolved.and_then(|rows| rows.get(source)) {
+        for (command, place) in commands.iter_mut().zip(places) {
+            if let Some(additions) = recorded.get(place.to_string()).and_then(Value::as_object) {
+                if !command["params"].is_object() {
+                    command["params"] = json!({});
+                }
+                if let Some(params) = command["params"].as_object_mut() {
+                    params.extend(additions.iter().map(|(key, value)| (key.clone(), value.clone())));
+                }
+            }
+        }
+    }
+    // A replayed source's recorded row wins over a new one when the entry merges them, and was
+    // charged when the batch started, so its pass keeps no notes. Any other pass charges its
+    // source's key now and each step's values and key as the step runs ([`keep_step_note`]).
+    let replayed = run.resolved.and_then(|rows| rows.get(source)).is_some_and(|row| !row.is_null());
+    let before = run.captured.borrow().remaining;
+    let outer = if replayed {
+        s.batch_input_notes.take()
+    } else {
+        run.captured.borrow_mut().charge(json_member_overhead(source.len()))?;
+        let remaining = run.captured.borrow().remaining;
+        s.batch_input_notes.replace(crate::BatchInputNotes { depth: s.depth + 1, notes: Vec::new(), remaining })
+    };
+    let result = s.execute("command.batch", &json!({"label": run.label, "commands": commands, "requireSavePath": true}));
+    let kept = s.batch_input_notes.take();
+    s.batch_input_notes = outer;
+    let notes = match kept {
+        Some(kept) => {
+            run.captured.borrow_mut().remaining = kept.remaining;
+            kept.notes
+        }
+        None => Vec::new(),
+    };
+    // A failed pass publishes no notes, so its estimate is given back unless it passed the limit.
+    if result.is_err() && run.captured.borrow().remaining.is_some() {
+        run.captured.borrow_mut().remaining = before;
+    }
+    let result = result.map_err(|e| {
         let text = e.to_string();
         let Some((n, id, reason)) = batch_step_failure(&text) else { return e };
         let same = run.steps.get(n).and_then(|c| c.get("command")).and_then(Value::as_str) == Some(id);
@@ -374,7 +506,23 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], commands: Vec<Va
             Some(&place) if same => EngineError::Other(action_step(place, id, reason)),
             _ => e,
         }
-    })
+    })?;
+    if replayed {
+        return Ok(result);
+    }
+    let mut captured = run.captured.borrow_mut();
+    let mut recorded = serde_json::Map::new();
+    for (note, place) in notes.into_iter().zip(places) {
+        let Value::Object(step) = note else { continue };
+        recorded.insert(place.to_string(), Value::Object(step));
+    }
+    // A failed child batch publishes no partial notes. A later destination failure does not
+    // undo successful child execution, whose per-source values still belong to its journal.
+    if let Some(old) = captured.rows.insert(source.to_string(), Value::Object(recorded)) {
+        let freed = json_member_overhead(source.len()) + json_heap_bytes(&old);
+        captured.remaining = captured.remaining.map(|remaining| remaining + freed);
+    }
+    Ok(result)
 }
 
 /// The text naming the member at `index` of an `action.batch`'s `commands`, counted from 1, with
@@ -412,17 +560,37 @@ fn process_one_file(
     s.execute("document.open", &json!({"path": path}))?;
     let stem = stem_for(&s.doc()?.doc);
     let rewritten = rewrite_paths(run.steps, run.override_save, run.override_export, run.dest_folder, &stem, ext);
-    let batch = play_steps(s, run, places, rewritten)?;
+    let batch = play_steps(s, run, places, rewritten, path)?;
     // Folder sources open a file per pass: close after Save and Close / Folder.
     finish_destination(s, run, &stem, ext, path, true)?;
     Ok(json!({"path": path, "result": batch}))
 }
 
+/// The key under which each data set's resolved values are kept, in the order of `names`: the name
+/// with each `#` doubled, and for each later data set with the same name, `#2`, `#3`… added. A key
+/// with a single `#` before its last digits names a repeat, so a data set literally named `Same#2`
+/// (keyed `Same##2`) never gets the values of the second data set named `Same`, in any document.
 #[cfg(not(target_arch = "wasm32"))]
-fn process_one_dataset(s: &mut Session, run: &Run<'_>, places: &[usize], name: &str, stem: &str) -> Result<Value> {
+fn capture_keys(names: &[String]) -> Vec<String> {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    names
+        .iter()
+        .map(|name| {
+            let key = name.replace('#', "##");
+            let n = seen.entry(name.as_str()).or_insert(0);
+            *n += 1;
+            if *n == 1 { key } else { format!("{key}#{n}") }
+        })
+        .collect()
+}
+
+/// Plays the steps on the data set named `name`, keeping its resolved values under `key`
+/// ([`capture_keys`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn process_one_dataset(s: &mut Session, run: &Run<'_>, places: &[usize], key: &str, name: &str, stem: &str) -> Result<Value> {
     s.execute("dataset.select", &json!({"name": name}))?;
     let rewritten = rewrite_paths(run.steps, run.override_save, run.override_export, run.dest_folder, stem, "vectorcraft");
-    let batch = play_steps(s, run, places, rewritten)?;
+    let batch = play_steps(s, run, places, rewritten, key)?;
     // Data sets share one open document: write each row out but leave it open for the next.
     finish_destination(s, run, stem, "vectorcraft", "", false)?;
     Ok(json!({"dataset": name, "result": batch}))
@@ -570,8 +738,10 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
                                 | "tga"
                                 | "psd"
                                 | "dxf"
+                                | "dwg"
                                 | "emf"
                                 | "wmf"
+                                | "pict"
                                 | "hpgl"
                                 | "ai"
                         )
@@ -785,7 +955,7 @@ fn is_openable(path: &str) -> bool {
     if ext.is_empty() {
         return false;
     }
-    open_extensions().iter().any(|e| *e == ext) || FORMATS.iter().any(|f| f.read && f.extensions.iter().any(|e| *e == ext))
+    open_extensions().iter().any(|e| *e == ext) || FORMATS.iter().any(|f| super::formats::reads(f) && f.extensions.iter().any(|e| *e == ext))
 }
 
 #[cfg(test)]
@@ -872,6 +1042,7 @@ mod tests {
             ("source", json!(1), "`source` must be a string"),
             ("source", json!("files"), "`source` must be `folder` or `datasets`"),
             ("destination", json!(true), "`destination` must be a string"),
+            ("destination", json!("nowhere"), "`destination` must be `none`, `saveAndClose` or `folder`"),
             ("folder", json!(5), "`folder` must be a string"),
             ("label", json!(5), "`label` must be a string"),
             ("datasetFileNaming", json!(3), "`datasetFileNaming` must be a string"),
@@ -895,6 +1066,17 @@ mod tests {
             .to_string();
         assert!(e.contains("`destinationFolder` must be a string"), "{e}");
         assert!(s.active().is_none(), "no file was opened");
+        // Saving to a folder needs the folder.
+        let e = s
+            .execute(
+                "action.batch",
+                &json!({"folder": src.to_string_lossy(), "destination": "folder", "commands": [{"command": "object.unlockAll"}]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`destinationFolder` is required when destination is `folder`"), "{e}");
+        assert!(s.active().is_none(), "no file was opened");
+        assert_eq!(std::fs::read_dir(&src).unwrap().count(), 1, "nothing was written next to the source file");
     }
 
     #[cfg(unix)]
@@ -1520,6 +1702,247 @@ mod tests {
         s
     }
 
+    #[test]
+    fn action_batch_replay_preserves_the_preferences_its_steps_used() {
+        let mut s = with_data_sets(&["First"]);
+        s.prefs.ease_arc_ends = true;
+        let before = s.docs.clone();
+        let active = s.active;
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "commands": [
+                        {"command": "document.open", "params": {"path": "skipped.vectorcraft"}},
+                        {"command": "shape.arc", "params": {"x1": 10, "y1": 10, "x2": 15, "y2": 70, "slope": 50}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0);
+        let entry = s.journal.iter().rev().find(|(id, _)| id == "action.batch").expect("the batch is journaled").1.clone();
+        let mut replay = Session::new();
+        replay.docs = before;
+        replay.active = active;
+        replay.prefs.ease_arc_ends = false;
+        let result = replay.replay("action.batch", &entry).unwrap();
+        assert_eq!(result["failed"], 0);
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replaying the recorded action keeps its arc geometry after preferences change");
+    }
+
+    #[test]
+    fn action_batch_replay_keeps_each_data_sets_distinct_resolved_values() {
+        let mut s = with_data_sets(&["First", "Second"]);
+        s.prefs.ease_arc_ends = true;
+        let before = s.docs.clone();
+        let active = s.active;
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "commands": [
+                        {"command": "shape.arc", "params": {"x1": 10, "y1": 10, "x2": 15, "y2": 70, "slope": 50}},
+                        {"command": "prefs.set", "params": {"key": "easeArcEnds", "value": false}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["failed"], 0);
+        let entry = s.journal.iter().rev().find(|(id, _)| id == "action.batch").unwrap().1.clone();
+        let mut replay = Session::new();
+        replay.docs = before;
+        replay.active = active;
+        replay.prefs.ease_arc_ends = false;
+        let result = replay.replay("action.batch", &entry).unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["failed"], 0);
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "the first data set uses eased ends and the second uses plain ends");
+    }
+
+    #[test]
+    fn capture_keys_keep_unique_names_and_number_repeats() {
+        let names: Vec<String> = ["A", "B", "A", "A#2", "A"].iter().map(|n| n.to_string()).collect();
+        assert_eq!(capture_keys(&names), ["A", "B", "A#2", "A##2", "A#3"]);
+    }
+
+    #[test]
+    fn capture_keys_of_a_repeat_never_match_a_data_set_named_like_it_in_another_document() {
+        let repeated: Vec<String> = ["Same", "Same"].iter().map(|n| n.to_string()).collect();
+        let literal: Vec<String> = ["Same", "Same#2"].iter().map(|n| n.to_string()).collect();
+        let (repeated, literal) = (capture_keys(&repeated), capture_keys(&literal));
+        assert_ne!(repeated[1], literal[1], "the second `Same` pass and a data set named `Same#2` keep their own values");
+    }
+
+    #[test]
+    fn action_batch_replay_keeps_each_pass_of_data_sets_with_one_name_apart() {
+        let mut s = with_data_sets(&["Same", "Other"]);
+        // `dataset.new` refuses a name in use, but a document read from a file can hold two.
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).variables.datasets[1].name = "Same".to_string();
+        s.prefs.ease_arc_ends = true;
+        let before = s.docs.clone();
+        let active = s.active;
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "commands": [
+                        {"command": "shape.arc", "params": {"x1": 10, "y1": 10, "x2": 15, "y2": 70, "slope": 50}},
+                        {"command": "prefs.set", "params": {"key": "easeArcEnds", "value": false}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["failed"], 0);
+        let entry = s.journal.iter().rev().find(|(id, _)| id == "action.batch").unwrap().1.clone();
+        let keys: Vec<&String> = entry[RESOLVED_STEPS].as_object().map(|rows| rows.keys().collect()).unwrap_or_default();
+        assert_eq!(keys, ["Same", "Same#2"], "each pass keeps its own values: {entry}");
+        let mut replay = Session::new();
+        replay.docs = before;
+        replay.active = active;
+        replay.prefs.ease_arc_ends = false;
+        let result = replay.replay("action.batch", &entry).unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["failed"], 0);
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "the first pass uses eased ends and the second uses plain ends");
+    }
+
+    #[test]
+    fn folder_batch_stops_when_graphic_captures_exceed_the_shared_limit() {
+        let root = tmp("capture-limit");
+        let src = root.join("sources");
+        std::fs::create_dir(&src).unwrap();
+        write_svg(&src, "a.svg", "red");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let shape = s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+        s.execute("select.set", &json!({"ids": [shape["id"]]})).unwrap();
+        let graphic = s.execute("library.add", &json!({"kind": "graphic"})).unwrap();
+        let mut params = json!({
+            "folder": src.to_string_lossy(), "destination": "folder", "destinationFolder": root.join("single").to_string_lossy(),
+            "stopOnError": false,
+            "commands": [{"command": "library.use", "params": {"kind": "graphic", "library": graphic["library"], "item": graphic["id"]}}]
+        });
+        let single = s.execute("action.batch", &params).unwrap();
+        assert_eq!(single["failed"], 0);
+        let (_, entry) = s.journal.last().unwrap();
+        let captured = &entry[RESOLVED_STEPS];
+        let rows = captured.as_object().unwrap();
+        assert_eq!(rows.len(), 1);
+        let (source, row) = rows.iter().next().unwrap();
+        assert!(row["0"]["recorded"]["data"].as_str().is_some_and(|data| !data.is_empty()));
+        let one_source = json_member_overhead(RESOLVED_STEPS.len()) + json_heap_bytes(captured);
+
+        // All three sources use the same graphic and have equal-length path keys. Each capture
+        // fits on its own. The second source's keys fit, but its graphic exceeds the budget.
+        let limit = one_source + json_member_overhead(source.capacity()) + json_member_overhead("0".len()) + json_member_overhead("recorded".len());
+        write_svg(&src, "b.svg", "green");
+        write_svg(&src, "c.svg", "blue");
+        let dest = root.join("limited");
+        params["destinationFolder"] = json!(dest.to_string_lossy());
+        let before = s.journal.len();
+        let saved_limit = CAPTURE_LIMIT.replace(limit);
+        let result = s.execute("action.batch", &params);
+        CAPTURE_LIMIT.set(saved_limit);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("replay capture exceeds") && err.contains("Source edits or files may already have changed"), "{err}");
+        assert_eq!(file_names(&dest), ["a.svg"], "the first source fits and writes its destination");
+        let path = s.doc().unwrap().links_from.as_deref().unwrap();
+        assert!(std::path::Path::new(path).ends_with("b.svg"), "the third source must never run: {path}");
+        assert!(s.journal.since(before).iter().all(|(id, _)| id != "action.batch"), "no incomplete outer replay is journaled");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Adds a library graphic made from a new ellipse → a `library.use` step that places it, whose
+    /// recorded data the batch keeps for replay.
+    fn graphic_step(s: &mut Session) -> Value {
+        let shape = s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+        s.execute("select.set", &json!({"ids": [shape["id"]]})).unwrap();
+        let graphic = s.execute("library.add", &json!({"kind": "graphic"})).unwrap();
+        json!({"command": "library.use", "params": {"kind": "graphic", "library": graphic["library"], "item": graphic["id"]}})
+    }
+
+    fn last_batch_entry(s: &Session) -> Value {
+        s.journal.iter().rev().find(|(id, _)| id == "action.batch").expect("the batch is journaled").1.clone()
+    }
+
+    #[test]
+    fn a_source_stops_at_the_step_whose_capture_passes_the_limit() {
+        let mut s = with_data_sets(&["First"]);
+        let place = graphic_step(&mut s);
+        let single = s.execute("action.batch", &json!({"source": "datasets", "commands": [place]})).unwrap();
+        assert_eq!(single["failed"], 0);
+        let step = json_heap_bytes(&last_batch_entry(&s)[RESOLVED_STEPS]["First"]["0"]);
+        assert!(step > 0, "the step keeps the graphic's data");
+        // The limit holds one step's values and half of another's.
+        let limit = json_member_overhead(RESOLVED_STEPS.len()) + step + step / 2;
+        s.prefs.ease_arc_ends = false;
+        let commands = json!([place, place, {"command": "prefs.set", "params": {"key": "easeArcEnds", "value": true}}]);
+        let saved_limit = CAPTURE_LIMIT.replace(limit);
+        let result = s.execute("action.batch", &json!({"source": "datasets", "commands": commands}));
+        CAPTURE_LIMIT.set(saved_limit);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("replay capture exceeds"), "{err}");
+        assert!(!s.prefs.ease_arc_ends, "the step after the one that passed the limit never runs");
+    }
+
+    #[test]
+    fn a_replay_that_adds_sources_counts_the_recorded_rows_too() {
+        let mut s = with_data_sets(&["First"]);
+        let place = graphic_step(&mut s);
+        let single = s.execute("action.batch", &json!({"source": "datasets", "commands": [place]})).unwrap();
+        assert_eq!(single["failed"], 0);
+        let entry = last_batch_entry(&s);
+        let recorded = json_member_overhead(RESOLVED_STEPS.len()) + json_heap_bytes(&entry[RESOLVED_STEPS]);
+        s.execute("dataset.new", &json!({"name": "Second"})).unwrap();
+        // The recorded rows fit, and so do the new data set's, but not both in one entry.
+        let saved_limit = CAPTURE_LIMIT.replace(recorded + recorded / 2);
+        let result = s.replay("action.batch", &entry);
+        CAPTURE_LIMIT.set(saved_limit);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("replay capture exceeds"), "{err}");
+    }
+
+    #[test]
+    fn action_batch_replay_does_not_freeze_rewritten_save_paths() {
+        for (tag, path) in [("omitted", None), ("null", Some(Value::Null)), ("given", Some(json!("original.vectorcraft")))] {
+            let first = tmp(&format!("journal-first-{tag}"));
+            let second = tmp(&format!("journal-second-{tag}"));
+            let mut params = json!({});
+            if let Some(path) = path {
+                params["path"] = path;
+            }
+            let mut s = with_data_sets(&["Alpha", "Beta"]);
+            let before = s.docs.clone();
+            let active = s.active;
+            let requested = json!({
+                "source": "datasets", "destinationFolder": first.to_string_lossy(), "datasetFileNaming": "dataSetName",
+                "commands": [{"command": "document.save", "params": params}]
+            });
+            let result = s.execute("action.batch", &requested).unwrap();
+            assert_eq!(result["failed"], 0);
+            assert_eq!(file_names(&first), ["Alpha.vectorcraft", "Beta.vectorcraft"]);
+            let mut entry = s.journal.iter().rev().find(|(id, _)| id == "action.batch").unwrap().1.clone();
+            assert_eq!(entry["commands"], requested["commands"], "original paths, null and omission survive unchanged");
+            let action = s.journal_for_action(0);
+            let recorded = &action.iter().rev().find(|(id, _)| id == "action.batch").unwrap().1;
+            assert!(recorded.get("resolvedBatchSteps").is_none(), "reusable actions leave out per-source replay metadata");
+            entry["destinationFolder"] = json!(second.to_string_lossy());
+            let mut replay = Session::new();
+            replay.docs = before;
+            replay.active = active;
+            let result = replay.replay("action.batch", &entry).unwrap();
+            assert_eq!(result["failed"], 0);
+            assert_eq!(file_names(&second), ["Alpha.vectorcraft", "Beta.vectorcraft"], "replay uses its current destination");
+            let _ = std::fs::remove_dir_all(first);
+            let _ = std::fs::remove_dir_all(second);
+        }
+    }
+
     fn named_batch(s: &mut Session, dest: &std::path::Path, naming: Option<&str>) -> Value {
         let mut p = json!({
             "source": "datasets", "destination": "folder", "destinationFolder": dest.to_string_lossy(),
@@ -1564,6 +1987,8 @@ mod tests {
             destination: "none",
             dest_folder: None,
             dataset_file_naming: "fileDataSetName",
+            resolved: None,
+            captured: &std::cell::RefCell::new(Capture::default()),
         };
         let stems = dataset_stems(&names, "source", "fileNumber", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap();
         for n in [1, 2, 10, 100, 500] {
@@ -1589,6 +2014,8 @@ mod tests {
             destination: "none",
             dest_folder: None,
             dataset_file_naming: "fileDataSetName",
+            resolved: None,
+            captured: &std::cell::RefCell::new(Capture::default()),
         };
         assert_eq!(dataset_stems(&[String::new()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
         assert_eq!(dataset_stems(&["   ".to_string()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
@@ -1810,6 +2237,8 @@ mod tests {
             destination: "none",
             dest_folder: Some(&folder),
             dataset_file_naming: "fileDataSetName",
+            resolved: None,
+            captured: &std::cell::RefCell::new(Capture::default()),
         };
         crate::file_access::confine(Some(&roots), || {
             assert_eq!(
@@ -1849,6 +2278,8 @@ mod tests {
                 destination: "none",
                 dest_folder: Some(&folder),
                 dataset_file_naming: "fileDataSetName",
+                resolved: None,
+                captured: &std::cell::RefCell::new(Capture::default()),
             };
             assert_eq!(
                 dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0))
@@ -1876,6 +2307,8 @@ mod tests {
             destination: "none",
             dest_folder: Some(&folder),
             dataset_file_naming: "fileDataSetName",
+            resolved: None,
+            captured: &std::cell::RefCell::new(Capture::default()),
         };
         assert_eq!(
             dataset_stems(&[".".into(), "..".into()], ".", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap(),
@@ -2067,6 +2500,35 @@ mod tests {
         assert!(!st.is_dirty(), "the last data set is saved");
     }
 
+    /// A save step with no file to write to fails its data set instead of counting as done, and
+    /// Stop on Errors stops there.
+    #[test]
+    fn a_save_step_that_writes_no_file_fails_its_data_set() {
+        let own = "the document has no file of its own to save to";
+        let given = "no file to save to was given";
+        for (id, reason) in [("document.save", own), ("file.saveAs", given), ("file.saveCopy", given), ("file.saveAsTemplate", given)] {
+            for (stop, rows) in [(true, 1), (false, 2)] {
+                let mut s = with_data_sets(&["A", "B"]);
+                let steps = json!([{"command": "object.unlockAll"}, {"command": id, "params": {}}]);
+                let r = s.execute("action.batch", &json!({"source": "datasets", "stopOnError": stop, "commands": steps})).unwrap();
+                assert_eq!((r["count"].as_u64(), r["failed"].as_u64(), r["stopped"].as_bool()), (Some(rows), Some(rows), Some(stop)), "{r}");
+                for row in r["processed"].as_array().unwrap() {
+                    assert_eq!(row["error"], format!("action step 2 (`{id}`) failed: {reason}"), "{r}");
+                }
+                assert!(s.doc().unwrap().path.is_none(), "{id}");
+            }
+        }
+        // A document restored by Data Recovery keeps its path, and Save writes no file for it.
+        let path = tmp("recovered-save-step").join("template.vectorcraft");
+        let mut s = saved_with_two_data_sets(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        s.doc_mut().unwrap().recovered = true;
+        let r = s.execute("action.batch", &json!({"source": "datasets", "commands": [{"command": "document.save"}]})).unwrap();
+        assert_eq!(r["processed"], json!([{"dataset": "A", "error": format!("action step 1 (`document.save`) failed: {own}")}]), "{r}");
+        assert_eq!(r["stopped"], true, "{r}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file stays as it was");
+    }
+
     #[test]
     fn batch_warns_when_a_recorded_save_writes_one_file_for_every_data_set() {
         let path = tmp("recorded-save-sets").join("template.vectorcraft");
@@ -2155,7 +2617,7 @@ mod tests {
         let saved_as = json!({"commands": [{"command": "file.saveAs", "params": {"path": "/x/a.svg"}}]});
         assert!(with(saved_as.clone()));
         assert!(!with(json!({"destination": "folder", "destinationFolder": "/out", "commands": saved_as["commands"]})));
-        assert!(!with(json!({"commands": [{"command": "file.saveAs", "params": {}}]})), "no path: the data comes back");
+        assert!(!with(json!({"commands": [{"command": "file.saveAs", "params": {}}]})), "no path: the step writes no file");
         assert!(!with(json!({"commands": [{"command": "document.export", "params": {"format": "png"}}]})), "no path: the data comes back");
         let copy = json!([{"command": "file.saveCopy", "params": {"path": "/x/a.vectorcraft"}}]);
         assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": copy})), "Override Save leaves copies alone");
@@ -2181,7 +2643,9 @@ mod tests {
         assert!(!with(json!({"commands": [{"command": "document.exportForScreens", "params": {}}]})));
         let preset = json!([{"command": "document.exportForScreens", "params": {"exportPreset": "Logo Package"}}]);
         assert!(!with(json!({"commands": preset})), "a preset without a folder: the data comes back");
-        for id in ["document.exportPdf", "document.exportEps", "document.exportDxf", "document.exportForWeb", "document.exportForOffice"] {
+        for id in
+            ["document.exportPdf", "document.exportEps", "document.exportDxf", "document.exportForWeb", "document.exportForOffice", "cut.export"]
+        {
             let step = json!([{"command": id, "params": {"path": "/x/a.out"}}]);
             assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": step})), "{id} keeps its path");
             assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");

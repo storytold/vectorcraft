@@ -238,9 +238,10 @@ pub(crate) struct Files {
     entry_key: Option<String>,
 }
 
-/// A script at `path` runs with [`vectorcraft_js::Options::es2015`] when its file name ends in
-/// `.js` or `.mjs` (in any letter case); a `.jsx` script, any other file and a script given as text
-/// run as ECMAScript 5.1 with the ExtendScript extensions.
+/// A script at `path` runs with [`vectorcraft_js::Options::es2015`] and
+/// [`vectorcraft_js::Options::es2017`] when its file name ends in `.js` or `.mjs` (in any letter
+/// case); a `.jsx` script, any other file and a script given as text run as ECMAScript 5.1 with
+/// the ExtendScript extensions.
 pub(crate) fn es2015_script(path: Option<&str>) -> bool {
     path.and_then(|p| Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("mjs"))
 }
@@ -359,6 +360,32 @@ fn has_parent(p: &str) -> bool {
     p.split(['/', '\\']).any(|name| name == "..")
 }
 
+/// The paths `value` can name in a `File`'s URI notation, as `File.parent` and `File.fullName` give
+/// them, other than `value` as written: on a platform that reads drive letters (`windows`), `/c/…`
+/// is the drive path `C:/…`, and on every platform `%20` and the other escapes are decoded. Only a
+/// path that starts with one `/` has them; `$.evalFile` tries them after `value` as written
+/// misses. A `//host/share` path, and a form with a `..` name, is left out.
+pub fn uri_forms(value: &str, windows: bool) -> Vec<String> {
+    if !value.starts_with('/') || value.starts_with("//") {
+        return Vec::new();
+    }
+    let drive = value.strip_prefix('/').filter(|_| windows && !value.starts_with("//")).and_then(|rest| {
+        let (first, after) = rest.split_once('/').unwrap_or((rest, ""));
+        let letter = first.as_bytes();
+        (letter.len() == 1 && letter[0].is_ascii_alphabetic()).then(|| format!("{}:/{after}", letter[0].to_ascii_uppercase() as char))
+    });
+    let mut forms = Vec::new();
+    for form in drive.iter().map(String::as_str).chain(drive.is_none().then_some(value)) {
+        let decoded = crate::script::files::decode(form);
+        for f in [decoded.as_str(), form] {
+            if f != value && !has_parent(f) && !(windows && f.replace('\\', "/").starts_with("//")) && !forms.iter().any(|g| g == f) {
+                forms.push(f.to_string());
+            }
+        }
+    }
+    forms
+}
+
 /// A real path as people read it.
 fn display(path: &Path) -> Arc<str> {
     Arc::from(crate::cmd::findfiles::plain(path.to_path_buf()).to_string_lossy().as_ref())
@@ -470,7 +497,7 @@ impl Files {
 
     /// The options a file of this run is parsed with, preprocessor lines aside.
     pub(crate) fn options(&self) -> Options {
-        Options { max_source_units: MAX_TOTAL_BYTES, es2015: self.es2015, e4x: true, ..Options::default() }
+        Options { max_source_units: MAX_TOTAL_BYTES, es2015: self.es2015, es2017: self.es2015, e4x: true, ..Options::default() }
     }
 
     /// The `JSINCLUDE` folders of this process: absolute folders separated by `;`.
@@ -575,13 +602,18 @@ impl Files {
         let refused = || (FailKind::Error, format!("script file read refused: {value}"));
         // A script given as text has no folder, and so no file it may read.
         let Some(dir) = dir.filter(|_| !has_parent(value)) else { return Err(refused()) };
-        // Each candidate, and whether the scope's refusal passes it over.
-        let mut candidates: Vec<(Option<PathBuf>, bool)> = vec![(Some(dir.join(path)), false)];
+        // Each candidate, and whether the scope's refusal passes it over. The path as written comes
+        // first; for `$.evalFile` only, when it misses, fails or is refused, the forms of a path in
+        // URI notation are tried, and when none of them is read either, the error of the path as written stands.
+        let forms = if search { Vec::new() } else { uri_forms(value, cfg!(windows)) };
+        let mut literal_error = None;
+        let mut candidates: Vec<(Option<PathBuf>, bool)> = vec![(Some(dir.join(path)), !forms.is_empty())];
+        candidates.extend(forms.into_iter().map(|f| (Some(dir.join(f)), true)));
         if search && !path.is_absolute() {
             candidates.extend(self.include_path.iter().map(|p| ((!has_parent(p)).then(|| dir.join(p).join(path)), false)));
             candidates.extend(self.jsinclude.iter().filter(|p| p.is_absolute()).map(|p| (Some(p.join(path)), true)));
         }
-        for (candidate, passed_over_when_refused) in candidates {
+        for (i, (candidate, passed_over_when_refused)) in candidates.into_iter().enumerate() {
             let Some(candidate) = candidate else { return Err(refused()) };
             self.probes += 1;
             if self.probes > MAX_PROBES {
@@ -590,11 +622,21 @@ impl Files {
             match self.scope.read(&candidate, crate::script::MAX_SOURCE_BYTES) {
                 Ok(found) => return Ok(found),
                 Err(ScriptRead::Missing) => {}
-                Err(ScriptRead::Refused) if passed_over_when_refused => {}
+                Err(ScriptRead::Refused) if passed_over_when_refused => {
+                    if i == 0 {
+                        literal_error = Some(refused());
+                    }
+                }
                 Err(ScriptRead::Refused) => return Err(refused()),
                 Err(ScriptRead::TooLarge) => return Err((FailKind::Limit, format!("script file is too large: {value}"))),
+                Err(ScriptRead::Failed(e)) if i == 0 && passed_over_when_refused => {
+                    literal_error = Some((FailKind::Error, format!("cannot read script file {value}: {e}")));
+                }
                 Err(ScriptRead::Failed(e)) => return Err((FailKind::Error, format!("cannot read script file {value}: {e}"))),
             }
+        }
+        if let Some(error) = literal_error {
+            return Err(error);
         }
         Err((FailKind::Error, format!("include file not found: {value}")))
     }
