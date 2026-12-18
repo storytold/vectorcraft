@@ -480,7 +480,9 @@ impl Renderer {
                     }
                     Some(_) => {
                         self.stats.stacks_deferred += 1;
-                        if let Some(memo) = self.stack_memo(stack) {
+                        if self.rasterize_band.is_none()
+                            && let Some(memo) = self.stack_memo(stack)
+                        {
                             memo.deferred = stamp;
                         }
                         None
@@ -527,9 +529,10 @@ impl Renderer {
 
     /// Spend `work` (pixels read) of the frame's budget for making stacks' pixels
     /// ([`Self::stack_budget`]): `false`, spending nothing, when it would pass the budget and some
-    /// was spent already. The first work of a frame is always done, so every frame makes some.
-    fn charge_stack_work(&mut self, work: u64) -> bool {
-        if self.stack_work > 0 && self.stack_work.saturating_add(work) > self.stack_budget {
+    /// was spent already or a Rasterize band is being drawn. Other draws admit the first work.
+    pub(crate) fn charge_stack_work(&mut self, work: u64) -> bool {
+        if (self.stack_work > 0 || self.rasterize_band.is_some()) && self.stack_work.saturating_add(work) > self.stack_budget {
+            self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
             return false;
         }
         self.stack_work = self.stack_work.saturating_add(work);

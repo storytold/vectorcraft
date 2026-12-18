@@ -1132,6 +1132,10 @@ pub struct UiState {
     /// becoming active, leaves it.
     #[serde(skip)]
     pub home: Option<(Option<u64>, usize)>,
+    /// The document the Home screen covered when it was shown ([`crate::menus::covered_document`]): a frame that finds
+    /// it changed closes the Home screen ([`crate::menus::reveal_changed`]). Dropped once the Home screen closes.
+    #[serde(skip)]
+    pub(crate) home_document: Option<(u64, std::sync::Arc<vectorcraft_doc::Document>)>,
     /// The Image Trace objects the canvas draws with the Source Image view while the Image Trace
     /// panel's eye button is held down ([`vectorcraft_render::RenderOptions::trace_source`]).
     #[serde(skip)]
@@ -1816,6 +1820,7 @@ impl Default for UiState {
             dxf_import: Value::Null,
             psd_import: Value::Null,
             home: None,
+            home_document: None,
             trace_hold_source: None,
             trace_hold_viewport: egui::ViewportId::ROOT,
             trace_ignore_sampler: None,

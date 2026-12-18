@@ -46,13 +46,186 @@ pub(super) fn image_size(r: &effects::Rasterize, rect: Rect, line: f64) -> Optio
     let cell = r.cell(line);
     let (cols, rows) = ((rect.width() / cell).round(), (rect.height() / cell).round());
     let side = f64::from(crate::MAX_RASTER_SIDE);
-    (cols >= 1.0 && rows >= 1.0 && cols <= side && rows <= side && cols * rows <= PIXEL_BUDGET).then_some((cols as u16, rows as u16))
+    (cols >= 1.0 && rows >= 1.0 && cols <= side && rows <= side && cols * rows <= rasterize_budget()).then_some((cols as u16, rows as u16))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RASTERIZE_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
+    pub(super) static FILTER_PIXEL_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
+}
+
+pub(super) fn rasterize_budget() -> f64 {
+    #[cfg(test)]
+    {
+        RASTERIZE_BUDGET.get()
+    }
+    #[cfg(not(test))]
+    {
+        PIXEL_BUDGET
+    }
+}
+
+thread_local! {
+    static BAND_WORK_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RASTERIZE_BAND_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts frame-dependent Rasterize fallbacks that prevent caching the resulting raster.
+pub(crate) fn band_work_fallbacks() -> u64 {
+    BAND_WORK_FALLBACKS.get()
+}
+
+pub(crate) fn restore_band_work_fallbacks(before: u64) {
+    BAND_WORK_FALLBACKS.set(before);
+}
+
+pub(crate) fn note_band_work_fallback(fell_back: bool) {
+    BAND_WORK_FALLBACKS.set(BAND_WORK_FALLBACKS.get().wrapping_add(u64::from(fell_back)));
+}
+
+/// Rasterize images drawn at frame resolution on this thread after eligible bands are skipped
+/// or discarded. The count includes replays and pattern tiles drawn with their own renderer.
+pub fn rasterize_band_fallbacks() -> u64 {
+    RASTERIZE_BAND_FALLBACKS.get()
+}
+
+/// Lets `draw` read its fallback count without contributing to the enclosing draw's count.
+pub fn without_rasterize_band_fallbacks<R>(draw: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore_rasterize_band_fallbacks(self.0);
+        }
+    }
+    let _restore = Restore(rasterize_band_fallbacks());
+    draw()
+}
+
+pub(crate) fn add_rasterize_band_fallbacks(count: u64) {
+    RASTERIZE_BAND_FALLBACKS.set(rasterize_band_fallbacks().wrapping_add(count));
+}
+
+pub(crate) fn restore_rasterize_band_fallbacks(before: u64) {
+    RASTERIZE_BAND_FALLBACKS.set(before);
+}
+
+/// Most pixels of a Rasterize image that frames drawing for output ([`draws_in_bands`]) draw on
+/// the image's own grid, a band at a time ([`image_bands`]), when it holds more than
+/// [`PIXEL_BUDGET`]: Object › Rasterize's limit. The bands together draw at most twice as many.
+pub(super) const BANDED_PIXELS: f64 = 64.0e6;
+
+/// Maximum source pixels planned for Rasterize bands in a frame or ink pass.
+const FRAME_BANDED_PIXELS: u64 = 256_000_000;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
+}
+
+pub(super) fn frame_banded_pixel_budget() -> u64 {
+    #[cfg(test)]
+    {
+        FRAME_BANDED_PIXEL_BUDGET.get()
+    }
+    #[cfg(not(test))]
+    {
+        FRAME_BANDED_PIXELS
+    }
+}
+
+/// Maximum number of bands drawn for one Rasterize image.
+const MAX_BANDS: usize = 32;
+
+/// Whether frames drawn with `opts` draw a Rasterize image over [`PIXEL_BUDGET`] pixels on its own
+/// grid in bands ([`crate::RenderOptions::rasterize_bands`]), not while interacting or dragging.
+pub(crate) fn draws_in_bands(opts: &crate::RenderOptions) -> bool {
+    opts.rasterize_bands && !opts.interacting && !opts.dragging
+}
+
+/// The request for a cached raster in a banded draw. It can contain several Rasterize images,
+/// each with its own grid and crop. An identical request reuses the planned charge. A different
+/// request redraws the raster so each image plans its bands for the current crop.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct BandRasterRequest {
+    view: Affine,
+    output: Affine,
+    px: f64,
+    visible: Rect,
+    screen: Rect,
+}
+
+impl BandRasterRequest {
+    pub(super) fn new(f: &Frame, screen: Rect) -> Option<Self> {
+        draws_in_bands(f.opts).then_some(Self { view: f.view, output: f.output, px: f.px, visible: f.visible, screen })
+    }
+}
+
+/// The bands in which a raster `w` × `h` pixels lying in the document as `to_doc` says reads the
+/// image of a Rasterize over `rect` (whole pixels of the image, `cell` wide): for each, the rows of
+/// the raster it decides and the part of the image those rows read, at most `budget` pixels and
+/// [`crate::MAX_RASTER_SIDE`] a side. Rows that read none of the image
+/// are in no band. `None` when the image holds more than [`BANDED_PIXELS`] pixels or is wider than
+/// [`crate::MAX_RASTER_SIDE`], when one row of the raster reads more of it than a band holds, or
+/// when the plan needs more than [`MAX_BANDS`] bands (32) or draws more than twice
+/// [`BANDED_PIXELS`] pixels across all bands.
+pub(super) fn image_bands(rect: Rect, cell: f64, to_doc: Affine, (w, h): (usize, usize), budget: f64) -> Option<Vec<(std::ops::Range<usize>, Rect)>> {
+    let (cols, rows) = ((rect.width() / cell).round(), (rect.height() / cell).round());
+    let side = f64::from(crate::MAX_RASTER_SIDE);
+    if !(cols >= 1.0 && rows >= 1.0 && cols * rows <= BANDED_PIXELS && cols <= side) {
+        return None;
+    }
+    // The part of the image that rows y0..y1 of the raster read, and its pixels (infinitely many
+    // when it is wider or taller than the renderer draws).
+    let part = |y0: usize, y1: usize| {
+        let b = to_doc.transform_rect_bbox(Rect::new(0.0, y0 as f64, w as f64, y1 as f64));
+        let (c0, c1) = (((b.x0 - rect.x0) / cell).floor().clamp(0.0, cols), ((b.x1 - rect.x0) / cell).ceil().clamp(0.0, cols));
+        let (r0, r1) = (((b.y0 - rect.y0) / cell).floor().clamp(0.0, rows), ((b.y1 - rect.y0) / cell).ceil().clamp(0.0, rows));
+        if c1 <= c0 || r1 <= r0 {
+            return (Rect::ZERO, 0.0);
+        }
+        let (n, m) = ((c1 - c0).max(0.0), (r1 - r0).max(0.0));
+        let pixels = if (n * m).is_finite() && n <= side && m <= side { n * m } else { f64::INFINITY };
+        (Rect::new(rect.x0 + c0 * cell, rect.y0 + r0 * cell, rect.x0 + c1 * cell, rect.y0 + r1 * cell), pixels)
+    };
+    let (mut bands, mut drawn) = (vec![], 0.0);
+    let mut y = 0;
+    while y < h {
+        let fits = |n: usize| part(y, y + n).1 <= budget;
+        if !fits(1) {
+            return None;
+        }
+        // The most rows from `y` that fit: doubled while they fit, then grown by halving steps.
+        let mut n = 1;
+        while y + n < h && fits((2 * n).min(h - y)) {
+            n = (2 * n).min(h - y);
+        }
+        let mut step = n / 2;
+        while step > 0 {
+            if y + n + step <= h && fits(n + step) {
+                n += step;
+            }
+            step /= 2;
+        }
+        let (at, pixels) = part(y, y + n);
+        if pixels >= 1.0 {
+            drawn += pixels;
+            if bands.len() == MAX_BANDS || drawn > 2.0 * BANDED_PIXELS {
+                return None;
+            }
+            bands.push((y..y + n, at));
+        }
+        y += n;
+    }
+    Some(bands)
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many times a Rasterize has drawn the content before it on this thread.
     pub(crate) static RASTERIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many of those draws used the frame's resolution.
+    pub(super) static RASTERIZED_FROM_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Document Raster Effects Settings › Resolution of `doc`, in ppi (1 to 2400; 72 when it isn't a
@@ -161,6 +334,12 @@ pub(crate) struct PixelEntry {
     pub(super) failed: u64,
     /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
     pub(super) lobe_fallback: bool,
+    /// How many Rasterize band fallbacks each draw of this raster reports.
+    pub(super) rasterize_band_fallbacks: u64,
+    /// The banded request the raster was made for: a hit needs the same one.
+    pub(super) band_request: Option<BandRasterRequest>,
+    /// Source pixels the request plans for Rasterize bands.
+    pub(super) banded_pixels: u64,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
@@ -345,7 +524,11 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// [`PIXEL_BUDGET`]. At a high zoom the spread of a wide blur is tens of thousands of pixels a
 /// side, whatever the size of the view (#1706). `None`: nothing to draw.
 pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
-    filter_region_within(reach, screen, blur, PIXEL_BUDGET)
+    #[cfg(test)]
+    let budget = FILTER_PIXEL_BUDGET.get();
+    #[cfg(not(test))]
+    let budget = PIXEL_BUDGET;
+    filter_region_within(reach, screen, blur, budget)
 }
 
 /// The region [`filter_region`] returns, within `budget` pixels instead of [`PIXEL_BUDGET`].

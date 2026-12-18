@@ -77,6 +77,7 @@ pub mod recolor;
 pub mod repeater;
 pub mod repeater_path;
 pub mod repeater_radial;
+pub mod repeater_scatter;
 pub mod resample;
 pub mod selection;
 pub mod separated;
