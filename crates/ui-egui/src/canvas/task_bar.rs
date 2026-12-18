@@ -157,6 +157,15 @@ fn corners(r: Rect) -> Vec<Point> {
     vec![Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
 }
 
+/// The one-character byte range at the active caret edge, respecting UTF-8 boundaries.
+fn caret_character(text: &str, start: usize, end: usize, caret: usize) -> Option<std::ops::Range<usize>> {
+    if caret >= end {
+        text.get(start..end)?.char_indices().next_back().map(|(offset, ch)| start + offset..start + offset + ch.len_utf8())
+    } else {
+        text.get(caret..end)?.char_indices().next().map(|(offset, ch)| caret + offset..caret + offset + ch.len_utf8())
+    }
+}
+
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
 /// centred on them, so a rotated view keeps it below): the selected artboards or the selection; on a blank canvas,
 /// which has no selection, the active artboard when part of it is in view, else the canvas's center. Empty with
@@ -184,10 +193,23 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
         } else {
             let points = super::alternates_bar::character_quads(app, id, (start, end))
                 .and_then(|(quads, vertical)| {
-                    let positions: Vec<_> = quads.iter().map(|q| if vertical { q[0].x } else { q[0].y }).collect();
+                    let projection = |q: &[Point; 4]| {
+                        let center = Point::new(q.iter().map(|p| p.x).sum::<f64>() / 4.0, q.iter().map(|p| p.y).sum::<f64>() / 4.0);
+                        let edge = if vertical { (q[1].x - q[0].x, q[1].y - q[0].y) } else { (q[3].x - q[0].x, q[3].y - q[0].y) };
+                        center.x * -edge.1 + center.y * edge.0
+                    };
+                    let positions: Vec<_> = quads.iter().map(projection).collect();
                     let spans_lines = positions.iter().any(|p| positions.first().is_some_and(|first| (p - first).abs() > 0.5));
                     let chosen = if spans_lines {
-                        let range = if caret >= end { end.saturating_sub(1)..end } else { caret..(caret + 1).min(end) };
+                        let range = app
+                            .session
+                            .active()
+                            .and_then(|st| st.doc.node(id))
+                            .and_then(|n| match &n.kind {
+                                NodeKind::Text(tx) => caret_character(&tx.plain_text(), start, end, caret),
+                                _ => None,
+                            })
+                            .unwrap_or(start..end);
                         super::alternates_bar::character_quads(app, id, (range.start, range.end))
                             .map(|(qs, _)| qs)
                             .filter(|qs| !qs.is_empty())
@@ -794,6 +816,18 @@ pub(crate) fn read_hidden_task_bar_actions<'de, D: serde::Deserializer<'de>>(d: 
     let value = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
     let ids = value.as_array().into_iter().flatten().filter_map(serde_json::Value::as_str);
     Ok(ids.filter(|id| is_task_bar_action(id)).map(str::to_string).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caret_character;
+
+    #[test]
+    fn active_caret_character_uses_utf8_boundaries_in_both_directions() {
+        let text = "AéB";
+        assert_eq!(caret_character(text, 1, 4, 4), Some(3..4));
+        assert_eq!(caret_character(text, 1, 4, 1), Some(1..3));
+    }
 }
 
 /// The paints the Fill and Stroke chips show, and whether each is mixed ("?"): the proxies', or
