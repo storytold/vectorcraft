@@ -10212,7 +10212,9 @@ colorized image whose pixels have alpha. An image with see-through pixels or pix
 that PDF export would write in more than 2 GiB (512 MiB in the web app), counting one byte per pixel for each process
 ink and each spot ink for a Registration color while there are at most 32 such inks, and four bytes per pixel
 otherwise, or one flattened with `preserveAlpha`, is flattened as transparency. The
-Flattener Preview counts such an image among the transparent objects. An image that would be larger than 64 million pixels or longer than
+Flattener Preview counts such an image among the transparent objects. After Flatten Transparency makes such an image
+opaque, the canvas still shows the art below its white pixels while Overprint Preview is off, as it did before;
+Overprint Preview, Separations Preview, printing and exports, PNG and other raster exports included, draw it opaque. An image that would be larger than 64 million pixels or longer than
 32,768 pixels a side at `lineArtPpi` or `gradientPpi` is made at the highest resolution that fits, so a long area is
 rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
 that split into many regions. For art it flattens and art it keeps as an object with `strokesToOutlines` on,

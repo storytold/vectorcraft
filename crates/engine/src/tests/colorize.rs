@@ -894,6 +894,64 @@ fn flatten_transparency_keeps_an_overprinting_colorized_image_opaque() {
     assert_eq!(colorized_images(&s.doc().unwrap().doc), [(id, true, false)]);
 }
 
+/// The pixels the canvas draws for `s`'s document at 20 px a point, with Overprint Preview `on` or
+/// off.
+fn canvas(s: &Session, on: bool) -> vectorcraft_render::Rendered {
+    let opts = vectorcraft_render::RenderOptions { overprint_preview: on, smooth_images: false, ..Default::default() };
+    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 40, 20, craft_geom::Affine::scale(20.0), &opts)
+}
+
+/// An overprinting colorized image over a cyan square, which Flatten Transparency keeps in its ink
+/// and makes opaque, still shows the square through its white pixel on the canvas with Overprint
+/// Preview off, as it did before. With Overprint Preview on, its color still overprints the cyan.
+#[test]
+fn flatten_transparency_keeps_the_canvas_of_an_overprinting_colorized_image() {
+    let mut s = session();
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 2, "height": 1})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    let id = s
+        .edit("Place", |d, sel| {
+            d.images.insert("gray".into(), gray(false));
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "gray".into(),
+                width: 2,
+                height: 1,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let layer = d.default_layer();
+            let top = layer.and_then(|l| d.node(l)).and_then(|l| l.children()).map_or(0, |c| c.len());
+            d.insert(layer, top, Node::new(id, NodeKind::Image(Box::new(im))))?;
+            sel.set([id]);
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    let (before, previewed) = (canvas(&s, false), canvas(&s, true));
+    let cyan = before.pixel(30, 10);
+    assert!(cyan[0] < 64 && cyan[2] > 192, "the white pixel shows the square before flattening, got {cyan:?}");
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(colorized_images(&s.doc().unwrap().doc), [(id, true, true)], "kept in its ink and opaque");
+    let after = canvas(&s, false);
+    for x in [10, 30] {
+        assert_eq!(after.pixel(x, 10), before.pixel(x, 10), "Overprint Preview off: pixel {x} draws as before flattening");
+    }
+    let after = canvas(&s, true);
+    for x in [10, 30] {
+        let (now, then) = (after.pixel(x, 10), previewed.pixel(x, 10));
+        let most = now.iter().zip(then).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(most.is_some_and(|d| d <= 2), "Overprint Preview on: pixel {x} is {now:?}, before flattening {then:?}");
+    }
+    let (knocked, overprinted) = (before.pixel(10, 10), after.pixel(10, 10));
+    assert!(knocked[0] > 128 && overprinted[0] < 128, "the ink overprints the cyan: {overprinted:?}, knocking out {knocked:?}");
+    assert!(after.pixel(30, 10)[2] > 192, "the white pixel shows the square with Overprint Preview on");
+}
+
 /// An overprinting colorized image with see-through pixels is flattened: made opaque, those
 /// pixels would stay see-through.
 #[test]

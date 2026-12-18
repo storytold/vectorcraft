@@ -1755,7 +1755,9 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
     }
     for id in k.opaque {
         if let Some(n) = d.node_mut(id) {
-            n.extras_mut().colorize_opaque = true;
+            // The canvas keeps drawing its white pixels clear without Overprint Preview.
+            let mut e = n.extras_mut();
+            (e.colorize_opaque, e.colorize_clear_on_screen) = (true, true);
         }
     }
     Ok(root)
