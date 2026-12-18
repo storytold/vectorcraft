@@ -796,7 +796,7 @@ fn type_offers_its_actions_and_font_controls() {
 #[test]
 fn opt_in_task_bar_tracks_selected_text_range_across_lines() {
     let mut app = app();
-    let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "first word\nsecond word", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "first word\nsecond word\nthird", "size": 20})).unwrap()["id"].as_u64().unwrap();
     select(&mut app, &[id]);
     app.session.select_tool("type", Default::default()).unwrap();
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
@@ -810,10 +810,27 @@ fn opt_in_task_bar_tracks_selected_text_range_across_lines() {
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 22}));
     let multiline = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
     assert!(multiline.center().y > second.center().y, "a selection ending on the next line moves the anchor down");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 23}));
+    let after_break = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    assert!(after_break.center().y > multiline.center().y, "a forward selection ending after a line break follows the caret's line");
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 22, "caret": 6}));
     let reversed = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
     assert!((reversed.center().y - second.center().y).abs() < 1.0, "a reversed multiline range follows its active end");
     assert_eq!(app.session.active().unwrap().selection, selection_before, "following text does not replace object selection");
+}
+
+#[test]
+fn opt_in_task_bar_keeps_a_curved_path_selection_whole_as_the_caret_moves() {
+    let mut app = app();
+    let id = path_type(&mut app, true);
+    app.session.select_tool("typeOnPath", Default::default()).unwrap();
+    app.ui.task_bar_follows_text_selection = true;
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 0}));
+    let at_start = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
+    let at_end = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    assert!((at_start.center().x - at_end.center().x).abs() < 0.5, "the full curved selection stays the task-bar anchor");
+    assert!((at_start.center().y - at_end.center().y).abs() < 0.5, "the full curved selection stays the task-bar anchor");
 }
 
 /// The objects the shape tools' bar is tried with.

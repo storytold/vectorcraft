@@ -167,24 +167,26 @@ fn caret_character(text: &str, start: usize, end: usize, caret: usize) -> Option
 }
 
 /// Whether selected glyph quads occupy more than one line, using the axis across the text's inline
-/// direction. The first quad supplies the inline direction after the text object's transform, so
-/// the projection also works for vertical and rotated text.
+/// direction. The first quad supplies the inline direction and a scale-relative half-height
+/// tolerance after the text object's transform, so the projection also works for vertical,
+/// rotated, and scaled text.
 fn quads_span_text_lines(quads: &[[Point; 4]]) -> bool {
     let projection_for = |q: &[Point; 4], normal: (f64, f64)| {
         let center = Point::new(q.iter().map(|p| p.x).sum::<f64>() / 4.0, q.iter().map(|p| p.y).sum::<f64>() / 4.0);
         center.x * normal.0 + center.y * normal.1
     };
-    let Some((normal, first)) = quads.iter().find_map(|q| {
+    let Some((normal, first, tolerance)) = quads.iter().find_map(|q| {
         let edge = (q[1].x - q[0].x, q[1].y - q[0].y);
         let length = edge.0.hypot(edge.1);
         (length.is_finite() && length > f64::EPSILON).then(|| {
             let normal = (-edge.1 / length, edge.0 / length);
-            (normal, projection_for(q, normal))
+            let height = (q[3].x - q[0].x) * normal.0 + (q[3].y - q[0].y) * normal.1;
+            (normal, projection_for(q, normal), height.abs() * 0.5)
         })
     }) else {
         return false;
     };
-    quads.iter().map(|q| projection_for(q, normal)).any(|position| (position - first).abs() > 0.5)
+    quads.iter().map(|q| projection_for(q, normal)).any(|position| (position - first).abs() > tolerance)
 }
 
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
@@ -206,6 +208,7 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
         && let Some(st) = app.session.active()
     {
         let caret = app.session.tool_options().get("caret").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(end);
+        let on_path = st.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(&t.kind, TextKind::OnPath { .. })));
         let key = (st.uid, st.revision, id, start, end, caret);
         let points = if let Some((cached, points)) = &app.canvas.task_bar_text_anchor
             && *cached == key
@@ -214,7 +217,24 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
         } else {
             let points = super::alternates_bar::character_quads(app, id, (start, end))
                 .and_then(|(quads, _)| {
-                    let spans_lines = quads_span_text_lines(&quads);
+                    // Text on a path has one layout line, even though its glyph quads turn along
+                    // the path and therefore do not share a common normal.
+                    let spans_lines = !on_path && quads_span_text_lines(&quads);
+                    if spans_lines && caret == end {
+                        let caret_points = app.session.active().and_then(|st| {
+                            let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
+                            let text = tx.plain_text();
+                            if !text.get(..caret).is_some_and(|prefix| prefix.ends_with('\n')) {
+                                return None;
+                            }
+                            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx);
+                            let (top, bottom) = vectorcraft_text::caret_position(&layout, caret);
+                            Some([tx.xf * top, tx.xf * bottom])
+                        });
+                        if let Some(points) = caret_points {
+                            return Some(points.to_vec());
+                        }
+                    }
                     let chosen = if spans_lines {
                         let range = app
                             .session
@@ -983,6 +1003,16 @@ mod tests {
         assert!(
             quads_span_text_lines(&[vertical[0], quad([(-18.0, 0.0), (-18.0, 7.0), (-28.0, 7.0), (-28.0, 0.0)])]),
             "a vertical column change separates across columns"
+        );
+
+        let shrink = |q: [Point; 4]| q.map(|p| Point::new(p.x * 1e-4, p.y * 1e-4));
+        assert!(
+            quads_span_text_lines(&[shrink(horizontal_quad(0.0, 0.0, 5.0, 10.0)), shrink(horizontal_quad(8.0, 16.0, 7.0, 10.0)),]),
+            "scaled multiline type still distinguishes its lines"
+        );
+        assert!(
+            !quads_span_text_lines(&[shrink(horizontal_quad(0.0, 0.0, 5.0, 10.0)), shrink(horizontal_quad(8.0, 0.0, 7.0, 10.0)),]),
+            "scaled glyphs on one line remain together"
         );
     }
 
