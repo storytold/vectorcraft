@@ -602,7 +602,10 @@ fn gradient_frame_replay_uses_frame_owned_rows_and_actual_text_ranges() {
     let target = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Frame target", "area": {"width": 180, "height": 60}})).unwrap()["id"]
         .as_u64()
         .unwrap();
-    for id in [frame, target] {
+    let same_kind = s.execute("text.create", &json!({"x": 10, "y": 170, "text": "Same kind", "area": {"width": 180, "height": 20}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    for id in [frame, target, same_kind] {
         s.execute("select.typePath", &json!({"ids": [id]})).unwrap();
         s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
         s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
@@ -615,7 +618,7 @@ fn gradient_frame_replay_uses_frame_owned_rows_and_actual_text_ranges() {
     assert!(action[0].1.get("item").is_none(), "the action relies on the frame's active proxy kind");
 
     s.edit("Make the outer row differ from the frame row", |doc, _| {
-        for id in [frame, target] {
+        for id in [frame, target, same_kind] {
             let node = doc.node_mut(NodeId(id)).unwrap();
             node.appearance.items = vec![
                 AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(10, 20, 30)))),
@@ -623,10 +626,17 @@ fn gradient_frame_replay_uses_frame_owned_rows_and_actual_text_ranges() {
             ];
             let NodeKind::Text(text) = &mut node.kind else { panic!("text frame") };
             let mut path = text.type_path_paint.take().unwrap();
-            path.items = vec![
-                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(70, 80, 90)))),
-                AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(100, 110, 120)), 1.0)),
-            ];
+            path.items = if id == same_kind {
+                vec![
+                    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(70, 80, 90)))),
+                    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(100, 110, 120)))),
+                ]
+            } else {
+                vec![
+                    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(70, 80, 90)))),
+                    AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(100, 110, 120)), 1.0)),
+                ]
+            };
             text.type_path_paint = Some(path);
         }
         Ok(())
@@ -637,8 +647,8 @@ fn gradient_frame_replay_uses_frame_owned_rows_and_actual_text_ranges() {
     s.execute("select.set", &json!({"ids": [target]})).unwrap();
     s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
     assert!(s.fill_active);
-    s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
-    assert_eq!(s.appearance_item(), None, "the outer active row is not owned by the selected type path");
+    assert_eq!(s.appearance_item(), Some(1), "the active row belongs to the outer frame object");
+    assert!(!s.doc().unwrap().selection.is_type_paths());
     let outer_before = s.doc().unwrap().doc.node(NodeId(target)).unwrap().appearance.clone();
     let stroke_before = match &s.doc().unwrap().doc.node(NodeId(target)).unwrap().kind {
         NodeKind::Text(text) => text.type_path_paint.as_deref().unwrap().stroke_at(Some(1)).unwrap().paint.clone(),
@@ -652,11 +662,27 @@ fn gradient_frame_replay_uses_frame_owned_rows_and_actual_text_ranges() {
     assert_eq!(path.stroke_at(Some(1)).unwrap().paint, stroke_before, "the outer row index does not retarget frame stroke");
     assert_eq!(node.appearance, outer_before, "the replay leaves the ordinary appearance stack unchanged");
 
+    // An outer fill row 0 must not retarget frame fill row 0 when frame fill row 1 is topmost.
+    s.execute("select.set", &json!({"ids": [same_kind]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    let fill_before = match &s.doc().unwrap().doc.node(NodeId(same_kind)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref().unwrap().fill_at(Some(0)).unwrap().paint.clone(),
+        _ => panic!("text frame"),
+    };
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(same_kind)).unwrap().kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert_eq!(path.fill_at(Some(0)).unwrap().paint, fill_before, "the outer same-kind row is ignored");
+    assert!(matches!(path.fill_at(Some(1)).unwrap().paint, Paint::Gradient(_)), "the top frame fill row is targeted");
+
     s.select_tool("type", Default::default()).unwrap();
     s.execute("select.set", &json!({"ids": [target]})).unwrap();
-    assert!(!s.doc().unwrap().selection.is_type_paths(), "the frame is selected as an object");
     assert!(s.tool_has_text_selection(), "the Type tool can carry a range");
     assert!(crate::cmd::textedit::selection_scope(&s).is_none(), "an active Type tool with a selected object has no text range");
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": target, "start": 0, "end": 0}));
+    assert_eq!(crate::cmd::textedit::selection_scope(&s), Some((NodeId(target), 0, 0, false)), "a collapsed caret is not a selected character range");
     s.execute(&action[0].0, &action[0].1).unwrap();
 }
 
