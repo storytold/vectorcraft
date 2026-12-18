@@ -1993,12 +1993,12 @@ arrowhead	Feather	இறகு
 	Shade Artwork	ஓவியத்துக்கு நிழலிடு
 	Invisible Geometry	கண்ணுக்குத் தெரியாத வடிவவியல்
 	Eyedropper	நிறமெடுப்பான்
-	Eyedropper Applies:	கண் துளிப்பான் பயன்படுத்துவது:
-	Eyedropper Options	கண் துளிப்பான் விருப்பங்கள்
-	Eyedropper Picks Up:	கண் துளிப்பான் எடுப்பது:
+	Eyedropper Applies:	நிறமெடுப்பான் பயன்படுத்துவது:
+	Eyedropper Options	நிறமெடுப்பான் விருப்பங்கள்
+	Eyedropper Picks Up:	நிறமெடுப்பான் எடுப்பது:
 	Eyedropper Tool	நிறமெடுப்பான் கருவி
 	Eyedropper: click the art to sample the key color	நிறமெடுப்பான்: முக்கிய நிறத்தை மாதிரி எடுக்க ஓவியத்தில் சொடுக்கவும்
-	Eyedropper: click the art to sample the stop's colour	கண் துளிப்பான்: நிறுத்தத்தின் நிறத்தை மாதிரி எடுக்க ஓவியத்தைச் சொடுக்கவும்
+	Eyedropper: click the art to sample the stop's colour	நிறமெடுப்பான்: நிறுத்தத்தின் நிறத்தை மாதிரி எடுக்க ஓவியத்தைச் சொடுக்கவும்
 	Farsi	பார்சி
 	Favorites	பிடித்தவை
 	Feather	இறகு மென்மை
@@ -8746,7 +8746,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	object has no weighted stroke	பொருளில் சரியான தடிமனுடன் தீற்று இல்லை
 @msg	object ids are non-negative integers, not {v}	பொருள் அடையாளங்கள் எதிர்மறையற்ற முழு எண்கள், {v} அல்ல
 @msg	object is not a path	பொருள் ஒரு பாதை அல்ல
-@msg	object transparency cannot be sampled onto highlighted characters; disable Transparency in Eyedropper Options or select the whole object	பொருளின் வெளிப்படைத்தன்மையை முன்னிலைப்படுத்தப்பட்ட எழுத்துகளுக்கு மாதிரி எடுக்க முடியாது; கண் துளிப்பான் விருப்பங்களில் வெளிப்படைத்தன்மையை முடக்கவும் அல்லது முழுப் பொருளையும் தேர்ந்தெடுக்கவும்
+@msg	object transparency cannot be sampled onto highlighted characters; disable Transparency in Eyedropper Options or select the whole object	பொருளின் வெளிப்படைத்தன்மையை முன்னிலைப்படுத்தப்பட்ட எழுத்துகளுக்கு மாதிரி எடுக்க முடியாது; நிறமெடுப்பான் விருப்பங்களில் வெளிப்படைத்தன்மையை முடக்கவும் அல்லது முழுப் பொருளையும் தேர்ந்தெடுக்கவும்
 @msg	objects can't be nested more than 32 deep	பொருட்களை 32 நிலைகளுக்கு மேல் உள்ளமைக்க முடியாது
 @msg	objects inside a blend, envelope, repeat or Intertwine group can't be attached to a path	கலப்பு, உறை, மீள்செய்கை அல்லது பின்னிப்பிணைப்புக் குழுவுக்குள் உள்ள பொருட்களை ஒரு பாதையுடன் இணைக்க முடியாது
 @msg	objects must be none, move or copy	objects ஆனது none, move அல்லது copy ஆக இருக்க வேண்டும்
