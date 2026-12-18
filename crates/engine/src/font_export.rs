@@ -1600,13 +1600,24 @@ pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
     check_font_option_syntax(&options, C)
 }
 
-/// Check the family name and kerning pair syntax without a glyph mapping.
+/// Check the family name, kerning pair syntax and preview ranges without a glyph mapping.
 pub(crate) fn check_font_option_syntax(options: &FontOptions<'_>, cmd: &str) -> crate::Result<()> {
     if let Some(family) = options.family {
         crate::font_design::validate_family(family).map_err(|e| bad(cmd, e))?;
     }
     crate::font_design::parse_pairs(options.pairs).map_err(|e| bad(cmd, e))?;
-    Ok(())
+    options.features.validate_preview().map_err(|e| bad(cmd, e))
+}
+
+/// Refuse a blank or non-text `path` that an `action.batch` step of `cmd` keeps, as the command does
+/// when it runs. A `destinationFolder` with Override Export on replaces the path.
+pub(crate) fn check_batch_path(batch: &Value, p: &Value, cmd: &str) -> crate::Result<()> {
+    let replaced =
+        batch.get("destinationFolder").and_then(Value::as_str).is_some() && batch.get("overrideExport").and_then(Value::as_bool).unwrap_or(true);
+    match p.get("path") {
+        Some(path) if !replaced && !path.as_str().is_some_and(|s| !s.trim().is_empty()) => Err(bad(cmd, "Specify a nonempty path.")),
+        _ => Ok(()),
+    }
 }
 
 /// Font settings read from a command's params, falling back to the document's saved settings.

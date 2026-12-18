@@ -91,6 +91,22 @@ fn the_specimen_compares_each_variation_axis_and_named_instance() -> Result<(), 
 }
 
 #[test]
+fn axis_comparisons_show_the_first_sample_line_that_is_not_blank() -> Result<(), String> {
+    let mut letters = Letters::from([('A', (block(300.), 500)), ('B', (block(700.), 900))]);
+    let features = Features { weight_masters: "A=B".into(), ..Default::default() };
+    features.apply(&mut letters)?;
+    // The size ladder above moves the comparison down, so compare the drawn line's size.
+    let comparison = |sample| -> Result<Option<(f64, f64)>, String> {
+        let (doc, ..) = specimen_document(&letters, "Proof", "", sample, &features, Some(&[24.]))?;
+        Ok(glyphs_after(&doc, "Weight 400").map(|line| (line.width(), line.height())))
+    };
+    let shown = comparison("AAA")?;
+    assert!(shown.is_some(), "the comparison draws the line");
+    assert_eq!(comparison("\nAAA")?, shown, "a leading blank line is skipped");
+    Ok(())
+}
+
+#[test]
 fn italic_instance_caption_matches_the_exported_name() -> Result<(), String> {
     let mut letters = Letters::from([('A', (block(300.), 500)), ('B', (block(700.), 900))]);
     let mut features = Features { style: crate::font_export::Style::Italic, weight_masters: "A=B".into(), ..Default::default() };

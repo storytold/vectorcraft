@@ -790,6 +790,8 @@ struct DatasetOutput {
     joiner: &'static str,
     /// An Export for Screens or Export Assets step writes into the folder `{stem}` instead.
     folder: bool,
+    /// The artboard name suffixes of the artboards an export picks, in the order it writes them.
+    picked: Vec<String>,
 }
 
 /// Lists numbered step outputs and reserves artboard file names for saves with any artboard or
@@ -839,6 +841,7 @@ fn destination_output(run: &Run<'_>, ext: &str) -> Option<DatasetOutput> {
         artboards: false,
         joiner: "-",
         folder: false,
+        picked: Vec::new(),
     })
 }
 
@@ -847,7 +850,7 @@ fn destination_output(run: &Run<'_>, ext: &str) -> Option<DatasetOutput> {
 fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Document, default_ext: &str) -> Option<DatasetOutput> {
     let id = step.get("command").and_then(Value::as_str).unwrap_or("");
     if run.override_export && matches!(id, "document.exportForScreens" | "assets.export") {
-        return Some(DatasetOutput { ext: String::new(), step_number: 1, artboards: false, joiner: "-", folder: true });
+        return Some(DatasetOutput { ext: String::new(), step_number: 1, artboards: false, joiner: "-", folder: true, picked: Vec::new() });
     }
     let is_save = is_save(step);
     if !(run.override_save && is_save || run.override_export && redirects_export_file(id)) {
@@ -884,7 +887,20 @@ fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Documen
                     | "ai"
             )
     };
-    Some(DatasetOutput { ext, step_number: 1, artboards, joiner: if format_id == "eps" { "_" } else { "-" }, folder: false })
+    let picked = if artboards { picked_artboard_parts(step, doc) } else { Vec::new() };
+    Some(DatasetOutput { ext, step_number: 1, artboards, joiner: if format_id == "eps" { "_" } else { "-" }, folder: false, picked })
+}
+
+/// The artboard name suffixes of the artboards `step` picks, in the order the export writes them, so a
+/// repeated name's `-2`, `-3` follows that order. Empty when the step picks fewer than two artboards
+/// or `useArtboards` is false, since the export then writes one file.
+#[cfg(not(target_arch = "wasm32"))]
+fn picked_artboard_parts(step: &Value, doc: &vectorcraft_doc::Document) -> Vec<String> {
+    use serde::Deserialize;
+    let params = step.get("params").filter(|p| p.is_object() && p.get("useArtboards") != Some(&Value::Bool(false)));
+    let pick = params.and_then(|p| super::ArtboardPick::deserialize(p).ok());
+    let boards = pick.and_then(|pick| pick.resolve(doc.artboards.len()).ok().flatten()).filter(|boards| boards.len() > 1);
+    boards.map_or_else(Vec::new, |boards| super::artboard_file_names(doc, &boards))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -956,12 +972,13 @@ impl DatasetOutput {
         }
     }
 
-    /// The file stems this output writes: the numbered `stem`, then one per artboard part.
+    /// The file stems this output writes: the numbered `stem`, then one per artboard part, the parts of
+    /// the artboards it picks included.
     fn file_stems(&self, stem: &str, parts: &[String]) -> Vec<String> {
         let stem = file_step_stem(stem, self.step_number);
         let mut stems = vec![stem.to_string()];
         if self.artboards {
-            stems.extend(parts.iter().map(|part| format!("{stem}{}{part}", self.joiner)));
+            stems.extend(parts.iter().chain(&self.picked).map(|part| format!("{stem}{}{part}", self.joiner)));
         }
         stems
     }
@@ -3115,6 +3132,52 @@ mod tests {
     }
 
     #[test]
+    fn batch_skips_an_existing_file_named_in_the_export_artboard_order() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-picked-artboard-order");
+        // Artboards 0, 2, 1 named X, X-2, X write `-X`, `-X-2` and `-X-3`; document order never gives `X-3`.
+        let unrelated = dest.join("Alpha-2-X-3.png");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 3})).unwrap();
+        for (index, name) in ["X", "X", "X-2"].into_iter().enumerate() {
+            s.execute("artboard.rename", &json!({"index": index, "name": name})).unwrap();
+        }
+        s.execute("dataset.new", &json!({"name": "Alpha"})).unwrap();
+        let export = |order: [usize; 3]| json!({"command": "document.export", "params": {"format": "png", "useArtboards": true, "artboards": order}});
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName", "destinationFolder": (dest.to_string_lossy()),
+                    "commands": [export([0, 1, 2]), export([0, 2, 1])]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        let files = result["processed"][0]["result"]["results"][1]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3, "{result}");
+        assert!(files.iter().all(|file| file != &json!(unrelated)), "{result}");
+    }
+
+    #[test]
+    fn picked_artboard_parts_follow_the_pick_only_when_the_export_writes_artboard_files() {
+        let mut doc = vectorcraft_doc::Document::new(100., 100.);
+        for name in ["X", "X", "X-2"] {
+            let mut board = doc.artboards[0].clone();
+            board.id = doc.next_artboard_id();
+            board.name = name.into();
+            doc.artboards.push(board);
+        }
+        doc.artboards.remove(0);
+        let parts = |params: Value| picked_artboard_parts(&json!({"command": "document.export", "params": params}), &doc);
+        assert_eq!(parts(json!({"format": "png", "useArtboards": true, "artboards": [0, 2, 1]})), ["X", "X-2", "X-3"]);
+        assert!(parts(json!({"format": "svg", "useArtboards": false, "artboards": [0, 2, 1]})).is_empty());
+        assert!(parts(json!({"format": "png", "useArtboards": true, "artboards": [2]})).is_empty());
+        assert!(parts(json!({"format": "png"})).is_empty());
+    }
+
+    #[test]
     fn batch_reserves_the_save_path_before_an_export_of_the_same_extension() {
         let dest = vectorcraft_testkit::TempDir::new("batch-save-path-reservation");
         let folder = dest.to_string_lossy();
@@ -3233,7 +3296,7 @@ mod tests {
         assert!(!dataset_output_exists(
             Some(&folder),
             "../outside",
-            &[DatasetOutput { ext: "svg".into(), step_number: 1, artboards: false, joiner: "-", folder: false }],
+            &[DatasetOutput { ext: "svg".into(), step_number: 1, artboards: false, joiner: "-", folder: false, picked: Vec::new() }],
             &vectorcraft_doc::Document::new(100.0, 80.0),
         ));
     }
@@ -3853,6 +3916,18 @@ mod tests {
                 json!({"format": "ttf", "family": "Proof", "sequence": "A", "pairs": "AV nope"}),
                 "Enter pairs as AV -60, To -30 using mapped characters.",
             ),
+            (
+                "document.exportFont",
+                json!({"format": "ttf", "family": "Proof", "sequence": "A", "features": {"previewWeight": 399}}),
+                "Use a preview weight from 400 to 900 and an alternate index from 0 to 32.",
+            ),
+            (
+                crate::font_specimen::COMMAND,
+                json!({"family": "Proof", "sequence": "A", "features": {"previewAlternate": 33}}),
+                "Use a preview weight from 400 to 900 and an alternate index from 0 to 32.",
+            ),
+            ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "}), "Specify a nonempty path."),
+            (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": ""}), "Specify a nonempty path."),
         ] {
             let mut batch = Session::new();
             let result = batch.execute(
@@ -3871,6 +3946,45 @@ mod tests {
             assert_eq!(own, format!("invalid parameters for `{command}`: {message}"));
             assert_eq!(result.unwrap_err().to_string(), format!("invalid parameters for `action.batch`: action step 2 (`{command}`) failed: {own}"));
         }
+    }
+
+    #[test]
+    fn a_blank_font_path_passes_the_batch_checks_only_when_override_export_replaces_it() {
+        use super::super::super::params::check_params;
+        for (command, params) in [
+            ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "})),
+            (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": " "})),
+        ] {
+            let step = json!({"command": command, "params": params});
+            let batch = |extra: Value| {
+                let mut p = json!({"source": "datasets", "commands": [step.clone()]});
+                p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                check_params("action.batch", &p)
+            };
+            assert!(batch(json!({"destinationFolder": "out"})).is_ok(), "{command}");
+            assert!(batch(json!({"destinationFolder": "out", "overrideExport": true})).is_ok(), "{command}");
+            assert!(batch(json!({"destinationFolder": "out", "overrideExport": false})).is_err(), "{command}");
+            assert!(batch(json!({})).is_err(), "{command}");
+        }
+    }
+
+    #[test]
+    fn batch_writes_a_specimen_whose_blank_path_override_export_replaces() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-specimen-blank-path");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 1000})).unwrap();
+        s.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 50, "y": 200, "width": 450, "height": 600})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Alpha"})).unwrap();
+        let specimen = json!({"command": crate::font_specimen::COMMAND, "params": {"family": "Proof", "sample": "A", "sizes": [12], "path": " "}});
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({"source": "datasets", "datasetFileNaming": "dataSetName", "destinationFolder": (dest.to_string_lossy()), "commands": [specimen]}),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert!(std::fs::read(dest.join("Alpha.pdf")).unwrap().starts_with(b"%PDF-"), "{result}");
     }
 
     /// Each step the checks before the batch refuse is named by its place in `commands`, from 1,
