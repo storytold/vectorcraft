@@ -302,8 +302,9 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
     // `-2`, `-3`… after a name an earlier file used (`a.svg` and `sub/a.svg`, or `a.svg` and `a.ai`) or after a name whose files or folder an earlier file
     // wrote ([`StemPicker`]), as data set names are numbered. A file's stem is picked once it is
     // open, so its artboard files count ([`dataset_output_paths`]). No output takes the name of a
-    // source file in the destination folder, other than that file's own output, or of a subfolder
-    // of the destination folder that holds source files.
+    // source file in the destination folder, other than that file's own output, of a subfolder of
+    // the destination folder that holds source files, or of a file or folder already there
+    // ([`dataset_existing_outputs`]), other than the source file itself.
     let (steps, places) = filter_steps(run.steps, override_open);
     let run = Run { steps: &steps, ..*run };
     let in_dest: Vec<Option<(String, bool)>> = files.iter().map(|path| name_in_folder(path, run.dest_folder)).collect();
@@ -317,7 +318,13 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
         let own = place.as_ref().filter(|(_, own)| *own).map(|(name, _)| name.clone());
         let pick = |doc: &vectorcraft_doc::Document| {
             let outputs = dataset_output_extensions(&run, doc, &ext);
-            picker.pick(&base, |stem| output_names(run.dest_folder, stem, &outputs, doc), own.as_deref())
+            let existing = |stem: &str| -> Vec<String> {
+                dataset_existing_outputs(run.dest_folder, stem, &outputs, doc)
+                    .iter()
+                    .filter_map(|path| path.file_name().and_then(|name| name.to_str()).map(str::to_lowercase))
+                    .collect()
+            };
+            picker.pick(&base, |stem| output_names(run.dest_folder, stem, &outputs, doc), existing, own.as_deref())
         };
         match process_one_file(s, &run, &places, path, &ext, pick) {
             Ok(row) => processed.push(row),
@@ -413,8 +420,9 @@ fn name_in_folder(path: &str, folder: Option<&str>) -> Option<(String, bool)> {
 /// Picks the stem of each folder source in turn: its name, with `-2`, `-3`… after it when an
 /// earlier source used it or when one of the files or the folder it writes has the name of a file
 /// or folder an earlier source wrote (`a.svg` writes the file `a.svg`, so the Export for Screens
-/// folder of `a.svg.svg` is `a.svg-2`) or a name in `written` from the start (the source files and
-/// subfolders in the destination folder) other than its own file's. Names are compared without case.
+/// folder of `a.svg.svg` is `a.svg-2`), a name in `written` from the start (the source files and
+/// subfolders in the destination folder) or the name of a file or folder already in the destination
+/// folder, other than its own file's. Names are compared without case.
 #[cfg(not(target_arch = "wasm32"))]
 struct StemPicker {
     stems: std::collections::HashSet<String>,
@@ -423,14 +431,18 @@ struct StemPicker {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl StemPicker {
-    /// `names` gives the names in lower case of what a stem writes; `own` is the source's own name.
-    fn pick(&mut self, base: &str, names: impl Fn(&str) -> Vec<String>, own: Option<&str>) -> String {
+    /// `names` gives the names in lower case of what a stem writes, `existing` those of them that are
+    /// already in the destination folder; `own` is the source's own name.
+    fn pick(&mut self, base: &str, names: impl Fn(&str) -> Vec<String>, existing: impl Fn(&str) -> Vec<String>, own: Option<&str>) -> String {
         let mut name = base.to_string();
         let mut n = 1usize;
         loop {
             let lower = name.to_lowercase();
             let outputs = names(&name);
-            if !self.stems.contains(&lower) && outputs.iter().all(|f| !self.written.contains(f) || own == Some(f.as_str())) {
+            if !self.stems.contains(&lower)
+                && outputs.iter().all(|f| !self.written.contains(f) || own == Some(f.as_str()))
+                && existing(&name).iter().all(|f| own == Some(f.as_str()))
+            {
                 self.stems.insert(lower);
                 self.written.extend(outputs);
                 return name;
@@ -686,24 +698,29 @@ struct DatasetOutput {
     joiner: &'static str,
     /// An Export for Screens or Export Assets step writes into the folder `{stem}` instead.
     folder: bool,
+    /// The extension of the image map a JPEG export writes beside each image (`imageMap`).
+    map: Option<&'static str>,
 }
 
 /// Lists step output extensions and reserves artboard file names for saves with any artboard or
 /// exports with multiple artboards. Per-artboard names count for vectorcraft, template, AI and AIT
-/// saves and SVG, SVGZ, EPS, raster, DXF, EMF, WMF and AI exports. An Export for Screens or Export
-/// Assets step reserves the folder `{stem}` ([`rewrite_paths`]). A step without a format and the
-/// Folder destination write `default_ext` (`vectorcraft` when it is empty).
+/// saves unless the step gives `separateArtboards: false`, EPS saves of two or more artboards unless
+/// it gives `useArtboards: false`, and SVG, SVGZ, EPS, raster, DXF, EMF, WMF and AI exports unless
+/// the step gives `useArtboards: false`. A JPEG export whose `imageMap` is `client` or `server` also
+/// reserves the `.html` or `.map` file beside each image. An Export for Screens or Export Assets step
+/// reserves the folder `{stem}` ([`rewrite_paths`]). A step without a format and the Folder
+/// destination write `default_ext` (`vectorcraft` when it is empty).
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, default_ext: &str) -> Vec<DatasetOutput> {
     let default_ext = if default_ext.is_empty() { "vectorcraft" } else { default_ext };
     let mut outputs = Vec::new();
     if run.destination == "folder" {
-        outputs.push(DatasetOutput { ext: default_ext.into(), artboards: false, joiner: "-", folder: false });
+        outputs.push(DatasetOutput { ext: default_ext.into(), artboards: false, joiner: "-", folder: false, map: None });
     }
     for step in run.steps {
         let id = step.get("command").and_then(Value::as_str).unwrap_or("");
         if run.override_export && matches!(id, "document.exportForScreens" | "assets.export") {
-            outputs.push(DatasetOutput { ext: String::new(), artboards: false, joiner: "-", folder: true });
+            outputs.push(DatasetOutput { ext: String::new(), artboards: false, joiner: "-", folder: true, map: None });
             continue;
         }
         let writes = (run.override_save && matches!(id, "document.save" | "file.saveAs"))
@@ -718,11 +735,21 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
             if safe_extension(&ext) {
                 let format_id = super::format(format.unwrap_or(default_ext)).map(|f| f.id).unwrap_or("vectorcraft");
                 let is_save = matches!(id, "document.save" | "file.saveAs");
+                let params = step.get("params");
+                let given =
+                    |key: &str| params.and_then(|p| p.get(key).or_else(|| p.get("options").and_then(|o| o.get(key)))).and_then(Value::as_bool);
                 let artboards = if is_save {
-                    !doc.artboards.is_empty() && matches!(format_id, "vectorcraft" | "template" | "ai" | "ait")
+                    // An EPS save with Use Artboards writes `<name>_<artboard>.eps` for two or more
+                    // artboards; a step that turns the option off writes no artboard files.
+                    match format_id {
+                        "vectorcraft" | "template" | "ai" | "ait" => !doc.artboards.is_empty() && given("separateArtboards") != Some(false),
+                        "eps" => doc.artboards.len() > 1 && given("useArtboards") != Some(false),
+                        _ => false,
+                    }
                 } else {
                     doc.artboards.len() > 1
                         && id == "document.export"
+                        && given("useArtboards") != Some(false)
                         && matches!(
                             format_id,
                             "svg"
@@ -746,7 +773,15 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
                                 | "ai"
                         )
                 };
-                outputs.push(DatasetOutput { ext, artboards, joiner: if format_id == "eps" { "_" } else { "-" }, folder: false });
+                // A JPEG export with an image map also writes `{image stem}.html` or `.map`.
+                let map = (!is_save && format_id == "jpg")
+                    .then(|| params.and_then(|p| p.get("imageMap").or_else(|| p.get("options").and_then(|o| o.get("imageMap")))))
+                    .flatten()
+                    .and_then(Value::as_str)
+                    .and_then(super::imagemap::MapKind::from_id)
+                    .filter(|kind| *kind != super::imagemap::MapKind::None)
+                    .map(super::imagemap::MapKind::ext);
+                outputs.push(DatasetOutput { ext, artboards, joiner: if format_id == "eps" { "_" } else { "-" }, folder: false, map });
             }
         }
     }
@@ -755,14 +790,24 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
 
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_output_exists(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> bool {
-    let Some(folder) = folder else { return false };
+    !dataset_existing_outputs(folder, stem, outputs, doc).is_empty()
+}
+
+/// The files and folders of [`dataset_output_paths`] that already exist, in a destination folder
+/// the batch may read and write, each one a path the batch may read and write.
+#[cfg(not(target_arch = "wasm32"))]
+fn dataset_existing_outputs(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> Vec<std::path::PathBuf> {
+    let Some(folder) = folder else { return Vec::new() };
     if super::may_read(folder).is_err() || super::may_write(folder).is_err() {
-        return false;
+        return Vec::new();
     }
-    dataset_output_paths(Some(folder), stem, outputs, doc).iter().any(|path| {
-        let path_text = path.to_string_lossy();
-        super::may_read(&path_text).is_ok() && super::may_write(&path_text).is_ok() && path.exists()
-    })
+    dataset_output_paths(Some(folder), stem, outputs, doc)
+        .into_iter()
+        .filter(|path| {
+            let path_text = path.to_string_lossy();
+            super::may_read(&path_text).is_ok() && super::may_write(&path_text).is_ok() && path.exists()
+        })
+        .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -782,11 +827,16 @@ fn dataset_output_paths(folder: Option<&str>, stem: &str, outputs: &[DatasetOutp
         if !safe_extension(&output.ext) || super::format(&output.ext).is_none() {
             continue;
         }
+        let start = paths.len();
         paths.extend(output_path(folder, stem, &output.ext));
         if output.artboards {
             for part in &parts {
                 paths.extend(output_path(folder, &format!("{stem}{}{part}", output.joiner), &output.ext));
             }
+        }
+        if let Some(map) = output.map {
+            let maps: Vec<_> = paths[start..].iter().map(|image| image.with_extension(map)).collect();
+            paths.extend(maps);
         }
     }
     paths
@@ -1568,6 +1618,148 @@ mod tests {
         }
     }
 
+    /// A file that was in the destination folder before the batch keeps its contents: Override
+    /// Export, Override Save and the Folder destination number the source file's name as they do
+    /// over data sets, so `a.svg` writes `a-2.svg`.
+    #[test]
+    fn batch_keeps_a_file_already_in_the_destination_folder() {
+        let src = tmp("keep-existing-src");
+        write_svg(&src, "a.svg", "#f00");
+        let export = json!([{"command": "document.export", "params": {"format": "svg"}}]);
+        let save = json!([{"command": "file.saveAs", "params": {"format": "svg"}}]);
+        let unlock = json!([{"command": "object.unlockAll", "params": {}}]);
+        for (tag, destination, commands) in [("export", "none", export), ("save", "none", save), ("folder", "folder", unlock)] {
+            let dest = tmp(&format!("keep-existing-{tag}"));
+            std::fs::write(dest.join("a.svg"), b"keep").unwrap();
+            let mut s = Session::new();
+            let r = s
+                .execute(
+                    "action.batch",
+                    &json!({
+                        "folder": src.to_string_lossy(),
+                        "destination": destination,
+                        "destinationFolder": dest.to_string_lossy(),
+                        "commands": commands
+                    }),
+                )
+                .unwrap();
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a.svg")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), ["a-2.svg", "a.svg"], "{tag}: {r}");
+            let svg = std::fs::read_to_string(dest.join("a-2.svg")).unwrap();
+            assert!(svg.contains("#ff0000"), "{tag}: {svg}");
+        }
+    }
+
+    /// Saves `a.vectorcraft`, with `artboards` artboards and a rectangle, into a new source folder
+    /// named for `tag`.
+    fn native_source(tag: &str, artboards: u32) -> std::path::PathBuf {
+        let src = tmp(tag);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20, "artboards": artboards})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        src
+    }
+
+    /// An EPS save of two artboards with Use Artboards also writes `<name>_<artboard>.eps`, so a
+    /// number whose artboard file is already in the destination folder is skipped too.
+    #[test]
+    fn batch_skips_a_number_whose_eps_artboard_file_already_exists() {
+        let src = native_source("keep-eps-src", 2);
+        let dest = tmp("keep-eps-out");
+        for name in ["a.eps", "a-2_Artboard-1.eps"] {
+            std::fs::write(dest.join(name), b"keep").unwrap();
+        }
+        let mut s = Session::new();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src.to_string_lossy(),
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "file.saveAs", "params": {"format": "eps", "useArtboards": true}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        for name in ["a.eps", "a-2_Artboard-1.eps"] {
+            assert_eq!(std::fs::read(dest.join(name)).unwrap(), b"keep", "{name}: {r}");
+        }
+        assert!(dest.join("a-3.eps").exists(), "{r}");
+    }
+
+    /// A JPEG export with a client-side image map also writes `a.html`, so an `a.html` already in the
+    /// destination folder numbers the source file's name.
+    #[test]
+    fn batch_keeps_an_existing_file_named_like_an_image_map() {
+        let src = tmp("keep-map-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = tmp("keep-map-out");
+        std::fs::write(dest.join("a.html"), b"keep").unwrap();
+        let mut s = Session::new();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src.to_string_lossy(),
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.export", "params": {"format": "jpg", "imageMap": "client"}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{r}");
+        assert!(dest.join("a-2.jpg").exists(), "{r}");
+        assert!(!dest.join("a.jpg").exists(), "{r}");
+    }
+
+    /// An export step that gives `useArtboards: false` writes one file, so an artboard file already
+    /// in the destination folder does not number the source file's name.
+    #[test]
+    fn batch_export_without_artboard_files_ignores_an_existing_artboard_file() {
+        let src = native_source("keep-one-png-src", 2);
+        let dest = tmp("keep-one-png-out");
+        std::fs::write(dest.join("a-Artboard-1.png"), b"keep").unwrap();
+        let mut s = Session::new();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src.to_string_lossy(),
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.export", "params": {"format": "png", "useArtboards": false}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a-Artboard-1.png")).unwrap(), b"keep", "{r}");
+        assert_eq!(file_names(&dest), ["a-Artboard-1.png", "a.png"], "{r}");
+    }
+
+    /// A save step that gives `separateArtboards: false` writes no artboard files, so an artboard
+    /// file already in the destination folder does not number the source file's name.
+    #[test]
+    fn batch_save_without_artboard_files_ignores_an_existing_artboard_file() {
+        let src = native_source("keep-separate-src", 1);
+        let dest = tmp("keep-separate-out");
+        std::fs::write(dest.join("a-Artboard-1.vectorcraft"), b"keep").unwrap();
+        let mut s = Session::new();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src.to_string_lossy(),
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.save", "params": {"separateArtboards": false}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a-Artboard-1.vectorcraft")).unwrap(), b"keep", "{r}");
+        assert_eq!(file_names(&dest), ["a-Artboard-1.vectorcraft", "a.vectorcraft"], "{r}");
+    }
+
     /// Override Export writes an Export Assets step's files into a folder for each data set inside
     /// the destination folder, under the assets' names.
     #[test]
@@ -2335,7 +2527,7 @@ mod tests {
         assert!(!dataset_output_exists(
             Some(&folder),
             "../outside",
-            &[DatasetOutput { ext: "svg".into(), artboards: false, joiner: "-", folder: false }],
+            &[DatasetOutput { ext: "svg".into(), artboards: false, joiner: "-", folder: false, map: None }],
             &vectorcraft_doc::Document::new(100.0, 80.0),
         ));
     }
@@ -2805,8 +2997,6 @@ mod tests {
         let src = tmp("step-number-export-src");
         write_svg(&src, "a.svg", "#f00");
         let dest = tmp("step-number-export-out");
-        // A file where the export's folder goes, so the export cannot write its files.
-        std::fs::write(dest.join("a"), "taken").unwrap();
         let mut s = Session::new();
         let r = s
             .execute(
@@ -2817,7 +3007,8 @@ mod tests {
                     "commands": [
                         {"command": "document.open", "params": {"path": "/no/such/file.svg"}},
                         {"command": "object.unlockAll", "params": {}},
-                        {"command": "document.exportForScreens", "params": {"formats": [{"format": "svg"}]}}
+                        // Nothing is selected, so the export of the selection fails.
+                        {"command": "document.exportForScreens", "params": {"selection": "one", "formats": [{"format": "svg"}]}}
                     ]
                 }),
             )
