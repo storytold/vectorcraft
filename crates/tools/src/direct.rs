@@ -1222,7 +1222,7 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
     }
     let h = hit_test(cx.doc, p, cx.selection_hit_options()).filter(|h| matches!(h.kind, HitKind::Stroke | HitKind::Outline))?;
     let id = compound_part_hit(cx.doc, h.leaf, p, tol).unwrap_or(h.leaf);
-    if !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
+    if !cx.doc.is_editable(id) || !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
         return None;
     }
     let (id, si, seg, t) = crate::draw2::segment_in(cx, [id], stored_path_point(cx, id, p), tol)?;

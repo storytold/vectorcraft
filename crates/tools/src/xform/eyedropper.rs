@@ -4014,7 +4014,7 @@ mod tests {
     }
 
     /// Align to Path turns a blend's keys and steps to its spine, past the keys' bounds: a click
-    /// there hits the blend and samples what it draws.
+    /// there hits the turned key inside the blend and samples what the blend draws.
     #[test]
     fn shift_click_samples_blend_art_turned_past_its_bounds() {
         use craft_geom::Rect;

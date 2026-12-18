@@ -1400,8 +1400,9 @@ struct PlacedBlend {
 }
 
 thread_local! {
-    /// The blends [`placed_blend`] keeps, the latest first, with their placed keys and transforms.
-    static PLACED: RefCell<Vec<(Node, Rc<PlacedBlend>)>> = const { RefCell::new(Vec::new()) };
+    /// The blends [`placed_blend`] keeps, the latest first: each as stored, with its placed keys
+    /// and transforms and the size the entry counts against [`LIVE_KEPT_SIZE`].
+    static PLACED: RefCell<Vec<(Node, Rc<PlacedBlend>, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Blend `n` with its keys where it draws them, for testing clicks on the keys: a stored spine,
@@ -1409,13 +1410,15 @@ thread_local! {
 /// ([`crate::blend::blend_key_transforms`], as [`crate::blend::blend_expand`] places them). The
 /// keys keep their ids, so Direct and Group Selection still pick them. `None` when no key moves,
 /// and for objects other than blends. Test the blend's own art ([`hit_leaf`]) on `n`, not on this
-/// copy. The last [`PLACED_KEPT`] blends placed are kept until they change, unless one is larger
-/// than [`LIVE_KEPT_SIZE`].
+/// copy. The placement is kept as [`placed_blend`] says.
 fn placed_keys(n: &Node) -> Option<Rc<Node>> {
     placed_blend(n)?.node.clone()
 }
 
-/// The placed copy and transforms in key order. The copy is absent when all transforms are identity.
+/// Blend `n` with its keys placed and the transform of each key ([`PlacedBlend`]): `None` for
+/// objects other than blends and for a blend with neither a spine nor Align to Path, whose keys
+/// stay where they are stored. The last [`PLACED_KEPT`] blends placed are kept until they change,
+/// as long as they and their placed copies add up to [`LIVE_KEPT_SIZE`] at most ([`art_size`]).
 fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
     let NodeKind::Blend { children, spec } = &n.kind else { return None };
     // A stored spine or Align to Path can move the keys.
@@ -1423,7 +1426,7 @@ fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
         return None;
     }
     let kept = PLACED.with_borrow_mut(|kept| {
-        let i = kept.iter().position(|(stored, _)| stored == n)?;
+        let i = kept.iter().position(|(stored, ..)| stored == n)?;
         let e = kept.remove(i);
         let placed = e.1.clone();
         kept.insert(0, e);
@@ -1445,10 +1448,15 @@ fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
         Rc::new(placed)
     });
     let placed = Rc::new(PlacedBlend { node: placed, transforms });
-    if art_size(std::slice::from_ref(n)) <= LIVE_KEPT_SIZE {
+    // The blend as stored and its placed copy, keys and spine.
+    let spine = spec.spine.as_ref().map_or(0, |s| s.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
+    let size = art_size(std::slice::from_ref(n)).saturating_add(spine).saturating_mul(2);
+    if size <= LIVE_KEPT_SIZE {
         PLACED.with_borrow_mut(|kept| {
-            kept.truncate(PLACED_KEPT - 1);
-            kept.insert(0, (n.clone(), placed.clone()));
+            while kept.len() >= PLACED_KEPT || kept.iter().map(|e| e.2).sum::<usize>().saturating_add(size) > LIVE_KEPT_SIZE {
+                kept.pop();
+            }
+            kept.insert(0, (n.clone(), placed.clone(), size));
         });
     }
     Some(placed)
