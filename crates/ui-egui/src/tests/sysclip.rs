@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
-use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, EPS, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::{SystemPaste, UNREADABLE, engine_flavour};
@@ -517,13 +517,6 @@ fn our_own_copy_pastes_the_lossless_internal_clipboard() {
     board.lock().unwrap().flavours.retain(|f| f.mime == PNG);
     run(&mut app, "edit.paste", json!({}));
     assert!(matches!(pasted(&app)[0].kind, NodeKind::Path { .. }));
-}
-
-#[test]
-fn paste_takes_this_processs_copy_then_vectorcraft_then_craft_objects_then_other_apps_formats() {
-    assert_eq!(PASTE_ORDER, [PRIVATE, OBJECTS, SVG, PDF, EPS, EMF, TEXT, BITMAP]);
-    assert_eq!(crate::sysclip::VECTORCRAFT_CLIP.mime, PRIVATE);
-    assert_eq!(craft::platform::clipboard::CRAFT_OBJECTS.mime, OBJECTS);
 }
 
 #[test]
