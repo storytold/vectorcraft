@@ -777,7 +777,8 @@ impl Cache {
 /// allocator-exact resident-size measurement.
 fn retained_cost(read: &ReadDocument) -> usize {
     let node_cost = std::mem::size_of::<Node>().saturating_add(256);
-    let mut nodes = read.art.count_with_masks().saturating_add(read.doc.node_count());
+    let document_nodes = read.doc.layers.iter().fold(0usize, |n, layer| n.saturating_add(layer.count_with_masks()));
+    let mut nodes = read.art.count_with_masks().saturating_add(document_nodes);
     for symbol in &read.doc.symbols {
         nodes = nodes.saturating_add(symbol.art.count_with_masks());
     }
@@ -1289,6 +1290,27 @@ mod tests {
         assert_eq!(aggregate_limited.entries.len(), 1, "aggregate estimated cost stays bounded");
         assert!(aggregate_limited.entries.contains_key(&("newest".into(), false)), "LRU entry is evicted first");
         assert_eq!(oldest.key, "oldest", "aggregate-cost eviction preserves active readers");
+    }
+
+    #[test]
+    fn retained_cost_includes_opacity_masks_in_the_child_document() {
+        let doc = Document::new(1.0, 1.0);
+        let unmasked = ReadDocument {
+            key: "mask-cost".into(),
+            preview: false,
+            bytes: Arc::new(vec![1]),
+            frame: Rect::new(0.0, 0.0, 1.0, 1.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(doc.clone()),
+        };
+        let mut masked_doc = doc;
+        let mut masked = Node::group(NodeId(1), vec![]);
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::group(NodeId(2), vec![]), true)));
+        let layer = masked_doc.layers[0].id;
+        masked_doc.insert(Some(layer), 0, masked).unwrap();
+        let masked = ReadDocument { doc: Arc::new(masked_doc), ..unmasked.clone() };
+
+        assert!(retained_cost(&masked) > retained_cost(&unmasked), "child mask art contributes to the estimate");
     }
 
     fn placed(key: &str) -> PlacedDocument {
