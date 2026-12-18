@@ -35,10 +35,6 @@ fn rect(app: &mut VectorcraftApp, x: f64, y: f64, width: f64, height: f64) -> u6
     id_of(app.run("shape.rectangle", json!({"x": x, "y": y, "width": width, "height": height})).unwrap())
 }
 
-fn circle(app: &mut VectorcraftApp, cx: f64, cy: f64, r: f64) -> u64 {
-    id_of(app.run("shape.ellipse", json!({"x": cx - r, "y": cy - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap())
-}
-
 fn select(app: &mut VectorcraftApp, ids: &[u64]) {
     app.run("select.set", json!({ "ids": ids })).unwrap();
 }
@@ -95,6 +91,43 @@ fn answer(app: &mut VectorcraftApp, ok: bool) {
 
 fn closed(app: &VectorcraftApp) -> bool {
     app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.open_dialogs().is_empty()))
+}
+
+#[test]
+fn centerline_preference_gates_menu_and_dialog_cancel_restores_artwork() {
+    let mut app = new_app(400, 300);
+    let source = rect(&mut app, 40.0, 40.0, 100.0, 30.0);
+    app.run("paint.setFill", json!({"color": "#204080"})).unwrap();
+    app.run("object.expandShape", json!({})).unwrap();
+    let listed = |app: &VectorcraftApp| menus::menu_entries(app).iter().any(|e| e.command.as_deref() == Some(crate::addons::pathtools::CENTERLINE));
+    assert!(!listed(&app), "Centerline is hidden until enabled in preferences");
+    let result = app.run(crate::addons::pathtools::CENTERLINE, json!({})).unwrap();
+    assert!(result["count"].as_u64().is_some_and(|n| n > 0), "automation works while its menu entry is hidden");
+    app.run("edit.undo", json!({})).unwrap();
+    select(&mut app, &[source]);
+    app.run("prefs.set", json!({"key": "showCenterlineCommand", "value": true})).unwrap();
+    assert!(listed(&app), "changing the preference updates the actual menu entries");
+    let before = serde_json::to_value(&app.session.doc().unwrap().doc.layers).unwrap();
+    let history = steps(&app);
+    open_item(&mut app, "Path Precision Tools", "Centerline…");
+    set_field(&app, "preview", json!(true)).unwrap();
+    let ctx = ctx(&app);
+    crate::dialogs::host::pump(&mut app, &ctx);
+    crate::tests_synthetic::key_frame(&mut app, &ctx, vec![]);
+    assert_ne!(serde_json::to_value(&app.session.doc().unwrap().doc.layers).unwrap(), before, "Preview changes the actual artwork");
+    answer(&mut app, false);
+    assert_eq!(serde_json::to_value(&app.session.doc().unwrap().doc.layers).unwrap(), before, "Cancel restores previewed artwork");
+    assert_eq!(steps(&app), history, "Cancel adds no history step");
+    open_item(&mut app, "Path Precision Tools", "Centerline…");
+    set_field(&app, "keepOriginal", json!(true)).unwrap();
+    answer(&mut app, true);
+    assert!(closed(&app), "OK closes the dialog");
+    assert_eq!(steps(&app), history + 1, "acceptance is one undo step");
+    assert!(app.session.doc().unwrap().doc.node(NodeId(source)).is_some(), "Keep Original retains the filled source");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(serde_json::to_value(&app.session.doc().unwrap().doc.layers).unwrap(), before, "Undo restores the source artwork");
+    app.run("prefs.set", json!({"key": "showCenterlineCommand", "value": false})).unwrap();
+    assert!(!listed(&app), "turning the preference off hides the command again");
 }
 
 /// Whether every value `want` names is held by `fields` (numbers compare as numbers).
@@ -222,35 +255,6 @@ fn each_addon_dialog_opens_on_its_items_values_and_runs_its_command() {
                 let (a, b) = (left(app, ids[0]), left(app, ids[1]));
                 assert!(a < 100.0, "the first object moved onto the artboard: {a}");
                 assert!(b > a, "the second object lies right of the first: {a}, {b}");
-            },
-        },
-        Row {
-            name: "common tangents",
-            menu: "Path Precision Tools",
-            label: "Common Tangents…",
-            command: crate::addons::pathtools::COMMON_TANGENTS,
-            setup: |app| {
-                let (a, b) = (circle(app, 60.0, 150.0, 20.0), circle(app, 220.0, 150.0, 40.0));
-                select(app, &[a, b]);
-            },
-            opens: || json!({"tangents": "all", "centerline": false}),
-            set: || json!({}),
-            check: |app, start| {
-                assert_eq!(nodes(app), start.node_count() + 4, "four tangent lines");
-                // Each kind the list offers is one the command takes.
-                for (_, kind) in crate::addons::pathtools::TANGENT_KINDS {
-                    let params = json!({"tangents": kind});
-                    assert!(vectorcraft_engine::check_params(crate::addons::pathtools::COMMON_TANGENTS, &params).is_ok(), "{kind}");
-                }
-                // A circle inside another: nothing changes, and a message says why.
-                let ids = children(start);
-                let inner = circle(app, 220.0, 150.0, 10.0);
-                select(app, &[ids[1], inner]);
-                let (n, count) = (steps(app), nodes(app));
-                open_item(app, "Path Precision Tools", "Common Tangents…");
-                answer(app, true);
-                assert_eq!((steps(app), nodes(app)), (n, count));
-                assert!(app.ui.status.contains("inside the other"), "{}", app.ui.status);
             },
         },
         Row {

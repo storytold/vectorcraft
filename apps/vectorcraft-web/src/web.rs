@@ -22,8 +22,10 @@ use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
 use wasm_bindgen::JsCast as _;
 
+use crate::file_drops::{DragPosition, DropBatch, FileDrops};
 use crate::locks::WebLocks;
 use crate::pencil::SharedPointers;
+use crate::read_budget::{ReadBudget, UnreadFiles};
 
 pub(crate) type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
@@ -39,13 +41,15 @@ struct OpenInboxes {
 
 /// Where the pointer was over the canvas during the last file drag (CSS px from its top-left) and
 /// whether Shift was held: where dropped files land.
-type DragPos = Rc<Cell<Option<(f32, f32, bool)>>>;
+type DragPos = Rc<Cell<Option<DragPosition>>>;
 
 /// A picture or file pasted into the page, read and waiting for the next frame with the modifiers
 /// held at the paste, and the context to wake for it (the current runner's).
 #[derive(Default)]
 struct Pasted {
     flavour: Option<(Flavour, egui::Modifiers)>,
+    /// Rejections from completed paste batches waiting for a visible frame ([`crate::read_budget`]).
+    unread: UnreadFiles,
     ctx: Option<egui::Context>,
 }
 
@@ -64,6 +68,8 @@ struct Host {
     place_inbox: PlaceInbox,
     drag: DragPos,
     pasted: Rc<RefCell<Pasted>>,
+    /// The bytes that reads of dropped and pasted files hold while they run.
+    reads: ReadBudget,
     /// Pen and finger input read from the page's Pointer Events (`crate::pencil`).
     pointers: SharedPointers,
     /// The running app's context, for the page's key listener (`crate::keys`), which is installed
@@ -74,6 +80,8 @@ struct Host {
     locks: Option<WebLocks>,
     /// Graphics restarts so far.
     restarts: u32,
+    /// The page hosting the app, when it is hosted (`crate::host`).
+    bridge: Option<crate::host::Bridge>,
 }
 
 pub fn start() {
@@ -89,18 +97,23 @@ pub fn start() {
         // Fallback fonts the first frame needs (Noto Sans Arabic), fetched while the loading text
         // shows; the rest load in the background once the app runs.
         crate::fonts::load_startup_fonts().await;
+        let inbox = OpenInboxes::default();
+        // Files from the hosting page open as the page script's do (`crate::host`).
+        let bridge = crate::host::Bridge::connect(&canvas, inbox.page.clone());
         let host = Host {
             runner: eframe::WebRunner::new(),
-            inbox: OpenInboxes::default(),
+            inbox,
             place_inbox: Arc::default(),
             drag: DragPos::default(),
             pasted: Rc::default(),
+            reads: ReadBudget::default(),
             pointers: SharedPointers::default(),
             ctx: crate::keys::ContextSlot::default(),
             locks,
             restarts: 0,
+            bridge,
         };
-        track_paste(&host.pasted);
+        track_paste(&host.pasted, &host.reads);
         crate::keys::keep_app_keys(host.ctx.clone());
         run(host, canvas, None).await;
     });
@@ -117,11 +130,15 @@ struct Moving {
 /// a new one.
 async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Moving>) {
     track_drag(&canvas, &host.drag);
+    if let (Some(bridge), Some(_)) = (&host.bridge, &moving) {
+        bridge.move_to(&canvas);
+    }
     let kept = moving.as_ref().map(|m| m.kept);
     // The app until the new runner takes it (still here if starting fails before).
     let slot = Rc::new(RefCell::new(moving.map(|m| m.app)));
     let (runner, taken, page) = (host.runner.clone(), slot.clone(), canvas.clone());
     let (pointers, pen_canvas) = (host.pointers.clone(), canvas.clone());
+    let bridge = host.bridge.clone();
     let result = runner
         .start(
             canvas,
@@ -138,16 +155,28 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 }
                 host.pasted.borrow_mut().ctx = Some(ctx.clone());
                 *host.ctx.borrow_mut() = Some(ctx.clone());
+                if let Some(bridge) = &host.bridge {
+                    bridge.set_context(ctx.clone());
+                }
                 // PLAN: assumed `SharedPointers::pen(&self) -> PenSource` (shell-w13's `pencil.rs`), in place of `stylus()`.
                 let pen = host.pointers.borrow().pen();
-                let spec = InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows)).pen(pen);
+                let mut services = services(host.inbox.clone(), host.place_inbox.clone(), host.locks.clone(), ctx.clone());
+                services.host_bridge = host.bridge.is_some();
+                let spec =
+                    vectorcraft_ui_egui::stylus::share_pen(InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows)), &mut services, Some(pen));
                 // The interface faces the page serves are fetched by the stack as text needs them.
-                let fonts = vectorcraft_ui_egui::ui_fonts().fetcher(Arc::new(crate::fonts::BrowserFetcher));
+                let language = taken.borrow().as_ref().map_or_else(i18n::system_lang, VectorcraftApp::ui_language);
+                let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, language, Some(Arc::new(crate::fonts::BrowserFetcher)));
+                vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 egui_extras::install_image_loaders(ctx);
                 let files = {
                     let ctx = ctx.clone();
-                    BrowserFiles::new(move || ctx.request_repaint())
+                    let files = BrowserFiles::new(move || ctx.request_repaint());
+                    // A hosted app's saves go to the page (`crate::host`), after the page script's
+                    // captured downloads ([`page_save`]). Only then: installing page saves is what
+                    // makes the service say it saves to a page.
+                    if host.bridge.is_some() { files.page_saves(page_save) } else { files }
                 };
                 // The web saves no preferences: the host keeps its default in-memory sections.
                 craft::host::Host::builder(AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") })
@@ -156,7 +185,6 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     .jobs(Arc::new(InlineJobs))
                     .files(Arc::new(files))
                     .install(ctx);
-                let services = services(host.inbox.clone(), host.place_inbox.clone(), host.locks.clone());
                 let mut app = match taken.borrow_mut().take() {
                     Some(mut app) => {
                         // The old services asked the old context for frames.
@@ -176,12 +204,16 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     }
                 };
                 app.adopt_context(ctx);
-                Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss }))
+                Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss, dropped: FileDrops::default() }))
             }),
         )
         .await;
     match (result, kept) {
         (Ok(()), _) => {
+            // Once, when the app first runs: a graphics restart keeps the document the host sent.
+            if let (Some(bridge), None) = (&bridge, kept) {
+                bridge.post_ready();
+            }
             if let Err(e) = crate::pencil::install(&runner, &pen_canvas, &pointers) {
                 log::error!("vectorcraft-web: no pen input: {}", js_err(e));
             }
@@ -189,10 +221,16 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 el.remove();
             }
         }
-        (Err(e), None) => notice(&[&format!("VectorCraft failed to start: {}", js_err(e)), "A browser with WebGPU or WebGL2 is required."]),
+        (Err(e), None) => {
+            let error = format!("VectorCraft failed to start: {}", js_err(e));
+            if let Some(bridge) = &bridge {
+                bridge.post_failed(&error);
+            }
+            notice(&[&error, "A browser with WebGPU or WebGL2 is required."]);
+        }
         (Err(e), Some(kept)) => {
             log::error!("vectorcraft-web: couldn't restart the graphics: {}", js_err(e));
-            give_up(slot.borrow_mut().take(), kept);
+            give_up(slot.borrow_mut().take(), kept, bridge.as_ref());
         }
     }
 }
@@ -255,10 +293,11 @@ fn track_drag(canvas: &web_sys::HtmlCanvasElement, pos: &DragPos) {
 
 /// Take pictures and files pasted into the page (egui reads a paste's text only): a paste without
 /// text hands the first of its files that is art (a bitmap, SVG, PDF, a metafile) to the next
-/// frame. Text, SVG markup among it, is left to egui.
-fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
+/// frame. Text, SVG markup among it, is left to egui. A file is read only when its size fits under
+/// `reads`; rejected files are named together on the status line when the batch finishes.
+fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
     let Some(window) = web_sys::window() else { return };
-    let pasted = pasted.clone();
+    let (pasted, reads) = (pasted.clone(), reads.clone());
     let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
         let Some(data) = e.clipboard_data() else { return };
         let Some(files) = data.files().filter(|f| f.length() > 0) else { return };
@@ -270,9 +309,17 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
         e.prevent_default();
         let held = pasted.borrow().ctx.as_ref().map(|c| c.input(|i| i.modifiers)).unwrap_or_default();
         let files: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
-        let pasted = pasted.clone();
+        let (pasted, reads) = (pasted.clone(), reads.clone());
         wasm_bindgen_futures::spawn_local(async move {
+            let mut unread = UnreadFiles::default();
             for file in files {
+                let reserved = match reads.reserve(file.size()) {
+                    Ok(reserved) => reserved,
+                    Err(why) => {
+                        unread.push(&file.name(), why);
+                        continue;
+                    }
+                };
                 let bytes = match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
                     Ok(buf) => js_sys::Uint8Array::new(&buf).to_vec(),
                     Err(e) => {
@@ -280,14 +327,17 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
                         continue;
                     }
                 };
+                drop(reserved);
                 if let Some(mime) = file_flavour(&file.name(), bytes.get(..FILE_HEAD).unwrap_or(&bytes), &PASTE_ORDER) {
                     let mut p = pasted.borrow_mut();
                     p.flavour = Some((Flavour { mime, data: bytes }, held));
-                    if let Some(ctx) = &p.ctx {
-                        ctx.request_repaint();
-                    }
-                    return;
+                    break;
                 }
+            }
+            let mut p = pasted.borrow_mut();
+            p.unread.append(unread);
+            if let Some(ctx) = &p.ctx {
+                ctx.request_repaint();
             }
         });
     });
@@ -324,9 +374,18 @@ fn fresh_canvas(old: &web_sys::HtmlCanvasElement) -> Result<web_sys::HtmlCanvasE
 /// The graphics are lost for good: the dead canvas goes (it would show a stale picture), the app
 /// (if still here) lets go of its recovery copies so the reloaded page offers them at once, and
 /// the page says what to do.
-fn give_up(app: Option<VectorcraftApp>, kept: bool) {
+fn give_up(app: Option<VectorcraftApp>, kept: bool, bridge: Option<&crate::host::Bridge>) {
+    // Recovery is let go first, so a host that reloads on hearing `failed` finds the copies free.
     if let Some(mut app) = app {
         recovery::leave(&mut app.session);
+    }
+    if let Some(bridge) = bridge {
+        // The host hears what the page says: whether a reload gets the unsaved changes back.
+        bridge.post_failed(if kept {
+            "The graphics were lost and couldn't be restarted. Any unsaved changes are kept in this browser: reloading the page gets them back."
+        } else {
+            "The graphics were lost and couldn't be restarted. Changes not saved yet may be lost."
+        });
     }
     if let Some(canvas) = element(CANVAS_ID) {
         canvas.remove();
@@ -358,10 +417,15 @@ fn notice(lines: &[&str]) {
     };
     el.set_text_content(None);
     for line in lines {
-        if let Ok(p) = document.create_element("p") {
-            p.set_text_content(Some(i18n::message(i18n::system_lang(), line).as_str()));
-            // Best effort: the log has the message too.
-            el.append_child(&p).ok();
+        let text = i18n::message(i18n::system_lang(), line);
+        match document.create_element("p") {
+            Ok(p) => {
+                p.set_text_content(Some(text.as_str()));
+                if let Err(e) = el.append_child(&p) {
+                    log::error!("couldn't show a message line ({text}): {e:?}");
+                }
+            }
+            Err(e) => log::error!("couldn't create a paragraph for a message line ({text}): {e:?}"),
         }
     }
 }
@@ -376,6 +440,7 @@ struct WebShell {
     host: Host,
     canvas: web_sys::HtmlCanvasElement,
     loss: GraphicsLoss,
+    dropped: FileDrops,
 }
 
 impl WebShell {
@@ -394,7 +459,7 @@ impl WebShell {
                 log::error!("vectorcraft-web: giving up on the graphics: {e}");
                 let runner = host.runner;
                 wasm_bindgen_futures::spawn_local(async move { runner.destroy() });
-                give_up(Some(app), kept);
+                give_up(Some(app), kept, host.bridge.as_ref());
             }
         }
     }
@@ -408,11 +473,16 @@ impl eframe::App for WebShell {
         let Some(app) = &mut self.app else { return };
         app.tick(ctx);
         embed::logic(ctx, || app.close_decision());
+        // A hidden tab runs no UI pass, but its control requests and the host's files still
+        // change the documents here.
+        if let Some(bridge) = &self.host.bridge {
+            bridge.report_dirty(app);
+        }
     }
 
-    /// Forward host-gathered pointer events into this frame's raw input, then let the app apply its
-    /// shared input hook before egui runs.
+    /// Gather browser drops and forward host pointer events before egui runs.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.dropped.capture(raw);
         raw.events.extend(self.host.pointers.borrow_mut().take());
         if let Some(app) = &mut self.app {
             app.raw_input(ctx, raw);
@@ -425,23 +495,33 @@ impl eframe::App for WebShell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(app) = &mut self.app {
-            // DOM paste and drop are host input: read them in the UI phase, once per pass, not in
-            // `logic` where a hidden tab replays the last shown frame's input.
-            let pasted = self.host.pasted.borrow_mut().flavour.take();
+            // Deliver host input in a visible UI pass. Hidden tabs only run `logic`.
+            let (pasted, mut unread) = {
+                let mut p = self.host.pasted.borrow_mut();
+                (p.flavour.take(), std::mem::take(&mut p.unread))
+            };
             if let Some((f, held)) = pasted {
                 app.paste_from_host(&ctx, f, held);
             }
-            let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-            if !dropped.is_empty() {
-                let at = self.host.drag.take();
-                let z = ctx.zoom_factor();
-                let (pos, shift) = (at.map(|(x, y, _)| egui::pos2(x / z, y / z)), at.is_some_and(|a| a.2));
-                for f in dropped {
+            if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
+                for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
+                    // The size the browser reports is checked before any byte is read; the files of a drop and the
+                    // reads still running share one cap.
+                    let size = f.web_file().map_or(f64::NAN, |file| file.size());
+                    let reserved = match self.host.reads.reserve(size) {
+                        Ok(reserved) => reserved,
+                        Err(why) => {
+                            unread.push(&name, why);
+                            continue;
+                        }
+                    };
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
                     let (inbox, place_inbox, repaint) = (self.host.inbox.dropped.clone(), self.host.place_inbox.clone(), ctx.clone());
                     wasm_bindgen_futures::spawn_local(async move {
-                        match f.bytes_async().await {
+                        let read = f.bytes_async().await;
+                        drop(reserved);
+                        match read {
                             Ok(bytes) => {
                                 match target {
                                     DropTarget::Place(d) => {
@@ -456,15 +536,25 @@ impl eframe::App for WebShell {
                     });
                 }
             }
+            if let Some(text) = unread.take_text() {
+                app.status(text);
+            }
             app.ui(ui);
+            // The hosting page hears when unsaved changes appear or go away.
+            if let Some(bridge) = &self.host.bridge {
+                bridge.report_dirty(app);
+            }
         }
     }
 }
 
-fn services(inbox: OpenInboxes, place_inbox: PlaceInbox, locks: Option<WebLocks>) -> Services {
+fn services(inbox: OpenInboxes, place_inbox: PlaceInbox, locks: Option<WebLocks>, ctx: egui::Context) -> Services {
     Services {
-        // A download that couldn't be started fails the save or export it is for (#1693).
-        download: Some(Box::new(|name: &str, bytes: &[u8]| download(name, bytes).inspect_err(|e| log::error!("download of {name} failed: {e}")))),
+        // Plug-ins are checked and filters run in workers of their own, off the page.
+        plugin_workers: vectorcraft_ui_egui::plugin_runs::workers(Box::new(crate::plugin_workers::PageWorkers { ctx })),
+        // A download that couldn't be started, or a save the hosting page couldn't be sent, fails
+        // the save or export it is for (#1693).
+        download: Some(Box::new(|name: &str, bytes: &[u8]| download(name, bytes).inspect_err(|e| log::error!("couldn't save {name}: {e}")))),
         inbox: Some(inbox.dropped),
         page_inbox: Some(inbox.page),
         // Files dropped on the canvas to place.
@@ -527,10 +617,24 @@ impl RecoveryStore for BrowserStore {
     }
 }
 
-/// Trigger a browser download of `bytes` named after the last component of `path`.
-fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
+/// A file the app would download, kept in the page instead: by the page's script when it captures
+/// downloads (`crate::api`), else by the page hosting the app (`crate::host`); `None` when neither
+/// takes it. Both the shell's downloads ([`download`]) and the file service's saves
+/// ([`BrowserFiles::page_saves`], installed when hosted) come here, so the page's script takes
+/// either first.
+fn page_save(path: &str, bytes: &[u8], save_as: bool) -> Option<Result<(), String>> {
     if crate::api::capture(path, bytes) {
-        return Ok(());
+        return Some(Ok(()));
+    }
+    craft_web_host::files::page_save(path, bytes, save_as)
+}
+
+/// Save `bytes` as the file named by the last component of `path`: kept by the page first
+/// ([`page_save`]: the page script's captured downloads, else the page hosting the app), and
+/// downloaded by the browser only when no page takes it.
+fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if let Some(saved) = page_save(path, bytes, false) {
+        return saved;
     }
     let js = |e: wasm_bindgen::JsValue| format!("{e:?}");
     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "vectorcraft".into());

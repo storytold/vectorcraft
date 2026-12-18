@@ -10,7 +10,8 @@ publish = false
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
+craft-testkit = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts"] }

@@ -5,13 +5,15 @@
 //! Fields: `tones` (the effect's, always [`MAX_TONES`] while the dialog is open, the ones after
 //! the first off), `skipSpot`, and `__tone`, the tone whose curve shows.
 
+use craft::behavior::ColumnWidth;
 use craft::theme::Rgba;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Props as _, RowAlign, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Picture;
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::empty_cell;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
 use craft::ui::pickers::Select;
@@ -32,6 +34,9 @@ const INVERSE: &str = "0,100 100,0";
 
 /// The dialog-only field that holds the tone whose curve shows.
 const TONE: &str = "__tone";
+
+/// A tone row's columns: its switch, color chip, swatch and hex value, each as wide as its widest cell.
+const TONE_COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content; 4];
 
 /// A tone's colour (black when it has none that reads).
 fn tone_color(tone: &Value) -> Color {
@@ -78,7 +83,7 @@ pub(super) fn params(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     ]
 }
 
-/// A row per tone; an edit writes the tones back.
+/// A row of cells per tone, so each control stands under the one above it; an edit writes the tones back.
 fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color)]) -> Response {
     let mut tones = tones(fields);
     let labels = tone_labels();
@@ -86,7 +91,7 @@ fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color)
     let mut entries = vec![Entry::new(0usize, tl!("Process Color"))];
     entries.extend(swatches.iter().enumerate().map(|(k, (name, _))| Entry::new(k + 1, name.clone())));
     let mut changed = false;
-    let shown = Stack::new().fill_width().show(ui, |ui, _| {
+    let shown = Grid::new(&TONE_COLUMNS).show(ui, |ui, _| {
         for (i, tone) in tones.iter_mut().enumerate().take(MAX_TONES) {
             changed |= tone_row(ui, (i, labels.get(i).copied().unwrap_or_default()), tone, swatches, &entries);
         }
@@ -97,8 +102,8 @@ fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color)
     shown.output
 }
 
-/// Tone `i`'s (named `name`) switch, colour chip, swatch (or Process Color) and, as a process colour,
-/// its hex value. Returns whether it edited `tone`.
+/// Tone `i`'s (named `name`) cells of [`TONE_COLUMNS`]: its switch, color chip, swatch (or Process Color) and, as a
+/// process color, its hex value. Returns whether it edited `tone`.
 fn tone_row(ui: &mut Ui, (i, name): (usize, &'static str), tone: &mut Value, swatches: &[(String, Color)], entries: &[Entry<usize>]) -> bool {
     let color = tone_color(tone);
     let active = tone.get("active").and_then(Value::as_bool).unwrap_or(true);
@@ -107,22 +112,22 @@ fn tone_row(ui: &mut Ui, (i, name): (usize, &'static str), tone: &mut Value, swa
     let chip = c32(&color);
     let hex = Rgba::from_hex(&format!("#{}", color.to_hex().trim_start_matches('#'))).unwrap_or(Rgba::BLACK);
     let (mut set_active, mut set_pick, mut set_hex) = (None, None, None);
-    Row::new().align(RowAlign::Center).show(ui, |ui, _| {
-        if let Some(on) = Checkbox::new(Bind::given(active)).label(name).id_salt(("tone-on", i)).show(ui).value() {
-            set_active = Some(*on);
-        }
-        Picture::painter("", ThumbAspect::SQUARE, move |cx, rect| cx.data_shapes([egui::Shape::rect_filled(rect, 0.0, chip)])).show(ui);
-        if let Some(k) = Select::new(name, Bind::given(picked), entries).id_salt(("tone-swatch", i)).show(ui).events.committed() {
-            set_pick = Some(*k);
-        }
-        if picked == 0 {
-            Field::new(name).side(HexField::hash_label()).id_salt(("tone-hex", i)).show(ui, |ui, _| {
-                if let Some(c) = HexField::hex(name, Bind::given(hex)).id_salt(("tone-hex-digits", i)).show(ui).value() {
-                    set_hex = Some(c.to_hex());
-                }
-            });
-        }
-    });
+    if let Some(on) = Checkbox::new(Bind::given(active)).label(name).id_salt(("tone-on", i)).show(ui).value() {
+        set_active = Some(*on);
+    }
+    Picture::painter("", ThumbAspect::SQUARE, move |cx, rect| cx.data_shapes([egui::Shape::rect_filled(rect, 0.0, chip)])).show(ui);
+    if let Some(k) = Select::new(name, Bind::given(picked), entries).id_salt(("tone-swatch", i)).show(ui).events.committed() {
+        set_pick = Some(*k);
+    }
+    if picked == 0 {
+        Field::new(name).side(HexField::hash_label()).id_salt(("tone-hex", i)).show(ui, |ui, _| {
+            if let Some(c) = HexField::hex(name, Bind::given(hex)).id_salt(("tone-hex-digits", i)).show(ui).value() {
+                set_hex = Some(c.to_hex());
+            }
+        });
+    } else {
+        empty_cell(ui);
+    }
     let changed = set_active.is_some() || set_pick.is_some() || set_hex.is_some();
     let Some(t) = tone.as_object_mut() else { return false };
     if let Some(on) = set_active {
@@ -261,6 +266,31 @@ mod tests {
             }
             assert_eq!(panel.app().session.active().unwrap().doc, original);
         }
+    }
+
+    /// The tone rows' menus start at one x and their hex fields at another, whatever the widths of the tones' names. A
+    /// tone with a swatch has no hex field and leaves the others where they are.
+    #[test]
+    fn tone_controls_stand_in_columns() {
+        let (mut panel, _) = panel(json!("#123456"));
+        open(&mut panel);
+        panel.frame();
+        let aligned = |panel: &Panel, role: Role, names: &[&str]| {
+            let lefts: Vec<(&str, f32)> = names.iter().map(|name| (*name, panel.rect_role(name, role).left())).collect();
+            let (first, x) = lefts[0];
+            for (name, left) in &lefts {
+                assert!((left - x).abs() < 0.5, "{name}'s {role:?} starts at x {left}, {first}'s at x {x}");
+            }
+        };
+        let names = tone_labels();
+        aligned(&panel, Role::COMBO_BOX, &names);
+        aligned(&panel, Role::TEXT_INPUT, &names);
+        panel.click_role("Tone 2", Role::COMBO_BOX);
+        panel.click_role("Ink", Role::LIST_BOX_OPTION);
+        panel.frame();
+        assert_eq!(fields(&panel.app())["tones"][1]["swatch"], "Ink");
+        aligned(&panel, Role::COMBO_BOX, &names);
+        aligned(&panel, Role::TEXT_INPUT, &["Tone 1", "Tone 3", "Tone 4"]);
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub(crate) enum Owner {
 /// A pick asked for and not yet answered.
 struct Waiting {
     ticket: PickId,
+    reply: PickReply,
     /// The active drawing's UID and Revert counter when asked, if the request is document-owned.
     doc: Option<(u64, u64)>,
     /// The automation roots in force when asked: the continuation runs under them, not under the
@@ -48,6 +49,14 @@ struct Waiting {
     automated: bool,
     current: Option<PickGuard>,
     then: Then,
+}
+
+#[derive(Clone, Copy)]
+enum PickReply {
+    Open,
+    OpenWithPickerFailures,
+    Save,
+    SaveWithFailures,
 }
 
 /// A replace question on the dialog host, and what proceeding runs.
@@ -76,9 +85,14 @@ impl FileAsks {
         self.automated
     }
 
+    /// A file picker continuation has not consumed its answer yet.
+    pub(crate) fn waiting_for_pick(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// A file dialog or a replace question is waiting to answer.
     pub(crate) fn asking(&self) -> bool {
-        !self.waiting.is_empty() || !self.replacing.is_empty()
+        self.waiting_for_pick() || !self.replacing.is_empty()
     }
 
     /// Whether the newest open replace question goes on confined to automation roots, and whether
@@ -109,9 +123,12 @@ pub(crate) fn as_automated<R>(app: &mut VectorcraftApp, automated: bool, f: impl
     r
 }
 
-/// Whether a dialog for `kind` can open: every kind on the desktop, only the opening ones on the web.
+/// Whether a dialog for `kind` can open: every kind on the desktop, only the opening ones on the web,
+/// and none when the file service ([`VectorcraftApp::files_host`]) has no picker (every pick answers Cancelled).
 pub(crate) fn can(app: &VectorcraftApp, kind: PickKind) -> bool {
-    matches!(kind, PickKind::Open | PickKind::OpenMany) || !crate::io::is_web(app)
+    let host = app.files_host();
+    let files = host.files();
+    (files.can_pick() || files.browser_saves()) && (matches!(kind, PickKind::Open | PickKind::OpenMany) || !crate::io::is_web(app))
 }
 
 /// Show `request` and run `then` with the answer. Returns `{pending: "fileDialog"}`, or `Null` when
@@ -122,7 +139,29 @@ pub(crate) fn ask(
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
 ) -> Value {
-    start(app, owner, |files| files.pick(request), None, then)
+    start(app, owner, |files| files.pick(request), PickReply::Open, None, then)
+}
+
+/// Like [`ask`], but delivers an unavailable picker as a localized `Picked::Failed` answer.
+pub(crate) fn ask_with_picker_failures(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
+) -> Value {
+    start(app, owner, |files| files.pick(request), PickReply::OpenWithPickerFailures, None, then)
+}
+
+/// Like [`ask_with_picker_failures`], but a browser picker that reads the chosen file checks its size
+/// against `limit` bytes before reading it, and answers `Picked::Failed` for a larger file.
+pub(crate) fn ask_reading_at_most(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    limit: usize,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
+) -> Value {
+    start(app, owner, |files| files.pick_with_read_limit(request, limit), PickReply::OpenWithPickerFailures, None, then)
 }
 
 /// Like [`ask`], but drops a reply if its requester is gone, before choosing a document or reporting a picker error.
@@ -133,7 +172,7 @@ pub(crate) fn ask_while(
     current: impl FnOnce(&VectorcraftApp) -> bool + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
 ) -> Value {
-    start(app, owner, |files| files.pick(request), Some(Box::new(current)), then)
+    start(app, owner, |files| files.pick(request), PickReply::Open, Some(Box::new(current)), then)
 }
 
 /// Save `bytes` as the file service saves them (`Files::save`: the desktop asks where with `request` and
@@ -146,7 +185,19 @@ pub(crate) fn save(
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
 ) -> Value {
-    start(app, owner, |files| files.save(request, bytes), None, then)
+    start(app, owner, |files| files.save(request, bytes), PickReply::Save, None, then)
+}
+
+/// Like [`save`], but delivers a failed save to `then` as `Picked::Failed`, for a requester that shows
+/// the error where the status bar may be hidden.
+pub(crate) fn save_with_failures(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    bytes: Vec<u8>,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
+) -> Value {
+    start(app, owner, |files| files.save(request, bytes), PickReply::SaveWithFailures, None, then)
 }
 
 /// Asks the file service with `ask` and files `then` for its answer.
@@ -154,6 +205,7 @@ fn start(
     app: &mut VectorcraftApp,
     owner: Owner,
     ask: impl FnOnce(&dyn Files) -> PickId,
+    reply: PickReply,
     current: Option<PickGuard>,
     then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
 ) -> Value {
@@ -164,7 +216,7 @@ fn start(
         Owner::Free => None,
     };
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
-    app.file_asks.waiting.push(Waiting { ticket, doc, scope, automated, current, then: Box::new(then) });
+    app.file_asks.waiting.push(Waiting { ticket, reply, doc, scope, automated, current, then: Box::new(then) });
     json!({ "pending": "fileDialog" })
 }
 
@@ -316,18 +368,25 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         if w.current.is_some_and(|current| !current(app)) {
             continue;
         }
-        match &picked {
+        let picked = match picked {
             Picked::Cancelled => continue,
+            Picked::Failed(error) if matches!(w.reply, PickReply::Save) => {
+                // The file service already had the bytes. It can report a failure without a drawing.
+                report(app, Err(error));
+                continue;
+            }
             Picked::Unavailable(why) => {
                 // The desktop says what gives it a file dialog; the browser has none for this kind of pick.
                 #[cfg(not(target_arch = "wasm32"))]
-                app.status(Env::of_root(&ctx).words::<UnavailableWords>().sentence(why));
-                #[cfg(target_arch = "wasm32")]
-                app.status(why.clone());
-                continue;
+                let why = Env::of_root(&ctx).words::<UnavailableWords>().sentence(&why);
+                if !matches!(w.reply, PickReply::OpenWithPickerFailures) {
+                    app.status(why);
+                    continue;
+                }
+                Picked::Failed(why)
             }
-            _ => {}
-        }
+            picked => picked,
+        };
         if w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
             continue;
         }
@@ -368,16 +427,57 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     {
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
-        let ReplaceFiles { scope, automated, command, params, .. } = r;
-        let result = scope.run(|| as_automated(app, automated, |app| app.run(&command, params)));
+        let ReplaceFiles { scope, automated, then, .. } = r;
+        let result = scope.run(|| as_automated(app, automated, then));
         report(app, result);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn no_dialog_can_open_where_the_file_service_has_no_picker() {
+        const KINDS: [PickKind; 4] = [PickKind::Open, PickKind::OpenMany, PickKind::Save, PickKind::Folder];
+        let can_each = |app: &VectorcraftApp| KINDS.map(|kind| can(app, kind));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        assert!(!app.host.files().can_pick() && !app.host.files().browser_saves(), "the default service has no picker");
+        assert_eq!(can_each(&app), [false; 4], "every pick would answer Cancelled");
+        crate::tests::picks::scripted(&mut app);
+        assert_eq!(can_each(&app), [true; 4], "a desktop picker opens every kind");
+        let mut web = VectorcraftApp::new(Session::new(), Default::default());
+        web.services.download = Some(Box::new(|_, _| Ok(())));
+        crate::tests::picks::scripted_browser(&mut web);
+        assert_eq!(can_each(&web), [true, true, false, false], "a browser picker only opens files");
+    }
+
+    #[test]
+    fn the_web_shells_browser_picker_in_the_window_opens_files() {
+        let mut web = VectorcraftApp::new(Session::new(), Default::default());
+        web.services.download = Some(Box::new(|_, _| Ok(())));
+        crate::tests::picks::scripted_web(&mut web);
+        assert!(!web.host.files().can_pick() && !web.host.files().browser_saves(), "the app's own host keeps the default service");
+        assert_eq!([can(&web, PickKind::Open), can(&web, PickKind::OpenMany)], [true; 2], "the window's browser picker opens files");
+        assert_eq!([can(&web, PickKind::Save), can(&web, PickKind::Folder)], [false; 2], "the web opens no save or folder dialog");
+    }
+
+    #[test]
+    fn the_desktop_picker_opens_every_kind_before_and_after_the_window_installs_it() {
+        const KINDS: [PickKind; 4] = [PickKind::Open, PickKind::OpenMany, PickKind::Save, PickKind::Folder];
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let files: Arc<dyn Files> = Arc::new(craft::host::ScriptedFiles::held());
+        app.host = Arc::new(app.host.with_files(files));
+        let ctx = crate::testing::ui_context();
+        app.ui_ctx = Some(ctx.clone());
+        assert!(Host::try_of_ctx(&ctx).is_none(), "the window has no host yet");
+        assert_eq!(KINDS.map(|kind| can(&app, kind)), [true; 4], "the app's own host answers until the window has one");
+        Host::clone(&app.host).install(&ctx);
+        assert_eq!(KINDS.map(|kind| can(&app, kind)), [true; 4], "the window's host is the app's own on the desktop");
+    }
 
     #[test]
     fn an_svg_picker_returns_to_its_opening_tab_only_if_that_drawing_was_not_reverted() {

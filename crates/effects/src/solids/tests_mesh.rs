@@ -1,7 +1,7 @@
+use craft_geom::BezPath;
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
-use vectorcraft_geom::BezPath;
 
 use super::*;
 
@@ -54,9 +54,9 @@ fn the_meshes_of_one_object_share_one_triangle_budget() {
     let shapes = [Profile { path: profile(&n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&n), opacity: 1.0, scopes: vec![] }];
     let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
     let mut total = 0;
-    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES).is_ok());
+    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_ok());
     let mut total = MAX_MESH_TRIANGLES - first + 1;
-    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES).is_err_and(|e| e.contains("too complex")));
+    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_err_and(|e| e.contains("too complex")));
 }
 
 /// A mesh past the budget stops the export before the solids after it are built.
@@ -69,7 +69,7 @@ fn the_solids_after_a_mesh_past_the_budget_are_not_built() {
     let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
     let mut total = MAX_MESH_TRIANGLES - first + 1;
     SOLIDS_BUILT.with(|b| b.set(0));
-    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES).is_err_and(|e| e.contains("too complex")));
+    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_err_and(|e| e.contains("too complex")));
     assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 1, "the stroke's solid is never built");
 }
 
@@ -205,7 +205,7 @@ fn a_gradient_takes_the_average_of_its_stops() {
         vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop { opacity: 0.5, ..GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0)) }];
     let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
     assert!(close(mesh_color(&paint, 1.0), [0.5, 0.0, 0.5, 0.75]));
-    let pattern = Paint::Pattern { pattern: "x".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let pattern = Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY };
     assert!(close(mesh_color(&pattern, 0.5), [0.5, 0.5, 0.5, 0.5]));
 }
 
@@ -312,7 +312,7 @@ fn one_build_exports_the_meshes_built_apart() {
         for nodes in &sets {
             let shapes = shapes_of(nodes);
             let (mut once, mut apart) = (0, 0);
-            let built = meshes_for(&effect, &shapes, &mut once, MAX_MESH_TRIANGLES).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+            let built = meshes_for(&effect, &shapes, &mut once, MAX_MESH_TRIANGLES, false).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
             let reference = meshes_built_apart(&effect, &shapes, &mut apart, MAX_MESH_TRIANGLES).unwrap();
             assert!(!reference.is_empty());
             assert_eq!(mesh_bits(&built), mesh_bits(&reference), "{id} {params}");
@@ -320,7 +320,7 @@ fn one_build_exports_the_meshes_built_apart() {
             // Past the budget, at the same mesh, with the same count.
             let limit = once - 1;
             let (mut once, mut apart) = (0, 0);
-            let built = meshes_for(&effect, &shapes, &mut once, limit);
+            let built = meshes_for(&effect, &shapes, &mut once, limit, false);
             assert!(built.is_err(), "{id} {params}");
             assert_eq!(built.err(), meshes_built_apart(&effect, &shapes, &mut apart, limit).err(), "{id} {params}");
             assert_eq!(once, apart, "{id} {params}");
@@ -340,7 +340,7 @@ fn a_stroke_past_the_limits_is_left_out_of_the_export() {
             Point::new(20_000.0 + r * c, 20_000.0 + r * s)
         })
         .collect();
-    let path = PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
     let n = Node::path(NodeId(1), path, Appearance::basic(Paint::solid(RED), Paint::solid(Color::BLACK), 2.0));
     for id in [EXTRUDE, INFLATE] {
         // Without caps: a cap of 40,000 corners takes more work to cut into triangles than an
@@ -349,7 +349,7 @@ fn a_stroke_past_the_limits_is_left_out_of_the_export() {
         let shapes = shapes_of(&[&n]);
         // The fill's mesh alone has more triangles than an export takes.
         let (mut once, mut apart) = (0, 0);
-        let built = meshes_for(&effect, &shapes, &mut once, usize::MAX).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let built = meshes_for(&effect, &shapes, &mut once, usize::MAX, false).unwrap_or_else(|e| panic!("{id}: {e}"));
         assert_eq!(built.len(), 1, "{id}: the fill's mesh alone");
         assert!(close(built[0].color, [0.8, 0.2, 0.1, 1.0]), "{id}");
         let reference = meshes_built_apart(&effect, &shapes, &mut apart, usize::MAX).unwrap();

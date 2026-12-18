@@ -1,5 +1,5 @@
 //! Separations Preview panel: process plates C/M/Y/K plus spot plates with eye toggles (one visible
-//! plate renders as grayscale ink coverage; Alt-click an eye to show only that plate, and Alt-click
+//! plate renders in grayscale or in its ink color; Alt-click an eye to show only that plate, and Alt-click
 //! the eye of the plate shown alone to show every plate), and the
 //! colour-management controls behind Edit → Color Settings… / Assign Profile… and View → Proof
 //! Setup (working spaces, color management policies, intent, black-point compensation, proof
@@ -18,9 +18,10 @@ use craft::ui::contract::{
     ToggleColumn, TooltipSpec, clicked,
 };
 use craft::ui::display::Text;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize, ToggleCell};
-use craft::ui::menu::PanelRow;
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -65,8 +66,8 @@ fn check(ui: &mut Ui, label: &'static str, on: bool, enabled: bool) -> Option<bo
     Checkbox::new(Bind::given(on)).label(label).enabled(enabled).id_salt(label).show(ui).value().copied()
 }
 
-/// A select named `name` (shown before it when `caption`) over `items` of `(value, shown name)`; the
-/// value the user picked this pass.
+/// A select named `name` over `items` of `(value, shown name)`, in a field labelled `name` when `caption`, so the
+/// select starts at its group's label column; the value the user chose this pass, not one only highlighted.
 fn pick<T: Clone + PartialEq + Send + Sync + 'static>(
     ui: &mut Ui,
     name: &str,
@@ -78,12 +79,15 @@ fn pick<T: Clone + PartialEq + Send + Sync + 'static>(
     let entries: Vec<Entry<T>> = items.into_iter().map(|(value, label)| Entry::new(value, label)).collect();
     let label = Label::from(name.to_owned());
     let mut picked = None;
-    Row::new().show(ui, |ui, _| {
-        if caption {
-            Text::new(label.clone()).show(ui);
-        }
-        picked = Select::new(label.clone(), Bind::given(current.clone()), &entries).enabled(enabled).id_salt(name).show(ui).value().cloned();
-    });
+    let mut select = |ui: &mut Ui| {
+        picked =
+            Select::new(label.clone(), Bind::given(current.clone()), &entries).enabled(enabled).id_salt(name).show(ui).events.committed().cloned();
+    };
+    if caption {
+        Field::new(label.clone()).id_salt(("pick", name)).show(ui, |ui, _| select(ui));
+    } else {
+        Row::new().show(ui, |ui, _| select(ui));
+    }
     picked
 }
 
@@ -131,10 +135,13 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), on, app.session.active().is_some()) {
         act(app, "view.separationsPreview", json!({"on": want}));
     }
-    let Some(doc) = app.session.active().map(|d| d.doc.clone()) else {
+    let Some((document, doc)) = app.session.active().map(|d| (d.uid, d.doc.clone())) else {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
+    if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
+        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
+    }
     let plates = proof::plates(&doc);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
@@ -150,7 +157,7 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     ];
     // Disabled while the preview is off: the eyes then take no press and the rows read dim.
     let out = List::new(tl!("Plates"))
-        .id_salt("plates")
+        .id(ui.scope_id().with(("plates", document)))
         .select(SelectMode::None)
         .sizing(Sizing::Content)
         .natural_height(true)
@@ -162,13 +169,23 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                 if *key == 0 { tl!("Show all plates") } else { tl!("Show/hide plate (Alt-click: only this plate; Alt-click again: all plates)") };
             let mut list_row = ListRow::new(row.shown.clone()).toggle(ToggleCell::eye(EYE, row.visible).tooltip(tooltip));
             if let Some(ink) = row.chip {
-                list_row = list_row.thumb(ThumbSize::Small, move |painter, rect| {
+                list_row = list_row.row_menu().thumb(ThumbSize::Small, move |painter, rect| {
                     painter.painter.rect_filled(rect, 2.0, ink);
                 });
             }
             list_row.cells(item.cells()).state(item.row.clone())
         });
+    let target_id = out.response.id.with("ink-menu-target");
     for event in out.events {
+        if let CollectionEvent::ContextMenu(request) = &event {
+            let ink = request.key.checked_sub(1).and_then(|i| plates.get(i));
+            ui.ctx().data_mut(|data| {
+                data.remove::<String>(target_id);
+                if let Some(ink) = ink {
+                    data.insert_temp(target_id, ink.name.clone());
+                }
+            });
+        }
         // A flip lands once: a click's set, or a sweep's commit at the release. It carries the Alt held at the press.
         let CollectionEvent::Toggle(EditEvent::Set { after: edit, .. } | EditEvent::Commit { after: edit, .. }) = event else { continue };
         let p = match edit.key.checked_sub(1).and_then(|n| plates.get(n)) {
@@ -176,6 +193,26 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             None => json!({"plates": plates.iter().map(|p| p.name.clone()).collect::<Vec<_>>()}),
         };
         act(app, "view.separationsPreview", p);
+    }
+    let name = ui.ctx().data(|data| data.get_temp::<String>(target_id));
+    if on && let Some(plate) = name.as_ref().and_then(|name| plates.iter().find(|p| &p.name == name)) {
+        let menu = Menu::context(tl!("Plates"), &out.response).show(ui, |ui, _| {
+            let toggle = if visible(&plate.name) { tl!("Hide Plate") } else { tl!("Show Plate") };
+            if MenuItem::new(toggle).show(ui).ran {
+                act(app, "view.separationsPreview", eye_click(&plate.name, false));
+            }
+            if MenuItem::new(tl!("Show Only This Plate")).show(ui).ran {
+                act(app, "view.separationsPreview", json!({"only": plate.name}));
+            }
+            if MenuItem::new(tl!("Show All Plates")).show(ui).ran {
+                act(app, SHOW_ALL_PLATES, json!({}));
+            }
+        });
+        if menu.output.closed.is_some() {
+            ui.ctx().data_mut(|data| data.remove::<String>(target_id));
+        }
+    } else {
+        ui.ctx().data_mut(|data| data.remove::<String>(target_id));
     }
 }
 
@@ -201,15 +238,21 @@ pub(crate) fn profile_entries(kind: ProfileKind, extra: Option<&str>) -> Vec<(St
 
 /// The Color Settings section's rows: the RGB and CMYK working spaces, intent, black point
 /// compensation, the RGB and CMYK color management policies, the Ask boxes of Profile Mismatches and
-/// Missing Profiles, Load Profile… and Gamut Check, and the profile the active document is assigned.
+/// Missing Profiles, Load Profile… and Gamut Check, and the profile the active document is assigned. The labelled
+/// menus share one label column, so they start at one x.
 fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
+    FieldGroup::new(tl!("Color Settings")).show(ui, |ui, _| settings_fields(app, ui));
+}
+
+/// The rows of [`settings_rows`].
+fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = cms::working_settings();
     for (key, name, kind, current) in [("rgb", tl!("RGB:"), ProfileKind::Rgb, &st.rgb), ("cmyk", tl!("CMYK:"), ProfileKind::Cmyk, &st.cmyk)] {
         if let Some(n) = pick(ui, name, true, true, current.clone(), profile_entries(kind, None)) {
             act(app, "edit.colorSettings", json!({ key: n }));
         }
     }
-    let intents = Intent::ALL.iter().enumerate().map(|(i, x)| (i, x.label().to_string())).collect();
+    let intents = Intent::ALL.iter().enumerate().map(|(i, x)| (i, intent_label(*x).to_string())).collect();
     let current = Intent::ALL.iter().position(|i| i.id() == st.intent.id()).unwrap_or_default();
     if let Some(i) = pick(ui, tl!("Intent:"), true, true, current, intents)
         && let Some(intent) = Intent::ALL.get(i)
@@ -381,6 +424,16 @@ fn policy_label(p: Policy) -> &'static str {
     }
 }
 
+/// The name of rendering intent `i` in the UI language.
+pub(crate) fn intent_label(i: Intent) -> &'static str {
+    match i {
+        Intent::Perceptual => tl!("Perceptual"),
+        Intent::RelativeColorimetric => tl!("Relative Colorimetric"),
+        Intent::Saturation => tl!("Saturation"),
+        Intent::AbsoluteColorimetric => tl!("Absolute Colorimetric"),
+    }
+}
+
 /// The status bar's line after Gamut Check finds `n` colors outside the CMYK gamut.
 pub(crate) fn gamut_check_status(n: usize) -> String {
     if n == 0 {
@@ -445,7 +498,7 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// Show All Plates is available while the separations preview is on.
 pub(crate) fn menu_states(_app: &VectorcraftApp, states: &mut CommandStates) {
-    states.set(SHOW_ALL_PLATES, CommandState::new().enabled(proof::view().separations.is_some()));
+    states.set(SHOW_ALL_PLATES, CommandState::new().enabled(proof::view().separations.is_some()).title(tl!("Show All Plates")));
 }
 
 /// Runs the panel's own menu command `id`; `None` for any other id. Show All Plates turns the
@@ -462,6 +515,146 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn plate_menu_keyboard_focus_and_actions() {
+        use egui::{Key, Modifiers};
+
+        if !crate::testing::in_own_process("panels::separations::tests::plate_menu_keyboard_focus_and_actions") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let mut panel = Panel::new(app, plates_section);
+        panel.focus("Black");
+        assert!(panel.focused("Black"));
+        panel.key(Key::F10, Modifiers::SHIFT);
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused("Hide Plate"));
+        for item in ["Hide Plate", "Show Only This Plate", "Show All Plates"] {
+            assert!(panel.menu_item_enabled(item));
+        }
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        assert!(!panel.shows("Hide Plate"));
+        assert!(panel.focused("Black"));
+        panel.key(Key::F10, Modifiers::SHIFT);
+        panel.frame();
+        panel.frame();
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(panel.focused("Show Only This Plate"));
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(proof::view().separations.unwrap(), ["Black"]);
+    }
+
+    #[test]
+    fn plate_menu_targets_the_clicked_process_or_spot_ink() {
+        // Plate visibility belongs to the process-wide proof view.
+        if !crate::testing::in_own_process("panels::separations::tests::plate_menu_targets_the_clicked_process_or_spot_ink") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("swatch.new", json!({"name": "Menu Test Ink", "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true})).unwrap();
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let visible = || proof::view().separations.unwrap();
+        let all = visible();
+        let mut panel = Panel::new(app, plates_section);
+        panel.secondary_click("Magenta");
+        panel.click_menu_item("Hide Plate");
+        assert_eq!(visible(), all.iter().filter(|n| n.as_str() != "Magenta").cloned().collect::<Vec<_>>());
+        panel.secondary_click("Magenta");
+        panel.click_menu_item("Show Plate");
+        assert!(visible().iter().any(|n| n == "Magenta"));
+        for _ in 0..2 {
+            panel.secondary_click("Menu Test Ink (spot)");
+            panel.click_menu_item("Show Only This Plate");
+            assert_eq!(visible(), ["Menu Test Ink"]);
+        }
+        panel.secondary_click("Menu Test Ink (spot)");
+        panel.click_menu_item("Show All Plates");
+        assert_eq!(visible(), all);
+    }
+
+    /// The Intent menu shows the working intent's name in the interface language.
+    #[test]
+    fn intent_menu_names_the_intent_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        // The interface language is process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::intent_menu_names_the_intent_in_the_interface_language") {
+            return;
+        }
+        let intent = cms::working_settings().intent;
+        crate::i18n::set_current(crate::i18n::Lang::from_code("cs").expect("cs registered"));
+        let shown = intent_label(intent);
+        assert_ne!(shown, intent.label(), "the catalog names the intent");
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let panel = Panel::new(app, settings_rows);
+        let (czech, english) = (panel.shows_value(shown), panel.shows_value(intent.label()));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert!(czech && !english, "the menu shows {shown:?}");
+    }
+
+    /// In a narrow panel the CMYK working space is cut short in its menu, and a rest on the menu shows the
+    /// profile's whole name.
+    #[test]
+    fn a_cut_cmyk_working_space_shows_its_whole_name_on_hover() {
+        use craft::ui::contract::Role;
+        // The working spaces are process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::a_cut_cmyk_working_space_shows_its_whole_name_on_hover") {
+            return;
+        }
+        let name = cms::working_settings().cmyk;
+        assert_eq!(name, cms::GENERIC_CMYK);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let mut panel = Panel::new(app, settings_rows);
+        panel.room(egui::vec2(240.0, 600.0));
+        panel.frame();
+        let at = panel.rect_role("CMYK:", Role::COMBO_BOX);
+        assert!(at.width() < 240.0, "the CMYK menu fits the panel: {at:?}");
+        assert!(panel.elided(&name), "the narrow menu cuts the profile name");
+        let before = panel.painted(&name).len();
+        panel.frame_with(vec![egui::Event::PointerMoved(at.center())]);
+        assert_eq!(panel.painted(&name).len(), before, "the tooltip waits for a rest");
+        panel.advance(craft::ui::contract::tooltip::DELAY);
+        panel.frame();
+        panel.frame();
+        let shown = panel.painted_runs(&name);
+        assert_eq!(shown.len(), before + 1, "a rest on the cut CMYK menu shows {name:?} whole: {shown:?}");
+        assert!(
+            shown.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect) && !at.contains_rect(*rect)),
+            "the whole name is visible outside the menu: {shown:?} {at:?}"
+        );
+        panel.frame_with(vec![egui::Event::PointerMoved(egui::pos2(239.0, 599.0))]);
+        panel.advance(craft::ui::contract::tooltip::DELAY);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.painted(&name).len(), before, "leaving the menu dismisses the tooltip");
+    }
+
+    /// The Color Settings menus share one label column: RGB, CMYK, Intent and the two policies start at one x whatever
+    /// the length of their own labels.
+    #[test]
+    fn color_settings_menus_start_at_one_left_edge() {
+        use craft::ui::contract::Role;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let panel = Panel::new(app, settings_rows);
+        let lefts: Vec<(&str, f32)> = ["RGB:", "CMYK:", "Intent:", "RGB Policy:", "CMYK Policy:"]
+            .into_iter()
+            .map(|name| (name, panel.rect_role(name, Role::COMBO_BOX).left()))
+            .collect();
+        let (first, x) = lefts[0];
+        for (name, left) in &lefts {
+            assert!((left - x).abs() < 0.5, "{name} starts at x {left}, {first} at x {x}");
+        }
+    }
 
     #[test]
     fn load_profile_only_offers_a_picker_that_returns_a_path() {
@@ -541,11 +734,54 @@ mod tests {
         assert_eq!(none.params(AssignChoice::Profile, None), None, "no other profile to pick");
     }
 
+    /// A profile highlighted in the Assign rows' Profile list assigns nothing, Escape leaves the document as it was,
+    /// and the profile chosen with Enter is assigned in one undo step.
+    #[test]
+    fn a_highlighted_profile_is_assigned_only_once_it_is_chosen() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        // Assigning a profile to the front document changes the process's active color settings.
+        if !crate::testing::in_own_process("panels::separations::tests::a_highlighted_profile_is_assigned_only_once_it_is_chosen") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": null, "cmyk": null})).unwrap();
+        let row = AssignRow::of(&app.session.active().unwrap().doc);
+        assert!(row.others.len() >= 2, "{row:?}");
+        let mut panel = Panel::new(app, show);
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            let st = app.session.active().unwrap();
+            (vectorcraft_engine::cmd::colormgmt::doc_profiles(&st.doc), st.history.undo.len())
+        };
+        let before = state(&panel);
+        panel.click_role("Profile:", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted profile assigns nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "Escape leaves the document's profiles as they were");
+        panel.click_role("Profile:", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let ((rgb, _), undo) = state(&panel);
+        assert_eq!(rgb.as_deref(), Some(row.others[1].as_str()), "Enter assigns the chosen profile");
+        assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+    }
+
     /// The Assign rows follow the document's color mode: an RGB document lists the RGB working space
     /// and the RGB profiles and assigns its RGB profile, a CMYK document the CMYK ones, and the other
     /// model's profile stays as it was.
     #[test]
     fn assign_rows_follow_the_document_color_mode() {
+        // Assigning a profile to the front document changes the process's active color settings.
+        if !crate::testing::in_own_process("panels::separations::tests::assign_rows_follow_the_document_color_mode") {
+            return;
+        }
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({})).unwrap();
         for (mode, key, kind, other) in [("rgb", "rgb", ProfileKind::Rgb, "cmyk"), ("cmyk", "cmyk", ProfileKind::Cmyk, "rgb")] {
@@ -582,9 +818,12 @@ mod tests {
             panel.app().run(id, json!({})).unwrap();
             panel.frame();
             assert!(!panel.app().ui.color_settings_scroll, "{id}: the pass that read the request spent it");
-            // The scroll glides; let it end.
-            panel.advance(1.0);
-            panel.frame();
+            // The glide starts in a later pass, its clock starts when it leaves rest, and its aim is
+            // worked out again from where the section was placed after each run; let it end.
+            for _ in 0..4 {
+                panel.advance(1.0);
+                panel.frame();
+            }
             panel.frame();
             let shown = panel.rect(BPC);
             assert!(panel.in_view(BPC) && shown.top() >= 0.0 && shown.bottom() <= HEIGHT, "{id} scrolls the section into the view: {shown:?}");

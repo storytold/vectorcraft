@@ -68,7 +68,7 @@ fn turned_bold_and_serif_type_keeps_its_font_and_angle() {
     assert_eq!(bold.first_style().font_style, "Bold");
     assert!(near(bold.first_style().size, 24.0, 0.01));
     // text.create turns as kurbo does: compare the turn the new type has with the old one's.
-    let turned = kurbo::Affine::translate((100.0, 200.0)) * vectorcraft_geom::rotate_deg(30.0);
+    let turned = kurbo::Affine::translate((100.0, 200.0)) * craft_geom::rotate_deg(30.0);
     for (x, y) in bold.xf.as_coeffs().iter().zip(turned.as_coeffs()) {
         assert!(near(*x, y, 1e-3), "{:?} vs {:?}", bold.xf, turned);
     }
@@ -102,10 +102,12 @@ fn a_mark_in_one_font_starts_its_line_as_another_fonts_character() {
     use vectorcraft_text::test_fonts::{SPACING_COMMA_FAMILY, spacing_comma_font};
     // The comma below of Source Sans 3 is only marks there, and a modifier letter in this face.
     vectorcraft_text::FontDb::global().add_font(spacing_comma_font().unwrap());
+    // Named, so it is among the fonts compared first, however many faces are loaded before it.
+    let fonts = json!([SPACING_COMMA_FAMILY]);
     let mut s = session();
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "\u{326}", "size": 40, "font": "Source Sans 3", "style": "Regular"}));
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let r = s.execute("type.retype", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"fonts": fonts})).unwrap();
     assert_eq!(r["texts"], json!(["\u{2bb}"]), "{r}");
     assert_eq!(r["fonts"][0]["family"], json!(SPACING_COMMA_FAMILY), "{r}");
     // After a base, it joins the line as the mark; moved off its base, the split leaves it first,
@@ -115,7 +117,7 @@ fn a_mark_in_one_font_starts_its_line_as_another_fonts_character() {
     s.execute("select.set", &json!({"ids": [mark]})).unwrap();
     s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let r = s.execute("type.retype", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"fonts": fonts})).unwrap();
     assert_eq!((&r["texts"], &r["unmatched"]), (&json!(["x", "\u{2bb}", "yz"]), &json!([])), "{r}");
     assert_eq!(r["fonts"][1]["family"], json!(SPACING_COMMA_FAMILY), "{r}");
 }
@@ -440,7 +442,7 @@ fn a_masked_glyph_stays_an_outline() {
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "AB", "size": 40}));
     let a = children_of(&s, g)[0];
     s.edit("test", |d, _| {
-        let art = vectorcraft_doc::Node::path(d.alloc_id(), vectorcraft_geom::PathData::default(), Default::default());
+        let art = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::PathData::default(), Default::default());
         d.node_mut(NodeId(a)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         Ok(())
     })
@@ -626,7 +628,7 @@ fn nothing_retypable_reads_no_font() {
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "A", "size": 40}));
     let a = children_of(&s, g)[0];
     s.edit("test", |d, _| {
-        let art = vectorcraft_doc::Node::path(d.alloc_id(), vectorcraft_geom::PathData::default(), Default::default());
+        let art = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::PathData::default(), Default::default());
         d.node_mut(NodeId(a)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         Ok(())
     })
@@ -692,21 +694,28 @@ fn timing_with_hundreds_of_cjk_outlines() {
 #[test]
 fn a_long_tracked_line_is_checked_in_time() {
     // Even tracking is kept on the line; the layout check of a long line must not lay out the rest
-    // of the line again after each window.
-    let text = "abe".repeat(150);
-    let mut s = session();
-    let id = s.execute("text.create", &json!({"x": 10, "y": 100, "text": text, "size": 4})).unwrap()["id"].as_u64().unwrap();
-    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": text.len(), "tracking": 50})).unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let g = s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let t0 = std::time::Instant::now();
-    let r = s.execute("type.retype", &json!({})).unwrap();
-    let texts: Vec<String> = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_owned()).collect();
-    assert_eq!(texts, vec![text], "the whole line is one object: {r}");
-    assert_eq!(r["fonts"][0]["tracking"], json!(50.0), "{r}");
-    assert_eq!(r["unmatched"], json!([]));
-    eprintln!("450 tracked glyphs: {:?}, {} objects", t0.elapsed(), texts.len());
+    // of the line again after each window: a line ten times as long lays out no more than twice as
+    // many glyphs per glyph.
+    let laid_out = |text: &str| {
+        let mut s = session();
+        let id = s.execute("text.create", &json!({"x": 10, "y": 100, "text": text, "size": 4})).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": text.len(), "tracking": 50})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let g = s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [g]})).unwrap();
+        super::GLYPHS_LAID_OUT.set(0);
+        let r = s.execute("type.retype", &json!({})).unwrap();
+        let laid = super::GLYPHS_LAID_OUT.get();
+        let texts: Vec<String> = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_owned()).collect();
+        assert_eq!(texts, vec![text], "the whole line is one object: {r}");
+        assert_eq!(r["fonts"][0]["tracking"], json!(50.0), "{r}");
+        assert_eq!(r["unmatched"], json!([]));
+        laid
+    };
+    let short = laid_out(&"abe".repeat(15));
+    let long = laid_out(&"abe".repeat(150));
+    assert!(short > 0, "the line is laid out to be checked");
+    assert!(long <= 20 * short, "450 glyphs: {long} laid out; 45 glyphs: {short}");
 }
 
 /// Every path in the document flattened into lines `tol` from its curves, each contour started at
@@ -745,7 +754,7 @@ fn simplify_paths(s: &mut Session, ids: &[NodeId], tol: f64) {
                 }
                 out.close_path();
             }
-            *data = vectorcraft_geom::PathData::from_bezpath(&out);
+            *data = craft_geom::PathData::from_bezpath(&out);
         }
         Ok(())
     })
@@ -807,7 +816,7 @@ fn exact_matches_with_a_small_leftover_still_score_one() {
             let p = data.to_bezpath();
             let c = kurbo::Shape::bounding_box(&p).center();
             let xf = kurbo::Affine::translate(c.to_vec2()) * kurbo::Affine::scale_non_uniform(1.001, 1.0) * kurbo::Affine::translate(-c.to_vec2());
-            *data = vectorcraft_geom::PathData::from_bezpath(&(xf * p));
+            *data = craft_geom::PathData::from_bezpath(&(xf * p));
         }
         Ok(())
     })
@@ -888,7 +897,7 @@ fn exact_glyphs_of_another_size_are_another_line_even_with_a_tolerance() {
         let xf = kurbo::Affine::translate(at) * kurbo::Affine::scale(1.04) * kurbo::Affine::translate(-at);
         for id in &paths {
             let data = d.node_mut(NodeId(*id)).unwrap().path_data_mut().unwrap();
-            *data = vectorcraft_geom::PathData::from_bezpath(&(xf * data.to_bezpath()));
+            *data = craft_geom::PathData::from_bezpath(&(xf * data.to_bezpath()));
         }
         Ok(())
     })
@@ -898,7 +907,9 @@ fn exact_glyphs_of_another_size_are_another_line_even_with_a_tolerance() {
     assert_eq!(r["texts"], json!(["Ti", "a"]), "{r}");
     let sizes: Vec<f64> = r["fonts"].as_array().unwrap().iter().map(|f| f["size"].as_f64().unwrap()).collect();
     assert!(near(sizes[0], 40.0, 0.01) && near(sizes[1], 41.6, 0.01), "{sizes:?}");
-    assert!(r["fonts"].as_array().unwrap().iter().all(|f| f["score"] == json!(1.0)), "{r}");
+    let fonts = r["fonts"].as_array().unwrap();
+    assert_eq!(fonts.len(), 2, "{r}");
+    assert!(fonts.iter().all(|f| f["score"] == json!(1.0)), "{r}");
 }
 
 #[test]
@@ -1092,7 +1103,9 @@ fn lines_that_do_not_stack_as_a_paragraph_stay_apart() {
     s.execute("select.set", &json!({"ids": [a]})).unwrap();
     let r = s.execute("type.retype", &json!({})).unwrap();
     assert_eq!(r["texts"], json!(["Top", "Far", "Askew"]), "{r}");
-    assert!(r["fonts"].as_array().unwrap().iter().all(|f| f["area"] == json!(false)), "{r}");
+    let fonts = r["fonts"].as_array().unwrap();
+    assert!(!fonts.is_empty(), "{r}");
+    assert!(fonts.iter().all(|f| f["area"] == json!(false)), "{r}");
 }
 
 #[test]
@@ -1215,7 +1228,7 @@ fn a_near_glyph_moved_by_more_than_the_tolerance_ends_the_line() {
         let m = *children_of(&s, g).last().unwrap();
         s.edit("test", |d, _| {
             let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
-            *data = vectorcraft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * shift, 0.0)) * data.to_bezpath()));
+            *data = craft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * shift, 0.0)) * data.to_bezpath()));
             Ok(())
         })
         .unwrap();
@@ -1271,7 +1284,7 @@ fn a_near_glyph_whose_size_and_turn_differ_past_the_tolerance_ends_the_line() {
             let at = kurbo::Vec2::new(x0, 100.0);
             let xf = kurbo::Affine::translate(at) * kurbo::Affine::rotate(turn) * kurbo::Affine::scale(scale) * kurbo::Affine::translate(-at);
             let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
-            *data = vectorcraft_geom::PathData::from_bezpath(&(xf * data.to_bezpath()));
+            *data = craft_geom::PathData::from_bezpath(&(xf * data.to_bezpath()));
             Ok(())
         })
         .unwrap();
@@ -1305,7 +1318,7 @@ fn an_exact_glyph_moved_splits_the_line_whatever_the_tolerance() {
     let m = *children_of(&s, g).last().unwrap();
     s.edit("test", |d, _| {
         let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
-        *data = vectorcraft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * 0.03, 0.0)) * data.to_bezpath()));
+        *data = craft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * 0.03, 0.0)) * data.to_bezpath()));
         Ok(())
     })
     .unwrap();
@@ -1328,7 +1341,7 @@ fn an_exact_glyph_after_a_near_one_keeps_the_exact_limits() {
     let m = kids[2];
     s.edit("test", |d, _| {
         let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
-        *data = vectorcraft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * 0.03, 0.0)) * data.to_bezpath()));
+        *data = craft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * 0.03, 0.0)) * data.to_bezpath()));
         Ok(())
     })
     .unwrap();
@@ -1479,13 +1492,13 @@ fn a_translucent_compound_whose_glyphs_overlap_stays_an_outline() {
                 let data = d.node_mut(NodeId(*p)).unwrap().path_data_mut().unwrap();
                 let b = data.to_bezpath();
                 if kurbo::Shape::area(&b) < 0.0 {
-                    *data = vectorcraft_geom::PathData::from_bezpath(&b.reverse_subpaths());
+                    *data = craft_geom::PathData::from_bezpath(&b.reverse_subpaths());
                 }
             }
             let n = d.node_mut(NodeId(c)).unwrap();
             n.opacity = opacity;
             if let NodeKind::Compound { rule, .. } = &mut n.kind {
-                *rule = vectorcraft_geom::FillRule::NonZero;
+                *rule = craft_geom::FillRule::NonZero;
             }
             Ok(())
         })
@@ -1571,7 +1584,7 @@ fn a_glyph_with_only_some_contours_turned_in_an_even_odd_compound_still_becomes_
         let p = paths[paths.len() - turned];
         s.edit("test", |d, _| {
             let data = d.node_mut(NodeId(p)).unwrap().path_data_mut().unwrap();
-            *data = vectorcraft_geom::PathData::from_bezpath(&data.to_bezpath().reverse_subpaths());
+            *data = craft_geom::PathData::from_bezpath(&data.to_bezpath().reverse_subpaths());
             Ok(())
         })
         .unwrap();
@@ -1911,19 +1924,28 @@ fn lines_in(s: &Session, g: u64) -> Vec<super::Line> {
     lines_in_family(s, g, None)
 }
 
-/// [`lines_in`] with the face of the first glyph's match in `family` when given.
+/// [`lines_in`] with the face of the first glyph's match in `family` when given. The family is
+/// compared first, as `type.retype`'s `fonts` puts it, so the faces loaded before it cannot leave it
+/// out of the fonts Retype compares.
 fn lines_in_family(s: &Session, g: u64, family: Option<&str>) -> Vec<super::Line> {
     let d = &s.doc().unwrap().doc;
     let (mut barrier, mut truncated, mut pieces) = (true, false, vec![]);
     super::collect(d.node(NodeId(g)).unwrap(), d.parent_of(NodeId(g)), 0, &mut barrier, &mut truncated, &mut pieces);
     let db = vectorcraft_text::FontDb::global();
     let wanted = pieces.iter().filter_map(|pc| vectorcraft_text::retype::shape_key(&pc.path)).collect();
-    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &[]), &wanted);
-    let first = index.matches(&pieces[0].path);
-    let face = first.iter().find(|m| family.is_none_or(|f| m.face.family == f)).unwrap_or(&first[0]).face.id();
+    let fonts: Vec<String> = family.into_iter().map(str::to_string).collect();
+    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &fonts), &wanted);
+    // Every match, as Retype reads them: the first MAX_CANDIDATES can all be faces drawn alike.
+    let first = index.all_matches(&pieces[0].path);
+    let face = match family {
+        Some(f) => first.iter().find(|m| m.face.family == f).unwrap_or_else(|| panic!("the first glyph matches no glyph of {f}")),
+        None => &first[0],
+    }
+    .face
+    .id();
     let mut lines: Vec<super::Line> = vec![];
     for pc in &pieces {
-        let cands: Vec<_> = index.matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();
+        let cands: Vec<_> = index.all_matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();
         if !lines.last_mut().is_some_and(|l| super::join(l, pc, &cands)) {
             lines.extend(super::new_line(pc, &cands, 0.0));
         }
@@ -2539,7 +2561,7 @@ fn empty_subpaths_of_a_text_wrap_object_count_as_wrap_work() {
     s.edit("test", |d, _| {
         if let NodeKind::Path { path, .. } = &mut d.node_mut(NodeId(rect)).unwrap().kind {
             for _ in 0..100 {
-                path.subpaths.push(vectorcraft_geom::SubPath::new(vec![], true));
+                path.subpaths.push(craft_geom::SubPath::new(vec![], true));
             }
         }
         Ok(())
@@ -2568,4 +2590,1538 @@ fn lines_under_a_text_wrap_object_stay_point_type() {
     let t = text_of(&s, r["ids"][0].as_u64().unwrap());
     assert!(matches!(t.kind, vectorcraft_doc::TextKind::Point));
     assert_same_places(&before, &t);
+}
+
+/// Every path of object `id` and the objects inside it, as one path in document space.
+fn outline_of(s: &Session, id: u64) -> kurbo::BezPath {
+    let mut out = kurbo::BezPath::new();
+    s.doc().unwrap().doc.node(NodeId(id)).unwrap().walk(&mut |n: &vectorcraft_doc::Node| {
+        if let NodeKind::Path { path, .. } = &n.kind {
+            out.extend(path.to_bezpath().iter());
+        }
+    });
+    out
+}
+
+/// `path` drawn black on white, anti-aliased, at `k` pixels per point with a margin of `pad`
+/// pixels: the PNG, and the transform from document space to its pixels.
+fn drawn(path: &kurbo::BezPath, k: f64, pad: f64) -> (Vec<u8>, kurbo::Affine) {
+    use kurbo::Shape;
+    let bb = path.bounding_box();
+    let xf = kurbo::Affine::translate((pad, pad)) * kurbo::Affine::scale(k) * kurbo::Affine::translate((-bb.x0, -bb.y0));
+    let (w, h) = ((bb.width() * k + 2.0 * pad).ceil() as usize, (bb.height() * k + 2.0 * pad).ceil() as usize);
+    let mut lines: Vec<(kurbo::Point, kurbo::Point)> = vec![];
+    let (mut start, mut at) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
+    kurbo::flatten((xf * path.clone()).iter(), 0.02, |el| match el {
+        kurbo::PathEl::MoveTo(p) => (start, at) = (p, p),
+        kurbo::PathEl::LineTo(p) => {
+            lines.push((at, p));
+            at = p;
+        }
+        kurbo::PathEl::ClosePath => {
+            lines.push((at, start));
+            at = start;
+        }
+        _ => {}
+    });
+    // Coverage by nonzero winding, from four rows of samples per pixel and exact spans across.
+    const SUB: usize = 4;
+    let mut cover = vec![0f64; w * h];
+    for row in 0..h {
+        for sub in 0..SUB {
+            let y = row as f64 + (sub as f64 + 0.5) / SUB as f64;
+            let mut xs: Vec<(f64, i32)> = lines
+                .iter()
+                .filter(|(a, b)| (a.y <= y) != (b.y <= y))
+                .map(|(a, b)| (a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x), if b.y > a.y { 1 } else { -1 }))
+                .collect();
+            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (mut wind, mut from) = (0, 0.0);
+            for (x, d) in xs {
+                let before = wind;
+                wind += d;
+                if before == 0 && wind != 0 {
+                    from = x;
+                } else if before != 0 && wind == 0 {
+                    for px in (from.floor().max(0.0) as usize)..(x.ceil().min(w as f64) as usize) {
+                        let part = x.min(px as f64 + 1.0) - from.max(px as f64);
+                        cover[row * w + px] += part.max(0.0) / SUB as f64;
+                    }
+                }
+            }
+        }
+    }
+    let png = vectorcraft_trace::Raster::from_fn(w as u32, h as u32, |x, y| {
+        let c = 255 - (cover[y as usize * w + x as usize].min(1.0) * 255.0).round() as u8;
+        [c, c, c, 255]
+    })
+    .encode_png();
+    (png, xf)
+}
+
+/// `png` placed embedded and selected alone: its id and its pixels-to-document transform.
+fn placed_image(s: &mut Session, png: &[u8]) -> (u64, kurbo::Affine) {
+    s.execute("file.place", &json!({"name": "lettering.png", "dataBase64": vectorcraft_format::base64_encode(png), "link": false})).unwrap();
+    let id = s.doc().unwrap().selection.objects[0];
+    let NodeKind::Image(img) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("an image") };
+    let xf = img.xf;
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    (id.0, xf)
+}
+
+/// Point text drawn into an image at `k` pixels per point and placed, its outlines left aside: the
+/// image's id and the transform from the text's document space to the image's.
+fn lettering(s: &mut Session, p: serde_json::Value, k: f64) -> (u64, kurbo::Affine) {
+    let g = outlined(s, p);
+    let (png, to_pixels) = drawn(&outline_of(s, g), k, 12.0);
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    let (id, img_xf) = placed_image(s, &png);
+    (id, img_xf * to_pixels)
+}
+
+#[test]
+fn text_in_a_placed_image_becomes_type_above_it() {
+    let mut s = session();
+    // The dots of i and j are letters' parts, and the descenders sit below the line.
+    let (img, xf) =
+        lettering(&mut s, json!({"x": 40, "y": 100, "text": "Mini jig 42", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Mini jig 42"]), "{r}");
+    assert_eq!((r["unmatched"].clone(), r["imageLettersUnmatched"].clone()), (json!([]), json!(0)), "{r}");
+    let score = r["fonts"][0]["score"].as_f64().unwrap();
+    assert!(score > 0.0 && score < 1.0, "a traced letter is a near match: {r}");
+    let id = r["ids"][0].as_u64().unwrap();
+    // The image leaves the selection, so Retype again sets nothing twice.
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), vec![NodeId(id)]);
+    assert!(s.execute("type.retype", &json!({})).is_err(), "only type is selected");
+    let t = text_of(&s, id);
+    let st = t.first_style();
+    assert_eq!((st.font_family.as_str(), st.font_style.as_str()), ("Source Sans 3", "Regular"));
+    // The size and the baseline the image shows them at.
+    let unit = xf.as_coeffs()[0];
+    assert!(near(st.size, 36.0 * unit, 36.0 * unit * 0.02), "size {} for {}", st.size, 36.0 * unit);
+    let want = xf * kurbo::Point::new(40.0, 100.0);
+    let o = t.xf.translation();
+    assert!(o.to_point().distance(want) < 36.0 * unit * 0.03, "baseline start {o:?}, want {want:?}");
+    // The image stays, with the type just above it, filled with the ink's color.
+    let d = &s.doc().unwrap().doc;
+    let (ip, ii, _) = d.position(NodeId(img)).unwrap();
+    assert_eq!(d.position(NodeId(id)).map(|p| (p.0, p.1)), Some((ip, ii + 1)));
+    let vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Rgb { r, g, b }, .. } = st.fill else {
+        panic!("a solid fill: {:?}", st.fill)
+    };
+    assert!([r, g, b].iter().all(|c| *c <= 3.0 / 255.0), "black ink, within the anti-aliased edges' pull: {:?}", st.fill);
+    // One undo step takes the type away again.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(NodeId(id)).is_none() && d.node(NodeId(img)).is_some());
+}
+
+#[test]
+fn letters_that_touch_stay_in_the_image() {
+    use kurbo::Shape;
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "o", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    let o = outline_of(&s, g);
+    // Two o's overlapping: one blot of ink, which is no glyph.
+    let mut two = o.clone();
+    two.extend((kurbo::Affine::translate((o.bounding_box().width() * 0.7, 0.0)) * o).iter());
+    let (png, _) = drawn(&two, 3.0, 12.0);
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    let (img, _) = placed_image(&mut s, &png);
+    let before = s.doc().unwrap().doc.clone();
+    let e = s.execute("type.retype", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no selected shape matches a glyph"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before, "nothing changes");
+    assert!(s.doc().unwrap().doc.node(NodeId(img)).is_some());
+}
+
+#[test]
+fn image_letters_need_a_tolerance_and_a_threshold_that_finds_ink() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Bold"}), 3.0);
+    let before = s.doc().unwrap().doc.clone();
+    // Traced outlines are never exactly glyphs: with tolerance 0 nothing matches.
+    assert!(s.execute("type.retype", &json!({"tolerance": 0})).is_err());
+    // With a threshold of 0 no pixel is ink.
+    let e = s.execute("type.retype", &json!({"threshold": 0})).unwrap_err().to_string();
+    assert!(e.contains("(0 checked)"), "{e}");
+    for bad in [json!(256), json!(-1), json!(1.5), json!("128"), json!(true), json!(null)] {
+        let e = s.execute("type.retype", &json!({ "threshold": bad })).unwrap_err().to_string();
+        assert!(e.contains("threshold must be a whole number from 0 to 255"), "{bad}: {e}");
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+    // A whole number written with a decimal point is one too.
+    let r = s.execute("type.retype", &json!({"threshold": 128.0, "tolerance": 0.03})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "{r}");
+    assert_eq!(text_of(&s, r["ids"][0].as_u64().unwrap()).first_style().font_style, "Bold");
+}
+
+#[test]
+fn outlines_and_an_image_selected_together_both_retype() {
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let g = outlined(&mut s, json!({"x": 40, "y": 300, "text": "Words", "size": 24, "font": "Source Serif 4", "style": "Regular"}));
+    s.execute("select.set", &json!({"ids": [img, g]})).unwrap();
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Type", "Words"]), "{r}");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(NodeId(img)).is_some(), "the image stays");
+    assert!(d.node(NodeId(g)).is_none(), "the outlines go");
+    let words = text_of(&s, r["ids"][1].as_u64().unwrap());
+    assert!(near(words.first_style().size, 24.0, 0.01));
+}
+
+#[test]
+fn an_image_selected_alone_is_prepared_for_the_app_as_the_command_takes_it() {
+    // The app prepares Retype before it runs it: a selected image is something to read, so the
+    // preparation does not fail on it, and no installed font is searched for its letters.
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    assert!(super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().is_some());
+    // A bad threshold fails there, as the command fails on it, whether or not installed fonts are
+    // searched.
+    for p in [json!({"threshold": 300}), json!({"threshold": 300, "installed": false})] {
+        let e = super::RetypeRun::prepare(&s, "type.retype", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("threshold"), "{p}: {e}");
+    }
+    // An image that is not read fails as the command does.
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [img]})).unwrap();
+    let prepared = super::RetypeRun::prepare(&s, "type.retype", &json!({})).err().map(|e| e.to_string()).unwrap_or_default();
+    let ran = s.execute("type.retype", &json!({})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(prepared.contains("not read") && prepared == ran, "{prepared} / {ran}");
+    // With a valid outline beside the unread image, preparation still succeeds and the worker
+    // leaves that image alone while retaining the outline for matching.
+    let g = outlined(&mut s, json!({"x": 40, "y": 300, "text": "Words", "size": 24}));
+    s.execute("select.set", &json!({"ids": [img, g]})).unwrap();
+    let run = super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().unwrap();
+    run.search().run().unwrap().hand_in(&mut s);
+    let result = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(result["texts"], json!(["Words"]));
+    assert_eq!(result["imagesNotRead"], json!([img]));
+}
+
+#[test]
+fn image_letters_no_candidate_matched_are_compared_with_the_other_loaded_faces() {
+    // Past the faces Retype compares first, a loaded copy of Source Sans 3 holds the image's
+    // letters.
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let (pieces, _, _) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(128)).unwrap();
+    assert!(pieces.len() >= 4 && pieces.iter().all(|pc| pc.image.is_some()), "{}", pieces.len());
+    let db = vectorcraft_text::FontDb::with_font_dirs(vec![vectorcraft_testkit::temp_dir("retype-letters-rest")]);
+    let compared: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    db.add_font(vectorcraft_text::test_fonts::named_copy(false, ("Retype Rest S", "Regular", "Version 1.000", "RetypeRestS-Regular")).unwrap());
+    let found = vec![vec![]; pieces.len()];
+    let rest = |compared: &[u32]| {
+        let faces = super::loaded_rest_for_letters(&db, &pieces, &found, super::image::DEFAULT_TOLERANCE, compared).unwrap();
+        faces.iter().map(|f| f.family.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(rest(&compared), ["Retype Rest S"]);
+    // A face compared already is not compared again.
+    let every: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    assert!(rest(&every).is_empty());
+}
+
+#[test]
+fn type_from_an_image_takes_its_transparency_and_colorize_paint() {
+    let mut s = session();
+    let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(20, 40, 200));
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    s.edit("test", |d, _| {
+        let n = d.node_mut(NodeId(img)).unwrap();
+        n.opacity = 0.5;
+        n.blend = vectorcraft_color::BlendMode::Multiply;
+        // Colorized: the ink shows in this blue.
+        n.extras_mut().colorize = Some(Box::new(blue.clone()));
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    let t = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    assert_eq!((t.opacity, t.blend), (0.5, vectorcraft_color::BlendMode::Multiply), "{r}");
+    let NodeKind::Text(text) = &t.kind else { panic!("type") };
+    assert_eq!(text.first_style().fill, blue);
+    // A linked image showing its preview, whose pixels are not grayscale, shows no colorize paint:
+    // the type takes the ink's own color.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.edit("test", |d, _| {
+        let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("an image") };
+        let key = im.key.clone();
+        let blob = d.images.get_mut(&key).unwrap();
+        blob.proxy = Some(blob.bytes.clone());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [img]})).unwrap();
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    let fill = text_of(&s, r["ids"][0].as_u64().unwrap()).first_style().fill.clone();
+    let vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Rgb { r, g, b }, .. } = fill else { panic!("a solid fill: {fill:?}") };
+    assert!([r, g, b].iter().all(|c| *c <= 3.0 / 255.0), "black ink: {fill:?}");
+}
+
+/// An image of "Type" that reads while plain is not read once `set` changes it: alone it is an
+/// error that names why, and beside outlined text it is listed in `imagesNotRead`.
+fn not_read_when(set: impl Fn(&mut Session, u64)) {
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let word = outlined(&mut s, json!({"x": 40, "y": 300, "text": "Word", "size": 24, "font": "Source Sans 3", "style": "Regular"}));
+    s.execute("select.set", &json!({"ids": [img]})).unwrap();
+    // It reads while it is plain.
+    assert!(s.execute("type.retype", &json!({})).is_ok());
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [img]})).unwrap();
+    set(&mut s, img);
+    s.execute("select.set", &json!({"ids": [img]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let e = s.execute("type.retype", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("images that are locked, hidden, distorted, clipped, or have an opacity mask or effects are not read"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("select.set", &json!({"ids": [img, word]})).unwrap();
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Word"]), "{r}");
+    assert_eq!(r["imagesNotRead"], json!([img]), "{r}");
+}
+
+#[test]
+fn a_locked_image_is_not_read() {
+    not_read_when(|s, _| {
+        s.execute("object.lock", &json!({})).unwrap();
+    });
+}
+
+#[test]
+fn a_distorted_image_is_not_read() {
+    // Its pixels show through a perspective map: type set by its transform would not stand over
+    // its lettering.
+    not_read_when(|s, img| {
+        s.edit("test", |d, _| {
+            let n = d.node_mut(NodeId(img)).unwrap();
+            let [a, b, c, e] = n.image_corners().unwrap();
+            n.set_image_corners([a, b + (b - a) * 0.2, c, e]).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+            assert!(n.is_distorted_image());
+            Ok(())
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn a_hidden_image_is_not_read() {
+    not_read_when(|s, _| {
+        s.execute("object.hide", &json!({})).unwrap();
+    });
+}
+
+#[test]
+fn an_image_with_its_own_opacity_mask_is_not_read() {
+    // An opacity mask hides part of the image: type over it would show what the mask hides.
+    not_read_when(|s, img| {
+        s.edit("test", |d, _| {
+            let art = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::PathData::default(), Default::default());
+            d.node_mut(NodeId(img)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            Ok(())
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn an_image_with_effects_is_not_read() {
+    not_read_when(|s, img| {
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+        assert!(!s.doc().unwrap().doc.node(NodeId(img)).unwrap().appearance.is_basic());
+    });
+}
+
+#[test]
+fn an_image_inside_a_selected_group_is_not_read() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    s.execute("object.group", &json!({})).unwrap();
+    // The group holds no path and is no image: Retype is not available.
+    let e = s.execute("type.retype", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not available right now"), "{e}");
+}
+
+#[test]
+fn light_lettering_on_a_dark_background_stays_in_the_image() {
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    let (png, _) = drawn(&outline_of(&s, g), 3.0, 12.0);
+    let r = vectorcraft_trace::Raster::decode_to_fit(&png).unwrap();
+    let w = r.width as usize;
+    let inverted = vectorcraft_trace::Raster::from_fn(r.width, r.height, |x, y| {
+        let c = r.rgba[(y as usize * w + x as usize) * 4];
+        [255 - c, 255 - c, 255 - c, 255]
+    })
+    .encode_png();
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    placed_image(&mut s, &inverted);
+    let e = s.execute("type.retype", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no selected shape matches a glyph"), "{e}");
+}
+
+#[test]
+fn an_unmatched_object_is_listed_whatever_its_id_and_image_letters_are_counted() {
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "o", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    let o = outline_of(&s, g);
+    // An image of two o's that touch (one letter that is no glyph) and, beside it, a drawn square
+    // with an id as high as an object's id can be.
+    let mut two = o.clone();
+    two.extend((kurbo::Affine::translate((kurbo::Shape::bounding_box(&o).width() * 0.7, 0.0)) * o).iter());
+    let (png, _) = drawn(&two, 3.0, 12.0);
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    let (img, _) = placed_image(&mut s, &png);
+    let word = outlined(&mut s, json!({"x": 40, "y": 300, "text": "Word", "size": 24, "font": "Source Sans 3", "style": "Regular"}));
+    let high = NodeId(u64::MAX - 7);
+    s.edit("test", |d, _| {
+        let square = kurbo::Rect::new(300.0, 300.0, 340.0, 340.0);
+        let node = vectorcraft_doc::Node::path(high, craft_geom::PathData::from_bezpath(&kurbo::Shape::to_path(&square, 0.1)), Default::default());
+        let (par, idx, _) = d.position(NodeId(word)).unwrap();
+        d.insert(par, idx + 1, node).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [img, word, high.0]})).unwrap();
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Word"]), "{r}");
+    assert_eq!(r["unmatched"], json!([high.0]), "{r}");
+    assert_eq!(r["imageLettersUnmatched"], json!(1), "{r}");
+}
+
+#[test]
+fn outlines_and_image_letters_share_the_near_keys() {
+    use vectorcraft_text::retype::{MAX_NEAR_KEYS, NearKey};
+    let keys = |from: usize, n: usize| -> Vec<NearKey> { (from..from + n).map(|i| NearKey { contours: 1, compact: i as f64 }).collect() };
+    // Both past half the room: each keeps its first half.
+    let (outline, image) = (keys(0, MAX_NEAR_KEYS), keys(10_000, 600));
+    let merged = super::merged_near_keys(outline.clone(), image.clone());
+    assert_eq!(merged.len(), MAX_NEAR_KEYS);
+    assert_eq!(merged[..MAX_NEAR_KEYS / 2], outline[..MAX_NEAR_KEYS / 2]);
+    assert_eq!(merged[MAX_NEAR_KEYS / 2..], image[..MAX_NEAR_KEYS / 2]);
+    // A side with few keys keeps them all, and the other takes the rest of the room.
+    let merged = super::merged_near_keys(outline.clone(), keys(10_000, 10));
+    assert_eq!(merged.len(), MAX_NEAR_KEYS);
+    assert_eq!(merged[MAX_NEAR_KEYS - 10..], keys(10_000, 10)[..]);
+    let merged = super::merged_near_keys(keys(0, 3), keys(10_000, 2000));
+    assert_eq!(merged.len(), MAX_NEAR_KEYS);
+    assert_eq!(merged[..3], keys(0, 3)[..]);
+    // A key both sides have is kept once.
+    assert_eq!(super::merged_near_keys(keys(0, 3), keys(1, 3)), keys(0, 4));
+    // Room the shared keys leave free goes to the outlines' next keys.
+    let merged = super::merged_near_keys(outline.clone(), keys(0, 600));
+    assert_eq!(merged, outline);
+    // Only the allocated image prefix participates, including keys shared with outlines.
+    let image: Vec<_> = keys(0, 400).into_iter().chain(keys(10_000, 200)).collect();
+    let merged = super::merged_near_keys(outline.clone(), image);
+    assert_eq!(merged.len(), MAX_NEAR_KEYS);
+    assert_eq!(merged.iter().filter(|k| k.compact < 10_000.0).count(), MAX_NEAR_KEYS - (MAX_NEAR_KEYS / 2 - 400));
+    assert!(!merged.contains(&keys(10_112, 1)[0]));
+}
+
+#[test]
+fn outlines_selected_with_an_image_keep_the_exact_default() {
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    // Outlines that only nearly match: they need a tolerance asked for.
+    let g = outlined(&mut s, json!({"x": 40, "y": 300, "text": "Rag", "size": 40, "font": "Source Sans 3", "style": "Regular"}));
+    simplify_every_path(&mut s, 0.05);
+    s.execute("select.set", &json!({"ids": [img, g]})).unwrap();
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "the image's letters only: {r}");
+    assert_eq!(r["unmatched"].as_array().map(Vec::len), Some(3), "{r}");
+    assert!(s.doc().unwrap().doc.node(NodeId(g)).is_some(), "the outlines stay");
+}
+
+#[test]
+fn a_one_contour_letter_alone_on_its_row_of_an_image_is_read() {
+    let mut s = session();
+    // An S above a C: each one contour, each alone on its row.
+    let top = outlined(&mut s, json!({"x": 40, "y": 100, "text": "S", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    let bottom = outlined(&mut s, json!({"x": 40, "y": 160, "text": "C", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    let mut both = outline_of(&s, top);
+    both.extend(outline_of(&s, bottom).iter());
+    let (png, _) = drawn(&both, 3.0, 12.0);
+    s.execute("select.set", &json!({"ids": [top, bottom]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    placed_image(&mut s, &png);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["S", "C"]), "{r}");
+    assert_eq!(r["imageLettersUnmatched"], json!(0), "{r}");
+}
+
+#[test]
+fn the_rows_of_an_image_stay_one_point_type_object_each() {
+    let mut s = session();
+    // Two rows lined up at their starts, one leading apart, as the lines of area type are.
+    let p = |y: f64| json!({"x": 40, "y": y, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"});
+    let top = outlined(&mut s, p(100.0));
+    let bottom = outlined(&mut s, p(145.0));
+    let mut both = outline_of(&s, top);
+    both.extend(outline_of(&s, bottom).iter());
+    let (png, _) = drawn(&both, 3.0, 12.0);
+    s.execute("select.set", &json!({"ids": [top, bottom]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    let (img, _) = placed_image(&mut s, &png);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Type", "Type"]), "{r}");
+    assert_eq!((r["fonts"][0]["area"].clone(), r["fonts"][1]["area"].clone()), (json!(false), json!(false)), "{r}");
+    // Both above the image, in reading order.
+    let d = &s.doc().unwrap().doc;
+    let (ip, ii, _) = d.position(NodeId(img)).unwrap();
+    let at: Vec<_> = r["ids"].as_array().unwrap().iter().map(|id| d.position(NodeId(id.as_u64().unwrap())).map(|p| (p.0, p.1))).collect();
+    assert_eq!(at, vec![Some((ip, ii + 1)), Some((ip, ii + 2))]);
+    for id in r["ids"].as_array().unwrap() {
+        assert!(matches!(text_of(&s, id.as_u64().unwrap()).kind, vectorcraft_doc::TextKind::Point));
+    }
+}
+
+#[test]
+fn a_color_masked_image_is_read_as_it_shows() {
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    // The color mask hides every letter: the pixels it shows are blank.
+    s.edit("test", |d, _| {
+        let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("an image") };
+        let (from, w, h) = (im.key.clone(), im.width, im.height);
+        let blank = vectorcraft_trace::Raster::from_fn(w, h, |_, _| [255, 255, 255, 255]).encode_png();
+        d.images.insert("masked".into(), vectorcraft_doc::ImageBlob::png(blank));
+        d.node_mut(NodeId(img)).unwrap().extras_mut().color_mask = Some(Box::new(vectorcraft_doc::color_mask::ColorMask {
+            key: "masked".into(),
+            from,
+            background: vectorcraft_doc::color_mask::MaskBackground::Colors,
+            colors: vec![[0, 0, 0]],
+            contiguous: false,
+            measure: vectorcraft_doc::color_mask::MaskMatch::Distance,
+            tolerance: 0.0,
+            softness: 0.0,
+        }));
+        Ok(())
+    })
+    .unwrap();
+    let e = s.execute("type.retype", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("(0 checked)"), "{e}");
+}
+
+#[test]
+fn an_image_holding_its_own_pixels_is_read_from_them() {
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    // The image holds the lettering itself, as the renderer draws it; the document's pixels under
+    // its key are blank.
+    s.edit("test", |d, _| {
+        let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("an image") };
+        let (key, w, h) = (im.key.clone(), im.width, im.height);
+        let own = d.images.get(&key).unwrap().clone();
+        let blank = vectorcraft_trace::Raster::from_fn(w, h, |_, _| [255, 255, 255, 255]).encode_png();
+        d.images.insert(key, vectorcraft_doc::ImageBlob::png(blank));
+        let NodeKind::Image(im) = &mut d.node_mut(NodeId(img)).unwrap().kind else { panic!("an image") };
+        im.pixels = Some(std::sync::Arc::new(own));
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "{r}");
+}
+
+/// The family of [`mirrored_letter_font`].
+const MIRRORED_LETTER_FAMILY: &str = "Retype Mirrored Crowd";
+
+/// A face of `count` glyphs, each `letter` (in document space, y down) turned by another angle and
+/// mirrored, mapped to the Yi syllables from U+A000 on (private-use characters are not matched). A
+/// mirror image is no turn of the letter, so these glyphs are close in proportion but do not fit.
+fn mirrored_letter_font(letter: &kurbo::BezPath, count: usize) -> Vec<u8> {
+    use kurbo::{Affine, Shape};
+    let bb = letter.bounding_box();
+    // Written y down where the font is y up: each glyph is the letter mirrored top to bottom.
+    let at = Affine::translate((350.0, 350.0)) * Affine::scale(600.0 / bb.height()) * Affine::translate(-bb.center().to_vec2());
+    let glyphs: Vec<vectorcraft_text::FileGlyph> = (0..count)
+        .map(|i| vectorcraft_text::FileGlyph {
+            ch: char::from_u32(0xA000 + i as u32).unwrap(),
+            outline: Affine::rotate_about(std::f64::consts::TAU * i as f64 / count as f64, kurbo::Point::new(350.0, 350.0)) * at * letter.clone(),
+            advance: 700.0,
+        })
+        .collect();
+    let info = vectorcraft_text::FileFontInfo {
+        family: MIRRORED_LETTER_FAMILY.into(),
+        style: "Regular".into(),
+        postscript: "RetypeMirroredCrowd-Regular".into(),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    vectorcraft_text::build_file_font(&info, &glyphs).unwrap()
+}
+
+#[test]
+fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_in_its_neighbors_face() {
+    use kurbo::Shape;
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let threshold = super::image::threshold_param("type.retype", &json!({})).unwrap();
+    let (mut letters, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(threshold)).unwrap();
+    letters.sort_by(|a, b| a.path.bounding_box().x0.total_cmp(&b.path.bounding_box().x0));
+    assert_eq!(letters.len(), 4, "T, y, p and e");
+    let y = letters[1].path.clone();
+    let db = vectorcraft_text::FontDb::global();
+    // The crowd has more outlines close to the y than near matching can compare.
+    db.add_font(mirrored_letter_font(&y, 320));
+    let (crowd, source) = (db.face(MIRRORED_LETTER_FAMILY, "Regular").unwrap(), db.face("Source Sans 3", "Regular").unwrap());
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(letters.iter().map(|pc| (&pc.path, &[][..])), tolerance);
+    let build = |faces| vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &keys, &near);
+    let index = build(vec![source.clone(), crowd]);
+    let groups = vec![vec![]; letters.len()];
+    let mut found = super::match_pieces(&letters, &groups, &[&index], 0.0, tolerance);
+    assert!(found[1].is_empty(), "the y matches nothing in the first index");
+    let build_shared = |faces, near: &[vectorcraft_text::retype::NearKey]| {
+        vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &std::collections::BTreeSet::new(), near)
+    };
+    let mut no_votes = vec![vec![]; letters.len()];
+    assert!(super::matched_in_shared_faces(&letters, &mut no_votes, |_, _| panic!("no faces to index"), 0.0, tolerance).is_empty());
+    let mut empty_index = found.clone();
+    assert!(super::matched_in_shared_faces(&letters, &mut empty_index, |_, _| Default::default(), 0.0, tolerance).is_empty());
+    assert!(empty_index[1].is_empty(), "a failed retry leaves the shape unmatched");
+    let rescued = super::matched_in_shared_faces(&letters, &mut found, build_shared, 0.0, tolerance);
+    assert!(
+        rescued.contains(&1) && found[1].iter().flatten().any(|m| m.face.id() == source.id() && m.ch == 'y'),
+        "shared-face matching finds the Source Sans 3 y"
+    );
+    // The T, p and e are glyphs of Source Sans 3, so the y is looked for among its glyphs too. Both
+    // families are named, so both are among the faces compared first, whatever else is loaded.
+    let r = s.execute("type.retype", &json!({"installed": false, "fonts": ["Source Sans 3", MIRRORED_LETTER_FAMILY]})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "{r}");
+    assert_eq!((r["unmatched"].clone(), r["imageLettersUnmatched"].clone()), (json!([]), json!(0)), "{r}");
+
+    letters[2].path = kurbo::BezPath::new();
+    letters[2].image = None;
+    for i in 0..9 {
+        let x = f64::from(i) * 10.0;
+        letters[2].path.extend(kurbo::Rect::new(x, 0.0, x + 5.0, 5.0).to_path(0.1).iter());
+    }
+    found[2].clear();
+    let rescued = super::matched_in_shared_faces(&letters[1..3], &mut found[1..3], |_, _| panic!("unexpected index build"), tolerance, tolerance);
+    assert!(rescued.is_empty());
+}
+
+#[test]
+fn shared_face_retry_only_indexes_the_highest_ranked_faces() {
+    use vectorcraft_text::{FontDb, FontFace, retype::RetypeIndex};
+
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Typ", "size": 36}));
+    let (pieces, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(g)], None).unwrap();
+    let db = FontDb::global();
+    let faces = [
+        ("Source Sans 3", "Regular"),
+        ("Source Sans 3", "Bold"),
+        ("Source Sans 3", "Semibold"),
+        ("Source Sans 3", "Italic"),
+        ("Source Serif 4", "Regular"),
+    ]
+    .map(|(family, style)| db.face(family, style).unwrap());
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(pieces.iter().map(|pc| (&pc.path, &[][..])), tolerance);
+    let index = RetypeIndex::build_near(db, [faces[0].clone()], &keys, &near);
+    let t = index.all_matches(&pieces[0].path).into_iter().find(|m| m.ch == 'T').unwrap();
+    // All five faces match one part. The last one also matches a second part. Two matches of the
+    // bold face on the same part count as one vote, using that part's closest match.
+    let candidate = |face: usize, residual: f64| {
+        let mut m = t.clone();
+        m.face = faces[face].clone();
+        m.residual = residual;
+        m.exact = false;
+        m
+    };
+    let mut found = vec![
+        vec![vec![candidate(0, 0.01), candidate(1, 0.04), candidate(1, 0.02), candidate(2, 0.03), candidate(3, 0.02), candidate(4, 0.04)]],
+        vec![vec![candidate(4, 0.04)]],
+        vec![],
+    ];
+    let build_calls = std::cell::Cell::new(0);
+    let build = |ranked: Vec<std::sync::Arc<FontFace>>, near: &[vectorcraft_text::retype::NearKey]| {
+        build_calls.set(build_calls.get() + 1);
+        assert_eq!(ranked.iter().map(|f| f.id()).collect::<Vec<_>>(), [4, 0, 1, 3].map(|i| faces[i].id()));
+        assert_eq!(near, &[vectorcraft_text::retype::near_key(&pieces[2].path).unwrap()]);
+        RetypeIndex::default()
+    };
+    assert!(super::matched_in_shared_faces(&pieces, &mut found, build, tolerance, 0.0).is_empty());
+    assert_eq!(build_calls.get(), 1);
+    assert!(found[2].is_empty());
+}
+
+#[test]
+fn shared_face_retry_skips_new_keys_after_the_limit_and_keeps_known_keys() {
+    use kurbo::Shape;
+    let limit = vectorcraft_text::retype::MAX_NEAR_KEYS;
+    let piece = |i: usize| super::Piece {
+        id: NodeId(i as u64),
+        parent: None,
+        after_barrier: false,
+        path: kurbo::Rect::new(0.0, 0.0, 1.0, (i + 1) as f64).to_path(0.1),
+        nonzero: true,
+        filled: true,
+        appearance: vectorcraft_doc::Appearance::default(),
+        opacity: 1.0,
+        blend: vectorcraft_color::BlendMode::Normal,
+        keeps_outline: false,
+        image: None,
+    };
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let mut pieces: Vec<_> = (0..=limit).map(piece).collect();
+    pieces.push(piece(0));
+    let mut kept = piece(0);
+    kept.keeps_outline = true;
+    pieces.push(kept);
+    let mut image = piece(0);
+    image.image = Some(NodeId(1));
+    pieces.push(image);
+    let found = vec![vec![]; pieces.len()];
+
+    let (misses, keys) = super::shared_face_misses(&pieces, &found, tolerance, 0.0);
+    assert_eq!(misses.len(), limit + 1, "one shape per distinct key and one repeat");
+    assert_eq!(misses[limit - 1], (limit - 1, tolerance), "the last new key that fits");
+    assert_eq!(misses[limit], (limit + 1, tolerance), "the late repeat still gets a retry");
+    assert_eq!(keys.len(), limit);
+}
+
+#[test]
+fn an_image_whose_pixels_are_missing_or_unreadable_stops_the_command_and_changes_nothing() {
+    for bytes in [None, Some(vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3])] {
+        let mut s = session();
+        let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+        let broken = bytes.is_some();
+        s.edit("test", |d, _| {
+            let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("an image") };
+            let key = im.key.clone();
+            match &bytes {
+                None => d.images.remove(&key),
+                Some(b) => d.images.insert(key, vectorcraft_doc::ImageBlob::png(b.clone())),
+            };
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("type.retype", &json!({})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.is_empty(), "broken data {broken}: an error");
+        assert!(e.contains(if broken { "could not decode image" } else { "missing" }), "{e}");
+        assert_eq!(s.doc().unwrap().doc, before, "broken data {broken}");
+        assert_eq!(s.doc().unwrap().selection.objects.to_vec(), vec![NodeId(img)]);
+    }
+}
+
+#[test]
+fn punctuation_after_a_word_in_an_image_stays_with_it() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "re-type it.", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["re-type it."]), "{r}");
+}
+
+#[test]
+fn image_parts_stacked_over_a_letter_join_it_and_rows_read_in_order() {
+    use kurbo::Shape;
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| kurbo::Rect::new(x0, y0, x1, y1).to_path(0.1);
+    // Row one: a stem with a dot over it (an i), then a bar; row two, below: a bar under the i's
+    // dot's column, one line gap away (not its part).
+    let parts = vec![rect(30.0, 0.0, 40.0, 50.0), rect(0.0, 20.0, 10.0, 50.0), rect(0.0, 5.0, 10.0, 14.0), rect(0.0, 80.0, 10.0, 130.0)];
+    let letters = super::image::grouped(parts);
+    assert_eq!(letters.len(), 3, "the dot joins its stem: {letters:?}");
+    let ordered: Vec<kurbo::Rect> = super::image::reading_order(letters).iter().map(kurbo::Shape::bounding_box).collect();
+    assert_eq!(
+        ordered,
+        vec![kurbo::Rect::new(0.0, 5.0, 10.0, 50.0), kurbo::Rect::new(30.0, 0.0, 40.0, 50.0), kurbo::Rect::new(0.0, 80.0, 10.0, 130.0)]
+    );
+    // A small part nearer the letter below than the one above joins the one below.
+    let parts = vec![rect(0.0, 0.0, 10.0, 50.0), rect(0.0, 62.0, 10.0, 70.0), rect(0.0, 74.0, 10.0, 120.0)];
+    let letters = super::image::grouped(parts);
+    let boxes: Vec<kurbo::Rect> = letters.iter().map(kurbo::Shape::bounding_box).collect();
+    assert_eq!(boxes, vec![kurbo::Rect::new(0.0, 0.0, 10.0, 50.0), kurbo::Rect::new(0.0, 62.0, 10.0, 120.0)]);
+    // A period ending one row, just above a letter of the next row, stays on its own row.
+    let parts = vec![rect(0.0, 0.0, 20.0, 50.0), rect(25.0, 44.0, 31.0, 50.0), rect(24.0, 60.0, 40.0, 110.0)];
+    assert_eq!(super::image::grouped(parts).len(), 3);
+    // A mark of two parts that each join the other (the lower one is stacked under the upper, and
+    // the upper is paired over the lower) is one letter beside the letter.
+    let parts = vec![rect(0.0, 0.0, 20.0, 100.0), rect(30.0, 40.0, 36.0, 70.0), rect(30.0, 75.0, 36.0, 86.0)];
+    let boxes: Vec<kurbo::Rect> = super::image::grouped(parts).iter().map(kurbo::Shape::bounding_box).collect();
+    assert_eq!(boxes, vec![kurbo::Rect::new(0.0, 0.0, 20.0, 100.0), kurbo::Rect::new(30.0, 40.0, 36.0, 86.0)]);
+}
+
+#[test]
+fn a_mark_raised_over_lowercase_letters_reads_in_their_row() {
+    use kurbo::Shape;
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| kurbo::Rect::new(x0, y0, x1, y1).to_path(0.1);
+    let order =
+        |parts: Vec<kurbo::BezPath>| -> Vec<kurbo::Rect> { super::image::reading_order(parts).iter().map(kurbo::Shape::bounding_box).collect() };
+    // Four lowercase letters with an apostrophe above the gap after the third, clear of them all.
+    let mark = kurbo::Rect::new(41.0, 10.0, 44.0, 22.0);
+    let mut parts: Vec<kurbo::BezPath> = [0.0, 15.0, 30.0, 45.0].iter().map(|x| rect(*x, 30.0, x + 10.0, 60.0)).collect();
+    parts.insert(2, rect(mark.x0, mark.y0, mark.x1, mark.y1));
+    let ordered = order(parts);
+    assert_eq!(ordered.len(), 5);
+    assert!(ordered.windows(2).all(|w| w[0].x0 < w[1].x0), "one row, from the left: {ordered:?}");
+    assert_eq!(ordered.iter().position(|r| *r == mark), Some(3), "after the third letter");
+    // A row of small print as long as the row below stays a row of its own, above it.
+    let mut parts: Vec<kurbo::BezPath> = (0..6).map(|i| rect(i as f64 * 12.0, 0.0, i as f64 * 12.0 + 8.0, 10.0)).collect();
+    parts.extend((0..3).map(|i| rect(i as f64 * 30.0, 14.0, i as f64 * 30.0 + 20.0, 54.0)));
+    let ordered = order(parts);
+    assert_eq!(ordered.len(), 9);
+    assert!(ordered[..6].iter().all(|r| r.height() < 20.0) && ordered[6..].iter().all(|r| r.height() > 20.0), "{ordered:?}");
+}
+
+#[test]
+fn a_lowercase_contraction_in_an_image_reads_in_order() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "we're", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["we're"]), "{r}");
+}
+
+#[test]
+fn an_apostrophe_in_an_image_reads_in_its_place() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "don't stop", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["don't stop"]), "{r}");
+}
+
+#[test]
+fn punctuation_of_two_parts_in_an_image_is_one_letter() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "Hi! Why? a:b; c=d", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Hi! Why? a:b; c=d"]), "{r}");
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "Say \"Hello\"", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Say \"Hello\""]), "{r}");
+}
+
+#[test]
+fn specks_of_ink_apart_from_the_lettering_are_dropped() {
+    use kurbo::Shape;
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    let mut art = outline_of(&s, g);
+    // Dots and a short bar well away from the word, as a scan's dust would be, two of the dots
+    // close together.
+    for (x, y) in [(40.0, 220.0), (180.0, 300.0), (320.0, 200.0), (100.0, 300.0), (106.0, 302.0)] {
+        art.extend(kurbo::Circle::new((x, y), 1.5).to_path(0.05).iter());
+    }
+    art.extend(kurbo::Rect::new(300.0, 320.0, 305.0, 321.0).to_path(0.05).iter());
+    let (png, _) = drawn(&art, 3.0, 12.0);
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    placed_image(&mut s, &png);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "{r}");
+    assert_eq!(r["imageLettersUnmatched"], json!(0), "{r}");
+}
+
+#[test]
+fn an_image_past_the_part_limit_keeps_whole_rows() {
+    use kurbo::Shape;
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| kurbo::Rect::new(x0, y0, x1, y1).to_path(0.1);
+    // Row one: an i (stem, and its dot listed last) and a bar; row two: two bars.
+    let parts = vec![
+        rect(0.0, 20.0, 10.0, 50.0),
+        rect(30.0, 0.0, 40.0, 50.0),
+        rect(0.0, 100.0, 10.0, 150.0),
+        rect(30.0, 100.0, 40.0, 150.0),
+        rect(0.0, 5.0, 10.0, 14.0),
+    ];
+    let boxes = |ps: &[kurbo::BezPath]| ps.iter().map(kurbo::Shape::bounding_box).collect::<Vec<_>>();
+    let all = boxes(&parts);
+    // Room for four: row one whole, the i's dot included, and nothing of row two.
+    let (kept, cut) = super::image::kept_parts(parts.clone(), 4).unwrap();
+    assert!(cut);
+    let mut want = vec![all[4], all[0], all[1]];
+    let mut got = boxes(&kept);
+    for v in [&mut want, &mut got] {
+        v.sort_by(|a, b| (a.y0, a.x0).partial_cmp(&(b.y0, b.x0)).unwrap());
+    }
+    assert_eq!(got, want);
+    // Room for two: not even row one fits.
+    assert_eq!(super::image::kept_parts(parts.clone(), 2).unwrap(), (vec![], true));
+    // Room for all.
+    assert!(!super::image::kept_parts(parts.clone(), 5).unwrap().1);
+}
+
+#[test]
+fn raised_quotation_strokes_pair_above_a_lowercase_row() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "say \"ooo\"", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["say \"ooo\""]), "{r}");
+    assert_eq!(r["imageLettersUnmatched"], json!(0), "{r}");
+}
+
+#[test]
+fn raised_strokes_need_a_nearby_row_and_a_close_aligned_pair() {
+    use kurbo::{Rect, Shape};
+    let rect = |x0, y0, x1, y1| Rect::new(x0, y0, x1, y1).to_path(0.1);
+    for (right, row, count) in [
+        (rect(14.0, 0.0, 16.0, 5.0), rect(20.0, 6.0, 28.0, 20.0), 2),
+        (rect(18.0, 0.0, 20.0, 5.0), rect(24.0, 6.0, 32.0, 20.0), 3),
+        (rect(14.0, 3.0, 16.0, 8.0), rect(20.0, 9.0, 28.0, 23.0), 3),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(20.0, 30.0, 28.0, 44.0), 3),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(20.0, 6.0, 28.0, 10.0), 3),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(18.0, 6.0, 26.0, 14.0), 2),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(18.0, 4.0, 26.0, 12.0), 2),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(18.0, 2.0, 26.0, 10.0), 3),
+    ] {
+        let grouped = super::image::grouped(vec![rect(10.0, 0.0, 12.0, 5.0), right, row]);
+        assert_eq!(grouped.len(), count);
+    }
+}
+
+#[test]
+fn images_past_the_piece_limit_are_validated_before_any_replacement() {
+    for data in [None, Some(vec![0, 1, 2]), Some(vec![])] {
+        let mut s = session();
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "a", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+        let path = outline_of(&s, g);
+        let (png, _) = drawn(&path, 3.0, 12.0);
+        let (img, _) = placed_image(&mut s, &png);
+        s.edit("test", |d, _| {
+            let parent = d.parent_of(NodeId(g));
+            for _ in 1..super::MAX_PIECES {
+                let id = d.alloc_id();
+                let node = vectorcraft_doc::Node::path(id, craft_geom::PathData::from_bezpath(&path), Default::default());
+                let (_, at, _) = d.position(NodeId(img)).unwrap();
+                d.insert(parent, at, node).unwrap();
+            }
+            let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("image") };
+            let key = im.key.clone();
+            match &data {
+                None => {
+                    d.images.remove(&key);
+                }
+                Some(bytes) if !bytes.is_empty() => {
+                    d.images.insert(key, vectorcraft_doc::ImageBlob::png(bytes.clone()));
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute("type.retype", &json!({"installed": false}));
+        if data.as_ref().is_some_and(Vec::is_empty) {
+            assert_eq!(result.unwrap()["truncated"], json!(true));
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(if data.is_some() { "could not decode image" } else { "missing" }), "{error}");
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn image_background_trace_cancels_and_reuses_only_current_inputs() {
+    for installed in [false, true] {
+        let mut s = session();
+        let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+        let p = json!({"installed": installed});
+        let run = super::RetypeRun::prepare(&s, "type.retype", &p).unwrap().unwrap();
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let cancelled = vectorcraft_doc::cancel::scope(&token, None, || run.search().run());
+        assert!(matches!(cancelled, Err(crate::EngineError::Cancelled)));
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        let stop = token.clone();
+        let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |_, _, _| stop.cancel());
+        let cancelled = vectorcraft_doc::cancel::scope(&token, Some(sink), || run.search().run());
+        assert!(matches!(cancelled, Err(crate::EngineError::Cancelled)), "cancel during tracing");
+        let found = run.search().run().unwrap();
+        assert!(run.current(&s));
+        found.hand_in(&mut s);
+        let r = s.execute("type.retype", &p).unwrap();
+        assert_eq!(r["texts"], json!(["type"]));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        let run = super::RetypeRun::prepare(&s, "type.retype", &p).unwrap().unwrap();
+        run.search().run().unwrap().hand_in(&mut s);
+        // A different threshold must not take the cached shapes.
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("type.retype", &json!({"threshold": 0, "installed": installed})).unwrap_err();
+        assert!(e.to_string().contains("no selected shape matches"));
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.execute("select.set", &json!({"ids": []})).unwrap();
+        assert!(!run.current(&s));
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        assert!(!run.current(&s));
+    }
+}
+
+#[test]
+fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
+    for change in ["none", "threshold", "selection", "content", "document"] {
+        let mut s = session();
+        let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+        let run = super::RetypeRun::prepare(&s, "type.retype", &json!({"installed": false})).unwrap().unwrap();
+        run.search().run().unwrap().hand_in(&mut s);
+        match change {
+            "selection" => {
+                s.execute("select.set", &json!({"ids": []})).unwrap();
+            }
+            "content" => {
+                s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+                s.execute("select.set", &json!({"ids": [img]})).unwrap();
+            }
+            "document" => {
+                s.execute("file.new", &json!({})).unwrap();
+            }
+            _ => {}
+        }
+        let roots = super::selected_roots(&s).unwrap_or_default();
+        let threshold = if change == "threshold" { 0 } else { 128 };
+        let traced = super::installed::traced(&mut s, &roots, threshold);
+        assert_eq!(traced.is_some(), change == "none", "{change}");
+        assert!(super::installed::traced(&mut s, &roots, threshold).is_none(), "consumed once");
+    }
+}
+
+#[test]
+fn image_part_cutoff_keeps_punctuation_pairs_whole() {
+    use kurbo::{Rect, Shape};
+    let rect = |x0, y0, x1, y1| Rect::new(x0, y0, x1, y1).to_path(0.1);
+    let earlier = rect(0.0, -100.0, 10.0, -75.0);
+    let letter = rect(0.0, 0.0, 10.0, 25.0);
+    let upper = rect(15.0, 16.0, 20.0, 21.0);
+    let lower = rect(15.0, 40.0, 20.0, 45.0);
+    let parts = vec![earlier.clone(), letter.clone(), upper.clone(), lower.clone()];
+    assert_eq!(super::image::grouped(vec![letter, upper, lower]).len(), 2, "the dots are one letter");
+    for max in [1, 2, 3] {
+        let (kept, cut) = super::image::kept_parts(parts.clone(), max).unwrap();
+        assert!(cut);
+        assert_eq!(kept, vec![earlier.clone()], "the boundary row must be omitted whole");
+    }
+    assert_eq!(super::image::kept_parts(parts.clone(), parts.len()).unwrap(), (parts, false));
+}
+
+fn image_ancestor_checks(changes: &[&str]) {
+    for &change in changes {
+        let mut s = session();
+        let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36}), 3.0);
+        s.execute("object.group", &json!({})).unwrap();
+        if change == "group_effect" {
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+        }
+        let word = outlined(&mut s, json!({"x": 40, "y": 300, "text": "Word", "size": 24}));
+        s.edit("test", |d, _| {
+            let ids = d.ancestry(NodeId(img)).unwrap();
+            let parent = *ids.iter().rev().nth(1).unwrap();
+            match change {
+                "hidden" => d.node_mut(parent).unwrap().visible = false,
+                "locked" => d.node_mut(parent).unwrap().locked = true,
+                "artboard_locked" => d.artboards[0].locked = true,
+                "layer_hidden" => d.node_mut(ids[0]).unwrap().visible = false,
+                "layer_locked" => d.node_mut(ids[0]).unwrap().locked = true,
+                "group_mask" => {
+                    let art = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::PathData::default(), Default::default());
+                    d.node_mut(parent).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                }
+                "group_clip" => {
+                    let NodeKind::Group { clip, .. } = &mut d.node_mut(parent).unwrap().kind else { panic!("group") };
+                    *clip = true;
+                }
+                "layer_clip" => {
+                    let NodeKind::Layer { clip, .. } = &mut d.node_mut(ids[0]).unwrap().kind else { panic!("layer") };
+                    *clip = true;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        if change == "artboard_locked" {
+            // Selection commands already filter locked artboards; exercise a stale selection.
+            s.doc_mut().unwrap().selection.set([NodeId(img)]);
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute("type.retype", &json!({"installed": false}));
+        if change == "plain" {
+            assert_eq!(result.unwrap()["texts"], json!(["Type"]));
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("are not read"), "{change}: {error}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            // The control shares the layer and artboard, so use mixed selection only for group changes.
+            if !change.starts_with("layer_") && change != "artboard_locked" {
+                s.execute("select.set", &json!({"ids": [img, word]})).unwrap();
+                let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+                assert_eq!(r["texts"], json!(["Word"]));
+                assert_eq!(r["imagesNotRead"], json!([img]));
+            }
+        }
+    }
+}
+
+#[test]
+fn image_letters_do_not_change_the_lone_outline_rule() {
+    for outlines in [1, 2] {
+        let mut s = session();
+        let mut ids = vec![];
+        for i in 0..outlines {
+            ids.push(outlined(&mut s, json!({"x": 40, "y": 100 + i * 100, "text": "S", "size": 36})));
+        }
+        let (img, _) = lettering(&mut s, json!({"x": 250, "y": 100, "text": "S", "size": 36}), 3.0);
+        ids.push(img);
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        assert_eq!(r["texts"].as_array().unwrap().len(), if outlines == 1 { 2 } else { 1 }, "{r}");
+        assert_eq!(r["imageLettersUnmatched"], json!(0));
+        assert_eq!(r["unmatched"].as_array().unwrap().len(), if outlines == 1 { 0 } else { 2 }, "{r}");
+    }
+}
+
+#[test]
+fn zero_room_image_validation_honors_cancellation_before_decode() {
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36}), 3.0);
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let NodeKind::Image(im) = &n.kind else { panic!("image") };
+    assert!(super::image::validate(d, n, im).is_ok());
+    let mut missing = (**d).clone();
+    missing.images.clear();
+    assert!(super::image::validate(&missing, n, im).unwrap_err().to_string().contains("missing"));
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let r = vectorcraft_doc::cancel::scope(&token, None, || super::image::validate(&missing, n, im));
+    assert!(matches!(r, Err(crate::EngineError::Cancelled)), "cancel must precede reading image data");
+}
+
+#[test]
+fn selected_image_children_require_editable_ancestors() {
+    image_ancestor_checks(&["plain", "hidden", "locked", "layer_hidden", "layer_locked", "artboard_locked"]);
+}
+
+#[test]
+fn selected_image_children_in_clipped_ancestors_are_not_read() {
+    image_ancestor_checks(&["group_clip", "layer_clip"]);
+}
+
+#[test]
+fn selected_image_children_in_masked_or_effected_ancestors_are_not_read() {
+    image_ancestor_checks(&["group_mask", "group_effect"]);
+}
+
+#[test]
+fn image_cutoff_ignores_a_distant_tall_part_and_preserves_complete_rows() {
+    use kurbo::{Rect, Shape};
+    let rows: Vec<kurbo::BezPath> = (0..65)
+        .flat_map(|row| {
+            (0..64).map(move |col| Rect::new(col as f64 * 30.0, row as f64 * 40.0, col as f64 * 30.0 + 10.0, row as f64 * 40.0 + 20.0).to_path(0.1))
+        })
+        .collect();
+    for extra in [None, Some(Rect::new(10000.0, 0.0, 10010.0, 100.0)), Some(Rect::new(0.0, -500.0, 10.0, -400.0))] {
+        let mut parts = rows.clone();
+        if let Some(b) = extra {
+            parts.push(b.to_path(0.1));
+        }
+        let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+        assert!(cut);
+        assert!(kept.len() <= 4096 && kept.len() >= 63 * 64, "retained {} parts", kept.len());
+        for row in 0..65 {
+            let count = kept
+                .iter()
+                .filter(|p| {
+                    let b = p.bounding_box();
+                    b.height() == 20.0 && b.y0 == row as f64 * 40.0
+                })
+                .count();
+            assert!(count == 0 || count == 64, "row {row} retained {count} parts");
+        }
+    }
+}
+
+#[test]
+fn an_image_with_no_retained_letters_reports_a_limit_only_when_truncated() {
+    for busy in [false, true] {
+        let mut s = session();
+        // More than 4,096 separate ink parts in one row: none of that row fits.
+        let png = vectorcraft_trace::Raster::from_fn(4097 * 6, 8, |x, y| {
+            if busy && x % 6 < 3 && (2..6).contains(&y) { [0, 0, 0, 255] } else { [255, 255, 255, 255] }
+        })
+        .encode_png();
+        placed_image(&mut s, &png);
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("type.retype", &json!({"installed": false})).unwrap_err().to_string();
+        assert!(e.contains("(0 checked)"), "{e}");
+        assert_eq!(e.contains("processing limit reached"), busy, "{e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn image_cutoff_truncates_dense_pages_with_short_marks() {
+    use kurbo::{Rect, Shape};
+    let parts = (0..100)
+        .flat_map(|row| {
+            (0..64).flat_map(move |col| {
+                let (x, y) = (col as f64 * 30.0, row as f64 * 50.0);
+                [Rect::new(x, y, x + 10.0, y + 20.0).to_path(0.1), Rect::new(x + 15.0, y + 15.0, x + 18.0, y + 18.0).to_path(0.1)]
+            })
+        })
+        .collect();
+    let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+    assert!(cut && !kept.is_empty());
+    assert!(kept.len() <= 4096);
+    for row in 0..100 {
+        let count = kept.iter().filter(|p| (p.bounding_box().y0 / 50.0).floor() == row as f64).count();
+        assert!(count == 0 || count == 128, "row {row} retained {count} parts");
+    }
+}
+
+#[test]
+fn image_cutoff_can_be_cancelled_after_neighbor_work_starts() {
+    use kurbo::{Rect, Shape};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    let parts =
+        (0..100).map(|col| Rect::new(col as f64 * 20.0, 0.0, col as f64 * 20.0 + 5.0, if col % 2 == 0 { 5.0 } else { 20.0 }).to_path(0.1)).collect();
+    let token = CancelToken::new();
+    let seen = Rc::new(Cell::new(false));
+    let sink: cancel::ProgressSink = {
+        let token = token.clone();
+        let seen = seen.clone();
+        Rc::new(move |done, _, _| {
+            if done > 0 {
+                seen.set(true);
+                token.cancel();
+            }
+        })
+    };
+    let result = cancel::scope(&token, Some(sink), || super::image::kept_parts(parts, 50));
+    assert!(seen.get(), "cancellation was requested after the first part");
+    assert!(matches!(result, Err(crate::EngineError::Cancelled)), "{result:?}");
+}
+
+#[test]
+fn image_cutoff_spatial_neighbors_match_exhaustive_search() {
+    use super::image::{Neighbor, PartNeighbors, letter_beside};
+    use kurbo::Rect;
+    let mut boxes: Vec<_> = (0..120)
+        .map(|i| {
+            let x = (i % 12) as f64 * 31.0 - 150.0;
+            let y = (i / 12) as f64 * 39.0 - 200.0;
+            Rect::new(x, y, x + 4.0 + (i % 7) as f64, y + 3.0 + (i % 5) as f64 * 9.0)
+        })
+        .collect();
+    // Equal heights exercise the exhaustive rule's input-order tie break. Wide boxes
+    // cross tree regions without enumerating a coordinate range.
+    boxes.extend([Rect::new(-90.0, -10.0, -80.0, 40.0), Rect::new(80.0, -10.0, 90.0, 40.0), Rect::new(-1e12, 70.0, 1e12, 80.0)]);
+    let index = PartNeighbors::new(&boxes).unwrap();
+    for small in boxes.iter().copied().chain([Rect::new(-1.0, 0.0, 1.0, 5.0), Rect::new(-1e15, 15.0, 1e15, 16.0)]) {
+        assert_eq!(index.neighbor(small), Neighbor::Exact(letter_beside(small, &boxes)), "{small:?}");
+    }
+    let invalid = [Rect::ZERO, Rect::new(0.0, 0.0, f64::INFINITY, 10.0), Rect::new(f64::NAN, 0.0, 1.0, 20.0)];
+    let index = PartNeighbors::new(&invalid).unwrap();
+    for small in invalid {
+        assert_eq!(index.neighbor(small), Neighbor::Exact(None));
+    }
+}
+
+#[test]
+fn image_cutoff_spatial_fallback_keeps_punctuation_pairs_whole() {
+    use super::image::{Neighbor, PartNeighbors};
+    use kurbo::{Rect, Shape};
+    let letter = Rect::new(0.0, 0.0, 10.0, 25.0);
+    let upper = Rect::new(15.0, 16.0, 20.0, 21.0);
+    let lower = Rect::new(15.0, 40.0, 20.0, 45.0);
+    assert_eq!(super::image::grouped(vec![letter.to_path(0.1), upper.to_path(0.1), lower.to_path(0.1)]).len(), 2);
+    // Many overlapping candidates defeat pruning. Their boxes can be arbitrarily wide.
+    let mut boxes: Vec<_> = (0..5000).map(|i| Rect::new(-1e12 - i as f64, 0.0, 1e12, 25.0)).collect();
+    boxes.extend([letter, upper, lower]);
+    assert!(matches!(PartNeighbors::new(&boxes).unwrap().neighbor(upper), Neighbor::Conservative(h) if h >= letter.height()));
+    let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
+    let mut parts = vec![earlier.clone()];
+    parts.extend(boxes.iter().map(|b| b.to_path(0.1)));
+    let (kept, cut) = super::image::kept_parts(parts, 5003).unwrap();
+    assert!(cut);
+    assert_eq!(kept, vec![earlier], "the punctuation row must be omitted whole");
+}
+
+#[test]
+fn image_fill_ignores_discarded_dark_specks() {
+    for speck in [false, true] {
+        let mut s = session();
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+        let (png, _) = drawn(&outline_of(&s, g), 3.0, 20.0);
+        let mut raster = vectorcraft_trace::Raster::decode_to_fit(&png).unwrap();
+        for pixel in raster.rgba.as_chunks_mut::<4>().0 {
+            for channel in &mut pixel[..3] {
+                *channel = 80 + (u16::from(*channel) * 175 / 255) as u8;
+            }
+        }
+        if speck {
+            raster.rgba[..4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+        placed_image(&mut s, &raster.encode_png());
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        assert_eq!(r["texts"], json!(["Type"]));
+        let t = text_of(&s, r["ids"][0].as_u64().unwrap());
+        let vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Rgb { r, g, b }, .. } = t.first_style().fill else {
+            panic!("solid ink")
+        };
+        assert!([r, g, b].iter().all(|c| *c >= 79.0 / 255.0 && *c < 100.0 / 255.0), "retained gray ink: {r} {g} {b}, speck {speck}");
+    }
+}
+
+#[test]
+fn image_cutoff_keeps_close_separate_rows() {
+    use kurbo::{Rect, Shape};
+    let parts = (0..65)
+        .flat_map(|row| {
+            (0..64).map(move |col| Rect::new(col as f64 * 30.0, row as f64 * 32.0, col as f64 * 30.0 + 10.0, row as f64 * 32.0 + 20.0).to_path(0.1))
+        })
+        .collect();
+    let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+    assert!(cut);
+    assert_eq!(kept.len(), 4096);
+    assert!(kept.iter().all(|p| p.bounding_box().y0 < 64.0 * 32.0));
+}
+
+#[test]
+fn zero_threshold_does_not_truncate_images_past_the_piece_limit() {
+    for threshold in [0, 128] {
+        let mut s = session();
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "a", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+        let path = outline_of(&s, g);
+        let (png, _) = drawn(&path, 3.0, 12.0);
+        let (img, _) = placed_image(&mut s, &png);
+        s.edit("test", |d, _| {
+            let parent = d.parent_of(NodeId(g));
+            for _ in 1..super::MAX_PIECES {
+                let id = d.alloc_id();
+                let (_, at, _) = d.position(NodeId(img)).unwrap();
+                d.insert(parent, at, vectorcraft_doc::Node::path(id, craft_geom::PathData::from_bezpath(&path), Default::default())).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let roots = super::selected_roots(&s).unwrap();
+        let (pieces, truncated, _) = super::retype_pieces(&s.doc().unwrap().doc, &roots, Some(threshold)).unwrap();
+        assert_eq!(pieces.len(), super::MAX_PIECES);
+        assert_eq!(truncated, threshold != 0);
+        // An earlier outline omission still reports truncation at threshold zero.
+        let mut repeated = roots.clone();
+        repeated.insert(0, NodeId(g));
+        assert!(super::retype_pieces(&s.doc().unwrap().doc, &repeated, Some(threshold)).unwrap().1);
+        s.edit("test", |d, _| {
+            let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("image") };
+            d.images.remove(&im.key.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(super::retype_pieces(&s.doc().unwrap().doc, &roots, Some(threshold)).err().unwrap().to_string().contains("missing"));
+        s.edit("test", |d, _| {
+            let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("image") };
+            d.images.insert(im.key.clone(), vectorcraft_doc::ImageBlob::png(vec![0, 1, 2]));
+            Ok(())
+        })
+        .unwrap();
+        assert!(super::retype_pieces(&s.doc().unwrap().doc, &roots, Some(threshold)).err().unwrap().to_string().contains("could not decode image"));
+    }
+}
+
+#[test]
+fn image_cutoff_keeps_dots_above_and_below_their_stems() {
+    use kurbo::{Rect, Shape};
+    for below in [false, true] {
+        let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
+        let stem = Rect::new(0.0, 0.0, 10.0, 40.0).to_path(0.1);
+        let dot = if below { Rect::new(0.0, 50.0, 10.0, 60.0) } else { Rect::new(0.0, -20.0, 10.0, -10.0) }.to_path(0.1);
+        let parts = vec![earlier.clone(), stem, dot];
+        assert_eq!(super::image::grouped(parts.clone()).len(), 2);
+        let (kept, cut) = super::image::kept_parts(parts.clone(), 2).unwrap();
+        assert!(cut);
+        assert_eq!(kept, vec![earlier]);
+        assert_eq!(super::image::kept_parts(parts.clone(), 3).unwrap(), (parts, false));
+    }
+}
+
+#[test]
+fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    let mut ring = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    ring.extend(Rect::new(2.0, 2.0, 8.0, 8.0).to_path(0.1).iter());
+    let raster = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| {
+        if (2..8).contains(&x) && (2..8).contains(&y) {
+            [0, 0, 0, 255]
+        } else if x == 0 {
+            [0, 0, 0, 0]
+        } else {
+            [80, 80, 80, 255]
+        }
+    });
+    assert_eq!(super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(80, 80, 80));
+    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 2 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
+    assert_eq!(super::image::ink_color(&dark, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(20, 20, 20));
+    assert_eq!(super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(0, 0, 0));
+    assert_eq!(super::image::ink_color(&raster, 128, &[]).unwrap(), Color::rgb8(0, 0, 0));
+    let mut missing_pixels = raster.clone();
+    missing_pixels.rgba.clear();
+    assert_eq!(super::image::ink_color(&missing_pixels, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(0, 0, 0));
+    let token = CancelToken::new();
+    token.cancel();
+    assert!(matches!(cancel::scope(&token, None, || super::image::ink_color(&raster, 128, &[ring])), Err(crate::EngineError::Cancelled)));
+}
+
+#[test]
+fn image_cutoff_stacked_fallback_keeps_a_dot_with_its_stems() {
+    use kurbo::{Rect, Shape};
+    let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
+    let mut parts = vec![earlier.clone()];
+    parts.extend((0..5000).map(|i| Rect::new(-1e12 - i as f64, 0.0, 1e12, 40.0).to_path(0.1)));
+    parts.push(Rect::new(0.0, 50.0, 10.0, 60.0).to_path(0.1));
+    let (kept, cut) = super::image::kept_parts(parts, 5001).unwrap();
+    assert!(cut);
+    assert_eq!(kept, vec![earlier]);
+}
+
+#[test]
+fn image_letter_room_excludes_omitted_ink_from_the_fill() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    let raster = vectorcraft_trace::Raster::from_fn(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            [80, 80, 80, 255]
+        } else if (10..50).contains(&y) && (60..80).contains(&x) {
+            [0, 0, 0, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let (id, _) = placed_image(&mut s, &raster.encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(id)).unwrap();
+    let NodeKind::Image(img) = &n.kind else { panic!("image") };
+    for room in [0, 1, 2, 3] {
+        let (mut next, mut cut) = (d.peek_next_id(), false);
+        let pieces = super::image::letters(d, n, img, 128, room, &mut next, &mut cut).unwrap();
+        assert_eq!(pieces.len(), room.min(2));
+        assert_eq!(cut, room < 2);
+        if let Some(first) = pieces.first() {
+            let gray = if room == 1 { 80 } else { 0 };
+            assert_eq!(first.appearance.fill_paint(), Paint::solid(Color::rgb8(gray, gray, gray)));
+        }
+    }
+}
+
+#[test]
+fn image_fill_visits_only_edges_crossing_each_scan_row() {
+    use kurbo::{Rect, Shape};
+    let mut path = Rect::new(0.0, 0.0, 20.0, 1000.0).to_path(0.1);
+    for y in (2..998).step_by(4) {
+        path.extend(Rect::new(2.0, f64::from(y), 18.0, f64::from(y + 1)).to_path(0.1).iter());
+    }
+    // This contour lies entirely between sample rows and contributes no crossings.
+    path.extend(Rect::new(2.0, 0.1, 18.0, 0.2).to_path(0.1).iter());
+    let mut edges = super::image::InkEdges::new(&path);
+    let mut visits = 0;
+    for y in 0..1000 {
+        let xs: Vec<_> = edges.crossings(f64::from(y) + 0.5).collect();
+        let hole = (2..998).contains(&y) && y % 4 == 2;
+        assert_eq!(xs.len(), if hole { 4 } else { 2 });
+        visits += xs.len();
+    }
+    assert!(visits < 3000, "inactive hole edges must not be visited: {visits}");
+    assert_eq!(edges.crossings(1000.5).count(), 0);
+    assert_eq!(super::image::InkEdges::new(&kurbo::BezPath::new()).crossings(0.5).count(), 0);
+    let raster = vectorcraft_trace::Raster::from_fn(20, 1000, |x, y| {
+        if (2..18).contains(&x) && (2..998).contains(&y) && y % 4 == 2 { [0, 0, 0, 255] } else { [80, 80, 80, 255] }
+    });
+    assert_eq!(super::image::ink_color(&raster, 128, &[path]).unwrap(), vectorcraft_color::Color::rgb8(80, 80, 80));
+}
+
+#[test]
+fn image_cutoff_retains_raised_marks_with_their_lowercase_context() {
+    use kurbo::{Rect, Shape};
+    let rect = |x0, y0, x1, y1| Rect::new(x0, y0, x1, y1).to_path(0.1);
+    for (gap, stroke_shift) in [(12.0, 0.0), (16.0, 0.0), (12.0, -1.0), (15.0, -1.0), (16.0, -1.0)] {
+        let mut parts: Vec<_> = (0..2047)
+            .flat_map(|i| {
+                let (x, y) = ((i % 64) as f64 * 30.0, (i / 64) as f64 * 70.0);
+                [rect(x, y, x + 10.0, y + 30.0), rect(x, y - 8.0, x + 10.0, y - 3.0)]
+            })
+            .collect();
+        let marks = [rect(0.0, 2600.0, 2.0, 2616.0), rect(4.0, 2600.0 + stroke_shift, 6.0, 2616.0 + stroke_shift)];
+        let lower = [rect(10.0, 2616.0 + gap, 20.0, 2646.0 + gap), rect(30.0, 2616.0 + gap, 40.0, 2646.0 + gap)];
+        parts.extend(marks);
+        parts.extend(lower);
+        let (kept, cut) = super::image::kept_parts(parts.clone(), 4096).unwrap();
+        assert!(cut);
+        assert_eq!(kept.len(), if gap <= 15.0 { 4094 } else { 4096 }, "gap {gap}");
+        assert_eq!(super::image::kept_parts(parts.clone(), parts.len()).unwrap(), (parts, false));
+    }
+}
+
+#[test]
+fn image_cutoff_baseline_punctuation_does_not_bridge_tight_rows() {
+    use kurbo::{Rect, Shape};
+    for paired in [false, true] {
+        let parts: Vec<_> = (0..65)
+            .flat_map(|row| {
+                (0..32).flat_map(move |col| {
+                    let (x, y) = (col as f64 * 40.0, row as f64 * 32.0);
+                    let mut row =
+                        vec![Rect::new(x, y, x + 10.0, y + 24.0).to_path(0.1), Rect::new(x + 15.0, y + 21.0, x + 18.0, y + 24.0).to_path(0.1)];
+                    if paired {
+                        row.push(Rect::new(x + 15.0, y + 4.0, x + 18.0, y + 7.0).to_path(0.1));
+                    }
+                    row
+                })
+            })
+            .collect();
+        let per_row = if paired { 96 } else { 64 };
+        let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+        assert!(cut);
+        assert_eq!(kept.len(), (4096 / per_row) * per_row);
+        for row in 0..65 {
+            let count = kept.iter().filter(|p| (p.bounding_box().y0 / 32.0).floor() == row as f64).count();
+            assert!(count == 0 || count == per_row, "row {row}: {count}");
+        }
+    }
+}
+
+#[test]
+fn image_cutoff_mixed_height_letters_do_not_bridge_tight_rows() {
+    use kurbo::{Rect, Shape};
+    for (lowercase_height, capital_every) in [(20.0, 2), (22.0, 2), (20.0, 64)] {
+        let parts: Vec<_> = (0..65)
+            .flat_map(|row| {
+                (0..64).map(move |col| {
+                    let (x, y) = (col as f64 * 20.0, row as f64 * 32.0);
+                    let height = if col % capital_every == 0 { 24.0 } else { lowercase_height };
+                    Rect::new(x, y + 24.0 - height, x + 10.0, y + 24.0).to_path(0.1)
+                })
+            })
+            .collect();
+        let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+        assert!(cut);
+        assert_eq!(kept.len(), 4096, "lowercase height {lowercase_height}");
+        for row in 0..65 {
+            let count = kept.iter().filter(|p| (p.bounding_box().y0 / 32.0).floor() == row as f64).count();
+            assert_eq!(count, if row < 64 { 64 } else { 0 }, "row {row}, lowercase height {lowercase_height}");
+        }
+    }
 }

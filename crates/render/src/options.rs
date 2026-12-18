@@ -48,6 +48,8 @@ pub struct RenderOptions {
     pub dim_templates: bool,
     /// Soft proof / separations preview (see [`proof`]).
     pub proof: Option<proof::ProofSetup>,
+    /// Show the actual ink color when one plate is visible in Separations Preview.
+    pub color_single_plate: bool,
     /// Overprint Preview (see [`proof`] for what overprints).
     pub overprint_preview: bool,
     /// Trim View: clip the artwork to the artboards (nothing on the pasteboard is drawn).
@@ -94,6 +96,12 @@ pub struct RenderOptions {
     /// Images are sampled smoothly when scaled or rotated; off, each pixel takes its nearest image
     /// pixel (Pixel Preview with File Handling › Display Bitmaps as Anti-aliased Images off).
     pub smooth_images: bool,
+    /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
+    /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
+    /// images are. Images stacked on one pixel grid follow their stack's rule either way. The
+    /// import's page checks turn it off: the page they compare with draws a PostScript image mask
+    /// as a plain image, which is smoothed.
+    pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).
     pub isolated: Option<NodeId>,
@@ -133,12 +141,34 @@ pub struct RenderOptions {
     /// above 0 it does the same for drop shadows, outer glows and inner glows. No raster made that
     /// way is kept (see `fx`). Off, they render as in a still frame.
     pub dragging: bool,
+    /// Screen views while a 3D and Materials panel control is dragged: 3D effects in Render
+    /// Settings › Rendered draw their image at Low quality (one sample a pixel and draft shadow
+    /// maps). Off, each draws at the quality it holds, as exports and printing do.
+    pub three_d_draft: bool,
     /// Appearance of Black's Rich Black: pure CMYK black (black ink alone at 100%) shows as RGB
     /// black. Off, it shows through the CMYK profile, a dark grey, as other colours do.
     pub rich_black: bool,
     /// Dashed strokes draw as solid lines, without their dashes (the Navigator's Draw Dashed Lines
     /// as Solid Lines). Off, they draw their dashes.
     pub solid_dashes: bool,
+    /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
+    /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
+    /// stroke that paints), and the art does not. Off, everything draws.
+    pub shadows_only: bool,
+    /// Exports, printing and the images of raster effects: an Effect › Rasterize image of more than
+    /// 8.4 million pixels, up to 64 million and at most 32,768 pixels wide, is drawn on its own grid
+    /// in bands, except while interacting or dragging. Each row of the output raster must read at
+    /// most 8.4 million image pixels. Up to 32 bands draw at most 128 million pixels in total,
+    /// with each band at most 32,768 pixels on a side. Each drawing of the export has its own symbol
+    /// and image-stack allowances, as does each pattern tile. When this is off, past a limit, or
+    /// when a band meets an incomplete opacity mask or is denied work, the image uses the drawing's
+    /// resolution and the allowances it had before its bands. A completed banded image charges the
+    /// drawing for one draw. Repeated and discarded bands can spend one extra allowance of each
+    /// kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
+    /// Skipped or discarded eligible bands increment [`crate::rasterize_band_fallbacks`] so the
+    /// export can warn when the image uses the drawing's resolution.
+    /// A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
+    pub rasterize_bands: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -199,6 +229,7 @@ impl Default for RenderOptions {
             hidden: HashSet::new(),
             dim_templates: true,
             proof: None,
+            color_single_plate: false,
             overprint_preview: false,
             trim: false,
             skip_templates: false,
@@ -215,6 +246,7 @@ impl Default for RenderOptions {
             trace_views: false,
             trace_source: None,
             smooth_images: true,
+            hard_image_masks: true,
             isolated: None,
             precise: false,
             supersample: false,
@@ -223,8 +255,11 @@ impl Default for RenderOptions {
             kept_images_only: false,
             interacting: false,
             dragging: false,
+            three_d_draft: false,
             rich_black: false,
             solid_dashes: false,
+            shadows_only: false,
+            rasterize_bands: false,
         }
     }
 }
@@ -243,11 +278,11 @@ pub fn supersample_factor(w: u32, h: u32) -> Option<u32> {
     })
 }
 
-/// Average each `k`×`k` block of `src` (`w`×`h` pixels of 4 premultiplied bytes) into one pixel.
-pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
-    let (ow, oh) = (w / k.max(1), h / k.max(1));
+/// Average each `k`×`k` block of `src` (pixels of 4 premultiplied bytes in rows `w` wide) into one
+/// pixel of `out`, whose rows are `w` / `k` pixels wide.
+pub(crate) fn downsample(src: &[u8], w: usize, k: usize, out: &mut [u8]) {
+    let ow = w / k.max(1);
     let n = (k * k).max(1) as u32;
-    let mut out = vec![0u8; ow * oh * 4];
     for (o, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (ox, oy) = (o % ow.max(1), o / ow.max(1));
         let mut acc = [0u32; 4];
@@ -263,7 +298,6 @@ pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
             *d = ((a + n / 2) / n).min(255) as u8;
         }
     }
-    out
 }
 
 /// For each of `to` pixels spread over `from` (both above 0), the `from` pixels under it and the
@@ -285,11 +319,14 @@ fn area_spans(from: usize, to: usize) -> Vec<Vec<(usize, f64)>> {
         .collect()
 }
 
-/// A rendered image (premultiplied RGBA8, row-major).
-pub struct Rendered {
+/// A rendered image (premultiplied RGBA8, row-major). Its pixels are bytes, or, from
+/// [`crate::Renderer::render_words`], words of four bytes that hold each pixel's bytes in memory
+/// in the same order: a buffer aligned to four bytes, which a 4-byte pixel type can take over
+/// without a copy.
+pub struct Rendered<P = Vec<u8>> {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
 
 impl Rendered {
@@ -352,6 +389,10 @@ impl Rendered {
     /// Encode as PNG without metadata (thumbnails, screenshots, embedded rasters; exports use
     /// [`encode`]).
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
+        self.to_png_with(craft_image_codecs::PngCompression::Default)
+    }
+    /// [`Self::to_png`] with the zlib effort `compression`.
+    pub fn to_png_with(&self, compression: craft_image_codecs::PngCompression) -> Result<Vec<u8>, String> {
         let img = craft_image_codecs::Image::from_raw(
             self.width,
             self.height,
@@ -360,8 +401,8 @@ impl Rendered {
             self.to_straight(),
         )
         .map_err(|e| format!("PNG encoding failed: {e}"))?;
-        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map_err(|e| format!("PNG encoding failed: {e}"))
+        let options = craft_image_codecs::EncodeOptions { png_compression: compression, ..Default::default() };
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).map_err(|e| format!("PNG encoding failed: {e}"))
     }
     /// Each pixel's grey level and alpha: the Rec. 709 luma of its straight colour, with `bilevel`
     /// black below 128 and white from there up. A clear pixel is white: no ink where a fill
@@ -421,7 +462,7 @@ impl Rendered {
     }
     /// Encode as lossless WebP.
     pub fn to_webp(&self) -> Result<Vec<u8>, String> {
-        encode::webp(self, None)
+        encode::webp(self, None, false)
     }
     /// Straight-alpha RGBA at (x, y).
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {

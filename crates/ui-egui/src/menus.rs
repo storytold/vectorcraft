@@ -67,7 +67,7 @@ mod invoke;
 mod labels;
 pub(crate) mod model;
 pub mod native;
-mod run;
+pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
 mod slots;
 mod state;
@@ -76,6 +76,7 @@ mod tree;
 mod ui_commands;
 
 pub use context::context_items;
+pub(crate) use context::shown_labels;
 #[cfg(test)]
 use entries::flatten;
 pub use entries::{InsertableItem, MenuEntry, context_entries, insertable, insertable_items, menu_entries, plays_in_app, shown_label};
@@ -83,16 +84,21 @@ pub(crate) use invoke::graph_dialog;
 pub use invoke::{click_target, invoke};
 #[cfg(test)]
 pub(crate) use labels::effect_item_label;
-pub(crate) use labels::shows_a_name;
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};
+pub(crate) use labels::{flip_state, shows_a_name};
 pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, lists_plugin};
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
 pub use run::{check_params, run_ui_command};
 pub(crate) use run::{normalize_panel, opt_bool, opt_index, opt_number};
 #[cfg(test)]
 use slots::RECENT_FONT_IDS;
+#[cfg(test)]
+pub(crate) use state::WHY_OFF_ASKED;
 pub use state::{checked, enabled, plugin_revision, shortcut_of, shown_state};
-pub(crate) use state::{command_shortcuts, why_off};
+pub(crate) use state::{
+    command_shortcuts, covered_document, hidden_by_home, home_covers_document, reveal_changed, reveal_covered_changes, shown_state_with, toggle_on,
+    why_off,
+};
 pub(crate) use submenus::PATH_EFFECTS;
 pub use tree::{Listed, menu_tree, menu_tree_named};
 pub use ui_commands::UI_COMMANDS;

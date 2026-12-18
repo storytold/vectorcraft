@@ -1,15 +1,20 @@
 //! File › Scripts › Other Script… (`ui.runScript`): the chooser, the warning and its preference,
 //! a run advanced frame by frame, Stop, and the questions a run and quitting ask.
 
+use std::sync::{Arc, Mutex};
+
 use craft::host::{PickKind, Picked};
 use craft::ui::dialog::{DialogResult, StackDialog};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::clipboard::SVG;
 use vectorcraft_engine::cmd::scripts::TOO_LARGE;
 use vectorcraft_engine::script::MAX_SOURCE_BYTES;
 use vectorcraft_engine::script::folder::Clock;
 
-use super::script_dialogs::{cancel, confirm, frame, is_open, key, open_id, pump, set};
+use super::script_dialogs::{cancel, confirm, fields, frame, is_open, key, open_id, pump, set};
+use super::sysclip::{Board, fake, writes, written};
+use crate::dialogs::script_check;
 use crate::dialogs::script_run::{
     self, BY_PERSON, CLOSE_KIND, FilesAnswer, GROWTH_KIND, GrowthQuestion, KIND, PICKER_KIND, RunQuestion, ScriptFiles,
 };
@@ -191,7 +196,7 @@ fn only_js_and_jsx_files_are_taken() {
     let mut app = app();
     for name in ["a.txt", "a.jsxbin", "a"] {
         let e = menus::run_ui_command(&mut app, "ui.runScript", &json!({ "path": name })).unwrap().unwrap_err();
-        assert!(e.contains(".js or .jsx"), "{name}: {e}");
+        assert!(e.contains(".js, .mjs or .jsx"), "{name}: {e}");
     }
     assert!(!app.any_dialog_open());
     assert!(!is_open::<RunQuestion>(&app));
@@ -210,6 +215,36 @@ fn stop_puts_the_document_back_and_says_so() {
     finish(&mut app);
     assert_eq!(objects(&app), 0);
     assert_eq!(app.ui.status, "The script was stopped and its changes were undone");
+}
+
+#[test]
+fn set_active_artboard_index_shows_the_artboard_in_the_view() {
+    let mut app = app();
+    app.session.prefs.show_external_script_warning = false;
+    app.run("artboard.new", json!({"x": 1000, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.views[0].artboard = 0;
+    let source = "app.activeDocument.artboards.setActiveArtboardIndex(1);";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": source })).unwrap().unwrap();
+    finish(&mut app);
+    assert_eq!(app.views[0].artboard, 1);
+}
+
+#[test]
+fn the_artboard_tool_follows_the_artboard_a_script_makes_active() {
+    let mut app = app();
+    app.session.prefs.show_external_script_warning = false;
+    app.run("artboard.new", json!({"x": 1000, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.run("artboard.new", json!({"x": 2000, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.select_tool("artboard");
+    crate::panels::artboards::select(&mut app, 2);
+    // A run starts the tool afresh; it keeps the view's active artboard, then the one the script chose.
+    for (source, active) in [("vc.log(1);", 2), ("app.activeDocument.artboards.setActiveArtboardIndex(1);", 1)] {
+        menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": source })).unwrap().unwrap();
+        finish(&mut app);
+        assert_eq!(app.views[0].artboard, active, "{source}");
+        assert_eq!(app.session.tool_options()["active"], json!(active), "{source}");
+        assert_eq!(app.session.tool_options()["selected"], json!([active]), "{source}");
+    }
 }
 
 #[test]
@@ -244,6 +279,17 @@ fn a_picked_script_goes_to_the_warning() {
     finish(&mut app);
     assert_eq!(objects(&app), 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_web_pick_of_a_mjs_file_runs_as_a_module() {
+    let mut app = app();
+    app.session.prefs.show_external_script_warning = false;
+    // `export` is a syntax error outside a module, and `this` is undefined at a module's top.
+    let module = format!("export var a = 1;\nif (this !== undefined) throw new Error('not a module');\n{DRAW}");
+    script_run::picked_script(&mut app, Picked::Contents(vec![("Picked.MJS".into(), module.into_bytes())])).unwrap();
+    finish(&mut app);
+    assert_eq!(objects(&app), 2, "{}", app.ui.status);
 }
 
 #[test]
@@ -307,6 +353,51 @@ fn finished_background_work_waits_for_the_run_to_end() {
     finish(&mut app);
     app.poll_finished_work();
     assert!(app.opening.activate.is_empty());
+}
+
+/// The selection a script changes reaches a plug-in that reacts to `selection.changed` in the
+/// frame the script ends in: once it has ended, nothing asks for another frame.
+#[test]
+fn a_finished_run_delivers_its_plugin_events_in_the_frame_it_ends() {
+    use vectorcraft_plugins::wat as tpl;
+
+    /// Removes the plug-in when the test ends, failed or not: the registry serves every session in
+    /// the process.
+    struct Remove(&'static str);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            vectorcraft_plugins::registry::remove(self.0);
+        }
+    }
+
+    let mut app = app();
+    app.session.prefs.show_external_script_warning = false;
+    app.session.allow_plugin_grants_from_requests();
+    let id = "test.UI.script_run_events";
+    let _remove = Remove(id);
+    let grant = json!(["progress", "events"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Run Events","kind":"filter","api":2,"permissions":{grant},"events":["selection.changed"]}}"#);
+    // The handler writes the event as an information line, which the status bar does not show, so
+    // the plug-in leaves the status bar of other tests' sessions alone; this thread's app keeps
+    // what it took ([`VectorcraftApp::take_event_notices_taken`]).
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
+    app.poll_finished_work();
+    let _ = crate::VectorcraftApp::take_event_notices_taken();
+    let source = format!("{DRAW} vc.run('select.all', {{}});");
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": source })).unwrap().unwrap();
+    let ctx = egui::Context::default();
+    for _ in 0..10_000 {
+        if !app.session.script_running() {
+            break;
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx()));
+        out.textures_delta.clear();
+    }
+    assert!(!app.session.script_running(), "the script did not end");
+    let ran: Vec<String> = crate::VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0].contains("selection.changed"), "{ran:?}");
 }
 
 #[test]
@@ -610,6 +701,271 @@ fn a_scripts_file_dialog_keeps_at_most_2048_picked_files() {
     assert_eq!(files_fields(&app).unwrap()["leftOut"], true);
     cancel(&mut app, PICKER_KIND);
     finish(&mut app);
+}
+
+/// Whether the app wrote the fake system clipboard since `seen` writes, once the formats it is making
+/// are written. `seen` becomes the new count.
+fn offered(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>, seen: &mut usize) -> bool {
+    let _ = app.written_clipboard_text();
+    let now = writes(board);
+    std::mem::replace(seen, now) != now
+}
+
+#[test]
+fn a_scripts_copy_is_offered_to_other_apps_when_the_run_ends() {
+    let (fake, board) = fake();
+    let services = crate::Services { clipboard: Some(Box::new(fake)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({})).unwrap();
+    app.session.prefs.show_external_script_warning = false;
+    let mut seen = writes(&board);
+    let draw = "vc.run('shape.rectangle', {x:0,y:0,width:10,height:10});";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": draw })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(!offered(&mut app, &board, &mut seen), "a run without a Copy offers nothing");
+    let copy = "vc.run('select.all', {}); app.copy();";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": copy })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(offered(&mut app, &board, &mut seen));
+    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
+    // A Copy of what the clipboard already holds is offered again.
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": copy })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(offered(&mut app, &board, &mut seen));
+    // A Copy inside a batch of commands counts too, also of what the clipboard already holds.
+    let batch = "vc.run('select.all', {}); vc.run('command.batch', {commands: [{command: 'edit.copy', params: {}}]});";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": batch })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(offered(&mut app, &board, &mut seen));
+    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
+    // A clipboard an import replaced after the Copy is not offered.
+    let import =
+        "app.copy(); vc.run('clipboard.importSvg', {svg: '<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"5\" height=\"5\"/></svg>'});";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": import })).unwrap().unwrap();
+    finish(&mut app);
+    assert_eq!(app.ui.status, "Ran script");
+    assert!(!offered(&mut app, &board, &mut seen));
+    // An import in a batch that fails and is rolled back leaves the copied clipboard to be offered.
+    let rolled_back = "app.copy(); try { vc.run('command.batch', {commands: [{command: 'clipboard.importSvg', params: {svg: '<svg \
+                       xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"5\" height=\"5\"/></svg>'}}, {command: 'no.such', params: {}}]}); } \
+                       catch (e) {}";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": rolled_back })).unwrap().unwrap();
+    finish(&mut app);
+    assert_eq!(app.ui.status, "Ran script");
+    assert!(offered(&mut app, &board, &mut seen));
+    // A run that copies and then fails leaves the clipboard and what other apps were offered alone.
+    let fails = "app.cut(); throw new Error('stop');";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": fails })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(!offered(&mut app, &board, &mut seen));
+    assert_eq!(objects(&app), 1);
+    // A Copy with nothing selected copies nothing, and other apps keep what they were offered.
+    let empty = "vc.run('select.none', {}); app.copy();";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": empty })).unwrap().unwrap();
+    finish(&mut app);
+    assert_eq!(app.ui.status, "Ran script");
+    assert!(!offered(&mut app, &board, &mut seen));
+    // A run that automation takes to its end at once offers its Copy too.
+    app.session.script_frames = false;
+    let reply = app.run("script.run", json!({ "source": copy, "name": "t.js" })).unwrap();
+    assert_eq!(reply["copied"], true);
+    assert!(offered(&mut app, &board, &mut seen));
+    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
+}
+
+/// The texts the open warning draws, after a few frames of the whole app.
+fn dialog_texts(app: &mut VectorcraftApp) -> Vec<String> {
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 4000.0));
+    let mut out = None;
+    for i in 0..4 {
+        let raw = egui::RawInput { time: Some(0.1 * f64::from(i)), screen_rect: Some(screen), ..Default::default() };
+        out = Some(crate::testing::app_frame(app, &ctx, raw));
+    }
+    let out = out.unwrap();
+    crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_string()).collect()
+}
+
+/// The warning before a run lists the files the script writes, read without running it.
+#[test]
+fn the_warning_lists_the_files_a_script_writes() {
+    let mut app = app();
+    let source = "var f = new File(Folder.temp + '/out.txt');\nf.open('w');\nf.write('x');\nf.close();\n";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": source, "name": "write.js"})).unwrap().unwrap();
+    assert!(!app.session.script_running());
+    let texts = dialog_texts(&mut app);
+    let writes = script_check::outside_label("filesWritten").unwrap();
+    assert!(texts.iter().any(|t| t.starts_with(writes) && t.contains("(w)")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == script_check::need_label("files").unwrap()), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Outside the document:"), "{texts:?}");
+    // The warning lists the report as `reaches`, which `ui.dialog.set` cannot change.
+    assert_eq!(fields(&app, KIND)["reaches"]["outside"][0]["id"], "filesWritten");
+    assert!(set(&app, KIND, "reaches", json!(null)).is_err());
+    assert_eq!(fields(&app, KIND)["reaches"]["outside"][0]["id"], "filesWritten");
+    cancel(&mut app, KIND);
+    finish(&mut app);
+}
+
+/// A script that reaches nothing outside the document gets the warning with nothing more.
+#[test]
+fn the_warning_for_a_script_that_reaches_nothing_lists_nothing_more() {
+    let mut app = app();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": DRAW, "name": "draw.js"})).unwrap().unwrap();
+    let texts = dialog_texts(&mut app);
+    assert!(texts.iter().any(|t| t.starts_with("A script can change the open documents")), "{texts:?}");
+    for heading in ["Outside the document:", "Includes:", "VectorCraft read this script without running it."] {
+        assert!(!texts.iter().any(|t| t == heading), "{heading}: {texts:?}");
+    }
+    assert!(confirm(&mut app, KIND));
+    finish(&mut app);
+    assert_eq!(objects(&app), 2);
+}
+
+/// A script file's warning also lists what the files its `#include` lines name reach.
+#[test]
+fn the_warning_lists_what_a_scripts_included_files_reach() {
+    let mut app = app();
+    let dir = folder("includes");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(dir.join("main.jsx"), "#include 'lib/net.jsxinc'\n").unwrap();
+    std::fs::write(dir.join("lib/net.jsxinc"), "var s = new Socket();\n").unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": dir.join("main.jsx").to_string_lossy()})).unwrap().unwrap();
+    let texts = dialog_texts(&mut app);
+    assert!(texts.iter().any(|t| t.starts_with("lib/net.jsxinc · ")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Includes:"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == script_check::need_label("hostOnly").unwrap()), "{texts:?}");
+    cancel(&mut app, KIND);
+    finish(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script that opens a dialog and reaches nothing outside the document lists the need without the
+/// outside-the-document heading.
+#[test]
+fn the_warning_lists_a_need_without_the_outside_heading() {
+    let mut app = app();
+    let source = "var w = new Window('dialog', 'Title');";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": source, "name": "dialog.js"})).unwrap().unwrap();
+    assert_eq!(fields(&app, KIND)["reaches"]["outside"], json!([]));
+    let texts = dialog_texts(&mut app);
+    assert!(texts.iter().any(|t| t == script_check::need_label("dialogs").unwrap()), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "Outside the document:"), "{texts:?}");
+    cancel(&mut app, KIND);
+    finish(&mut app);
+}
+
+/// A script file that changes what it reaches while its warning is open does not run on Run: the
+/// warning opens again with the new report, and the next Run runs it.
+#[test]
+fn run_lists_a_script_again_when_it_changed_after_its_warning_opened() {
+    let mut app = app();
+    let dir = folder("changed");
+    let path = dir.join("changed.jsx");
+    std::fs::write(&path, DRAW).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": path.to_string_lossy()})).unwrap().unwrap();
+    assert_eq!(fields(&app, KIND)["reaches"]["outside"], json!([]));
+    std::fs::write(&path, format!("{DRAW}\nvar s = new Socket();\n")).unwrap();
+    assert!(confirm(&mut app, KIND));
+    assert!(!app.session.script_running());
+    assert!(is_open::<RunQuestion>(&app));
+    assert_eq!(app.ui.status, script_run::CHANGED_SINCE_WARNING);
+    assert_eq!(fields(&app, KIND)["reaches"]["outside"][0]["id"], "network");
+    assert!(confirm(&mut app, KIND));
+    assert!(app.session.script_running());
+    finish(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script with more includes than the warning lists gives the count of the rest.
+#[test]
+fn the_warning_counts_the_includes_it_does_not_list() {
+    let mut app = app();
+    let dir = folder("many-includes");
+    let names: Vec<String> = (0..script_run::SHOWN_INCLUDES + 3).map(|n| format!("i{n}.jsxinc")).collect();
+    for name in &names {
+        std::fs::write(dir.join(name), "var x = 1;\n").unwrap();
+    }
+    let main: String = names.iter().map(|n| format!("#include '{n}'\n")).collect();
+    std::fs::write(dir.join("main.jsx"), main).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": dir.join("main.jsx").to_string_lossy()})).unwrap().unwrap();
+    let texts = dialog_texts(&mut app);
+    let listed = |name: &str| texts.iter().any(|t| t.starts_with(&format!("{name} · ")));
+    assert!(listed(&names[script_run::SHOWN_INCLUDES - 1]), "{texts:?}");
+    assert!(!listed(&names[script_run::SHOWN_INCLUDES]), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Included files not listed: 3"), "{texts:?}");
+    assert_eq!(fields(&app, KIND)["reaches"]["includes"].as_array().map(Vec::len), Some(names.len()));
+    cancel(&mut app, KIND);
+    finish(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script the checker could not read as a script gets a warning that says so, not the warning of
+/// a script that was checked and reaches nothing.
+#[test]
+fn the_warning_says_when_a_script_was_not_checked() {
+    let missing = std::env::temp_dir().join(format!("vc-script-run-ui-missing-{}.js", std::process::id()));
+    for (params, text) in [
+        (json!({"source": "export const b = 2;", "name": "module.js"}), "Not a script for the reference app"),
+        (json!({"source": "var a = 1;\u{0}", "name": "binary.js"}), "Not a script for the reference app"),
+        (json!({"source": "@JSXBIN@ES@2.0@MyBbyBn0ABJAnA", "name": "compiled.js"}), "Compiled script: ask its author for the .jsx file"),
+        (json!({"path": missing.to_string_lossy()}), "Not read"),
+    ] {
+        let mut app = app();
+        menus::run_ui_command(&mut app, "ui.runScript", &params).unwrap().unwrap();
+        let texts = dialog_texts(&mut app);
+        assert!(texts.iter().any(|t| t == text), "{params}: {texts:?}");
+        cancel(&mut app, KIND);
+        finish(&mut app);
+    }
+}
+
+/// A script whose report was cut short at a list's limit says so, also when nothing else is listed.
+#[test]
+fn the_warning_says_when_a_list_was_cut_short() {
+    let mut app = app();
+    let source: String = (0..=1000).map(|n| format!("x = app.m{n};\n")).collect();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": source, "name": "many.js"})).unwrap().unwrap();
+    let texts = dialog_texts(&mut app);
+    assert!(texts.iter().any(|t| t == "Some lists were cut short at their limit."), "{texts:?}");
+    cancel(&mut app, KIND);
+    finish(&mut app);
+}
+
+/// A script over the checker's size limit gets a warning that says it was too large to check.
+#[test]
+fn the_warning_says_when_a_script_is_too_large_to_check() {
+    let mut app = app();
+    let dir = folder("large");
+    let path = dir.join("large.js");
+    std::fs::write(&path, vec![b' '; MAX_SOURCE_BYTES + 1]).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": path.to_string_lossy()})).unwrap().unwrap();
+    let texts = dialog_texts(&mut app);
+    assert!(texts.iter().any(|t| t == "Too large to check"), "{texts:?}");
+    cancel(&mut app, KIND);
+    finish(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_script_sees_the_window_and_sets_its_zoom_centre_and_screen_mode() {
+    let mut app = app();
+    let before = {
+        let v = app.view_mut().unwrap();
+        v.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 400.0));
+        v.fitted = true;
+        v.zoom = 1.0;
+        *v
+    };
+    app.session.script_frames = true;
+    let source = "var v = app.activeDocument.views[0]; vc.log(v.bounds[2] - v.bounds[0]); v.zoom = 2;\
+                  v.centerPoint = [10, 20]; v.screenMode = ScreenMode.FULLSCREEN;";
+    app.run("script.run", json!({"source": source, "name": "v.js"})).unwrap();
+    finish(&mut app);
+    let report = app.session.script_report().cloned().unwrap();
+    assert_eq!(report["log"][0].as_f64(), Some(600.0), "the bounds use the physical camera scale");
+    let now = *app.view().unwrap();
+    assert!(now.zoom > before.zoom && now.center != before.center);
+    assert_eq!(app.ui.screen_mode, 2);
 }
 
 /// With two files picked, the file dialog lists them in a scrolled group named Picked files.

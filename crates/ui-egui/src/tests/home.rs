@@ -50,6 +50,257 @@ fn home_shows_over_open_documents_until_a_document_is_chosen() {
     assert!(app.ui.home.is_none());
 }
 
+/// Home disables commands that need to see the document, including when picked from the palette.
+/// File and window commands and plug-in installation stay available. An edit reveals the document.
+#[test]
+fn home_over_a_document_holds_back_the_commands_that_act_on_it() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("shape.rectangle", json!({"x": 80, "y": 40, "width": 30, "height": 30})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let state = |app: &VectorcraftApp| {
+        let d = app.session.active().expect("the document is open");
+        (std::sync::Arc::clone(&d.doc), d.history.undo.len())
+    };
+    let (doc, undo) = state(&app);
+    let art = [
+        "edit.clear",
+        "paint.swap",
+        "align.horizontalLeft",
+        "ui.recolorDialog",
+        "view.zoomIn",
+        crate::dialogs::check_spelling::COMMAND,
+        "plugin.dialog",
+        "transparency.makeOpacityMask",
+        "ui.collectForExport",
+        "ui.symbolOptions",
+        "ui.newLayer",
+    ];
+    let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &json!({})).map(|(enabled, _)| enabled);
+    for id in art {
+        assert_eq!(menu_enabled(&app, id), Some(true), "on the document, {id} is on");
+    }
+    app.run("app.home", json!({})).unwrap();
+    for id in art {
+        assert_eq!(menu_enabled(&app, id), Some(false), "{id} is off under the Home screen");
+    }
+    // The menus, the palette and the panels share one availability check, so they agree under the Home screen.
+    let mask = "transparency.makeOpacityMask";
+    assert!(!crate::menus::enabled(&app, mask), "the Transparency panel's Make Opacity Mask is off under Home");
+    assert!(crate::palette::refusal(&app, &CommandRef::new(mask)).is_some(), "the palette holds back Make Opacity Mask");
+
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    crate::menus::model::refresh(&mut app, &ctx);
+    assert_eq!(app.menus.states.get(&CommandRef::new("edit.clear")).map(|state| state.is_enabled()), Some(false), "the Edit menu's Clear is off");
+    let time = ctx.input(|i| i.time);
+    let pick = Fired::new(CommandRef::new("edit.clear"), FireSource::Palette, FirePhase::Press, time);
+    crate::shortcuts::run_fired(&mut app, &ctx, &pick);
+    let (after, after_undo) = state(&app);
+    assert!(std::sync::Arc::ptr_eq(&doc, &after) && after_undo == undo, "the palette leaves the covered document alone");
+    let key = Fired::new(CommandRef::new("paint.swap"), FireSource::Key, FirePhase::Press, time);
+    crate::shortcuts::run_fired(&mut app, &ctx, &key);
+    let (after, after_undo) = state(&app);
+    assert!(std::sync::Arc::ptr_eq(&doc, &after) && after_undo == undo, "the shortcut leaves the covered document alone");
+    let click = Fired::new(CommandRef::new("ui.recolorDialog"), FireSource::Menu, FirePhase::Press, time);
+    crate::shortcuts::run_fired(&mut app, &ctx, &click);
+    assert!(!app.any_dialog_open(), "the menu leaves Recolor Artwork closed");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    for id in ["file.saveForWeb", "file.close", "document.exportForOffice", "window.newWindow", "ui.installPlugin"] {
+        assert_eq!(menu_enabled(&app, id), Some(true), "{id} stays on under the Home screen");
+    }
+    // A run that changes nothing in the document leaves the Home screen up.
+    app.run("tool.select", json!({"tool": "pen"})).unwrap();
+    assert!(app.ui.home.is_some(), "choosing a tool keeps the Home screen");
+    // The toolbar's proxy runs Swap Fill and Stroke through the app: the document shows with the swap.
+    app.run("paint.swap", json!({})).unwrap();
+    let (swapped, swapped_undo) = state(&app);
+    assert!(!std::sync::Arc::ptr_eq(&doc, &swapped) && swapped_undo == undo + 1, "the swap is one undo step");
+    assert!(app.ui.home.is_none() && shows_document(&mut app), "the changed document shows");
+    for id in art {
+        assert_eq!(menu_enabled(&app, id), Some(true), "back on the document, {id} is on again");
+    }
+    // A File command that changes the covered document runs, and the document shows with the change.
+    app.run("app.home", json!({})).unwrap();
+    let (covered, _) = state(&app);
+    crate::menus::invoke(&mut app, "file.documentColorMode", json!({"mode": "cmyk"}));
+    let (converted, _) = state(&app);
+    assert!(!std::sync::Arc::ptr_eq(&covered, &converted), "the document is converted");
+    assert!(app.ui.home.is_none(), "the converted document shows");
+}
+
+#[test]
+fn home_holds_back_edit_original_for_a_selected_link() {
+    use vectorcraft_doc::{ImageObject, LinkInfo, Node, NodeKind};
+
+    let mut app = app_with_doc();
+    let id = app
+        .session
+        .edit("Place linked image", |doc, _| {
+            let image = ImageObject {
+                key: "linked-image".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::scale(1.0),
+                link: Some(LinkInfo::new("linked.png")),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
+            Ok(id.0)
+        })
+        .unwrap();
+    app.run("select.all", json!({})).unwrap();
+
+    let params = json!({});
+    let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &params).map(|(enabled, _)| enabled);
+    let list = json!({"links": [{"id": id, "linked": true, "status": "ok"}]});
+    assert_eq!(menu_enabled(&app, "links.editOriginal"), Some(true));
+    assert!(crate::panels::links::can_edit_original(&app, &list));
+    assert!(crate::panels::links::can_go_to(&app, &list));
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(menu_enabled(&app, "links.editOriginal"), Some(false));
+    assert!(!crate::panels::links::can_edit_original(&app, &list));
+    assert!(!crate::panels::links::can_go_to(&app, &list), "Go To Link would change the covered view");
+    assert_eq!(menu_enabled(&app, "links.reveal"), Some(true));
+
+    // A double click on a Links row goes to the link without the footer's check: under Home it leaves the covered
+    // selection alone.
+    app.ui.home = None;
+    app.run("select.none", json!({})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    crate::panels::links::go_to(&mut app, id);
+    assert!(app.session.active().unwrap().selection.is_empty(), "Go To Link leaves the covered selection alone");
+    assert!(app.ui.home.is_some());
+}
+
+/// Under the Home screen, Escape with Escape Deselects on keeps the covered document's selection, and Show Guides is
+/// off; with the document shown Escape deselects, and with no document open Show Guides is on.
+#[test]
+fn home_keeps_the_covered_selection_when_escape_deselects_is_on() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.select_tool("selection");
+    app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
+    let selection = app.session.active().unwrap().selection.clone();
+    assert!(!selection.objects.is_empty());
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(crate::menus::shown_state(&app, "view.guides", &json!({})).map(|(enabled, _)| enabled), Some(false));
+
+    let escape = |app: &mut VectorcraftApp| {
+        let ctx = crate::testing::ui_context();
+        let event = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let raw = egui::RawInput { events: vec![event], focused: true, ..Default::default() };
+        crate::testing::part_frame(app, &ctx, raw, |app, ui| crate::shortcuts::escape(app, ui.ctx()));
+    };
+    escape(&mut app);
+    assert_eq!(app.session.active().unwrap().selection, selection, "Escape keeps the covered selection");
+    app.ui.home = None;
+    escape(&mut app);
+    assert!(app.session.active().unwrap().selection.is_empty(), "Escape deselects when the document is shown");
+
+    let empty = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    assert_eq!(crate::menus::shown_state(&empty, "view.guides", &json!({})).map(|(enabled, _)| enabled), Some(true));
+}
+
+/// Escape under Home leaves full screen mode and preserves the covered selection, document and loaded Place cursor.
+#[test]
+fn home_escape_leaves_full_screen_with_the_place_cursor_loaded() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let file = json!({"name": "note.txt", "dataBase64": vectorcraft_format::base64_encode(b"A note")});
+    app.run("file.place.queue", json!({"files": [file]})).unwrap();
+    assert_eq!(app.session.tool_options()["count"], 1);
+    app.run("view.screenMode", json!({"mode": 1})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(app.ui.screen_mode, 1);
+    assert!(crate::menus::home_covers_document(&app));
+    let covered = app.session.active().unwrap();
+    let doc = std::sync::Arc::clone(&covered.doc);
+    let selection = covered.selection.clone();
+    assert!(!selection.objects.is_empty());
+
+    let ctx = crate::testing::ui_context();
+    let event = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let raw = egui::RawInput { events: vec![event], focused: true, ..Default::default() };
+    crate::testing::part_frame(&mut app, &ctx, raw, |app, ui| crate::shortcuts::escape(app, ui.ctx()));
+
+    assert_eq!(app.ui.screen_mode, 0);
+    assert!(crate::menus::home_covers_document(&app));
+    let covered = app.session.active().unwrap();
+    assert_eq!(covered.selection, selection);
+    assert!(std::sync::Arc::ptr_eq(&covered.doc, &doc));
+    assert_eq!(app.session.tool_options()["count"], 1, "Escape keeps the Place cursor loaded");
+}
+
+/// A Pathfinder panel action makes a compound shape and reveals the document Home covered.
+#[test]
+fn a_panel_action_reveals_the_changed_document() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    assert!(app.ui.home.is_some(), "Home covers the document before the panel action");
+
+    crate::menus::invoke(&mut app, "object.compoundShape.make", json!({"mode": "add"}));
+
+    let d = app.session.active().expect("the document is open");
+    assert!(
+        d.selection.objects.iter().any(|id| d.doc.node(*id).is_some_and(|node| node.is_compound_shape())),
+        "the panel action makes a compound shape"
+    );
+    assert!(app.ui.home.is_none(), "the changed document is revealed");
+}
+
+/// A change made to the covered document outside the app's commands (here straight through the session) shows the
+/// document at the next frame; a frame with no change leaves the Home screen up.
+#[test]
+fn a_frame_reveals_a_document_edited_through_the_session() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    let ctx = egui::Context::default();
+    app.tick(&ctx);
+    assert!(app.ui.home.is_some() && !shows_document(&mut app), "an unchanged document stays covered");
+    app.session.execute("paint.swap", &json!({})).unwrap();
+    app.tick(&ctx);
+    assert!(app.ui.home.is_none() && shows_document(&mut app), "the next frame shows the changed document");
+    assert!(app.ui.home_document.is_none(), "the covered copy is dropped once the Home screen closes");
+}
+
+/// A script that runs while the Home screen covers a document, a slice at a time, shows the document once a slice
+/// changes it; a script that changes nothing leaves the Home screen up.
+#[test]
+fn a_script_that_edits_the_covered_document_shows_it() {
+    let mut app = app_with_doc();
+    let run = |app: &mut VectorcraftApp, source: &str| {
+        app.session.script_frames = true;
+        app.run("script.run", json!({"source": source, "name": "c.js"})).unwrap();
+        let mut slices = 0;
+        while app.session.script_running() {
+            assert!(slices < 10_000, "the script ends");
+            crate::script_runs::poll(app);
+            slices += 1;
+        }
+    };
+    let doc = std::sync::Arc::clone(&app.session.active().expect("the document is open").doc);
+    app.run("app.home", json!({})).unwrap();
+    run(&mut app, "$.writeln('nothing to change')");
+    assert!(app.ui.home.is_some(), "a script that changes nothing leaves the Home screen up");
+    assert!(app.session.active().is_some_and(|d| std::sync::Arc::ptr_eq(&d.doc, &doc)));
+    run(&mut app, "app.activeDocument.pathItems.rectangle(10, 10, 20, 20);");
+    assert!(app.session.active().is_some_and(|d| !std::sync::Arc::ptr_eq(&d.doc, &doc)), "the script drew a rectangle");
+    assert!(app.ui.home.is_none() && shows_document(&mut app), "the changed document shows");
+}
+
 /// General › Show The Home Screen When No Documents Are Open (#394): off, an app with no document
 /// shows an empty window instead of the Home screen, and the Home button still opens it.
 #[test]
@@ -125,6 +376,70 @@ fn home_screen(app: VectorcraftApp) -> Panel {
     home
 }
 
+/// Where one frame of the whole window `size` big painted Home's title, after `events`.
+fn home_title_after(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, events: Vec<egui::Event>) -> egui::Rect {
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
+    let out = crate::testing::app_frame(app, ctx, raw);
+    let titles: Vec<egui::Rect> = crate::tests_labels::painted_shapes(&out.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| match shape {
+            egui::Shape::Text(t) if t.galley.text() == "Welcome to VectorCraft" => Some(transform * t.visual_bounding_rect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(titles.len(), 1, "Home paints its title once: {titles:?}");
+    titles[0]
+}
+
+/// How far a wheel turned to the end over Home's title moves the title, with no recent files in a window `size` big.
+fn home_title_moved_by_a_wheel(size: egui::Vec2) -> f32 {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        home_title_after(&mut app, &ctx, size, vec![]);
+    }
+    assert!(crate::menus::home_showing(&app), "Home with no document open");
+    let before = home_title_after(&mut app, &ctx, size, vec![]);
+    home_title_after(&mut app, &ctx, size, vec![egui::Event::PointerMoved(before.center())]);
+    home_title_after(&mut app, &ctx, size, vec![craft::ui::testing::pointer::wheel(-2000.0)]);
+    let mut after = before;
+    for _ in 0..3 {
+        after = home_title_after(&mut app, &ctx, size, vec![]);
+    }
+    after.top() - before.top()
+}
+
+/// At the app's default window size, Home's column fits the canvas view, so the page has no room to scroll and shows no
+/// scroll bar beside the docks: a wheel leaves the title where it is. In a smaller window, where the Learn cards stand
+/// two by two and the column is taller than the view, the page scrolls.
+#[test]
+fn home_scrolls_only_when_its_column_is_taller_than_the_window() {
+    let moved = home_title_moved_by_a_wheel(egui::vec2(1440.0, 900.0));
+    assert!(moved.abs() < 0.5, "at 1440 by 900 the column fits, so the page does not scroll: moved {moved}");
+    let moved = home_title_moved_by_a_wheel(egui::vec2(1280.0, 800.0));
+    assert!(moved < -1.0, "at 1280 by 800 the column is taller than the view, so the page scrolls: moved {moved}");
+}
+
+/// Home's Open while a file dialog is still open (a window the system may have placed out of sight)
+/// says so in the status bar and asks for no second picker; once the first answers, Open asks again
+/// (#6160).
+#[test]
+fn home_open_while_a_file_dialog_is_open_says_so() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let picker = crate::tests::picks::scripted(&mut app);
+    let mut home = home_screen(app);
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 1);
+    assert!(home.app().ui.status.is_empty());
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 1, "no second picker waits behind the first");
+    assert_eq!(home.app().ui.status, crate::file_asks::busy());
+    picker.cancel();
+    crate::file_asks::poll(&mut home.app());
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 2, "Open asks again once the first dialog answered");
+}
+
 /// The Home screen lists the first recent files (#663); opening one that can't be opened says so.
 #[test]
 fn home_lists_recent_files_and_a_click_opens_one() {
@@ -142,6 +457,99 @@ fn home_lists_recent_files_and_a_click_opens_one() {
     let app = home.app();
     assert!(app.session.documents().is_empty());
     assert!(!app.ui.status.is_empty(), "a file that can't be opened says so");
+}
+
+/// The Home screen heads its recent files "Recent Files", in the interface language where the catalog translates it.
+#[test]
+fn home_heads_the_recent_files_recent_files() {
+    use crate::i18n::LangExt as _;
+    let shown = |lang: &str| {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.session.prefs.interface_language = lang.into();
+        app.ui.recent_files = vec![std::env::temp_dir().join("vectorcraft-home-heading").join("Drawing.svg").to_string_lossy().into_owned()];
+        home_screen(app)
+    };
+    let home = shown("en");
+    assert!(home.shows("Recent Files"), "the recent files are headed Recent Files");
+    assert!(!home.shows("Recent"), "not Recent alone");
+    let home = shown("de");
+    let de = crate::i18n::Lang::from_code("de").expect("German is registered");
+    let german = crate::i18n::tr(de, "Recent Files");
+    // Without a German row for Recent Files, the framework's heading stays.
+    let heading = if german == "Recent Files" { crate::i18n::tr_id(de, "startScreen.recent", "Recent") } else { german };
+    assert!(home.shows(heading), "German shows {heading}");
+}
+
+/// The accessible name of the More Settings card: its name, then the line under it.
+const MORE_SETTINGS: &str = "More Settings, Custom size and units";
+
+/// Sets the open dialog's `fields` and presses its OK through the control channel, as automation does, then lets the
+/// app run the dialog's answer.
+fn set_and_confirm(app: &mut VectorcraftApp, ctx: &egui::Context, fields: serde_json::Value) {
+    use craft::automation::{ControlRequest, Reply};
+    let (req, _) = ControlRequest::new("ui.dialog.set", json!({ "fields": fields }));
+    let Reply::Done(r) = crate::control::handle(app, ctx, &req) else { panic!("ui.dialog.set answers at once") };
+    assert_eq!(r["ok"], true, "{r}");
+    // The confirm answers once the app has run the dialog's answer, in the frames that follow.
+    let (req, _) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    let _ = crate::control::handle(app, ctx, &req);
+    crate::dialogs::host::pump(app, ctx);
+    for _ in 0..2 {
+        crate::testing::app_frame(app, ctx, egui::RawInput::default());
+    }
+}
+
+/// "Quickly start a new file" ends with More Settings, after the last preset: it opens the New Document dialog
+/// without making a document, and a custom size in inches set there makes that document.
+#[test]
+fn home_quick_start_ends_with_more_settings_which_opens_new_document() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let (last, more) = (home.rect("Social Square Post 1080×1080, 1080 × 1080 px"), home.rect(MORE_SETTINGS));
+    let same_row = (more.center().y - last.center().y).abs() < last.height() / 2.0;
+    assert!(more.top() >= last.bottom() || (same_row && more.left() >= last.right()), "More Settings follows the last preset: {last:?} {more:?}");
+    home.click(MORE_SETTINGS);
+    let ctx = home.ctx().clone();
+    let mut app = home.app();
+    assert!(app.session.documents().is_empty(), "the card makes no document by itself");
+    assert!(dialogs_open(&mut app, &ctx), "More Settings opens the New Document dialog");
+    set_and_confirm(
+        &mut app,
+        &ctx,
+        json!([{"field": "units", "value": "Inches"}, {"field": "width", "value": 360}, {"field": "height", "value": 504}]),
+    );
+    let doc = &app.session.active().expect("Create makes the document").doc;
+    let r = doc.artboards[0].rect;
+    assert_eq!((doc.units, r.width(), r.height()), (vectorcraft_doc::Unit::Inches, 360.0, 504.0), "5 by 7 in");
+}
+
+/// More Settings shows an upright page like the Letter preset's, not a landscape box.
+#[test]
+fn home_more_settings_shows_an_upright_page() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let (shapes, _) = home.paint_at(1.0);
+    for name in ["Letter, 612 × 792 pt", MORE_SETTINGS] {
+        let card = home.rect(name);
+        // The page stands inside the card, so it is narrower than the card's own background.
+        let upright = shapes.iter().any(|shape| match shape {
+            egui::Shape::Rect(r) => {
+                card.contains_rect(r.rect) && r.rect.width() < 0.9 * card.width() && r.rect.width() > 20.0 && r.rect.height() > r.rect.width()
+            }
+            _ => false,
+        });
+        assert!(upright, "{name} shows an upright page in its card {card:?}");
+    }
+}
+
+/// More Settings is a card like the presets: focused and opened with Enter, it opens the New Document dialog.
+#[test]
+fn home_more_settings_opens_new_document_from_the_keyboard() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    home.focus(MORE_SETTINGS);
+    home.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let ctx = home.ctx().clone();
+    let mut app = home.app();
+    assert!(app.session.documents().is_empty());
+    assert!(dialogs_open(&mut app, &ctx), "Enter on More Settings opens the New Document dialog");
 }
 
 /// The Home screen has a Learn section: every tutorial of the Learn panel under its skill. A

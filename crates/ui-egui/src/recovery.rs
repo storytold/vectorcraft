@@ -51,11 +51,12 @@ struct LinkQuestions {
 /// How many recovery folders [`Timer::named`] keeps.
 const NAMED: usize = 8;
 
-/// Each frame: the startup question once no other dialog is open, the timer and the heartbeat
-/// (`now`: app time in seconds) → in how many seconds they want the next frame (none while Data Recovery is off).
+/// Each frame: the startup question once no other dialog or popup is open (a panel in an icon column's flyout does not
+/// count, [`VectorcraftApp::dialog_has_keys`]), the timer and the heartbeat (`now`: app time in seconds) → in how many
+/// seconds they want the next frame (none while Data Recovery is off).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     // A modal already open at launch (the Safe Mode choice) is answered first.
-    if !app.recovery.checked && !app.any_dialog_open() {
+    if !app.recovery.checked && !app.dialog_has_keys() {
         app.recovery.checked = true;
         offer(app);
     }
@@ -76,6 +77,13 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     Some(next.min(app.recovery.beat + recovery::HEARTBEAT_EVERY - now).max(1.0))
 }
 
+/// Sets whether the launch has looked for copies left behind, so a test can hold the look back while it sets the
+/// window up and let the next [`frame`] look then.
+#[cfg(test)]
+pub(crate) fn set_checked(app: &mut VectorcraftApp, checked: bool) {
+    app.recovery.checked = checked;
+}
+
 /// Ask about the copies a crash left behind, if any, one Recover Documents dialog per copy. → whether it
 /// asked.
 pub fn offer(app: &mut VectorcraftApp) -> bool {
@@ -93,7 +101,9 @@ pub fn offer(app: &mut VectorcraftApp) -> bool {
 }
 
 /// Start a recovery copy of every document that needs one when the interval has passed since the
-/// last (the first call only starts the clock) → how many were started.
+/// last (the first call only starts the clock) → how many were started. While a plug-in run holds
+/// the documents ([`vectorcraft_engine::cmd::plugin::FilterRun::begin_calls`]) the round waits for
+/// it to end, since its edits are undone when it fails or is canceled.
 pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     let prefs = &app.session.prefs;
     let Some(store) = recovery::store(&app.session).filter(|_| prefs.autosave_recovery) else {
@@ -103,6 +113,7 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     let interval = f64::from(prefs.autosave_interval.max(1)) * 60.0;
     match app.recovery.last {
         Some(t) if now >= t && now - t < interval => return 0,
+        Some(t) if now >= t && app.session.plugin_calls_open() => return 0,
         Some(t) if now >= t => app.recovery.last = Some(now),
         // First call, or a clock that went back: the interval starts now.
         _ => {
@@ -114,8 +125,11 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
 }
 
 /// Start a recovery copy of every document that needs one and `pick` picks (by uid) → how many
-/// were started.
+/// were started. None while a plug-in run holds the documents ([`tick`]).
 fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn(u64) -> bool) -> usize {
+    if app.session.plugin_calls_open() {
+        return 0;
+    }
     recovery::forget_clean(&mut app.session);
     // The folder `store` writes to, named in a failure even when the preference changes meanwhile.
     let place = recovery::folder(&app.session);
@@ -335,10 +349,11 @@ fn restored_notes(app: &mut VectorcraftApp, r: &Value) -> (String, Vec<String>) 
     (r["title"].as_str().unwrap_or_default().to_string(), notes)
 }
 
-/// With no dialog open and no copy left to ask about: the questions about the linked files of the next restored
-/// document that is still open, with that document made the current one (the answers change it).
+/// With no dialog or popup open (a panel in an icon column's flyout does not count) and no copy left to ask about: the
+/// questions about the linked files of the next restored document that is still open, with that document made the
+/// current one (the answers change it).
 pub(crate) fn ask_next(app: &mut VectorcraftApp) {
-    while app.recovery.offered.is_empty() && !app.any_dialog_open() && !app.recovery.links.is_empty() {
+    while app.recovery.offered.is_empty() && !app.dialog_has_keys() && !app.recovery.links.is_empty() {
         let q = app.recovery.links.remove(0);
         let Some(i) = app.session.documents().iter().position(|st| st.uid == q.uid) else { continue };
         crate::chrome::show_document(app, i);

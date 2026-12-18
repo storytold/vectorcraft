@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::{FillRule, PathData, Point};
+use craft_geom::hit::fill_contains;
+use craft_geom::{FillRule, PathData, Point};
 
 use crate::{Node, NodeId, NodeKind};
 
@@ -40,9 +40,27 @@ pub fn tier_at(n: &Node, p: Point) -> usize {
 /// each tier from 1 up, each member with an area of that tier, as a clip group of that area
 /// around a copy of it (ids 0: generated art).
 pub fn expand(children: &[Arc<Node>]) -> Vec<Node> {
+    expand_budgeted(children, None)
+}
+
+/// Reserve each original member and each tier copy before building the expanded art.
+pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>) -> Vec<Node> {
+    let mut over = Vec::new();
+    for (i, child) in children.iter().enumerate() {
+        let count = reserve.map_or(0, |_| child.count_with_masks());
+        if !reserve.is_none_or(|charge| charge(count)) {
+            return vec![];
+        }
+        if child.visible {
+            for (tier, area) in tier_areas(child) {
+                if !reserve.is_none_or(|charge| charge(2 + count)) {
+                    return vec![];
+                }
+                over.push((tier, i, area));
+            }
+        }
+    }
     let mut out: Vec<Node> = children.iter().map(|c| plain(c)).collect();
-    let mut over: Vec<(usize, usize, &PathData)> =
-        children.iter().enumerate().filter(|(_, c)| c.visible).flat_map(|(i, c)| tier_areas(c).map(move |(t, a)| (t, i, a))).collect();
     over.sort_by_key(|(t, i, _)| (*t, *i));
     for (_, i, area) in over {
         let Some(c) = children.get(i) else { continue };
@@ -53,6 +71,20 @@ pub fn expand(children: &[Arc<Node>]) -> Vec<Node> {
         out.push(Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true }));
     }
     out
+}
+
+/// Reserve the members, raised copies and their clips before expanding.
+pub(crate) fn expand_bounded(
+    children: &[Arc<Node>],
+    reserve: impl FnOnce(usize) -> bool,
+    budget: Option<&dyn Fn(usize) -> bool>,
+) -> Option<Vec<Node>> {
+    let cost = children.iter().fold(0usize, |total, child| {
+        let member = child.count_with_masks();
+        let raised = if child.visible { tier_areas(child).count() } else { 0 };
+        total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2)))
+    });
+    reserve(cost).then(|| expand_budgeted(children, budget))
 }
 
 /// `n` without its Intertwine areas (the expansion is plain art).
@@ -75,7 +107,7 @@ fn zero_ids(n: &mut Node) {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::{Rect, shapes};
 
     use super::*;
 
@@ -92,6 +124,20 @@ mod tests {
     }
 
     #[test]
+    fn review_intertwine_placement_reserves_raised_copies_and_clips() {
+        let mut raised = (*square(1, 0.0)).clone();
+        raised.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
+        let mut hidden = raised.clone();
+        hidden.visible = false;
+        let children = vec![Arc::new(raised), Arc::new(hidden), square(3, 5.0)];
+        let expected = expand(&children);
+        let cost = expected.iter().map(Node::count_with_masks).sum::<usize>();
+        let placed = expand_bounded(&children, |required| required <= cost, None).unwrap();
+        assert_eq!(placed, expected);
+        assert!(expand_bounded(&children, |required| required < cost, None).is_none());
+    }
+
+    #[test]
     fn a_member_with_an_area_is_drawn_again_clipped_to_it_on_top() {
         let mut a = (*square(1, 0.0)).clone();
         a.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
@@ -103,6 +149,35 @@ mod tests {
         assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
         assert_eq!(children[1].path_data(), kids[0].path_data());
         assert_eq!((out[2].id, children[1].id), (NodeId(0), NodeId(0)), "generated art has no ids of its own");
+    }
+
+    #[test]
+    fn a_refused_tier_is_charged_before_any_art_is_copied() {
+        let mut child = (*square(1, 0.0)).clone();
+        child.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
+        child.extras_mut().mask = Some(Box::new(crate::OpacityMask::new((*square(2, 0.0)).clone(), true)));
+        let mask = child.extras().mask.as_ref().unwrap().art.clone();
+        let children = [Arc::new(child)];
+        let ordinary = expand(&children);
+        let exact = ordinary.iter().map(Node::count_with_masks).sum::<usize>();
+        for budget in [exact, exact - 1] {
+            let left = std::cell::Cell::new(budget);
+            let original_refs = Arc::strong_count(&mask);
+            let charge = |cost| {
+                assert_eq!(Arc::strong_count(&mask), original_refs, "the mask has not been copied");
+                left.get().checked_sub(cost).is_some_and(|n| {
+                    left.set(n);
+                    true
+                })
+            };
+            let art = expand_budgeted(&children, Some(&charge));
+            if budget == exact {
+                assert_eq!(art, ordinary);
+                assert_eq!(left.get(), 0);
+            } else {
+                assert!(art.is_empty());
+            }
+        }
     }
 
     #[test]

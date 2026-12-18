@@ -175,35 +175,44 @@ fn copies(out: &egui::FullOutput) -> Vec<String> {
     out.platform_output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None }).collect()
 }
 
-fn text_shape<'a>(shape: &'a Shape, text: &str) -> Option<&'a egui::epaint::TextShape> {
-    match shape {
-        Shape::Text(t) if t.galley.text() == text => Some(t),
-        Shape::Vec(v) => v.iter().rev().find_map(|s| text_shape(s, text)),
-        _ => None,
+fn visible_paint(out: &egui::FullOutput) -> Vec<(&egui::epaint::TextShape, Rect, Pos2)> {
+    use egui::emath::TSTransform;
+
+    fn collect<'a>(shape: &'a Shape, transform: TSTransform, clip: Rect, text: &mut Vec<(&'a egui::epaint::TextShape, Rect, Pos2)>) {
+        match shape {
+            Shape::Text(t) => {
+                let drawn = transform * t.galley.rect.translate(t.pos.to_vec2());
+                let bounds = drawn.intersect(clip);
+                if bounds.is_positive() {
+                    text.push((t, bounds, drawn.center()));
+                }
+            }
+            Shape::Vec(v) => v.iter().for_each(|s| collect(s, transform, clip, text)),
+            Shape::PaintChunk(v) => v.iter().for_each(|s| {
+                collect(&s.shape, transform * s.transform_after_tessellation, clip.intersect(transform * s.clip_rect), text);
+            }),
+            _ => {}
+        }
     }
+
+    let mut text = Vec::new();
+    for s in &out.shapes {
+        collect(&s.shape, s.transform_after_tessellation, s.clip_rect, &mut text);
+    }
+    text
 }
 
 fn painted(out: &egui::FullOutput, text: &str) -> (Rect, bool) {
-    out.shapes
-        .iter()
+    visible_paint(out)
+        .into_iter()
         .rev()
-        .find_map(|s| {
-            let t = text_shape(&s.shape, text)?;
-            let r = t.galley.rect.translate(t.pos.to_vec2());
-            s.clip_rect.intersects(r).then_some((r.intersect(s.clip_rect), t.galley.elided))
-        })
+        .find(|(shape, ..)| shape.galley.text() == text)
+        .map(|(shape, bounds, _)| (bounds, shape.galley.elided))
         .unwrap_or_else(|| panic!("fixture: no visible actual readout {text:?}"))
 }
 
 fn visible_text_count(out: &egui::FullOutput, text: &str) -> usize {
-    fn count(shape: &Shape, clip: Rect, text: &str) -> usize {
-        match shape {
-            Shape::Text(t) if t.galley.text() == text => usize::from(t.galley.rect.translate(t.pos.to_vec2()).intersect(clip).is_positive()),
-            Shape::Vec(v) => v.iter().map(|s| count(s, clip, text)).sum(),
-            _ => 0,
-        }
-    }
-    out.shapes.iter().map(|s| count(&s.shape, s.clip_rect, text)).sum()
+    visible_paint(out).into_iter().filter(|(shape, ..)| shape.galley.text() == text).count()
 }
 
 fn copy_at(a: &mut App, at: Pos2, value: &str) -> egui::FullOutput {
@@ -344,12 +353,11 @@ fn copy_long_link_value(a: &mut App) {
     assert_eq!(names.len(), 1, "one actual full-name copy readout");
     assert_eq!(names[0].1.description(), Some("Copy"));
     let area = location_node_rect(&names[0].1);
-    let (value, clipped) = out
-        .shapes
-        .iter()
-        .find_map(|s| {
-            let t = text_shape(&s.shape, &name)?;
-            let r = t.galley.rect.translate(t.pos.to_vec2()).intersect(s.clip_rect).intersect(area);
+    let (value, clipped) = visible_paint(&out)
+        .into_iter()
+        .filter(|(t, ..)| t.galley.text() == name)
+        .find_map(|(t, bounds, _)| {
+            let r = bounds.intersect(area);
             r.is_positive().then_some((r, t.galley.elided || r.width() < t.galley.rect.width()))
         })
         .expect("the actual selected image's Link Info Name value");
@@ -367,6 +375,114 @@ fn panel_readout_info_names_and_truncated_link_metadata_copy_full_displayed_text
     a.close_panel("info");
     copy_graphic_style_name(&mut a);
     copy_long_link_value(&mut a);
+}
+
+#[test]
+fn empty_link_info_values_do_not_offer_copy() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    let mut a = App::new();
+    let folder = vectorcraft_testkit::TempDir::new("empty-link-readout");
+    let path = folder.join("Original.vectorcraft");
+    // The linked file is saved from this test's two generated rectangles.
+    let bytes = vectorcraft_format::save_with(&a.app.session.active().unwrap().doc, &vectorcraft_format::SaveOptions::default()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let placed = a.app.run("file.place", json!({"path": path})).unwrap();
+    let info = a.app.run("links.info", json!({"id": placed["ids"][0]})).unwrap();
+    assert_eq!(info["document"], true, "the fixture places the original document as a link");
+    assert!(info["colorMode"].is_null(), "the linked document has no image color-mode value");
+    a.panel("links");
+    // A tall float shows every Link Info row, so no row is clipped away.
+    a.app.run("window.panel.float", json!({"panel": "links", "x": 520, "y": 120, "width": 300, "height": 700})).unwrap();
+    a.app.run("window.panel.activate", json!({"panel": "links"})).unwrap();
+    let out = a.settle();
+    let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    assert!(
+        nodes.iter().any(|(_, node)| node.value() == Some("Original.vectorcraft") && node.supports_action(Action::Click)),
+        "the nonempty Name remains copyable"
+    );
+    let empty: Vec<_> = nodes.iter().filter(|(_, node)| node.label() == Some("Color Space")).collect();
+    assert!(!empty.is_empty(), "the actual Color Space row is present");
+    assert!(empty.iter().all(|(_, node)| node.description() != Some("Copy")), "the empty Color Space value must not advertise Copy");
+    let values: Vec<_> = empty.iter().filter(|(_, node)| node.value() == Some("")).collect();
+    assert!(!values.is_empty(), "the actual empty value is present in the accessibility tree");
+    assert!(values.iter().all(|(_, node)| !node.supports_action(Action::Click)), "the empty value has no copy action");
+    let requests = empty
+        .iter()
+        .map(|(id, _)| {
+            Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target_node: *id, target_tree: TreeId::ROOT, data: None })
+        })
+        .collect();
+    let before = a.snapshot();
+    let sets = a.app.ui.status_sets;
+    assert!(copies(&a.frame(requests)).is_empty(), "a forged empty-value action does not copy");
+    assert_no_delayed_copy(&mut a, "empty value");
+    assert_eq!(a.app.ui.status_sets, sets, "an empty-value action reports no copy");
+    assert_eq!(a.snapshot(), before, "an empty-value action leaves the document and history intact");
+}
+
+#[test]
+fn link_info_stays_visible_while_a_long_image_list_scrolls() {
+    use egui::accesskit::{Action, Role};
+
+    // Each layout places 32 generated images before scrolling and copying.
+    for size in ["none", "small", "medium", "large"] {
+        let mut a = App::new();
+        for index in 0..32 {
+            place_original_png(&mut a, &format!("Original-image-{index:02}.png"));
+        }
+        let selected = "Original-image-31.png";
+        a.app.run("ui.links.thumbnails", json!({"size": size})).unwrap();
+        a.panel("links");
+        a.app.run("window.panel.float", json!({"panel": "links", "x": 520, "y": 120, "width": 220, "height": 700})).unwrap();
+        a.app.run("window.panel.activate", json!({"panel": "links"})).unwrap();
+        let out = a.settle();
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let body = nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::TabPanel)
+            .map(|(_, node)| location_node_rect(node))
+            .find(|rect| (rect.left() - 520.0).abs() < 1.0)
+            .unwrap();
+        let name_rect = |out: &egui::FullOutput| {
+            let fields: Vec<_> = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some("Name") && node.value() == Some(selected) && node.supports_action(Action::Click))
+                .collect();
+            assert_eq!(fields.len(), 1, "{size}: the selected image has one visible Name copy target");
+            let rect = location_node_rect(&fields[0].1);
+            assert!(body.contains_rect(rect), "{size}: the selected image's Name remains inside the panel");
+            rect
+        };
+        let before = name_rect(&out);
+        let row = nodes.iter().find(|(_, node)| node.role() == Role::ListItem && node.label() == Some(selected)).unwrap();
+        let row = location_node_rect(&row.1);
+        let snapshot = a.snapshot();
+        let first_visible = |out: &egui::FullOutput| {
+            out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, node)| {
+                node.role() == Role::ListItem && node.label() == Some("Original-image-00.png") && body.contains_rect(location_node_rect(node))
+            })
+        };
+        assert!(!first_visible(&out), "{size}: the list starts with its oldest image scrolled out of view");
+        let mut scrolled = out;
+        for _ in 0..32 {
+            a.frame(vec![Event::PointerMoved(row.center())]);
+            a.frame(vec![craft::ui::testing::pointer::wheel(-body.height() * 32.0)]);
+            scrolled = a.settle();
+            assert_eq!(name_rect(&scrolled), before, "{size}: scrolling the list keeps Link Info in place");
+            if first_visible(&scrolled) {
+                break;
+            }
+        }
+        assert!(first_visible(&scrolled), "{size}: scrolling the list reaches its oldest image");
+        copy_at(&mut a, before.center(), selected);
+        assert_eq!(a.snapshot(), snapshot, "{size}: scrolling and copying leave the drawing and history unchanged");
+    }
 }
 
 fn assert_no_delayed_copy(a: &mut App, kind: &str) {
@@ -518,15 +634,10 @@ fn location_node_rect(node: &egui::accesskit::Node) -> Rect {
     Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
 }
 
-fn shortened_location(shape: &Shape, rect: Rect, full: &str) -> bool {
-    match shape {
-        Shape::Text(t) => {
-            let painted = t.galley.rect.translate(t.pos.to_vec2());
-            rect.contains(painted.center()) && t.galley.text().contains('…') && t.galley.text() != full
-        }
-        Shape::Vec(shapes) => shapes.iter().any(|s| shortened_location(s, rect, full)),
-        _ => false,
-    }
+fn shortened_location(out: &egui::FullOutput, rect: Rect, full: &str) -> bool {
+    visible_paint(out).into_iter().any(|(shape, bounds, center)| {
+        rect.contains(center) && bounds.contains(center) && shape.galley.text().contains('…') && shape.galley.text() != full
+    })
 }
 
 #[test]
@@ -613,10 +724,7 @@ fn panel_readout_long_location_fits_and_copies_by_pointer_accessibility_and_keyb
         let (location_id, node) = locations[0];
         let location_rect = location_node_rect(node);
         assert!(body.contains_rect(location_rect), "{locale}: the fitted Location remains inside the panel");
-        assert!(
-            out.shapes.iter().any(|s| shortened_location(&s.shape, location_rect, location)),
-            "{locale}: the long path must actually be shortened on screen"
-        );
+        assert!(shortened_location(&out, location_rect, location), "{locale}: the long path must actually be shortened on screen");
         let buttons: Vec<_> =
             nodes.iter().filter(|(_, n)| n.role() == Role::Button && n.label() == Some(vectorcraft_ui_egui::i18n::t("Copy Location"))).collect();
         assert_eq!(buttons.len(), 1, "{locale}: one named native Copy Location button");
@@ -704,4 +812,34 @@ fn review_4714788866_readout_copy_requires_an_inside_primary_press() {
     assert_eq!(visible_text_count(&feedback, COPIED), 1);
     assert_no_delayed_copy(&mut a, "accepted inside readout press");
     assert_eq!(a.snapshot(), before);
+}
+
+#[test]
+fn info_readout_copy_requires_the_press_and_release_inside_its_bounds() {
+    for same_frame in [true, false] {
+        let mut a = App::new();
+        let out = a.panel("info");
+        let value = "W: 37 pt";
+        let id = review_8826_readout_node(&out, value);
+        let node = &out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        let bounds = location_node_rect(node);
+        let outside = egui::pos2(bounds.left() - 1.0, bounds.center().y);
+        let inside = egui::pos2(bounds.left() + 1.0, bounds.center().y);
+        assert!(!bounds.contains(outside) && bounds.contains(inside));
+        assert!(outside.distance(inside) < a.ctx.options(|o| o.input_options.max_click_dist), "CONTROL: the motion is a click, not a drag");
+        let before = a.snapshot();
+        let sets = a.app.ui.status_sets;
+        let mut events = vec![Event::PointerMoved(outside), button(outside, true)];
+        if !same_frame {
+            assert!(copies(&a.frame(events)).is_empty());
+            events = Vec::new();
+        }
+        events.extend([Event::PointerMoved(inside), button(inside, false)]);
+        let release = a.frame(events);
+        assert!(copies(&release).is_empty(), "a press outside cannot copy on a release inside; same frame: {same_frame}");
+        assert_no_delayed_copy(&mut a, "outside press");
+        assert_eq!(a.app.ui.status_sets, sets, "the rejected gesture does not report a copy");
+        assert_eq!(a.snapshot(), before, "the rejected gesture preserves the document, selection and history");
+        copy_at(&mut a, bounds.center(), value);
+    }
 }

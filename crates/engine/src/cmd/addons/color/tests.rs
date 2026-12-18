@@ -1,8 +1,8 @@
 //! Color Effects: its live effects through effect.apply, and Apply as Filter.
 
+use craft_geom::Rect;
 use serde_json::json;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::Rect;
 
 use crate::Session;
 
@@ -97,7 +97,7 @@ fn image(s: &mut Session, key: &str, blob: vectorcraft_doc::ImageBlob, x: f64) -
             key: key.into(),
             width: 4,
             height: 4,
-            xf: vectorcraft_geom::Affine::translate((x, 0.0)) * vectorcraft_geom::Affine::scale(10.0),
+            xf: craft_geom::Affine::translate((x, 0.0)) * craft_geom::Affine::scale(10.0),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -193,7 +193,7 @@ fn select_by_color_kind_finds_spot_colours_effects_and_image_models() {
 const HALFTONE: &str = "addon.color.halftone";
 
 /// The dots in group `g`: each path's geometry, ink and blend mode.
-fn dots(g: &vectorcraft_doc::Node) -> Vec<(vectorcraft_geom::PathData, String, vectorcraft_color::BlendMode)> {
+fn dots(g: &vectorcraft_doc::Node) -> Vec<(craft_geom::PathData, String, vectorcraft_color::BlendMode)> {
     let ink = |c: &vectorcraft_doc::Node| c.appearance.fill_paint().color().unwrap().to_hex();
     g.children().unwrap().iter().map(|c| (c.path_data().unwrap().clone(), ink(c), c.blend)).collect()
 }

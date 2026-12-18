@@ -20,7 +20,7 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::ContentPainterCx;
-use craft::ui::runtime::env::{Env, UnitKind};
+use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::style::DataColor;
 use craft::ui::text::NumberField;
@@ -32,7 +32,7 @@ use vectorcraft_effects::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, MAP_INVISIBLE, MAP_SHADE, MAX_MAPS, SurfaceMap,
 };
 
-use super::revolve::{Place, bevel_row, c3, light_editor};
+use super::revolve::{Place, bevel_row, c3, cap_row, light_editor};
 use super::three_d::{Data, with_fields};
 use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
 use crate::VectorcraftApp;
@@ -50,9 +50,23 @@ const MAP_SYMBOL: &str = "mapSymbol";
 /// The Map Art page's rows of the shown surface's map: views of `mapArt`, never effect parameters.
 pub(super) const MAP_ROWS: [&str; 6] = [MAP_SYMBOL, MAP_KEYS[0], MAP_KEYS[1], MAP_KEYS[2], MAP_KEYS[3], MAP_KEYS[4]];
 
-/// The unit of the general-unit length rows.
-fn length_unit(unit: Unit) -> UnitKind {
-    crate::canvas::rulers::unit_kind(unit)
+/// The lengths of a 3D length row: stored in points and shown in the general `unit` (a pixel is a point, as the rulers
+/// count it), a bare number read as Numbers Without Units Are Points (`bare_points`) says.
+pub(super) fn length_units(unit: Unit, bare_points: bool) -> LengthUnits {
+    crate::fields::bare_points(LengthUnits::new(UnitKind::Points, crate::canvas::rulers::unit_kind(unit), 72.0), bare_points)
+}
+
+/// `row`, a range row of points with no decimals set, as a length shown in `lengths.shown`. Without set decimals the
+/// field keeps the shown unit's own places and step, and the points are kept unrounded, so a value typed in
+/// millimeters or inches reads back as typed.
+pub(super) fn as_length(row: Param, lengths: LengthUnits) -> Param {
+    row.unit(lengths.shown).length(lengths)
+}
+
+/// A length row over `range` points with the effect's default, shown as [`as_length`] says.
+fn length_row(effect: &str, key: &str, label: &'static str, range: (f64, f64), lengths: LengthUnits) -> Param {
+    let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get(key).and_then(Value::as_f64)).unwrap_or(range.0);
+    as_length(Param::new(key, label, ParamKind::range(range.0, range.1, default, SliderScale::Linear)).resettable(), lengths)
 }
 
 /// Where the rows show: the 3D and Materials panel marks its fields with `__panel`.
@@ -88,17 +102,6 @@ fn toggle_row(effect: &str, key: &str, label: &'static str) -> Param {
     Param::new(key, label, ParamKind::bool(default)).resettable()
 }
 
-/// The Cap row: its two ids are the JSON booleans the effect stores.
-fn cap_row(effect: &str) -> Param {
-    let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get("cap").and_then(Value::as_bool)).unwrap_or(true);
-    Param::new(
-        "cap",
-        c3("Cap"),
-        ParamKind::radio(vec![("true".into(), c3("Solid").into()), ("false".into(), c3("Hollow").into())], Some(default.to_string())),
-    )
-    .resettable()
-}
-
 /// Map Art…, which shows the Map Art page. The 3D and Materials panel has no such button.
 fn map_art_button(fields: &DialogFields) -> Option<Param> {
     (place_of(fields) == Place::Dialog).then(|| {
@@ -116,15 +119,15 @@ fn map_art_button(fields: &DialogFields) -> Option<Param> {
 /// Extrude & Bevel (Classic)'s Object page: depth and cap, then the bevel: its shape (a custom one included), its
 /// height and whether it is added around the shape or carved into it.
 pub(crate) fn object_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
-    let unit = Some(length_unit(data.unit));
+    let lengths = length_units(data.unit, data.bare_points);
     let shaped: Vec<&str> = options_of(effect, "bevel").into_iter().map(|(value, _)| value).filter(|v| *v != "none").collect();
     let mut rows = vec![
         Param::section(tl!("Object")),
-        range_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), unit, 1),
-        cap_row(effect),
+        length_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), lengths),
+        cap_row(),
         Param::section(c3("Bevel")),
         bevel_row(data, CLASSIC_EXTRUDE, place_of(fields)),
-        range_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), unit, 1).enabled_when_in("bevel", shaped.clone()),
+        length_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), lengths).enabled_when_in("bevel", shaped.clone()),
         toggle_row(effect, "bevelInside", tl!("Bevel Inside")).enabled_when_in("bevel", shaped),
     ];
     rows.extend(map_art_button(fields));
@@ -136,8 +139,8 @@ pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -
     let mut rows = vec![
         Param::section(tl!("Object")),
         range_row(effect, "angle", tl!("Angle"), (0.0, 360.0), Some(UnitKind::Degrees), 1),
-        cap_row(effect),
-        range_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), Some(length_unit(data.unit)), 1),
+        cap_row(),
+        length_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), length_units(data.unit, data.bare_points)),
         choice_row(effect, "edge", tl!("Axis side")),
     ];
     rows.extend(map_art_button(fields));
@@ -268,8 +271,9 @@ fn set_map_value(fields: &mut DialogFields, key: &str, value: Value) -> Result<(
         let n = value.as_f64().filter(|n| n.is_finite()).ok_or("not a number")?;
         let mut m = old.ok_or("the surface has no map")?;
         match key {
-            "mapX" => m.x = round_clamp(n, 2, -GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
-            "mapY" => m.y = round_clamp(n, 2, -GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
+            // X and Y arrive in points converted from the document's unit: rounding them would move a typed 10 mm.
+            "mapX" => m.x = n.clamp(-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
+            "mapY" => m.y = n.clamp(-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
             "mapScaleX" => m.scale_x = round_clamp(n, 2, GRAPHIC_SCALE_RANGE.0, GRAPHIC_SCALE_RANGE.1),
             "mapScaleY" => m.scale_y = round_clamp(n, 2, GRAPHIC_SCALE_RANGE.0, GRAPHIC_SCALE_RANGE.1),
             "mapRotation" => m.rotation = n.clamp(-360.0, 360.0),
@@ -366,12 +370,69 @@ fn map_of_box(state: &BoxState, rect: Rect, base: &SurfaceMap) -> SurfaceMap {
     }
 }
 
+/// The page's maps (`current`) after a drag of `surface`'s box is canceled. While only the drag has written the maps
+/// since the press (`untouched`) and the surface's symbol is the one the press found, they are the maps the press found
+/// (`at_press`) as they were stored, keys and order included. Otherwise `current` gets only `surface`'s entry back as
+/// the press found it, with a symbol changed since the press kept.
+fn restored_maps(current: &Value, at_press: &Value, surface: usize, untouched: bool) -> Value {
+    // The entry the maps read for the surface: the first one that parses with its number.
+    let of_surface = |entry: &&Value| SurfaceMap::from_value(entry).is_ok_and(|m| m.surface == surface);
+    let pressed = at_press.as_array().and_then(|list| list.iter().find(of_surface));
+    let list = current.as_array().map(Vec::as_slice).unwrap_or_default();
+    let index = list.iter().position(|entry| of_surface(&entry));
+    let changed_symbol = index.zip(pressed).and_then(|(i, entry)| {
+        let symbol = &list[i]["symbol"];
+        (symbol != &entry["symbol"]).then_some(symbol)
+    });
+    if untouched && changed_symbol.is_none() {
+        return at_press.clone();
+    }
+    let mut list = list.to_vec();
+    match (index, pressed.cloned()) {
+        (Some(i), Some(mut entry)) => {
+            if let Some(symbol) = changed_symbol {
+                entry["symbol"] = symbol.clone();
+            }
+            list[i] = entry;
+        }
+        (Some(i), None) => {
+            list.remove(i);
+        }
+        (None, Some(entry)) => list.push(entry),
+        (None, None) => {}
+    }
+    Value::Array(list)
+}
+
+/// The map a box edit leaves, or none while the box is still the one `map` drew (`drawn`), so a frame without an edit
+/// keeps the map's numbers exactly as typed.
+fn map_after_edit(state: &BoxState, drawn: &BoxState, rect: Rect, map: &SurfaceMap) -> Option<SurfaceMap> {
+    (state != drawn).then(|| map_of_box(state, rect, map)).filter(|moved| moved != map)
+}
+
+/// The temporary memory key of the flat view's [`HeldBox`], with the surface's number.
+const HELD_BOX: &str = "vectorcraft.mapArt.heldBox";
+
+/// The box of a running press in the flat view, the map it left and the art's box it was measured on. While the
+/// stored map is still that map, the view shows this box: one rebuilt from the map's rounded numbers would differ from
+/// the box's last proposal, which ends the drag as an outside change.
+#[derive(Clone)]
+struct HeldBox {
+    map: SurfaceMap,
+    /// The page's maps as the drag last wrote them.
+    maps: Value,
+    /// Whether only the drag has written the page's maps since the press.
+    untouched: bool,
+    rect: Rect,
+    state: BoxState,
+}
+
 /// The id of Map Art's Done, in the footer as Reset all is on the other pages.
 pub(crate) const MAP_DONE: &str = "mapDone";
 
 /// Map Art's Done, in the footer so it stays in view however long the page; none on the other pages.
 pub(crate) fn map_done_button(fields: &DialogFields) -> Option<(String, FooterButton)> {
-    (fields.text(PAGE) == Some(MAP_PAGE)).then(|| (MAP_DONE.to_owned(), FooterButton::new(tl!("Done"), DialogRole::Other)))
+    (fields.text(PAGE) == Some(MAP_PAGE)).then(|| (MAP_DONE.to_owned(), FooterButton::new(tl!("Done"), DialogRole::Other).stays_open(true)))
 }
 
 /// Done's press: back to the effect's first page.
@@ -385,7 +446,10 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
     let surface = surface_number(fields);
     let map = maps_of(fields).into_iter().find(|m| m.surface == surface);
     let tokens = Env::of(ui).tokens.clone();
-    let size = vec2(ui.available_width().max(tokens.size.plot.width), tokens.size.plot.height);
+    // While the dialog measures its rows, the room offered is the widest the dialog may be: the view asks for its
+    // least width there, and fills the row once the dialog has its size.
+    let offered = if craft::ui::runtime::measure::active(ui.ctx()) { 0.0 } else { ui.available_width() };
+    let size = vec2(offered.max(tokens.size.plot.width), tokens.size.plot.height);
     let (room, response) = ui.allocate_exact_size(size, Sense::hover());
     let (width, height) = (flat.width.max(1e-6), flat.height.max(1e-6));
     let margin = f64::from(tokens.space.gap.item) * 2.0;
@@ -393,6 +457,9 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
     let view = CanvasView::new(room, Point::ZERO, zoom);
     let rect = flat.art.map(art_rect);
     let mut edited = map.clone();
+    // The page's maps as a press finds them, which a canceled drag puts back as they were.
+    let stored = json_field(fields, MAP_ART);
+    let mut restored = None;
     Canvas::new(tl!("Surface")).view(view).show_at(ui, room, |ui, body| {
         let corner = |x: f64, y: f64| view.to_screen(Point::new(x, y));
         let page = egui::Rect::from_two_pos(corner(-width / 2.0, -height / 2.0), corner(width / 2.0, height / 2.0));
@@ -401,29 +468,72 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
             space.paint_picture(ui.ctx(), vec![egui::Shape::rect_filled(page, 0.0, fill)]);
         }
         let (Some(m), Some(rect)) = (map.as_ref(), rect) else { return };
-        let mut state = map_box(m, rect);
+        let held_id = egui::Id::unique((HELD_BOX, surface));
+        let held = ui.data(|d| d.get_temp::<HeldBox>(held_id));
+        let mut state = held.as_ref().filter(|held| held.map == *m && held.rect == rect).map_or_else(|| map_box(m, rect), |held| held.state);
+        let drawn = state;
         if m.rotation.abs() < 0.01
             && let (Some(doc), Some((w, h))) = (flat.doc.as_ref(), flat.art)
         {
             let keys = crate::panels::symbols::document_symbols(doc, flat.revision);
-            let at = egui::Rect::from_two_pos(view.to_screen(state.quad[0]), view.to_screen(state.quad[2]));
-            let art = vectorcraft_geom::Rect::new(0.0, 0.0, w, h);
+            let quad = map_box(m, rect).quad;
+            let at = egui::Rect::from_two_pos(view.to_screen(quad[0]), view.to_screen(quad[2]));
+            let art = craft_geom::Rect::new(0.0, 0.0, w, h);
             let paint = |cx: &ContentPainterCx<'_>, rect: egui::Rect| crate::panels::symbols::paint_symbol_art(cx, rect, doc, &keys, &m.symbol, art);
             // Decorative: the Art box below is the surface's accessible control.
             Picture::painter("", ThumbAspect::SQUARE, paint).show_at(ui, at);
         }
         let rules = BoxRules::default().with_scale(ScaleRule::Free).with_aspect_linked(false).with_allow(BoxAllow::new(true, false, false));
-        TransformBox::new(tl!("Art box"), Bind::bound(&mut state), rect, 0.0)
+        let output = TransformBox::new(tl!("Art box"), Bind::bound(&mut state), rect, 0.0)
             .rules(rules)
             .reference_point(false)
             .rotate_zone(RotateZone::border(18.0))
+            .press_data(stored.clone())
             .show_at(ui, body.rect);
-        let moved = map_of_box(&state, rect, m);
-        if moved != *m {
+        // A drag canceled with a restore (Escape while held), or one released with the box where the press found it,
+        // puts back the maps the press found, as they were stored, rather than the rounded numbers of the box.
+        let restores = output.edit.events.cancel_reason().is_some_and(|reason| !reason.document_moved());
+        let commits_press_box = output.edit.events.committed().is_some_and(|committed| {
+            output.press_state.as_ref().is_some_and(|pressed| pressed == committed || map_of_box(pressed, rect, m) == map_of_box(committed, rect, m))
+        });
+        if let Some(at_press) = output.press_data::<Value>().filter(|_| restores || commits_press_box) {
+            let untouched = held.as_ref().map_or_else(|| stored == at_press, |held| held.untouched && held.maps == stored);
+            restored = Some((at_press, untouched));
+        } else if let Some(moved) = map_after_edit(&state, &drawn, rect, m) {
             edited = Some(moved);
         }
+        // While the press holds a part and its edit has not ended, the next pass shows the box the drag left rather
+        // than one rebuilt from the rounded map, so the box's value is the one it proposed and the drag runs on to its
+        // release, past a limit of the map too. A pass that only measures the dialog sees no press, and leaves the
+        // held box as it is.
+        let next = edited.clone().filter(|_| output.press_state.is_some() && output.held.is_some() && output.edit.events.ended().is_none());
+        if !craft::ui::runtime::measure::active(ui.ctx()) {
+            ui.data_mut(|d| match next {
+                Some(map) => {
+                    let untouched = held.as_ref().map_or_else(
+                        || output.press_data::<Value>().is_none_or(|at_press| stored == at_press),
+                        |held| held.untouched && held.maps == stored,
+                    );
+                    let maps = if map == *m {
+                        held.as_ref().map(|held| held.maps.clone()).or_else(|| output.press_data::<Value>()).unwrap_or_else(|| stored.clone())
+                    } else {
+                        vectorcraft_effects::with_surface_map(&json!({ MAP_ART: stored }), surface, Some(&map))
+                            .get(MAP_ART)
+                            .cloned()
+                            .unwrap_or_else(|| json!([]))
+                    };
+                    d.insert_temp(held_id, HeldBox { map, maps, untouched, rect, state });
+                }
+                None => d.remove::<HeldBox>(held_id),
+            });
+        }
     });
-    if edited != map {
+    if let Some((at_press, untouched)) = restored {
+        let maps = restored_maps(&stored, &at_press, surface, untouched);
+        if maps != stored {
+            fields.set(MAP_ART, FieldValue::Json(maps));
+        }
+    } else if edited != map {
         store_map(fields, surface, edited.as_ref());
     }
     response
@@ -442,7 +552,7 @@ fn map_actions(flat: Flat, has_map: bool, any_map: bool) -> Param {
             clear_all = Button::new(tl!("Clear All")).enabled(any_map).show(ui).clicked();
         });
         if let (true, Some(m), Some(art)) = (fit, map.as_ref(), flat.art) {
-            let art = vectorcraft_geom::Rect::new(0.0, 0.0, art.0, art.1);
+            let art = craft_geom::Rect::new(0.0, 0.0, art.0, art.1);
             let (scale_x, scale_y) = m.fitting_scales(art, (flat.width, flat.height)).unwrap_or((m.scale_x, m.scale_y));
             store_map(fields, surface, Some(&SurfaceMap { x: 0.0, y: 0.0, scale_x, scale_y, ..m.clone() }));
         }
@@ -485,7 +595,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
         // A custom row, so a pick and automation both write the map through `set_map_value`.
         let symbol = Param::custom(MAP_SYMBOL, tl!("Symbol"), move |ui, fields, _| {
             let picked = Select::new(tl!("Symbol"), Bind::given(shown.clone()), &entries).id_salt(MAP_SYMBOL).show(ui);
-            if let Some(name) = picked.value().cloned() {
+            if let Some(name) = picked.events.committed().cloned() {
                 // The select lists only what the map takes: a refusal cannot come from it.
                 let _ = set_map_value(fields, MAP_SYMBOL, json!(name));
             }
@@ -501,7 +611,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
     let flat_row = flat.clone();
     rows.push(Param::custom("__mapFlat", "", move |ui, fields, _| flat_view(ui, fields, &flat_row)).full_width());
     if let Some(m) = &map {
-        let unit = Some(length_unit(data.unit));
+        let lengths = length_units(data.unit, data.bare_points);
         let values = [m.x, m.y, m.scale_x, m.scale_y, m.rotation];
         let labels = ["X", "Y", tl!("Horizontal Scale"), tl!("Vertical Scale"), tl!("Rotation")];
         let bounds = [
@@ -511,14 +621,14 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
             GRAPHIC_SCALE_RANGE,
             (-360.0, 360.0),
         ];
-        let kinds = [unit, unit, Some(UnitKind::Percent), Some(UnitKind::Percent), Some(UnitKind::Degrees)];
+        // X and Y are lengths in points; the scales are shares and the rotation an angle.
+        let kinds = [None, None, Some(UnitKind::Percent), Some(UnitKind::Percent), Some(UnitKind::Degrees)];
         for i in 0..MAP_KEYS.len() {
-            let row = Param::new(MAP_KEYS[i], labels[i], ParamKind::range(bounds[i].0, bounds[i].1, values[i], SliderScale::Linear))
-                .decimals(2)
-                .on_set(set_map_value);
+            let row =
+                Param::new(MAP_KEYS[i], labels[i], ParamKind::range(bounds[i].0, bounds[i].1, values[i], SliderScale::Linear)).on_set(set_map_value);
             rows.push(match kinds[i] {
-                Some(kind) => row.unit(kind),
-                None => row,
+                Some(kind) => row.decimals(2).unit(kind),
+                None => as_length(row, lengths),
             });
         }
     }
@@ -570,5 +680,71 @@ mod tests {
 
         let turned = map(190.0);
         assert_eq!(map_of_box(&map_box(&turned, rect), rect, &turned).rotation, -170.0, "a turn wraps to ±180");
+    }
+
+    #[test]
+    fn a_canceled_drag_puts_back_its_own_surfaces_map_and_keeps_the_others_edits() {
+        let at_press = json!([{"surface": 2, "symbol": "S"}, {"surface": 1, "symbol": "S", "x": 10.12345}]);
+        // The drag's own writes: surface 1 moved, and the whole list written out with every field and sorted.
+        let mut dragged = DialogFields::new();
+        dragged.set(MAP_ART, FieldValue::Json(at_press.clone()));
+        store_map(&mut dragged, 1, Some(&SurfaceMap { x: 20.0, ..map(0.0) }));
+        let current = json_field(&dragged, MAP_ART);
+        assert_ne!(current, at_press);
+        assert_eq!(restored_maps(&current, &at_press, 1, true), at_press, "Escape restores the press snapshot after a drag");
+
+        // Another surface changed while the box was held: only the dragged surface's entry goes back.
+        let mut other = dragged.clone();
+        store_map(&mut other, 2, Some(&SurfaceMap { surface: 2, ..map(0.0) }));
+        let current = json_field(&other, MAP_ART);
+        let restored = vectorcraft_effects::surface_maps(&json!({ MAP_ART: restored_maps(&current, &at_press, 1, false) }));
+        let of = |surface: usize| restored.iter().find(|m| m.surface == surface).cloned();
+        assert_eq!(of(2), Some(SurfaceMap { surface: 2, ..map(0.0) }), "surface 2's later edit stays");
+        assert_eq!(of(1).map(|m| m.x), Some(10.12345), "surface 1 is as the press found it");
+
+        let explicit_default = json!([{"surface": 1, "symbol": "S", "x": 20.0}, {"surface": 2, "symbol": "S", "x": 0}]);
+        assert_eq!(
+            restored_maps(&explicit_default, &at_press, 1, false),
+            json!([{"surface": 1, "symbol": "S", "x": 10.12345}, {"surface": 2, "symbol": "S", "x": 0}]),
+            "Escape keeps surface 2's explicit default and restores surface 1's entry"
+        );
+
+        let at_press_with_transform =
+            json!([{"surface": 1, "symbol": "S", "x": 10.12345, "y": -5.5, "scaleX": 123.5, "scaleY": 87.5, "rotation": 17.25}]);
+        let changed_symbol = json!([{"surface": 2, "symbol": "S", "x": 0}, {"surface": 1, "symbol": "T", "x": 20.0}]);
+        assert_eq!(
+            restored_maps(&changed_symbol, &at_press_with_transform, 1, false),
+            json!([
+                {"surface": 2, "symbol": "S", "x": 0},
+                {"surface": 1, "symbol": "T", "x": 10.12345, "y": -5.5, "scaleX": 123.5, "scaleY": 87.5, "rotation": 17.25},
+            ]),
+            "the new symbol keeps the transform from the press and surface 2 stays first with its original fields"
+        );
+
+        // A surface with no map at the press loses the one the drag could not have made.
+        let none_then = json!([{"surface": 2, "symbol": "T"}]);
+        assert_eq!(restored_maps(&current, &none_then, 1, false).as_array().map(|list| list.len()), Some(1));
+    }
+
+    #[test]
+    fn map_offsets_keep_the_points_a_document_unit_converts_to() {
+        // 10 mm, as the X and Y rows hand it over in points.
+        let ten_mm = 10.0 * 72.0 / 25.4;
+        let mut fields = DialogFields::new();
+        store_map(&mut fields, 1, Some(&map(0.0)));
+        assert_eq!(set_map_value(&mut fields, "mapX", json!(ten_mm)), Ok(()));
+        assert_eq!(set_map_value(&mut fields, "mapY", json!(-ten_mm)), Ok(()));
+        let stored = maps_of(&fields).into_iter().find(|m| m.surface == 1).map(|m| (m.x, m.y));
+        assert_eq!(stored, Some((ten_mm, -ten_mm)), "the typed offset is stored unrounded");
+        assert_eq!(set_map_value(&mut fields, "mapX", json!(GRAPHIC_MAX_OFFSET * 2.0)), Ok(()));
+        assert_eq!(maps_of(&fields).first().map(|m| m.x), Some(GRAPHIC_MAX_OFFSET), "the offset still keeps to its bounds");
+
+        // A frame without a box edit leaves those numbers as they are.
+        let rect = art_rect((20.0, 10.0));
+        let typed = SurfaceMap { x: ten_mm, y: -ten_mm, ..map(0.0) };
+        let drawn = map_box(&typed, rect);
+        assert_eq!(map_after_edit(&drawn, &drawn, rect, &typed), None);
+        let dragged = drawn.moved(Vec2::new(1.0, 0.0));
+        assert!(map_after_edit(&dragged, &drawn, rect, &typed).is_some(), "a drag still edits the map");
     }
 }

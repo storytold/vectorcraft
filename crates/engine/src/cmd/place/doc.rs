@@ -45,15 +45,14 @@
 //! a structure that lies outside its stream, property pages whose runs are listed twice or
 //! overlap, and styles based on each other in a loop.
 
-use std::io::{Cursor, Read};
-
+use craft_cfb::CompoundFile;
 use vectorcraft_doc::text::Kashida;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 
-/// Word 97-2003 documents as `file.place` reports them (not a format `document.open` reads).
+/// Word 97-2003 documents as `file.place` reports them.
 pub(super) const FORMAT: fileio::Format = fileio::Format {
     id: "doc",
     label: "Word 97-2003",
@@ -65,8 +64,6 @@ pub(super) const FORMAT: fileio::Format = fileio::Format {
     options: &[],
 };
 
-/// The first bytes of a compound file (\[MS-CFB\] §2.2).
-const SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 /// The most bytes a stream read from the compound file may hold.
 const MAX_STREAM: u64 = 64 << 20;
 /// The most pieces the main text may be made of.
@@ -104,19 +101,18 @@ const FC_LCB_97: u16 = 0x005D;
 /// Is the file `name` with `bytes` a Word 97-2003 document: a compound file named `.doc`, or one
 /// that holds a `WordDocument` stream?
 pub(super) fn is_doc(name: &str, bytes: &[u8]) -> bool {
-    bytes.starts_with(&SIGNATURE)
-        && (fileio::DOC_EXTS.contains(&fileio::extension(name).as_str())
-            || cfb::CompoundFile::open(Cursor::new(bytes)).is_ok_and(|f| f.is_stream("/WordDocument")))
+    craft_cfb::sniff(bytes)
+        && (fileio::DOC_EXTS.contains(&fileio::extension(name).as_str()) || CompoundFile::open(bytes).is_ok_and(|f| f.has_stream("/WordDocument")))
 }
 
 /// The main text of a Word 97-2003 document's `bytes` (a compound file) with its character and
 /// paragraph formatting, and a warning for each kind of content left out or changed.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
-    let wd = stream(&mut file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
+    let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
+    let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
     let fib = Fib::read(&wd, cmd)?;
     let table_name = if fib.table_one { "1Table" } else { "0Table" };
-    let table = stream(&mut file, table_name, cmd)?.ok_or_else(|| damaged(cmd, format!("it has no {table_name} stream")))?;
+    let table = stream(&file, table_name, cmd)?.ok_or_else(|| damaged(cmd, format!("it has no {table_name} stream")))?;
     let clx = fib.part(&table, CLX, cmd)?.ok_or_else(|| damaged(cmd, "it has no piece table"))?;
     let text = main_text(&wd, &pieces(clx, cmd)?, fib.ccp_text, cmd)?;
     let mut prl_left = MAX_PRL_BYTES;
@@ -157,17 +153,16 @@ fn spend(left: &mut usize, bytes: usize, cmd: &str) -> Result<()> {
 }
 
 /// The stream `name` of the compound file; None when it has no such stream.
-fn stream(file: &mut cfb::CompoundFile<Cursor<&[u8]>>, name: &str, cmd: &str) -> Result<Option<Vec<u8>>> {
-    if !file.is_stream(name) {
+fn stream(file: &CompoundFile<'_>, name: &str, cmd: &str) -> Result<Option<Vec<u8>>> {
+    if !file.has_stream(name) {
         return Ok(None);
     }
-    let s = file.open_stream(name).map_err(|_| damaged(cmd, format!("its {name} stream is damaged")))?;
-    if s.len() > MAX_STREAM {
-        return Err(bad(cmd, format!("the Word document is too large to place (its {name} stream holds more than {} MB)", MAX_STREAM >> 20)));
-    }
-    let mut out = vec![];
-    s.take(MAX_STREAM).read_to_end(&mut out).map_err(|_| damaged(cmd, format!("its {name} stream is damaged")))?;
-    Ok(Some(out))
+    file.read_path_capped(name, MAX_STREAM).map(Some).map_err(|error| match error {
+        craft_cfb::Error::LimitExceeded(_) => {
+            bad(cmd, format!("the Word document is too large to place (its {name} stream holds more than {} MB)", MAX_STREAM >> 20))
+        }
+        _ => damaged(cmd, format!("its {name} stream is damaged")),
+    })
 }
 
 /// The little-endian 16-bit integer at `at`.
@@ -487,10 +482,18 @@ fn operand_len(sprm: u16, rest: &[u8]) -> Option<usize> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The Prls [`each_prl`] read on this thread.
+    pub(crate) static PRLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Calls `f` with each Prl of `grpprl`: its sprm and its operand.
 fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) {
     let mut at = 0;
     while let Some(sprm) = u16_at(grpprl, at) {
+        #[cfg(test)]
+        PRLS_READ.with(|n| n.set(n.get() + 1));
         let rest = grpprl.get(at + 2..).unwrap_or_default();
         let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { return };
         // A variable operand's bytes follow its size.

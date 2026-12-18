@@ -1,8 +1,8 @@
 //! Paint conversion (solid, gradients, patterns) and image decoding.
 
+use craft_geom::{Rect, Vec2};
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::resample::{Resample, resized};
-use vectorcraft_geom::{Rect, Vec2};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko::{self, ColorStop};
 
@@ -11,7 +11,7 @@ use crate::Frame;
 
 /// Set the context paint (colours as frame `f` paints them). Returns false if nothing should be
 /// drawn.
-pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame) -> bool {
+pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, contour_fallbacks: &mut usize) -> bool {
     match p {
         Paint::None => false,
         Paint::Solid { color: c, .. } => {
@@ -71,30 +71,37 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             ctx.set_paint(grad.with_extend(extend).with_interpolation_alpha_space(peniko::InterpolationAlphaSpace::Unpremultiplied));
             true
         }
-        Paint::Pattern { pattern, xf } => crate::pattern::set_pattern_paint(ctx, pattern, *xf, f),
+        Paint::Pattern { pattern, xf } => crate::pattern::set_pattern_paint(ctx, pattern, *xf, f, contour_fallbacks),
     }
 }
 
 /// [`set_paint`] for a fill: a dithered gradient (dither applies to fills only) with stops is
 /// drawn as pixels with fine noise ([`crate::dither`]).
-pub(crate) fn set_fill_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame) -> bool {
+pub(crate) fn set_fill_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, contour_fallbacks: &mut usize) -> bool {
     match p {
         Paint::Gradient(g) if g.gradient.dither && g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.is_empty() => {
             crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, true)
         }
-        _ => set_paint(ctx, p, bounds, f),
+        _ => set_paint(ctx, p, bounds, f, contour_fallbacks),
     }
 }
 
 /// [`set_paint`] for a stroke whose outline (miters, caps and arrowheads included) fits the box
 /// `area` gives: a diamond gradient, drawn as pixels, is sampled over that box too, so the parts
 /// of the outline past `bounds` get the diamond's colors there. `area` runs only for a diamond.
-pub(crate) fn set_stroke_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, area: impl FnOnce() -> Rect, f: &Frame) -> bool {
+pub(crate) fn set_stroke_paint(
+    ctx: &mut RenderContext,
+    p: &Paint,
+    bounds: Rect,
+    area: impl FnOnce() -> Rect,
+    f: &Frame,
+    contour_fallbacks: &mut usize,
+) -> bool {
     match p {
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond && !g.gradient.stops.is_empty() => {
             crate::dither::set_dithered_paint(ctx, g, bounds, area(), f.ink, false)
         }
-        _ => set_paint(ctx, p, bounds, f),
+        _ => set_paint(ctx, p, bounds, f, contour_fallbacks),
     }
 }
 
@@ -188,9 +195,10 @@ fn drawn_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
 }
 
 /// `bytes` decoded as `format` within `allowance` bytes: the pixels as stored, not turned upright,
-/// as the image crate gave them.
+/// as the image crate gave them, converted to sRGB from the gray or RGB ICC profile the file
+/// carries ([`vectorcraft_doc::source_icc::in_srgb`]).
 fn decode_as(format: craft_image_codecs::Format, bytes: &[u8], allowance: u64) -> Result<image::DynamicImage, craft_image_codecs::CodecError> {
-    vectorcraft_doc::decode::decode_image(format, bytes, allowance).map(|(img, _)| img)
+    vectorcraft_doc::decode::decode_image(format, bytes, allowance).map(|(img, icc)| vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()))
 }
 
 /// `bytes` decoded within [`MAX_DECODE_ALLOC`], counted as RGBA: the image's size is read from its
@@ -275,9 +283,13 @@ struct Reduction {
     to: (u32, u32),
     /// Read a row at a time (a PNG that isn't interlaced) rather than decoded whole first.
     rows: bool,
-    /// The bytes reading the image takes besides the result: the PNG reader's row buffers, or the
-    /// image decoded whole and a band of its rows as RGBA.
+    /// The bytes reading the image takes besides the result: the PNG reader's row buffers and what
+    /// converting its rows from the file's ICC profile takes ([`vectorcraft_doc::source_icc::row_scratch`]),
+    /// or the image decoded whole and a band of its rows as RGBA.
     scratch: u64,
+    /// Rows read one at a time are converted from the file's ICC profile; false when converting
+    /// them would take the reading past the allowance, and the rows are drawn as they are.
+    convert: bool,
 }
 
 /// [`reduced_size`]'s reading of `bytes` within `allowance`.
@@ -294,11 +306,21 @@ fn reduction(bytes: &[u8], allowance: u64) -> Option<Reduction> {
     }
     let to = fitted_dims(w, h, allowance)?;
     // A PNG that isn't interlaced or animated (and upright in pre-pixel EXIF) is read a row at a time when the reader's buffers fit the allowance.
+    // Converting the rows from the file's ICC profile is counted when it fits beside the reader's
+    // buffers; otherwise the rows are drawn as they are.
+    let mut convert = true;
     let row_scratch = if format == F::Png {
         let streamed = craft_image_codecs::PngDecodeRows::new_streaming(bytes, &png_streaming_limits(allowance))
             .ok()
             .filter(|dec| dec.streamable())
-            .and_then(|dec| png_row_scratch(&dec.header()));
+            .and_then(|dec| {
+                use craft_image_codecs::ChannelLayout as L;
+                let color = matches!(dec.header().layout, L::Rgb | L::Rgba);
+                let conversion = vectorcraft_doc::source_icc::row_scratch(dec.icc_profile(), color, w);
+                let raw = png_row_scratch(&dec.header())?;
+                convert = raw.saturating_add(conversion) <= allowance;
+                Some(if convert { raw.saturating_add(conversion) } else { raw })
+            });
         streamed.or_else(|| png_row_scratch_from_header(bytes, w, h, total_bytes)).filter(|&s| s <= allowance)
     } else {
         None
@@ -308,7 +330,7 @@ fn reduction(bytes: &[u8], allowance: u64) -> Option<Reduction> {
         let band = u64::from(BAND) * u64::from(w) * (per_pixel + 4);
         total_bytes.saturating_add(band)
     });
-    (rows || total_bytes <= allowance).then_some(Reduction { size: (w, h), to, rows, scratch })
+    (rows || total_bytes <= allowance).then_some(Reduction { size: (w, h), to, rows, scratch, convert })
 }
 
 /// Streaming retains rows, not the declared full image. Preserve the renderer's source-pixel
@@ -418,7 +440,18 @@ fn shrunk(bytes: &[u8], r: &Reduction) -> Option<vello_cpu::Pixmap> {
 }
 
 fn shrunk_with_png_limits(bytes: &[u8], r: &Reduction, png_limits: &craft_image_codecs::Limits) -> Option<vello_cpu::Pixmap> {
+    shrunk_tinted(bytes, r, png_limits, None)
+}
+
+fn shrunk_tinted(
+    bytes: &[u8],
+    r: &Reduction,
+    png_limits: &craft_image_codecs::Limits,
+    tint: Option<&crate::images::Tint>,
+) -> Option<vello_cpu::Pixmap> {
     let mut shrink = Shrink::new(r.size, r.to);
+    shrink.tint = tint.cloned();
+    shrink.table = tint.and_then(|t| t.table()).map(Box::new);
     if r.rows {
         use craft_image_codecs::{ChannelLayout, CodecError, Format, PngDecodeRows, SampleType};
         let mut dec = PngDecodeRows::new_streaming(bytes, png_limits).ok()?;
@@ -426,6 +459,8 @@ fn shrunk_with_png_limits(bytes: &[u8], r: &Reduction, png_limits: &craft_image_
             return None;
         }
         let hdr = dec.header();
+        let gray = matches!(hdr.layout, ChannelLayout::Gray | ChannelLayout::GrayA);
+        shrink.source = vectorcraft_doc::source_icc::source_profile(dec.icc_profile().filter(|_| r.convert), !gray).map(|p| (p, gray));
         // Yield after each row and stop once all pixels have arrived. The pinned decoder's
         // first tail batch only locates a text chunk; later batches inflate/retain its value.
         // Never run those batches: the renderer needs pixels, not ancillary text. Its underlying
@@ -438,30 +473,24 @@ fn shrunk_with_png_limits(bytes: &[u8], r: &Reduction, png_limits: &craft_image_
                         (ChannelLayout::GrayA, SampleType::U8) => shrink.row(row.as_chunks::<2>().0.iter().map(|&[g, a]| [g, g, g, a])),
                         (ChannelLayout::Rgb, SampleType::U8) => shrink.row(row.as_chunks::<3>().0.iter().map(|&[r, g, b]| [r, g, b, 255])),
                         (ChannelLayout::Rgba, SampleType::U8) => shrink.row(row.as_chunks::<4>().0.iter().copied()),
-                        (ChannelLayout::Gray, SampleType::U16) => shrink.row(row.as_chunks::<2>().0.iter().map(|&g| {
-                            let v = (u16::from_ne_bytes(g) >> 8) as u8;
-                            [v, v, v, 255]
+                        (ChannelLayout::Gray, SampleType::U16) => shrink.row16(row.as_chunks::<2>().0.iter().map(|&g| {
+                            let v = u16::from_ne_bytes(g);
+                            [v, v, v, u16::MAX]
                         })),
-                        (ChannelLayout::GrayA, SampleType::U16) => shrink.row(row.as_chunks::<4>().0.iter().map(|&[g0, g1, a0, a1]| {
-                            let g = (u16::from_ne_bytes([g0, g1]) >> 8) as u8;
-                            let a = (u16::from_ne_bytes([a0, a1]) >> 8) as u8;
-                            [g, g, g, a]
+                        (ChannelLayout::GrayA, SampleType::U16) => shrink.row16(row.as_chunks::<4>().0.iter().map(|&[g0, g1, a0, a1]| {
+                            let g = u16::from_ne_bytes([g0, g1]);
+                            [g, g, g, u16::from_ne_bytes([a0, a1])]
                         })),
-                        (ChannelLayout::Rgb, SampleType::U16) => shrink.row(row.as_chunks::<6>().0.iter().map(|&[r0, r1, g0, g1, b0, b1]| {
-                            [
-                                (u16::from_ne_bytes([r0, r1]) >> 8) as u8,
-                                (u16::from_ne_bytes([g0, g1]) >> 8) as u8,
-                                (u16::from_ne_bytes([b0, b1]) >> 8) as u8,
-                                255,
-                            ]
+                        (ChannelLayout::Rgb, SampleType::U16) => shrink.row16(row.as_chunks::<6>().0.iter().map(|&[r0, r1, g0, g1, b0, b1]| {
+                            [u16::from_ne_bytes([r0, r1]), u16::from_ne_bytes([g0, g1]), u16::from_ne_bytes([b0, b1]), u16::MAX]
                         })),
                         (ChannelLayout::Rgba, SampleType::U16) => {
-                            shrink.row(row.as_chunks::<8>().0.iter().map(|&[r0, r1, g0, g1, b0, b1, a0, a1]| {
+                            shrink.row16(row.as_chunks::<8>().0.iter().map(|&[r0, r1, g0, g1, b0, b1, a0, a1]| {
                                 [
-                                    (u16::from_ne_bytes([r0, r1]) >> 8) as u8,
-                                    (u16::from_ne_bytes([g0, g1]) >> 8) as u8,
-                                    (u16::from_ne_bytes([b0, b1]) >> 8) as u8,
-                                    (u16::from_ne_bytes([a0, a1]) >> 8) as u8,
+                                    u16::from_ne_bytes([r0, r1]),
+                                    u16::from_ne_bytes([g0, g1]),
+                                    u16::from_ne_bytes([b0, b1]),
+                                    u16::from_ne_bytes([a0, a1]),
                                 ]
                             }))
                         }
@@ -487,6 +516,12 @@ fn shrunk_with_png_limits(bytes: &[u8], r: &Reduction, png_limits: &craft_image_
 /// An image shrunk as its RGBA rows are given ([`Shrink::row`]): each pixel of the result is the
 /// mean of the image's pixels it covers, premultiplied.
 struct Shrink {
+    tint: Option<crate::images::Tint>,
+    /// The ICC profile the rows' colors are converted to sRGB from, and whether the rows are
+    /// gray ([`vectorcraft_doc::source_icc::rgba_in_srgb`]); `None` for rows already in sRGB.
+    source: Option<(vectorcraft_color::cms::IccProfile, bool)>,
+    source_scratch: vectorcraft_doc::source_icc::Scratch,
+    table: Option<Box<[[f32; 3]; 256]>>,
     /// The image's size.
     size: (u32, u32),
     /// The result's size.
@@ -500,16 +535,59 @@ struct Shrink {
     at: (u32, u32),
     /// The finished rows.
     out: Vec<vello_cpu::color::PremulRgba8>,
+    /// A row converted from [`Shrink::source`], and a 16-bit one, kept for the next.
+    converted: Vec<[u8; 4]>,
+    converted16: Vec<[u16; 4]>,
 }
 
 impl Shrink {
     fn new(size: (u32, u32), to: (u32, u32)) -> Self {
         let n = to.0 as usize;
-        Self { size, to, sums: vec![[0; 4]; n], counts: vec![0; n], at: (0, 0), out: Vec::with_capacity(n * to.1 as usize) }
+        Self {
+            tint: None,
+            source: None,
+            source_scratch: Default::default(),
+            table: None,
+            size,
+            to,
+            sums: vec![[0; 4]; n],
+            counts: vec![0; n],
+            at: (0, 0),
+            out: Vec::with_capacity(n * to.1 as usize),
+            converted: Vec::new(),
+            converted16: Vec::new(),
+        }
     }
 
-    /// Add the image's next row of RGBA pixels (pixels past its width are left out).
+    /// Add the image's next row of RGBA pixels (pixels past its width are left out), its colors
+    /// converted to sRGB first from [`Shrink::source`] when there is one.
     fn row(&mut self, rgba: impl IntoIterator<Item = [u8; 4]>) {
+        let Some((profile, gray)) = &self.source else { return self.add(rgba) };
+        let mut row = std::mem::take(&mut self.converted);
+        row.clear();
+        row.extend(rgba.into_iter().take(self.size.0 as usize));
+        // A row the CMS can't convert is added as it is.
+        let _converted = vectorcraft_doc::source_icc::rgba_in_srgb(&mut row, profile, *gray, &mut self.source_scratch);
+        self.add(row.iter().copied());
+        self.converted = row;
+    }
+
+    /// [`Shrink::row`] of a row of 16-bit RGBA pixels, converted from [`Shrink::source`] at 16
+    /// bits before each sample keeps its high byte.
+    fn row16(&mut self, rgba: impl IntoIterator<Item = [u16; 4]>) {
+        let high = |p: [u16; 4]| p.map(|v| (v >> 8) as u8);
+        let Some((profile, gray)) = &self.source else { return self.add(rgba.into_iter().map(high)) };
+        let mut row = std::mem::take(&mut self.converted16);
+        row.clear();
+        row.extend(rgba.into_iter().take(self.size.0 as usize));
+        // A row the CMS can't convert is added as it is.
+        let _converted = vectorcraft_doc::source_icc::rgba16_in_srgb(&mut row, profile, *gray, &mut self.source_scratch);
+        self.add(row.iter().copied().map(high));
+        self.converted16 = row;
+    }
+
+    /// Add the image's next row of RGBA pixels as they are (pixels past its width are left out).
+    fn add(&mut self, rgba: impl IntoIterator<Item = [u8; 4]>) {
         if self.at.1 >= self.size.1 {
             return;
         }
@@ -523,11 +601,19 @@ impl Shrink {
             // `tx` is the result column that the image's column `x` falls in.
             let tx = (x * tw / w) as usize;
             let a = u64::from(p[3]);
+            let rgba = match &self.tint {
+                Some(tint) => {
+                    let premul = |v: u8| ((u64::from(v) * a + 127) / 255) as u8;
+                    let px = vello_cpu::color::PremulRgba8 { r: premul(p[0]), g: premul(p[1]), b: premul(p[2]), a: p[3] };
+                    let [r, g, b, alpha] = tint.rgba(px, self.table.as_deref());
+                    [(r * 255.0).round() as u64, (g * 255.0).round() as u64, (b * 255.0).round() as u64, alpha.round() as u64]
+                }
+                None => [u64::from(p[0]) * a, u64::from(p[1]) * a, u64::from(p[2]) * a, a],
+            };
             if let Some(s) = self.sums.get_mut(tx) {
-                s[0] += u64::from(p[0]) * a;
-                s[1] += u64::from(p[1]) * a;
-                s[2] += u64::from(p[2]) * a;
-                s[3] += a;
+                for (sum, value) in s.iter_mut().zip(rgba) {
+                    *sum += value;
+                }
             }
             if let Some(c) = self.counts.get_mut(tx) {
                 *c += 1;
@@ -639,6 +725,11 @@ pub(crate) fn add_decode_failures(n: u64) {
     DECODE_FAILURES.with(|c| c.set(c.get() + n));
 }
 
+/// Restore the failure count before a discarded draw.
+pub(crate) fn restore_decode_failures(n: u64) {
+    DECODE_FAILURES.set(n);
+}
+
 /// An RGBA image as a premultiplied pixmap.
 fn pixmap_of(img: image::RgbaImage) -> Option<vello_cpu::Pixmap> {
     let (w, h) = img.dimensions();
@@ -663,7 +754,7 @@ pub(crate) fn decoded_pixmap(img: image::DynamicImage) -> Option<vello_cpu::Pixm
 
 /// The substitution highlights' pink: Preferences › Highlight Substituted Fonts and Highlight
 /// Alternate Glyphs, and Document Setup's Highlight Substituted Glyphs (screen only).
-pub(crate) const SUBSTITUTED: peniko::Color = peniko::Color::from_rgba8(255, 120, 190, 110);
+pub(crate) const SUBSTITUTED: [u8; 4] = [255, 120, 190, 110];
 
 pub(crate) fn fill_rule(r: FillRule) -> peniko::Fill {
     match r {
@@ -695,6 +786,22 @@ pub(crate) fn blend_mode(b: vectorcraft_color::BlendMode) -> BlendMode {
     BlendMode::new(mix, Compose::SrcOver)
 }
 
+/// Reduce opaque tint samples in display or plate space, within the ordinary decode allowance.
+pub(crate) fn decode_reduced_tinted(bytes: &[u8], tint: &crate::images::Tint) -> Result<vello_cpu::Pixmap, Undecoded> {
+    #[cfg(test)]
+    DECODE_ATTEMPTS.with(|n| n.set(n.get() + 1));
+    DECODES.with(|n| n.set(n.get() + 1));
+    let made = (|| {
+        let r = reduction(bytes, allowance()).ok_or(Undecoded::Unreadable)?;
+        let bytes_needed = u64::from(r.to.0) * u64::from(r.to.1) * 4 + r.scratch + 256 * 3 * 4;
+        if !fits_beside_pinned(bytes_needed) {
+            return Err(Undecoded::NoRoom);
+        }
+        shrunk_tinted(bytes, &r, &png_streaming_limits(allowance()), Some(tint)).ok_or(Undecoded::Unreadable)
+    })();
+    counted(made)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,6 +814,30 @@ mod tests {
         assert_eq!(room_for(MAX_DECODE_ALLOC + 1, 2 * MAX_DECODE_ALLOC), Err(Undecoded::Unreadable));
         assert_eq!(room_for(MAX_DECODE_ALLOC, MAX_DECODE_ALLOC + 1), Err(Undecoded::NoRoom));
         assert_eq!(room_for(MAX_DECODE_ALLOC, MAX_DECODE_ALLOC), Ok(()));
+    }
+
+    /// A PNG read only a row at a time whose reader's buffers fit the allowance is still read when
+    /// converting its rows from its ICC profile would not fit too: its rows are drawn as they are.
+    /// With room for the conversion, the rows are converted and the conversion is counted.
+    #[test]
+    fn a_streamed_png_is_read_when_its_profile_conversion_does_not_fit() {
+        let wide = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        // 16-bit RGBA, 1,620,000 bytes of samples: past both allowances, so only rows are read.
+        let img = craft_image_codecs::Image::from_u16(
+            450,
+            450,
+            craft_image_codecs::ChannelLayout::Rgba,
+            &[51_400u16, 10_280, 10_280, 65_535].repeat(450 * 450),
+        )
+        .unwrap()
+        .with_icc(Some(wide));
+        let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+        let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).unwrap();
+        let tight = reduction(&png, 600_000).expect("read a row at a time");
+        assert!(tight.rows && !tight.convert, "the rows are not converted");
+        let roomy = reduction(&png, 800_000).expect("read a row at a time");
+        assert!(roomy.rows && roomy.convert, "the rows are converted");
+        assert!(roomy.scratch >= tight.scratch + vectorcraft_doc::source_icc::RUN_BYTES, "the conversion is counted");
     }
 
     #[test]
@@ -756,7 +887,8 @@ mod tests {
         let mut full = craft_image_codecs::PngDecodeRows::new_streaming(&bytes, &limits).unwrap();
         assert!(full.step_stream::<craft_image_codecs::CodecError>(1, &mut || true, &mut |_, _| Ok(())).is_err());
         // The renderer stops after the pixels instead of retaining ancillary text.
-        let reduced = shrunk_with_png_limits(&bytes, &Reduction { size: (8, 1), to: (4, 1), rows: true, scratch: 0 }, &limits).unwrap();
+        let reduced =
+            shrunk_with_png_limits(&bytes, &Reduction { size: (8, 1), to: (4, 1), rows: true, scratch: 0, convert: true }, &limits).unwrap();
         assert_eq!((reduced.width(), reduced.height()), (4, 1));
         assert!(red_at_its_coverage(&reduced));
     }
@@ -828,7 +960,7 @@ mod tests {
             let worst = g.as_raw().iter().zip(w.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
             assert!(worst <= tolerance, "{what}: samples {worst} apart");
             // Read past the allowance at reduced size, the same image is read whole first.
-            let whole = shrunk(bytes, &Reduction { size: w.dimensions(), to: w.dimensions(), rows: false, scratch: 0 }).unwrap();
+            let whole = shrunk(bytes, &Reduction { size: w.dimensions(), to: w.dimensions(), rows: false, scratch: 0, convert: true }).unwrap();
             assert_eq!((u32::from(whole.width()), u32::from(whole.height())), w.dimensions(), "{what}");
         }
     }

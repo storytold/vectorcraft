@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 use crate::{Document, Node, NodeId};
 
@@ -40,29 +40,11 @@ impl PuppetPins {
     }
 }
 
-impl Document {
-    /// The node `id` as the document holds it (shared: comparing pointers says whether it changed).
-    pub fn node_arc(&self, id: NodeId) -> Option<&Arc<Node>> {
-        fn find(nodes: &[Arc<Node>], id: NodeId) -> Option<&Arc<Node>> {
-            for n in nodes {
-                if n.id == id {
-                    return Some(n);
-                }
-                if let Some(f) = n.children().and_then(|ch| find(ch, id)) {
-                    return Some(f);
-                }
-            }
-            None
-        }
-        find(&self.layers, id)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Appearance;
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::{Rect, shapes};
 
     #[test]
     fn pins_hold_until_their_objects_change_and_are_never_saved() {

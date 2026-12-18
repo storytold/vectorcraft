@@ -14,13 +14,15 @@ craft-xml = { workspace = true }
 craft-mime = { workspace = true }
 # Which paths stored in documents may be opened.
 craft-docpath = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-text = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
+# Installed memory (cgroup limits included), which sizes the element limit.
+vectorcraft-render = { workspace = true }
 kurbo = { workspace = true }
 # Image elements still go through usvg's image href resolution (src/import/files.rs, src/import/budget.rs).
 usvg = { workspace = true }

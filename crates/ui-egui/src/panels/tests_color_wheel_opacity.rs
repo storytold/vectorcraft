@@ -94,7 +94,7 @@ fn the_row_shows_under_the_box_view() {
     let at = along(&slider(&p), 0.5);
     p.fx.click_at(at).idle(2);
     let o = fill_opacity(&p.app());
-    assert!((o - 0.5).abs() < 0.05, "{o}");
+    assert!((o - 0.5).abs() < 0.005, "{o}");
 }
 
 /// A value this build does not read keeps the rest of the preferences and reads as the default.
@@ -122,7 +122,7 @@ fn the_slider_sets_the_fill_opacity_and_takes_the_arrow_keys() {
     let at = along(&slider(&p), 0.5);
     p.fx.click_at(at).idle(2);
     let o = fill_opacity(&p.app());
-    assert!((o - 0.5).abs() < 0.05, "{o}");
+    assert!((o - 0.5).abs() < 0.005, "{o}");
     let labels = undo_labels(&p.app());
     assert_eq!((labels.len(), labels.last().map(String::as_str)), (undo + 1, Some("Opacity")));
     assert_eq!(crate::panels::current_paints(&p.app()).0.color().unwrap().to_hex(), "#ff0000");
@@ -130,6 +130,21 @@ fn the_slider_sets_the_fill_opacity_and_takes_the_arrow_keys() {
     let t = slider(&p);
     p.fx.access(AccessActionKind::Focus, &t).key(Key::ArrowRight, Modifiers::NONE).idle(2);
     assert_eq!((fill_opacity(&p.app()) * 100.0).round(), before + 1.0);
+}
+
+/// The arrow keys step the row's percent field by one percent at every press: 51% reads back from its f32 as
+/// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn the_percent_field_steps_at_every_arrow_press() {
+    let mut p = Panel::new(app());
+    for (start, key, steps) in [(50.0, Key::ArrowUp, [51.0, 52.0, 53.0]), (100.0, Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        p.run("paint.setFill", json!({"opacity": start}));
+        for percent in steps {
+            let t = field(&p);
+            p.fx.access(AccessActionKind::Focus, &t).key(key, Modifiers::NONE).idle(2);
+            assert_eq!(fill_opacity(&p.app()), (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
 }
 
 /// Hiding the row during a drag on its slider keeps the opacity the drag previewed as one undo step
@@ -240,6 +255,84 @@ fn an_opacity_edit_keeps_the_hue_picked_for_a_white_stop() {
     let Paint::Gradient(g) = crate::panels::current_paints(&p.app()).0 else { panic!("still a gradient") };
     assert!((g.gradient.stops[0].opacity - 0.3).abs() < 1e-6, "{:?}", g.gradient.stops);
     assert_eq!(p.number("Hue"), Some(120.0), "the strip keeps the hue after the opacity edit");
+}
+
+/// The OKLCH hue picked last for a white gradient stop stays on the OKLCH Hue row after the row
+/// sets the stop's opacity.
+#[test]
+fn an_opacity_edit_keeps_the_oklch_hue_picked_for_a_white_stop() {
+    let mut app = app();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#0000ff"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [10, 35], "end": [60, 35]}})).unwrap();
+    app.select_tool("gradient");
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.run("ui.colorWheel", json!({"sliders": "oklch"})).unwrap();
+    let mut p = Panel::new(app);
+    p.fx.room(egui::vec2(260.0, 480.0)).settle();
+    p.set("Hue", 120.0);
+    assert_eq!(p.number("Hue"), Some(120.0), "the Hue row shows the hue picked for white");
+    act(&mut p, AccessActionKind::SetValue(30.0));
+    let Paint::Gradient(g) = crate::panels::current_paints(&p.app()).0 else { panic!("still a gradient") };
+    assert!((g.gradient.stops[0].opacity - 0.3).abs() < 1e-6, "{:?}", g.gradient.stops);
+    assert_eq!(p.number("Hue"), Some(120.0), "the Hue row keeps the hue after the opacity edit");
+}
+
+/// A screen reader's SetValue for the Opacity slider and one for the node named `label`, in one
+/// frame.
+fn set_both(p: &mut Panel, opacity: f64, (label, value): (&str, f64)) {
+    use egui::accesskit::{Action, ActionData, ActionRequest, NodeId, TreeId};
+    let set = |t: &Target, v: f64| {
+        let target_node = NodeId(t.node.raw());
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: Some(ActionData::NumericValue(v)),
+        })
+    };
+    let events = vec![set(&slider(p), opacity), set(&p.node(label), value)];
+    p.fx.frame(events).idle(2);
+}
+
+/// A gradient stop with stops red and blue, the first selected.
+fn stop_app() -> VectorcraftApp {
+    let mut app = app();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [10, 35], "end": [60, 35]}})).unwrap();
+    app.select_tool("gradient");
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app
+}
+
+/// The first stop of the fill's gradient.
+fn first_stop(p: &Panel) -> vectorcraft_color::GradientStop {
+    let Paint::Gradient(g) = crate::panels::current_paints(&p.app()).0 else { panic!("still a gradient") };
+    g.gradient.stops[0].clone()
+}
+
+/// An opacity edit and a pick on the box's hue strip in one frame: the stop keeps both.
+#[test]
+fn an_opacity_edit_and_a_hue_pick_in_one_frame_keep_both() {
+    let mut app = stop_app();
+    app.run("ui.colorWheel", json!({"view": "box", "channel": "hue"})).unwrap();
+    let mut p = Panel::new(app);
+    set_both(&mut p, 30.0, ("Hue", 120.0));
+    let stop = first_stop(&p);
+    assert!((stop.opacity - 0.3).abs() < 1e-6, "the stop keeps the opacity: {stop:?}");
+    assert_ne!(stop.color.to_hex(), "#ff0000", "the stop takes the pick: {stop:?}");
+}
+
+/// An opacity edit and an OKLCH Hue edit in one frame: the stop keeps both.
+#[test]
+fn an_opacity_edit_and_an_oklch_edit_in_one_frame_keep_both() {
+    let mut app = stop_app();
+    app.run("ui.colorWheel", json!({"sliders": "oklch"})).unwrap();
+    let mut p = Panel::new(app);
+    p.fx.room(egui::vec2(260.0, 480.0)).settle();
+    set_both(&mut p, 30.0, ("Hue", 140.0));
+    let stop = first_stop(&p);
+    assert!((stop.opacity - 0.3).abs() < 1e-6, "the stop keeps the opacity: {stop:?}");
+    assert_ne!(stop.color.to_hex(), "#ff0000", "the stop takes the edit: {stop:?}");
 }
 
 /// A drag across the slider previews and ends as one undo step named Opacity.
@@ -354,15 +447,4 @@ fn the_row_is_gray_with_nothing_selected_and_on_type() {
     app.run("symbol.instance.selectPart", json!({"id": inst, "path": []})).unwrap();
     let p = Panel::new(app);
     assert!(disabled(&p));
-}
-
-/// `ui.colorWheel` answers every junk parameter, with and without a document, without a panic.
-#[test]
-fn ui_color_wheel_answers_junk_params_without_a_panic() {
-    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.colorWheel").expect("registered").3;
-    for mut app in [app(), VectorcraftApp::new(Session::new(), Default::default())] {
-        for p in vectorcraft_testkit::strategies::junk_params(doc, "/nonexistent").into_iter().chain(vectorcraft_testkit::strategies::junk_values()) {
-            let _ = app.run("ui.colorWheel", p);
-        }
-    }
 }

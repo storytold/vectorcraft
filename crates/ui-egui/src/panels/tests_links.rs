@@ -203,6 +203,20 @@ fn opening_the_panel_on_the_selected_image_leaves_another_document_alone() {
     assert_eq!(h.state().ui.links.show, None, "the request is dropped");
 }
 
+/// A Show filter that hides every image titles the empty panel "No matching images", since the
+/// document still holds images; "No images" stays for a document with none.
+#[test]
+fn a_filter_that_hides_every_image_says_no_matching_images() {
+    let dir = Folder::new("empty-filter-title");
+    let (app, _, _) = app(&dir);
+    let mut h = rig(app);
+    command(&mut h, "ui.links.show", json!({"show": "missing"}));
+    assert!(shown(&h, "No matching images"), "Show Missing with nothing missing");
+    assert!(!shown(&h, "No images"), "the document holds two images");
+    command(&mut h, "ui.links.show", json!({"show": "all"}));
+    assert!(shown(&h, "linked.png") && !shown(&h, "No matching images"), "Show All lists the rows");
+}
+
 /// A frame that fetches nothing keeps the stored rows and Link Info as they are, without a copy; the
 /// two-second recheck, another first selected image and an edit each store a new cache.
 #[test]
@@ -391,6 +405,31 @@ fn a_row_in_a_stored_brushs_art_finds_its_object() {
     assert!(matches!(found[0].1.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", found[0].1.kind);
 }
 
+/// The rows of a linked and an embedded image in the layer tree find their objects, and their
+/// thumbnails show the images.
+#[test]
+fn the_rows_of_images_in_the_layer_tree_have_thumbnails() {
+    use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+    let dir = Folder::new("tree-thumbs");
+    let (app, linked, embedded) = app(&dir);
+    let h = rig(app);
+    let st = h.state().session.active().unwrap();
+    let doc = std::sync::Arc::new(st.doc.clone());
+    let cache = std::sync::Arc::clone(&h.state().ui.links.cache);
+    let thumbs = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
+    let request = ThumbRequest::for_cell(24.0, 1.0);
+    for id in [linked, embedded] {
+        let node = cache.row_node(&doc, vectorcraft_doc::NodeId(id)).unwrap_or_else(|| panic!("row {id} finds its object"));
+        assert!(matches!(node.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", node.kind);
+        let key = super::layers::NodeThumb { uid: st.uid, node: vectorcraft_doc::NodeId(id) };
+        match thumbs.render(&key, &request) {
+            ThumbRender::Ready(img) => assert!(img.pixels.iter().any(|p| p.a() > 0), "row {id}'s thumbnail shows the image"),
+            ThumbRender::Later(_) => {}
+            _ => panic!("row {id}'s thumbnail is blank"),
+        }
+    }
+}
+
 #[test]
 fn edit_original_and_show_in_folder_hand_the_file_to_the_system() {
     let dir = Folder::new("open");
@@ -569,6 +608,7 @@ fn edit_original_opens_image_and_document_files_only() {
         "Art.SVG",
         "scan.dib",
         "photo.PDD",
+        "photo.JFIF",
         "run.exe",
         "run.bat",
         "photo.png.lnk",
@@ -584,7 +624,7 @@ fn edit_original_opens_image_and_document_files_only() {
     }
     let ok = |f: &str| super::links::openable_original(&dir.0.join(f).to_string_lossy()).is_ok();
     assert!(ok("photo.png") && ok("Art.SVG"));
-    assert!(ok("scan.dib") && ok("photo.PDD"), "BMP and Photoshop files by their other names");
+    assert!(ok("scan.dib") && ok("photo.PDD") && ok("photo.JFIF"), "BMP, Photoshop and JPEG files by their other names");
     // A format's id is not one of its extensions.
     for f in [
         "run.exe",
@@ -643,6 +683,94 @@ fn placement_options_dialog_sets_the_options() {
 }
 
 #[test]
+fn placement_options_dialog_keeps_the_links_it_opened_on_when_the_selection_changes() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-selection");
+    let (app, first, _) = app(&dir);
+    let mut app = crate::testing::windowed(app);
+    let c = dir.file("second.png", &png(60, 40));
+    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
+    let placement = |app: &mut VectorcraftApp, id: u64| app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"].clone();
+    let second_before = placement(&mut app, second);
+
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+
+    assert_eq!(placement(&mut app, second), second_before, "the image selected after the dialog opened keeps its options");
+    assert_eq!(placement(&mut app, first)["preserve"], json!("fit"), "OK applies to the image the dialog opened on");
+}
+
+/// Two linked images, the first with preserve `fill` and the second with `bounds`, in a window.
+fn two_links(dir: &Folder) -> (VectorcraftApp, u64, u64) {
+    let (app, first, _) = app(dir);
+    let mut app = crate::testing::windowed(app);
+    let c = dir.file("second.png", &png(60, 40));
+    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
+    (app, first, second)
+}
+
+fn preserve_of(app: &mut VectorcraftApp, id: u64) -> serde_json::Value {
+    app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"]["preserve"].clone()
+}
+
+#[test]
+fn placement_options_dialog_keeps_the_links_it_opened_on_when_the_selection_is_emptied() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deselect");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    app.run("select.set", json!({"ids": []})).unwrap();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert!(open_dialogs(&app).is_empty(), "OK closes the dialog");
+    assert_eq!(preserve_of(&mut app, first), json!("fit"));
+    assert_eq!(preserve_of(&mut app, second), json!("bounds"));
+}
+
+#[test]
+fn placement_options_dialog_changes_nothing_when_a_link_it_opened_on_is_deleted() {
+    use craft::ui::dialog::HeldOk;
+
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deleted");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    app.run("edit.clear", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    let refused = app.dialogs().unwrap().with(|h| matches!(h.held_state(open[0].id), Some(HeldOk::Refused(_))));
+    assert!(refused, "OK is refused and the dialog stays open");
+    assert_eq!(preserve_of(&mut app, second), json!("bounds"), "the selected image keeps its options");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "no undo step");
+}
+
+#[test]
+fn placement_options_dialog_applies_to_the_ids_it_was_given() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-ids");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({"ids": [second]})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert_eq!(preserve_of(&mut app, second), json!("fit"));
+    assert_eq!(preserve_of(&mut app, first), json!("fill"), "the selected image keeps its options");
+}
+
+#[test]
 fn properties_shows_the_selected_image_and_its_link_actions() {
     let dir = Folder::new("props");
     let (mut app, linked, _) = app(&dir);
@@ -655,16 +783,16 @@ fn properties_shows_the_selected_image_and_its_link_actions() {
 
 #[test]
 fn replace_image_uses_browser_picker_bytes_and_fits_them_in_one_undo_step() {
-    use crate::tests::picks::{poll, scripted};
+    use crate::tests::picks::{poll, scripted_browser};
+    use craft_geom::Rect;
     use vectorcraft_doc::{NodeId, NodeKind};
-    use vectorcraft_geom::Rect;
 
     let dir = Folder::new("replace-browser-bytes");
     let (mut app, linked, _) = app(&dir);
     let before = app.session.doc().unwrap().doc.clone();
     let undo = app.session.doc().unwrap().history.undo.len();
     let journal = app.session.journal.len();
-    let picker = scripted(&mut app);
+    let picker = scripted_browser(&mut app);
     let ctx = app.ui_ctx.clone().unwrap();
     let bytes = png(10, 20);
 
@@ -764,6 +892,107 @@ fn several_mixed_images_offer_embed_and_unembed() {
     };
     for (surface, h) in image_surfaces(app) {
         assert!(h.shows("Embed") && h.shows("Unembed…"), "{surface}");
+    }
+}
+
+/// A new document with a one-page PDF file `flyer.pdf` (in `dir`) placed linked, and the placed
+/// document's id.
+fn placed_pdf(dir: &Folder) -> (VectorcraftApp, u64) {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let path = dir.file("flyer.pdf", &pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 100 50 re f")], None));
+    let id = app.run("file.place", json!({"path": path, "at": [50, 50], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    (app, id)
+}
+
+/// Whether object `id` is a placed document.
+fn is_placed_document(app: &VectorcraftApp, id: u64) -> bool {
+    let st = app.session.active().unwrap();
+    matches!(st.doc.node(vectorcraft_doc::NodeId(id)).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::PlacedDocument(_)))
+}
+
+/// With one placed PDF page selected, both surfaces show its file name with Embed and Edit
+/// Original; Embed turns it into editable art in one undo step, and the status names a linked
+/// file and says how to edit the clip group it is in.
+#[test]
+fn a_placed_document_offers_embed_and_edit_original() {
+    let dir = Folder::new("placed-document");
+    let app = || {
+        let (mut app, id) = placed_pdf(&dir);
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app
+    };
+    for (surface, mut h) in image_surfaces(app) {
+        let id = selected(&h.app())[0];
+        assert!(is_placed_document(&h.app(), id), "{surface}: placed as a linked document");
+        assert!(h.shows("flyer.pdf") && h.shows("Embed") && h.shows("Edit Original"), "{surface}");
+        let undo = h.app().session.doc().unwrap().history.undo.len();
+        h.click("Embed");
+        let mut app = h.app();
+        assert!(!is_placed_document(&app, id), "{surface}: the page is editable art");
+        assert!(app.ui.status.starts_with("Embedded 1 linked file; placed art is in a clip group"), "{surface}: {}", app.ui.status);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{surface}: in one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(is_placed_document(&app, id), "{surface}: one undo places it linked again");
+    }
+}
+
+#[test]
+fn placed_document_replace_is_available_only_with_desktop_paths() {
+    let dir = Folder::new("placed-document-replace-capability");
+    for browser in [false, true] {
+        for (surface, mut h) in image_surfaces(|| {
+            let (mut app, _) = placed_pdf(&dir);
+            if browser {
+                app.services.download = Some(Box::new(|_, _| Ok(())));
+                crate::tests::picks::scripted_browser(&mut app);
+            } else {
+                crate::tests::picks::scripted(&mut app);
+            }
+            app
+        }) {
+            assert!(h.shows("Embed"), "{surface}: embedding remains available");
+            if surface == "Control bar" {
+                h.click("flyer.pdf");
+            }
+            assert_eq!(h.shows("Replace…"), !browser, "{surface}: browser={browser}");
+        }
+    }
+}
+
+#[test]
+fn placed_document_page_details_use_the_current_language() {
+    let german = crate::i18n::Lang::from_code("de").unwrap();
+    let original = crate::i18n::current();
+    crate::i18n::set_current(german);
+    let (_, details) = crate::place::placed_summary(&json!({"fileName": "flyer.pdf", "format": "PDF", "page": 2}));
+    crate::i18n::set_current(original);
+    let page = crate::i18n::tr(german, "Page");
+    assert_ne!(page, "Page");
+    assert!(details.contains(page), "{details}");
+}
+
+/// With a placed document and a linked image selected, both surfaces offer Embed, which embeds
+/// both.
+#[test]
+fn embed_takes_a_placed_document_with_a_linked_image() {
+    let dir = Folder::new("placed-document-and-image");
+    let ids = RefCell::new(vec![]);
+    let app = || {
+        let (mut app, document) = placed_pdf(&dir);
+        let png = dir.file("linked.png", &png(30, 20));
+        let image = app.run("file.place", json!({"path": png, "at": [250, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [document, image]})).unwrap();
+        ids.borrow_mut().push((document, image));
+        app
+    };
+    for (n, (surface, mut h)) in image_surfaces(app).into_iter().enumerate() {
+        let (document, image) = ids.borrow()[n];
+        h.click("Embed");
+        let mut app = h.app();
+        assert!(!is_placed_document(&app, document), "{surface}: the placed document is embedded");
+        assert!(is_embedded(&mut app, image), "{surface}: the linked image is embedded");
     }
 }
 
@@ -910,6 +1139,33 @@ fn unembed_writes_several_images_to_one_picked_folder() {
     assert_eq!(app.ui.status, format!("Unembedded 2 images to {picked}"));
 }
 
+/// In the document portal, which takes only the name its save panel answered, Unembed… writes
+/// nothing under a name it had to complete (`photo` for a PNG): the panel opens again in the answer's
+/// folder suggesting `photo.png`, and its answer is written and linked.
+#[test]
+fn unembed_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("unembed-portal");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    let ctx = crate::testing::ui_context();
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    super::links::unembed(&mut app, embedded, "embedded.png");
+    picker.answer_saved(&format!("{portal}/photo"), None);
+    poll(&mut app, &ctx);
+    assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["status"], "embedded", "nothing is written or linked");
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("photo.png"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert!(app.ui.status.contains("photo.png"), "{}", app.ui.status);
+    let granted = dir.0.join("photo.png").to_string_lossy().into_owned();
+    picker.answer_saved(&granted, None);
+    poll(&mut app, &ctx);
+    assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["path"], granted.as_str());
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
+}
+
 #[test]
 fn switching_documents_dismisses_a_links_row_menu() {
     let dir = Folder::new("context-switched-document");
@@ -949,6 +1205,7 @@ fn switching_documents_dismisses_a_links_row_menu() {
 fn right_click_context_menu_in_links_panel() {
     let dir = Folder::new("context-menu");
     let (mut app, linked, embedded) = app(&dir);
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
 
     let revealed: Rc<RefCell<Vec<String>>> = Rc::default();
     let rev = revealed.clone();
@@ -1003,4 +1260,30 @@ fn right_click_context_menu_in_links_panel() {
     assert!(h.menu_item_enabled("Unembed…"));
     assert!(!h.menu_item_enabled("Edit Original"));
     assert!(!h.menu_item_enabled("Show in Folder"));
+}
+
+/// In the web build a pick gives no path to relink to, so the row menu's Relink… is dimmed for a linked or an embedded
+/// image, while the desktop with the same file service enables it.
+#[test]
+fn relink_is_dimmed_in_the_web_build() {
+    let dir = Folder::new("web-relink");
+    let (mut app, _, _) = app(&dir);
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
+    let mut h = Panel::new(app, super::links::show);
+    let rows = [("linked.png", "Embed Image"), ("embedded.png", "Unembed…")];
+    for (row, own) in rows {
+        h.secondary_click(row);
+        assert!(h.menu_item_enabled(own), "{row}: its own menu is open");
+        assert!(h.menu_item_enabled("Relink…"), "{row}: the desktop offers Relink…");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!h.shows(own), "{row}: Escape closes its menu");
+    }
+    h.app().services.download = Some(Box::new(|_, _| Ok(())));
+    for (row, own) in rows {
+        h.secondary_click(row);
+        assert!(h.menu_item_enabled(own), "{row}: its own menu is open");
+        assert!(!h.menu_item_enabled("Relink…"), "{row}: Relink… is dimmed in the web build");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!h.shows(own), "{row}: Escape closes its menu");
+    }
 }

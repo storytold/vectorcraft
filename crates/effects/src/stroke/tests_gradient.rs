@@ -1,7 +1,7 @@
+use craft_geom::FillRule;
 use kurbo::{BezPath, Point, Shape, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
-use vectorcraft_geom::FillRule;
 
 use super::*;
 
@@ -194,6 +194,85 @@ fn slices_cover_everything_the_stroke_paints() {
             assert_covered(&triangle, &st);
         }
     }
+    // Closed path with shifted profile_start covers the shifted wide region and places Across bands at shifted widths.
+    let sq = poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        let mut st = stroke(10.0, mode);
+        st.profile = Some(WidthProfile::lens());
+        st.profile_start = 0.25;
+        assert_covered(&sq, &st);
+    }
+    let mut across = stroke(10.0, StrokeGradientMode::Across);
+    across.profile = Some(WidthProfile::lens());
+    across.profile_start = 0.375;
+    let sl = slices(&sq, &across);
+    // At t = 0.875 ((0, 50) midpoint of left edge, normal = (-1, 0)), shifted profile is at 0.5 (full ±5 pt width).
+    assert!((param(&sl, Point::new(-2.5, 50.0)).unwrap() - 0.25).abs() < 0.05);
+    assert!((param(&sl, Point::new(2.5, 50.0)).unwrap() - 0.75).abs() < 0.05);
+
+    // Taper Start with a shifted seam keeps full incoming Across band right up to the seam step.
+    let mut taper = stroke(100.0, StrokeGradientMode::Across);
+    taper.profile = Some(WidthProfile::taper_start());
+    taper.profile_start = 0.375;
+    let sl = slices(&sq, &taper);
+    // Just before the shifted seam at t = 0.375 ((100, 50) going down, normal = (1, 0)): at y = 49, x = 125 is halfway to outer edge (+50) -> param ~0.25.
+    assert!((param(&sl, Point::new(125.0, 49.0)).unwrap() - 0.25).abs() < 0.05);
+
+    // Shifted seam landing directly on a sharp corner partitions the fan cleanly without overlapping slices.
+    let mut corner_seam = stroke(10.0, StrokeGradientMode::Across);
+    corner_seam.profile = Some(WidthProfile::taper_start());
+    corner_seam.profile_start = 0.25;
+    let sl_corner = slices(&sq, &corner_seam);
+    let corner_hits = sl_corner.iter().filter(|s| s.shape.contains(Point::new(102.0, -2.0))).count();
+    assert_eq!(corner_hits, 1, "corner seam slices must not overlap");
+
+    // Non-dyadic profile_start without endpoint knots still places a rib at the shifted seam and keeps incoming width.
+    let mut no_ends = stroke(12.0, StrokeGradientMode::Across);
+    no_ends.profile = Some(WidthProfile { points: vec![(0.2, 0.0, 0.0), (0.8, 1.0, 1.0)] });
+    no_ends.profile_start = 0.1171875;
+    assert_covered(&sq, &no_ends);
+    // Also verify the explicit seam rib splits the Across gradient at x = 46.875 instead of averaging across 0 and 1.
+    let mut no_ends_wide = stroke(100.0, StrokeGradientMode::Across);
+    no_ends_wide.profile = no_ends.profile.clone();
+    no_ends_wide.profile_start = 0.1171875;
+    let sl_no_ends = slices(&sq, &no_ends_wide);
+    assert!((param(&sl_no_ends, Point::new(45.0, -25.0)).unwrap() - 0.25).abs() < 0.05);
+    let mut taper_round = stroke(12.0, StrokeGradientMode::Across);
+    taper_round.profile = Some(WidthProfile::taper_start());
+    taper_round.profile_start = 0.123;
+    assert_covered(&sq, &taper_round);
+    let mut taper_round_wide = stroke(100.0, StrokeGradientMode::Across);
+    taper_round_wide.profile = taper_round.profile.clone();
+    taper_round_wide.profile_start = 0.123;
+    let sl_round = slices(&sq, &taper_round_wide);
+    // Just before x = 0.123 * 400 = 49.2 along top edge (normal = (0, -1)): at x = 48.0, y = -25 is halfway to outer edge (-50) -> param ~0.25.
+    assert!((param(&sl_round, Point::new(48.0, -25.0)).unwrap() - 0.25).abs() < 0.05);
+}
+
+/// A shifted seam on a round corner: the join the incoming width paints keeps an Across band
+/// that wide, not the zero-width band after the step.
+#[test]
+fn across_spans_a_round_join_painted_before_a_seam_step() {
+    let sq = poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
+    let mut st = stroke(10.0, StrokeGradientMode::Across);
+    st.join = LineJoin::Round;
+    st.profile = Some(WidthProfile::taper_start());
+    st.profile_start = 0.25;
+    assert_covered(&sq, &st);
+    let sl = slices(&sq, &st);
+    // (103, -1) is about 3.2 pt out on the left (outer) side of the corner: about 0.18 across.
+    let got = param(&sl, Point::new(103.0, -1.0)).unwrap();
+    assert!(got > 0.05 && got < 0.45, "across the painted join: {got}");
+    assert_eq!(sl.iter().filter(|s| s.shape.contains(Point::new(103.0, -1.0))).count(), 1, "join slices must not overlap");
+
+    // Same step at vertex 0 (Taper End with profile_start = 0.0): outgoing width widens after the zero incoming edge.
+    st.profile = Some(WidthProfile::taper_end());
+    st.profile_start = 0.0;
+    assert_covered(&sq, &st);
+    let sl0 = slices(&sq, &st);
+    let got0 = param(&sl0, Point::new(-3.0, -1.0)).unwrap();
+    assert!(got0 > 0.05 && got0 < 0.45, "across the painted join at vertex 0: {got0}");
+    assert_eq!(sl0.iter().filter(|s| s.shape.contains(Point::new(-3.0, -1.0))).count(), 1, "vertex 0 join slices must not overlap");
 }
 
 #[test]
@@ -301,7 +380,9 @@ fn a_spread_gradient_runs_its_stops_along_the_stroke_that_many_times() {
         let mut st = stroke(10.0, mode);
         let g = Gradient { spread, repeats: 3, ..Gradient::default() };
         st.paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
-        for s in slices(&bp, &st) {
+        let pieces = slices(&bp, &st);
+        assert!(!pieces.is_empty(), "{mode:?} {spread:?}: the stroke is painted in slices");
+        for s in pieces {
             let Paint::Gradient(p) = s.paint(&g.unrolled()) else { panic!("a gradient slice") };
             let geom = p.geom.unwrap();
             for u in [0.1, 0.5, 0.9] {
@@ -434,4 +515,37 @@ fn widest_ahead_is_the_widest_within_the_window() {
             }
         }
     }
+}
+
+#[test]
+fn closed_profiled_gradients_cover_default_and_shifted_seams() {
+    let sq = poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
+
+    // Default start (0.0) with Taper Start and Taper End keeps full slice coverage on Along and Across gradients.
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        for profile in [WidthProfile::taper_start(), WidthProfile::taper_end()] {
+            let mut st = stroke(10.0, mode);
+            st.profile = Some(profile);
+            st.profile_start = 0.0;
+            assert_covered(&sq, &st);
+        }
+    }
+
+    // Shifted seam splits Across bands cleanly and keeps full slice coverage.
+    let mut shifted = stroke(10.0, StrokeGradientMode::Across);
+    shifted.profile = Some(WidthProfile::taper_start());
+    shifted.profile_start = 0.125;
+    assert_covered(&sq, &shifted);
+    let solid_sl = slices(&sq, &shifted);
+    let s_after = solid_sl.iter().rev().find(|s| s.shape.contains(Point::new(52.0, 0.05))).expect("slice past seam");
+    assert!(s_after.from.distance(s_after.to) < 1.0, "uninterrupted stroke keeps narrow outgoing band past x=50");
+
+    // Across gradient slices use `step_clusters` so a singleton 5e-8 before a shifted step does not widen outgoing slices.
+    let mut across_sing = stroke(10.0, StrokeGradientMode::Across);
+    across_sing.profile =
+        Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0625 - 5e-8, 1.0, 1.0), (0.0625, 1.0, 1.0), (0.0625, 0.4, 0.4), (1.0, 0.4, 0.4)] });
+    across_sing.profile_start = 0.0625;
+    let as_sl = slices(&sq, &across_sing);
+    let out_sl = as_sl.iter().rev().find(|s| s.shape.contains(Point::new(51.0, 0.0))).expect("outgoing slice past (50, 0)");
+    assert!((out_sl.from.distance(out_sl.to) - 4.0).abs() < 0.2, "outgoing slice past step uses 4 pt band, not 7 pt: {:?}", out_sl);
 }

@@ -10,6 +10,9 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::*;
 use crate::tests_synthetic::key_frame;
 
+mod appearance_flyout;
+mod color_flyout;
+
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
 struct Harness {
@@ -17,6 +20,11 @@ struct Harness {
     ctx: egui::Context,
     time: f64,
     nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+    /// The node with key focus in the last frame's accessibility update.
+    focus: Option<egui::accesskit::NodeId>,
+    shapes: Vec<egui::epaint::ClippedShape>,
+    /// The window each frame is drawn in.
+    screen: Rect,
 }
 
 impl Harness {
@@ -26,14 +34,14 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new() };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN };
         h.frames(3);
         h
     }
 
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.05;
-        let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(SCREEN), ..Default::default() };
+        let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(self.screen), ..Default::default() };
         self.run(input);
     }
 
@@ -43,10 +51,13 @@ impl Harness {
         }
     }
 
-    /// Draw one application frame and retain its accessibility output for assertions.
+    /// Draw one application frame and retain its accessibility output and shapes for assertions.
     fn run(&mut self, input: egui::RawInput) {
         let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
-        self.nodes = out.platform_output.accesskit_update.map_or_else(Vec::new, |update| update.nodes);
+        let update = out.platform_output.accesskit_update;
+        self.focus = update.as_ref().map(|update| update.focus);
+        self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
+        self.shapes = out.shapes;
     }
 
     /// The rect of the node of `role` named like `panel` (its title, ignoring case and spaces) in the last frame.
@@ -88,6 +99,39 @@ impl Harness {
         self.frame(vec![Event::PointerMoved(at), button(at, true)]);
         self.frame(vec![button(at, false)]);
         self.frame(vec![]);
+    }
+
+    /// Click `at` the way [`Self::click`] does, and discard the first pass of the release frame.
+    /// That is the pass the Stroke link click is handled in, and the release is not replayed.
+    /// The harness keeps the rerun pass's output, so a check right after reads that frame.
+    fn click_in_discarded_pass(&mut self, at: Pos2) -> usize {
+        let flag = egui::Id::unique("panel_docking_discard_next_pass");
+        let hook = egui::Id::unique("panel_docking_discard_hook");
+        if !self.ctx.data(|d| d.get_temp::<bool>(hook).unwrap_or(false)) {
+            self.ctx.data_mut(|d| d.insert_temp(hook, true));
+            self.ctx.on_begin_pass(
+                "panel docking test discard",
+                std::sync::Arc::new(move |ui: &mut egui::Ui| {
+                    let ctx = ui.ctx();
+                    let armed = ctx.data(|d| d.get_temp::<bool>(flag).unwrap_or(false));
+                    if armed && ctx.current_pass_index() == 0 {
+                        ctx.request_discard("stroke link click");
+                        ctx.data_mut(|d| d.insert_temp(flag, false));
+                    }
+                }),
+            );
+        }
+        self.frame(vec![Event::PointerMoved(at), button(at, true)]);
+        self.ctx.data_mut(|d| d.insert_temp(flag, true));
+        self.time += 0.05;
+        let input = egui::RawInput { time: Some(self.time), events: vec![button(at, false)], screen_rect: Some(SCREEN), ..Default::default() };
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
+        let passes = out.platform_output.num_completed_passes;
+        let update = out.platform_output.accesskit_update;
+        self.focus = update.as_ref().map(|update| update.focus);
+        self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
+        self.shapes = out.shapes;
+        passes
     }
 
     fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
@@ -216,6 +260,38 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     let before = count(&h);
     h.drag(canvas.center(), canvas.center() + vec2(60.0, 40.0));
     assert_eq!(count(&h), before + 1);
+}
+
+/// In a window too short for every icon, the icon column scrolls: the Variables icon at its foot comes into the
+/// window and opens its panel.
+#[test]
+fn the_icon_column_scrolls_its_last_icon_into_a_short_window() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(960.0, 600.0));
+    h.frames(3);
+    // An icon clipped away keeps an accessibility node with an empty rectangle.
+    let hidden = h.icon("variables");
+    assert!(hidden.is_none_or(|icon| icon.height() <= 0.0), "the Variables icon starts out of sight: {hidden:?}");
+    let first = h.icon("color").expect("the icon column is drawn");
+    let wheel = Event::MouseWheel {
+        unit: craft::egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -200.0),
+        phase: craft::egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: craft::egui::MouseWheelSource::Unknown,
+    };
+    h.frame(vec![Event::PointerMoved(first.center())]);
+    for _ in 0..12 {
+        h.frame(vec![wheel.clone()]);
+    }
+    h.frames(3);
+    let variables = h.icon("variables").expect("the Variables icon is drawn after scrolling");
+    assert!(
+        variables.height() >= first.height() - 1.0 && h.screen.contains_rect(variables),
+        "scrolling brings the whole Variables icon into the window: {variables:?}"
+    );
+    h.click(variables.center());
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("variables"), "the scrolled icon opens its panel");
 }
 
 /// The floating window holding `panel`, by its panels.
@@ -723,6 +799,49 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
+/// The rect and the clip rect of the first text painted in the last frame that `matches`.
+fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Rect)> {
+    crate::tests_labels::painted_shapes(&h.shapes).into_iter().find_map(|(shape, transform, clip)| match shape {
+        egui::Shape::Text(t) if matches(t.galley.text()) => Some((transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
+        _ => None,
+    })
+}
+
+/// The Tabs, Character, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
+/// wrap onto more lines than the English ones, at the default flyout width and at a narrow one, every line of the
+/// message shows inside the flyout, and the Links message ends above the Link Information section.
+#[test]
+fn an_empty_state_flyout_shows_its_whole_message() {
+    for width in [None, Some(259.0)] {
+        for (panel, needle) in [("tabs", "Tabstopps"), ("character", "Zeichenattribute"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
+            let mut h = Harness::new();
+            h.app.session.prefs.interface_language = "de".into();
+            let mut layout = h.layout();
+            for p in ["tabs", "links"] {
+                let _ = layout.apply(Action::close(p.into()));
+            }
+            let columns = end_dock_mut(&mut layout).expect("the end dock");
+            let column = columns.iter_mut().find(|c| c.iconic).expect("the icon column");
+            for p in ["tabs", "links"] {
+                column.groups.push(Group::new(vec![p.to_string()], 0));
+            }
+            for group in &mut column.groups {
+                group.flyout_width = width;
+            }
+            h.set_layout(layout);
+            h.frames(3);
+            h.app.ui.open_panel = Some(panel.to_string());
+            h.frames(8);
+            let (message, clip) = painted_text(&h, |text| text.contains(needle)).unwrap_or_else(|| panic!("{panel}: the message is painted"));
+            assert!(message.bottom() <= clip.bottom() + 0.5, "{panel} at {width:?}: the message {message:?} is cut off at {clip:?}");
+            if panel == "links" {
+                let (info, _) = painted_text(&h, |text| text == "Verknüpfungsinformationen").expect("the Link Information heading is painted");
+                assert!(message.bottom() <= info.top(), "links at {width:?}: the message {message:?} runs into the heading {info:?}");
+            }
+        }
+    }
+}
+
 /// The tab in front of the docked group that holds `panel`.
 fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout).into_iter().flat_map(|c| &c.groups).find(|g| g.panels.iter().any(|p| p == panel)).and_then(|g| g.active_panel()).cloned()
@@ -780,6 +899,43 @@ fn independently_reopened_tab_is_not_restored_by_the_group_key() {
     assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers"]);
     assert!(!h.layout().contains(&"libraries".to_string()));
     assert!(showing(&h.app.ui, "layers"));
+}
+
+#[test]
+fn new_window_panel_cascade_keeps_the_baseline_size_constraints() {
+    let mut h = Harness::new();
+    let mut space = command_space(&h.app);
+    space.area = Rect::from_min_size(pos2(100.0, 80.0), vec2(240.0, 300.0));
+    h.app.dock_rt.space = Some(space);
+    h.app.run("window.panel", json!({"panel": "separations", "toggle": true})).unwrap();
+    assert!(floating_window(&h.layout(), "separations").is_some());
+
+    let space = command_space(&h.app);
+    let preferred = space.size_of(&DragUnit::Panel("imageTrace".to_owned()), None);
+    assert!(preferred.x > space.area.width() && preferred.y > space.area.height());
+    let baseline = space.place(preferred);
+    h.app.run("window.panel", json!({"panel": "imageTrace", "toggle": true})).unwrap();
+    let trace = floating_window(&h.layout(), "imageTrace").unwrap().rect;
+    assert_eq!(trace.size(), baseline.size(), "cascading keeps the size constrained by the original placement");
+    assert!(space.area.contains_rect(trace), "the new window stays inside the float area: {trace:?} in {:?}", space.area);
+}
+
+#[test]
+fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
+    let mut h = Harness::new();
+    let show = |h: &mut Harness, panel: &str| {
+        h.app.run("window.panel", json!({"panel": panel, "toggle": true})).unwrap();
+        floating_window(&h.layout(), panel).unwrap().rect
+    };
+    let trace = show(&mut h, "imageTrace");
+    let preview = show(&mut h, "separations");
+    assert!(!preview.contains(trace.min), "the second panel must leave the first title bar visible: {trace:?} under {preview:?}");
+
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 180, "y": 100})).unwrap();
+    let moved = floating_window(&h.layout(), "imageTrace").unwrap().rect;
+    assert_ne!(moved.min, trace.min);
+    h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+    assert_eq!(show(&mut h, "imageTrace"), moved, "reopening a placed panel restores its chosen position");
 }
 
 #[test]
@@ -887,7 +1043,7 @@ fn other_function_keys_and_keyboard_guards_keep_their_routes() {
 #[test]
 fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
     let mut h = Harness::new();
-    for panel in ["align", "attributes", "character", "color", "gradient", "info", "paragraph", "stroke", "transform"] {
+    for panel in ["align", "attributes", "color", "gradient", "info", "stroke", "transform"] {
         let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
         assert_eq!(r, json!({"panel": panel, "size": 1, "sizes": 2}), "{panel}");
         let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
@@ -906,9 +1062,154 @@ fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
         assert_eq!((r["size"].clone(), r["sizes"].clone()), (json!(size), json!(3)));
     }
     // Thumbnails hidden with the options shown matches no size, so the next step is the largest.
-    crate::panels::set_part_hidden(&mut h.app, "tr-hide-thumbs", true);
+    h.app.ui.transparency_panel.hide_thumbs = true;
     assert_eq!(h.app.run("window.panel.cycleOptions", json!({"panel": "transparency"})).unwrap()["size"], 0);
-    assert!(!crate::panels::part_hidden(&h.app, "tr-hide-thumbs"), "the largest size shows the thumbnails");
+    assert!(!h.app.ui.transparency_panel.hide_thumbs, "the largest size shows the thumbnails");
+}
+
+/// Menu state, tooltip previews and cycling must refer to the flags the panels render.
+#[test]
+fn cycle_options_uses_rendered_panel_flags() {
+    let mut h = Harness::new();
+    h.app.run("text.create", json!({"x": 20, "y": 50, "text": "Options"})).unwrap();
+    for panel in ["character", "paragraph", "stroke", "transparency"] {
+        let hidden = |app: &VectorcraftApp| match panel {
+            "character" => app.ui.character_hide_options,
+            "paragraph" => app.ui.paragraph_hide_options,
+            "stroke" => app.ui.stroke_panel.hide_options,
+            _ => app.ui.transparency_panel.hide_options,
+        };
+        match panel {
+            "character" => h.app.ui.character_hide_options = true,
+            "paragraph" => h.app.ui.paragraph_hide_options = true,
+            "stroke" => h.app.ui.stroke_panel.hide_options = true,
+            _ => h.app.ui.transparency_panel.hide_options = true,
+        }
+        // Start with the panel menu's hidden-options state, independently of the old keys.
+        let transparency = panel == "transparency";
+        let action = if transparency { "Hide thumbnails" } else { "Show all options" };
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), action, "{panel}");
+        let params = json!({"panel": panel});
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        if transparency {
+            assert!(hidden(&h.app));
+            assert!(h.app.ui.transparency_panel.hide_thumbs);
+            h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+            assert!(!h.app.ui.transparency_panel.hide_thumbs);
+        }
+        assert!(!hidden(&h.app), "{panel}: cycling restores rendered options");
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show fewer options");
+        h.app.run("window.panel.cycleOptions", params).unwrap();
+        assert!(hidden(&h.app), "{panel}: cycling hides rendered options");
+        let before = hidden(&h.app);
+        assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "unknown"})).is_err());
+        assert_eq!(hidden(&h.app), before, "a rejected command leaves options alone");
+    }
+}
+
+#[test]
+fn empty_text_panels_do_not_cycle_display_sizes() {
+    use egui::accesskit::Role;
+
+    for (panel, title) in [("character", "Character"), ("paragraph", "Paragraph")] {
+        let hidden = |app: &VectorcraftApp| {
+            if panel == "character" { app.ui.character_hide_options } else { app.ui.paragraph_hide_options }
+        };
+        let mut h = Harness::new();
+        let params = json!({"panel": panel});
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+        h.app.run("window.panel.activate", params.clone()).unwrap();
+        h.frames(3);
+        let button = |h: &Harness| {
+            let tab = h.named(title, Role::Tab).expect("the active panel tab");
+            h.nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Cycle Display Sizes"))
+                .filter_map(|(_, node)| {
+                    let b = node.bounds()?;
+                    let center = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+                    (tab.y_range().contains(center.y) && center.x <= tab.left()).then_some((node.is_disabled(), center))
+                })
+                .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+                .expect("the active panel has a display-size button")
+        };
+        let (disabled, point) = button(&h);
+        assert!(disabled, "{panel} cannot change size without selected text");
+        h.click(point);
+        assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
+        assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
+        assert!(!hidden(&h.app), "{panel} did not change its saved size");
+        let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
+        assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [id]})).unwrap();
+        h.frames(3);
+        let (disabled, point) = button(&h);
+        assert!(!disabled, "{panel} can change size with selected text");
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show fewer options");
+        h.click(point);
+        assert!(hidden(&h.app));
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show all options");
+        assert_eq!(h.app.run("window.panel.cycleOptions", params).unwrap()["size"], 0);
+    }
+}
+
+/// Text options remain available in text contexts without highlighted characters.
+#[test]
+fn text_panel_sizes_accept_caret_and_group_text_contexts() {
+    for panel in ["character", "paragraph"] {
+        let mut h = Harness::new();
+        let hidden = |app: &VectorcraftApp| {
+            if panel == "character" { app.ui.character_hide_options } else { app.ui.paragraph_hide_options }
+        };
+        let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "Context"})).unwrap()["id"].clone();
+        h.app.select_tool("type");
+        h.app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        h.app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+        assert_eq!(crate::panels::character::text_editing(&h.app).map(|(_, a, b)| (a, b)), Some((2, 2)));
+        let params = json!({"panel": panel});
+        assert!(sizes::button(&h.app, panel).unwrap().0);
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        assert!(hidden(&h.app));
+        h.app.select_tool("selection");
+        let shape = h.app.run("shape.ellipse", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [id, shape]})).unwrap();
+        h.app.run("object.group", json!({})).unwrap();
+        assert!(sizes::button(&h.app, panel).unwrap().0);
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        assert!(!hidden(&h.app));
+        h.app.run("select.none", json!({})).unwrap();
+        assert!(!sizes::button(&h.app, panel).unwrap().0);
+        assert!(h.app.run("window.panel.cycleOptions", params).is_err());
+        assert!(!hidden(&h.app));
+    }
+}
+
+#[test]
+fn panels_without_visible_options_do_not_cycle_display_sizes() {
+    let mut h = Harness::new();
+    h.app.select_tool("artboard");
+    assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).is_err());
+    assert!(!crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    assert!(!sizes::button(&h.app, "transform").unwrap().0);
+    h.app.select_tool("selection");
+    h.app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+    h.app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert!(!sizes::button(&h.app, "transform").unwrap().0);
+    assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).is_err());
+    assert!(!crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    h.app.run("guide.select", json!({"indexes": []})).unwrap();
+    assert!(sizes::button(&h.app, "transform").unwrap().0);
+    h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).unwrap();
+    assert!(crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    h.app.run("file.close", json!({})).unwrap();
+    let dialog = crate::tests::picks::open_dialogs(&h.app).last().expect("the guide edit needs a save decision").id;
+    crate::tests::picks::answer_dialog(&mut h.app, dialog, &[("choice", json!("dontSave"))], true);
+    assert!(h.app.session.active().is_none(), "the test document closed without saving");
+    for panel in ["transform", crate::panels::flattener_preview::ID] {
+        assert!(!sizes::button(&h.app, panel).unwrap().0);
+        assert!(h.app.run("window.panel.cycleOptions", json!({"panel": panel})).is_err(), "{panel} requires a document");
+    }
 }
 
 /// The tab strip's Cycle Display Sizes button is named by its label, and no button of a panel's tab
@@ -924,12 +1225,114 @@ fn tab_strip_buttons_are_named_by_their_labels() {
     assert!(ids.is_empty(), "buttons named by a command id: {ids:?}");
 }
 
-/// A panel the Window menu floats opens tall enough for its content: every control of Asset Export,
-/// and every Image Trace control down to the top of its Advanced section, lies between the body's
-/// top and bottom, none scrolled or clipped away.
+/// F7 opens the Layers flyout with the key focus on a control of the panel, not in its search field, so a second F7
+/// still closes it.
+#[test]
+fn a_key_opened_flyout_leaves_its_search_field_unfocused() {
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    assert!(in_iconic_column(&h.layout(), "layers"));
+    h.f7();
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "F7 opens the Layers flyout");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::Button, Some("Filter"))), "the control after the search field takes the focus");
+    h.f7();
+    assert_eq!(h.app.ui.open_panel, None, "a second F7 closes the flyout");
+}
+
+#[test]
+fn selection_properties_focus_reaches_rotate_in_a_collapsed_dock() {
+    let mut h = Harness::new();
+    let shape = h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 40})).unwrap()["id"].clone();
+    h.app.run("select.set", json!({"ids": [shape.clone()]})).unwrap();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("properties"));
+    h.frame(vec![Event::Text("90".into())]);
+    h.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    let bounds = h.app.run("document.node", json!({"id": shape, "summary": true})).unwrap()["bounds"].clone();
+    assert!((bounds["width"].as_f64().unwrap() - 40.0).abs() < 0.01, "{bounds}");
+}
+
+#[test]
+fn selection_properties_focus_does_not_survive_a_hidden_flyout() {
+    for hide in ["close", "tab", "other-flyout", "minimize", "all", "panels"] {
+        let mut h = Harness::new();
+        let shape = h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 40})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [shape]})).unwrap();
+        h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+        h.frames(1);
+        h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+        let hide_panel = |h: &mut Harness| match hide {
+            "close" => {
+                h.app.run("window.panel", json!({"panel": "properties", "toggle": true})).unwrap();
+            }
+            "tab" => {
+                apply(&mut h.app, None, vec![Action::activate("layers".into())]).unwrap();
+            }
+            "other-flyout" => {
+                h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
+            }
+            "minimize" => {
+                h.app.run("window.panel.minimize", json!({"panel": "properties", "minimized": true})).unwrap();
+            }
+            "all" => {
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::Panels);
+                h.frames(1);
+                assert!(!panels_shown(&h.app));
+            }
+            _ => {
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::PanelsKeepTools);
+                h.frames(1);
+                assert!(!panels_shown(&h.app));
+            }
+        };
+        hide_panel(&mut h);
+        if hide == "minimize" {
+            h.app.run("window.panel.minimize", json!({"panel": "properties", "minimized": false})).unwrap();
+        }
+        reveal_panel(&mut h.app, "properties").unwrap();
+        h.frames(3);
+        let rotate_focused = |h: &Harness| h.nodes.iter().any(|(id, node)| Some(*id) == h.focus && node.label() == Some("Rotate"));
+        assert!(!rotate_focused(&h), "reopening after {hide} must not revive focus");
+        hide_panel(&mut h);
+        h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+        h.app.run("document.node", json!({"id": shape, "summary": true})).unwrap();
+        assert!(h.app.run("document.node", json!({"id": "missing"})).is_err());
+        h.frames(3);
+        assert!(rotate_focused(&h), "a fresh request works after {hide}");
+    }
+}
+
+/// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
+/// the Cycle Display Sizes button at the start of the group's tab strip.
+#[test]
+fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    assert!(in_iconic_column(&h.layout(), "transform"));
+    let icon = h.icon("transform").expect("the Transform icon");
+    h.click(icon.center());
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::CheckBox, Some("Scale Corners"))), "the first enabled control of the body takes the focus");
+}
+
+/// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
+/// and Fold Lines, and every Image Trace control down to the top of its Advanced section, lies
+/// between the body's top and bottom, none scrolled or clipped away.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until) in [("assetExport", "Asset Export", None), ("imageTrace", "Image Trace", Some("Advanced"))] {
+    for (panel, title, until) in
+        [("assetExport", "Asset Export", None), ("foldLines", "Fold Lines", None), ("imageTrace", "Image Trace", Some("Advanced"))]
+    {
         let mut h = Harness::new();
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         assert!(floating_window(&h.layout(), panel).is_some(), "{panel} floats");
@@ -994,21 +1397,136 @@ fn body_width(h: &Harness, title: &str) -> f32 {
         .unwrap_or_else(|| panic!("{title}'s body is drawn"))
 }
 
-/// A floating panel's side dragged in past `PANEL_MIN_WIDTH` stops at the minimum.
+/// A floating panel stops at its minimum width. Appearance reserves more width for its row controls.
 #[test]
 fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
+    for (panel, title, minimum) in [("stroke", "Stroke", PANEL_MIN_WIDTH), ("appearance", "Appearance", APPEARANCE_MIN_WIDTH)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.float", json!({"panel": panel, "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+        h.frames(3);
+        let before = body_width(&h, title);
+        assert!((before - 400.0).abs() < 1.0, "{title} keeps a width above its minimum: {before}");
+        let rect = floating_window(&h.layout(), panel).unwrap_or_else(|| panic!("{title} floats")).rect;
+        let grip = pos2(rect.right() - 1.0, rect.center().y);
+        h.drag(grip, grip - vec2(300.0, 0.0));
+        let after = body_width(&h, title);
+        assert!(after < before - 1.0, "the drag narrowed {title}: {before} to {after}");
+        assert!((after - minimum).abs() < 1.0, "{title} stops at {minimum} points: {after}");
+    }
+}
+
+/// A short docked Repeater form scrolls its last buttons into the visible panel body.
+#[test]
+fn a_short_repeater_panel_scrolls_its_last_controls_into_view() {
     let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "stroke", "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+    h.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    h.app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    h.app.run("select.all", json!({})).unwrap();
+    h.app.run("object.repeater.make", json!({})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "repeater"})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "transparency", "below": "repeater"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "repeater", "column": 1})).unwrap();
+    let mut layout = h.layout();
+    layout.apply(Action::resize_group("repeater".into(), Some(150.0))).unwrap();
+    h.set_layout(layout);
     h.frames(3);
-    let before = body_width(&h, "Stroke");
-    assert!((before - 400.0).abs() < 1.0, "a float wider than the minimum keeps its width: {before}");
-    let rect = floating_window(&h.layout(), "stroke").expect("Stroke floats").rect;
-    // The window's right side is its resize grip; the drag goes 300 pt in, well past the minimum.
-    let grip = pos2(rect.right() - 1.0, rect.center().y);
-    h.drag(grip, grip - vec2(300.0, 0.0));
-    let after = body_width(&h, "Stroke");
-    assert!(after < before - 1.0, "the drag narrowed the window: {before} to {after}");
-    assert!(after >= PANEL_MIN_WIDTH - 0.5, "dragged in past the minimum: {after}");
+    let body = h.named("Repeater", egui::accesskit::Role::TabPanel).expect("the Repeater body is drawn");
+    let footer_visible = |h: &Harness| {
+        ["Expand", "Release"]
+            .iter()
+            .all(|label| h.named(label, egui::accesskit::Role::Button).is_some_and(|rect| rect.is_positive() && body.contains_rect(rect)))
+    };
+    assert!(!footer_visible(&h), "the form is taller than its visible body {body:?}");
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..10 {
+        h.frame(vec![Event::PointerMoved(body.center()), wheel.clone()]);
+    }
+    h.frames(10);
+    assert!(footer_visible(&h), "scrolling brings Expand and Release inside the visible panel body");
+}
+
+/// #8307: Swatches with more swatches than fit, floating or docked above Transparency and sized
+/// short, keeps its footer buttons inside the panel, and scrolled to its end shows nothing from its
+/// list in the strip between those buttons and the panel's bottom edge.
+#[test]
+fn a_short_swatches_panel_keeps_its_footer_inside_and_its_rows_out_of_the_strip_under_it() {
+    for (docked, below, height) in
+        [(false, false, None), (false, true, None), (true, false, None), (true, true, None), (true, true, Some(200.0)), (true, true, Some(150.0))]
+    {
+        let case = format!("docked {docked}, above Transparency {below}, height {height:?}");
+        let mut h = Harness::new();
+        h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+        if below {
+            h.app.run("window.panel.float", json!({"panel": "transparency", "below": "swatches"})).unwrap();
+        }
+        if docked {
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
+        }
+        if height.is_some() {
+            let mut layout = h.layout();
+            layout.apply(Action::resize_group("swatches".into(), height)).unwrap();
+            h.set_layout(layout);
+        }
+        h.frames(3);
+        footer_strip_shows_no_rows(&mut h, &case);
+    }
+}
+
+/// Scrolls the Swatches list to its end and checks its footer and the strip under the footer.
+fn footer_strip_shows_no_rows(h: &mut Harness, case: &str) {
+    let rect = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+    // The wheel turns over the list, or over the panel when it is too short to show any row.
+    let named =
+        |h: &Harness, role| h.nodes.iter().find(|(_, n)| n.role() == role && n.label() == Some("Swatches")).and_then(|(_, n)| n.bounds()).map(rect);
+    let over = named(h, egui::accesskit::Role::ListBox)
+        .or_else(|| named(h, egui::accesskit::Role::TabPanel))
+        .unwrap_or_else(|| panic!("{case}: the panel is drawn"));
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..10 {
+        h.frame(vec![Event::PointerMoved(over.center()), wheel.clone()]);
+    }
+    h.frames(10);
+    let footer = ["Swatch Libraries Menu", "Show Swatch Kinds", "Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"]
+        .iter()
+        .map(|label| {
+            let found = h.nodes.iter().find(|(_, n)| n.label() == Some(*label)).and_then(|(_, n)| n.bounds()).map(rect);
+            found.unwrap_or_else(|| panic!("{case}: the footer's {label} button is drawn"))
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap_or(Rect::NOTHING);
+    let body = named(h, egui::accesskit::Role::TabPanel).unwrap_or_else(|| panic!("{case}: the panel body is drawn"));
+    assert!(body.contains_rect(footer), "{case}: the footer buttons {footer:?} lie outside the panel {body:?}");
+    // A shape of the list starts above the footer; any part of it seen in the strip is a row showing through.
+    let strip = Rect::from_min_max(pos2(body.left(), footer.bottom()), body.right_bottom());
+    let transparent = |shape: &egui::Shape| match shape {
+        egui::Shape::Noop => true,
+        egui::Shape::Rect(r) => r.fill.a() == 0,
+        egui::Shape::Mesh(m) => m.vertices.iter().all(|v| v.color.a() == 0),
+        _ => false,
+    };
+    let showing: Vec<Rect> = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter(|(shape, ..)| !transparent(shape))
+        .map(|(shape, transform, clip)| (transform * shape.visual_bounding_rect(), clip))
+        .filter(|(bounds, clip)| {
+            let seen = clip.intersect(*bounds).intersect(strip);
+            bounds.height() < 60.0 && bounds.top() < footer.top() && seen.is_positive() && seen.height() > 0.5
+        })
+        .map(|(bounds, _)| bounds)
+        .collect();
+    assert!(showing.is_empty(), "{case}: list shapes show in the strip {strip:?} under the footer: {showing:?}");
 }
 
 /// A docked column saved narrower than `PANEL_MIN_WIDTH` is drawn at the minimum.
@@ -1023,4 +1541,498 @@ fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
     h.set_layout(layout);
     h.frames(3);
     assert!(body_width(&h, "Properties") >= PANEL_MIN_WIDTH - 0.5, "saved 100 pt wide: {}", body_width(&h, "Properties"));
+}
+
+/// The flyout of a panel taller than the room above the help bar paints nothing over the bar: the window at 150% of a
+/// 1440 by 900 screen, where the Gradient panel reaches the foot of the dock.
+#[test]
+fn a_flyout_at_the_foot_of_the_dock_paints_nothing_over_the_help_bar() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let frames = |h: &mut Harness| {
+        for _ in 0..4 {
+            h.time += 0.5;
+            h.run(egui::RawInput { time: Some(h.time), screen_rect: Some(screen), ..Default::default() });
+        }
+    };
+    for panel in ["gradient", "swatches"] {
+        let mut h = Harness::new();
+        h.app.ui.help_bar = true;
+        frames(&mut h);
+        let bar = h.nodes.iter().find(|(_, n)| n.label() == Some("Help Bar")).and_then(|(_, n)| n.bounds()).expect("the help bar shows");
+        let bar = Rect::from_min_max(pos2(bar.x0 as f32, bar.y0 as f32), pos2(bar.x1 as f32, bar.y1 as f32));
+        // What the frame paints inside the bar, clear of its edges.
+        let over_bar = |h: &Harness| -> Vec<Rect> {
+            crate::tests_labels::painted_shapes(&h.shapes)
+                .into_iter()
+                .map(|(shape, transform, clip)| (transform * shape.visual_bounding_rect()).intersect(clip).intersect(bar.shrink(1.0)))
+                .filter(|shown| shown.is_positive())
+                .collect()
+        };
+        let closed = over_bar(&h);
+        assert!(!closed.is_empty(), "{panel}: the help bar paints its text");
+        h.app.ui.open_panel = Some(panel.to_owned());
+        frames(&mut h);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some(panel), "the flyout is open");
+        assert_eq!(over_bar(&h), closed, "{panel}: the flyout paints nothing over the help bar {bar:?}");
+    }
+}
+
+/// The opaque rects the last frame painted inside `cell`.
+fn opaque_rects_in(shapes: &[egui::epaint::ClippedShape], cell: Rect) -> Vec<egui::epaint::RectShape> {
+    crate::tests_labels::painted_shapes(shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| match shape {
+            egui::Shape::Rect(r) if r.fill.a() == 255 => {
+                let mut r = r.clone();
+                r.rect = transform * r.rect;
+                cell.expand(0.75).contains_rect(r.rect).then_some(r)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The docked Tools card, in each color scheme and at UI Scaling 100% and 200%: its bar and its body keep to the
+/// card's rounded top corners. Every opaque surface that reaches a top corner of the card is rounded there at least as
+/// much as the card's foot is, so no square corner shows past the bar's rounded one.
+#[test]
+fn the_docked_tools_card_keeps_its_rounded_top_corners() {
+    let near = |a: f32, b: f32| (a - b).abs() <= 0.75;
+    for scheme in ["classic", "modern"] {
+        for scaling in [1.0, 2.0] {
+            let case = format!("{scheme} at {scaling}");
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.session.prefs.ui_color_scheme = scheme.into();
+            app.session.prefs.ui_scaling = scaling;
+            Arc::make_mut(&mut app.ui.dock_workspace).replace(builtin_workspace(&[], 2));
+            let ctx = crate::testing::ui_context();
+            let mut shapes = Vec::new();
+            for frame in 0..4 {
+                let input = egui::RawInput { time: Some(f64::from(frame) * 0.05), screen_rect: Some(SCREEN), ..Default::default() };
+                shapes = crate::testing::app_frame(&mut app, &ctx, input).shapes;
+            }
+            let cell = app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect);
+            let cell = cell.unwrap_or_else(|| panic!("{case}: the Tools column is docked"));
+            let rects = opaque_rects_in(&shapes, cell);
+            // The card's foot: the largest surface in the column with rounded lower corners.
+            let foot = rects
+                .iter()
+                .filter(|r| r.corner_radius.sw > 0 && r.corner_radius.se > 0)
+                .max_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                .unwrap_or_else(|| panic!("{case}: the Tools card is painted: {rects:?}"));
+            let spans = |r: &&egui::epaint::RectShape| near(r.rect.left(), foot.rect.left()) && near(r.rect.right(), foot.rect.right());
+            let top = rects.iter().filter(spans).map(|r| r.rect.top()).fold(foot.rect.top(), f32::min);
+            let at_top: Vec<_> = rects.iter().filter(|r| near(r.rect.top(), top)).collect();
+            let left: Vec<_> = at_top.iter().filter(|r| near(r.rect.left(), foot.rect.left())).collect();
+            let right: Vec<_> = at_top.iter().filter(|r| near(r.rect.right(), foot.rect.right())).collect();
+            assert!(!left.is_empty() && !right.is_empty(), "{case}: the card's top is painted: {at_top:?}");
+            for r in left {
+                assert!(r.corner_radius.nw >= foot.corner_radius.sw, "{case}: a square corner shows at the card's top left: {r:?}");
+            }
+            for r in right {
+                assert!(r.corner_radius.ne >= foot.corner_radius.se, "{case}: a square corner shows at the card's top right: {r:?}");
+            }
+        }
+    }
+}
+
+impl Harness {
+    /// The node with key focus in the last frame.
+    fn focused_node(&self) -> Option<&egui::accesskit::Node> {
+        let focus = self.focus?;
+        self.nodes.iter().find(|(id, _)| *id == focus).map(|(_, node)| node)
+    }
+
+    /// The first node named `label` in the last frame.
+    fn node_named(&self, label: &str) -> Option<&egui::accesskit::Node> {
+        self.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(label))
+    }
+
+    /// Whether key focus is on the tab strip of a panel group: the strip or one of its tabs.
+    fn strip_has_focus(&self) -> bool {
+        use egui::accesskit::Role;
+        self.focused_node().is_some_and(|node| node.role() == Role::Tab && !node.label().is_some_and(|l| l.starts_with("Untitled")))
+            || self.focused_node().is_some_and(|node| node.role() == Role::TabList && node.label() == Some("Panels"))
+    }
+
+    /// A point on the empty part of the body of the group whose tab strip is `strip`: halfway between the lowest
+    /// control the body shows and the body's bottom edge, where a press reaches the group and no control.
+    fn empty_body_point(&self, strip: Rect) -> Pos2 {
+        use egui::accesskit::Role;
+        let bounds =
+            |node: &egui::accesskit::Node| node.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
+        let under_strip = |r: &Rect| r.top() >= strip.bottom() - 0.5 && r.left() < strip.right() && r.right() > strip.left();
+        let groups: Vec<Rect> =
+            self.nodes.iter().filter(|(_, n)| n.role() == Role::Group).filter_map(|(_, n)| bounds(n)).filter(under_strip).collect();
+        let top = groups.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let body = groups.iter().filter(|r| r.top() - top < 0.5).copied().max_by(|a, b| a.height().total_cmp(&b.height())).expect("the group's body");
+        let lowest = self
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| bounds(n))
+            .filter(|r| body.contains_rect(*r) && r.height() < body.height() - 1.0)
+            .map(|r| r.bottom())
+            .fold(body.top(), f32::max);
+        assert!(lowest < body.bottom() - 1.0, "the group's body has room under its controls: {body:?}, lowest control ends at {lowest}");
+        pos2(body.center().x, (lowest + body.bottom()) / 2.0)
+    }
+}
+
+/// The tabs of a docked group that does not fit them are reached from the keyboard through the strip's More tabs menu:
+/// Tab moves key focus onto the strip, Alt+Down opens the menu with the focus on its first row, the arrow keys move
+/// through its rows, Escape closes it and gives the focus back to the strip, and Enter shows the picked panel, with
+/// the focus still on the strip. More tabs is announced as a button that opens a menu, expanded only while the menu is
+/// open, and Alt+Down opens this menu and not the group's other menus.
+#[test]
+fn the_overflow_menu_of_a_docked_group_is_reached_and_used_from_the_keyboard() {
+    use egui::accesskit::Role;
+    use egui::{Key, Modifiers};
+
+    let mut h = Harness::new();
+    let panels =
+        "swatches stroke color gradient character paragraph appearance align pathfinder brushes symbols transparency graphicStyles transform";
+    for panel in panels.split(' ') {
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+    }
+    h.frames(3);
+    assert!(showing(&h.app.ui, "transform"), "the last panel docked onto the group shows");
+    let more = h.node_named("More tabs").expect("the group's tabs do not fit, so the strip has a More tabs button");
+    assert_eq!(more.role(), Role::Button, "More tabs is a button");
+    assert_eq!(more.has_popup(), Some(egui::accesskit::HasPopup::Menu), "More tabs announces the menu it opens");
+    assert_eq!(more.is_expanded(), Some(false), "More tabs starts collapsed");
+    assert!(h.tab("swatches").is_none(), "Swatches is one of the tabs that do not fit");
+    let expanded = |h: &Harness| h.node_named("More tabs").and_then(|node| node.is_expanded());
+    let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
+
+    // A press inside the group gives its strip key focus; Shift+Tab leaves the strip and Tab comes back to it.
+    let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
+    h.click(h.empty_body_point(strip));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip: {:?}", h.focused_node().map(|n| (n.role(), n.label())));
+    h.press(Key::Tab, Modifiers::SHIFT);
+    assert!(!h.strip_has_focus(), "Shift+Tab moves the focus off the strip");
+    h.press(Key::Tab, Modifiers::NONE);
+    assert!(h.strip_has_focus(), "Tab moves the focus back onto the strip");
+
+    // Alt+Down opens the overflow menu, listing the tabs that do not fit, with the focus on a row.
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert_eq!(expanded(&h), Some(true), "More tabs is expanded while its menu is open");
+    let first = menu_focus(&h).expect("the focus enters the overflow menu");
+    let rows: Vec<&str> = h.nodes.iter().filter(|(_, n)| n.role() == Role::MenuItem).filter_map(|(_, n)| n.label()).collect();
+    assert!(rows.contains(&"Swatches"), "the menu lists a tab that does not fit: {rows:?}");
+    assert!(first != "Transform" && h.tab(&first).is_none(), "the focused row names a panel whose tab does not fit: {first}");
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let second = menu_focus(&h).expect("the focus stays in the menu");
+    assert_ne!(second, first, "Down moves the focus to the next row");
+    h.press(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(menu_focus(&h).as_deref(), Some(first.as_str()), "Up moves it back");
+
+    // Escape closes the menu and gives the focus back to the strip, with the shown panel unchanged.
+    h.press(Key::Escape, Modifiers::NONE);
+    assert_eq!(expanded(&h), Some(false), "Escape closes the overflow menu");
+    assert!(h.strip_has_focus(), "Escape gives the focus back to the strip");
+    assert!(showing(&h.app.ui, "transform"), "Escape picks nothing");
+
+    // Enter on a row shows that panel; its tab is drawn and selected, and the focus stays on the strip.
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let picked = menu_focus(&h).expect("a row has the focus");
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(expanded(&h), Some(false), "Enter closes the overflow menu");
+    assert!(!showing(&h.app.ui, "transform"), "the picked panel replaces Transform");
+    let tab = h.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Tab && n.label() == Some(picked.as_str()));
+    assert_eq!(tab.and_then(|n| n.is_selected()), Some(true), "the picked panel's tab, {picked}, is drawn and selected");
+    assert!(h.strip_has_focus(), "the focus stays on the strip after the pick");
+}
+
+/// A panel picked from a docked group's More tabs menu takes the strip's keyboard focus: the picked tab is the focused
+/// node, Space on the strip keeps that panel shown, and Escape from the menu leaves the focus on the picked tab. A tab
+/// a command shows takes the focus the same way.
+#[test]
+fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
+    use egui::accesskit::Role;
+    use egui::{Key, Modifiers};
+
+    let mut h = Harness::new();
+    let panels =
+        "swatches stroke color gradient character paragraph appearance align pathfinder brushes symbols transparency graphicStyles transform";
+    for panel in panels.split(' ') {
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+    }
+    h.frames(3);
+    assert!(showing(&h.app.ui, "transform"), "the last panel docked onto the group shows");
+    let focused_tab = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::Tab).and_then(|node| node.label()).map(str::to_owned);
+    let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
+    let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
+    h.click(h.empty_body_point(strip));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let picked = menu_focus(&h).expect("a row has the focus");
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(1);
+    assert!(!showing(&h.app.ui, "transform"), "the picked panel replaces Transform");
+    assert_eq!(focused_tab(&h), Some(picked.clone()), "the picked panel's tab has the focus");
+    h.press(Key::Space, Modifiers::NONE);
+    h.frames(1);
+    assert!(!showing(&h.app.ui, "transform"), "Space on the strip does not show Transform again");
+    let tab = h.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Tab && n.label() == Some(picked.as_str()));
+    assert_eq!(tab.and_then(|n| n.is_selected()), Some(true), "Space on the strip keeps {picked} selected");
+
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert!(menu_focus(&h).is_some(), "a More tabs menu row has the focus before Escape");
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(focused_tab(&h), Some(picked), "Escape leaves the focus on the picked tab");
+
+    h.app.run("window.panel.activate", json!({"panel": "transform"})).unwrap();
+    h.frames(1);
+    assert!(showing(&h.app.ui, "transform"), "the command shows Transform");
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert!(menu_focus(&h).is_some(), "a More tabs menu row has the focus before Escape");
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(focused_tab(&h).as_deref(), Some("Transform"), "Escape leaves the focus on the tab a command showed");
+}
+
+/// A key that a panel's control takes builds the menus' states again: the control can change what a panel menu row
+/// reads without running a command.
+#[test]
+fn a_key_a_panel_control_takes_rebuilds_the_menus() {
+    let mut h = Harness::new();
+    let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
+    h.click(h.empty_body_point(strip));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+    let before = h.app.menus.rebuilds;
+    h.press(egui::Key::F20, egui::Modifiers::NONE);
+    h.frames(2);
+    assert!(h.app.menus.rebuilds > before, "the key the strip took rebuilds the menus");
+}
+
+/// A tab group dragged out of the icon column by its grip floats as an expanded panel: its tabs show
+/// in the window, and a click on each tab shows that panel.
+#[test]
+fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() {
+    for (icon, tabs) in [("stroke", ["gradient", "transparency", "stroke"]), ("transform", ["align", "pathfinder", "transform"])] {
+        let mut h = Harness::new();
+        h.click(h.icon(icon).expect("the icon column is drawn").center());
+        h.frames(2);
+        let tab = h.tab(icon).expect("the flyout's tabs are drawn");
+        let grip = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Move tab group"))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            // The flyout's grip is on its tab row; the icon column's own grips sit above its icon groups, close by.
+            .find(|grip| grip.y_range().contains(tab.center().y) && grip.left() > tab.left())
+            .expect("the flyout's grip");
+        h.drag(grip.center(), h.canvas().center());
+        h.frames(2);
+        let layout = h.layout();
+        let window = floating_window(&layout, icon).unwrap_or_else(|| panic!("{icon}: the group floats"));
+        assert_eq!(window_panels(window).len(), 3, "{icon}: the whole group floats");
+        assert!(!window.column.iconic, "{icon}: the window is expanded");
+        assert!(in_iconic_column(&layout, "swatches"), "{icon}: the icon column stays collapsed");
+        for panel in tabs {
+            let tab = h.tab(panel).unwrap_or_else(|| panic!("{icon}: the {panel} tab is drawn"));
+            h.click(tab.center());
+            h.frames(1);
+            assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
+        }
+    }
+}
+
+/// Right-click `panel`'s tab and return the label of each menu row drawn with the x of its first
+/// glyph, on the screen and within the row's bounds.
+fn tab_menu_texts(h: &mut Harness, panel: &str) -> Vec<(String, f32, f32)> {
+    let tab = h.tab(panel).expect("the tab is drawn").center();
+    let secondary = |pressed| Event::PointerButton { pos: tab, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    h.frame(vec![Event::PointerMoved(tab), secondary(true)]);
+    h.frame(vec![secondary(false)]);
+    h.frames(2);
+    // Each menu row's label with the x of its first glyph, and that x within the row's bounds.
+    let shown = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| {
+            let egui::Shape::Text(t) = shape else { return None };
+            let text = t.galley.text().to_string();
+            let first = t.galley.rows.first().and_then(|r| Some(r.pos.x + r.row.glyphs.first()?.pos.x))?;
+            let x = (transform * t.pos).x + first * transform.scaling;
+            let row = h
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some(text.as_str()))
+                .find_map(|(_, n)| n.bounds())?;
+            Some((text, x, x - row.x0 as f32))
+        })
+        .collect();
+    h.press(egui::Key::Escape, Default::default());
+    shown
+}
+
+#[test]
+fn a_tab_menus_stock_items_start_at_the_panel_items_check_column() {
+    let mut h = Harness::new();
+    let find = |shown: &[(String, f32, f32)], label: &str| {
+        shown.iter().find(|(t, ..)| t == label).map(|(_, x, within)| (*x, *within)).unwrap_or_else(|| panic!("{label} missing from {shown:?}"))
+    };
+    let shown = tab_menu_texts(&mut h, "layers");
+    let (panel_item, stock) = (find(&shown, "New Layer…"), find(&shown, "Float"));
+    assert!((panel_item.0 - stock.0).abs() < 0.5, "\"Float\" starts at {}, the panel's \"New Layer…\" at {}", stock.0, panel_item.0);
+    // With no document the Layers menu has no rows of its own, so nothing is indented for them.
+    h.app.run("file.close", json!({})).unwrap();
+    h.frame(vec![]);
+    let shown = tab_menu_texts(&mut h, "layers");
+    assert!(!shown.iter().any(|(t, ..)| t == "New Layer…"), "no Layers rows without a document");
+    let within = find(&shown, "Float").1;
+    assert!(within < stock.1 - 0.5, "\"Float\" starts {within} into its row with no rows before it, as far as {} after them", stock.1);
+}
+
+/// With Auto-Collapse Iconic Panels on, the popover the Gradient panel's stop chip opens from the panel's flyout leaves
+/// the flyout open while it shows; once it closes, a click away from the flyout still closes it, and a press away from
+/// both closes the popover and the flyout together.
+#[test]
+fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
+    let mut h = Harness::new();
+    h.app.session.prefs.auto_collapse_icon_panels = true;
+    h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#2468ac"}, {"offset": 1, "color": "#e09020"}]);
+    h.app.run("paint.setFill", json!({"keepModel": true, "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    h.app.run("paint.setStroke", json!({"none": true, "focus": false})).unwrap();
+    h.app.select_tool("directSelection");
+    h.app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    let flyout = h.app.ui.open_panel.clone();
+    assert!(flyout.is_some(), "the Gradient panel opens in its icon column's flyout");
+    let popover = craft::ui::dialog::dialog_id(crate::dialogs::gradient_stop::KIND);
+    let popover_open = |h: &Harness| h.app.dialogs().unwrap().with(|host| host.stack().contains(popover));
+    let chip = h
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Edit the stop"))
+        .find_map(|(_, node)| node.bounds())
+        .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+        .expect("the flyout's stop chip");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while its panel's popover shows");
+    h.press(egui::Key::Escape, Default::default());
+    h.frames(2);
+    assert!(!popover_open(&h), "Escape closes the popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "closing the popover leaves the flyout open");
+    h.click(h.canvas().center());
+    assert_eq!(h.app.ui.open_panel, None, "a click away from the flyout still closes it");
+
+    // With the popover open again, one press away from both closes the popover and the flyout.
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout opens again");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover again");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while the popover shows");
+    h.click(h.canvas().center());
+    h.frames(2);
+    assert!(!popover_open(&h), "a press away closes the popover");
+    assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
+}
+
+/// In an icon-column flyout short of room, a tab whose name does not fit ends its name in an ellipsis inside the tab,
+/// and hovering it shows the whole name.
+#[test]
+fn a_cut_flyout_tab_name_ends_in_an_ellipsis_and_shows_whole_on_hover() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    const NAME: &str = "Transform";
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    // A fourth tab leaves the Transform, Align and Pathfinder flyout short of room.
+    app.run("window.panel.dock", json!({"panel": "navigator", "onto": "align"})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(SCREEN.size());
+    window.app().ui.open_panel = Some("align".to_owned());
+    for _ in 0..3 {
+        window.frame();
+    }
+    let tab = window.rect_role(NAME, Role::TAB);
+    let (shapes, _) = window.paint_at(1.0);
+    let shown: Vec<String> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(text) if tab.expand(0.5).contains_rect(text.visual_bounding_rect()) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        shown.iter().any(|text| text.strip_suffix('\u{2026}').is_some_and(|kept| !kept.is_empty() && NAME.starts_with(kept))),
+        "the {NAME} tab {tab:?} shows the start of its name and an ellipsis: {shown:?}"
+    );
+    let before = window.painted(NAME).len();
+    window.frame_with(vec![Event::PointerMoved(tab.center())]);
+    window.advance(craft::ui::contract::tooltip::DELAY);
+    window.frame();
+    window.frame();
+    let after = window.painted(NAME);
+    assert_eq!(after.len(), before + 1, "hovering the tab shows its whole name once more: {after:?}");
+}
+
+/// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
+/// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
+/// every pass. A closed popover's body still runs through its exit fade, so the last check is
+/// made a second later, after any fade has ended.
+#[test]
+fn a_discarded_stroke_link_click_opens_stroke_options() {
+    for (control_bar, label) in [(true, "Stroke:"), (false, "Stroke")] {
+        let mut h = Harness::new();
+        h.app.ui.control_bar = control_bar;
+        h.app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap();
+        h.app.select_tool("selection");
+        h.frames(3);
+        let link = h
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Link && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("{label} link is shown"));
+        let pos = pos2(((link.x0 + link.x1) / 2.0) as f32, ((link.y0 + link.y1) / 2.0) as f32);
+        let has_stroke_options = |h: &Harness| h.nodes.iter().any(|(_, n)| n.label() == Some("Stroke Options"));
+        let passes = h.click_in_discarded_pass(pos);
+        assert!(passes > 1, "{label}: the click's pass was discarded and run again");
+        assert!(has_stroke_options(&h), "{label}: Stroke Options opens after the discarded click");
+        h.time += 1.0;
+        h.frames(2);
+        assert!(has_stroke_options(&h), "{label}: Stroke Options is still open once any exit fade has ended");
+    }
+}
+
+/// The expanded icon column in a 790 pt cell keeps each list panel's group at least the list panels' least height
+/// below its tab strip. The dock stacks a column's groups in its cell, or, where their least heights need more, in a
+/// body as tall as those heights that scrolls in the cell.
+#[test]
+fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
+    use craft::ui::docking::{ColumnBar, group_rects, stacked_height};
+    let app = VectorcraftApp::new(Session::new(), Default::default());
+    let specs = Specs::of(&app);
+    let spec = |panel: &String| specs.spec(panel);
+    let groups = crate::state::ICON_PANEL_GROUPS.iter().map(|group| Group::new(group.iter().map(|panel| (*panel).to_owned()).collect(), 0));
+    let column = Column::new(groups.collect());
+    let sizes = DockSizes::of(&egui::Context::default());
+    let cell = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 790.0));
+    let room = cell.with_max_y(cell.max.y.max(stacked_height(&column, &spec, &sizes) + sizes.bar));
+    for (group, rect) in column.groups.iter().zip(group_rects(&column, &spec, room, ColumnBar::Own, &sizes)) {
+        if group.panels.iter().any(|panel| LIST_PANELS.contains(&panel.as_str())) {
+            let body = rect.height() - sizes.strip;
+            assert!(body >= LIST_PANEL_MIN_HEIGHT - 0.5, "{:?} keeps {body} pt below its tabs, under {LIST_PANEL_MIN_HEIGHT} pt", group.panels);
+        }
+    }
+    // A panel outside the list groups still fits a shorter cell.
+    let compact = Column::new(vec![Group::new(vec!["transform".to_owned()], 0)]);
+    let cell = Rect::from_min_size(Pos2::ZERO, vec2(300.0, LIST_PANEL_MIN_HEIGHT / 2.0));
+    let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
+    let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
+    assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
 }

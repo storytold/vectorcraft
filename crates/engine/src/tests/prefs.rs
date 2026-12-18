@@ -4,8 +4,55 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, validate};
+use crate::cmd::prefscmds::{
+    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_with_tab_title_face, list_with_tab_title_face, set_with_tab_title_face, validate,
+};
 use crate::*;
+
+#[test]
+fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
+    let key = "keepDrawingToolDuringSelectionHold";
+    let legacy: Prefs = serde_json::from_value(json!({"ctrlClickSelectsBehind": false})).unwrap();
+    assert_eq!(legacy.to_json()[key], json!(false));
+
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    set_pref(&mut s, key, json!(true));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert_eq!(saved.to_json()[key], json!(true));
+    s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+}
+
+#[test]
+fn transparency_grid_appearance_preserves_document_setup_and_export() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 64, "height": 64})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 24, "height": 24})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    let setup = s.execute("document.setup", &json!({"gridSize": "large", "gridColors": ["#123456", "#abcdef"]})).unwrap();
+    let export = json!({"format": "png", "scale": 1, "background": "transparent"});
+    let before = s.execute("document.export", &export).unwrap();
+    let pixels = before["dataBase64"].as_str().unwrap();
+    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    let settings = json!({
+        "transparencyGridOverride": true, "transparencyGridSize": "small",
+        "transparencyGridColor1": "#1E1E1E", "transparencyGridColor2": "#1e1e1e"
+    });
+    s.execute("prefs.set", &json!({"values": settings})).unwrap();
+    assert_eq!(s.execute("document.setup", &json!({})).unwrap(), setup);
+    assert_eq!(s.execute("document.export", &export).unwrap()["dataBase64"], pixels);
+    let saved = s.prefs.to_json();
+    let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(read.to_json()["transparencyGridColor1"], json!("#1e1e1e"));
+    assert_eq!(read.to_json()["transparencyGridSize"], json!("small"));
+    let invalid = json!({"values": {"transparencyGridColor1": "#abcdef", "transparencyGridColor2": "#ffffffff", "transparencyGridOverride": false}});
+    assert!(s.execute("prefs.set", &invalid).is_err());
+    assert_eq!(s.prefs.to_json(), saved, "a bad color leaves the appearance and override together");
+    s.execute("prefs.reset", &json!({"category": "Guides & Grid"})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "transparencyGridOverride"})).unwrap(), json!(false));
+    assert_eq!(s.execute("document.setup", &json!({})).unwrap(), setup);
+}
 
 /// The saved preference reaches the real tool; older preferences keep Touching and invalid
 /// values fail without changing the current setting.
@@ -52,6 +99,77 @@ fn every_spec_matches_a_prefs_field_and_back() {
 }
 
 #[test]
+fn set_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    let key = "regularWidthTabTitles";
+    for value in [true, false] {
+        let params = json!({"values": {"regularWidthTabTitles": value, "showToolTips": false}});
+        let result = set_with_tab_title_face(&mut s, &params, false).unwrap();
+        let warnings = result["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "one warning without the face: {result}");
+        assert!(warnings[0].as_str().is_some_and(|w| w.contains(key)), "the warning names the preference: {result}");
+        assert!(warnings[0].as_str().is_some_and(|w| w.contains("does not change tab titles")), "the warning explains the effect: {result}");
+        assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false, "warnings": warnings}));
+        assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value), "the value is stored all the same");
+
+        let result = set_with_tab_title_face(&mut s, &params, true).unwrap();
+        assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false}), "no warning with the face");
+    }
+    let other = set_with_tab_title_face(&mut s, &json!({"key": "showToolTips", "value": true}), false).unwrap();
+    assert_eq!(other, json!({"showToolTips": true}), "other preferences get no warning without the face");
+    let before = s.prefs.to_json();
+    // The valid change sorts before the invalid key, so applying entries one at a time would leak it.
+    let invalid = json!({"values": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "on"}});
+    assert!(set_with_tab_title_face(&mut s, &invalid, false).is_err());
+    assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
+}
+
+#[test]
+fn list_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    s.prefs.regular_width_tab_titles = true;
+    let params = json!({});
+    let reply = list_with_tab_title_face(&mut s, &params, false).unwrap();
+    let warned: Vec<_> = reply.as_array().unwrap().iter().filter(|row| row.get("warnings").is_some()).collect();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0]["key"], json!("regularWidthTabTitles"));
+    assert_eq!(warned[0]["value"], json!(true));
+
+    let reply = list_with_tab_title_face(&mut s, &params, true).unwrap();
+    let rows = reply.as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), PREF_SPECS.len(), "every preference is listed with the face");
+    assert!(rows.iter().all(|row| row.get("warnings").is_none()), "no row warns with the face");
+}
+
+#[test]
+fn import_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    let key = "regularWidthTabTitles";
+    let set_params = json!({"key": key, "value": true});
+    let set_reply = set_with_tab_title_face(&mut Session::new(), &set_params, false).unwrap();
+    for value in [true, false] {
+        let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"regularWidthTabTitles": value}}).to_string();
+        let params = json!({"data": file});
+        for face_embedded in [false, true] {
+            let reply = import_with_tab_title_face(&mut s, &params, face_embedded).unwrap();
+            let expected = if value && !face_embedded { json!({"imported": 1, "warnings": set_reply["warnings"]}) } else { json!({"imported": 1}) };
+            assert_eq!(reply, expected, "value={value}, face_embedded={face_embedded}");
+            assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value));
+        }
+    }
+    set_with_tab_title_face(&mut s, &set_params, false).unwrap();
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"showToolTips": false}}).to_string();
+    let reply = import_with_tab_title_face(&mut s, &json!({"data": file}), false).unwrap();
+    assert_eq!(reply, json!({"imported": 1}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+
+    let before = s.prefs.to_json();
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "off"}}).to_string();
+    assert!(import_with_tab_title_face(&mut s, &json!({"data": file}), false).is_err());
+    assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
+}
+
+#[test]
 fn set_and_get_keyboard_increment_drives_nudge() {
     let mut s = Session::new();
     s.execute("prefs.set", &json!({"key": "keyboardIncrement", "value": 5})).unwrap();
@@ -62,6 +180,49 @@ fn set_and_get_keyboard_increment_drives_nudge() {
     s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
     let b = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
     assert!((b.x0 - 15.0).abs() < 1e-9);
+}
+
+/// Ctrl/Cmd+arrow (`fine`) nudges by a tenth of the keyboard increment, and Shift+Ctrl+arrow
+/// (`big` and `fine`) by one increment: art, direct-selected anchors and ruler guides, one undo
+/// step per press, and repeated fine nudges add up to whole increments.
+#[test]
+fn fine_nudge_moves_a_tenth_of_the_keyboard_increment() {
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let x0 = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0;
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = undo(&s);
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    assert!((x0(&s) - 10.5).abs() < 1e-9, "{}", x0(&s));
+    assert_eq!(undo(&s), n + 1, "one undo step per press");
+    s.execute("object.nudge", &json!({"dx": -1, "dy": 0, "big": true, "fine": true})).unwrap();
+    assert!((x0(&s) - 5.5).abs() < 1e-9, "Shift+Ctrl: one increment, {}", x0(&s));
+    for _ in 0..10 {
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    }
+    assert!((x0(&s) - 10.5).abs() < 1e-9, "ten fine nudges are one increment, {}", x0(&s));
+    assert_eq!(undo(&s), n + 12);
+
+    // Direct-selected anchors.
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]]})).unwrap();
+    let p0 = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    let before = p0(&s);
+    s.execute("object.nudge", &json!({"dx": 0, "dy": 1, "fine": true})).unwrap();
+    let d = p0(&s) - before;
+    assert!(d.x.abs() < 1e-9 && (d.y - 0.5).abs() < 1e-9, "{d:?}");
+
+    // Ruler guides.
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    let pos = s.doc().unwrap().doc.ruler_guides()[0].pos;
+    assert!((pos - 100.5).abs() < 1e-9, "{pos}");
+
+    assert!(s.execute("object.nudge", &json!({"dx": 1, "fine": "true"})).is_err());
 }
 
 #[test]
@@ -96,8 +257,9 @@ fn set_normalizes_strings_labels_and_colours() {
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();
-    assert!(s.execute("prefs.set", &json!({"values": {"keyboardIncrement": 3, "anchorSize": 99}})).is_err());
-    assert_eq!(s.prefs.keyboard_increment, 1.0);
+    let before = s.prefs.keyboard_increment;
+    assert!(s.execute("prefs.set", &json!({"values": {"keyboardIncrement": before + 1.0, "largeTabs": 99}})).is_err());
+    assert_eq!(s.prefs.keyboard_increment, before);
 }
 
 #[test]
@@ -253,6 +415,27 @@ fn lock_guides_by_default_is_off_and_older_preferences_leave_guides_unlocked() {
     assert!(!s.guides_locked());
     assert!(s.execute("prefs.set", &json!({"key": "lockGuidesByDefault", "value": "yes"})).is_err());
     assert!(!s.guides_locked() && !s.prefs.lock_guides_by_default);
+}
+
+/// On Copy: PDF is on by default and in preferences saved without it; preferences saved with it
+/// off keep it off, so a Copy in that session offers no PDF.
+#[test]
+fn copy_as_pdf_is_on_by_default_and_a_saved_off_stays_off() {
+    assert!(Prefs::default().copy_as_pdf);
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert!(older.copy_as_pdf);
+    let mut first = Session::new();
+    first.execute("prefs.set", &json!({"key": "copyAsPdf", "value": false})).unwrap();
+    let saved: Prefs = serde_json::from_value(first.prefs.to_json()).unwrap();
+    assert!(!saved.copy_as_pdf);
+    let mut s = Session::new();
+    s.apply_prefs(saved);
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    assert!(!s.clipboard_flavour_types().contains(&crate::cmd::clipboard::PDF));
+    assert!(s.execute("prefs.set", &json!({"key": "copyAsPdf", "value": "on"})).is_err());
+    assert!(!s.prefs.copy_as_pdf);
 }
 
 /// Preferences saved with the option on start a session with guides locked. A document opened in
@@ -727,7 +910,7 @@ fn use_precise_cursors_makes_drawing_cursors_crosshairs() {
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
     let cursor = |s: &mut Session, tool: &str| {
         s.select_tool(tool, ViewInfo::default()).unwrap();
-        s.cursor(vectorcraft_geom::Point::new(300.0, 300.0), Mods::default(), ViewInfo::default())
+        s.cursor(craft_geom::Point::new(300.0, 300.0), Mods::default(), ViewInfo::default())
     };
     assert_eq!(cursor(&mut s, "pen"), Cursor::Pen);
     assert_eq!(cursor(&mut s, "eyedropper"), Cursor::Eyedropper);
@@ -754,6 +937,36 @@ fn caps_lock_gives_drawing_tools_the_crosshair() {
     assert_eq!(s.execute("view.capsLock", &json!({})).unwrap(), json!({"on": false}));
 }
 
+/// A `command.batch` that fails puts back the Caps Lock state its `view.capsLock` step set, and that no call set it;
+/// a batch that finishes keeps both.
+#[test]
+fn a_failed_batch_puts_back_the_caps_lock_state() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let steps = json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}, {"command": "no.such", "params": {}}]});
+    assert!(s.execute("command.batch", &steps).is_err());
+    assert_eq!((s.caps_lock, s.caps_lock_set), (false, false));
+    let steps = json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}]});
+    s.execute("command.batch", &steps).unwrap();
+    assert_eq!((s.caps_lock, s.caps_lock_set), (true, true));
+}
+
+/// A preview of `view.capsLock` leaves the set flag clear through cancellation. A later call sets the flag.
+#[test]
+fn a_caps_lock_preview_leaves_the_set_flag_clear() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+
+    s.begin_interaction("Caps Lock").unwrap();
+    s.preview("view.capsLock", &json!({"on": false})).unwrap();
+    assert!(!s.caps_lock_set);
+    s.cancel_interaction().unwrap();
+    assert!(!s.caps_lock_set);
+
+    s.execute("view.capsLock", &json!({"on": false})).unwrap();
+    assert!(s.caps_lock_set);
+}
+
 /// Use Precise Cursors changes the pointer of the tools that have one of their own: off, each shows its own
 /// pointer; on, a crosshair (the canvas applies `Cursor::precise` to it). Every other drawing tool shows a
 /// crosshair either way, and the Type tool and the Scissors over no path keep theirs.
@@ -762,7 +975,7 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
     use vectorcraft_tools::{Cursor, Mods};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let at = vectorcraft_geom::Point::new(300.0, 300.0);
+    let at = craft_geom::Point::new(300.0, 300.0);
     let cursor = |s: &mut Session, tool: &str| {
         s.select_tool(tool, ViewInfo::default()).unwrap();
         s.cursor(at, Mods::default(), ViewInfo::default())
@@ -835,7 +1048,7 @@ fn use_precise_cursors_keeps_the_smooth_tools_not_allowed_pointer() {
     use vectorcraft_tools::{Cursor, Mods};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let at = vectorcraft_geom::Point::new(300.0, 300.0);
+    let at = craft_geom::Point::new(300.0, 300.0);
     s.select_tool("smooth", ViewInfo::default()).unwrap();
     let shown = |c: Cursor, precise: bool| if precise { c.precise() } else { c };
     for precise in [false, true] {
@@ -857,7 +1070,7 @@ fn alt_shows_the_pencil_and_paintbrush_closing_cursors() {
     use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let at = vectorcraft_geom::Point::new(300.0, 300.0);
+    let at = craft_geom::Point::new(300.0, 300.0);
     let alt = Mods { alt: true, ..Default::default() };
     for precise in [false, true] {
         s.execute("prefs.set", &json!({"key": "usePreciseCursors", "value": precise})).unwrap();
@@ -1123,6 +1336,23 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "snapToLastLocation"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Angle Ticks While Rotating (off by default, #12272) reaches the tools' context,
+/// which their rotation drags read. A value other than `true` or `false` is refused.
+#[test]
+fn angle_ticks_while_rotating_reach_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(false));
+    let ticks = |s: &mut Session| s.with_tool_context(v, |cx| cx.rotation_angle_ticks);
+    assert!(!ticks(&mut s), "off by default");
+    set_pref(&mut s, "rotationAngleTicks", json!(true));
+    assert!(ticks(&mut s));
+    let refused = s.execute("prefs.set", &json!({"key": "rotationAngleTicks", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(true), "unchanged");
+}
+
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
 /// Labels, Transform Tools and Snapping Tolerance change what the Selection tool shows while a
 /// square is dragged into line with another, and how far the pull reaches; a hidden guide still
@@ -1266,6 +1496,22 @@ fn transform_pattern_tiles_is_the_transforms_default() {
     assert_eq!(tiles(&s), [0.5, 0.0, 0.0, 0.5, 5.0, 0.0]);
 }
 
+/// A transform of an object whose pattern is only in its linked opacity mask notes Transform
+/// Patterns in the journal too, so a replay moves the mask's tiles alike.
+#[test]
+fn transform_patterns_is_journaled_for_a_pattern_in_a_linked_mask() {
+    let mut s = new_doc();
+    // The mask art is the patterned square above the polygon.
+    let id = NodeId(s.execute("shape.polygon", &json!({"cx": 125, "cy": 125, "radius": 40, "sides": 6})).unwrap()["id"].as_u64().unwrap());
+    let art = patterned_square(&mut s);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [id.0, art.0]})).unwrap();
+    set_pref(&mut s, "transformPatternTiles", json!(true));
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 10, "dy": 0})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["patterns"], json!(true), "object.move");
+    s.execute("object.setLiveShape", &json!({"ids": [id.0], "polygonAngle": 20})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["patterns"], json!(true), "object.setLiveShape");
+}
+
 /// A 50 pt square at (100, 100) with a 1 pt stroke, filled with a 20 pt pattern, selected.
 fn patterned_square(s: &mut Session) -> NodeId {
     let tile = square(s, 0.0, 0.0);
@@ -1298,7 +1544,7 @@ fn transform_again_repeats_the_options_of_the_transform_it_repeats() {
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!(top_left(&s, id), (120.0, 100.0), "the square moved twice");
     assert_eq!(pattern_tiles(&s, id), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "the tiles stay");
-    assert_eq!(s.journal.last().unwrap().1, json!({"patterns": false}), "the journal keeps the choice");
+    assert_eq!(s.journal.last().unwrap().1, json!({"patterns": false, "guideBox": true, "guideLines": true}), "the journal keeps the choice");
     s.execute("object.scale", &json!({"sx": 200, "strokes": true})).unwrap();
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.stroke_width(), 4.0, "the 1 pt stroke scaled twice");
@@ -1314,7 +1560,11 @@ fn a_recorded_transform_again_plays_back_with_its_transform_patterns() {
     let start = s.journal.len();
     s.execute("object.transformAgain", &json!({})).unwrap();
     let action = s.journal_for_action(start);
-    assert_eq!(action, [("object.transformAgain".to_string(), json!({"patterns": false}))], "recorded with the preference off");
+    assert_eq!(
+        action,
+        [("object.transformAgain".to_string(), json!({"patterns": false, "guideBox": true, "guideLines": true}))],
+        "recorded with the preference off"
+    );
     // With the preference on, a Move moves the tiles, and the recorded Transform Again leaves them.
     set_pref(&mut s, "transformPatternTiles", json!(true));
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
@@ -2181,12 +2431,7 @@ fn real_time_drawing_off_still_shows_a_dragged_nine_slice_guide() {
     let left = |s: &Session| s.doc().unwrap().doc.symbol_nine_slice("Box").unwrap().left;
     assert_eq!(left(&s), 0.25);
     let steps = s.doc().unwrap().history.undo.len();
-    let drag = crate::tests::symbol_nine_slice::guide_drag(
-        &mut s,
-        v,
-        vectorcraft_geom::Point::new(125.0, 150.0),
-        vectorcraft_geom::Point::new(110.0, 150.0),
-    );
+    let drag = crate::tests::symbol_nine_slice::guide_drag(&mut s, v, craft_geom::Point::new(125.0, 150.0), craft_geom::Point::new(110.0, 150.0));
     assert!((left(&s) - 0.1).abs() < 1e-9, "the guide moves while dragged: {}", left(&s));
     s.apply_actions(drag.finish()).unwrap();
     let d = s.doc().unwrap();
@@ -2817,9 +3062,9 @@ fn snap_to_point_cues_anchors_and_lands_pen_clicks_on_them() {
     let on = ViewInfo { smart_guides: false, ..ViewInfo::default() };
     let off = ViewInfo { snap_to_point: false, ..on };
     s.select_tool("selection", on).unwrap();
-    let near = vectorcraft_geom::Point::new(302.0, 102.0);
+    let near = craft_geom::Point::new(302.0, 102.0);
     assert_eq!(s.cursor(near, Mods::default(), on), Cursor::ArrowHollow);
-    assert_eq!(s.cursor(vectorcraft_geom::Point::new(325.0, 125.0), Mods::default(), on), Cursor::Arrow, "away from the anchors");
+    assert_eq!(s.cursor(craft_geom::Point::new(325.0, 125.0), Mods::default(), on), Cursor::Arrow, "away from the anchors");
     assert_eq!(s.cursor(near, Mods::default(), off), Cursor::Arrow, "Snap to Point off");
     for (v, first) in [(on, (300.0, 100.0)), (off, (301.0, 101.0))] {
         s.select_tool("pen", v).unwrap();
@@ -2954,6 +3199,25 @@ fn scroll_sideways_with_cmd_wheel_is_on_by_default() {
     assert!(s.prefs.ctrl_wheel_scrolls_sideways);
 }
 
+/// General › Alt Key Selects the Menu Bar starts off: in a new session, in a preferences file saved
+/// before the option existed and after a reset. `prefs.set` turns it on, a saved file keeps it
+/// on, and a value that is not a boolean is refused without changing it.
+#[test]
+fn alt_selects_the_menu_bar_is_off_by_default_and_kept_when_saved() {
+    let mut s = Session::new();
+    assert!(!s.prefs.alt_selects_menu_bar);
+    let old: Prefs = serde_json::from_value(json!({"zoomWithMouseWheel": false})).unwrap();
+    assert!(!old.alt_selects_menu_bar, "a file saved before the option existed reads as off");
+    s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": true})).unwrap();
+    assert!(s.prefs.alt_selects_menu_bar);
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(saved.alt_selects_menu_bar, "a saved file keeps it on");
+    assert!(s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": "no"})).is_err());
+    assert!(s.prefs.alt_selects_menu_bar, "a refused value leaves it as it was");
+    s.execute("prefs.reset", &json!({})).unwrap();
+    assert!(!s.prefs.alt_selects_menu_bar);
+}
+
 /// The Transform panel menu's choice starts as `default` (the panels follow General › Transform
 /// Pattern Tiles): in a new session, in a preferences file saved before the choice existed and
 /// after a reset; `prefs.set` takes it and the three menu choices, and nothing else.
@@ -3045,4 +3309,53 @@ fn pixel_snapping_options_read_set_and_reset() {
     assert_eq!(partial.pixel_snap, vectorcraft_tools::PixelSnap { drawing: false, moving: true, scaling: true });
     s.execute("prefs.reset", &json!({})).unwrap();
     assert_eq!(s.execute("view.snapToPixel.options", &json!({})).unwrap(), all);
+}
+
+/// User Interface › Tool Icons is Classic by default and in preferences saved before it existed. Current,
+/// once set, is saved and read back by a new session; a value that is neither is refused and changes nothing.
+#[test]
+fn tool_icons_default_to_classic_and_current_survives_a_restart() {
+    assert_eq!(Prefs::default().ui_tool_icons, "classic");
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert_eq!(older.ui_tool_icons, "classic");
+
+    let mut first = Session::new();
+    assert_eq!(first.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("classic"));
+    for bad in [json!("modern"), json!(""), json!(true), json!(1)] {
+        assert!(first.execute("prefs.set", &json!({"key": "uiToolIcons", "value": bad})).is_err(), "{bad}");
+        assert_eq!(first.prefs.ui_tool_icons, "classic", "{bad} left the preference as it was");
+    }
+    first.execute("prefs.set", &json!({"key": "uiToolIcons", "value": "current"})).unwrap();
+    let saved = first.prefs.to_json();
+    assert_eq!(saved["uiToolIcons"], "current");
+
+    let mut restarted = Session::new();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
+    restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+    assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}
+
+/// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once
+/// set, is saved and read back by a new session; a value that is not one of the three is refused and changes nothing.
+#[test]
+fn direction_defaults_to_language_and_right_to_left_survives_a_restart() {
+    assert_eq!(Prefs::default().ui_direction, "language");
+    let older: Prefs = serde_json::from_value(json!({"interfaceLanguage": "ar"})).unwrap();
+    assert_eq!(older.ui_direction, "language");
+
+    let mut first = Session::new();
+    for bad in [json!("auto"), json!(""), json!("right"), json!(true), json!(1)] {
+        assert!(first.execute("prefs.set", &json!({"key": "uiDirection", "value": bad})).is_err(), "{bad}");
+        assert_eq!(first.prefs.ui_direction, "language", "{bad} left the preference as it was");
+    }
+    first.execute("prefs.set", &json!({"key": "uiDirection", "value": "rtl"})).unwrap();
+    let saved = first.prefs.to_json();
+    assert_eq!(saved["uiDirection"], "rtl");
+
+    let mut restarted = Session::new();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiDirection"})).unwrap(), json!("rtl"));
+    restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+    assert_eq!(restarted.prefs.ui_direction, "language");
 }

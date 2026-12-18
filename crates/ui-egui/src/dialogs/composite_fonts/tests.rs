@@ -585,6 +585,7 @@ fn the_sample_draws_color_glyphs_in_their_colors() {
     colr.size = 300.0;
     f.custom = vec![CustomCharSet { name: "Color".into(), characters: COLOUR_CHAR.to_string(), part: colr }];
     let img = sample::draw(&f, 36.0, 120.0, (900, 160), 1.0, egui::Color32::BLACK);
+    let img = vectorcraft_render::Rendered { width: img.width, height: img.height, pixels: bytemuck::cast_slice::<u32, u8>(&img.pixels).to_vec() };
     let red = (0..img.height).flat_map(|y| (0..img.width).map(move |x| (x, y))).any(|(x, y)| {
         let p = img.pixel(x, y);
         p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] > 200
@@ -609,6 +610,74 @@ fn custom_character_sets_draw_their_characters_and_the_buttons() {
     p.frame();
     for name in ["A", "B", "OK", "Cancel"] {
         assert!(p.shows(name), "{name} is drawn");
+    }
+}
+
+/// The parts table's Style: a style highlighted with the arrow keys leaves the font's parts as they were, Escape closes
+/// the list with nothing changed, and Enter sets the style.
+#[test]
+fn a_highlighted_part_style_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut p = Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    dialog(&mut p.app(), |d| {
+        for class in CharClass::ALL {
+            d.edit_part(row(class), PartEdit::Font("Source Sans 3".into(), Some("Regular".into())));
+        }
+    });
+    p.frame();
+    p.frame();
+    let parts = |p: &Panel| dialog(&mut p.app(), |d| d.font().map(|f| f.parts.clone()));
+    let before = parts(&p);
+    p.click_role("Style", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    p.frame();
+    assert_eq!(parts(&p), before, "a highlighted style changes no part");
+    p.key(Key::Escape, Modifiers::NONE);
+    p.frame();
+    assert!(is_open(&p.app()), "Escape closes the list, not the dialog");
+    assert_eq!(parts(&p), before, "Escape leaves the parts as they were");
+    p.click_role("Style", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    p.key(Key::Enter, Modifiers::NONE);
+    p.frame();
+    assert!(is_open(&p.app()), "Enter in the list keeps the dialog open");
+    assert_ne!(parts(&p), before, "Enter sets the style");
+}
+
+/// Leaving a part's Size or Baseline on text that is not a number cancels the typing, and the part goes back to the
+/// value it had before it.
+#[test]
+fn a_canceled_part_percentage_restores_the_part() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut p = Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    p.frame();
+    p.frame();
+    let parts = |p: &Panel| dialog(&mut p.app(), |d| d.font().map(|f| f.parts.clone()));
+    for name in ["Size", "Baseline"] {
+        let before = parts(&p);
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("37");
+        assert_ne!(parts(&p), before, "typing into {name} proposes a value");
+        p.type_text("x");
+        p.key(Key::Tab, Modifiers::NONE);
+        p.frame();
+        assert!(is_open(&p.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(parts(&p), before, "leaving {name} on text that is not a number restores the part");
     }
 }
 

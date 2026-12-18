@@ -1,13 +1,16 @@
 //! Vector Halftone's live art: drawn as dots, following its settings, kept while the art doesn't
 //! change, and refused past the caps.
 
+use craft_geom::{Affine, BezPath, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node};
-use vectorcraft_effects::addons::halftone::HALFTONE;
-use vectorcraft_geom::{Affine, Rect, shapes};
+use vectorcraft_doc::{Appearance, ArrowAlign, Arrowhead, Document, Effect, Node, PatternDef, WidthProfile};
+use vectorcraft_effects::{
+    addons::halftone::{HALFTONE, Halftone},
+    try_live_outlines,
+};
 
-use super::{SAMPLED, art};
+use super::{SAMPLED, art, drafted_art};
 use crate::{RenderOptions, Renderer};
 
 /// A document with a mid-grey square of side `side` at (`x`, 10) carrying Vector Halftone with
@@ -91,6 +94,56 @@ fn unchanged_art_is_not_sampled_again() {
     assert_eq!(sampled(), before + 3);
 }
 
+/// The profiled body fails to outline, but the ordinary renderer can still use the arrowhead.
+fn partially_drawable_outline(d: &mut Document) -> Node {
+    let mut line = BezPath::new();
+    for _ in 0..2048 {
+        line.move_to((65.0, 20.0));
+        line.line_to((66.0, 20.0));
+        line.line_to((66.0, 21.0));
+    }
+    let mut failed = Node::path(d.alloc_id(), PathData::from_bezpath(&line), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0));
+    let stroke = failed.appearance.stroke_mut().unwrap();
+    stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    (stroke.end_arrow, stroke.arrow_align) = (Some(Arrowhead::Triangle), ArrowAlign::Extend);
+    stroke.effects.push(vectorcraft_effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+    failed
+}
+
+#[test]
+fn a_failed_strict_outline_neither_reads_nor_replaces_cached_halftone_art() {
+    let (mut d, mut n) = doc(95.0, 20.0, json!({"frequency": 13, "clip": false}));
+    let failed = partially_drawable_outline(&mut d);
+    let halftone = std::mem::take(&mut n.appearance.effects);
+    let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n), std::sync::Arc::new(failed)]);
+    group.appearance.effects = halftone;
+
+    let expected = super::make(&d, &group, &Halftone::of(&group).unwrap(), false).unwrap();
+    assert!(try_live_outlines(|| art(&d, &group)).is_err(), "cold strict sampling reports the failed outline");
+    assert!(art(&d, &group).as_ref() == Some(&expected), "normal sampling keeps the drawable stroke after the rejected edit");
+    assert!(try_live_outlines(|| art(&d, &group)).is_err(), "warm strict sampling still checks the outline");
+    assert!(art(&d, &group).as_ref() == Some(&expected), "the cached normal art survives strict sampling");
+}
+
+#[test]
+fn a_failed_strict_outline_neither_reads_nor_replaces_cached_pattern_tiles() {
+    let (mut d, n) = doc(90.0, 90.0, json!({}));
+    let tile = std::sync::Arc::new(partially_drawable_outline(&mut d));
+    let mut pattern = PatternDef::new("Partial outline", vec![tile]);
+    pattern.tile = Rect::new(0.0, 0.0, 90.0, 90.0);
+    d.patterns.push(pattern);
+    let host = d.node_mut(n.id).unwrap();
+    host.appearance = Appearance::basic(Paint::Pattern { pattern: "Partial outline".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+    let pixels = || square_pixels(&d, 90.0, 90.0);
+
+    // Verify that the usual tile can paint the arrow after a failed strict render with a cold cache.
+    assert!(try_live_outlines(pixels).is_err());
+    let normal = pixels();
+    assert!(normal.iter().any(|p| p[0] < 80), "the partial outline still paints in the pattern");
+    assert!(try_live_outlines(pixels).is_err(), "a cached tile still needs its outlines checked");
+    assert!(pixels() == normal, "the ordinary pattern tile survives strict rendering");
+}
+
 #[test]
 fn too_many_cells_draw_the_object_as_it_is() {
     let (d, n) = doc(40.0, 10_000.0, json!({"frequency": 300}));
@@ -101,6 +154,32 @@ fn too_many_cells_draw_the_object_as_it_is() {
     assert!(art(&d, &n).is_none(), "no area");
 }
 
+/// The art drawn while a 3D and Materials panel control is dragged samples the 3D effect under the
+/// halftone at Low quality, and is kept apart from the art sampled at the effect's own quality.
+#[test]
+fn a_draft_samples_the_3d_effect_at_low_quality() {
+    let with = |quality: &str| {
+        let (mut d, n) = doc(20.0, 60.0, json!({"frequency": 18}));
+        let extrude = json!({"render": {"mode": "rendered", "quality": quality}});
+        let effects = &mut d.node_mut(n.id).unwrap().appearance.effects;
+        effects.insert(0, Effect { id: vectorcraft_effects::EXTRUDE.into(), params: extrude, visible: true });
+        let n = (*d.layers[0].children().unwrap()[0]).clone();
+        (d, n)
+    };
+    let dots = |art: Option<Node>| art.and_then(|g| g.children().cloned());
+    let ((low_doc, low), (high_doc, high)) = (with("low"), with("high"));
+    let low_dots = dots(art(&low_doc, &low));
+    assert!(low_dots.as_ref().is_some_and(|d| !d.is_empty()), "Low draws dots");
+    let start = sampled();
+    let draft = drafted_art(&high_doc, &high, true);
+    assert_eq!(sampled(), start + 1, "a draft samples the object");
+    assert_eq!(dots(draft.clone()), low_dots, "a draft of High makes the dots Low makes");
+    art(&high_doc, &high);
+    assert_eq!(sampled(), start + 2, "the effect's own quality is sampled apart from the draft");
+    assert_eq!(drafted_art(&high_doc, &high, true), draft);
+    assert_eq!(sampled(), start + 2, "the draft art is kept");
+}
+
 #[test]
 fn unclipped_dots_reach_past_the_object() {
     let (d, n) = doc(50.0, 40.0, json!({"frequency": 9, "invert": true, "clip": false}));
@@ -108,4 +187,25 @@ fn unclipped_dots_reach_past_the_object() {
     let dots = art(&d, &n).unwrap().visual_bounds().unwrap();
     assert!(b.x0 <= dots.x0 && b.y0 <= dots.y0 && b.x1 >= dots.x1 && b.y1 >= dots.y1, "{b:?} holds {dots:?}");
     assert!(dots.x0 < 50.0, "the inverted white around the object gets dots: {dots:?}");
+}
+
+#[test]
+fn thin_scattered_art_can_be_sampled_within_render_limits() {
+    use vectorcraft_effects::addons::halftone::Halftone;
+    for bounds in
+        [Rect::new(0.0, 0.0, 10000.0, 1.0), Rect::new(-1.0, -10000.0, 0.0, 0.0), Rect::new(0.0, 0.0, 8191.0, 1.0), Rect::new(20.0, 20.0, 30.0, 30.0)]
+    {
+        for mono in [true, false] {
+            let (d, n) = doc(0.0, 10.0, json!({"screening": "scattered", "frequency": 72, "mode": if mono { "mono" } else { "cmyk" }}));
+            let h = Halftone::of(&n).unwrap();
+            let (region, scale) = h.plan(bounds).unwrap();
+            let plain = Node::path(n.id, shapes::rectangle(bounds), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            assert!(super::sample(&d, vec![plain], region, scale, mono, false).is_some(), "{bounds:?}, mono={mono}");
+            let (w, h) = crate::raster_size(region, scale).unwrap();
+            assert!(w <= 32768 && h <= 32768, "{w} by {h} exceeds the renderer's side limit");
+            assert!((f64::from(w) - region.width() * scale).abs() <= 1.0);
+            assert!((f64::from(h) - region.height() * scale).abs() <= 1.0);
+            assert!(region.x0 < bounds.x0 && region.y0 < bounds.y0 && region.x1 > bounds.x1 && region.y1 > bounds.y1);
+        }
+    }
 }

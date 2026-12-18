@@ -8,9 +8,14 @@
 //! The ••• button at a toolbar's foot opens the All Tools drawer beside it, and tools dragged from the
 //! drawer fill it (`edit_toolbar`, with the `toolbar` param of its commands). The + button above it
 //! opens Add Tool…, a menu of every tool where a click adds the tool at the end, and whose Remove Tool
-//! items take tools out: VectorCraft's own way to fill a toolbar without a drag. Each toolbar is listed
-//! under Window › Toolbars, where its item shows or hides it. Window › Toolbars › Manage Toolbars (also
-//! in the drawer's menu) renames, copies and deletes them.
+//! items take tools out: VectorCraft's own way to fill a toolbar without a drag. The same menu's Add
+//! Command submenu searches the Command Palette's results and the menu bar's items, and its Add Menu
+//! Item submenu lists the menu bar ([`items`]); both add a command button after the tools, which runs
+//! what the command's menu item runs (`toolbar.addCommand`, `toolbar.removeCommand`). A button shows
+//! its command's icon where it has one, and its Rename Button… gives it a label of its own
+//! (`toolbar.renameCommand`); command buttons are VectorCraft's own. Each toolbar is listed under
+//! Window › Toolbars, where its item shows or hides it. Window › Toolbars › Manage Toolbars (also in
+//! the drawer's menu) renames, copies and deletes them.
 //!
 //! Behavior from the public documentation:
 //! <https://helpx.adobe.com/illustrator/using/tools.html> (Create and manage toolbars: New Toolbar
@@ -24,29 +29,36 @@ use std::collections::BTreeSet;
 
 use craft::behavior::IconId;
 use craft::behavior::dock::{Action, DockEdge, DockPlacement, Target};
-use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::buttons::{Button, IconButton};
+use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::dialog::DialogResult;
-use craft::ui::display::Divider;
+use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::patterns::form_dialogs::{
     DialogFields, FieldValue, HostedListManager, HostedParamDialog, ListManagerAction, ListManagerChoice, ListManagerEntry, ListManagerWords, Param,
     ParamDialog, ParamKind, ParamResult,
 };
-use craft::ui::rails::RailFooter;
-use craft::ui::runtime::commands::CommandRef;
+use craft::ui::runtime::commands::{self, CommandRef};
+use craft::ui::text::TextField;
 use egui::pos2;
 use serde_json::{Value, json};
 use vectorcraft_tools::tool_info;
 
 use crate::state::{CustomToolbar, UiState};
-use crate::toolbar::{Owner, strip_id};
+use crate::toolbar::Owner;
 use crate::{VectorcraftApp, panel_docking};
+
+pub(crate) mod items;
 
 /// The most toolbars a workspace keeps.
 pub(crate) const MAX: usize = 64;
 /// The most characters a toolbar's name has.
 const MAX_NAME: usize = 200;
+/// The most command buttons a toolbar holds.
+const MAX_COMMANDS: usize = 200;
+/// The most characters a command button's own label has (Rename Button…).
+const MAX_LABEL: usize = 64;
 /// Where the first toolbar made floats, right of the Tools panel; the next ones go lower.
 const NEW_AT: [f32; 2] = [96.0, 120.0];
 /// The kind every Manage Toolbars entry has: all of them rename in place.
@@ -55,6 +67,8 @@ const ENTRY_KIND: u32 = 0;
 const NEW_KEY: &str = "window.toolbar.new";
 /// The key of Manage Toolbars' dialog.
 const MANAGE_KEY: &str = "window.toolbar.manage";
+/// The key of Rename Button's dialog.
+const RENAME_KEY: &str = "toolbar.renameCommand";
 /// The id of Manage Toolbars' copy action.
 const DUPLICATE: &str = "duplicate";
 /// The id the framework gives the delete action ([`ListManagerAction::delete`]).
@@ -179,6 +193,8 @@ fn blank(id: u32, name: String) -> CustomToolbar {
         slot_tool: Default::default(),
         double: false,
         floating: Vec::new(),
+        commands: Vec::new(),
+        labels: Default::default(),
     }
 }
 
@@ -260,11 +276,7 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
     let k = index(&app.ui, name)?;
     let Some(bar) = app.ui.custom_toolbars.get(k) else { return Err(format!("no toolbar named `{name}`")) };
     let (id, bar_name) = (bar.id, bar.name.clone());
-    let mut panels: Vec<String> = crate::toolbar::strips(app, Some(&bar_name))
-        .iter()
-        .filter_map(|tools| tools.first())
-        .map(|first| strip_id(&Owner::Toolbar(id), first))
-        .collect();
+    let mut panels = crate::toolbar::open_strips(app, &Owner::Toolbar(id));
     panels.push(panel_id(id));
     close_drawer(&mut app.ui, &bar_name, None);
     close_panels(app, panels);
@@ -274,8 +286,11 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 
 /// Keep named toolbars, each name once whatever its case and at most [`MAX_NAME`] characters, of
 /// known tools, each once in its toolbar, each group's tool chosen last only when the group holds it,
-/// and each with an id of its own: one saved without an id or repeating an earlier toolbar's gets
-/// the lowest id nobody holds (a hand-edited preferences file or workspace).
+/// at most [`MAX_COMMANDS`] command buttons, each command once and none for a tool, and each with an
+/// id of its own: one saved without an id or repeating an earlier toolbar's gets the lowest id nobody
+/// holds (a hand-edited preferences file or workspace). A command that is not known now stays: it may
+/// be an uninstalled plug-in's. A button's own label loses the spaces at its ends, and stays only while
+/// the toolbar holds its command and [`check_label`] takes it and it is not empty.
 pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
     let mut names = BTreeSet::new();
     bars.retain_mut(|b| {
@@ -285,6 +300,23 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
             s.retain(|id| tool_info(id).is_some() && seen.insert(id.clone()));
         }
         b.slots.retain(|s| !s.is_empty());
+        for id in &mut b.commands {
+            let now = items::current_id(id);
+            if now != *id {
+                if let Some(label) = b.labels.remove(id) {
+                    b.labels.entry(now.clone()).or_insert(label);
+                }
+                *id = now;
+            }
+        }
+        let mut commands = BTreeSet::new();
+        b.commands.retain(|id| !id.trim().is_empty() && !id.starts_with("tool:") && commands.insert(id.clone()));
+        b.commands.truncate(MAX_COMMANDS);
+        let held = &b.commands;
+        b.labels.retain(|id, label| {
+            *label = label.trim().to_string();
+            held.contains(id) && !label.is_empty() && check_label(label).is_ok()
+        });
         let old = std::mem::take(&mut b.last_used);
         for (first, slot) in b.slots.iter().filter_map(|s| Some((s.first()?, s))) {
             let at = crate::toolbar::slot_id(first);
@@ -310,15 +342,9 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
 /// starts with another tool or holds one tool alone goes back); the others show the group's tools as
 /// they are, since a strip reads them from the toolbar's slot.
 pub(crate) fn keep_strips(app: &mut VectorcraftApp, id: u32) {
-    let Some(bar) = app.ui.custom_toolbars.iter().find(|b| b.id == id) else { return };
-    let holds = |first: &str| bar.slots.iter().any(|s| s.len() > 1 && s.first().map(String::as_str) == Some(first));
-    let gone: Vec<String> = crate::toolbar::strips(app, Some(&bar.name))
-        .iter()
-        .filter_map(|tools| tools.first())
-        .filter(|first| !holds(first))
-        .map(|first| strip_id(&Owner::Toolbar(id), first))
-        .collect();
-    close_panels(app, gone);
+    if app.ui.custom_toolbars.iter().any(|b| b.id == id) {
+        crate::toolbar::close_gone_strips(app, &Owner::Toolbar(id));
+    }
 }
 
 /// Shows or hides the panel of toolbar `name` (none: toggles); returns whether it shows. Showing ends
@@ -559,6 +585,116 @@ fn run_choice(app: &mut VectorcraftApp, choice: &ListManagerChoice) {
     }
 }
 
+/// The toolbar the `toolbar` param of `toolbar.addCommand`, `toolbar.renameCommand` and
+/// `toolbar.removeCommand` names, which must be one made with New Toolbar: the Tools panel's
+/// toolbar holds tools only.
+fn command_target(ui: &UiState, p: &Value) -> Result<usize, String> {
+    let name = target(ui, p)?.ok_or("toolbar (a toolbar's name) is required: only toolbars made with New Toolbar hold commands")?;
+    index(ui, &name)
+}
+
+/// The id of the button the `command` param of those commands names ([`items::current_id`]).
+fn command_param(p: &Value) -> Result<String, String> {
+    let id = p.get("command").and_then(Value::as_str).ok_or("command (a command's id) is required")?;
+    Ok(items::current_id(id))
+}
+
+/// Put the command button for the Command Palette result or menu bar item `id` ([`items::can_hold`])
+/// in `bar`, moving it if it is there already: at place `at` among its command buttons (0 = the
+/// first; none: at the end). A command that is gone (an uninstalled plug-in's) can still move, but
+/// not be added. A tool, and a UI command that fails without params, can't be added.
+pub(crate) fn add_command(bar: &mut CustomToolbar, id: &str, at: Option<usize>) -> Result<(), String> {
+    if id.starts_with("tool:") {
+        return Err(format!("`{id}` is a tool: toolbar.addTool adds tools"));
+    }
+    if crate::shortcut_editor::ui_command_needs_params(id) {
+        return Err(format!("`{id}` needs params, which a click on a button does not give"));
+    }
+    if !bar.commands.iter().any(|c| c == id) && !items::can_hold(id) {
+        return Err(format!("unknown command `{id}`"));
+    }
+    let mut list: Vec<String> = bar.commands.iter().filter(|c| *c != id).cloned().collect();
+    if list.len() >= MAX_COMMANDS {
+        return Err(format!("a toolbar holds at most {MAX_COMMANDS} commands"));
+    }
+    let at = match at {
+        None => list.len(),
+        Some(n) if n <= list.len() => n,
+        Some(n) => return Err(format!("`at` must be a whole number from 0 to {} (got {n})", list.len())),
+    };
+    list.insert(at, id.to_string());
+    bar.commands = list;
+    Ok(())
+}
+
+/// `label` as a command button keeps it: without leading and trailing spaces, at most
+/// [`MAX_LABEL`] characters; empty means the command's own label.
+fn check_label(label: &str) -> Result<&str, String> {
+    let label = label.trim();
+    if label.chars().count() > MAX_LABEL {
+        return Err(format!("a button label has at most {MAX_LABEL} characters"));
+    }
+    Ok(label)
+}
+
+/// Give the button for `id` on `bar` the label `label` (Rename Button…); an empty one gives it back
+/// its command's label.
+pub(crate) fn set_label(bar: &mut CustomToolbar, id: &str, label: &str) -> Result<(), String> {
+    let label = check_label(label)?;
+    if !bar.commands.iter().any(|c| c == id) {
+        return Err(format!("the toolbar `{}` has no button for `{id}`", bar.name));
+    }
+    if label.is_empty() {
+        bar.labels.remove(id);
+    } else {
+        bar.labels.insert(id.to_string(), label.to_string());
+    }
+    Ok(())
+}
+
+/// The `label` param of `toolbar.addCommand` and `toolbar.renameCommand`: `None` while it is left
+/// out.
+fn label_param(p: &Value) -> Result<Option<&str>, String> {
+    match p.get("label") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => check_label(s).map(|_| Some(s.as_str())),
+        Some(v) => Err(format!("label must be a string (got {v})")),
+    }
+}
+
+/// A button's own `label` as it is shown: control characters and the characters that change the
+/// direction text is laid out in are written as `\u{…}` escapes, as other names from outside are.
+/// The limit leaves room for every character of a label as an escape (at most 10 characters each),
+/// so the escapes do not cut a label short.
+fn shown_label(label: &str) -> String {
+    vectorcraft_plugins::permissions::display_text(label, MAX_LABEL * 10)
+}
+
+/// Opens Rename Button for the button of `command` on the toolbar named `toolbar`: a Label box
+/// holding the button's label as it is now (empty: the command's own), whose OK is held while the
+/// label is refused, the refusal shown under the row. An OK after the workspace changed is refused,
+/// since the toolbar it names belongs to the workspace left.
+fn open_rename(app: &mut VectorcraftApp, toolbar: String, command: String, now: String) -> Result<(), String> {
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    let workspace = app.ui.workspaces.set.current.clone();
+    let fields = DialogFields::from_pairs([("label", now)]);
+    let dialog = HostedParamDialog::new(&ctx, RENAME_KEY, fields, |fields| {
+        ParamDialog::new(RENAME_KEY, tl!("Rename Button"), vec![Param::new("label", tl!("Label:"), ParamKind::text(""))]).values(Bind::bound(fields))
+    });
+    crate::dialogs::host::open_held(app, dialog, move |app, answer: &ParamResult| {
+        if app.ui.workspaces.set.current != workspace {
+            return Err(format!("the toolbar `{toolbar}` is in another workspace"));
+        }
+        let label = match answer.fields.get("label") {
+            Some(FieldValue::Text(label)) => label.clone(),
+            _ => String::new(),
+        };
+        app.run("toolbar.renameCommand", json!({ "toolbar": toolbar, "command": command, "label": label })).map(|_| ())
+    })
+    .ok_or("no window")?;
+    Ok(())
+}
+
 /// The commands of the toolbars made with New Toolbar; `None` for other ids.
 pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     Some(match id {
@@ -591,6 +727,47 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
             let name = p.get("name").and_then(Value::as_str).ok_or("name (a toolbar's name) is required")?;
             delete(app, name).map(|_| Value::Null)
         })(),
+        "toolbar.addCommand" => (|| {
+            let k = command_target(&app.ui, p)?;
+            let id = &command_param(p)?;
+            let at = match p.get("at") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| format!("`at` must be 0 or a larger whole number (got {v})"))?,
+                ),
+            };
+            let label = label_param(p)?;
+            let bar = app.ui.custom_toolbars.get_mut(k).ok_or("no such toolbar")?;
+            add_command(bar, id, at)?;
+            if let Some(label) = label {
+                set_label(bar, id, label)?;
+            }
+            Ok(json!(bar.commands))
+        })(),
+        "toolbar.renameCommand" => (|| {
+            let k = command_target(&app.ui, p)?;
+            let id = &command_param(p)?;
+            let label = label_param(p)?;
+            let bar = app.ui.custom_toolbars.get_mut(k).ok_or("no such toolbar")?;
+            let Some(label) = label else {
+                // Without `label`: the Rename Button dialog, with the button's label as it is now.
+                if !bar.commands.iter().any(|c| c == id) {
+                    return Err(format!("the toolbar `{}` has no button for `{id}`", bar.name));
+                }
+                let (name, now) = (bar.name.clone(), bar.labels.get(id).cloned().unwrap_or_default());
+                return open_rename(app, name, id.to_string(), now).map(|()| Value::Null);
+            };
+            set_label(bar, id, label)?;
+            Ok(json!({ "command": id, "label": bar.labels.get(id) }))
+        })(),
+        "toolbar.removeCommand" => (|| {
+            let k = command_target(&app.ui, p)?;
+            let id = &command_param(p)?;
+            let bar = app.ui.custom_toolbars.get_mut(k).ok_or("no such toolbar")?;
+            bar.commands.retain(|c| c != id);
+            bar.labels.remove(id);
+            Ok(json!(bar.commands))
+        })(),
         "window.toolbar.dock" => dock(app, p),
         "window.toolbar.float" => float(app, p),
         "window.toolbar.list" => {
@@ -609,6 +786,8 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                             "shown": panel_docking::visible(app, &panel),
                             "double": double,
                             "slots": b.slots,
+                            "commands": b.commands,
+                            "labels": b.labels,
                             "floating": docked.is_none(),
                             "side": side_name(last_edge(&app.ui, &panel)),
                             "order": docked.map(|(_, n)| *n),
@@ -651,19 +830,223 @@ pub(crate) fn shown_tool(bar: &CustomToolbar, active: &'static str, tools: &[&'s
     Some(bar.last_used.get(crate::toolbar::slot_id(first)).and_then(|id| tools.iter().copied().find(|t| *t == id.as_str())).unwrap_or(first))
 }
 
-/// Add Tool…, in the footer of the toolbar with id `id`: the + button opens a menu where, under Remove
-/// Tool, a click takes one of the toolbar's tools out; then every tool under the All Tools drawer's
-/// headings, where a click adds one at the end (dimmed: in the toolbar already). `measured`: the rail
-/// measures its footer, which draws the button alone.
-pub(crate) fn add_menu(app: &VectorcraftApp, ui: &mut egui::Ui, id: u32, _footer: RailFooter, measured: bool) {
-    let Some(bar) = app.ui.custom_toolbars.iter().find(|b| b.id == id) else { return };
-    let held: Vec<&'static str> = bar.slots.iter().flatten().filter_map(|id| tool_info(id).map(|t| t.id)).collect();
-    let plus = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu).show(ui).response;
-    // The rail measures its footer too: the menu opens from the button the rail shows.
-    if measured || craft::ui::runtime::measure::active(ui.ctx()) {
+/// What a command button shows, worked out before its toolbar's footer is drawn.
+#[derive(Clone, Debug)]
+struct CommandLook {
+    /// The Command Palette result or menu bar item it runs.
+    id: String,
+    /// Its label, name and command; none while nothing has its id (an uninstalled plug-in's
+    /// command).
+    text: Option<crate::palette::ButtonText>,
+    /// The label given to it with Rename Button…, as it is shown ([`shown_label`]).
+    own: Option<String>,
+    /// The icon it shows in place of its label; none for a command with no icon yet, and for a
+    /// button with a label of its own.
+    icon: Option<&'static str>,
+}
+
+impl CommandLook {
+    /// Whether it is an item that is not built yet, which is never enabled.
+    fn unbuilt(&self) -> bool {
+        self.text.as_ref().is_some_and(|t| t.command.id == crate::menus::TODO)
+    }
+
+    /// The label the button shows: its own, else the command's, or its id while the command is gone.
+    fn label(&self) -> &str {
+        self.own.as_deref().unwrap_or_else(|| self.text.as_ref().map_or(self.id.as_str(), |t| t.label.as_str()))
+    }
+
+    /// The name a screen reader says for the button: its label, followed by the command's full name
+    /// when the button has a label of its own that is neither the command's label nor its name.
+    fn said(&self) -> String {
+        match &self.own {
+            Some(own) if own != self.name() && self.text.as_ref().is_none_or(|t| &t.label != own) => format!("{own}, {}", self.name()),
+            _ => self.label().to_owned(),
+        }
+    }
+
+    /// Its full name, with the menu path that tells it apart from a command of the same label, or
+    /// its id while the command is gone.
+    fn name(&self) -> &str {
+        self.text.as_ref().map_or(self.id.as_str(), |t| t.name.as_str())
+    }
+}
+
+/// How each command button of the toolbar with id `id` looks now.
+fn command_looks(app: &mut VectorcraftApp, ui: &egui::Ui, id: u32) -> Vec<CommandLook> {
+    let bar = app.ui.custom_toolbars.iter().find(|b| b.id == id);
+    let commands = bar.map(|b| b.commands.clone()).unwrap_or_default();
+    let labels = bar.map(|b| b.labels.clone()).unwrap_or_default();
+    let texts = crate::palette::button_texts(app, ui, &commands);
+    let tools = crate::icons::ToolIcons::of(&app.session.prefs);
+    commands
+        .into_iter()
+        .zip(texts)
+        .map(|(id, listed)| {
+            let own = labels.get(&id).map(|l| shown_label(l));
+            let text = items::button_text(&id, listed);
+            let icon = if own.is_none() && text.is_some() { items::icon(&id, tools) } else { None };
+            CommandLook { id, text, own, icon }
+        })
+        .collect()
+}
+
+/// Each command button of the toolbar named `name`: (the label it shows, the name a screen reader
+/// says).
+#[cfg(test)]
+pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, name: &str) -> Vec<(String, String)> {
+    let Some(id) = find(&app.ui, name).map(|b| b.id) else { return vec![] };
+    command_looks(app, ui, id).iter().map(|l| (l.label().to_owned(), l.said())).collect()
+}
+
+/// A command button on the toolbar named `bar`: the command's icon, or its own label or the
+/// command's, cut short with … when it is longer than the toolbar is wide, and the command's full
+/// name and shortcut in its tooltip (never the button's own label), with the reason under it while
+/// the command can't run; a screen reader says [`CommandLook::said`]. A click runs what the
+/// command's menu item runs, and the button is dimmed while that item is dimmed and pressed while
+/// it is checked, or, for a Show or Hide item, while the setting its label follows is on
+/// ([`crate::menus::flip_state`]). An item that is not built yet is dimmed and its tooltip says so. A command that is
+/// gone shows its own label or its id, dimmed. Its context menu moves it up or down among the
+/// toolbar's command buttons (`place`: its place and how many there are), gives it a label of its
+/// own (Rename Button…) and takes it out; `measuring`: the rail measures its footer, which draws the
+/// button alone.
+fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &CommandLook, place: (usize, usize), measuring: bool) {
+    // The button's tooltip ends with its command's own shortcut; a panel's item runs a command of its own, which has
+    // none, so the panel's shortcut goes in the text.
+    let shown = look.text.as_ref().is_some_and(|t| commands::chord(ui.ctx(), &t.command).is_some());
+    let shortcut = if shown { None } else { items::shortcut(app, &look.id).map(|c| c.display(crate::keymap::platform())) };
+    let tip = match (&look.text, shortcut) {
+        (Some(t), _) if look.unbuilt() => {
+            TooltipSpec::new(t.name.clone()).disabled_text(format!("{}\n{}", t.name, tl!(crate::menus::model::TODO_TOOLTIP)))
+        }
+        (None, _) => {
+            let reason = crate::i18n::msg(&format!("command `{}` is not available right now", look.id));
+            TooltipSpec::new(look.id.clone()).disabled_text(format!("{}\n{reason}", look.id))
+        }
+        (Some(t), Some(keys)) => TooltipSpec::new(format!("{}  {keys}", t.name)),
+        (Some(t), None) => TooltipSpec::new(t.name.clone()),
+    };
+    let mut response = None;
+    // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right
+    // click on the button opens it: Rename Button… and the rest work while the command is dimmed.
+    let row = Row::new()
+        .show(ui, |ui, _| {
+            let command = look.text.as_ref().filter(|_| !look.unbuilt()).map(|t| t.command.clone());
+            // A Show or Hide command reports no checked state, so its button reads the state its label follows.
+            let shown = command.as_ref().and_then(|c| crate::menus::flip_state(app, &c.id));
+            if let Some(icon) = look.icon.map(IconId::new) {
+                let button = match command {
+                    Some(command) => IconButton::command(icon, command).label(look.said()),
+                    None => IconButton::new(icon).label(look.said()).enabled(false),
+                };
+                let button = match shown {
+                    Some(on) => button.selected(on),
+                    None => button,
+                };
+                response = Some(button.tooltip(tip.clone()).show(ui).response);
+                return;
+            }
+            let button = match command {
+                Some(command) => Button::command(command).label(look.said()),
+                None => Button::new(look.said()).enabled(false),
+            };
+            let button = match shown {
+                Some(on) => button.selected(on),
+                None => button,
+            };
+            // The face paints the label; the accessible name stays `said`.
+            let button = if look.own.is_some() { button.painted(look.label().to_string()) } else { button };
+            response = Some(button.tooltip(tip.clone()).show(ui).response);
+        })
+        .output;
+    if measuring {
         return;
     }
-    let command = |verb: &str, tool: &str| CommandRef::with_params(verb, json!({ "tool": tool, "toolbar": bar.name }));
+    let Some(response) = response else { return };
+    let (i, n) = place;
+    let moved = |at: usize| CommandRef::with_params("toolbar.addCommand", json!({ "command": look.id, "toolbar": bar, "at": at }));
+    let removed = CommandRef::with_params("toolbar.removeCommand", json!({ "command": look.id, "toolbar": bar }));
+    let renamed = CommandRef::with_params("toolbar.renameCommand", json!({ "command": look.id, "toolbar": bar }));
+    Menu::context(look.name().to_string(), &row).opened_by(&response, Trigger::Context).show(ui, |ui, _| {
+        MenuItem::command(moved(i.saturating_sub(1))).label(tl!("Move Up")).enabled(i > 0).show(ui);
+        MenuItem::command(moved(i + 1)).label(tl!("Move Down")).enabled(i + 1 < n).show(ui);
+        MenuItem::command(renamed.clone()).label(tl!("Rename Button…")).show(ui);
+        MenuItem::command(removed.clone()).label(tl!("Remove from Toolbar")).show(ui);
+    });
+}
+
+/// The command buttons `looks` of the toolbar named `bar`, whose rail has `columns` columns: each in
+/// a line of its own, and the icons that follow each other side by side in a rail of two columns.
+fn command_buttons(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, looks: &[CommandLook], columns: usize, measuring: bool) {
+    let mut at = 0;
+    while let Some(look) = looks.get(at) {
+        let icons = looks.iter().skip(at).take_while(|l| l.icon.is_some()).count();
+        let line = icons.min(columns);
+        if line < 2 {
+            command_button(app, ui, bar, look, (at, looks.len()), measuring);
+            at += 1;
+            continue;
+        }
+        Row::new().gap(Gap::Tight).id_salt(("toolbar-command-icons", at)).show(ui, |ui, _| {
+            for (i, look) in looks.iter().enumerate().skip(at).take(line) {
+                command_button(app, ui, bar, look, (i, looks.len()), measuring);
+            }
+        });
+        at += line;
+    }
+}
+
+/// The rows of Add Menu Item under one menu: the items of the menu bar in their submenus, where a
+/// click adds the item at the end of the toolbar named `bar` (dimmed: on the toolbar already).
+fn menu_item_rows(ui: &mut egui::Ui, rows: &[items::Row], all: &items::MenuBarItems, held: &BTreeSet<&str>, bar: &str) {
+    let lang = crate::i18n::current();
+    for row in rows {
+        match row {
+            items::Row::Menu(title, inner) => {
+                Menu::submenu_row(ui, crate::i18n::tr(lang, title).to_string(), |ui, _| menu_item_rows(ui, inner, all, held, bar));
+            }
+            items::Row::Item(at, label) => {
+                let Some(item) = all.items.get(*at) else { continue };
+                let shown = if *label == item.label { item.shown_label(lang) } else { crate::i18n::tr(lang, label).to_string() };
+                let added = CommandRef::with_params("toolbar.addCommand", json!({ "command": item.id, "toolbar": bar }));
+                MenuItem::command(added).label(shown).enabled(!held.contains(item.id.as_str())).show(ui);
+            }
+        }
+    }
+}
+
+/// The most commands the Add Command submenu lists for a search.
+const COMMAND_RESULTS: usize = 30;
+
+/// Where the Add Command submenu of the toolbar with id `id` keeps the text of its search field.
+pub(crate) fn command_query_id(id: u32) -> egui::Id {
+    egui::Id::unique(("custom-toolbar-command-query", id))
+}
+
+/// Add Tool…, in the footer of the toolbar with id `id`, after the toolbar's command buttons
+/// ([`command_button`]): the + button opens a menu where, under Remove Tool, a click takes one of the
+/// toolbar's tools out; then every tool under the All Tools drawer's headings, where a click adds one
+/// at the end (dimmed: in the toolbar already); then, under Remove Command, the toolbar's command
+/// buttons by their full names, which a click takes out, and the Add Command submenu: a search field
+/// over the Command Palette's results other than tools and the menu bar's items, whose first
+/// [`COMMAND_RESULTS`] matches a click adds at the end (dimmed: on the toolbar already), and the Add
+/// Menu Item submenu: the menu bar's items in their menus ([`menu_item_rows`]). `columns`: the
+/// rail's columns; `measured`: the rail measures its footer, which draws the buttons alone.
+pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, columns: usize, measured: bool) {
+    let Some(bar) = app.ui.custom_toolbars.iter().find(|b| b.id == id) else { return };
+    let held: Vec<&'static str> = bar.slots.iter().flatten().filter_map(|id| tool_info(id).map(|t| t.id)).collect();
+    let name = bar.name.clone();
+    let measuring = measured || craft::ui::runtime::measure::active(ui.ctx());
+    let looks = command_looks(app, ui, id);
+    command_buttons(app, ui, &name, &looks, columns, measuring);
+    let plus = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu).show(ui).response;
+    // The rail measures its footer too: the menu opens from the button the rail shows.
+    if measuring {
+        return;
+    }
+    let command = |verb: &str, tool: &str| CommandRef::with_params(verb, json!({ "tool": tool, "toolbar": name }));
+    let query_id = command_query_id(id);
+    let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
     Menu::new(tl!("Add Tool…")).opened_by(&plus, Trigger::Click).show(ui, |ui, _| {
         if !held.is_empty() {
             MenuItem::heading(crate::i18n::colon(tl!("Remove Tool"))).show(ui);
@@ -678,7 +1061,40 @@ pub(crate) fn add_menu(app: &VectorcraftApp, ui: &mut egui::Ui, id: u32, _footer
                 MenuItem::command(command("toolbar.addTool", tool.id)).label(tool.label).enabled(!held.contains(&tool.id)).show(ui);
             }
         }
+        Divider::horizontal().show(ui);
+        if !looks.is_empty() {
+            MenuItem::heading(crate::i18n::colon(tl!("Remove Command"))).show(ui);
+            for look in &looks {
+                let removed = CommandRef::with_params("toolbar.removeCommand", json!({ "command": look.id, "toolbar": name }));
+                MenuItem::command(removed).label(look.name().to_string()).show(ui);
+            }
+            Divider::horizontal().show(ui);
+        }
+        Menu::submenu_row(ui, tl!("Add Command"), |ui, cx| {
+            // The field drives the submenu: Up and Down move its active row and Enter runs it, while
+            // typing stays in the field.
+            TextField::search(tl!("Search Commands"), Bind::bound(&mut query)).placeholder(tl!("Search Commands")).drives(cx.resolved.id).show(ui);
+            if query.trim().is_empty() {
+                Text::new(tl!("Type to find a command")).shade(Shade::Muted).show(ui);
+                return;
+            }
+            let found = crate::palette::command_matches(app, ui, &query, COMMAND_RESULTS);
+            if found.is_empty() {
+                Text::new(tl!("No matching commands")).shade(Shade::Muted).show(ui);
+            }
+            for (command, shown) in found {
+                let on = !looks.iter().any(|l| l.id == command);
+                let added = CommandRef::with_params("toolbar.addCommand", json!({ "command": command, "toolbar": name }));
+                MenuItem::command(added).label(shown).enabled(on).show(ui);
+            }
+        });
+        Menu::submenu_row(ui, tl!("Add Menu Item"), |ui, _| {
+            let all = items::menu_bar_items();
+            let held = looks.iter().map(|l| l.id.as_str()).collect();
+            menu_item_rows(ui, &all.rows, &all, &held, &name);
+        });
     });
+    ui.data_mut(|d| d.insert_temp(query_id, query));
 }
 
 #[cfg(test)]
@@ -687,6 +1103,7 @@ mod tests {
 
     use super::*;
     use crate::menus::Node;
+    use crate::toolbar::strip_id;
 
     fn app() -> VectorcraftApp {
         VectorcraftApp::new(Session::new(), Default::default())
@@ -832,7 +1249,7 @@ mod tests {
         let names: Vec<String> = toolbars_menu(&app).into_iter().filter(|(_, id, _)| *id == "window.toolbar.custom").map(|(l, ..)| l).collect();
         assert_eq!(names, ["Mine", "Toolbar 1"]);
         let list = app.run("window.toolbar.list", json!({})).unwrap();
-        let blank = |name: &str| json!({"name": name, "shown": true, "double": false, "slots": [], "floating": true, "side": "left", "order": null});
+        let blank = |name: &str| json!({"name": name, "shown": true, "double": false, "slots": [], "commands": [], "labels": {}, "floating": true, "side": "left", "order": null});
         assert_eq!(list, json!([blank("Mine"), blank("Toolbar 1")]));
     }
 
@@ -876,7 +1293,10 @@ mod tests {
         assert!(app.run("toolbar.addTool", json!({"tool": "pen", "toolbar": "Nope"})).is_err());
         let r = app.run("toolbar.removeTool", json!({"tool": "artboard", "toolbar": "Mine"})).unwrap();
         assert_eq!(r, json!([["pen", "curvature"]]));
+        // Its command buttons go with it.
+        app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Mine"})).unwrap();
         let mine = find(&app.ui, "Mine").cloned().unwrap();
+        assert_eq!(mine.commands, ["object.group"]);
         // Another workspace has its own toolbars (none); coming back brings Mine back.
         app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
         assert!(app.ui.custom_toolbars.is_empty());
@@ -1148,7 +1568,12 @@ mod tests {
         bars[0].last_used.set(slot("rectangle"), "pen".into());
         bars[4].last_used.set(slot("pen"), "curvature".into());
         bars[5].last_used.set(slot("pen"), "curvature".into());
+        // Command buttons: each once, none for a tool or a blank id; one not known now stays.
+        bars[4].commands = ["object.group", "tool:pen", " ", "object.group", "plugin:gone"].map(String::from).to_vec();
+        bars[5].commands = (0..MAX_COMMANDS + 5).map(|i| format!("plugin:p{i}")).collect();
         sanitize(&mut bars);
+        assert_eq!(bars[1].commands, ["object.group", "plugin:gone"]);
+        assert_eq!(bars[2].commands.len(), MAX_COMMANDS);
         assert_eq!(bars.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C"], "a name past {MAX_NAME} characters goes too");
         assert_eq!(bars.iter().map(|b| b.id).collect::<Vec<_>>(), [1, 3, 2], "the first has none, the third repeats the second's");
         assert_eq!(bars[0].last_used.get(slot("pen")), Some(&"curvature".to_string()));

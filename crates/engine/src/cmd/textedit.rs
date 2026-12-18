@@ -1,12 +1,13 @@
 //! Rich text editing commands: range edits and range styling (what the Type tool and the
 //! Character panel use while editing), creating area / on-path type from a path, and Fit Headline.
 
+use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Point, Vec2};
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::edit;
 
+use super::fonts::font_unavailable;
 use super::menucmds::whole_or;
 use super::stroke::StrokeChange;
 use super::typecmd::refresh_bounds;
@@ -22,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Text",
             [],
             None,
-            "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
+            "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected), paras?: [{…}…] (the attributes of the paragraphs the inserted text is in, one each, as a saved document's text object has them; default: the paragraph the range starts in and the ones the insertion starts keep its attributes), ruby?: [{start, end, text, position?, align?, sizePercent?, overhang?}…] (the object's ruby after the edit; default: the ruby it has moves with the text)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
             has_doc,
             edit_range
         ),
@@ -58,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it, a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available, the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
+            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it, a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available (including any font folder problems), the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
             has_doc,
             set_glyph_alternate
         ),
@@ -67,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it)} the alternate glyphs of that character in its font, what the Glyphs panel's Show › Alternates for Current Selection lists: from the font's OpenType GSUB table, the glyphs that single and alternate substitutions put in place of the character's default glyph, `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`, each glyph once, the default glyph only when `aalt` lists it → {char, font: family, style: style, default: glyph id, chosen: glyph id (the glyph drawn now), alternates: [{gid, feature}]} (empty when the font has none for it; an error when the character's font is not available)",
+            "{id, start: byte (a character of it)} the alternate glyphs of that character in its font, what the Glyphs panel's Show › Alternates for Current Selection lists: from the font's OpenType GSUB table, the glyphs that single and alternate substitutions put in place of the character's default glyph, `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`, each glyph once, the default glyph only when `aalt` lists it → {char, font: family, style: style, default: glyph id, chosen: glyph id (the glyph drawn now), alternates: [{gid, feature}]} (empty when the font has none for it; an error that includes any font folder problems when the character's font is not available)",
             has_doc,
             glyph_alternates
         ),
@@ -85,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -166,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Discard Empty Type",
             [],
             None,
-            "{id} remove text object `id` if it has no characters (what the Type tool does with point type it placed when editing ends). When nothing but that text changed since the step that created it, the steps since are dropped instead, leaving no trace in the history → {removed}",
+            "{id} remove text object `id` if it has no characters (what the Type tool does with point type it placed when editing ends). When nothing but that text changed since the step that created it, discard its creation and later undo steps and clear redo → {removed}",
             has_doc,
             discard_empty
         ),
@@ -252,23 +253,23 @@ fn byte_param(p: &Value, k: &str) -> Option<usize> {
     p.get(k).and_then(Value::as_u64).map(index)
 }
 
-/// The byte offset that `p` gives for `k`, or `default` when `p` leaves it out or gives null. Any
+/// The byte offset that `p` gives for `k`, or `default` when `p` leaves it out. Any
 /// other value that is not a whole number of at least 0, such as `"2"`, `-1` or `1.5`, is an error.
 fn offset_or(p: &Value, k: &str, default: usize, cmd: &str) -> Result<usize> {
     Ok(offset_given(p, k, cmd)?.unwrap_or(default))
 }
 
-/// The byte offset that `p` gives for `k`, or `None` when `p` leaves it out or gives null. Any
+/// The byte offset that `p` gives for `k`, or `None` when `p` leaves it out. Any
 /// other value that is not a whole number of at least 0, such as `"2"`, `-1` or `1.5`, is an error.
 fn offset_given(p: &Value, k: &str, cmd: &str) -> Result<Option<usize>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(_) => Ok(Some(index(whole_or(p, k, 0, cmd)?))),
     }
 }
 
 /// The bytes `start..end` of `p` in text of `len` bytes, clamped and ordered (without them, all of
-/// it). A `start` or `end` that is not a whole number of at least 0 or null, such as `"2"`, `-1`
+/// it). A `start` or `end` that is not a whole number of at least 0, such as `"2"`, `-1`
 /// or `1.5`, is an error.
 fn range_of(p: &Value, len: usize, cmd: &str) -> Result<(usize, usize)> {
     let a = offset_or(p, "start", 0, cmd)?.min(len);
@@ -282,12 +283,29 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
     let t = text_ref(s, id)?;
     let len = edit::runs_len(&t.runs);
     let (a, b) = range_of(p, len, C)?;
-    let styled: Option<Vec<TextRun>> = match p.get("runs") {
-        None | Some(Value::Null) => None,
+    let plain = t.plain_text();
+    let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
+    let styled: Option<Vec<TextRun>> = match crate::cmd::given(p, "runs") {
+        None => None,
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?),
     };
     let insert = text_param(p, "insert", C)?.unwrap_or("").to_string();
     let clear = clear_param(s, p, id, C)?;
+    let paras: Option<Vec<ParaStyle>> = match p.get("paras") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `paras`: {e}")))?),
+    };
+    let ruby: Option<Vec<RubySpan>> = match p.get("ruby") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `ruby`: {e}")))?),
+    };
+    if let Some(given) = paras.as_ref().map(Vec::len) {
+        let breaks = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+        let paragraphs = 1 + styled.as_ref().map_or_else(|| breaks(&insert), |r| r.iter().map(|r| breaks(&r.text)).sum());
+        if given != paragraphs {
+            return Err(bad(C, format!("`paras` must have one entry for each paragraph the inserted text is in ({paragraphs}), not {given}")));
+        }
+    }
     let caret = s.edit("Typing", |d, _| {
         for other in &clear {
             let t = text_mut(d, *other).ok_or(EngineError::NoNode(*other))?;
@@ -299,18 +317,22 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         // Paragraph styles follow the edit: a split paragraph's new one continues its style, a
-        // merge keeps the first paragraph's.
-        let inserted: String = match &styled {
-            Some(r) => r.iter().map(|r| r.text.as_str()).collect(),
-            None => insert.clone(),
-        };
-        t.splice_paras(a, b, &inserted);
-        let caret = match &styled {
-            Some(r) => edit::replace_range_styled(&mut t.runs, a, b, r),
-            None => edit::replace_range(&mut t.runs, a, b, &insert),
-        };
-        // Ruby over the edited text moves with it (its ranges are plain-text bytes).
-        t.ruby_after_replace(a, b, inserted.len());
+        // merge keeps the first paragraph's. Ruby over the edited text moves with it (its ranges
+        // are plain-text bytes).
+        let caret = edit::replace_text(t, a, b, &insert, styled.as_deref());
+        if let Some(paras) = paras {
+            let first = t.paragraphs_in(a, a).start;
+            let mut styles = t.paragraph_styles();
+            for (own, mut given) in styles.iter_mut().skip(first).zip(paras) {
+                given.keep_spacing_in_range();
+                *own = given;
+            }
+            t.set_paragraph_styles(styles);
+        }
+        if let Some(ruby) = ruby {
+            t.ruby = ruby;
+            t.normalize_ruby();
+        }
         refresh_bounds(t);
         Ok(caret)
     })?;
@@ -320,8 +342,8 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
 /// The `clear` param of `text.editRange`: other type objects whose text the edit removes, each
 /// once. An error when it is not a list of ids of type objects other than `id`.
 fn clear_param(s: &Session, p: &Value, id: NodeId, c: &str) -> Result<Vec<NodeId>> {
-    let ids = match p.get("clear") {
-        None | Some(Value::Null) => return Ok(vec![]),
+    let ids = match crate::cmd::given(p, "clear") {
+        None => return Ok(vec![]),
         Some(Value::Array(ids)) => ids,
         Some(v) => return Err(bad(c, format!("`clear` must be a list of type object ids, not {v}"))),
     };
@@ -392,7 +414,7 @@ fn get_range(s: &mut Session, p: &Value) -> Result<Value> {
 /// frames in order (`id` alone when it is in no thread).
 fn get_story(s: &mut Session, p: &Value, id: NodeId) -> Result<Value> {
     const C: &str = "text.getRange";
-    if ["start", "end"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if ["start", "end"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "`story` takes the whole story: give no `start` or `end`"));
     }
     let effective = switch_or(p, "effective", false, C)?;
@@ -495,7 +517,7 @@ pub(crate) struct CharChange {
 /// inside: Default).
 pub(crate) fn char_direction_param(p: &Value, cmd: &str) -> Result<Option<Option<vectorcraft_doc::ParaDirection>>> {
     use vectorcraft_doc::ParaDirection;
-    let Some(v) = p.get("charDirection").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "charDirection") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("default") => None,
         Some("leftToRight") => Some(ParaDirection::LeftToRight),
@@ -507,7 +529,7 @@ pub(crate) fn char_direction_param(p: &Value, cmd: &str) -> Result<Option<Option
 /// `tcyUpDown` or `tcyLeftRight` (Tate-chu-yoko Settings): a number of points from -1296 to 1296.
 /// Any other value is an error.
 pub(crate) fn tcy_offset_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (-1296.0, 1296.0);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -516,7 +538,7 @@ pub(crate) fn tcy_offset_param(p: &Value, key: &str, cmd: &str) -> Result<Option
 /// `warichuLines` (Warichu Settings › Lines): a whole number within
 /// [`vectorcraft_doc::text::WARICHU_LINES`]. Any other value is an error.
 pub(crate) fn warichu_lines_param(p: &Value, cmd: &str) -> Result<Option<u8>> {
-    let Some(v) = p.get("warichuLines").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "warichuLines") else { return Ok(None) };
     let range = vectorcraft_doc::text::WARICHU_LINES;
     let error = || bad(cmd, format!("`warichuLines` must be a whole number from {} to {}", range.start(), range.end()));
     let n = v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| range.contains(n)).ok_or_else(error)?;
@@ -527,7 +549,7 @@ pub(crate) fn warichu_lines_param(p: &Value, cmd: &str) -> Result<Option<u8>> {
 /// [`vectorcraft_doc::text::MAX_WARICHU_GAP`]) or `warichuScale` (Warichu Settings › Scale, percent
 /// within [`vectorcraft_doc::text::WARICHU_SCALE`]). Any other value is an error.
 pub(crate) fn warichu_number_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = match key {
         "warichuScale" => (*vectorcraft_doc::text::WARICHU_SCALE.start(), *vectorcraft_doc::text::WARICHU_SCALE.end()),
@@ -540,7 +562,7 @@ pub(crate) fn warichu_number_param(p: &Value, key: &str, cmd: &str) -> Result<Op
 /// ([`vectorcraft_doc::WarichuAlign::id`]) → the Warichu Settings Alignment.
 pub(crate) fn warichu_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::WarichuAlign>> {
     use vectorcraft_doc::WarichuAlign;
-    let Some(v) = p.get("warichuAlign").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "warichuAlign") else { return Ok(None) };
     let Some(a) = v.as_str().and_then(WarichuAlign::from_id) else {
         let ids: Vec<String> = WarichuAlign::ALL.iter().map(|a| format!("\"{}\"", a.id())).collect();
         return Err(bad(cmd, format!("`warichuAlign` must be one of {}", ids.join(", "))));
@@ -551,7 +573,7 @@ pub(crate) fn warichu_align_param(p: &Value, cmd: &str) -> Result<Option<vectorc
 /// `akiLeft` or `akiRight` (Insert Aki Left and Right): a number of thousandths of an em from 0 to
 /// [`vectorcraft_doc::text::MAX_AKI`]. Any other value is an error.
 pub(crate) fn aki_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (0.0, vectorcraft_doc::text::MAX_AKI);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -561,7 +583,7 @@ pub(crate) fn aki_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> 
 /// Position): a number of thousandths of an em within
 /// [`vectorcraft_doc::text::MAX_DIACRITIC_POSITION`] either way. Any other value is an error.
 pub(crate) fn diacritic_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (-vectorcraft_doc::text::MAX_DIACRITIC_POSITION, vectorcraft_doc::text::MAX_DIACRITIC_POSITION);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -571,7 +593,7 @@ pub(crate) fn diacritic_param(p: &Value, key: &str, cmd: &str) -> Result<Option<
 /// an error.
 pub(crate) fn tsume_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
     let key = "tsume";
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (0.0, vectorcraft_doc::text::MAX_TSUME);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -583,7 +605,7 @@ pub(crate) fn tsume_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
 /// [`Digits::id`]: vectorcraft_doc::Digits::id
 pub(crate) fn digits_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::Digits>> {
     use vectorcraft_doc::Digits;
-    let Some(v) = p.get("digits").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "digits") else { return Ok(None) };
     let Some(d) = v.as_str().and_then(Digits::from_id) else {
         let ids: Vec<String> = Digits::ALL.iter().map(|d| format!("\"{}\"", d.id())).collect();
         return Err(bad(cmd, format!("`digits` must be one of {}", ids.join(", "))));
@@ -597,7 +619,7 @@ pub(crate) fn digits_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_do
 /// [`GlyphForm::id`]: vectorcraft_doc::GlyphForm::id
 pub(crate) fn glyph_form_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::GlyphForm>> {
     use vectorcraft_doc::GlyphForm;
-    let Some(v) = p.get("glyphForm").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "glyphForm") else { return Ok(None) };
     let Some(f) = v.as_str().and_then(GlyphForm::from_id) else {
         let ids: Vec<String> = GlyphForm::ALL.iter().map(|f| format!("\"{}\"", f.id())).collect();
         return Err(bad(cmd, format!("`glyphForm` must be one of {}", ids.join(", "))));
@@ -608,7 +630,7 @@ pub(crate) fn glyph_form_param(p: &Value, cmd: &str) -> Result<Option<vectorcraf
 /// `language: name|tag` (one of Document Setup's languages, case-insensitive) → the language to
 /// set ([`vectorcraft_doc::CharStyle::language`]: `None` inside for the default).
 pub(crate) fn language_param(p: &Value, cmd: &str) -> Result<Option<Option<String>>> {
-    let Some(v) = p.get("language").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "language") else { return Ok(None) };
     let l = v.as_str().ok_or_else(|| bad(cmd, "`language` must be a language name or tag, such as \"Turkish\" or \"tr\""))?;
     let tag = vectorcraft_doc::setup::char_language(l).map_err(|e| bad(cmd, e))?;
     Ok(Some(tag.map(str::to_string)))
@@ -621,7 +643,7 @@ pub(crate) type AxisChange = std::collections::BTreeMap<String, Option<f64>>;
 /// `fontAxes: {"wght": 650, "wdth": null, …}` → the Variable Font settings to change. A tag is four
 /// printable ASCII characters (`wght`); a value is a number, or null.
 pub(crate) fn font_axes_param(p: &Value, cmd: &str) -> Result<Option<AxisChange>> {
-    let Some(v) = p.get("fontAxes").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "fontAxes") else { return Ok(None) };
     let obj = v.as_object().ok_or_else(|| bad(cmd, "`fontAxes` must be an object of axis tags and values, such as {\"wght\": 650}"))?;
     let mut out = AxisChange::new();
     for (tag, value) in obj {
@@ -671,7 +693,7 @@ pub(crate) fn change_font_axes(st: &mut CharStyle, change: &AxisChange) {
 /// `features: ["dlig", "-liga", "salt=2", …]` → the canonical tag list (differences from the
 /// defaults; `salt=1` is written `salt`, `salt=0` and `-salt` leave it out).
 pub(crate) fn features_param(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
-    let Some(v) = p.get("features").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "features") else { return Ok(None) };
     let not_tags = || bad(cmd, "features must be a list of tags");
     let tags: Vec<&str> = v.as_array().ok_or_else(not_tags)?.iter().map(|t| t.as_str().ok_or_else(not_tags)).collect::<Result<_>>()?;
     if let Some(t) = tags.iter().find(|t| !vectorcraft_text::OtFeatures::known_tag(t)) {
@@ -697,7 +719,7 @@ fn feature_name(tag: &str) -> &str {
 /// `featureChanges: ["tnum", "-onum", …]` → the features to turn on (or, with `-`, off) on top of
 /// each character's own, one change for each feature (the last one listed).
 pub(crate) fn feature_changes_param(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
-    let Some(v) = p.get("featureChanges").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "featureChanges") else { return Ok(None) };
     let not_tags = || bad(cmd, "featureChanges must be a list of tags");
     let list = v.as_array().ok_or_else(not_tags)?;
     if list.len() > MAX_FEATURE_CHANGES {
@@ -746,7 +768,7 @@ pub(crate) fn change_features(features: &[String], changes: &[String]) -> Vec<St
 /// `charAlign: "romanBaseline"|"emBoxTop"|"emBoxCenter"|"emBoxBottom"|"icfTop"|"icfBottom"` (Character Alignment).
 pub(crate) fn char_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::CharAlign>> {
     use vectorcraft_doc::CharAlign;
-    let Some(v) = p.get("charAlign").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "charAlign") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("romanBaseline") => CharAlign::RomanBaseline,
         Some("emBoxTop") => CharAlign::EmBoxTop,
@@ -767,7 +789,7 @@ pub(crate) fn char_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraf
 /// Reference): the height of the font that the font size measures.
 pub(crate) fn font_height_reference_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::FontHeightReference>> {
     use vectorcraft_doc::FontHeightReference;
-    let Some(v) = p.get("fontHeightReference").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "fontHeightReference") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("emBox") => FontHeightReference::EmBox,
         Some("capHeight") => FontHeightReference::CapHeight,
@@ -778,16 +800,16 @@ pub(crate) fn font_height_reference_param(p: &Value, cmd: &str) -> Result<Option
 }
 
 fn paint_param(p: &Value, k: &str, cmd: &str) -> Result<Option<Paint>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(Value::String(n)) if n.eq_ignore_ascii_case("none") => Ok(Some(Paint::None)),
         Some(v) => Ok(Some(Paint::solid(color_value(v).ok_or_else(|| bad(cmd, format!("bad {k} colour")))?))),
     }
 }
 
 fn auto_or_num(p: &Value, k: &str, cmd: &str) -> Result<Option<Option<f64>>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(Value::String(a)) if a.eq_ignore_ascii_case("auto") => Ok(Some(None)),
         Some(v) => Ok(Some(Some(v.as_f64().ok_or_else(|| bad(cmd, format!("{k} must be a number or \"auto\"")))?))),
     }
@@ -815,8 +837,8 @@ impl CharChange {
         let num = |k: &str| p.get(k).and_then(Value::as_f64);
         let (position, small_caps) = super::docsetup::script_params(p, setup, cmd)?;
         let flag = |k: &str| p.get(k).and_then(Value::as_bool);
-        let mut stroke_opts = match p.get("strokeOptions") {
-            None | Some(Value::Null) => StrokeChange::default(),
+        let mut stroke_opts = match crate::cmd::given(p, "strokeOptions") {
+            None => StrokeChange::default(),
             Some(o) if o.is_object() => StrokeChange::parse(o, cmd)?,
             Some(_) => return Err(bad(cmd, "strokeOptions must be an object of stroke.set options")),
         };
@@ -829,8 +851,8 @@ impl CharChange {
             size: num("size").map(|v| super::typecmd::given_type_size(v, cmd)).transpose()?,
             leading: auto_or_num(p, "leading", cmd)?,
             tracking: num("tracking"),
-            kerning: match p.get("kerning") {
-                None | Some(Value::Null) => None,
+            kerning: match crate::cmd::given(p, "kerning") {
+                None => None,
                 // Auto and Optical both clear manual pair values.
                 Some(Value::String(v)) if v.eq_ignore_ascii_case("optical") || v.eq_ignore_ascii_case("auto") => Some(None),
                 Some(v) => Some(Some(v.as_f64().ok_or_else(|| bad(cmd, "kerning must be a number, \"auto\", or \"optical\""))?)),
@@ -1205,7 +1227,7 @@ pub(crate) fn unprotected_runs(runs: &[TextRun], a: usize, b: usize, kept: &[(us
 fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.setRangeStyle";
     // The type object given, else the one selected (#785).
-    let id = match p.get("id").filter(|v| !v.is_null()) {
+    let id = match crate::cmd::given(p, "id") {
         Some(v) => v.as_u64().map(NodeId).ok_or_else(|| bad(C, format!("`id` must be an object id, not {v}")))?,
         None => match super::typecmd::text_targets(s, &json!({}), C)?.as_slice() {
             [one] => *one,
@@ -1214,7 +1236,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let story = switch_or(p, "story", false, C)?;
     let keep_line_gap = switch_or(p, "keepLineGap", false, C)?;
-    if story && ["start", "end"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if story && ["start", "end"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "`story` styles the whole story: give no `start` or `end`"));
     }
     let frames = match super::threads::story_of(&s.doc()?.doc, id) {
@@ -1309,7 +1331,7 @@ pub fn effective_kerning(db: &vectorcraft_text::FontDb, t: &TextObject, lay: &ve
         if first.line != following.line {
             return None;
         }
-        let axis = vectorcraft_geom::Vec2::new(first.angle.cos(), first.angle.sin());
+        let axis = craft_geom::Vec2::new(first.angle.cos(), first.angle.sin());
         let along = if rtl { -axis } else { axis };
         let drawn = |g: &vectorcraft_text::PositionedGlyph| {
             let [_, _, _, _, tx, ty] = g.xf.as_coeffs();
@@ -1340,7 +1362,7 @@ fn glyph_target(t: &TextObject, p: &Value, c: &str) -> Result<(char, std::ops::R
                 Some((face, m)) => (m != vectorcraft_text::FontMatch::Missing).then_some(face),
                 None => db.style_face(&run.style).filter(|_| db.has_family(&run.style.font_family)),
             };
-            let face = face.ok_or_else(|| bad(c, format!("the font {} is not available", run.style.font_family)))?;
+            let face = face.ok_or_else(|| font_unavailable(c, format!("the font {} is not available", run.style.font_family)))?;
             return Ok((ch, start..start + ch.len_utf8(), face));
         }
         at = end;
@@ -1569,15 +1591,15 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.touchType";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
     let start = offset_given(p, "start", C)?.ok_or_else(|| bad(C, "missing `start` (the byte offset of a character)"))?;
-    if !["dx", "dy", "hScale", "vScale", "rotation"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if !["dx", "dy", "hScale", "vScale", "rotation"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "nothing to change: give dx, dy, hScale, vScale or rotation"));
     }
-    let num = |k: &str| match p.get(k) {
-        None | Some(Value::Null) => Ok(0.0),
+    let num = |k: &str| match crate::cmd::given(p, k) {
+        None => Ok(0.0),
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, format!("`{k}` must be a number"))),
     };
     let (dx, dy) = (num("dx")?, num("dy")?);
-    let look = json!({"hScale": p.get("hScale"), "vScale": p.get("vScale"), "rotation": p.get("rotation")});
+    let look = super::passed_on(p, &["hScale", "vScale", "rotation"]);
     let mut change = CharChange::parse(&look, C, &s.doc()?.doc.setup)?;
     let t = text_ref(s, id)?;
     change.localize(&t, C)?;
@@ -1694,7 +1716,7 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Scaling or rotation in the same call may intentionally turn the glyph's font placement
     // about its pen. Keep that change while compensating placement lost to manual kerning.
-    let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
+    let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| super::given(p, key).is_some()) {
         let mut trial = t.clone();
         touch(&mut trial, None, None, 0.0);
         let l = vectorcraft_text::layout(db, &trial);
@@ -1825,15 +1847,15 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     super::color_param(p, "color", C)?;
     let style = super::create::new_type_style(s, p, C)?;
     let text = text_param(p, "text", C)?.unwrap_or("").to_string();
-    let at = match p.get("at").filter(|v| !v.is_null()) {
+    let at = match crate::cmd::given(p, "at") {
         None => None,
         Some(v) => Some(finite_numbers::<2>(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be a point: [x, y]"))?),
     };
-    let start = match at {
-        Some(at) if on_path => vectorcraft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0),
-        _ => 0.0,
-    };
-    let kind = if on_path { TextKind::OnPath { path: path.clone(), start, end: None } } else { TextKind::Area { frame: path.clone() } };
+    let flip = switch_or(p, "flip", false, C)?;
+    if flip && !on_path {
+        return Err(bad(C, "`flip` is for type along a path: it needs `mode` onPath"));
+    }
+    let kind = if on_path { TextKind::OnPath { path: path.clone(), start: 0.0, end: None } } else { TextKind::Area { frame: path.clone() } };
     let mut t = TextObject {
         vertical: switch_or(p, "vertical", false, C)?,
         kind,
@@ -1857,10 +1879,18 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         list_count: 0,
         file_fonts: None,
         list_level_counts: Vec::new(),
+        type_path_paint: None,
         cached_bounds: None,
         cached_baselines: Vec::new(),
         cached_ink: None,
     };
+    // The type starts at the point of the path nearest `at` as the path runs, flipped or not.
+    if flip {
+        t.flip_on_path();
+    }
+    if let (Some(at), TextKind::OnPath { path, start, .. }) = (at, &mut t.kind) {
+        *start = craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0);
+    }
     super::create::new_type_alignment(s, p, C, &mut t)?;
     if !on_path {
         super::create::new_area_fit(s, p, C, &mut t)?;
@@ -1911,20 +1941,25 @@ pub(crate) fn editing_range(s: &mut Session) -> Result<Option<(NodeId, usize, us
 /// The Type tool's selected text while it edits, as [`editing_range`] reads it, with its typing
 /// session left running.
 pub(crate) fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
+    selection_scope(s).map(|(id, start, end, _)| (id, start, end))
+}
+
+/// The current character range, with the flag for Select All across a threaded story.
+pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
+    if !s.tool_has_text_selection() {
+        return None;
+    }
     let o = s.tool_options();
     let id = o.get("editing").and_then(Value::as_u64).map(NodeId)?;
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
-    Some((id, at("start"), at("end")))
+    let story = o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty());
+    Some((id, at("start"), at("end"), story))
 }
 
 /// The frames of the story whose whole text the Type tool has selected after Select All in a
 /// frame of threaded text, in thread order; empty when its selection is in one type object.
 pub(crate) fn editing_story(s: &Session) -> Vec<NodeId> {
-    let o = s.tool_options();
-    let Some(id) = o.get("editing").and_then(Value::as_u64).map(NodeId) else { return vec![] };
-    if !o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty()) {
-        return vec![];
-    }
+    let Some((id, _, _, true)) = selection_scope(s) else { return vec![] };
     s.active().map(|st| super::threads::story_of(&st.doc, id)).unwrap_or_default()
 }
 
@@ -1946,7 +1981,7 @@ pub(crate) fn type_ranges(s: &mut Session, p: &Value, c: &str, at_caret: impl Fn
         }
         Some(id) => vec![(id, Some(range_of(p, edit::runs_len(&text_ref(s, id)?.runs), c)?))],
         None => {
-            let editing = editing_range(s)?.filter(|_| p.get("ids").filter(|v| !v.is_null()).is_none());
+            let editing = editing_range(s)?.filter(|_| crate::cmd::given(p, "ids").is_none());
             let story = if editing.is_some() { editing_story(s) } else { vec![] };
             match editing {
                 // Select All in threaded text: every frame's text.
@@ -2177,6 +2212,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             list_count: 0,
             file_fonts: None,
             list_level_counts: Vec::new(),
+            type_path_paint: None,
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
@@ -2234,21 +2270,27 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"removed": false}));
     }
     // The newest step whose document lacks the text created it: when the document now is that one
-    // plus the text (and its id), roll back to it without a trace.
+    // plus the text (and its id), roll back to it without a trace. Intervening identity edits
+    // keep their history even when the palette's final values match the earlier snapshot.
     let st = s.doc_mut()?;
     if st.interaction.is_none()
         && let Some(k) = st.history.undo.iter().rposition(|e| e.doc.node_uncached(id).is_none())
         && let Some(created) = st.history.undo.get(k)
+        && st.history.undo[k..].iter().all(|e| e.swatch_edits.is_empty())
     {
         let mut now = (*st.doc).clone();
         let mut before = (*created.doc).clone();
         before.alloc_id();
         if now.remove(id).is_ok() && now == before {
+            let previous_next_id = st.doc.peek_next_id();
             st.doc = created.doc.clone();
+            st.take_freed_svg_source_targets(previous_next_id);
             st.history.undo.truncate(k);
+            st.history.clear_redo(None);
             st.selection.prune(&st.doc);
             super::globaledit::follow_history(st);
             st.revision += 1;
+            st.rollbacks += 1;
             return Ok(json!({"removed": true}));
         }
     }

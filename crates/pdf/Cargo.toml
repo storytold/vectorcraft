@@ -9,11 +9,12 @@ description = "VectorCraft PDF export and import"
 workspace = true
 
 [features]
-# `vectorcraft_pdf::reads_of` and `imports_of` for other crates' tests (dev-dependencies only).
+# `vectorcraft_pdf::reads_of`, `imports_of`, `function_evaluations_of`, `form_content_of` and their
+# limits for other crates' tests (dev-dependencies only).
 read-count = []
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-brush = { workspace = true }
@@ -33,6 +34,7 @@ log = { workspace = true }
 chrono = { workspace = true }
 smallvec = "1"
 siphasher = "1"
+unicode-script = "0.5"
 serde = { workspace = true }
 # The XMP packet that File Info is read from (file_info.rs).
 craft-xml = { workspace = true }
@@ -40,12 +42,10 @@ craft-xml = { workspace = true }
 aes = "0.8"
 md-5 = { version = "0.10", default-features = false }
 sha2 = { version = "0.10", default-features = false }
-# The seed of the file key, salts and IVs (encrypt.rs).
+# The seed of the file key, salts and IVs (encrypt.rs). On wasm32 the binary picks the random
+# source, as getrandom asks of libraries: the web app the browser's (its `wasm_js` feature), an
+# embedder without JavaScript its own (`getrandom_backend = "custom"`).
 getrandom = "0.4"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-# The browser's crypto.getRandomValues.
-getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }

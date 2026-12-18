@@ -5,19 +5,21 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_color::BlendMode as Blend;
 use vectorcraft_doc::Node;
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect};
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
-use crate::{Frame, Renderer, blend_mode, fill_rule};
+use crate::{Frame, RasterizeBand, Renderer, blend_mode, fill_rule};
 
 /// How a group composites onto what is below it.
 pub(crate) struct Composite<'a> {
     /// Clipping path (document space).
     pub clip: Option<(&'a BezPath, FillRule)>,
     pub blend: Blend,
+    /// Whether this group can contain editor marks whose visibility is being probed.
+    pub editor_marks: bool,
     pub opacity: f32,
     /// Opacity mask: the coverage of each pixel (row-major) of the region `bounds` covers
     /// ([`area`]). A masked group is drawn offscreen over that region only.
@@ -32,7 +34,7 @@ pub(crate) struct Composite<'a> {
 
 impl Default for Composite<'_> {
     fn default() -> Self {
-        Self { clip: None, blend: Blend::Normal, opacity: 1.0, mask: None, isolated: false, blends: false, bounds: None }
+        Self { clip: None, editor_marks: false, blend: Blend::Normal, opacity: 1.0, mask: None, isolated: false, blends: false, bounds: None }
     }
 }
 
@@ -58,7 +60,24 @@ impl Renderer {
     /// offscreen: over a copy of the backdrop when the group isn't isolated (possible only with
     /// no layer open around it, else it is drawn isolated), from transparency when it is (so
     /// non-isolated groups inside can copy their backdrop).
-    pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, draw: &mut Content) {
+    pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, mut c: Composite, draw: &mut Content) {
+        // An outer no-op boundary must continue omitting the mark through nested blends.
+        // Other boundaries keep the inner blend's reference for artwork inside that group.
+        let editor_reference = if f.blending_editor_marks && f.editor_reference == 0 {
+            f.editor_reference
+        } else {
+            match c.blend {
+                Blend::Normal => f.editor_reference,
+                Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
+                Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
+                _ => 255,
+            }
+        };
+        let frame = Frame { editor_reference, blending_editor_marks: f.blending_editor_marks || c.blend != Blend::Normal, ..*f };
+        if f.editor_probe.is_some() && c.editor_marks {
+            c.blend = Blend::Normal;
+        }
+        let f = &frame;
         if c.blends
             && !c.isolated
             && c.opacity >= 1.0
@@ -83,6 +102,10 @@ impl Renderer {
             // A masked group is drawn offscreen whatever the budget: its mask scales its pixels.
             if c.mask.is_some() || self.offscreen_fits(ctx, r, c.isolated) {
                 return self.group_offscreen(ctx, f, c, r, draw);
+            }
+            // A band's crop can change whether the group fits and blends with its backdrop.
+            if matches!(self.rasterize_band, Some(RasterizeBand::Drawing)) && !self.rasterize_band_fixed_grid {
+                self.rasterize_band = Some(RasterizeBand::WorkDenied);
             }
             self.stats.view_sized += 1;
         }
@@ -209,13 +232,17 @@ impl Renderer {
     pub(crate) fn finish(&mut self, ctx: &mut RenderContext, settings: vello_cpu::RasterizerSettings) -> Pixmap {
         ctx.flush();
         let Some(below) = self.picture.take() else {
-            let mut pm = Pixmap::new(ctx.width(), ctx.height());
+            let mut pm = blank_pixmap(ctx.width(), ctx.height());
             ctx.render_with(&mut pm, &mut self.resources, settings);
+            #[cfg(test)]
+            FINISHED.with(|p| p.set(pm.data().as_ptr() as usize));
             return pm;
         };
         let mut pm = Arc::unwrap_or_clone(below);
         let over = vello_cpu::RasterizerSettings { composite_mode: vello_cpu::CompositeMode::SrcOver, ..settings };
         ctx.render_with(&mut pm, &mut self.resources, over);
+        #[cfg(test)]
+        FINISHED.with(|p| p.set(pm.data().as_ptr() as usize));
         pm
     }
 
@@ -319,7 +346,7 @@ impl Renderer {
         let Some(r) = region(ctx, f, bounds) else { return };
         let view = Affine::translate((-(r.x as f64), -(r.y as f64))) * f.view;
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, r.w as f64, r.h as f64));
-        let sub = Frame { mt: false, view, visible, ..*f };
+        let sub = Frame { mt: false, exact_pans: true, view, visible, ..*f };
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
         let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.inside_layer(|s| s.draw_arc(cx, fr, c)));
@@ -345,10 +372,31 @@ pub(crate) fn draw_pixmap(ctx: &mut RenderContext, pm: Arc<Pixmap>, at: (f64, f6
     ctx.set_transform(Affine::IDENTITY);
 }
 
+/// A transparent `w`×`h` pixmap in zeroed memory, which the allocator can hand out without
+/// writing every byte as [`Pixmap::new`] does.
+pub(crate) fn blank_pixmap(w: u16, h: u16) -> Pixmap {
+    Pixmap::from_parts(bytemuck::zeroed_vec(usize::from(w) * usize::from(h)), w, h)
+}
+
+/// `pm`'s premultiplied RGBA pixels as bytes, in the buffer `pm` held.
+pub(crate) fn into_bytes(pm: Pixmap) -> Vec<u8> {
+    bytes_of(pm.take())
+}
+
+/// `pixels` as bytes: the same allocation when `T` is aligned like a byte, else a copy.
+pub(crate) fn bytes_of<T: bytemuck::Pod>(pixels: Vec<T>) -> Vec<u8> {
+    bytemuck::allocation::try_cast_vec(pixels).unwrap_or_else(|(_, v)| bytemuck::cast_slice(&v).to_vec())
+}
+
 #[cfg(test)]
 thread_local! {
     /// The pixels [`draw_pixmap`] has drawn on this thread.
     pub(crate) static PIXELS_DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The address of the pixel buffer [`Renderer::finish`] last returned on this thread.
+    pub(crate) static FINISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The addresses of the pixmap the last Effect › Rasterize image on this thread was rendered
+    /// into and of the bytes it was returned in.
+    pub(crate) static RASTERIZE_BUFFERS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The offscreen pixels that groups drawn offscreen may keep alive at once, in frames: deeper
@@ -384,7 +432,7 @@ pub(crate) fn area<'a>(ctx: &RenderContext, f: &Frame<'a>, bounds: Option<Rect>)
 fn frame_over<'a>(f: &Frame<'a>, r: Region) -> Frame<'a> {
     let view = Affine::translate((-(r.x as f64), -(r.y as f64))) * f.view;
     let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, r.w as f64, r.h as f64));
-    Frame { mt: false, view, visible, ..*f }
+    Frame { mt: false, exact_pans: true, view, visible, ..*f }
 }
 
 /// `pm` (premultiplied) with each pixel scaled by its coverage in `mask` (row-major, `pm`'s size).

@@ -1,16 +1,17 @@
 //! Closing documents with unsaved changes. File → Close / Close All, a tab's ×, Quit and the
-//! window's close button first ask Save / Don't Save / Cancel for each modified document (one
+//! window's close button first ask Save / Don't Save / Cancel for each document with unsaved edits (one
 //! question per document); Cancel stops the whole operation and a cancelled Save As keeps the
 //! document open.
 //!
-//! The question is the framework's `UnsavedChangesDialog` on the dialog host, and a `CloseGuard`
+//! The question is the framework's `HostedUnsavedChangesDialog` on the dialog host, and a `CloseGuard`
 //! (`VectorcraftApp::closing`) decides what comes next. Agents answer it like any other dialog:
 //! `ui.dialog.set {field: "choice", value: "dontSave"}` then `ui.dialog.confirm`, or
 //! `ui.dialog.cancel`. [`pump`] reads the answer each frame.
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
-use craft::ui::dialog::UnsavedChangesDialog;
+use craft::ui::dialog::{HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use serde_json::{Value, json};
+use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::SaveMode;
 
 use crate::{VectorcraftApp, io};
@@ -45,7 +46,7 @@ impl Then {
     }
 }
 
-/// A close operation that is asking: the guard over the modified documents (by `Document::uid`)
+/// A close operation that is asking: the guard over documents with unsaved edits (by [`DocState::uid`])
 /// and what the operation does once they are answered.
 pub(crate) struct Closing {
     guard: CloseGuard<u64>,
@@ -73,21 +74,26 @@ pub fn finish_pending(app: &mut VectorcraftApp) {
     crate::canvas::apply_requests(app, r);
 }
 
+/// The drawing or its SVG Source editor has edits that still need saving.
+pub(crate) fn has_unsaved_changes(app: &VectorcraftApp, doc: &DocState) -> bool {
+    doc.is_dirty() || app.ui.svg_source_editor.dirty_for(doc.uid)
+}
+
 /// File → Close (or a tab's ×) for document `i`.
 pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
     refuse_while_picking(app)?;
     finish_pending(app);
-    let dirty = app.session.documents().get(i).ok_or("no such document")?.is_dirty();
-    if dirty { ask(app, i, Then::Close) } else { close_now(app, i, None) }
+    let doc = app.session.documents().get(i).ok_or("no such document")?;
+    if has_unsaved_changes(app, doc) { ask(app, i, Then::Close) } else { close_now(app, i, None) }
 }
 
-/// File → Close All (`then` = `closeAll`) or Quit (`quit`): ask about the modified documents, or
+/// File → Close All (`then` = `closeAll`) or Quit (`quit`): ask about documents with unsaved edits, or
 /// finish once none is left.
 pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> {
     refuse_while_picking(app)?;
     finish_pending(app);
     let then = if then == "quit" { Then::Quit } else { Then::CloseAll };
-    if let Some(i) = app.session.documents().iter().position(|d| d.is_dirty()) {
+    if let Some(i) = app.session.documents().iter().position(|d| has_unsaved_changes(app, d)) {
         return ask(app, i, then);
     }
     if then == Then::Quit {
@@ -105,9 +111,9 @@ pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> 
     r
 }
 
-/// Is any open document modified (the window's close button must ask first)?
+/// Does any open document have unsaved edits, including SVG Source drafts?
 pub fn any_dirty(app: &VectorcraftApp) -> bool {
-    app.session.documents().iter().any(|d| d.is_dirty())
+    app.session.documents().iter().any(|d| has_unsaved_changes(app, d))
 }
 
 /// The index of the open document with `uid`: documents may close while a question is open.
@@ -116,11 +122,11 @@ fn position(app: &VectorcraftApp, uid: u64) -> Option<usize> {
 }
 
 /// Starts the operation at document `i` and asks about it. A single close asks only about `i`;
-/// Close All and Quit ask about every modified document from `i` on.
+/// Close All and Quit ask about every document with unsaved edits from `i` on.
 fn ask(app: &mut VectorcraftApp, i: usize, then: Then) -> Result<Value, String> {
     let docs = app.session.documents();
     let uid = docs.get(i).ok_or("no such document")?.uid;
-    let uids: Vec<u64> = if then == Then::Close { vec![uid] } else { docs.iter().skip(i).filter(|d| d.is_dirty()).map(|d| d.uid).collect() };
+    let uids = if then == Then::Close { vec![uid] } else { docs.iter().skip(i).filter(|d| has_unsaved_changes(app, d)).map(|d| d.uid).collect() };
     let front = app.session.active().map(|d| d.uid).filter(|f| then == Then::Close && *f != uid);
     let guard = CloseGuard::new(then.scope(), uids);
     show_question(app, &guard, uid)?;
@@ -137,7 +143,7 @@ fn show_question(app: &mut VectorcraftApp, guard: &CloseGuard<u64>, uid: u64) ->
     // PLAN: assumed `VectorcraftApp::dialogs() -> Option<handle>` whose `with(|host: &mut DialogHost| ..)` runs on the host (wg.S1).
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|h| {
-        h.open(UnsavedChangesDialog::new(scope, name).remaining(remaining));
+        h.open(HostedUnsavedChangesDialog::new(UnsavedChangesDialog::new(scope, name).remaining(remaining)));
     });
     Ok(())
 }
@@ -165,18 +171,31 @@ fn close_now(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<V
 fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<bool, String> {
     app.session.set_active(i);
     let r = io::save(app, SaveMode::Save, &json!({}), false)?;
+    close_if_saved(app, i, front, &r)
+}
+
+/// Closes document `i` after the save that replied `r`, once its file is written. `false` while the
+/// save waits on a dialog. A background save is waited for first. If drawing edits or a source
+/// draft remain unsaved, the document stays open and this returns an error.
+fn close_if_saved(app: &mut VectorcraftApp, i: usize, front: Option<u64>, r: &Value) -> Result<bool, String> {
     if r.get("pending").is_some() {
         return Ok(false);
     }
-    // Closing needs the file written: wait for a background save, and stop if it failed.
     if r["background"] == true {
         crate::background::wait_all(app);
-        if let Some(d) = app.session.documents().get(i).filter(|d| d.is_dirty()) {
-            return Err(format!("{}: not saved, so not closed", d.title()));
-        }
+    }
+    if let Some(doc) = app.session.documents().get(i).filter(|d| has_unsaved_changes(app, d)) {
+        return Err(unsaved_close_status(app, doc));
     }
     close_now(app, i, front)?;
     Ok(true)
+}
+
+fn unsaved_close_status(app: &VectorcraftApp, doc: &DocState) -> String {
+    if app.ui.svg_source_editor.dirty_for(doc.uid) {
+        return tl!("The document is still open because its SVG Source draft is unsaved. Open SVG Source to review the draft.").to_owned();
+    }
+    format!("{}: not saved, so not closed", doc.title())
 }
 
 /// Reads the answer to the open question and carries the operation on. An error stops the
@@ -190,7 +209,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
         return;
     }
-    let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<UnsavedChangesDialog>())) else { return };
+    let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<HostedUnsavedChangesDialog>())) else { return };
     let Some(mut closing) = app.closing.take() else { return };
     // Closed from outside: the same as Cancel.
     let (answer, all) = result.ok().map_or((CloseAnswer::Cancel, false), |a| (a.answer, a.apply_to_all));
@@ -200,29 +219,30 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// The save of document `uid` that a Save answer started and that waited on a later frame: once the
-/// document is saved it closes and the operation goes on; while its dialog or write is still running
-/// it waits; given up (its Save As cancelled) the document stays open and the operation stops.
+/// document is saved it closes and the operation goes on; while its dialog, the comparison of its
+/// file or its write is still running it waits; given up (its Save As cancelled) the document stays
+/// open and the operation stops.
 fn finish_save(app: &mut VectorcraftApp, uid: u64) {
     let doc = app.session.documents().iter().find(|d| d.uid == uid);
-    let saved = doc.is_none_or(|d| !d.is_dirty());
+    let unsaved = doc.filter(|d| has_unsaved_changes(app, d));
     let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty()));
-    if !saved && (app.file_dialog_open() || asking || app.background.busy_with(uid)) {
+    if unsaved.is_some() && (app.file_dialog_open() || asking || app.background.busy_with(uid) || io::save::checking(app, uid)) {
         return;
     }
-    let title = doc.map(|d| d.title()).unwrap_or_default();
+    let failure = unsaved.map(|d| unsaved_close_status(app, d));
     let Some(mut closing) = app.closing.take() else { return };
     closing.saving = None;
-    let step = match position(app, uid) {
-        Some(i) if saved => match close_now(app, i, closing.front) {
+    let step = match (position(app, uid), failure) {
+        (Some(i), None) => match close_now(app, i, closing.front) {
             Ok(_) => closing.guard.saved(),
             Err(e) => {
                 app.status(e);
                 return;
             }
         },
-        None => closing.guard.saved(),
-        Some(_) => {
-            app.status(format!("{title}: not saved, so not closed"));
+        (None, _) => closing.guard.saved(),
+        (Some(_), Some(status)) => {
+            app.status(status);
             closing.guard.save_failed()
         }
     };
@@ -291,9 +311,19 @@ pub(crate) fn ready_for_test(app: &mut VectorcraftApp) -> egui::Context {
     ctx
 }
 
+/// Close of document `uid` answered with Save, and the save already started on its own (as the OK
+/// of the import-loss question starts it): the operation waits for that save.
+#[cfg(test)]
+pub(crate) fn saving_for_test(app: &mut VectorcraftApp, uid: u64) {
+    let mut guard = CloseGuard::new(Then::Close.scope(), vec![uid]);
+    let _ = guard.answer(CloseAnswer::Save);
+    app.closing = Some(Closing { guard, front: None, then: Then::Close, saving: Some(uid) });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panels::svg_source::stage_draft_for_test;
     use crate::tests_picks::{Picker, poll, scripted};
     use vectorcraft_engine::Session;
 
@@ -334,14 +364,14 @@ mod tests {
     }
 
     fn question_open(app: &VectorcraftApp) -> bool {
-        app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<UnsavedChangesDialog>()))
+        app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<HostedUnsavedChangesDialog>()))
     }
 
     /// Answers the open question on the host as its button would, then runs the pump.
     fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, answer: CloseAnswer) {
         app.dialogs().unwrap().with(|h| {
-            h.get_mut::<UnsavedChangesDialog>().unwrap().set_answer(answer);
-            assert!(h.confirm::<UnsavedChangesDialog>(ctx), "a question is open");
+            h.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(answer);
+            assert!(h.confirm::<HostedUnsavedChangesDialog>(ctx), "a question is open");
         });
         pump(app, ctx);
     }
@@ -358,6 +388,120 @@ mod tests {
 
     fn front_uid(app: &VectorcraftApp) -> Option<u64> {
         app.session.active().map(|d| d.uid)
+    }
+
+    #[test]
+    fn svg_source_close_guards_clean_documents_with_current_and_parked_drafts() {
+        for command in ["file.close", "file.closeAll", "app.quit", "window close"] {
+            let mut app = app();
+            new_doc(&mut app, false);
+            let ctx = ready_for_test(&mut app);
+            let uid = front_uid(&app).unwrap();
+            stage_draft_for_test(&mut app, |source| format!("{source}<unfinished"));
+            new_doc(&mut app, false);
+            let other = front_uid(&app).unwrap();
+            if command != "file.close" {
+                // The second draft parks the first. Close All and Quit must queue both.
+                stage_draft_for_test(&mut app, |source| format!("{source}<unfinished"));
+            }
+            assert!(app.session.documents().iter().all(|d| !d.is_dirty()));
+            if command == "window close" {
+                assert!(matches!(app.close_decision(), craft::ui::shell::embed::CloseDecision::Hold));
+            } else {
+                let params = if command == "file.close" { json!({"index":0}) } else { json!({}) };
+                assert_eq!(app.run(command, params).unwrap(), json!({"pending":KIND}), "{command}");
+            }
+            assert_eq!(front_uid(&app), Some(uid), "{command}");
+            answer(&mut app, &ctx, CloseAnswer::Cancel);
+            assert_eq!(docs(&app), 2);
+            assert!(app.ui.svg_source_editor.dirty_for(uid));
+            if command != "file.close" {
+                close_all(&mut app, if command == "file.closeAll" { "closeAll" } else { "quit" }).unwrap();
+                answer(&mut app, &ctx, CloseAnswer::DontSave);
+                assert_eq!(front_uid(&app), Some(other));
+                assert!(question_open(&app), "{command} must ask about the second draft");
+                answer(&mut app, &ctx, CloseAnswer::DontSave);
+                assert_eq!(docs(&app), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn svg_source_close_releases_only_the_closed_documents_draft() {
+        let mut app = app();
+        new_doc(&mut app, false);
+        let ctx = ready_for_test(&mut app);
+        let first = front_uid(&app).unwrap();
+        stage_draft_for_test(&mut app, |source| format!("{source}<first"));
+        new_doc(&mut app, false);
+        let second = front_uid(&app).unwrap();
+        stage_draft_for_test(&mut app, |source| format!("{source}<second"));
+        new_doc(&mut app, false);
+        let third = front_uid(&app).unwrap();
+        stage_draft_for_test(&mut app, |source| format!("{source}<third"));
+        assert!(close_now(&mut app, 3, None).is_err());
+        assert!(app.ui.svg_source_editor.dirty_for(first));
+        assert!(app.ui.svg_source_editor.dirty_for(second));
+        assert!(app.ui.svg_source_editor.dirty_for(third));
+
+        app.run("file.close", json!({"index":0})).unwrap();
+        answer(&mut app, &ctx, CloseAnswer::DontSave);
+        assert_eq!(front_uid(&app), Some(third));
+        assert!(!app.ui.svg_source_editor.dirty_for(first));
+        assert!(app.ui.svg_source_editor.dirty_for(second));
+        app.run("file.close", json!({})).unwrap();
+        answer(&mut app, &ctx, CloseAnswer::DontSave);
+        assert!(!app.ui.svg_source_editor.dirty_for(third));
+        assert_eq!(front_uid(&app), Some(second));
+        let saved = app.run("document.save", json!({"pdfCompatible":false})).unwrap();
+        assert!(crate::io::notes_of(&saved).iter().any(|note| note.contains("SVG Source draft")));
+        assert!(app.ui.svg_source_editor.dirty_for(second));
+        app.run("file.close", json!({})).unwrap();
+        answer(&mut app, &ctx, CloseAnswer::DontSave);
+        assert_eq!(docs(&app), 0);
+        assert!(!app.ui.svg_source_editor.dirty_for(second));
+    }
+
+    #[test]
+    fn svg_source_close_after_synchronous_and_deferred_saves_keeps_omitted_drafts() {
+        for named in [true, false] {
+            let mut app = app();
+            new_doc(&mut app, true);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            app.session.prefs.background_save = false;
+            if named {
+                app.run("file.saveAs", json!({"path":"named.vectorcraft"})).unwrap();
+                app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+            }
+            stage_draft_for_test(&mut app, |source| format!("{source}<unfinished"));
+            let uid = front_uid(&app).unwrap();
+            assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending":KIND}));
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            if !named {
+                save_as_out(&mut app, &ctx, &picker);
+            }
+            assert_eq!(docs(&app), 1, "the omitted draft must keep the tab open after Save");
+            assert!(!app.session.active().unwrap().is_dirty());
+            assert!(app.ui.svg_source_editor.dirty_for(uid));
+            assert!(app.closing.is_none());
+            assert!(app.ui.status.contains("SVG Source draft"), "{}", app.ui.status);
+            assert!(picker.written().iter().any(|path| path == if named { "named.vectorcraft" } else { "out.vectorcraft" }));
+        }
+    }
+
+    #[test]
+    fn svg_source_close_saves_a_valid_pending_draft() {
+        let mut app = app();
+        new_doc(&mut app, false);
+        app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        let (ctx, picker) = ready_with_picks(&mut app);
+        app.run("file.saveAs", json!({"path":"named.vectorcraft"})).unwrap();
+        stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+
+        assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending":KIND}));
+        answer(&mut app, &ctx, CloseAnswer::Save);
+        assert_eq!(docs(&app), 0);
+        assert_eq!(picker.written().iter().filter(|p| p.as_str() == "named.vectorcraft").count(), 2);
     }
 
     #[test]
@@ -399,6 +543,100 @@ mod tests {
         assert_eq!((docs(&app), app.views.len()), (1, 1));
     }
 
+    const CONTROL_DONT_SAVE: &str = r#"`ui.dialog.set {field: "choice", value: "dontSave"}` then confirm"#;
+    const CONTROL_APPLY_TO_ALL: &str = r#"`ui.dialog.set {field: "applyToAll", value: true}` before confirm"#;
+    const CONTROL_ONE_REQUEST: &str = r#"`ui.dialog.set {fields: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
+    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}`"#;
+    const MCP_APPLY_TO_ALL: &str = r#"adding `{field: "applyToAll", value: true}` to `set`"#;
+
+    /// Each documented Don't Save sequence closes the requested documents without writing a file,
+    /// including Apply to All for multiple modified documents. The documented requests are read
+    /// from the lines describing the `{"pending": "saveChanges"}` reply.
+    #[test]
+    fn the_documented_dont_save_answer_closes_without_saving() {
+        for (name, text, snippets) in [
+            (
+                "docs/control-protocol.md",
+                include_str!("../../../docs/control-protocol.md"),
+                &[CONTROL_DONT_SAVE, CONTROL_APPLY_TO_ALL, CONTROL_ONE_REQUEST][..],
+            ),
+            ("docs/mcp.md", include_str!("../../../docs/mcp.md"), &[MCP_DONT_SAVE, MCP_APPLY_TO_ALL][..]),
+        ] {
+            // Check the requests on every line describing the pending Save Changes reply.
+            let lines: Vec<_> = text.lines().filter(|line| line.contains(r#"{"pending": "saveChanges"}"#)).collect();
+            assert!(!lines.is_empty(), "{name}: missing a line describing the pending Save Changes reply");
+            for line in lines {
+                for snippet in snippets {
+                    assert!(line.contains(snippet), "{name}: missing {snippet}; the test's requests must be updated with the docs");
+                }
+                assert!(!line.contains("\"discard\""), "{name}: saveChanges must use choice instead of discard: {line}");
+            }
+        }
+
+        let control = |app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, params: Value| {
+            let (req, _) = craft::automation::ControlRequest::new(method, params);
+            let craft::automation::Reply::Done(r) = crate::control::handle(app, ctx, &req) else { panic!("{method} answers at once") };
+            r
+        };
+        for (name, apply_to_all, requests) in [
+            (
+                "control protocol Don't Save",
+                false,
+                vec![("ui.dialog.set", json!({ "field": "choice", "value": "dontSave" })), ("ui.dialog.confirm", json!({}))],
+            ),
+            (
+                "control protocol applyToAll",
+                true,
+                vec![
+                    ("ui.dialog.set", json!({ "field": "choice", "value": "dontSave" })),
+                    ("ui.dialog.set", json!({ "field": "applyToAll", "value": true })),
+                    ("ui.dialog.confirm", json!({})),
+                ],
+            ),
+            (
+                "control protocol one request",
+                false,
+                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))],
+            ),
+            (
+                "control protocol one request applyToAll",
+                true,
+                vec![(
+                    "ui.dialog.set",
+                    json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }], "action": "confirm" }),
+                )],
+            ),
+            (
+                "MCP Don't Save",
+                false,
+                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }] })), ("ui.dialog.confirm", json!({}))],
+            ),
+            (
+                "MCP applyToAll",
+                true,
+                vec![
+                    ("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }] })),
+                    ("ui.dialog.confirm", json!({})),
+                ],
+            ),
+        ] {
+            let mut app = app();
+            new_doc(&mut app, true);
+            new_doc(&mut app, apply_to_all);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            let (method, params) = if apply_to_all { ("file.closeAll", json!({})) } else { ("file.close", json!({ "index": 0 })) };
+            assert_eq!(app.run(method, params).unwrap(), json!({ "pending": KIND }), "{name}: closing asks first");
+            for (method, params) in requests {
+                let r = control(&mut app, &ctx, method, params.clone());
+                assert!(r.get("error").is_none_or(Value::is_null), "{name}: {method} {params} is refused: {r}");
+            }
+            pump(&mut app, &ctx);
+            assert_eq!(docs(&app), if apply_to_all { 0 } else { 1 }, "{name}: the requested documents close");
+            assert!(picker.written().is_empty(), "{name}: no file is written");
+            assert!(app.closing.is_none() && !question_open(&app), "{name}: no question remains open");
+        }
+    }
+
     #[test]
     fn closing_a_modified_background_tab_keeps_the_front_document_after_dont_save() {
         let mut app = app();
@@ -424,6 +662,50 @@ mod tests {
         assert_eq!(picker.written(), vec!["out.vectorcraft".to_string()]);
         let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
         assert_eq!((uids, front_uid(&app)), (vec![a, c], Some(a)));
+    }
+
+    /// Showing the question about a background tab switches to it, which ends Draw Inside. Once the
+    /// tab closes, after Don't Save or Save, the document in front before comes back with Draw
+    /// Inside drawing into the same object, and new art goes inside it. Draw Inside stays off when
+    /// the object was deleted meanwhile.
+    #[test]
+    fn closing_a_modified_background_tab_keeps_draw_inside_in_the_front_document() {
+        use vectorcraft_doc::{NodeId, NodeKind};
+        use vectorcraft_engine::DrawMode;
+        for (name, answer_with, delete) in
+            [("don't save", CloseAnswer::DontSave, false), ("save", CloseAnswer::Save, false), ("object deleted", CloseAnswer::DontSave, true)]
+        {
+            let mut app = app();
+            let [a, _, c] = front_and_modified_background_tab(&mut app);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            let target =
+                app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            app.session.execute("select.set", &json!({"ids": [target]})).unwrap();
+            app.session.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+            if delete {
+                // The object goes from the document while Draw Inside still names it.
+                app.session.execute("edit.clear", &json!({})).unwrap();
+                assert_eq!(app.session.draw_inside, Some(NodeId(target)));
+            }
+            close(&mut app, 1).unwrap();
+            assert_eq!((app.session.draw_mode, app.session.draw_inside), (DrawMode::Normal, None), "{name}: the question's tab draws normally");
+            answer(&mut app, &ctx, answer_with);
+            if answer_with == CloseAnswer::Save {
+                save_as_out(&mut app, &ctx, &picker);
+            }
+            let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+            assert_eq!((uids, front_uid(&app)), (vec![a, c], Some(a)), "{name}");
+            if delete {
+                assert_eq!((app.session.draw_mode, app.session.draw_inside), (DrawMode::Normal, None), "{name}");
+                continue;
+            }
+            assert_eq!((app.session.draw_mode, app.session.draw_inside), (DrawMode::Inside, Some(NodeId(target))), "{name}");
+            let e = app.session.execute("shape.ellipse", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            let d = &app.session.doc().unwrap().doc;
+            let parent = d.parent_of(NodeId(e)).unwrap();
+            assert_eq!(d.parent_of(NodeId(target)), Some(parent), "{name}: the new art and target share a parent");
+            assert!(matches!(d.node(parent).unwrap().kind, NodeKind::Group { clip: true, .. }), "{name}: the parent is a clip group");
+        }
     }
 
     #[test]
@@ -526,5 +808,79 @@ mod tests {
         app.run("file.save", json!({"path": "/docs/saved.vectorcraft"})).unwrap();
         assert_eq!(quit(&mut app), json!({"ok": true, "result": null}));
         assert_eq!(app.ui.status, "quit");
+    }
+
+    /// #11305: a Save that replied as written but left the document modified closed it, and closing
+    /// removed its recovery copy.
+    #[test]
+    fn a_save_that_leaves_the_document_modified_keeps_it_open_with_its_recovery_copy() {
+        use std::sync::Arc;
+        use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
+        let store = Arc::new(MemoryStore::default());
+        let services = crate::Services {
+            recovery_store: Some(store.clone()),
+            write: Some(Box::new(|_: &str, _: &[u8]| Ok(()))),
+            write_shared: Some(Arc::new(|_: &str, _: &[u8]| Ok(()))),
+            ..Default::default()
+        };
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        new_doc(&mut app, true);
+        app.run("file.recovery.save", json!({})).unwrap();
+        let copies = |store: &MemoryStore| store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count();
+        assert_eq!(copies(&store), 1);
+        let written = json!({ "path": "/docs/a.vectorcraft", "format": "vectorcraft" });
+        let e = close_if_saved(&mut app, 0, None, &written).unwrap_err();
+        assert_eq!(e, "Untitled-1: not saved, so not closed");
+        assert_eq!((docs(&app), copies(&store)), (1, 1));
+        // Once the file is written, the same reply closes it.
+        app.run("file.save", json!({ "path": "/docs/a.vectorcraft" })).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(close_if_saved(&mut app, 0, None, &written), Ok(true));
+        assert_eq!(docs(&app), 0);
+    }
+
+    /// Quit answered with Save: a save that fails keeps the document open with its recovery copy,
+    /// and the quit stops with the other modified document still open.
+    #[test]
+    fn quit_stops_when_the_save_answer_leaves_the_document_modified() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
+        for background in [false, true] {
+            let store = Arc::new(MemoryStore::default());
+            let failing = Arc::new(AtomicBool::new(false));
+            let fail = failing.clone();
+            let write = move |_: &str, _: &[u8]| if fail.load(Ordering::SeqCst) { Err("disk full".to_string()) } else { Ok(()) };
+            let services = crate::Services {
+                recovery_store: Some(store.clone()),
+                write: Some(Box::new(write.clone())),
+                write_shared: Some(Arc::new(write)),
+                ..Default::default()
+            };
+            let mut app = VectorcraftApp::new(Session::new(), services);
+            app.session.prefs.background_save = background;
+            for path in ["/docs/a.vectorcraft", "/docs/b.vectorcraft"] {
+                new_doc(&mut app, false);
+                app.run("file.save", json!({ "path": path })).unwrap();
+                crate::background::wait_all(&mut app);
+                app.run("shape.rectangle", json!({ "x": 0, "y": 0, "width": 10, "height": 10 })).unwrap();
+            }
+            app.run("file.recovery.save", json!({})).unwrap();
+            let copies = |store: &MemoryStore| store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count();
+            assert_eq!(copies(&store), 2);
+            let ctx = ready_for_test(&mut app);
+            failing.store(true, Ordering::SeqCst);
+            assert_eq!(app.run("app.quit", json!({})).unwrap(), json!({ "pending": KIND }));
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            assert_eq!((docs(&app), copies(&store)), (2, 2));
+            let dirty: Vec<bool> = app.session.documents().iter().map(|d| d.is_dirty()).collect();
+            assert_eq!(dirty, vec![true, true]);
+            assert!(app.closing.is_none() && !question_open(&app));
+            if background {
+                assert!(app.ui.status.ends_with(": not saved, so not closed"), "{}", app.ui.status);
+            } else {
+                assert_eq!(app.ui.status, "disk full");
+            }
+        }
     }
 }

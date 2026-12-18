@@ -19,10 +19,10 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::swatches::{LinkFn, map_node_solid_paints};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::{Rect, shapes};
 
 /// The colors the rectangles use, each with a swatch to link to.
 const COLORS: usize = 50;

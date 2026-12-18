@@ -248,6 +248,5 @@ fn properties_and_the_control_bar_remove_the_background_at_once() {
     assert!(closed(&app), "it runs at once");
     assert_eq!(steps(&app), n + 1, "one undo step");
     // The defaults (tolerance and softness 10): the white goes, the near-white ring fades.
-    let [corner, ring, block] = alphas(&app);
-    assert!(corner == 0 && ring > 0 && ring < 255 && block == 255, "{:?}", alphas(&app));
+    assert_eq!(alphas(&app), [0, 95, 255]);
 }

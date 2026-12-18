@@ -624,11 +624,14 @@ fn math_functions_follow_the_special_cases() {
 fn math_random_is_seeded_from_the_os_random_source() {
     // On wasm32-unknown-unknown `RandomState`'s keys come from memory addresses, which are the
     // same on every page load: the seed must come from the OS (the browser's crypto) instead.
-    let src = include_str!("interp.rs");
-    let Some(start) = src.find("fn random_seed()") else { panic!("interp.rs has no random_seed") };
-    let body = &src[start..];
-    let body = &body[..body.find("\n}").unwrap_or(body.len())];
-    assert!(body.contains("random_seed_from(getrandom::u64())"), "Math.random isn't seeded from the OS random source");
+    // The OS value is the generator's only state: realms given the same value draw the same
+    // numbers, and a different value draws different ones.
+    let draws = |os: u64| match Realm::with_os_random(Ok(os)).run("[Math.random(), Math.random(), Math.random()].join()") {
+        Ok(JsValue::String(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(draws(0x1234_5678_9abc_def0), draws(0x1234_5678_9abc_def0));
+    assert_ne!(draws(0x1234_5678_9abc_def0), draws(0x0fed_cba9_8765_4321));
     // The OS value is the seed, made odd so it's never zero; a failed read still gives a seed.
     assert_eq!(crate::interp::random_seed_from(Ok(0x40)), 0x41);
     assert_eq!(crate::interp::random_seed_from(Ok(0)), 1);

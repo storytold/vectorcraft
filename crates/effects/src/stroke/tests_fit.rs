@@ -49,6 +49,7 @@ fn fitted_dashes_take_a_subpath_with_no_segments() {
     let mut lone = BezPath::new();
     lone.move_to((0.0, 0.0));
     assert!(dash(&lone, &fitted(&[10.0, 5.0], 0.0)).is_some_and(|d| d.path.elements().is_empty()));
+    assert!(dash(&lone, &fitted(&[0.0, 10.0], 0.0)).is_some_and(|d| d.path.elements().is_empty()));
 }
 
 #[test]
@@ -155,6 +156,7 @@ fn fitted_dashes_on_curves_and_degenerate_paths_stay_finite() {
                 s.profile = profile.clone();
             });
             let o = line_outline(&mixed, &st, 4.0, 0.01);
+            assert!(!o.elements().is_empty(), "{pat:?}: the curve's dashes are drawn");
             assert!(o.elements().iter().filter_map(|e| e.end_point()).all(|p| p.x.is_finite() && p.y.is_finite()), "{pat:?}");
         }
     }

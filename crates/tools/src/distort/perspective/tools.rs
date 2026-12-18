@@ -3,6 +3,13 @@ use super::{
     PointerKind, Press, Rect, Tool, ToolContext, ToolKey, Vec2, cell_steps, drag_handle, handles, json, scale_for_drag,
 };
 
+use super::widget::WidgetHit;
+
+/// The Hide Grid button's command: hide the perspective grid.
+fn hide_grid() -> Action {
+    Action::Exec("perspective.grid.show".into(), json!({"visible": false}))
+}
+
 #[derive(Default)]
 pub struct PerspectiveGridTool {
     drag: Option<Press>,
@@ -23,9 +30,14 @@ impl Tool for PerspectiveGridTool {
                 if !g.visible {
                     pre.push(Action::Exec("perspective.grid.show".into(), json!({"visible": true})));
                 }
-                if let Some(pl) = g.widget_hit_cx(cx, p) {
-                    pre.push(Action::Exec("perspective.plane.set".into(), json!({"plane": pl.id()})));
-                    return pre;
+                match g.widget_hit_cx(cx, p) {
+                    Some(WidgetHit::Plane(pl)) => {
+                        pre.push(Action::Exec("perspective.plane.set".into(), json!({"plane": pl.id()})));
+                        return pre;
+                    }
+                    // A press on a hidden grid shows it rather than hiding it again.
+                    Some(WidgetHit::HideGrid) if g.visible => return vec![hide_grid()],
+                    _ => {}
                 }
                 if let Some(d) = PlaneDrag::hit(&g, cx.tol(6.0), p) {
                     self.plane = Some(d);
@@ -207,8 +219,10 @@ impl Tool for PerspectiveSelectionTool {
         match (ev.kind, std::mem::take(&mut self.drag)) {
             (PointerKind::Down, _) => {
                 self.measure = None;
-                if let Some(pl) = g.widget_hit_cx(cx, p) {
-                    return vec![Action::Exec("perspective.plane.set".into(), json!({"plane": pl.id()}))];
+                match g.widget_hit_cx(cx, p) {
+                    Some(WidgetHit::Plane(pl)) => return vec![Action::Exec("perspective.plane.set".into(), json!({"plane": pl.id()}))],
+                    Some(WidgetHit::HideGrid) if g.visible => return vec![hide_grid()],
+                    _ => {}
                 }
                 if let Some(d) = PlaneDrag::hit(&g, cx.tol(6.0), p) {
                     self.drag = SelDrag::Plane(d);
@@ -337,7 +351,7 @@ impl Tool for PerspectiveSelectionTool {
         if !self.claims_key(cx, key) {
             return vec![];
         }
-        vec![Action::Exec("perspective.nudge".into(), json!({"dx": dx, "dy": dy, "big": mods.shift, "copy": mods.alt}))]
+        vec![Action::Exec("perspective.nudge".into(), json!({"dx": dx, "dy": dy, "big": mods.shift, "fine": mods.cmd, "copy": mods.alt}))]
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         // The arrows nudge a selection in perspective.

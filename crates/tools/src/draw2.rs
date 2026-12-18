@@ -8,17 +8,18 @@ mod curvature;
 mod family;
 mod gesture;
 
+use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
+use craft_pathops as po;
+use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{Cap, Join};
 
 use crate::{Action, PenPose, Tool, ToolContext};
 
 pub use anchor::AnchorTool;
 pub use curvature::{
-    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_remove, curvature_smooth,
+    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow, curvature_remove,
+    curvature_smooth,
 };
 pub use family::FamilyTool;
 pub use gesture::{GestureTool, can_smooth};
@@ -38,6 +39,12 @@ pub const MIN_FIT_TOLERANCE: f64 = MIN_FIDELITY / 640.0;
 /// Fidelity the tools and their Tool Options take (100 px) at the lowest zoom (3.13 %), about 3195 pt.
 /// A change to either range changes this bound with it.
 pub const MAX_FIT_TOLERANCE: f64 = 100.0 / 0.0313;
+
+/// How near (points) the other end of the path it continues a closing `path.freehand` stroke fitted
+/// at `fidelity` ends on that end: four Fidelities, at least 6 pt and at most 400 pt.
+pub fn closing_reach(fidelity: f64) -> f64 {
+    (fidelity * 4.0).clamp(6.0, 400.0)
+}
 
 /// The lowest Fidelity (screen pixels) the Smooth tool takes.
 pub const SMOOTH_MIN_FIDELITY: f64 = 0.05;
@@ -89,6 +96,21 @@ pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
     (size + variation * (2.0 * pressure.clamp(0.0, 1.0) - 1.0)).max(MIN_BRUSH_SIZE)
 }
 
+/// The status message when a stroke that varies with pressure could not follow the pen because it
+/// read full pressure at every point, as with a mouse or a pen whose driver sends no pressure.
+pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings";
+
+/// Show [`NO_PEN_PRESSURE`] when a released stroke that varies with pressure read full pressure at
+/// every point (`Some(false)`). Clear it when any point
+/// read less (`Some(true)`). Return no action when the release kept no pressure samples (`None`).
+/// The input comes from [`GestureTool::released_light`].
+pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
+    match released_light? {
+        false => Some(Action::Status(NO_PEN_PRESSURE.into())),
+        true => Some(Action::ClearStatus(NO_PEN_PRESSURE.into())),
+    }
+}
+
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
 pub const MIN_BRUSH_SIZE: f64 = 0.1;
 
@@ -120,7 +142,7 @@ pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
 /// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
 pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
     let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - pen_lean(t).1 / 90.0);
-    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + vectorcraft_geom::normalize_deg(-f64::from(r)) / 360.0);
+    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-f64::from(r)) / 360.0);
     let bearing = bearing.map_or(0.5, |b| 0.5 + b / 360.0);
     let wheel = pose.and_then(|q| q.wheel).map_or(0.5, f64::from);
     [pressure, tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
@@ -377,7 +399,18 @@ pub(crate) fn walk_pickable<'a>(cx: &ToolContext<'a>, mut f: impl FnMut(&'a vect
 
 /// Editable path nodes, selected ones first, then the rest top-most first ([`walk_pickable`]).
 pub(crate) fn candidate_paths(cx: &ToolContext) -> Vec<NodeId> {
-    let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(|n| n.path_data().is_some())).collect();
+    candidates(cx, false)
+}
+
+/// [`candidate_paths`], with selected type on a path outside perspective among the selected ones:
+/// the objects whose anchors the Add, Delete and Anchor Point tools edit (#10862).
+pub(crate) fn anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    candidates(cx, true)
+}
+
+fn candidates(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
+    let picks = |n: &vectorcraft_doc::Node| n.path_data().is_some() || (path_type && crate::select::is_path_type(n));
+    let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(picks)).collect();
     let mut rest = vec![];
     walk_pickable(cx, |n| {
         if let NodeKind::Path { guide: false, .. } = &n.kind {
@@ -407,9 +440,28 @@ pub(crate) fn editable_paths<'a>(cx: &'a ToolContext) -> impl Iterator<Item = No
         .filter(move |&id| editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. })))
 }
 
+/// [`editable_paths`] with selected type on a path outside perspective: the objects the Pen's Auto
+/// Add/Delete adds anchors to and deletes them from (#10862).
+pub(crate) fn editable_anchor_owners<'a>(cx: &'a ToolContext) -> impl Iterator<Item = NodeId> + 'a {
+    let editable = cx.doc.editable();
+    cx.selection.objects.iter().copied().filter(move |&id| {
+        editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. }) || crate::select::is_path_type(n))
+    })
+}
+
 /// The paths whose anchors show with the Pen: the selected ones, and those inside selected groups
-/// and compound paths (not guides, nor locked or hidden ones). Pen + Alt converts their anchors.
+/// and compound paths (not guides, nor locked or hidden ones).
 pub(crate) fn shown_paths(cx: &ToolContext) -> Vec<NodeId> {
+    shown(cx, false)
+}
+
+/// [`shown_paths`] with selected type on a path outside perspective, as the Anchor Point tool the
+/// Pen lends takes it ([`anchor_owners`]): the objects whose anchors Pen + Alt converts (#10862).
+pub(crate) fn shown_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    shown(cx, true)
+}
+
+fn shown(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
     fn inside(n: &vectorcraft_doc::Node, v: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::Path { guide: false, .. } => v.push(n.id),
@@ -424,23 +476,29 @@ pub(crate) fn shown_paths(cx: &ToolContext) -> Vec<NodeId> {
     }
     let mut v = vec![];
     for n in cx.selection.objects.iter().filter_map(|id| cx.doc.node(*id)) {
-        inside(n, &mut v);
+        if path_type && crate::select::is_path_type(n) {
+            v.push(n.id);
+        } else {
+            inside(n, &mut v);
+        }
     }
     let editable = cx.doc.editable();
     v.retain(|id| editable(*id));
     v
 }
 
-/// Nearest anchor within `tol`: (path, subpath, anchor).
-pub(crate) fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
-    anchor_in(cx, candidate_paths(cx), p, tol)
+/// Nearest anchor within `tol` on the [`anchor_owners`], selected type on a path's path included:
+/// (path, subpath, anchor).
+pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
+    anchor_in(cx, anchor_owners(cx), p, tol)
 }
 
-/// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor).
+/// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor). Type on
+/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]).
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
         for (si, ai, a) in pd.anchors() {
             let d = a.p.distance(p);
             if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
@@ -459,11 +517,16 @@ pub(crate) fn hit_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeI
     segment_in(cx, candidate_paths(cx), p, tol)
 }
 
+/// [`hit_segment`] on the [`anchor_owners`], selected type on a path's path included.
+pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
+    segment_in(cx, anchor_owners(cx), p, tol)
+}
+
 /// Nearest point within `tol` on a segment of the first of `ids` that passes there: (path,
-/// subpath, segment, t).
+/// subpath, segment, t). Type on a path among `ids` offers its path's segments.
 pub(crate) fn segment_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
         if let Some((si, seg, t, _, d)) = pd.nearest(p)
             && d <= tol
         {
@@ -478,7 +541,7 @@ pub(crate) fn insert_anchor((id, si, seg, t): (NodeId, usize, usize, f64)) -> Ac
     Action::Exec("path.insertAnchor".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t}))
 }
 
-/// Delete the anchor [`hit_anchor`] or [`anchor_in`] found.
+/// Delete the anchor [`hit_owner_anchor`] or [`anchor_in`] found.
 pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
     Action::Exec("path.removeAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai}))
 }
@@ -486,7 +549,7 @@ pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::ParamCurve;
+    use craft_geom::ParamCurve;
 
     /// A segment is straight only when its handles lie on its line between its ends; a bend of 50 pt
     /// on a segment 100,000,000 pt long is a curve.

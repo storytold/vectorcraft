@@ -17,8 +17,22 @@ impl Renderer {
         let mut screen = bp.clone();
         screen.apply_affine(f.view);
         ctx.set_stroke(kurbo::Stroke::new(self.hairline));
-        ctx.set_paint(f.ink.fixed(rgba));
+        ctx.set_paint(f.editor_paint(rgba));
         ctx.stroke_path(&screen);
+    }
+
+    /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
+    /// glyph of live type ([`Self::outline_type`]).
+    pub(crate) fn outline_shape(&mut self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rule: FillRule) {
+        if self.outline_type {
+            let mut screen = bp.clone();
+            screen.apply_affine(f.view);
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.set_paint(f.editor_paint([0, 0, 0, 255]));
+            ctx.set_fill_rule(fill_rule(rule));
+            ctx.fill_path(&screen);
+        }
+        self.hairline(ctx, f, bp, [0, 0, 0, 255]);
     }
 
     pub(super) fn draw_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
@@ -29,7 +43,7 @@ impl Renderer {
             return self.draw_shape_fx(ctx, f, n, bp, rule);
         }
         if f.opts.outline {
-            self.hairline(ctx, f, bp, [0, 0, 0, 255]);
+            self.outline_shape(ctx, f, bp, rule);
             return;
         }
         // Bounds only matter to gradients and patterns (their geometry is relative to the object).
@@ -42,7 +56,7 @@ impl Renderer {
         for item in &n.appearance.items {
             match item {
                 AppearanceItem::Fill(fl) => {
-                    if !fl.visible || fl.paint.is_none() {
+                    if !fl.visible || fl.opacity <= 0.0 || fl.paint.is_none() {
                         continue;
                     }
                     let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
@@ -51,7 +65,11 @@ impl Renderer {
                         ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
                     }
                     ctx.set_transform(f.view);
-                    if paint::set_fill_paint(ctx, &fl.paint, bounds, f) {
+                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                        && g.contour().is_some()
+                    {
+                        self.draw_contour(ctx, f, g, bp, rule, true);
+                    } else if paint::set_fill_paint(ctx, &fl.paint, bounds, f, &mut self.stats.contour_fallbacks) {
                         self.fold_alpha(ctx, f.ink, &fl.paint);
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(bp);
@@ -118,6 +136,9 @@ impl Renderer {
             std::borrow::Cow::Owned(solid) => (solid, None),
             std::borrow::Cow::Borrowed(st) => (*st, chars),
         };
+        if self.draw_contour_stroke(ctx, f, (xf, bp, rule), st, (chars, bounds)) {
+            return;
+        }
         let pieces = effects::stroke::stroke_pieces(bp, st);
         // The line and its heads overlap: they take the opacity once, in one layer, instead of
         // each folding it into its paint.
@@ -133,8 +154,7 @@ impl Renderer {
         // Keep hairlines visible when zoomed far out (at least ~1 device pixel). A width profile
         // multiplies the weight, so it is the profile's widest point that is kept visible: raising
         // the weight further would swell the whole stroke while the view zooms out (#995).
-        let widest = st.profile.as_ref().map_or(1.0, |p| p.widest().max(1e-3));
-        let width = effects::stroke::aligned_width(st, closed).max(f.px * 0.5 / xf.determinant().abs().sqrt().max(1e-9) / widest);
+        let width = effects::stroke::aligned_width(st, closed).max(min_display_width(st, f.px, xf));
         let inside = st.align == StrokeAlign::Inside && closed;
         if inside {
             ctx.set_fill_rule(fill_rule(rule));
@@ -161,7 +181,7 @@ impl Renderer {
                     .map(|o| o.bounding_box())
                     .fold(paint_bounds, |r, b| r.union(b))
             };
-            if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f) {
+            if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, &mut self.stats.contour_fallbacks) {
                 self.fold_alpha(ctx, f.ink, &st.paint);
                 ctx.set_fill_rule(peniko::Fill::NonZero);
                 ctx.fill_path(&line);
@@ -187,6 +207,47 @@ impl Renderer {
         if !pieces.heads.is_empty() {
             self.alpha = folded;
         }
+    }
+
+    /// Draw a contour stroke, using its first stop when the contour outline fails.
+    fn draw_contour_stroke(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        (xf, bp, rule): (Affine, &BezPath, FillRule),
+        st: &StrokeLayer,
+        (chars, bounds): (Option<(&Arc<TextGeom>, usize)>, Rect),
+    ) -> bool {
+        let vectorcraft_color::Paint::Gradient(g) = &st.paint else { return false };
+        if g.contour().is_none() {
+            return false;
+        }
+        let opacity = st.opacity * self.alpha;
+        if opacity <= 0.0 || g.has_only_transparent_stops() {
+            return true;
+        }
+        let Ok(region) = effects::stroke::contour_region(&craft_geom::PathData::from_bezpath(bp), rule, st, min_display_width(st, f.px, xf)) else {
+            if let Some(stop) = g.gradient.stops.first() {
+                let mut fallback = st.clone();
+                fallback.paint = vectorcraft_color::Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
+                fallback.opacity *= stop.opacity;
+                self.stats.contour_fallbacks += 1;
+                self.draw_stroke(ctx, f, xf, bp, rule, &fallback, chars, bounds);
+            }
+            return true;
+        };
+        let region = region.to_bezpath();
+        let layered = opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal;
+        if layered {
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.push_layer(None, Some(blend_mode(st.blend)), Some(opacity), None, None);
+        }
+        ctx.set_transform(f.view * xf);
+        self.draw_contour(ctx, f, g, &region, FillRule::NonZero, false);
+        if layered {
+            ctx.pop_layer();
+        }
+        true
     }
 
     /// Paint the line and arrowheads (`pieces`) of stroke `st` of `bp` (filled with `rule`) with
@@ -278,10 +339,10 @@ impl Renderer {
                     continue;
                 }
                 if by == kurbo::Vec2::ZERO {
-                    if paint::set_paint(ctx, paint, b, f) {
+                    if paint::set_paint(ctx, paint, b, f, &mut self.stats.contour_fallbacks) {
                         ctx.fill_path(shape);
                     }
-                } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f) {
+                } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, &mut self.stats.contour_fallbacks) {
                     let mut shape = shape.clone();
                     shape.apply_affine(Affine::translate(by));
                     ctx.fill_path(&shape);
@@ -320,12 +381,12 @@ impl Renderer {
         if let Some((g, run)) = chars {
             let key = (self.stroke_owner(Arc::as_ptr(g) as usize), run, width.to_bits(), slot);
             if let Some((kept, outline)) = self.char_strokes.get(&key, self.stamp)
-                && Arc::ptr_eq(kept, g)
+                && std::ptr::eq(kept.as_ptr(), Arc::as_ptr(g))
             {
                 return Some(outline.clone());
             }
             let outline = expand();
-            self.char_strokes.insert(key, (g.clone(), outline.clone()), lru::path_bytes(&outline), self.stamp);
+            self.char_strokes.insert(key, (Arc::downgrade(g), outline.clone()), lru::path_bytes(&outline), self.stamp);
             return Some(outline);
         }
         let node = self.cur.clone().filter(|n| owns_stroke(n, st))?;
@@ -615,7 +676,7 @@ pub(crate) fn anchors_moved(was: &Node, now: &Node) -> bool {
 
 /// Whether `was` and `now` have the same subpaths, anchor counts and closed subpaths, and `f` holds
 /// for each pair of their anchors and handles. Stops at the first pair for which `f` does not hold.
-fn anchor_pairs(was: &vectorcraft_geom::PathData, now: &vectorcraft_geom::PathData, mut f: impl FnMut(kurbo::Point, kurbo::Point) -> bool) -> bool {
+fn anchor_pairs(was: &craft_geom::PathData, now: &craft_geom::PathData, mut f: impl FnMut(kurbo::Point, kurbo::Point) -> bool) -> bool {
     was.subpaths.len() == now.subpaths.len()
         && was.subpaths.iter().zip(&now.subpaths).all(|(a, b)| {
             a.closed == b.closed
@@ -631,10 +692,16 @@ fn crops() -> bool {
     true
 }
 
+/// Keep the widest part of a stroke visible at small scales, including width profiles.
+pub(crate) fn min_display_width(st: &StrokeLayer, px: f64, xf: Affine) -> f64 {
+    let widest = st.profile.as_ref().map_or(1.0, |p| p.widest().max(1e-3));
+    px * 0.5 / xf.determinant().abs().sqrt().max(1e-9) / widest
+}
+
 /// The outline of the line `line` of stroke `st` at `width` and tolerance `tol`, for a stroke that
 /// [`Renderer::cached_stroke`] does not keep; with `fine`, its long curves drawn as lines
 /// ([`crate::stroke::wide`]).
-fn uncached_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64, fine: bool) -> BezPath {
+pub(crate) fn uncached_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64, fine: bool) -> BezPath {
     let outline = crate::stroke::outline(line, st, width, tol);
     if fine { crate::stroke::wide(outline, width, tol) } else { outline }
 }

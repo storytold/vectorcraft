@@ -1,10 +1,10 @@
-//! Stroke geometry in PDF export: arrowheads and the trimmed line are written as the shared
-//! `vectorcraft_effects::stroke` outlines, and they take the stroke opacity once.
+//! Stroke geometry in PDF export: arrowheads and the trimmed line are written as the one clean
+//! outline that `vectorcraft_effects::stroke::for_writer` makes, which takes the stroke opacity once.
 
+use craft_geom::{Point, Rect, Shape, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_effects::stroke::{OUTLINE_TOL, line_outline, stroke_pieces};
-use vectorcraft_geom::{Point, Rect, Shape, shapes};
 
 use crate::*;
 
@@ -60,35 +60,28 @@ fn arrowheads_and_the_trimmed_line_match_the_shared_geometry() {
             let head = pieces.heads[0].outline.bounding_box();
             let line = line_outline(&pieces.line, st, st.width, OUTLINE_TOL).bounding_box();
             assert!(strokes.is_empty(), "{kind:?} {align:?}: the line is written as its outline");
-            assert_eq!(fills.len(), 2, "{kind:?} {align:?}: the line, then the head");
-            assert!(close(fills[0], line), "{kind:?} {align:?}: {:?} vs {line:?}", fills[0]);
-            assert!(close(fills[1], head), "{kind:?} {align:?}: {:?} vs {head:?}", fills[1]);
-            if align == ArrowAlign::Tip {
-                assert!((fills[0].x1 - (80.0 - pieces.heads[0].inset)).abs() < 0.01, "{kind:?}: the stroke stops under the head");
-            }
+            let painted = fills.into_iter().reduce(|a, b| a.union(b)).unwrap();
+            assert!(close(painted, line.union(head)), "{kind:?} {align:?}: {painted:?} vs {line:?} and {head:?}");
         }
     }
 }
 
 #[test]
-fn line_and_head_share_one_opacity_group() {
+fn line_and_head_are_one_path_with_the_stroke_opacity() {
     let (d, _) = line_doc(arrow_stroke(Arrowhead::Triangle, ArrowAlign::Tip, 0.5));
     let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
-    let mut group_opacity = None;
-    let mut leaf_opacities = vec![];
+    let mut group_opacity = 1.0;
+    let mut paths = vec![];
     back.walk(|m| match &m.kind {
-        NodeKind::Group { .. } if m.opacity < 1.0 => group_opacity = Some(m.opacity),
+        NodeKind::Group { .. } => group_opacity *= m.opacity,
         NodeKind::Path { .. } => {
-            leaf_opacities.push(m.opacity);
             for i in &m.appearance.items {
-                leaf_opacities.push(match i {
-                    AppearanceItem::Fill(f) => f.opacity,
-                    AppearanceItem::Stroke(s) => s.opacity,
-                });
+                let AppearanceItem::Fill(f) = i else { panic!("the stroke is written as its outline: {i:?}") };
+                paths.push(m.opacity * f.opacity);
             }
         }
         _ => {}
     });
-    assert!(group_opacity.is_some_and(|o| (o - 0.5).abs() < 0.01), "{group_opacity:?}");
-    assert!(leaf_opacities.iter().all(|o| (o - 1.0).abs() < 1e-3), "{leaf_opacities:?}");
+    let [path] = paths[..] else { panic!("the line and its head are one path: {paths:?}") };
+    assert!((group_opacity * path - 0.5).abs() < 0.01, "group {group_opacity}, path {path}");
 }

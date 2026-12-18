@@ -89,11 +89,15 @@ pub(crate) fn xmp(pdf: &[u8], xref: &Xref, root: (usize, usize), patch: &mut Pat
     let xml = data.checked_add(length).and_then(|e| obj.get(data..e)).ok_or_else(bad)?;
     let mut edits: Vec<(usize, usize, Vec<u8>)> = vec![];
     if let Some((version, _)) = pdfx_ids(standard).filter(|_| standard == Standard::PdfX4) {
-        // Into the writer's description, whose namespaces declare the `pdf` and `xmpMM` prefixes.
+        // The writer wraps its properties in one outer description. Declare `pdfxid` there with
+        // the other namespaces, so validators can find the version property without attributes.
+        let description = b"<rdf:Description";
+        let open = find(xml, description, 0).ok_or_else(bad)? + description.len();
         let close = crate::lab_spot::rfind(xml, b"</rdf:Description>").ok_or_else(bad)?;
+        edits.push((open, open, br#" xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/""#.to_vec()));
         let trapped = if trapped { "True" } else { "False" };
         let props = format!(
-            "<pdfxid:GTS_PDFXVersion xmlns:pdfxid=\"http://www.npes.org/pdfx/ns/id/\">{version}</pdfxid:GTS_PDFXVersion><pdf:Trapped>{trapped}</pdf:Trapped><xmpMM:VersionID>1</xmpMM:VersionID>"
+            "<pdfxid:GTS_PDFXVersion>{version}</pdfxid:GTS_PDFXVersion><pdf:Trapped>{trapped}</pdf:Trapped><xmpMM:VersionID>1</xmpMM:VersionID>"
         );
         edits.push((close, close, props.into_bytes()));
         // When the packet has no `<xmp:MetadataDate>` element, this adds one after the writer's
@@ -141,11 +145,13 @@ pub(crate) fn finish(mut pdf: Vec<u8>, standard: Standard, pdf13: bool) -> Resul
 /// Refuse a file (`objects`, without its stream data) with transparency: `kind` files have none.
 fn flat(objects: &[u8], kind: &str) -> Result<(), PdfError> {
     match transparency(objects) {
-        Some(what) => Err(PdfError::Unsupported(format!(
-            "{kind} files have no transparency, and the file would have {what}: flatten it first (object.flattenTransparency)"
-        ))),
+        Some(what) => Err(transparency_error(kind, what)),
         None => Ok(()),
     }
+}
+
+pub(crate) fn transparency_error(kind: &str, what: &str) -> PdfError {
+    PdfError::Unsupported(format!("{kind} files have no transparency, and the file would have {what}: flatten it first (object.flattenTransparency)"))
 }
 
 /// Refuse a written file that breaks `standard`: transparency in PDF/X-1a and PDF/X-3 (soft

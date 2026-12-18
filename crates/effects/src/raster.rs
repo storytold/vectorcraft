@@ -5,9 +5,9 @@ use std::borrow::Cow;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
-use vectorcraft_doc::{AppearanceItem, Effect, Node, RasterColorModel, RasterEffectsSettings};
+use vectorcraft_doc::{AppearanceItem, Effect, Node, RasterColorModel};
 
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::merged_params;
 use crate::pixel::{self, PixelFx, PixelSpace};
@@ -194,7 +194,7 @@ impl Rasterize {
                 *p = p.map(|c| c.saturating_add(under));
             }
         }
-        RasterEffectsSettings { color_model: self.color_model, ..Default::default() }.finish_pixels(pixels);
+        self.color_model.convert_pixels(pixels, self.white);
     }
 
     /// Draw `image` into `data`, `w` × `h` premultiplied RGBA8 pixels lying in the document as
@@ -204,29 +204,60 @@ impl Rasterize {
     /// points across it. Does nothing when the sizes don't match.
     #[allow(clippy::too_many_arguments)]
     pub fn compose(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, image: &[u8], cols: usize, rows: usize, rect: Rect) {
+        self.compose_part(data, w, h, 0, space, image, (cols, rows), (0, 0), (rect, cols, rows));
+    }
+
+    /// Draw into `data` rows `first_row`.. of the raster `space` describes, `w` × `h` premultiplied
+    /// RGBA8 pixels, from one part of an image: `image` is `cols` × `rows` premultiplied RGBA8
+    /// pixels at column `col0` and row `row0` of a `whole_cols` × `whole_rows` image covering
+    /// `whole` in the document. Each point finds its image pixel in whole-image coordinates and
+    /// a turned view takes as many points across a raster pixel as the whole image needs, so the
+    /// rows match those of [`Self::compose`] of the whole image wherever they read only this part.
+    /// Points outside the part are transparent. Does nothing when the sizes don't match, the part
+    /// lies outside the image or the rows run past `usize::MAX`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_part(
+        &self,
+        data: &mut [u8],
+        w: usize,
+        h: usize,
+        first_row: usize,
+        space: &PixelSpace,
+        image: &[u8],
+        (cols, rows): (usize, usize),
+        (col0, row0): (usize, usize),
+        (whole, whole_cols, whole_rows): (Rect, usize, usize),
+    ) {
         let (px, rest) = data.as_chunks_mut::<4>();
         let (src, src_rest) = image.as_chunks::<4>();
         let fits = |n: usize, w: usize, h: usize, rest: usize| w > 0 && h > 0 && rest == 0 && w.checked_mul(h) == Some(n);
-        if !(fits(px.len(), w, h, rest.len()) && fits(src.len(), cols, rows, src_rest.len()) && rect.width() > 0.0 && rect.height() > 0.0) {
+        let inside = col0.checked_add(cols).is_some_and(|c| c <= whole_cols)
+            && row0.checked_add(rows).is_some_and(|r| r <= whole_rows)
+            && first_row.checked_add(h).is_some();
+        if !(fits(px.len(), w, h, rest.len()) && fits(src.len(), cols, rows, src_rest.len()) && inside && whole.width() > 0.0 && whole.height() > 0.0)
+        {
             return;
         }
-        let (sx, sy) = (cols as f64 / rect.width(), rows as f64 / rect.height());
-        // Document → image pixels.
-        let to_image = |p: Point| ((p.x - rect.x0) * sx, (p.y - rect.y0) * sy);
+        let (sx, sy) = (whole_cols as f64 / whole.width(), whole_rows as f64 / whole.height());
+        // Document → whole-image pixels.
+        let to_image = |p: Point| ((p.x - whole.x0) * sx, (p.y - whole.y0) * sy);
+        let (c0, r0) = (col0 as f64, row0 as f64);
+        let (c1, r1) = (c0 + cols as f64, r0 + rows as f64);
         let at = |i: f64, j: f64| {
-            (i >= 0.0 && j >= 0.0 && i < cols as f64 && j < rows as f64).then(|| src.get(j as usize * cols + i as usize).copied()).flatten()
+            (i >= c0 && j >= r0 && i < c1 && j < r1).then(|| src.get((j - r0) as usize * cols + (i - c0) as usize).copied()).flatten()
         };
         let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
-        // Points across a raster pixel in a turned view: about one an image pixel.
-        let n = (space.px * sx.max(sy)).ceil().clamp(1.0, 8.0) as usize;
+        // Points across a raster pixel in a turned view: about one an image pixel. A rect that
+        // carries rounding from the image's grid takes the count of the exact rect.
+        let n = (space.px * sx.max(sy) * (1.0 - 1e-9)).ceil().clamp(1.0, 8.0) as usize;
         for (k, p) in px.iter_mut().enumerate() {
-            let (x, y) = ((k % w) as f64, (k / w) as f64);
+            let (x, y) = ((k % w) as f64, (first_row + k / w) as f64);
             let mut acc = [0.0f64; 4];
             let weight = if straight {
                 let (a, b) = (to_image(space.to_doc * Point::new(x, y)), to_image(space.to_doc * Point::new(x + 1.0, y + 1.0)));
                 let (u0, u1, v0, v1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
-                let (i0, i1) = (u0.floor().max(0.0), u1.ceil().min(cols as f64));
-                let (j0, j1) = (v0.floor().max(0.0), v1.ceil().min(rows as f64));
+                let (i0, i1) = (u0.floor().max(c0), u1.ceil().min(c1));
+                let (j0, j1) = (v0.floor().max(r0), v1.ceil().min(r1));
                 let mut j = j0;
                 while j < j1 {
                     let mut i = i0;
@@ -261,14 +292,18 @@ impl Rasterize {
     /// Turn `data`, `w` × `h` premultiplied RGBA8 pixels of the object lying in the document as
     /// `space` says, into its image over `bounds` (what the object covers after the effects before
     /// this one), when the image is too large to draw on its own grid. Each pixel of the image more
-    /// than a raster pixel wide takes the mean of the raster pixels whose centers lie in it
-    /// (anti-aliased) or the raster pixel at its center (not anti-aliased). Smaller pixels are left
-    /// as drawn. Then the background and the color model apply as Object › Rasterize applies them.
-    /// What lies outside the image becomes transparent, and in a view that isn't turned the raster
-    /// pixels along its edges keep the share of them it covers. Does nothing when the sizes don't
-    /// match. The renderer draws the content with hard edges when it goes into Rasterize with
-    /// anti-aliasing off and image pixels at least a raster pixel wide.
-    pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, bounds: Rect) {
+    /// than a raster pixel wide takes either the mean of its raster samples with anti-aliasing
+    /// or the raster pixel at its center with hard edges. For an axis-aligned transparent Bitmap
+    /// made from smooth-edged art, the mean includes partial samples at the image boundary and
+    /// weights their contribution to the sample area by the overlap. Smaller pixels are left as
+    /// drawn. Then the background and the color model apply as Object › Rasterize applies them
+    /// (dark Bitmap art on nothing keeps its alpha in the raster pixels that are wider than the
+    /// image's). What lies outside the image becomes transparent, and in a view that isn't turned
+    /// the raster pixels along its edges keep the share of them it covers. Does nothing when the
+    /// sizes don't match. The renderer draws the content with hard edges when it goes into
+    /// Rasterize with anti-aliasing off and image pixels at least a raster pixel wide.
+    /// `source_anti_alias` says whether the source was drawn with smooth edges.
+    pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, bounds: Rect, source_anti_alias: bool) {
         let cell = self.cell(space.line);
         let (px, rest) = data.as_chunks_mut::<4>();
         if w == 0 || h == 0 || !rest.is_empty() || w.checked_mul(h) != Some(px.len()) || !(cell.is_finite() && cell > 0.0 && space.px > 0.0) {
@@ -289,7 +324,18 @@ impl Rasterize {
         let (r0, r1) = (((seen.y0 - area.y0) / cell).floor().clamp(0.0, rows), ((seen.y1 - area.y0) / cell).ceil().clamp(0.0, rows));
         let span = (c1 - c0) as usize;
         let slot = |(c, r): (f64, f64)| ((r - r0) as usize).saturating_mul(span).saturating_add((c - c0) as usize);
-        // Anti-aliased: the sums of each pixel's raster pixels (premultiplied) and their count,
+        let to_raster = space.to_doc.inverse();
+        // In a view that isn't turned, the raster pixels along the image's edges take the share of
+        // them it covers; otherwise those whose center lies in it are in it.
+        let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
+        let image = to_raster.transform_rect_bbox(area);
+        let cover =
+            |x: f64, y: f64| (image.x1.min(x + 1.0) - image.x0.max(x)).clamp(0.0, 1.0) * (image.y1.min(y + 1.0) - image.y0.max(y)).clamp(0.0, 1.0);
+        // Anti-aliased transparent Bitmap sums use image coverage as their sample weight.
+        let undo_edges = source_anti_alias && self.anti_alias && straight && !self.white && self.color_model == RasterColorModel::Bitmap;
+        // A whole sample weighs 255, so weights saturate no sooner than color sums.
+        let weight_scale: u32 = if undo_edges { 255 } else { 1 };
+        // Anti-aliased: the sums of each pixel's raster pixels (premultiplied) and their weight,
         // which saturate past 16 million raster pixels to an image pixel. They are kept for the
         // whole grid when it has no more pixels than the raster, else for the pixels the raster
         // reaches (a turned view of a narrow raster).
@@ -302,27 +348,31 @@ impl Rasterize {
                 dense = vec![[0; 5]; grid];
             }
             for (i, p) in px.iter().enumerate() {
-                let Some(k) = pixel_at(i % w, i / w).map(slot) else { continue };
+                let (at, weight) = if undo_edges {
+                    let share = cover((i % w) as f64, (i / w) as f64);
+                    if share <= 0.0 {
+                        continue;
+                    }
+                    // Include partial image edges even when their raster centers lie outside.
+                    let q = space.to_doc * Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
+                    let at = (((q.x - area.x0) / cell).floor().clamp(0.0, cols - 1.0), ((q.y - area.y0) / cell).floor().clamp(0.0, rows - 1.0));
+                    (Some(at), (share * f64::from(weight_scale)).round() as u32)
+                } else {
+                    (pixel_at(i % w, i / w), 1)
+                };
+                let Some(k) = at.map(slot) else { continue };
                 let s = if whole { dense.get_mut(k) } else { Some(sparse.entry(k).or_default()) };
                 if let Some(s) = s {
-                    for (acc, v) in s.iter_mut().zip(p) {
-                        *acc = acc.saturating_add(u32::from(*v));
+                    for (acc, v) in s.iter_mut().zip(*p) {
+                        *acc = acc.saturating_add(u32::from(v));
                     }
-                    s[4] = s[4].saturating_add(1);
+                    s[4] = s[4].saturating_add(weight);
                 }
             }
         }
         let sum = |k: usize| if whole { dense.get(k) } else { sparse.get(&k) };
         // Not anti-aliased: the raster as drawn, to read each pixel's center from.
         let drawn = (!self.anti_alias && wide > 1.0).then(|| px.to_vec());
-        let to_raster = space.to_doc.inverse();
-        let model = RasterEffectsSettings { color_model: self.color_model, ..Default::default() };
-        // In a view that isn't turned, the raster pixels along the image's edges take the share of
-        // them it covers; otherwise those whose center lies in it are in it.
-        let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
-        let image = to_raster.transform_rect_bbox(area);
-        let cover =
-            |x: f64, y: f64| (image.x1.min(x + 1.0) - image.x0.max(x)).clamp(0.0, 1.0) * (image.y1.min(y + 1.0) - image.y0.max(y)).clamp(0.0, 1.0);
         for (i, p) in px.iter_mut().enumerate() {
             let (x, y) = (i % w, i / w);
             let (at, share) = if straight {
@@ -340,7 +390,7 @@ impl Rasterize {
             // An image pixel's color, over the share of the raster pixel the image covers. (A raster
             // pixel left as drawn holds art the image covers whole.)
             let made = if let Some(s) = sum(slot(at)).filter(|s| s[4] > 0) {
-                Some([0, 1, 2, 3].map(|k| ((u64::from(s[k]) + u64::from(s[4] / 2)) / u64::from(s[4])).min(255) as u8))
+                Some([0, 1, 2, 3].map(|k| ((u64::from(s[k]) * u64::from(weight_scale) + u64::from(s[4] / 2)) / u64::from(s[4])).min(255) as u8))
             } else {
                 drawn.as_ref().map(|drawn| {
                     let center = to_raster * Point::new(area.x0 + (at.0 + 0.5) * cell, area.y0 + (at.1 + 0.5) * cell);
@@ -349,24 +399,40 @@ impl Rasterize {
                     if inside { drawn.get(y as usize * w + x as usize).copied().unwrap_or_default() } else { [0; 4] }
                 })
             };
+            let shared = |v: [u8; 4]| if share < 1.0 { v.map(|c| (f64::from(c) * share).round() as u8) } else { v };
+            if !self.white {
+                *p = match made {
+                    Some(v) => shared(self.color_model.convert_pixel(v, false, false)),
+                    // Only anti-aliased art includes image-edge coverage before the Bitmap cutoff.
+                    None if wide == 1.0 && share < 1.0 && self.color_model == RasterColorModel::Bitmap => {
+                        let v = if source_anti_alias { p.map(|c| (f64::from(c) / share).round().min(255.0) as u8) } else { *p };
+                        shared(self.color_model.convert_pixel(v, false, false))
+                    }
+                    // A raster pixel wider than the image's shows the share of it that is black.
+                    None => self.color_model.convert_pixel(*p, false, wide < 1.0),
+                };
+                continue;
+            }
             if let Some(v) = made {
-                *p = if share < 1.0 { v.map(|c| (f64::from(c) * share).round() as u8) } else { v };
+                *p = shared(v);
             }
             // White goes under the art first, over the image's share of the pixel, then the color
             // model applies, as in Object › Rasterize.
-            if self.white {
-                let under = ((255.0 * share).round() as u8).saturating_sub(p[3]);
-                *p = p.map(|c| c.saturating_add(under));
-            }
-            model.finish_pixels(p);
+            let under = ((255.0 * share).round() as u8).saturating_sub(p[3]);
+            *p = self.color_model.convert_pixel(p.map(|c| c.saturating_add(under)), true, false);
         }
     }
 }
 
 /// Parse a blend mode name (`"multiply"`, `"Screen"`, `"color-burn"`…).
 pub fn blend_mode(s: &str) -> BlendMode {
+    named_blend_mode(s).unwrap_or(BlendMode::Normal)
+}
+
+/// The blend mode `s` names as [`blend_mode`] reads it; `None` when it names none.
+pub(crate) fn named_blend_mode(s: &str) -> Option<BlendMode> {
     let key: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
-    BlendMode::ALL.iter().copied().find(|m| format!("{m:?}").to_ascii_lowercase() == key).unwrap_or(BlendMode::Normal)
+    BlendMode::ALL.iter().copied().find(|m| format!("{m:?}").to_ascii_lowercase() == key)
 }
 
 /// An effect's `color` parameter (`"#rrggbb"`, `[r, g, b]` 0..1 or a colour object).
@@ -663,7 +729,7 @@ pub fn staged_effects(effects: &[Effect], at: &[usize]) -> Vec<Effect> {
 /// the geometry pass makes, copy `k` through its map `k` times. The maps come in the order the
 /// images paint, the lowest first: the last copy lowest and the original on top, as copied objects
 /// stack. `None` when `staged` is empty or a map is not a number.
-pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &vectorcraft_geom::PathData) -> Option<Vec<Affine>> {
+pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathData) -> Option<Vec<Affine>> {
     let mut cur = staged.clone();
     let mut b = staged.bounds()?;
     // The original's map first, then each copy's.

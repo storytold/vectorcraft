@@ -1,5 +1,6 @@
+use super::effects::preview::BoundsWorkLimit;
 use super::shape::scale_across;
-use super::{Affine, Document, Node, NodeId, NodeKind, OrientedBox, Point, Rect};
+use super::{Affine, Appearance, Document, Node, NodeId, NodeKind, OrientedBox, Point, Rect};
 
 /// One axis of an object that [`set_bounds`] sizes, square to its frame: the geometric box runs
 /// from `lo` to `hi`, and the visual box reaches past each end (before, after) by a margin that
@@ -38,36 +39,53 @@ impl Spans {
     /// that [`open`] opens object by object in its art. Past [`MAX_SPANS`] parts, each object of
     /// `ids` is measured as one. The margins of the visual box without the strokes in symbols' art
     /// ([`scaling_box`]) scale with the strokes, and the rest stay. With `strokes` false, every
-    /// margin stays.
-    pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Self {
-        let (symbols, without, art) = (d.symbol_boxes(), d.symbol_boxes().without_art_strokes(), d.symbol_boxes().quick());
+    /// margin stays. A member is measured with the clip frames that the groups around it paint.
+    /// The fit cannot use these spans if transformed symbol geometry ran out of work.
+    pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Result<Self, BoundsWorkLimit> {
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        let without = d.symbol_boxes().with_exact_geometry().without_art_strokes();
         let to_local = frame.to_doc().inverse();
-        let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| match (frame.angle == 0.0, visual) {
-            (true, false) => n.geometric_bounds_with(s),
-            (true, true) => n.visual_bounds_with(s),
-            (false, _) => n.bounds_in(s, to_local, visual),
+        // The box the strokes of the plain groups around `n` paint along it, square to `frame`
+        // (`Node::painted_by_container`), along the members the Transform box measures.
+        let painted = |n: &Node, groups: &[&Appearance], s: &vectorcraft_doc::SymbolBoxes| {
+            if groups.is_empty() {
+                return None;
+            }
+            let member_paint = groups.iter().any(|a| a.paints_members());
+            groups.iter().fold(None, |acc, a| {
+                let b = n.container_paint_on_selection_in_frame(a, s, to_local, frame.angle == 0.0, member_paint);
+                craft_geom::union_opt(acc, b)
+            })
         };
         let roots: Vec<&Node> = ids.iter().filter_map(|id| d.node(*id)).collect();
         let mut parts = vec![];
-        if !roots.iter().all(|n| open(n, 0.0, d, &symbols, to_local, &mut parts)) {
-            parts = roots.iter().map(|n| Part::Object(n, 0.0)).collect();
+        if !roots.iter().all(|n| open(n, &[], false, d, &symbols, to_local, &mut parts)) {
+            parts = roots.iter().map(|n| Part::Object(n, vec![])).collect();
         }
         let mut out = Self { x: vec![], y: vec![], strokes };
         for part in parts {
+            if symbols.geometric_work_limit_hit() || without.geometric_work_limit_hit() {
+                return Err(BoundsWorkLimit);
+            }
             let (g, v, vs) = match part {
-                Part::Object(n, grow) => {
-                    let Some(g) = measure(n, &symbols, false) else { continue };
-                    let v = measure(n, &symbols, true).unwrap_or(g).inflate(grow, grow);
-                    let vs = if strokes { measure(n, &without, true).unwrap_or(g).inflate(grow, grow) } else { g };
+                Part::Object(n, groups) => {
+                    let member_paint = groups.iter().any(|a| a.paints_members());
+                    let measure =
+                        |s: &vectorcraft_doc::SymbolBoxes, visual| n.transform_bounds_with_member_paint_in(s, to_local, visual, member_paint);
+                    let Some(g) = measure(&symbols, false) else { continue };
+                    let v = craft_geom::union_opt(measure(&symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
+                    let vs = if strokes { craft_geom::union_opt(measure(&without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
                     (g, v, vs)
                 }
                 // Measured as the instance's own box measures its art (`Node::visual_bounds_with`):
-                // the strokes at their own weight, and the instances in it by their art boxes.
+                // the strokes at their own weight, those of the plain groups around it in the art
+                // included, and nested instances measured by their placed outlines.
                 Part::Art(n, xf, grow, kept) => {
                     let mut placed = n.clone();
                     placed.transform(xf, false);
-                    let Some(g) = placed.geometric_bounds_with(&art) else { continue };
-                    let v = placed.visual_bounds_with(&art).map_or(g, |v| v.union(g)).inflate(kept + grow, kept + grow);
+                    let Some(g) = placed.geometric_bounds_with(&symbols) else { continue };
+                    let v = placed.visual_bounds_with(&symbols).map_or(g, |v| v.union(g));
+                    let v = kept.iter().fold(v, |v, a| placed.painted_by_container(a, Some(&symbols)).map_or(v, |p| v.union(p))).inflate(grow, grow);
                     let vs = if strokes { g.inflate(grow, grow) } else { g };
                     (g, v, vs)
                 }
@@ -75,11 +93,11 @@ impl Spans {
             out.x.push(Span { lo: g.x0, hi: g.x1, scaling: [g.x0 - vs.x0, vs.x1 - g.x1], kept: [vs.x0 - v.x0, v.x1 - vs.x1] });
             out.y.push(Span { lo: g.y0, hi: g.y1, scaling: [g.y0 - vs.y0, vs.y1 - g.y1], kept: [vs.y0 - v.y0, v.y1 - vs.y1] });
         }
-        out
+        if symbols.geometric_work_limit_hit() || without.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(out) }
     }
 
     /// The visual box after a scale by `sx`, `sy` about `c`.
-    fn visual(&self, c: Point, sx: f64, sy: f64) -> Option<Rect> {
+    pub(super) fn visual(&self, c: Point, sx: f64, sy: f64) -> Option<Rect> {
         let k = if self.strokes { (sx * sy).abs().sqrt() } else { 1.0 };
         let boxes = self.x.iter().zip(&self.y).map(|(x, y)| {
             let ((x0, x1), (y0, y1)) = (x.scaled(c.x, sx, k), y.scaled(c.y, sy, k));
@@ -98,7 +116,7 @@ impl Spans {
     pub(super) fn refit(&self, c: Point, refi: usize, size: [f64; 2], closed: (f64, f64, Point)) -> Option<(f64, f64, Point)> {
         let ([w, h], (sx, sy, at)) = (size, closed);
         let b = self.visual(c, sx, sy)?;
-        let p = vectorcraft_geom::reference_point(b, refi);
+        let p = craft_geom::reference_point(b, refi);
         let tolerance = 1e-12 * [b.x0, b.y0, b.x1, b.y1, w, h, at.x, at.y].iter().fold(1.0, |m: f64, v| m.max(v.abs()));
         let near = |a: f64, b: f64| (a - b).abs() <= tolerance;
         let placed = near(p.x, at.x) && near(p.y, at.y);
@@ -111,7 +129,7 @@ impl Spans {
             return None;
         }
         let b = self.visual(c, tx, ty)?;
-        Some((tx, ty, vectorcraft_geom::reference_point(b, refi)))
+        Some((tx, ty, craft_geom::reference_point(b, refi)))
     }
 
     /// The scales of 0 or more along x and y that give the visual box the size `w` × `h`, each
@@ -155,69 +173,97 @@ const MAX_SPANS: usize = 4096;
 
 /// What [`Spans::measure`] measures as one span.
 enum Part<'a> {
-    /// An object of the selection, or a member of a plain group in it, and the outset of the
-    /// strokes of the plain groups around it, which scale with its own.
-    Object(&'a Node, f64),
+    /// An object of the selection, or a member of a plain group in it, and the appearances of the
+    /// plain groups around it, whose strokes paint along it and scale with its own.
+    Object(&'a Node, Vec<&'a Appearance>),
     /// An object in the art of a symbol instance and the transform that places it square to the
-    /// frame. The outset of the strokes of the instance and of the plain groups around the instance
-    /// scales with the strokes; the outset of the strokes of the plain groups around the object in
-    /// the art stays, as the strokes in the art do.
-    Art(&'a Node, Affine, f64, f64),
+    /// frame. The outset of the strokes of the instance scales with the strokes; the strokes of the
+    /// plain groups around the object in the art, given by their appearances, paint along it and
+    /// stay, as the strokes in the art do. The strokes of the plain groups around the instance paint
+    /// nothing round it.
+    Art(&'a Node, Affine, f64, Vec<&'a Appearance>),
 }
 
-/// Adds the parts that [`Spans::measure`] measures `n` by to `parts`, `grow` being the outset of
-/// the strokes of the plain groups around it ([`Part::Object`]). A plain group ([`opens`]) adds the
-/// parts of each member. A symbol instance without effects or an opacity mask of its own adds the
-/// objects of its art, with plain groups there opened too ([`Part::Art`]), when its symbol's art
+/// Adds the parts that [`Spans::measure`] measures `n` by to `parts`, `groups` being the
+/// appearances of the plain groups around it ([`Part::Object`]); hidden members and guides stop
+/// those groups' strokes. A plain group ([`opens`]) adds the parts of members that contribute
+/// selection bounds, including clip frames that those groups paint. When none of a group's
+/// members contribute selection bounds, `editing` applies to its descendants. In that mode,
+/// every plain group opens all its editing children, including hidden ones.
+/// A symbol instance without effects or an opacity mask of its own adds the objects of its art, with plain
+/// groups there opened too ([`Part::Art`]), when its symbol's art
 /// measures it, it is not in perspective, and its transform keeps the art square to the frame (a
-/// turned or slanted instance is measured by the box around its turned art box). Anything else is
+/// turned or slanted instance is measured as a single part). Anything else is
 /// one part. Returns false when the parts pass [`MAX_SPANS`].
-fn open<'a>(n: &'a Node, grow: f64, d: &'a Document, symbols: &vectorcraft_doc::SymbolBoxes, to_local: Affine, parts: &mut Vec<Part<'a>>) -> bool {
+fn open<'a>(
+    n: &'a Node,
+    groups: &[&'a Appearance],
+    editing: bool,
+    d: &'a Document,
+    symbols: &vectorcraft_doc::SymbolBoxes,
+    to_local: Affine,
+    parts: &mut Vec<Part<'a>>,
+) -> bool {
+    let groups = if n.visible && !n.is_guide() { groups } else { &[] };
+    let painted = groups.iter().any(|a| a.paints_members());
     if opens(n) {
         match &n.kind {
-            NodeKind::Group { children, .. } => {
-                let grow = grow + n.appearance.outset();
-                return children.iter().all(|c| open(c, grow, d, symbols, to_local, parts));
+            NodeKind::Group { .. } => {
+                let mut groups = groups.to_vec();
+                groups.push(&n.appearance);
+                if editing || n.all_group_members_hidden(painted) {
+                    return n.editing_children().iter().all(|c| open(c, &groups, true, d, symbols, to_local, parts));
+                }
+                let painted = painted || n.appearance.paints_members();
+                return n
+                    .drawn_children()
+                    .filter(|c| !c.adds_no_selection_bounds(painted))
+                    .all(|c| open(c, &groups, false, d, symbols, to_local, parts));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let xf = to_local * *xf;
                 if n.projection().is_none()
                     && square(xf)
+                    && !symbols.rebuilds_when_scaled(n)
+                    && !symbols.draws_sliced_symbols(n)
                     && symbols.art_bounds(symbol).is_some()
                     && let Some(art) = d.symbols.iter().find(|s| s.name == *symbol)
                 {
-                    return open_art(&art.art, xf, grow + n.appearance.outset(), 0.0, parts);
+                    return open_art(&art.art, xf, n.appearance.outset(), &[], parts);
                 }
             }
             _ => {}
         }
     }
-    parts.push(Part::Object(n, grow));
+    parts.push(Part::Object(n, groups.to_vec()));
     parts.len() <= MAX_SPANS
 }
 
 /// [`open`] for `n` in symbol art that `xf` places square to the frame: a plain group adds the parts
-/// of each member, and anything else, a symbol instance included, is one part. `kept` is the outset
-/// of the strokes of the plain groups around `n` in the art, and `grow` that of the instance and the
-/// plain groups around it.
-fn open_art<'a>(n: &'a Node, xf: Affine, grow: f64, kept: f64, parts: &mut Vec<Part<'a>>) -> bool {
+/// of each member, and anything else, a symbol instance included, is one part. `kept` holds the
+/// appearances of the plain groups around `n` in the art, stopped at hidden members and guides,
+/// and `grow` is the outset of the strokes of the instance.
+fn open_art<'a>(n: &'a Node, xf: Affine, grow: f64, kept: &[&'a Appearance], parts: &mut Vec<Part<'a>>) -> bool {
+    let kept = if n.visible && !n.is_guide() { kept } else { &[] };
     if let NodeKind::Group { children, .. } = &n.kind
         && opens(n)
     {
-        let kept = kept + n.appearance.outset();
-        return children.iter().all(|c| open_art(c, xf, grow, kept, parts));
+        let mut kept = kept.to_vec();
+        kept.push(&n.appearance);
+        return children.iter().all(|c| open_art(c, xf, grow, &kept, parts));
     }
-    parts.push(Part::Art(n, xf, grow, kept));
+    parts.push(Part::Art(n, xf, grow, kept.to_vec()));
     parts.len() <= MAX_SPANS
 }
 
-/// Whether [`open`] opens `n`: a group without a clip, a Shaper construction, effects or an opacity
-/// mask of its own, or a symbol instance without effects or an opacity mask of its own.
+/// Whether [`open`] opens `n`: a group that is not a compound shape and has no clip, Shaper
+/// construction, effects or opacity mask of its own, or a symbol instance without effects or an
+/// opacity mask of its own.
 fn opens(n: &Node) -> bool {
     let visible = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible);
     let effects = visible(&n.appearance.effects) || n.appearance.items.iter().any(|i| visible(i.effects()));
     let kind = match n.kind {
-        NodeKind::Group { clip, .. } => !clip && n.extras().shaper.is_none(),
+        NodeKind::Group { clip, .. } => !clip && !n.is_compound_shape() && n.extras().shaper.is_none(),
         NodeKind::SymbolInstance { .. } => true,
         _ => false,
     };

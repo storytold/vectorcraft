@@ -359,6 +359,46 @@ fn live_paint_gaps_follow_the_selected_groups() {
     assert!(live_paint_gap_overlays(&mut app).is_empty());
 }
 
+/// View → Show Curvature Comb: a selected circle of radius 100 gets teeth 20 screen points long at
+/// zoom 1 and 10 at zoom 2, where it shows twice as large (within 3%: the circle is made of cubics),
+/// and a line through their tips; a compound path gets a comb on each of its paths; nothing
+/// selected draws nothing.
+#[test]
+fn the_curvature_comb_follows_the_selection_and_the_zoom() {
+    let mut app = app();
+    let id = app.session.execute("shape.ellipse", &json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let teeth = |o: &[Overlay], zoom: f64| -> Vec<f64> {
+        o.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some(a.distance(*b) * zoom) } else { None }).collect()
+    };
+    let at_one = teeth(&curvature_comb_overlays(&app, 1.0), 1.0);
+    for zoom in [1.0, 2.0] {
+        let o = curvature_comb_overlays(&app, zoom);
+        let got = teeth(&o, zoom);
+        assert_eq!(got.len(), 64, "16 teeth on each of the circle's four segments");
+        let want = 2000.0 / (100.0 * zoom);
+        assert!(got.iter().all(|t| (t - want).abs() < 0.03 * want), "{zoom}: {got:?}");
+        assert!(got.iter().zip(&at_one).all(|(t, one)| (t * zoom - one).abs() < 1e-9), "zoom divides each tooth's screen length");
+        assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), 1, "one line through the tips");
+        let Some(Overlay::Path { path, .. }) = o.iter().find(|o| matches!(o, Overlay::Path { .. })) else { panic!("no line through the tips") };
+        let ends: Vec<_> = path.elements().iter().filter_map(|e| e.end_point()).collect();
+        assert_eq!(ends.first(), ends.last(), "the closed circle's line through the tips closes");
+    }
+    let other = app.session.execute("shape.ellipse", &json!({"x": 150, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id, other]})).unwrap();
+    app.session.execute("object.compoundPath.make", &json!({})).unwrap();
+    let o = curvature_comb_overlays(&app, 1.0);
+    assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), 2, "the compound path's two paths");
+    assert_eq!(teeth(&o, 1.0).len(), 128);
+    app.session.execute("select.set", &json!({"ids": []})).unwrap();
+    assert!(curvature_comb_overlays(&app, 1.0).is_empty());
+    assert!(app.run("view.curvatureComb", json!({"on": true})).is_err(), "it takes no parameters");
+    assert!(!app.ui.view.curvature_comb, "a refused call leaves it off");
+    assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(true));
+    assert!(app.ui.view.curvature_comb);
+    assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(false));
+}
+
 /// Draw Inside's arms: an open rectangle round the object, each arm a third of its side or 16
 /// points at most, kept with the object deselected and gone with the mode.
 #[test]
@@ -451,4 +491,124 @@ fn auto_spell_check_is_a_toggle_of_the_canvas_lines() {
     assert_eq!(app.run("edit.autoSpellCheck", json!({})).unwrap(), json!(false));
     assert_eq!(segments(&mut app), 0, "off");
     assert!(app.canvas.spelling.lines.is_empty(), "no node is kept");
+}
+
+/// A document with a placed document whose file is gone, View › Show Missing Links on and its markers
+/// inspected → (app, the placed object).
+fn missing_placed(name: &str) -> (VectorcraftApp, NodeId) {
+    let dir = vectorcraft_testkit::TempDir::new(&format!("marks-{name}"));
+    let path = dir.join("placed.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&vectorcraft_doc::Document::new(80.0, 40.0))).unwrap();
+    let mut app = app();
+    let r = app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [200, 150]})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    drop(dir);
+    app.run("view.showMissingLinks", json!({"on": true})).unwrap();
+    // The synchronous inspection stands in for the link watcher's scan.
+    app.run("links.marked", json!({})).unwrap();
+    (app, id)
+}
+
+/// A missing link is outlined round its box and badged at its corner in any view, turned or zoomed,
+/// and nothing is marked once the toggle is off.
+#[test]
+fn missing_links_are_marked_round_their_box_in_any_view_until_turned_off() {
+    let (mut app, id) = missing_placed("follow");
+    let bounds = app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    for (zoom, rotation) in [(0.25, 0.0), (1.0, 37.0), (8.0, 90.0)] {
+        let view = CanvasView::new(view().rect, bounds.center(), zoom).rotation(rotation);
+        let m = marks_of(&mut app, &view);
+        assert_eq!(m.missing, vec![(view.quad(bounds), view.to_screen(Point::new(bounds.x0, bounds.y0)))], "zoom {zoom}, {rotation}°");
+    }
+    app.run("view.showMissingLinks", json!({"on": false})).unwrap();
+    assert!(marks_of(&mut app, &view()).missing.is_empty());
+}
+
+/// The menu item runs the engine's toggle, and its label follows it.
+#[test]
+fn the_missing_links_menu_item_uses_the_engine_toggle() {
+    let mut app = app();
+    assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Show Missing Links");
+    app.run("view.showMissingLinks", json!({"on": true})).unwrap();
+    assert!(app.session.active().unwrap().show_missing_links);
+    assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Hide Missing Links");
+    app.run("view.showMissingLinks", json!({"on": false})).unwrap();
+    assert!(!app.session.active().unwrap().show_missing_links);
+}
+
+#[test]
+fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
+    let mut app = app();
+    app.session.active_mut().unwrap().print_tiling = true;
+    marks_of(&mut app, &view());
+    let before = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    marks_of(&mut app, &view());
+    assert!(Arc::ptr_eq(&before, &app.canvas.print_tiling.as_ref().unwrap().1));
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    marks_of(&mut app, &view());
+    assert!(!Arc::ptr_eq(&before, &app.canvas.print_tiling.as_ref().unwrap().1));
+
+    let dir = vectorcraft_testkit::TempDir::new("vc-marks-ppd");
+    let path = dir.join("fixture.ppd");
+    let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
+    std::fs::write(&path, ppd(600)).unwrap();
+    app.session.execute("print.setup", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    let first = marks_of(&mut app, &view()).tile_boxes;
+    assert!(!first.is_empty());
+    let kept = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    assert_eq!(marks_of(&mut app, &view()).tile_boxes, first);
+    assert!(Arc::ptr_eq(&kept, &app.canvas.print_tiling.as_ref().unwrap().1));
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, ppd(900)).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+    app.canvas.print_ppd_watch = Default::default(); // Run the next content poll without waiting.
+    let changed = marks_of(&mut app, &view()).tile_boxes;
+    assert_ne!(changed, first);
+    std::fs::remove_file(&path).unwrap();
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*% no usable page sizes\n").unwrap();
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    let failed = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    let failed_at = app.canvas.print_tiling_failed.unwrap();
+    // Keep scheduling time out of the cache-reuse assertion.
+    app.canvas.print_tiling_failed = Some(failed_at + std::time::Duration::from_secs(86_400));
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(Arc::ptr_eq(&failed, &app.canvas.print_tiling.as_ref().unwrap().1), "unchanged failures stay cached");
+    app.canvas.print_tiling_failed = Some(failed_at - crate::print::PPD_RETRY);
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(!Arc::ptr_eq(&failed, &app.canvas.print_tiling.as_ref().unwrap().1), "failed reads retry after the interval");
+    std::fs::write(&path, ppd(900)).unwrap();
+    assert_eq!(marks_of(&mut app, &view()).tile_boxes, changed);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ppd_tiling_failures_retry_at_bounded_intervals() {
+    let mut app = app();
+    app.session.execute("print.setup", &json!({"settings": {"media": "custom", "width": 72, "height": 72, "margin": 100}})).unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    let invalid_settings = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(app.canvas.print_tiling_failed.is_none(), "document errors wait for a settings change");
+    assert!(Arc::ptr_eq(&invalid_settings, &app.canvas.print_tiling.as_ref().unwrap().1));
+    let dir = vectorcraft_testkit::TempDir::new("vc-failed-marks-ppd");
+    let path = dir.join("fixture.ppd");
+    std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*% no usable page sizes\n").unwrap();
+    app.session.execute("print.setup", &json!({"settings": {"ppd": {"path": path}}})).unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    let failed = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    let failed_at = app.canvas.print_tiling_failed.unwrap();
+    // Keep scheduling time out of the cache-reuse assertion.
+    app.canvas.print_tiling_failed = Some(failed_at + std::time::Duration::from_secs(86_400));
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(Arc::ptr_eq(&failed, &app.canvas.print_tiling.as_ref().unwrap().1));
+    app.canvas.print_tiling_failed = Some(failed_at - crate::print::PPD_RETRY);
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(!Arc::ptr_eq(&failed, &app.canvas.print_tiling.as_ref().unwrap().1));
+    std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[600 800]\"\n").unwrap();
+    assert!(!marks_of(&mut app, &view()).tile_boxes.is_empty(), "changed stamps bypass the failure delay");
+    std::fs::remove_file(path).unwrap();
 }

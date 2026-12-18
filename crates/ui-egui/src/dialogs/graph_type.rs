@@ -24,7 +24,7 @@ use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, MemoProps, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Grid;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -752,12 +752,13 @@ fn body(ui: &mut Ui, v: &mut GraphTypeValues, s: &GraphSubject) {
     if let Some(id) = Select::new(tl!("Graph Type"), Bind::given(page), &entries).show(ui).events.committed().copied() {
         v.set(PAGE, json!(id));
     }
-    match page {
+    // The labels of every section of the page share one column, so its controls start at one x.
+    FieldGroup::new(tl!("Graph Type")).show(ui, |ui, _| match page {
         "valueAxis" => value_page(ui, v, s, false),
         "rightAxis" => value_page(ui, v, s, true),
         "categoryAxis" => category_page(ui, v, s),
         _ => options_page(ui, v, s),
-    }
+    });
     if let Some(why) = problem(v, s) {
         Notice::new(Tone::Bad, why).layout(NoticeLayout::Inline).show(ui);
     }
@@ -1217,6 +1218,68 @@ mod tests {
                 assert_eq!(*panel.app().session.active().unwrap().doc, *document);
             }
         }
+    }
+
+    /// The labels of a page share one column through all its sections, so every control starts at one x whatever the
+    /// length of its own label.
+    #[test]
+    fn the_controls_of_a_page_start_at_one_left_edge() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut panel = Panel::new(app_with_graph("column"), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open(&mut panel.app()).unwrap();
+        let (menu, number, text) = (Role::COMBO_BOX, Role::SPIN_BUTTON, Role::TEXT_INPUT);
+        let options = [("Value Axis", menu), ("Column Width", number), ("Cluster Width", number)];
+        let value_axis =
+            [("Minimum", number), ("Divisions", number), ("Length", menu), ("Tick Marks per Division", number), ("Prefix", text), ("Suffix", text)];
+        let category_axis = [("Length", menu), ("Tick Marks per Division", number)];
+        for (page, controls) in [("options", &options[..]), ("valueAxis", &value_axis[..]), ("categoryAxis", &category_axis[..])] {
+            set(&panel.app(), PAGE, json!(page)).unwrap();
+            panel.frame();
+            panel.frame();
+            let (first, role) = controls[0];
+            let x = panel.rect_role(first, role).left();
+            for &(name, role) in &controls[1..] {
+                let left = panel.rect_role(name, role).left();
+                assert!((left - x).abs() <= 0.5, "{page}: {name} starts at {left}, {first} at {x}");
+            }
+        }
+    }
+
+    /// A number or text row leaves the draft alone while its text is still being typed, and writes
+    /// the typed value once Tab commits it.
+    #[test]
+    fn typed_number_and_text_rows_reach_the_draft_only_when_committed() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        let mut app = app_with_graph("column");
+        app.run(COMMAND, json!({"columnWidth": 80, "prefix": "USD"})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open(&mut panel.app()).unwrap();
+        panel.frame();
+        panel.click_role("Column Width", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("140");
+        panel.frame();
+        assert_eq!(field(&panel.app(), "columnWidth"), json!(80.0), "a number being typed is not in the draft");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(field(&panel.app(), "columnWidth"), json!(140.0), "Tab commits the typed number");
+        set(&panel.app(), PAGE, json!("valueAxis")).unwrap();
+        panel.frame();
+        panel.click_role("Prefix", Role::TEXT_INPUT);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("EUR");
+        panel.frame();
+        assert_eq!(field(&panel.app(), "prefix"), json!("USD"), "text being typed is not in the draft");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(field(&panel.app(), "prefix"), json!("EUR"), "Tab commits the typed text");
     }
 
     /// Object › Graph › Type… opens the dialog on the selected graph's options, on its Graph

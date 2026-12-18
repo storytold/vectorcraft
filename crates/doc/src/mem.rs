@@ -15,9 +15,9 @@ use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, PathData, SubPath};
 use serde_json::Value;
 use vectorcraft_color::{Paint, Swatch, SwatchGroup};
-use vectorcraft_geom::{Affine, Anchor, PathData, SubPath};
 
 use crate::live::{BlendSpec, EnvelopeKind};
 use crate::text::{ParaStyle, TextObject, TextRun, TextStyleDef};
@@ -139,6 +139,9 @@ impl Document {
                 + v.bindings.values().map(|b| entry + 8 + b.iter().map(|s| entry + s.capacity()).sum::<usize>()).sum::<usize>()
         });
         n += shared(&self.unknown, &newer.unknown, map_bytes);
+        n += shared(&self.svg_source_ids, &newer.svg_source_ids, |ids| {
+            vec_bytes(ids) + ids.iter().map(|entry| entry.base.capacity() + entry.id.capacity()).sum::<usize>()
+        });
         n
     }
 }
@@ -286,6 +289,10 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
             .map_or(0, |m| ALLOC + size_of::<crate::color_mask::ColorMask>() + m.key.capacity() + m.from.capacity() + m.colors.capacity() * 3);
         b += e.trace.as_ref().map_or(0, |t| ALLOC + size_of::<Value>() + json_bytes(t));
         b += e.flare.as_ref().map_or(0, |f| ALLOC + size_of::<crate::flare::FlareSpec>() + json_bytes(&f.params));
+        b += e
+            .generated
+            .as_ref()
+            .map_or(0, |g| ALLOC + size_of::<crate::generated::GeneratedArt>() + g.plugin.capacity() + g.name.capacity() + map_bytes(&g.params));
         b += e.intertwine.as_deref().map_or(0, |a| ALLOC + size_of::<PathData>() + path_bytes(a));
         if e.intertwine_tiers.capacity() > 0 {
             b += ALLOC + e.intertwine_tiers.capacity() * size_of::<PathData>() + e.intertwine_tiers.iter().map(path_bytes).sum::<usize>();
@@ -443,7 +450,7 @@ fn json_bytes(v: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn doc_with_rects(n: usize) -> Document {
         let mut d = Document::new(1000.0, 1000.0);
@@ -587,5 +594,21 @@ mod tests {
         let same = before.retained_bytes(&after);
         after.swatches.push(before.swatches[1].clone());
         assert!(before.retained_bytes(&after) > same + 1000, "the old swatch list is the old version's own");
+    }
+
+    #[test]
+    fn retained_svg_source_ids_count_only_when_replaced() {
+        let mut before = doc_with_rects(100);
+        let ids: Vec<_> = before.layers[0].children().unwrap().iter().map(|c| c.id).collect();
+        let assignments = |suffix: &str| {
+            ids.iter().map(|&node| crate::SvgSourceId { node, base: format!("path{}", node.0), id: format!("path{}{suffix}", node.0) }).collect()
+        };
+        before.retain_svg_source_ids(assignments(""));
+        let shared = before.clone();
+        let unchanged = before.retained_bytes(&shared);
+        let mut after = before.clone();
+        after.retain_svg_source_ids(assignments("-renamed"));
+        let table = vec_bytes(&before.svg_source_ids) + before.svg_source_ids.iter().map(|e| e.base.capacity() + e.id.capacity()).sum::<usize>();
+        assert_eq!(before.retained_bytes(&after), unchanged + ALLOC + ARC + table, "the old ID table is the old version's own");
     }
 }

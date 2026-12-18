@@ -692,7 +692,7 @@ fn rect_at(s: &mut Session, at: f64, size: f64) -> NodeId {
 }
 
 fn render(s: &Session) -> vectorcraft_render::Rendered {
-    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
+    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
 }
 
 #[test]
@@ -708,9 +708,27 @@ fn the_canvas_and_pdf_draw_the_filter() {
     let doc = s.doc().unwrap().doc.clone();
     let out = crate::cmd::rasterfx::export_pdf_with_report(&doc, &Default::default()).unwrap();
     let back = vectorcraft_pdf::import(&out.bytes).unwrap();
-    let again = vectorcraft_render::Renderer::new().render_region(&back, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    let again = vectorcraft_render::Renderer::new().render_region(&back, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
     let px = again.pixel(100, 100);
     assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "{px:?}");
+}
+
+/// An SVG glow from the art's own colors (its blur merged under it), on art a fraction of a point
+/// wide, stays an SVG filter on import, and drawn at 30 pixels a point the art keeps its own
+/// pixels although the filter runs at the document's 72 ppi raster effects resolution.
+#[test]
+fn imported_glow_keeps_the_art_sharp_when_zoomed_in() {
+    let src = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><filter id="glow" x="-20%" y="-40%" width="140%" height="180%"><feGaussianBlur stdDeviation="0.18" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><g filter="url(#glow)"><rect x="5.25" y="5" width="0.5" height="4" fill="#ffdca6"/></g></svg>"##;
+    let (doc, warnings) = vectorcraft_svg::import_with_report(src).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut kept = 0;
+    doc.walk(|n| kept += n.appearance.effects.iter().filter(|e| e.id == "svg.filter").count());
+    assert_eq!((kept, doc.raster_effects_ppi), (1, 72.0));
+    let r = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), 30.0, true);
+    assert_eq!(&r.pixel(165, 210)[..3], &[0xff, 0xdc, 0xa6], "the bar's own color at 5.5 pt");
+    // The filter's region ends at 5.85 pt.
+    let glow = r.pixel(174, 210);
+    assert!(glow[..3] != [0xff, 0xdc, 0xa6] && glow[..3] != [255, 255, 255], "the glow beside the bar at 5.8 pt: {glow:?}");
 }
 
 fn session_without_art() -> Session {
@@ -785,7 +803,7 @@ fn svg_export_draws_a_filter_too_long_to_read_back_as_an_image() {
     assert!(out.contains("<image") && !out.contains("<filter"), "{} bytes", out.len());
     let (back, warnings) = vectorcraft_svg::import_with_report(&out).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
-    let again = vectorcraft_render::Renderer::new().render_region(&back, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    let again = vectorcraft_render::Renderer::new().render_region(&back, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
     let px = again.pixel(100, 100);
     assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "{px:?}");
 }

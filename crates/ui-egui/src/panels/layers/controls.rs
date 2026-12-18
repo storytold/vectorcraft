@@ -13,14 +13,14 @@ use craft::ui::sections::{FooterAction, FooterBar};
 // `state() -> &DocState`, `root() -> Option<NodeId>`, `layers_only() -> bool`, `guides() -> &[usize]`,
 // `targets(&MenuTarget<RowId>) -> Vec<u64>`: the ids a menu command acts on) and `RowId::{Node(NodeId), Guide(usize), Spine(NodeId)}`.
 use super::model::{DocLayers, FilterObject, FilterState, RowId, names, painted_name, parse_names};
-use super::{Arc, HashSet, Node, NodeId, NodeKind, Ui, Value, VectorcraftApp, json};
+use super::{Arc, Document, HashSet, Node, NodeId, NodeKind, Ui, Value, VectorcraftApp, json};
 use crate::panel_drag::PanelDrag;
 
 /// The command of a Save Selection row that recalls one of the document's saved selections.
 const RECALL: &str = "ui.layers.recall";
 
 // The footer's actions, in the order given to the bar.
-const DELETE: usize = 0;
+pub(super) const DELETE: usize = 0;
 const NEW_LAYER: usize = 1;
 const NEW_SUBLAYER: usize = 2;
 const MASK: usize = 3;
@@ -92,14 +92,16 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
             all_layers.push(n);
         }
     });
+    // Collect for Export uses the canvas selection only when there are no targets.
+    let (export_ids, collects) = collect_targets(doc, &ids);
     let export = |multiple: bool| {
         let mut p = json!({ "multiple": multiple });
         if !ids.is_empty() {
-            p["ids"] = json!(ids);
+            p["ids"] = json!(export_ids);
         }
         p
     };
-    let export_ok = !targets.is_empty() || has_sel;
+    let export_ok = if ids.is_empty() { has_sel } else { collects };
     let mut items = vec![
         command("ui.newLayer", json!({}), tl!("New Layer…"), new_layer_ok),
         command("ui.newLayer", json!({"sublayer": true}), tl!("New Sublayer…"), current.is_some() && new_sublayer_ok),
@@ -130,8 +132,8 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         Item::Submenu(
             tl!("Collect for Export").to_string(),
             vec![
-                command("assets.add", export(false), "As Single Asset", export_ok),
-                command("assets.add", export(true), "As Multiple Assets", export_ok),
+                command("ui.collectForExport", export(false), "As Single Asset", export_ok),
+                command("ui.collectForExport", export(true), "As Multiple Assets", export_ok),
             ],
         ),
         command("layer.releaseToLayers", json!({}), tl!("Release to Layers (Sequence)"), one_container),
@@ -276,8 +278,9 @@ fn object_menu(tree: &DocLayers, id: NodeId, ids: &[u64]) -> Vec<MenuRow<String>
     let (hide, hide_params, hide_ok) = super::rows::multi_others_action(doc, ids, true);
     let lock_label = if lock == "layer.lockOthers" { "Lock Others" } else { "Unlock All Layers" };
     let hide_label = if hide == "layer.hideOthers" { "Hide Others" } else { "Show All Layers" };
-    let export = |multiple: bool| json!({ "ids": ids, "multiple": multiple });
-    vec![
+    let (export_ids, export_ok) = collect_targets(doc, ids);
+    let export = |multiple: bool| json!({ "ids": export_ids, "multiple": multiple });
+    let mut rows = vec![
         entry("ui.layerOptions", json!({ "ids": ids }), options, true),
         entry("layer.duplicate", json!({ "ids": ids }), duplicate, duplicate_ok),
         entry("layer.delete", json!({ "ids": ids }), delete, delete_ok),
@@ -285,20 +288,38 @@ fn object_menu(tree: &DocLayers, id: NodeId, ids: &[u64]) -> Vec<MenuRow<String>
         entry(&lock, lock_params, lock_label, lock_ok && others_ok),
         entry(&hide, hide_params, hide_label, hide_ok && others_ok),
         separator(),
-        locate_entry(tree, Some(id.0)),
+        locate_entry(tree),
         separator(),
         MenuRow::Submenu(
             tl!("Collect for Export").to_string().into(),
-            vec![entry("assets.add", export(false), "As Single Asset", true), entry("assets.add", export(true), "As Multiple Assets", true)],
+            vec![
+                entry("ui.collectForExport", export(false), "As Single Asset", export_ok),
+                entry("ui.collectForExport", export(true), "As Multiple Assets", export_ok),
+            ],
         ),
-    ]
+    ];
+    // The commands plug-in manifests list in this menu (`menu.context`): a submenu per plug-in,
+    // each entry running its command on these rows' objects.
+    let plugins = crate::dialogs::plugin::context_commands(vectorcraft_plugins::ContextMenu::Layers, doc, ids);
+    if !plugins.is_empty() {
+        let groups = plugins
+            .into_iter()
+            .map(|(name, commands)| {
+                let entries = commands.into_iter().map(|c| entry(c.command, json!({ "ids": ids }), c.label, c.enabled)).collect();
+                MenuRow::Submenu(name.to_string().into(), entries)
+            })
+            .collect();
+        rows.extend([separator(), MenuRow::Submenu(tl!("Plug-ins").to_string().into(), groups)]);
+    }
+    rows
 }
 
-/// Locate Object, or Locate Layer with Show Layers Only on, for row `id`.
-fn locate_entry(tree: &DocLayers, id: Option<u64>) -> MenuRow<String> {
+/// Locate Object, or Locate Layer with Show Layers Only on: it finds the art selected on the canvas, as the panel
+/// menu's entry does, whichever row the menu opened on. Off with no art selected.
+fn locate_entry(tree: &DocLayers) -> MenuRow<String> {
     let layers_only = tree.layers_only();
-    let ok = !layers_only || super::rows::locate_layer_listed(tree.doc(), tree.root());
-    entry("layer.locate", json!({ "id": id, "layersOnly": layers_only }), if layers_only { "Locate Layer" } else { "Locate Object" }, ok)
+    let ok = tree.selects_art() && (!layers_only || super::rows::locate_layer_listed(tree.doc(), tree.root()));
+    entry("layer.locate", json!({ "layersOnly": layers_only }), if layers_only { "Locate Layer" } else { "Locate Object" }, ok)
 }
 
 /// The entries of ruler guide row `i`: they act on the selected guides when it is one of them.
@@ -320,7 +341,7 @@ fn guide_menu(tree: &DocLayers, i: usize) -> Vec<MenuRow<String>> {
         entry("view.guides.release", release, "Release Guides", editable),
         entry("guide.remove", json!({ "indexes": acts }), "Delete", editable),
         separator(),
-        locate_entry(tree, g.id.map(|id| id.0)),
+        locate_entry(tree),
     ]
 }
 
@@ -340,7 +361,7 @@ fn spine_menu(tree: &DocLayers, blend: NodeId) -> Vec<MenuRow<String>> {
         entry("object.blend.expand", json!({}), "Expand", editable),
         entry("object.blend.release", json!({}), "Release", editable),
         separator(),
-        locate_entry(tree, Some(blend.0)),
+        locate_entry(tree),
     ]
 }
 
@@ -438,14 +459,14 @@ pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value
         let (nodes, guides) = row_ids(&drag.layers());
         own(drag) && !nodes.is_empty() && guides.is_empty() && !root.is_some_and(|r| nodes.contains(&r.0))
     };
+    let (uid, reverts) = (st.uid, st.reverts);
     let actions = [
-        // PLAN: the framework's `accepts_drops` takes one payload type, so Delete cannot also take
-        // `PanelDrag` (the appearance drop `footer_drop` maps); it needs a second payload there.
         FooterAction::new(icon("trash-2"), tl!("Delete Selection").to_string())
             .takes_drops_disabled(true)
-            .accepts_drops(move |d: &LayersDrag<RowId>| own(d) && !d.layers().is_empty()),
-        FooterAction::new(icon("file-plus"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
-        FooterAction::new(icon("plus"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
+            .accepts_drops(move |d: &LayersDrag<RowId>| own(d) && !d.layers().is_empty())
+            .also_accepts_drops(move |d: &PanelDrag| d.appearance_for(uid, reverts).is_some()),
+        FooterAction::new(icon("dc-new-item"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
+        FooterAction::new(icon("dc-new-sublayer"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
         FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()),
         FooterAction::new(icon("search"), if layers_only { tl!("Locate Layer").to_string() } else { tl!("Locate Object").to_string() })
             .enabled(locate_ok),
@@ -463,8 +484,8 @@ pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value
     if let Some(drop) = &output.dropped {
         let run = if let Some(d) = drop.payload::<LayersDrag<RowId>>().filter(|d| own(d)) {
             footer_drop(tree, drop.index, FooterPayload::Rows(&d.layers()))
-        } else if let Some(PanelDrag::Appearance(id)) = drop.payload::<PanelDrag>() {
-            footer_drop(tree, drop.index, FooterPayload::Appearance(id.0))
+        } else if let Some(source) = drop.payload::<PanelDrag>().and_then(|d| d.appearance_for(st.uid, st.reverts)) {
+            footer_drop(tree, drop.index, FooterPayload::Appearance(source.0))
         } else {
             None
         };
@@ -509,6 +530,14 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         (None, Some(v)) => row(v).map(|id| vec![id]),
         (None, None) => {
             let rows = listed_highlighted_rows(st);
+            // Selected ruler guides or blends, not the current layer, are what the panel shows
+            // selected: they go as the trash deletes them (#10599). In isolation mode only blends in
+            // the isolated art go this way; guides there are refused below, as before.
+            let isolating = st.isolation.is_some_and(|i| st.doc.node(i).is_some());
+            let guides = !st.selection.guides.is_empty();
+            if rows.is_empty() && !confirmed && (guides || selects_a_blend(st)) && !(isolating && guides) && selected_blends_are_isolated_art(st) {
+                return app.run("edit.clear", json!({}));
+            }
             if rows.is_empty() && st.current_layer().is_some() && listed_current_layer(st).is_none() {
                 return Err("the object is outside the isolated group".into());
             }
@@ -547,6 +576,20 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 fn in_isolated_art(st: &vectorcraft_engine::DocState, id: NodeId) -> bool {
     let root = st.isolation.filter(|i| st.doc.node(*i).is_some());
     root.is_none_or(|r| st.doc.ancestry(id).is_some_and(|a| a.contains(&r)))
+}
+
+/// Whether every selected blend is in the isolated art (always outside isolation mode).
+fn selected_blends_are_isolated_art(st: &vectorcraft_engine::DocState) -> bool {
+    st.selection
+        .objects
+        .iter()
+        .filter(|id| st.doc.node(**id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })))
+        .all(|id| in_isolated_art(st, *id))
+}
+
+/// Whether a blend is selected: the panel shows its spine's row selected.
+fn selects_a_blend(st: &vectorcraft_engine::DocState) -> bool {
+    st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })))
 }
 
 /// The highlighted rows the panel lists: in isolation mode only those in the isolated art.
@@ -592,6 +635,14 @@ fn row_roots<'a>(nodes: &'a [Arc<Node>], listed: &HashSet<NodeId>, out: &mut Vec
 /// Whether a layer holds art: an object other than a guide, in it or in one of its sublayers.
 fn holds_art(layer: &Node) -> bool {
     layer.children().into_iter().flatten().any(|c| if c.is_layer() { holds_art(c) } else { !c.is_guide() })
+}
+
+/// The rows among `ids` that Collect for Export sends to `assets.add`, which refuses ruler guides, and whether
+/// `assets.add` finds art to collect under any of them ([`vectorcraft_engine::cmd::collects_art`]).
+fn collect_targets(doc: &Document, ids: &[u64]) -> (Vec<u64>, bool) {
+    let rows: Vec<u64> = ids.iter().copied().filter(|&id| doc.node(NodeId(id)).is_some_and(|n| !n.is_ruler_guide())).collect();
+    let collects = rows.iter().any(|&id| vectorcraft_engine::cmd::collects_art(doc, NodeId(id)));
+    (rows, collects)
 }
 
 /// `ui.layersExpand {ids?, open?}`: open (or close) rows of the active document's Layers panel;

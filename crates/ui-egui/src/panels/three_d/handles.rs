@@ -13,18 +13,18 @@ use craft::ui::contract::{
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::runtime::focus::KeyUse;
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
+use craft_geom::{Point, Vec2 as DocVec};
 use egui::{Pos2, Response, Ui, Vec2};
 use serde_json::{Map, Value};
 use vectorcraft_effects::{GRAPHICS, GraphicFrame, MappedGraphic};
-use vectorcraft_geom::{Point, Vec2 as DocVec};
 
 use super::{Target, find, send, set_selected_graphic};
 use crate::VectorcraftApp;
 use crate::panels::Live;
 
 /// What the cached frame was built for: the document's uid and revision, the object's id, and the
-/// fill or stroke and index of its 3D effect.
-pub(crate) type FrameKey = (u64, u64, u64, Option<usize>, usize);
+/// fill or stroke and index of its 3D effect, and the stroke trimming key.
+pub(crate) type FrameKey = (u64, u64, u64, Option<usize>, usize, u64);
 
 /// How near a press must be to a graphic's handle to grab it, in screen points.
 const HANDLE_REACH: f32 = 8.0;
@@ -78,7 +78,7 @@ pub(super) fn graphic_handles(app: &mut VectorcraftApp) -> Option<Handles> {
     if st.selection.objects.iter().skip(1).filter_map(|id| find(st.doc.node(*id)?)).any(|o| graphics_of(&o) != list) {
         return None;
     }
-    let key: FrameKey = (st.uid, st.revision, n.id.0, t.item, t.index);
+    let key: FrameKey = (st.uid, st.revision, n.id.0, t.item, t.index, vectorcraft_render::effects::stroke::trim_key());
     let frame = match &app.three_d.frames {
         Some((k, frame)) if *k == key => frame.clone(),
         _ => {
@@ -267,8 +267,11 @@ impl Component for GraphicHandles<'_> {
 /// the view as anywhere else.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     let Some((frame, list, handles)) = graphic_handles(app) else {
-        // Nothing to grab: a grab in progress ends with what it previewed.
-        send(app, Map::new(), Live::Released);
+        // Nothing to grab: a grab in progress ends with what it previewed. A drag of one of the
+        // panel's controls goes on.
+        if std::mem::take(&mut app.three_d.grabbing) {
+            send(app, Map::new(), Live::Released);
+        }
         return;
     };
     let view_gesture = ui.input(|i| i.key_down(egui::Key::Space)) || matches!(app.session.tool_id(), "hand" | "zoom" | "rotateView");
@@ -290,9 +293,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
                 changed.insert(GRAPHICS.into(), Value::Array(list.iter().map(MappedGraphic::to_value).collect()));
             }
             // A release with no move commits what was previewed, or nothing: a click records no step.
+            app.three_d.grabbing = phase == Live::Dragging;
             send(app, changed, phase);
         }
-        Some(HandleEdit::End) => send(app, Map::new(), Live::Released),
+        Some(HandleEdit::End) => {
+            app.three_d.grabbing = false;
+            send(app, Map::new(), Live::Released);
+        }
         None => {}
     }
 }

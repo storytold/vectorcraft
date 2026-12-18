@@ -1,9 +1,9 @@
 //! Tests for Pathfinder, Object → Path and Type commands.
 
+use craft_geom::{FillRule, PathData, Point, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, Rect};
 
 use crate::*;
 
@@ -39,7 +39,7 @@ fn path_of(s: &Session, id: NodeId) -> (PathData, FillRule) {
 
 fn area_of(s: &Session, id: NodeId) -> f64 {
     let (p, r) = path_of(s, id);
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 fn bounds(s: &Session, id: NodeId) -> Rect {
@@ -118,8 +118,89 @@ fn intersect_disjoint_is_error_and_no_change() {
     let b = rect(&mut s, 50.0, 0.0, 10.0, 10.0);
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let undo_len = s.doc().unwrap().history.undo.len();
-    assert!(s.execute("object.pathfinder.intersect", &json!({})).is_err());
+    let error = s.execute("object.pathfinder.intersect", &json!({})).unwrap_err().to_string();
+    assert!(error.ends_with("Intersect produced an empty result"), "{error}");
     assert!(s.doc().unwrap().doc.node(a).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+}
+
+/// Pathfinder refuses a selection that holds no paths (an image alone) and paths with an anchor
+/// that is not a finite number, and leaves the document and the undo history as they were.
+#[test]
+fn pathfinder_refuses_a_selection_without_paths_and_invalid_coordinates() {
+    let mut s = session();
+    let image = s
+        .edit("Place", |d, sel| {
+            d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(vec![0; 8]));
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 2,
+                height: 2,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            sel.set([id]);
+            Ok(id)
+        })
+        .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select paths"), "{e}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 5.0, 0.0, 10.0, 10.0);
+    s.edit("Break", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind {
+            path.subpaths[0].anchors[1].p.x = f64::NAN;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("invalid coordinates"), "{e}");
+    assert!(s.doc().unwrap().doc.node(a).is_some() && s.doc().unwrap().doc.node(b).is_some());
+    assert!(s.doc().unwrap().doc.node(image).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+}
+
+/// Divide refuses a cutting line with more segments than its planar map takes, instead of
+/// dividing the square without the line, and leaves the document and the undo history as they were.
+#[test]
+fn divide_refuses_cutting_lines_past_the_segment_cap() {
+    let mut s = session();
+    let base = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let cutter = NodeId(s.execute("path.create", &json!({"anchors": [{"x": -10, "y": 50}, {"x": 110, "y": 50}]})).unwrap()["id"].as_u64().unwrap());
+    // A zigzag across the square with one segment more than the cap, the square's four sides aside.
+    let segments = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
+    s.edit("zigzag", |d, sel| {
+        let mut bp = craft_geom::BezPath::new();
+        bp.move_to((-10.0, 40.0));
+        for i in 1..=segments {
+            let x = -10.0 + 120.0 * i as f64 / segments as f64;
+            bp.line_to((x, if i % 2 == 0 { 40.0 } else { 60.0 }));
+        }
+        // Unfilled, so the zigzag stays open and cuts.
+        let n = d.node_mut(cutter).unwrap();
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        n.kind = NodeKind::Path { path: PathData::from_bezpath(&bp), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+        sel.set([cutter, base]);
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.divide", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select fewer paths"), "{e}");
+    assert!(s.doc().unwrap().doc == before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
 }
 
@@ -129,6 +210,33 @@ fn exclude_makes_compound() {
     two_rects(&mut s);
     let r = ids(&s.execute("object.pathfinder.exclude", &json!({})).unwrap());
     assert!((area_of(&s, r[0]) - 15000.0).abs() < 1.0);
+}
+
+#[test]
+fn divide_over_work_budget_preserves_art_and_selection() {
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let line = s.execute("shape.line", &json!({"x1": -10, "y1": -10, "x2": 110, "y2": 110})).unwrap();
+    let cutter = NodeId(line["id"].as_u64().unwrap());
+    // The existing pathops work-budget fixture uses 1,500 overlapping lines.
+    // Put them in one open path so the setup only makes two document objects.
+    let line = SubPath::polyline(&[Point::new(-10.0, -10.0), Point::new(110.0, 110.0)], false);
+    s.edit("complex cutter", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(cutter).unwrap().kind else { panic!("expected a path") };
+        *path = PathData::new(vec![line; 1_500]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [square.0, cutter.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let error = s.execute("object.pathfinder.divide", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("too many segments or pieces"), "{error}");
+    let state = s.doc().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&state.doc, &before), "the original document must be restored");
+    assert_eq!(state.selection, selection);
+    assert_eq!(state.history.undo.len(), undo);
 }
 
 #[test]
@@ -255,6 +363,727 @@ fn unite_with_group() {
     let r = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
     assert!(close(bounds(&s, r[0]), Rect::new(0.0, 0.0, 30.0, 15.0), 1e-3));
     assert!((area_of(&s, r[0]) - (100.0 + 100.0 + 200.0 - 25.0 - 25.0)).abs() < 1.0);
+}
+
+/// 1,600 squares of side 100 around (200, 200), each turned 0.02° further than the one behind it,
+/// as a blend of a turning square expands into: their edges overlap too often for one sweep.
+fn turned_square_stack(s: &mut Session) -> Vec<NodeId> {
+    let ids: Vec<NodeId> = (0..1_600).map(|_| rect(s, 0.0, 0.0, 1.0, 1.0)).collect();
+    s.edit("turned squares", |d, _| {
+        for (i, id) in ids.iter().enumerate() {
+            let a = (i as f64 * 0.02).to_radians();
+            let corners: Vec<Point> = [(-50.0, -50.0), (50.0, -50.0), (50.0, 50.0), (-50.0, 50.0)]
+                .iter()
+                .map(|&(x, y)| Point::new(200.0 + x * a.cos() - y * a.sin(), 200.0 + x * a.sin() + y * a.cos()))
+                .collect();
+            let NodeKind::Path { path, .. } = &mut d.node_mut(*id).unwrap().kind else { panic!("expected a path") };
+            *path = PathData::new(vec![SubPath::polyline(&corners, true)]);
+        }
+        Ok(())
+    })
+    .unwrap();
+    ids
+}
+
+/// Unite combines a stack whose edges overlap too often for one sweep (as 2,000 blend steps
+/// expanded on top of one another do) into one outline, run by run, instead of giving no result.
+/// A separate region has two adjoining strips whose combined width survives the final precision.
+#[test]
+fn unite_combines_a_stack_too_complex_for_one_sweep() {
+    let mut s = session();
+    let back = rect(&mut s, 500.0, 500.0, 100.0, 0.008);
+    let stack = turned_square_stack(&mut s);
+    assert!(!stack.is_empty());
+    let front = rect(&mut s, 500.0, 500.008, 100.0, 0.008);
+    let paths: Vec<(PathData, FillRule)> = stack.iter().map(|id| path_of(&s, *id)).collect();
+    let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
+    assert!(
+        matches!(craft_pathops::try_unite_all_with(&refs, craft_pathops::DEFAULT_PRECISION), Err(craft_pathops::PathOpsError::TooComplex)),
+        "one sweep must refuse the stack"
+    );
+    let outline = stack.iter().map(|id| bounds(&s, *id)).reduce(|a, b| a.union(b)).unwrap();
+    let mut selected = vec![back.0];
+    selected.extend(stack.iter().map(|i| i.0));
+    selected.push(front.0);
+    s.execute("select.set", &json!({ "ids": selected })).unwrap();
+    let r = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
+    assert_eq!(r.len(), 1);
+    let (path, rule) = path_of(&s, r[0]);
+    assert_eq!(path.subpaths.len(), 2, "the stack's outline and the strip");
+    let expected = outline.union(Rect::new(500.0, 500.0, 600.0, 500.016));
+    assert!(close(bounds(&s, r[0]), expected, 0.05), "{:?} vs {expected:?}", bounds(&s, r[0]));
+    let area = craft_pathops::area(&path, rule) - 1.6;
+    assert!(area > 10_000.0 && area < outline.area(), "{area}");
+    assert!(stack.iter().all(|id| s.doc().unwrap().doc.node(*id).is_none()));
+
+    // The same stack as a group, among other objects, acts as one shape the same way.
+    let mut s = session();
+    let stack = turned_square_stack(&mut s);
+    s.execute("select.set", &json!({"ids": stack.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let apart = rect(&mut s, 500.0, 500.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [g, apart.0]})).unwrap();
+    let r = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
+    let (path, rule) = path_of(&s, r[0]);
+    assert_eq!(path.subpaths.len(), 2, "the stack's outline and the square apart");
+    assert!((craft_pathops::area(&path, rule) - area - 100.0).abs() < 1.0);
+}
+
+#[test]
+fn unite_joins_thin_strips_from_different_runs_in_one_band() {
+    let mut s = session();
+    let back = rect(&mut s, 257.0, 258.0, 28.0, 0.008);
+    // The longest chord is horizontal, so a slanted split cannot isolate the strips.
+    let bar = rect(&mut s, 100.0, 195.0, 200.0, 10.0);
+    let stack = turned_square_stack(&mut s);
+    let front = rect(&mut s, 257.0, 258.008, 28.0, 0.008);
+    // The strips lie outside the turned squares but inside both axis projections of the stack.
+    // Put them at opposite ends of object order so different runs must carry their geometry.
+    let selected: Vec<_> = [back, bar].into_iter().chain(stack).chain([front]).map(|id| id.0).collect();
+    s.execute("select.set", &json!({ "ids": selected })).unwrap();
+    let result = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
+    let (path, _) = path_of(&s, result[0]);
+    assert_eq!(path.subpaths.len(), 2, "the stack and one joined strip");
+    let strip = Rect::new(257.0, 258.0, 285.0, 258.016);
+    assert!(path.subpaths.iter().any(|sub| sub.anchors.control_bounds().is_some_and(|bounds| close(bounds, strip, 0.001))));
+}
+
+/// Unite keeps the thicker strip a thin strip in a complex group and an adjoining object make together.
+#[test]
+fn unite_keeps_a_strip_that_a_group_and_another_object_make_together() {
+    let mut s = session();
+    let back = rect(&mut s, 500.0, 500.0, 100.0, 0.008);
+    let stack = turned_square_stack(&mut s);
+    let mut selected = vec![back.0];
+    selected.extend(stack.iter().map(|i| i.0));
+    s.execute("select.set", &json!({"ids": selected})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let front = rect(&mut s, 500.0, 500.008, 100.0, 0.008);
+    s.execute("select.set", &json!({"ids": [g, front.0]})).unwrap();
+    let r = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
+    let (path, _) = path_of(&s, r[0]);
+    assert_eq!(path.subpaths.len(), 2, "the stack's outline and the strip");
+    assert!(bounds(&s, r[0]).y1 > 500.012);
+}
+
+/// Neither clipping nor the union of group members should discard a strip that joins other art.
+#[test]
+fn unite_keeps_a_thin_strip_visible_through_nested_masks() {
+    for members in [1, 2] {
+        let mut s = session();
+        let width = 100.0 / f64::from(members);
+        let mut art: Vec<NodeId> = (0..members).map(|i| rect(&mut s, f64::from(i) * width, 0.0, width, 20.0)).collect();
+        art.push(rect(&mut s, 0.0, 0.0, 100.0, 10.0));
+        let inner = clip_group(&mut s, &art);
+        let outer_mask = rect(&mut s, 0.0, 9.2, 100.0, 10.0);
+        let masked = clip_group(&mut s, &[inner, outer_mask]);
+        let adjoining = rect(&mut s, 0.0, 10.0, 100.0, 0.8);
+
+        s.execute("select.set", &json!({"ids": [masked.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let params = json!({"precision": 1.0});
+        assert!(s.execute("object.pathfinder.unite", &params).is_err(), "the masked strip is too thin on its own");
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        assert_eq!(s.doc().unwrap().selection.objects, [masked]);
+
+        s.execute("select.set", &json!({"ids": [masked.0, adjoining.0]})).unwrap();
+        let result = ids(&s.execute("object.pathfinder.unite", &params).unwrap());
+        assert_eq!(result.len(), 1);
+        let outline = bounds(&s, result[0]);
+        assert!(close(outline, Rect::new(0.0, 9.2, 100.0, 10.8), 1e-3), "{outline:?}");
+    }
+}
+
+#[test]
+fn unite_skips_dense_art_behind_an_isolated_thin_nested_mask() {
+    for (multiple_leaves, width, half_height) in [(false, 200.0, 0.25), (true, 200.0, 0.25), (false, 1.5, 0.75), (true, 1.5, 0.75)] {
+        let mut s = session();
+        let mut art = vec![too_complex_star(&mut s)];
+        if multiple_leaves {
+            art.push(rect(&mut s, 150.0, 195.0, 100.0, 10.0));
+        }
+        art.push(rect(&mut s, 200.0 - width / 2.0, 185.0, width, 15.0 + half_height));
+        let inner = clip_group(&mut s, &art);
+        let outer_mask = rect(&mut s, 200.0 - width / 2.0, 200.0 - half_height, width, 15.0 + half_height);
+        let masked = clip_group(&mut s, &[inner, outer_mask]);
+        let touching = rect(&mut s, 150.0, 200.0 + half_height, 100.0, 10.0);
+        let square = rect(&mut s, 400.0, 100.0, 10.0, 10.0);
+        let params = json!({"precision": 1.0});
+
+        s.execute("select.set", &json!({"ids": [masked.0, touching.0, square.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute("object.pathfinder.unite", &params).unwrap_err().to_string();
+        assert!(error.contains("too often to combine"), "{error}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+        s.execute("select.set", &json!({"ids": [masked.0, square.0]})).unwrap();
+        let error = s.execute("object.pathfinder.unite", &json!({"precision": 0.1})).unwrap_err().to_string();
+        assert!(error.contains("too often to combine"), "{error}");
+        let expected = bounds(&s, square);
+        let result = ids(&s.execute("object.pathfinder.unite", &params).unwrap());
+        assert_eq!(result.len(), 1);
+        assert_eq!(path_of(&s, result[0]).0.subpaths.len(), 1);
+        assert!(close(bounds(&s, result[0]), expected, 1e-6));
+    }
+}
+
+/// Disjoint masks may each fit the sweep while their visible detail exceeds its shared budget.
+#[test]
+fn unite_finalizes_dense_disjoint_masks_separately() {
+    unite_dense_masks(5_000.0, 3.0, 2.0, 1.0, StripResult::Separate);
+}
+
+#[test]
+fn unite_finalizes_dense_masks_across_a_sub_precision_gap() {
+    unite_dense_masks(4_379.75, 3.0, 2.0, 1.0, StripResult::Separate);
+}
+
+#[test]
+fn unite_discards_dense_disjoint_slivers_at_result_precision() {
+    unite_dense_masks(2_780.0, 1.0, 0.25, 1.0, StripResult::Removed);
+}
+
+#[test]
+fn unite_discards_interleaved_clipped_slivers() {
+    for slope in [1.0, 0.7] {
+        unite_dense_masks(0.5, 1.0, 0.25, slope, StripResult::Removed);
+    }
+}
+
+#[test]
+fn unite_joins_overlapping_clipped_slivers_in_separate_bands() {
+    unite_dense_masks(0.8, 2.0, 0.9, 1.0, StripResult::Joined);
+}
+
+#[test]
+fn unite_retries_the_slant_of_an_isolated_dense_region() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 1.0, 1.0);
+    let apart = rect(&mut s, 3_000.0, 0.0, 4_000.0, 10.0);
+    let strips = diagonal_strips(1_600, 0.0, 3.0, 2.0, 1.0);
+    let expected = strips.len();
+    s.edit("diagonal strips", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(art).unwrap().kind else { panic!("expected a path") };
+        *path = PathData::new(strips);
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    let params = json!({"precision": 1.0});
+    let single = ids(&s.execute("object.pathfinder.unite", &params).unwrap())[0];
+    assert_eq!(path_of(&s, single).0.subpaths.len(), expected);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("select.set", &json!({"ids": [art.0, apart.0]})).unwrap();
+    let result = ids(&s.execute("object.pathfinder.unite", &params).unwrap())[0];
+    let (outline, _) = path_of(&s, result);
+    assert_eq!(outline.subpaths.len(), expected + 1);
+    let apart_bounds = bounds(&s, result);
+    assert!(apart_bounds.x1 > 6_900.0, "{apart_bounds:?}");
+}
+
+enum StripResult {
+    Separate,
+    Joined,
+    Removed,
+}
+
+fn diagonal_strips(count: u32, y: f64, spacing: f64, thickness: f64, slope: f64) -> Vec<SubPath> {
+    (0..count)
+        .map(|i| {
+            let y = y + spacing * f64::from(i);
+            SubPath::polyline(
+                &[
+                    Point::new(0.0, y),
+                    Point::new(2_000.0, y + 2_000.0 * slope),
+                    Point::new(2_000.0, y + 2_000.0 * slope + thickness),
+                    Point::new(0.0, y + thickness),
+                ],
+                true,
+            )
+        })
+        .collect()
+}
+
+fn unite_dense_masks(offset: f64, spacing: f64, thickness: f64, slope: f64, expected: StripResult) {
+    let mut s = session();
+    let mut selected = Vec::new();
+    let strip_count = 800;
+    for y in [0.0, offset] {
+        let art = rect(&mut s, 0.0, y, 1.0, 1.0);
+        // Keep the comparison count below the limit for either mask, with enough overlapping
+        // edge bounds to exceed it when both regions share a sweep.
+        let strips = diagonal_strips(strip_count, y, spacing, thickness, slope);
+        s.edit("diagonal strips", |d, _| {
+            let NodeKind::Path { path, .. } = &mut d.node_mut(art).unwrap().kind else { panic!("expected a path") };
+            *path = PathData::new(strips);
+            Ok(())
+        })
+        .unwrap();
+        let mask = rect(&mut s, 10.0, y, 1_980.0, 4_500.0);
+        selected.push(clip_group(&mut s, &[art, mask]).0);
+    }
+    let square = rect(&mut s, 2_100.0, 0.0, 10.0, 10.0);
+    let square_bounds = bounds(&s, square);
+    for grouped in [false, true] {
+        let mut operands = selected.clone();
+        if grouped {
+            // Unite prepares this group into a single operand containing both dense regions.
+            s.execute("select.set", &json!({"ids": operands})).unwrap();
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            operands = vec![group];
+        }
+        operands.push(square.0);
+        s.execute("select.set", &json!({"ids": operands})).unwrap();
+        let result = ids(&s.execute("object.pathfinder.unite", &json!({"precision": 1.0})).unwrap());
+        assert_eq!(result.len(), 1);
+        let (path, _) = path_of(&s, result[0]);
+        let contours: Vec<_> = path.subpaths.iter().map(|subpath| subpath.anchors.control_bounds().unwrap()).collect();
+        assert_eq!(contours.iter().filter(|b| close(**b, square_bounds, 1e-6)).count(), 1);
+        match expected {
+            StripResult::Separate => {
+                for y in [0.0, offset] {
+                    let band = Rect::new(10.0, y + 10.0 * slope, 1_990.0, y + 1_990.0 * slope + spacing * f64::from(strip_count - 1) + thickness);
+                    let inside = contours.iter().filter(|b| close(b.intersect(band), **b, 1e-6)).count();
+                    assert_eq!(inside, strip_count as usize, "grouped {grouped}, band at {y}");
+                }
+                assert_eq!(contours.len(), 2 * strip_count as usize + 1);
+            }
+            StripResult::Joined => {
+                assert_eq!(contours.len(), strip_count as usize + 1);
+                let first = Rect::new(10.0, 10.0 * slope, 1_990.0, 1_990.0 * slope + offset + thickness);
+                assert!(contours.iter().any(|b| close(*b, first, 1e-6)));
+            }
+            StripResult::Removed => assert_eq!(contours.len(), 1),
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn unite_names_the_result_from_the_backmost_visible_clipped_source() {
+    for (grouped, tall, named_group) in [(false, false, false), (false, true, false), (true, false, false), (true, false, true)] {
+        let mut s = session();
+        let height = if tall { 2.0 } else { 0.5 };
+        let strip = rect(&mut s, 0.0, 10.0 - height, 10.0, 10.0);
+        let square = rect(&mut s, 20.0, 0.0, 10.0, 10.0);
+        name_sources(&mut s, strip, square, [Some("strip"), Some("square")]);
+        let mask = rect(&mut s, 0.0, 0.0, 30.0, 10.0);
+        let selected = if grouped {
+            let group = clip_group(&mut s, &[strip, square, mask]);
+            let other = rect(&mut s, 40.0, 0.0, 10.0, 10.0);
+            if named_group {
+                name_sources(&mut s, group, other, [Some("masked-group"), None]);
+            }
+            vec![group.0, other.0]
+        } else {
+            let group = clip_group(&mut s, &[strip, mask]);
+            s.execute("object.arrange.sendToBack", &json!({"ids": [group.0]})).unwrap();
+            vec![group.0, square.0]
+        };
+        s.execute("select.set", &json!({"ids": selected})).unwrap();
+        let result = ids(&s.execute("object.pathfinder.unite", &json!({"precision": 1.0})).unwrap())[0];
+        let expected = if named_group {
+            "masked-group"
+        } else if tall {
+            "strip"
+        } else {
+            "square"
+        };
+        assert_eq!(node(&s, result).name.as_deref(), Some(expected), "grouped {grouped}, tall {tall}");
+        check_svg_name(&s, result, expected);
+    }
+}
+
+#[test]
+fn unite_keeps_metadata_from_clipped_leaves_that_survive_together() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    for (named_group, alongside) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut s = session();
+        let square = alongside.then(|| rect(&mut s, 30.0, 0.0, 10.0, 10.0));
+        let back_sliver = rect(&mut s, 0.0, 4.0, 10.0, 0.5);
+        let lower = rect(&mut s, 0.0, 0.0, 10.0, 0.8);
+        let upper = rect(&mut s, 0.0, 0.8, 10.0, 0.8);
+        let front_sliver = rect(&mut s, 0.0, 8.0, 10.0, 0.5);
+        name_sources(&mut s, back_sliver, lower, [Some("back sliver"), Some("joined strip")]);
+        if let Some(square) = square {
+            set_fill(&mut s, square, red);
+        }
+        set_fill(&mut s, upper, blue);
+        set_fill(&mut s, front_sliver, red);
+        let mask = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        let group = clip_group(&mut s, &[back_sliver, lower, upper, front_sliver, mask]);
+        if named_group {
+            s.edit("name group", |d, _| {
+                d.node_mut(group).unwrap().name = Some("masked-group".into());
+                Ok(())
+            })
+            .unwrap();
+        }
+        let selected: Vec<_> = square.into_iter().chain([group]).map(|id| id.0).collect();
+        s.execute("select.set", &json!({"ids": selected})).unwrap();
+        let result = ids(&s.execute("object.pathfinder.unite", &json!({"precision": 1.0})).unwrap())[0];
+        let (path, _) = path_of(&s, result);
+        assert_eq!(path.subpaths.len(), if alongside { 2 } else { 1 });
+        assert!(path.subpaths.iter().any(|sub| sub.anchors.control_bounds().is_some_and(|b| close(b, Rect::new(0.0, 0.0, 10.0, 1.6), 1e-6))));
+        assert_eq!(node(&s, result).appearance.fill_paint(), Paint::solid(blue));
+        let expected = if named_group { "masked-group" } else { "joined strip" };
+        assert_eq!(node(&s, result).name.as_deref(), Some(expected));
+        if named_group {
+            check_svg_name(&s, result, expected);
+        }
+    }
+}
+
+#[test]
+fn unite_uses_final_outline_for_clipped_metadata_with_visible_art() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    for (multiple_roots, clip_together) in [(false, true), (true, true), (true, false)] {
+        let mut s = session();
+        let lower = rect(&mut s, 0.0, 0.0, 10.0, 0.8);
+        let square = rect(&mut s, 20.0, 0.0, 10.0, 10.0);
+        let upper = rect(&mut s, 0.0, 0.8, 10.0, 0.8);
+        name_sources(&mut s, lower, square, [Some("joined strip"), Some("square")]);
+        set_fill(&mut s, square, red);
+        set_fill(&mut s, upper, blue);
+        let mask = rect(&mut s, 0.0, 0.0, 30.0, 10.0);
+        let mut selected = if clip_together {
+            vec![clip_group(&mut s, &[lower, square, upper, mask]).0]
+        } else {
+            name_sources(&mut s, lower, mask, [None, None]);
+            let lower_group = clip_group(&mut s, &[lower, mask]);
+            name_sources(&mut s, lower_group, square, [Some("joined strip"), Some("square")]);
+            s.execute("object.arrange.sendToBack", &json!({"ids": [lower_group.0]})).unwrap();
+            let upper_mask = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+            vec![lower_group.0, square.0, clip_group(&mut s, &[upper, upper_mask]).0]
+        };
+        if multiple_roots && clip_together {
+            let back = rect(&mut s, 40.0, 0.0, 10.0, 10.0);
+            s.execute("object.arrange.sendToBack", &json!({"ids": [back.0]})).unwrap();
+            selected.push(back.0);
+        }
+        s.execute("select.set", &json!({"ids": selected})).unwrap();
+        let result = ids(&s.execute("object.pathfinder.unite", &json!({"precision": 1.0})).unwrap())[0];
+        assert!(
+            path_of(&s, result)
+                .0
+                .subpaths
+                .iter()
+                .any(|sub| { sub.anchors.control_bounds().is_some_and(|b| close(b, Rect::new(0.0, 0.0, 10.0, 1.6), 1e-6)) })
+        );
+        assert_eq!(node(&s, result).appearance.fill_paint(), Paint::solid(blue));
+        assert_eq!(node(&s, result).name.as_deref(), Some("joined strip"));
+    }
+}
+
+#[test]
+fn unite_uses_the_top_visible_clip_style_at_result_precision() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    for (grouped, alongside) in [(false, true), (true, true), (true, false)] {
+        for (visible_height, expected) in [(0.5, red), (2.0, blue)] {
+            let mut s = session();
+            let other = (grouped && alongside).then(|| rect(&mut s, 5.0, 0.0, 10.0, 10.0));
+            let red_art = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+            let blue_art = rect(&mut s, 20.0, 15.0 - visible_height, 10.0, 10.0);
+            set_fill(&mut s, red_art, red);
+            set_fill(&mut s, blue_art, blue);
+            let mask = rect(&mut s, 0.0, 0.0, 30.0, 15.0);
+            let mut selected = if grouped {
+                vec![clip_group(&mut s, &[red_art, blue_art, mask]).0]
+            } else {
+                vec![red_art.0, clip_group(&mut s, &[blue_art, mask]).0]
+            };
+            selected.extend(other.map(|id| id.0));
+            s.execute("select.set", &json!({"ids": selected})).unwrap();
+            let result = ids(&s.execute("object.pathfinder.unite", &json!({"precision": 1.0})).unwrap());
+            assert_eq!(path_of(&s, result[0]).0.subpaths.len(), if expected == red { 1 } else { 2 });
+            assert_eq!(
+                node(&s, result[0]).appearance.fill_paint(),
+                Paint::solid(expected),
+                "grouped {grouped}, alongside {alongside}, strip {visible_height}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unite_skips_metadata_from_a_group_with_an_empty_union() {
+    for group_in_front in [false, true] {
+        let mut s = session();
+        let group_of_lines = |s: &mut Session| {
+            let lines =
+                [20.0, 40.0].map(|y| s.execute("shape.line", &json!({"x1": 10.0, "y1": y, "x2": 90.0, "y2": y})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": lines})).unwrap();
+            NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap())
+        };
+        let (square, group) = if group_in_front {
+            (rect(&mut s, 0.0, 0.0, 100.0, 100.0), group_of_lines(&mut s))
+        } else {
+            let group = group_of_lines(&mut s);
+            (rect(&mut s, 0.0, 0.0, 100.0, 100.0), group)
+        };
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        set_fill(&mut s, square, red);
+        name_sources(&mut s, square, group, [Some("Square"), Some("Lines")]);
+        s.execute("select.set", &json!({"ids": [square.0, group.0]})).unwrap();
+        let output = s.execute("object.pathfinder.unite", &json!({})).unwrap();
+        assert_eq!(output["warning"], crate::cmd::SHAPE_MODE_OPEN_PATH_NO_AREA);
+        let result = node(&s, ids(&output)[0]);
+        assert_eq!(result.appearance.fill_paint(), Paint::solid(red));
+        assert_eq!(result.name.as_deref(), Some("Square"));
+    }
+}
+
+fn dense_clipped_source(s: &mut Session) -> (NodeId, NodeId) {
+    let art = rect(s, -100.0, -100.0, 3_000.0, 5_000.0);
+    let holes = diagonal_strips(800, 0.0, 3.0, 2.0, 1.0);
+    s.edit("Add diagonal holes", |d, _| {
+        let NodeKind::Path { path, rule, .. } = &mut d.node_mut(art).unwrap().kind else { panic!("expected a path") };
+        path.subpaths.extend(holes);
+        *rule = FillRule::EvenOdd;
+        Ok(())
+    })
+    .unwrap();
+    // The enclosing rectangle keeps the holes in one band. The outline fits one sweep,
+    // while intersecting it with another copy exceeds the sweep budget.
+    let mask = rect(s, -200.0, -200.0, 3_500.0, 5_500.0);
+    (clip_group(s, &[art, mask]), art)
+}
+
+#[test]
+fn unite_keeps_metadata_from_its_sole_clipped_source() {
+    let mut s = session();
+    let (group, art) = dense_clipped_source(&mut s);
+    let color = Color::rgb(0.0, 0.3, 0.8);
+    name_sources(&mut s, group, art, [Some("Slit panel"), None]);
+    set_fill(&mut s, art, color);
+    s.execute("select.set", &json!({ "ids": [group.0] })).unwrap();
+    let output = s.execute("object.pathfinder.unite", &json!({})).unwrap();
+    let result = ids(&output)[0];
+    assert_eq!(node(&s, result).name.as_deref(), Some("Slit panel"));
+    assert_eq!(node(&s, result).appearance.fill_paint(), Paint::solid(color));
+    assert!(path_of(&s, result).0.subpaths.len() > 1, "the outline still has holes");
+}
+
+#[test]
+fn unite_reports_unresolved_clipped_metadata_without_editing_art() {
+    let mut s = session();
+    let back = rect(&mut s, -90.0, -90.0, 10.0, 10.0);
+    let (group, _) = dense_clipped_source(&mut s);
+    for name in [None, Some("Slit panel")] {
+        name_sources(&mut s, group, back, [name, None]);
+        s.execute("select.set", &json!({"ids": [back.0, group.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let undo_count = s.doc().unwrap().history.undo.len();
+        let error = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("cannot determine which clipped objects contribute"), "{error}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+        assert_eq!(s.doc().unwrap().selection.objects, [back, group]);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_count);
+    }
+}
+
+/// The Shape Modes that build one planar map of every shape say the stack is too complex, and
+/// leave the art and the undo history as they were, instead of reporting an empty result.
+#[test]
+fn shape_modes_refuse_a_stack_too_complex_for_their_map() {
+    let mut s = session();
+    let stack = turned_square_stack(&mut s);
+    s.execute("select.set", &json!({"ids": stack.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.minusFront", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("too often to combine; select fewer objects"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// Shape Modes other than Unite unite a group among other objects at the selected precision: a member
+/// thinner than it does not cut, and a thicker one does.
+#[test]
+fn shape_modes_keep_the_precision_for_a_group_among_other_objects() {
+    let mut s = session();
+    let back = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let bar = rect(&mut s, -10.0, 49.75, 120.0, 0.5);
+    let notch = rect(&mut s, 90.0, 0.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [bar.0, notch.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [back.0, g]})).unwrap();
+    let r = ids(&s.execute("object.pathfinder.minusFront", &json!({"precision": 1})).unwrap());
+    let (path, rule) = path_of(&s, r[0]);
+    assert_eq!(path.subpaths.len(), 1, "the bar thinner than the precision does not cut the back square in two");
+    assert!((craft_pathops::area(&path, rule) - (10_000.0 - 200.0)).abs() < 1.0, "the thicker member cuts a notch");
+}
+
+/// A group whose union is empty still occupies its position for Intersect and Minus. A group
+/// of lines keeps the Outline Stroke hint. An empty result leaves the art and history intact.
+#[test]
+fn shape_modes_keep_a_group_with_an_empty_union_as_an_operand() {
+    fn bars_of(s: &mut Session) -> u64 {
+        let ids = [rect(s, -10.0, 20.0, 120.0, 0.5), rect(s, -10.0, 70.0, 120.0, 0.5)];
+        s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+    fn lines_of(s: &mut Session) -> u64 {
+        let ids = [
+            s.execute("shape.line", &json!({"x1": -10, "y1": 20, "x2": 110, "y2": 20})).unwrap()["id"].as_u64().unwrap(),
+            s.execute("shape.line", &json!({"x1": -10, "y1": 70, "x2": 110, "y2": 70})).unwrap()["id"].as_u64().unwrap(),
+        ];
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    type Build = fn(&mut Session) -> u64;
+    // The group builder, its name, the operation, whether the group is behind the square,
+    // and whether the error names Outline Stroke.
+    let cases: [(Build, &str, &str, bool, bool); 6] = [
+        (bars_of, "bars", "intersect", false, false),
+        (bars_of, "bars", "minusFront", true, false),
+        (bars_of, "bars", "minusBack", false, false),
+        (lines_of, "lines", "intersect", false, true),
+        (lines_of, "lines", "minusFront", true, true),
+        (lines_of, "lines", "minusBack", false, true),
+    ];
+    for (build, what, op, behind, named) in cases {
+        let mut s = session();
+        let (back, front) = if behind {
+            let group = build(&mut s);
+            (group, rect(&mut s, 0.0, 0.0, 100.0, 100.0).0)
+        } else {
+            let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0).0;
+            (square, build(&mut s))
+        };
+        s.execute("select.set", &json!({"ids": [back, front]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let result = s.execute(&format!("object.pathfinder.{op}"), &json!({"precision": 1}));
+        let Err(error) = result else { panic!("{what}, {op} should find an empty result: {result:?}") };
+        let error = error.to_string();
+        assert!(error.contains("produced an empty result"), "{what}, {op}: {error}");
+        assert_eq!(error.contains("Outline Stroke"), named, "{what}, {op}: {error}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{what}, {op}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{what}, {op}");
+    }
+
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let group = bars_of(&mut s);
+    s.execute("select.set", &json!({"ids": [square.0, group]})).unwrap();
+    let result = ids(&s.execute("object.pathfinder.exclude", &json!({"precision": 1})).unwrap());
+    let [only] = result.as_slice() else { panic!("Exclude should keep only the square: {result:?}") };
+    assert!((area_of(&s, *only) - 10_000.0).abs() < 1.0, "Exclude leaves the empty group out");
+}
+
+/// A path of 3,000 chords through one center: every pair of their bounds overlaps there, so the
+/// path is too complex to combine on its own.
+fn too_complex_star(s: &mut Session) -> NodeId {
+    let id = rect(s, 0.0, 0.0, 1.0, 1.0);
+    let star: Vec<Point> = (0..3_000)
+        .map(|i| {
+            let a = i as f64 * std::f64::consts::PI * (1.0 + 1.0 / 3_000.0);
+            Point::new(200.0 + 100.0 * a.cos(), 200.0 + 100.0 * a.sin())
+        })
+        .collect();
+    s.edit("star", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        *path = PathData::new(vec![SubPath::polyline(&star, true)]);
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+/// One path too complex to unite on its own is an error that says so.
+#[test]
+fn unite_reports_one_path_too_complex_to_combine() {
+    let mut s = session();
+    let id = too_complex_star(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Unite: the shapes cross themselves and each other too often to combine"), "{e}");
+    assert!(s.doc().unwrap().doc.node(id).is_some());
+}
+
+/// A group among other objects whose union is too complex stops a Shape Mode with an error that
+/// names the operation and the shapes too complex to combine, and leaves the art as it was.
+#[test]
+fn shape_modes_report_a_group_too_complex_to_unite() {
+    let mut s = session();
+    let back = rect(&mut s, 150.0, 150.0, 100.0, 100.0);
+    let star = too_complex_star(&mut s);
+    let member = rect(&mut s, 400.0, 400.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [star.0, member.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [back.0, g]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.minusFront", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Minus Front: the shapes cross themselves and each other too often to combine") && !e.contains("select fewer"), "{e}");
+    assert!(s.doc().unwrap().doc.node(back).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// Two objects that each fit one sweep but are too complex together stop Unite with an error, and the art stays.
+#[test]
+fn unite_reports_two_objects_too_complex_together() {
+    fn replace_path(s: &mut Session, id: NodeId, replacement: PathData) {
+        s.edit("strips", |d, _| {
+            let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected a path") };
+            *path = replacement;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 1.0, 1.0);
+    let b = rect(&mut s, 0.0, 0.0, 1.0, 1.0);
+    // The long edges of one object's strips do not overlap one another; each of the 2,400 long
+    // edges of the horizontal strips crosses each of the 2,400 of the vertical ones.
+    let horizontal = PathData::new(
+        (0..1_200)
+            .map(|i| {
+                let y = i as f64 * 1.5;
+                SubPath::polyline(&[Point::new(0.0, y), Point::new(2000.0, y), Point::new(2000.0, y + 0.5), Point::new(0.0, y + 0.5)], true)
+            })
+            .collect(),
+    );
+    let vertical = PathData::new(
+        (0..1_200)
+            .map(|i| {
+                let x = i as f64 * 1.5;
+                SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 0.5, 0.0), Point::new(x + 0.5, 2000.0), Point::new(x, 2000.0)], true)
+            })
+            .collect(),
+    );
+    replace_path(&mut s, a, horizontal);
+    replace_path(&mut s, b, vertical);
+    let (a_path, a_rule) = path_of(&s, a);
+    let (b_path, b_rule) = path_of(&s, b);
+    for operand in [(&a_path, a_rule), (&b_path, b_rule)] {
+        assert!(craft_pathops::try_unite_all_with(&[operand], craft_pathops::DEFAULT_PRECISION).is_ok(), "one sweep must accept each object");
+    }
+    assert!(
+        matches!(
+            craft_pathops::try_unite_all_with(&[(&a_path, a_rule), (&b_path, b_rule)], craft_pathops::DEFAULT_PRECISION),
+            Err(craft_pathops::PathOpsError::TooComplex)
+        ),
+        "one sweep must refuse both objects together"
+    );
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Unite: the shapes cross themselves and each other too often to combine"), "{e}");
+    assert!(s.doc().unwrap().doc.node(a).is_some());
+    assert!(s.doc().unwrap().doc.node(b).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
 fn name_sources(s: &mut Session, a: NodeId, b: NodeId, names: [Option<&str>; 2]) {
@@ -779,10 +1608,10 @@ fn auto_simplify_keeps_the_shape_within_a_400th_of_its_size() {
     let result = path_of(&s, id).0.clone();
     assert!(result.anchor_count() < original.anchor_count() / 2, "{}", result.anchor_count());
     // How far each point along the original lies from the nearest point of the result.
-    use vectorcraft_geom::ParamCurve;
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::ParamCurve;
+    use craft_geom::kurbo::ParamCurveNearest;
     let fitted = &result.subpaths[0];
-    let off = |p: vectorcraft_geom::Point| {
+    let off = |p: craft_geom::Point| {
         (0..fitted.segment_count()).map(|i| fitted.segment(i).nearest(p, 1e-9).distance_sq.sqrt()).fold(f64::INFINITY, f64::min)
     };
     let sp = &original.subpaths[0];
@@ -1066,6 +1895,339 @@ fn clean_up_removes_junk() {
     assert!(d.node(unpainted).is_none() && d.node(stray).is_none() && d.node(empty).is_none());
 }
 
+/// A path drawn by `d`, filled black with no stroke.
+fn filled(s: &mut Session, d: &str) -> NodeId {
+    let id = NodeId(s.execute("path.create", &json!({ "d": d })).unwrap()["id"].as_u64().unwrap());
+    fill_only(s, id);
+    id
+}
+
+fn fill_only(s: &mut Session, id: NodeId) {
+    s.edit("t", |d, _| {
+        d.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Hairline Slivers' test art: (the slivers, the shapes with a width).
+fn sliver_art(s: &mut Session) -> (Vec<NodeId>, Vec<NodeId>) {
+    // A triangle whose third anchor lies 0.002 pt from its first: diagonal, so its bounds are wide
+    // and tall. A long one across the page. A compound path of two slivers.
+    let triangle = filled(s, "M10 10 L50 40 L10.001 10.0015 Z");
+    let long = filled(s, "M20 500 L780 20 L20.0005 500.001 Z");
+    let a = filled(s, "M300 300 L340 330 L300.001 300.0015 Z");
+    let b = filled(s, "M300 350 L340 380 L300.001 350.0015 Z");
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let two = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    fill_only(s, two);
+    // Kept: a diagonal strip 0.2 pt across (0.07 mm), a dot 0.3 pt round, a stroked sliver (it
+    // draws a line), an open path, and a compound path of a sliver and a square.
+    let strip = filled(s, "M100 100 L180 160 L180.12 159.84 L100.12 99.84 Z");
+    let dot = NodeId(s.execute("shape.ellipse", &json!({"x": 400, "y": 400, "width": 0.3, "height": 0.3})).unwrap()["id"].as_u64().unwrap());
+    fill_only(s, dot);
+    let stroked = filled(s, "M200 10 L240 40 L200.001 10.0015 Z");
+    s.edit("t", |d, _| {
+        d.node_mut(stroked).unwrap().appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 0.0)), 1.0).into();
+        Ok(())
+    })
+    .unwrap();
+    let open = filled(s, "M500 10 L540 40 L500.001 10.0015");
+    let c = filled(s, "M600 300 L640 330 L600.001 300.0015 Z");
+    let square = filled(s, "M600 400 L620 400 L620 420 L600 420 Z");
+    s.execute("select.set", &json!({"ids": [c.0, square.0]})).unwrap();
+    let mixed = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    fill_only(s, mixed);
+    s.execute("select.none", &json!({})).unwrap();
+    (vec![triangle, long, two], vec![strip, dot, stroked, open, mixed])
+}
+
+#[test]
+fn clean_up_removes_hairline_slivers_and_keeps_shapes_with_a_width() {
+    let mut s = session();
+    let (slivers, kept) = sliver_art(&mut s);
+    // Off by default.
+    assert_eq!(s.execute("object.path.cleanUp", &json!({})).unwrap()["removed"], 0);
+    // A sliver with no fill and no stroke is Unpainted Objects' to remove, and one whose fill is
+    // at 0 % opacity paints nothing either.
+    let unpainted = filled(&mut s, "M700 10 L740 40 L700.001 10.0015 Z");
+    let clear = filled(&mut s, "M700 60 L740 90 L700.001 60.0015 Z");
+    s.edit("t", |d, _| {
+        d.node_mut(unpainted).unwrap().appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        let mut a = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), Paint::None, 0.0);
+        if let Some(vectorcraft_doc::AppearanceItem::Fill(f)) = a.items.first_mut() {
+            f.opacity = 0.0;
+        }
+        d.node_mut(clear).unwrap().appearance = a.into();
+        Ok(())
+    })
+    .unwrap();
+    let kept = [kept, vec![unpainted, clear]].concat();
+    let undo = s.doc().unwrap().history.undo.len();
+    let only = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true});
+    let r = s.execute("object.path.cleanUp", &only).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(slivers.iter().all(|id| d.node(*id).is_none()), "slivers left");
+    for (k, id) in kept.iter().enumerate() {
+        assert!(d.node(*id).is_some(), "shape {k} with a width went");
+    }
+    assert_eq!(r["removed"], slivers.len());
+    // One undo step brings every sliver back.
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(slivers.iter().all(|id| s.doc().unwrap().doc.node(*id).is_some()));
+    // A wider width (0.255 pt) takes the 0.2 pt strip too, and still keeps the dot.
+    let wide = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true, "sliverWidth": "0.09 mm"});
+    assert_eq!(s.execute("object.path.cleanUp", &wide).unwrap()["removed"], slivers.len() + 1);
+    assert!(s.doc().unwrap().doc.node(kept[0]).is_none() && s.doc().unwrap().doc.node(kept[1]).is_some());
+}
+
+/// Select › Object › Hairline Slivers selects what Clean Up removes, and neither takes hidden or
+/// locked slivers.
+#[test]
+fn select_hairline_slivers_selects_what_clean_up_removes() {
+    let mut s = session();
+    let (slivers, _) = sliver_art(&mut s);
+    let hidden = filled(&mut s, "M10 200 L50 230 L10.001 200.0015 Z");
+    let locked = filled(&mut s, "M10 250 L50 280 L10.001 250.0015 Z");
+    s.edit("t", |d, _| {
+        d.node_mut(hidden).unwrap().visible = false;
+        d.node_mut(locked).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("select.object.hairlineSlivers", &json!({})).unwrap();
+    assert_eq!(r["count"], slivers.len());
+    let mut selected: Vec<NodeId> = s.doc().unwrap().selection.objects.to_vec();
+    selected.sort_unstable();
+    let mut want = slivers.clone();
+    want.sort_unstable();
+    assert_eq!(selected, want);
+    // Inside an isolated group, only the slivers in it are selected.
+    let inner = filled(&mut s, "M10 300 L50 330 L10.001 300.0015 Z");
+    let square = filled(&mut s, "M100 300 L120 300 L120 320 L100 320 Z");
+    s.execute("select.set", &json!({"ids": [inner.0, square.0]})).unwrap();
+    let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    // A sliver in a group is selected as Clean Up finds it.
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], slivers.len() + 1);
+    assert!(s.doc().unwrap().selection.objects.contains(&inner));
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 1);
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), vec![inner]);
+    s.execute("object.exitIsolation", &json!({})).unwrap();
+    // A template layer that was unlocked afterward.
+    let template = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let traced = filled(&mut s, "M10 350 L50 380 L10.001 350.0015 Z");
+    s.edit("t", |d, _| {
+        let n = d.node_mut(template).unwrap();
+        if let NodeKind::Layer { template, .. } = &mut n.kind {
+            *template = true;
+        }
+        n.locked = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.doc().unwrap().doc.node(template).unwrap().is_template());
+    s.execute("select.object.hairlineSlivers", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().selection.objects.contains(&traced));
+    let only = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true});
+    s.execute("object.path.cleanUp", &only).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(hidden).is_some() && d.node(locked).is_some() && d.node(traced).is_some());
+}
+
+/// Hairline Slivers leaves alone a sliver with an effect on its fill, the members of a Live Paint
+/// group and of type's glyph outlines, a sliver that its group's stroke draws along, and a layer's
+/// clipping path; Clean Up's other options keep the layer's clipping path too.
+#[test]
+fn hairline_slivers_leave_effects_live_paint_and_clipping_layers_alone() {
+    let mut s = session();
+    let only = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true});
+    let rough = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
+    s.execute("select.set", &json!({"ids": [rough.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "item": 0})).unwrap();
+    let a = filled(&mut s, "M100 100 L140 130 L100.001 100.0015 Z");
+    let square = filled(&mut s, "M90 90 L150 90 L150 150 L90 150 Z");
+    s.execute("select.set", &json!({"ids": [a.0, square.0]})).unwrap();
+    s.execute("livePaint.make", &json!({})).unwrap();
+    // A group's own 5 pt stroke draws along its member.
+    let member = filled(&mut s, "M200 200 L240 230 L200.001 200.0015 Z");
+    s.execute("select.set", &json!({"ids": [member.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("t", |d, _| {
+        d.node_mut(group).unwrap().appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 0.0)), 5.0).into();
+        Ok(())
+    })
+    .unwrap();
+    // A thin part of type's glyph outlines.
+    let glyph = filled(&mut s, "M300 200 L340 230 L300.001 200.0015 Z");
+    s.execute("select.set", &json!({"ids": [glyph.0]})).unwrap();
+    let outlines = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("t", |d, _| {
+        d.node_mut(outlines).unwrap().extras_mut().type_outlines = true;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 0);
+    assert_eq!(s.execute("object.path.cleanUp", &only).unwrap()["removed"], 0);
+    // A layer clipped by a thin compound path: neither Hairline Slivers nor Unpainted Objects
+    // removes the clipping path.
+    let layer = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    filled(&mut s, "M300 300 L400 300 L400 400 L300 400 Z");
+    let b = filled(&mut s, "M300 300 L340 330 L300.001 300.0015 Z");
+    let c = filled(&mut s, "M300 350 L340 380 L300.001 350.0015 Z");
+    s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+    let clip = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert!(s.doc().unwrap().doc.node(layer).unwrap().clips());
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 0);
+    s.execute("object.path.cleanUp", &only).unwrap();
+    assert!(s.doc().unwrap().doc.node(clip).is_some(), "the layer's clipping path went");
+    // A clip group whose clipping path is a sliver.
+    let art = filled(&mut s, "M300 500 L400 500 L400 600 L300 600 Z");
+    let mask = filled(&mut s, "M300 500 L340 530 L300.001 500.0015 Z");
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    // A guide drawn as a sliver, and a sliver with an effect on its stroke.
+    let guide = filled(&mut s, "M400 10 L440 40 L400.001 10.0015 Z");
+    let stroke_fx = filled(&mut s, "M450 10 L490 40 L450.001 10.0015 Z");
+    s.edit("t", |d, _| {
+        if let NodeKind::Path { guide, .. } = &mut d.node_mut(guide).unwrap().kind {
+            *guide = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [stroke_fx.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "item": 1})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 0);
+    s.execute("object.path.cleanUp", &only).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(mask).is_some(), "the clip group's clipping path went");
+    assert!(d.node(guide).is_some() && d.node(stroke_fx).is_some(), "a guide or a sliver with a stroke effect went");
+    // A layer clipped by a group (as an opened file can have it): its sliver member clips too.
+    let layer = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    filled(&mut s, "M500 500 L600 500 L600 600 L500 600 Z");
+    let bare = filled(&mut s, "M500 500 L540 530 L500.001 500.0015 Z");
+    s.execute("select.set", &json!({"ids": [bare.0]})).unwrap();
+    let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("t", |d, _| {
+        if let NodeKind::Layer { clip, children, .. } = &mut d.node_mut(layer).unwrap().kind {
+            *clip = true;
+            let i = children.iter().position(|c| c.id == g).unwrap();
+            let c = children.remove(i);
+            children.insert(0, c);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.doc().unwrap().doc.node(layer).unwrap().clips());
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 0);
+    s.execute("object.path.cleanUp", &only).unwrap();
+    assert!(s.doc().unwrap().doc.node(bare).is_some(), "the clipping group's member went");
+}
+
+/// A sliver on a locked artboard is left alone.
+#[test]
+fn hairline_slivers_leave_art_on_a_locked_artboard_alone() {
+    let mut s = session();
+    let sliver = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
+    s.edit("t", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let only = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true});
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 0);
+    assert_eq!(s.execute("object.path.cleanUp", &only).unwrap()["removed"], 0);
+    assert!(s.doc().unwrap().doc.node(sliver).is_some());
+}
+
+/// A sliver at 0 % opacity, and one in a group at 0 % opacity, paint nothing and are left alone.
+#[test]
+fn hairline_slivers_leave_art_at_zero_opacity_alone() {
+    let mut s = session();
+    let clear = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
+    let member = filled(&mut s, "M100 10 L140 40 L100.001 10.0015 Z");
+    s.execute("select.set", &json!({"ids": [member.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let seen = filled(&mut s, "M200 10 L240 40 L200.001 10.0015 Z");
+    s.edit("t", |d, _| {
+        d.node_mut(clear).unwrap().opacity = 0.0;
+        d.node_mut(group).unwrap().opacity = 0.0;
+        d.node_mut(seen).unwrap().opacity = 0.5;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let only = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true});
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 1);
+    assert_eq!(s.execute("object.path.cleanUp", &only).unwrap()["removed"], 1);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(clear).is_some() && d.node(member).is_some(), "a sliver at 0 % opacity went");
+    assert!(d.node(seen).is_none(), "a sliver at 50 % opacity stayed");
+}
+
+/// A shape too complex to measure is kept, and both commands say how many there were.
+#[test]
+fn hairline_slivers_keep_shapes_too_complex_to_measure_and_count_them() {
+    let mut s = session();
+    let sliver = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
+    // A closed zigzag of more anchors than one shape is measured with.
+    let n = craft_pathops::MAX_THICKNESS_PIECES + 1;
+    let anchors = (0..n).map(|k| craft_geom::Anchor::corner(kurbo::Point::new(100.0 + k as f64 * 0.001, 100.0 + (k % 2) as f64))).collect();
+    let huge = filled(&mut s, "M100 100 L110 100 L110 110 Z");
+    s.edit("t", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(huge).unwrap().kind {
+            *path = PathData::single(craft_geom::SubPath::new(anchors, true));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("select.object.hairlineSlivers", &json!({})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains('1')), "{r}");
+    let only = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true});
+    let r = s.execute("object.path.cleanUp", &only).unwrap();
+    assert_eq!(r["removed"], 1);
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains('1')), "{r}");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(sliver).is_none() && d.node(huge).is_some());
+}
+
+/// The width of Hairline Slivers is refused outside 0.001 to 3 pt, or when it is no number, and the
+/// document, the selection and the undo history stay as they were.
+#[test]
+fn hairline_slivers_refuse_a_width_out_of_range() {
+    let mut s = session();
+    sliver_art(&mut s);
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.selection.objects.clone(), st.history.undo.len())
+    };
+    let before = state(&s);
+    for w in [json!(0), json!(-1), json!(0.0005), json!(3.5), json!("thin"), json!(true)] {
+        for (cmd, key) in [("object.path.cleanUp", "sliverWidth"), ("select.object.hairlineSlivers", "width")] {
+            let mut p = serde_json::Map::new();
+            p.insert(key.into(), w.clone());
+            if cmd == "object.path.cleanUp" {
+                p.insert("hairlineSlivers".into(), json!(true));
+            }
+            let r = s.execute(cmd, &Value::Object(p));
+            assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.contains(key)), "{cmd} {w}: {r:?}");
+            assert!(state(&s) == before, "{cmd} {w} changed the document");
+        }
+    }
+    // Both ends of the range are taken.
+    for w in [json!(0.001), json!(3), json!("3 pt")] {
+        assert!(s.execute("select.object.hairlineSlivers", &json!({ "width": w })).is_ok(), "{w}");
+        let p = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true, "sliverWidth": w});
+        assert!(s.execute("object.path.cleanUp", &p).is_ok(), "{w}");
+    }
+}
+
 /// A page-sized square under a ring (a compound path with a square hole), nothing selected.
 fn art_and_ring(s: &mut Session) -> (NodeId, NodeId) {
     let art = rect(s, 0.0, 0.0, 100.0, 100.0);
@@ -1208,8 +2370,10 @@ fn path_commands_refuse_a_param_of_the_wrong_type() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert!(state(&s) == before, "{cmd} {p} changed the document, the selection or the undo history");
     }
-    // Null takes the default: a 10 pt offset with mitered joins.
-    let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": null, "joins": null, "miterLimit": null})).unwrap());
+    // A null is refused; left out, the default is a 10 pt offset with mitered joins.
+    assert!(s.execute("object.path.offsetPath", &json!({"joins": null})).is_err());
+    assert!(state(&s) == before, "a null changes nothing");
+    let r = ids(&s.execute("object.path.offsetPath", &json!({})).unwrap());
     assert!(close(bounds(&s, r[0]), Rect::new(90.0, 90.0, 160.0, 150.0), 1e-2), "{:?}", bounds(&s, r[0]));
     // A distance with a unit, and a join named in capitals.
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
@@ -1219,12 +2383,15 @@ fn path_commands_refuse_a_param_of_the_wrong_type() {
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": "0.05x2 in", "joins": "Bevel"})).unwrap());
     assert!(close(bounds(&s, r[0]), Rect::new(92.8, 92.8, 157.2, 147.2), 1e-2), "{:?}", bounds(&s, r[0]));
-    // Null switches keep Clean Up's defaults, which remove the stray point.
-    let r = s.execute("object.path.cleanUp", &json!({"strayPoints": null, "unpaintedObjects": null, "emptyTextPaths": null})).unwrap();
+    // A null switch is refused; left out, Clean Up's defaults remove the stray point.
+    assert!(s.execute("object.path.cleanUp", &json!({"strayPoints": null})).is_err());
+    let r = s.execute("object.path.cleanUp", &json!({})).unwrap();
     assert_eq!(r["removed"], 1);
-    // Split Into Grid with null counts and a gutter with a unit: two by two, 0.5 in apart.
+    // Split Into Grid refuses a null count; with the counts left out and a gutter with a unit: two
+    // by two, 0.5 in apart.
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
-    let r = ids(&s.execute("object.path.splitIntoGrid", &json!({"rows": null, "columns": null, "gutter": "0.5 in", "addGuides": null})).unwrap());
+    assert!(s.execute("object.path.splitIntoGrid", &json!({"rows": null})).is_err());
+    let r = ids(&s.execute("object.path.splitIntoGrid", &json!({"gutter": "0.5 in"})).unwrap());
     assert_eq!(r.len(), 4);
     assert!(close(bounds(&s, r[0]), Rect::new(100.0, 100.0, 107.0, 102.0), 1e-9), "{:?}", bounds(&s, r[0]));
 }
@@ -1461,12 +2628,16 @@ fn commands_reject_bad_input() {
         ("object.path.offsetPath", json!({"offset": "abc"})),
         ("object.path.offsetPath", json!({"offset": 1e300})),
         ("object.path.simplify", json!({"tolerance": -5})),
+        ("object.path.simplify", json!({"level": 101})),
         ("object.path.splitIntoGrid", json!({"rows": 1e9, "columns": -1})),
         ("text.setStyle", json!({"size": -3})),
         ("type.createOutlines", json!({})),
         ("object.pathfinder.divide", json!({"junk": [1, 2]})),
     ] {
-        let _ = s.execute(c, &p);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let r = s.execute(c, &p);
+        assert!(r.is_err(), "{c} {p}: {r:?}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, undo), "{c} {p}: nothing changes");
     }
 }
 
@@ -1488,7 +2659,7 @@ fn divide_cutting_lines_keep_appearance_unrelated_art_and_one_undo() {
                 Appearance::basic(if line_has_fill { Paint::solid(Color::BLACK) } else { Paint::None }, Paint::solid(Color::rgb(0.8, 0.2, 0.1)), 2.0)
                     .into();
             if curved {
-                let mut bp = vectorcraft_geom::BezPath::new();
+                let mut bp = craft_geom::BezPath::new();
                 bp.move_to((-10.0, 50.0));
                 bp.curve_to((30.0, 15.0), (70.0, 85.0), (110.0, 50.0));
                 n.kind = NodeKind::Path { path: PathData::from_bezpath(&bp), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
@@ -1617,7 +2788,7 @@ fn outline_stroke_preserves_bent_open_fill_and_history() {
 
 #[test]
 fn outline_stroke_mixed_contours_preserve_all_fill() {
-    use vectorcraft_geom::{Anchor, Point, SubPath};
+    use craft_geom::{Anchor, Point, SubPath};
     let mut s = session();
     let id = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
     s.edit("mixed contours", |d, _| {
@@ -1652,7 +2823,7 @@ fn outline_stroke_keeps_open_compound_contours_and_members() {
 }
 
 fn check_outlined_compound_members(mixed: bool) {
-    use vectorcraft_geom::{Anchor, Point, SubPath};
+    use craft_geom::{Anchor, Point, SubPath};
     let mut s = session();
     let outer = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
     let inner = rect(&mut s, 35.0, 35.0, 30.0, 30.0);

@@ -2,7 +2,7 @@ use super::tests_support::*;
 use super::*;
 use craft::automation::actions::{Action, ActionList, ActionStep};
 use craft::quit::CloseAnswer;
-use craft::ui::dialog::{DialogHost, UnsavedChangesDialog};
+use craft::ui::dialog::{DialogHost, HostedUnsavedChangesDialog};
 use vectorcraft_engine::Session;
 
 /// The list index of the first action of the first set: the action the fixtures build and these tests edit.
@@ -89,7 +89,9 @@ fn actions_play_on_the_artboard_active_when_they_play() {
         app.ui.actions.push(Action { set, ..Action::new(name, steps) }).unwrap();
         set_actions(app, 0).len() - 1
     };
+    app.view_mut().unwrap().artboard = 1;
     app.run("edit.copy", json!({})).unwrap();
+    app.view_mut().unwrap().artboard = 0;
     let align = record(&mut app, "Align Left", "object.align", json!({"horizontal": "left", "to": "artboard"}));
     assert_eq!(bounds(&app, &[rect]).x0, boards[0].x0, "aligned to artboard 0 while recording");
     let paste = record(&mut app, "Paste in Place", "edit.pasteInPlace", json!({}));
@@ -505,8 +507,8 @@ fn closing_the_playing_document_ends_a_paced_playback() {
     let close = |app: &mut VectorcraftApp, p: Value| {
         assert_eq!(app.run("file.close", p).unwrap(), json!({"pending": crate::unsaved::KIND}));
         on_host(app, |host, ctx| {
-            host.get_mut::<UnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave);
-            host.confirm::<UnsavedChangesDialog>(ctx)
+            host.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave);
+            host.confirm::<HostedUnsavedChangesDialog>(ctx)
         });
     };
     // Step by Step, the only document closed: no document is active when the next step is due.
@@ -635,6 +637,79 @@ fn an_error_counts_excluded_steps() {
     app.ui.actions.set_step(a, 0, false).unwrap();
     assert_names_step(&play(&mut app, 0, 0).unwrap_err(), 4, "object.align");
     assert_eq!(x(&app), 0.0, "the failing batch changes nothing");
+}
+
+/// A script's `app.doScript` plays the panel's actions with their included steps; an action whose
+/// step `script.run`'s `actions` cannot hold is left out, and a caller's own list is kept.
+#[test]
+fn a_script_plays_the_panels_actions() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let rect = |x: i64| ("shape.rectangle", json!({"x": x, "y": 10, "width": 10, "height": 10}));
+    let bad = json!({"command": "object.move", "params": {"ids": [999_999], "dx": 1, "dy": 1}});
+    let batch = json!({"commands": [{"command": "select.none"}, bad]});
+    let actions = vec![
+        action("Draw", &[rect(0), rect(20), rect(40)]),
+        action("Odd", &[rect(0), ("select.none", json!(5))]),
+        action("Batched", &[("select.none", json!({})), ("command.batch", batch)]),
+    ];
+    push_set(&mut app, "Mine", actions);
+    let draw = model::members(&app.ui.actions, "Mine")[0];
+    app.ui.actions.set_step(draw, 1, false).unwrap();
+    let objects =
+        |app: &VectorcraftApp| app.session.active().map_or(0, |d| d.doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum::<usize>());
+    let undo = app.session.active().map_or(0, |d| d.history.undo.len());
+    app.session.script_frames = false;
+    let source = "app.doScript('Draw', 'Mine'); try { app.doScript('Odd', 'Mine'); } catch (e) { vc.log(e.message); }";
+    let r = app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
+    assert_eq!(r["log"], json!(["the set “Mine” has no action “Odd”"]));
+    assert_eq!(objects(&app), 2, "the excluded step does not run");
+    assert_eq!(app.session.active().map_or(0, |d| d.history.undo.len()), undo + 1);
+    // A failing command of a recorded batch is named by the batch's place and its own.
+    let source = "try { app.doScript('Batched', 'Mine'); } catch (e) { vc.log(e.message); }";
+    let r = app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
+    let m = r["log"][0].as_str().unwrap_or_default();
+    assert!(m.starts_with("action step 2.2 of “Batched” (`object.move`) failed:"), "{m}");
+    let r =
+        app.run("script.run", json!({"source": "try { app.doScript('Draw', 'Mine'); } catch (e) { vc.log(e.message); }", "actions": []})).unwrap();
+    assert_eq!(r["log"], json!(["there is no action set “Mine”"]));
+    assert_eq!(objects(&app), 2);
+}
+
+/// The script that `script.startup.run` runs after the startup scripts (its `then`) plays the
+/// panel's actions too, as File › Scripts runs a script with Run Startup Scripts on.
+#[test]
+fn the_script_after_the_startup_scripts_plays_the_panels_actions() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    push_set(&mut app, "Mine", vec![action("Draw", &[("shape.rectangle", json!({"x": 0, "y": 10, "width": 10, "height": 10}))])]);
+    app.session.script_frames = false;
+    let then = json!({"source": "try { app.doScript('Draw', 'Mine'); vc.log('ok'); } catch (e) { vc.log(e.message); }", "name": "t.js"});
+    let r = app.run("script.startup.run", json!({"reason": "menu", "then": then})).unwrap();
+    assert_eq!(r["then"]["log"], json!(["ok"]), "{r}");
+}
+
+/// The steps a script's `app.doScript` plays act on the view's active artboard, as the panel's
+/// playback does: Align to Artboard in a recorded batch, and Fit to Selected Art.
+#[test]
+fn a_script_plays_the_actions_on_the_active_artboard() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "units": "Points", "artboards": 2})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let align = json!({"command": "object.align", "params": {"horizontal": "left", "to": "artboard"}});
+    let batch = json!({"commands": [align]});
+    push_set(&mut app, "Mine", vec![action("Align", &[("command.batch", batch)]), action("Fit", &[("artboard.fitToSelection", json!({}))])]);
+    let boards = |app: &VectorcraftApp| app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>();
+    let was = boards(&app);
+    app.view_mut().unwrap().artboard = 1;
+    app.session.script_frames = false;
+    let source = "app.doScript('Align', 'Mine'); app.doScript('Fit', 'Mine');";
+    app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
+    let art = app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap();
+    assert_eq!(art.x0, was[1].x0, "aligned to artboard 2, the active one");
+    assert_eq!(boards(&app), [was[0], art], "Fit to Selected Art resizes artboard 2 and leaves artboard 1");
 }
 
 /// A step of a recorded `command.batch` that fails is named by the batch's place in the action
@@ -769,5 +844,195 @@ fn a_select_object_step_that_finds_nothing_stops_the_playback() {
         assert_eq!((x(&app), noted(&app)), (0.0, 0.0), "{speed}: nothing after it runs");
         assert_eq!(app.session.active().unwrap().selection, selection, "{speed}: the selection stays");
         assert!(app.ui.action_playing.is_none(), "{speed}");
+    }
+}
+
+#[test]
+fn review_playback_snapshot_keeps_step_restrictions() {
+    for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("action-step-restrictions");
+        let path = dir.join("forbidden.vectorcraft");
+        app.ui.actions.replace(ActionList::new());
+        push_set(
+            &mut app,
+            "Test",
+            vec![action(
+                "Restricted",
+                &[(
+                    "command.batch",
+                    json!({"commands": [
+                        {"command": "document.save", "params": {"path": path}, "fileAccess": false}
+                    ]}),
+                )],
+            )],
+        );
+        app.ui.action_playback.speed = speed;
+        assert!(play(&mut app, 0, 0).is_err(), "the snapshot keeps the step's refusal");
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn review_successful_restricted_dataset_playback() {
+    let dir = vectorcraft_testkit::TempDir::new("action-restricted-image");
+    let red = dir.join("red.png");
+    let blue = dir.join("blue.png");
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).save(&red).unwrap();
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255])).save(&blue).unwrap();
+    for (restricted, outer) in [(false, false), (true, false), (true, true)] {
+        for (speed, standalone) in
+            [(PlaybackSpeed::Accelerated, false), (PlaybackSpeed::Accelerated, true), (PlaybackSpeed::Step, false), (PlaybackSpeed::Step, true)]
+        {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            let id = app.run("file.place", json!({"path": red})).unwrap()["ids"][0].as_u64().unwrap();
+            app.run("variable.define", json!({"name": "Photo", "kind": "image"})).unwrap();
+            app.run("variable.bind", json!({"variable": "Photo", "ids": [id]})).unwrap();
+            app.run("dataset.new", json!({"name": "Blue", "values": {"Photo": blue}})).unwrap();
+            app.ui.actions.replace(ActionList::new());
+            push_set(
+                &mut app,
+                "Test",
+                vec![action(
+                    "Restricted",
+                    &[(
+                        "command.batch",
+                        json!({"commands": [
+            {"command": "dataset.select", "params": {"name": "Blue"}, "fileAccess": !restricted || outer}
+        ], "fileAccess": !outer, "standalonePaints": standalone}),
+                    )],
+                )],
+            );
+            app.ui.action_playback.speed = speed;
+            if restricted {
+                app.session.script_frames = false;
+                app.run("script.run", json!({"source": "app.doScript('Restricted', 'Test');", "name": "restriction-test.js"})).unwrap();
+            }
+            play(&mut app, 0, 0).unwrap();
+            let doc = &app.session.active().unwrap().doc;
+            let vectorcraft_doc::NodeKind::Image(placed) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("image") };
+            assert_eq!(placed.link.as_ref().unwrap().path, if restricted { red.to_string_lossy() } else { blue.to_string_lossy() });
+        }
+    }
+}
+
+#[test]
+fn a_recorded_tab_switch_survives_a_missing_selection_in_panel_and_script_playback() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.ui.actions.replace(ActionList::new());
+    let batch = json!({"commands": [
+        {"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true},
+        {"command": "document.activate", "params": {"index": 1}}
+    ]});
+    push_set(&mut app, "Test", vec![action("Switch Tabs", &[("command.batch", batch)])]);
+
+    play(&mut app, 0, 0).unwrap();
+    assert_eq!(app.session.active_index(), Some(1));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.session.script_frames = false;
+    app.run("script.run", json!({"source": "app.doScript('Switch Tabs', 'Test');", "name": "switch-tabs.js"})).unwrap();
+    assert_eq!(app.session.active_index(), Some(1));
+}
+
+#[test]
+fn a_script_playing_a_recorded_drawing_keeps_its_explicit_new_art_paint() {
+    use vectorcraft_doc::NodeId;
+
+    for (script, keep_paint) in [(false, true), (true, true), (true, false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("appearance.setNewArtBasic", json!({"on": true})).unwrap();
+        let rect = |x| json!({"x": x, "y": 20, "width": 30, "height": 25});
+        let seed = app.run("shape.rectangle", rect(20)).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"ids": [seed], "color": "#c03020"})).unwrap();
+        let original = app.session.active().unwrap().doc.node(NodeId(seed)).unwrap().appearance.fill().unwrap().paint.clone();
+
+        let new_art = json!({"fill": {"color": "#2080c0"}});
+        app.run("appearance.setNewArt", new_art.clone()).unwrap();
+        let explicit = app.session.paint.fill.clone();
+        assert_ne!(explicit, original);
+        let batch = json!({"commands": [
+            {"command": "shape.rectangle", "params": rect(70), "standalonePaints": true},
+            {"command": "appearance.setNewArt", "params": new_art, "standalonePaints": true},
+            {"command": "select.set", "params": {"ids": [seed]}, "standalonePaints": true,
+                "restoredSelection": true, "keepNewArtPaints": keep_paint}
+        ]});
+        app.ui.actions.replace(ActionList::new());
+        push_set(&mut app, "Test", vec![action("Draw", &[("command.batch", batch)])]);
+
+        if script {
+            app.session.script_frames = false;
+            app.run("script.run", json!({"source": "app.doScript('Draw', 'Test');", "name": "draw.js"})).unwrap();
+        } else {
+            play(&mut app, 0, 0).unwrap();
+        }
+        assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(seed)]);
+        let next = app.run("shape.rectangle", rect(120)).unwrap()["id"].as_u64().unwrap();
+        let fill = &app.session.active().unwrap().doc.node(NodeId(next)).unwrap().appearance.fill().unwrap().paint;
+        assert_eq!(*fill, if keep_paint { explicit } else { original }, "script={script}");
+    }
+}
+
+#[test]
+fn review_playback_rejects_malformed_outer_options_before_saving() {
+    for key in ["fileAccess", "requireSavePath", "standalonePaints"] {
+        for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            let dir = vectorcraft_testkit::TempDir::new("action-options-preflight");
+            let path = dir.join("forbidden.vectorcraft");
+            app.ui.actions.replace(ActionList::new());
+            push_set(
+                &mut app,
+                "Test",
+                vec![action(
+                    "Invalid",
+                    &[(
+                        "command.batch",
+                        json!({key: "invalid", "commands": [
+                            {"command": "document.save", "params": {"path": path}}
+                        ]}),
+                    )],
+                )],
+            );
+            app.ui.action_playback.speed = speed;
+            assert!(play(&mut app, 0, 0).is_err());
+            assert!(!path.exists(), "malformed inherited options run no save step");
+        }
+    }
+}
+
+/// Flattening a recorded batch must retain malformed step flags for preflight.
+#[test]
+fn malformed_step_options_survive_restrictive_batch_options() {
+    for (key, restrictive) in [("fileAccess", false), ("requireSavePath", true)] {
+        for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            let before = app.session.active().unwrap().doc.clone();
+            app.ui.actions.replace(ActionList::new());
+            push_set(
+                &mut app,
+                "Test",
+                vec![action(
+                    "Invalid",
+                    &[(
+                        "command.batch",
+                        json!({key: restrictive, "commands": [
+                            {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 20}, key: "invalid"},
+                            {"command": "shape.rectangle", "params": {"x": 30, "y": 0, "width": 20, "height": 20}}
+                        ]}),
+                    )],
+                )],
+            );
+            app.ui.action_playback.speed = speed;
+            assert!(play(&mut app, 0, 0).is_err(), "{key}: malformed step options must be refused");
+            assert_eq!(app.session.active().unwrap().doc, before, "preflight runs no drawing step");
+        }
     }
 }

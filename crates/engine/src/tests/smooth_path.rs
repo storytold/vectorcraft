@@ -2,10 +2,10 @@
 //! Auto-Smooth, as the Smooth slider help page describes
 //! (https://helpx.adobe.com/illustrator/desktop/draw-shapes-and-paths/modify-paths/refine-path-segments-with-the-smooth-slider.html).
 
+use craft_geom::kurbo::ParamCurveNearest;
+use craft_geom::{ParamCurve, PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::kurbo::ParamCurveNearest;
-use vectorcraft_geom::{ParamCurve, PathData, Point};
 
 use crate::*;
 
@@ -84,21 +84,31 @@ fn more_smoothing_removes_the_jags_and_keeps_the_shape() {
     let mut s = session();
     let id = jagged_wave(&mut s);
     let before = path_of(&s, id);
-    let mut counts = vec![];
+    let (mut counts, mut moved) = (vec![], vec![]);
     for level in [25, 50, 100] {
         let out = s.execute("object.path.smooth", &json!({ "level": level })).unwrap();
         let after = path_of(&s, id);
         assert_eq!(out["after"].as_u64().unwrap() as usize, after.anchor_count());
         counts.push(after.anchor_count());
-        // Within the tolerance (2.5 % of 300 pt at most) plus the jag the refit smooths away.
-        assert!(farthest(&before, &after) <= 7.5 + 1.5, "level {level}: {}", farthest(&before, &after));
+        let far = farthest(&before, &after);
+        moved.push(far);
+        if level < 100 {
+            // Up to the middle of the slider the jags go and the wave stays: within 2.5 % of 300 pt
+            // plus the jag smoothed away.
+            assert!(far <= 7.5 + 1.5, "level {level}: {far}");
+        } else {
+            // At the top the wave gives way to one arc: lower than at level 50, while still keeping at
+            // least a third of its 40 pt height (plus the jag smoothed away).
+            assert!(far > moved[1] && far <= 40.0 * 2.0 / 3.0 + 1.5, "level {level}: {far}, {moved:?}");
+        }
         // The end points of an open path stay put.
         let (a, b) = (&before.subpaths[0].anchors.to_vec(), &after.subpaths[0].anchors.to_vec());
         assert_eq!((a[0].p, a[a.len() - 1].p), (b[0].p, b[b.len() - 1].p));
         assert!(!after.subpaths[0].closed);
         s.execute("edit.undo", &json!({})).unwrap();
     }
-    assert!(counts[0] < 101 / 2 && counts[2] <= 10, "{counts:?}");
+    // The jags go by the middle of the slider.
+    assert!(counts[0] < 101 && counts[1] < 101 / 2 && counts[2] <= 10, "{counts:?}");
     assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
 }
 

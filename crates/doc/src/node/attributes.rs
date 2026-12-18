@@ -3,7 +3,7 @@ use super::live_shape::LiveShape;
 use super::{Deserialize, Node, Serialize};
 
 /// Window → Attributes: an object's settings that don't change how it prints.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectAttributes {
     /// Show Center / Don't Show Center (`None`: the object kind's default, [`Node::shows_center`]).
@@ -31,6 +31,9 @@ pub struct ObjectAttributes {
     /// (beside the generated `cls-N` classes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<String>,
+    /// An explicit SVG element id, kept separately from the name in Layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_id: Option<String>,
     /// Attributes in other applications' XML namespaces, in order, kept from SVG import to SVG
     /// export: what another tool notes on an object (a plotter's pen, a cutter's passes) survives
     /// a round trip through VectorCraft. Nothing in VectorCraft reads them. They are the object's,
@@ -43,6 +46,35 @@ pub struct ObjectAttributes {
     /// value at most [`MAX_TAG_TEXT`] bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<ObjectTag>,
+}
+
+impl Clone for ObjectAttributes {
+    fn clone(&self) -> Self {
+        ATTRIBUTE_COPIES.set(ATTRIBUTE_COPIES.get().saturating_add(1));
+        Self {
+            show_center: self.show_center,
+            image_map: self.image_map,
+            url: self.url.clone(),
+            note: self.note.clone(),
+            data: self.data.clone(),
+            events: self.events.clone(),
+            classes: self.classes.clone(),
+            svg_id: self.svg_id.clone(),
+            foreign: self.foreign.clone(),
+            tags: self.tags.clone(),
+        }
+    }
+}
+
+thread_local! {
+    /// [`attribute_copies`] of this thread.
+    static ATTRIBUTE_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times an object's [`ObjectAttributes`] have been copied on this thread. Tags can hold
+/// up to [`MAX_TAGS`] values of [`MAX_TAG_TEXT`] bytes each, so each copy can cost megabytes.
+pub fn attribute_copies() -> u64 {
+    ATTRIBUTE_COPIES.get()
 }
 
 /// The most tags one object has.

@@ -77,6 +77,8 @@ fn compact_objects_on_path_options_pivot_rotate_reset_and_save() {
     }
 
     const PIVOT_NAMES: [&str; 9] = ["Top Left", "Top", "Top Right", "Left", "Center", "Right", "Bottom Left", "Bottom", "Bottom Right"];
+    // The Japanese pass measures the controls once and clicks them frames later.
+    crate::testing::wait_for_cjk_fonts();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
     let mut untranslated = Vec::new();
     for lang in ["en", "de", "fr", "ja"] {
