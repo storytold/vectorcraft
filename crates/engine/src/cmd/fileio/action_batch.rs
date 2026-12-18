@@ -304,27 +304,32 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
     // open, so its artboard files count ([`dataset_output_paths`]). No output takes the name of a
     // source file in the destination folder, other than that file's own output, of a subfolder of
     // the destination folder that holds source files, or of a file or folder already there
-    // ([`dataset_existing_outputs`]), other than the source file itself.
+    // ([`dataset_existing_outputs`]), other than the source file itself. A write the picked names do
+    // not foresee, such as an artboard file named after an artboard a step renamed, fails instead of
+    // replacing a file that was in the folder before ([`KeptFiles`]).
     let (steps, places) = filter_steps(run.steps, override_open);
     let run = Run { steps: &steps, ..*run };
     let in_dest: Vec<Option<(String, bool)>> = files.iter().map(|path| name_in_folder(path, run.dest_folder)).collect();
     let mut picker =
         StemPicker { stems: std::collections::HashSet::new(), written: in_dest.iter().flatten().map(|(name, _)| name.clone()).collect() };
+    let kept = KeptFiles::of(run.dest_folder).map(std::rc::Rc::new);
     let mut processed = Vec::new();
     let mut failed = 0usize;
     for (path, place) in files.iter().zip(&in_dest) {
         let ext = super::extension(path);
         let base = source_stem(std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(""));
         let own = place.as_ref().filter(|(_, own)| *own).map(|(name, _)| name.clone());
-        let pick = |doc: &vectorcraft_doc::Document| {
-            let outputs = dataset_output_extensions(&run, doc, &ext);
+        let pick = |st: &crate::DocState| {
+            let doc = &st.doc;
+            let outputs = dataset_output_extensions(&run, doc, &remembered_options(st, &ext), &ext);
             // Only the source file itself may be replaced by its own output ([`same_entry`]).
             let existing = |stem: &str| {
                 dataset_existing_outputs(run.dest_folder, stem, &outputs, doc).iter().any(|out| !same_entry(out, std::path::Path::new(path)))
             };
             picker.pick(&base, |stem| output_names(run.dest_folder, stem, &outputs, doc), existing, own.as_deref())
         };
-        match process_one_file(s, &run, &places, path, &ext, pick) {
+        let guard = kept.as_ref().map(|kept| KeptFiles::guard(kept, Some(path)));
+        match process_one_file(s, &run, &places, path, &ext, pick, guard) {
             Ok(row) => processed.push(row),
             Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
@@ -362,14 +367,24 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>) -> Result<Value> {
         }
     }
     let doc_stem = st.path.as_deref().and_then(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str())).unwrap_or("Untitled").to_string();
-    let stems = dataset_stems(&names, &doc_stem, run.dataset_file_naming, run, &st.doc)?;
+    let stems = dataset_stems(&names, &doc_stem, run.dataset_file_naming, run, &st.doc, &remembered_options(st, "vectorcraft"))?;
+    // The document's own file may be saved over; no other file that was in the destination folder
+    // before the batch is replaced ([`KeptFiles`]).
+    let own = st.path.clone();
+    let kept = KeptFiles::of(run.dest_folder).map(std::rc::Rc::new);
     let (steps, places) = filter_steps(run.steps, true);
     let run = Run { steps: &steps, ..*run };
     let mut processed = Vec::new();
     let mut failed = 0usize;
     let keys = capture_keys(&names);
     for ((name, stem), key) in names.iter().zip(&stems).zip(&keys) {
-        match process_one_dataset(s, &run, &places, key, name, stem) {
+        let result = match &kept {
+            Some(kept) => crate::file_access::with_write_guard(KeptFiles::guard(kept, own.as_deref()), || {
+                process_one_dataset(s, &run, &places, key, name, stem)
+            }),
+            None => process_one_dataset(s, &run, &places, key, name, stem),
+        };
+        match result {
             Ok(row) => processed.push(row),
             Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
@@ -384,25 +399,116 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>) -> Result<Value> {
     Ok(json!({"processed": processed, "count": processed.len(), "failed": failed, "stopped": false}))
 }
 
-/// Whether `a` and `b` name the same directory entry: a file whose name differs from the other's
-/// only in case is another file on a case-sensitive file system, and a link to a file is an entry
-/// of its own. On Unix the device and inode of each entry are compared, so two spellings of one
-/// name on a case-insensitive volume are the same entry.
-#[cfg(all(not(target_arch = "wasm32"), unix))]
+/// Whether `a` and `b` name the same directory entry: the same name listed in the same folder
+/// ([`listed_entry`]). A file whose name differs from the other's only in case is another file on
+/// a case-sensitive file system, and a link to a file, hard or symbolic, is an entry of its own;
+/// two spellings of one name on a case-insensitive volume are the same entry.
+#[cfg(not(target_arch = "wasm32"))]
 fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (a.symlink_metadata(), b.symlink_metadata()) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
+    listed_entry(a).is_some_and(|a| listed_entry(b) == Some(a))
 }
 
-/// Whether `a` and `b` name the same directory entry: neither is a link and both resolve to the
-/// same path.
-#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
-fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let link = |p: &std::path::Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
-    !link(a) && !link(b) && std::fs::canonicalize(a).ok().is_some_and(|c| std::fs::canonicalize(b).ok() == Some(c))
+/// The folder that holds `path`, with its links followed, and the name that folder lists for the
+/// entry `path` names ([`listed_name`]); none when there is no such entry.
+#[cfg(not(target_arch = "wasm32"))]
+fn listed_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, std::ffi::OsString)> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let name = listed_name(&dir, path.file_name()?)?;
+    Some((dir, name))
+}
+
+/// The name the folder `dir` lists for the entry `name` names in it: `name` itself when the folder
+/// lists it, else the one listed name that differs from it only in case (on a volume that ignores
+/// case); none when there is no entry, a link that leads nowhere included, by that name.
+#[cfg(not(target_arch = "wasm32"))]
+fn listed_name(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    dir.join(name).symlink_metadata().ok()?;
+    let lower = name.to_string_lossy().to_lowercase();
+    let mut others = Vec::new();
+    for listed in std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.file_name()) {
+        if listed == name {
+            return Some(listed);
+        }
+        if listed.to_string_lossy().to_lowercase() == lower {
+            others.push(listed);
+        }
+    }
+    if others.len() == 1 { others.pop() } else { None }
+}
+
+/// The files a batch writes into its destination folder. A write of a pass into that folder, or a
+/// folder inside it, may replace only the file the pass works on or a file the batch wrote itself
+/// ([`KeptFiles::guard`]): a write to any other file there, or to a link there, fails. So a write
+/// that the names Batch picks do not foresee fails instead of replacing a file that was in the
+/// folder before the batch, such as an artboard file named after an artboard a step renamed. A write
+/// through a link is checked at the file the link leads to as well. An image an SVG links to whose
+/// file holds its bytes already is not written again ([`super::export_names::holds_bytes`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct KeptFiles {
+    /// The destination folder, with its links followed.
+    folder: std::path::PathBuf,
+    /// The files the batch's writes may create, each as its folder, with its links followed, and
+    /// its name as written. A file that was there when the batch first checked a write to it is
+    /// not one of them.
+    written: std::cell::RefCell<std::collections::HashSet<std::path::PathBuf>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl KeptFiles {
+    /// None without a folder. Its links are followed only when the file access in force lets the
+    /// batch read or write it; otherwise the folder is taken as written, made absolute, so a
+    /// subfolder the batch may write is still checked. Paths are compared without the `\\?\` that
+    /// following links adds on Windows ([`crate::cmd::findfiles::plain`]).
+    fn of(folder: Option<&str>) -> Option<Self> {
+        let folder = folder?;
+        let allowed = crate::file_access::check_write_unrecorded(folder).is_ok() || crate::file_access::check_read(folder).is_ok();
+        let folder = if allowed { std::fs::canonicalize(folder).ok()? } else { std::path::absolute(folder).ok()? };
+        Some(Self { folder: crate::cmd::findfiles::plain(folder), written: Default::default() })
+    }
+
+    /// The write guard of a pass that may replace `own`, the source file or the document's own file
+    /// ([`crate::file_access::with_write_guard`]).
+    fn guard(kept: &std::rc::Rc<Self>, own: Option<&str>) -> crate::file_access::WriteGuard {
+        let own = own.map(std::path::PathBuf::from);
+        let kept = std::rc::Rc::clone(kept);
+        std::rc::Rc::new(move |path: &std::path::Path| kept.check(path, own.as_deref()))
+    }
+
+    /// An error when a write to `path`, or to the file a link at `path` leads to, would replace a file
+    /// in the destination folder, or a folder inside it, other than `own` that the batch did not
+    /// write. A target that is not there yet counts as written by the batch from then on.
+    fn check(&self, path: &std::path::Path, own: Option<&std::path::Path>) -> std::result::Result<(), String> {
+        let mut targets = vec![path.to_path_buf()];
+        targets.extend(crate::file_access::resolve(&path.to_string_lossy()).ok());
+        let mut new = Vec::new();
+        for target in &targets {
+            let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else { continue };
+            let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
+            let dir = std::fs::canonicalize(dir).ok().map(crate::cmd::findfiles::plain);
+            let Some(dir) = dir.filter(|dir| dir.starts_with(&self.folder)) else { continue };
+            let key = dir.join(name);
+            // A folder there is not replaced: a write into it is checked on its own.
+            match target.symlink_metadata() {
+                Err(_) => new.push(key),
+                Ok(meta) if meta.is_dir() || self.wrote(&key) => {}
+                Ok(_) if own.is_some_and(|own| own == target.as_path() || same_entry(&key, own)) => {}
+                Ok(_) => {
+                    return Err(format!("{} was in the destination folder before the batch, which does not replace it", name.to_string_lossy()));
+                }
+            }
+        }
+        self.written.borrow_mut().extend(new);
+        Ok(())
+    }
+
+    /// Whether the batch wrote the file `key` names: by that name, or by another spelling of it
+    /// that differs only in case and names the same entry ([`same_entry`]).
+    fn wrote(&self, key: &std::path::Path) -> bool {
+        let written = self.written.borrow();
+        let lower = |path: &std::path::Path| path.to_string_lossy().to_lowercase();
+        written.contains(key) || written.iter().any(|w| lower(w) == lower(key) && same_entry(w, key))
+    }
 }
 
 /// The output stem for a source file's name without its extension: without trailing periods and
@@ -585,14 +691,23 @@ fn process_one_file(
     places: &[usize],
     path: &str,
     ext: &str,
-    stem_for: impl FnOnce(&vectorcraft_doc::Document) -> String,
+    stem_for: impl FnOnce(&crate::DocState) -> String,
+    guard: Option<crate::file_access::WriteGuard>,
 ) -> Result<Value> {
     s.execute("document.open", &json!({"path": path}))?;
-    let stem = stem_for(&s.doc()?.doc);
+    // The name is picked before `guard` is in force: the guard refuses the names it looks at.
+    let stem = stem_for(s.doc()?);
     let rewritten = rewrite_paths(run.steps, run.override_save, run.override_export, run.dest_folder, &stem, ext);
-    let batch = play_steps(s, run, places, rewritten, path)?;
-    // Folder sources open a file per pass: close after Save and Close / Folder.
-    finish_destination(s, run, &stem, ext, path, true)?;
+    let pass = |s: &mut Session| -> Result<Value> {
+        let batch = play_steps(s, run, places, rewritten, path)?;
+        // Folder sources open a file per pass: close after Save and Close / Folder.
+        finish_destination(s, run, &stem, ext, path, true)?;
+        Ok(batch)
+    };
+    let batch = match guard {
+        Some(guard) => crate::file_access::with_write_guard(guard, || pass(s))?,
+        None => pass(s)?,
+    };
     Ok(json!({"path": path, "result": batch}))
 }
 
@@ -661,7 +776,14 @@ fn finish_destination(s: &mut Session, run: &Run<'_>, stem: &str, ext: &str, sou
 /// suffixes when a stem was used earlier or its output already exists in a folder the batch may
 /// read and write.
 #[cfg(not(target_arch = "wasm32"))]
-fn dataset_stems(names: &[String], doc_stem: &str, naming: &str, run: &Run<'_>, doc: &vectorcraft_doc::Document) -> Result<Vec<String>> {
+fn dataset_stems(
+    names: &[String],
+    doc_stem: &str,
+    naming: &str,
+    run: &Run<'_>,
+    doc: &vectorcraft_doc::Document,
+    saved: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>> {
     use super::screens::{file_part, safe_file_name};
 
     if !matches!(naming, "fileNumber" | "fileDataSetName" | "dataSetName") {
@@ -682,7 +804,7 @@ fn dataset_stems(names: &[String], doc_stem: &str, naming: &str, run: &Run<'_>, 
             _ => safe_file_name(&format!("{doc_stem}_{safe}")),
         }
     });
-    let outputs = dataset_output_extensions(run, doc, "vectorcraft");
+    let outputs = dataset_output_extensions(run, doc, saved, "vectorcraft");
     let mut taken = std::collections::HashSet::new();
     let mut reserved = std::collections::HashSet::new();
     let mut stems = Vec::with_capacity(bases.len());
@@ -727,13 +849,61 @@ struct DatasetOutput {
 /// the step gives `useArtboards: false`. A JPEG export whose `imageMap` is `client` or `server` also
 /// reserves the `.html` or `.map` file beside each image. An Export for Screens or Export Assets step
 /// reserves the folder `{stem}` ([`rewrite_paths`]). A step without a format and the Folder
-/// destination write `default_ext` (`vectorcraft` when it is empty).
+/// destination write `default_ext` (`vectorcraft` when it is empty). The Folder destination saves
+/// without options, so the save takes the options the document remembers (`saved`): its artboard
+/// files count when the document remembers `separateArtboards` on (for EPS `useArtboards`, or
+/// artboards named without `useArtboards: false`), or when the last save step in that format that
+/// gives options turns it on.
 #[cfg(not(target_arch = "wasm32"))]
-fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, default_ext: &str) -> Vec<DatasetOutput> {
+fn dataset_output_extensions(
+    run: &Run<'_>,
+    doc: &vectorcraft_doc::Document,
+    saved: &serde_json::Map<String, Value>,
+    default_ext: &str,
+) -> Vec<DatasetOutput> {
     let default_ext = if default_ext.is_empty() { "vectorcraft" } else { default_ext };
     let mut outputs = Vec::new();
     if run.destination == "folder" {
-        outputs.push(DatasetOutput { ext: default_ext.into(), artboards: false, joiner: "-", folder: false, map: None });
+        let format_id = super::format(default_ext).map(|f| f.id).unwrap_or("vectorcraft");
+        let (key, least) = match format_id {
+            "vectorcraft" | "template" | "ai" | "ait" => ("separateArtboards", 1),
+            "eps" => ("useArtboards", 2),
+            _ => ("", usize::MAX),
+        };
+        // An EPS save that names artboards without `useArtboards` writes a file for each of them.
+        let selects = |get: &dyn Fn(&str) -> Option<Value>| match get(key) {
+            Some(Value::Bool(on)) => on,
+            _ => format_id == "eps" && ["artboard", "artboards", "range"].iter().any(|k| get(k).is_some_and(|v| !v.is_null())),
+        };
+        // Remembered options apply to a save in the format they were saved in. A save in that format
+        // that gives options replaces them; one that gives none keeps them.
+        let gives_options = |step: &Value| {
+            let params = step.get("params").and_then(Value::as_object);
+            params.is_some_and(|params| {
+                params.iter().any(|(k, v)| match k.as_str() {
+                    "path" | "format" => false,
+                    "options" => v.as_object().is_some_and(|o| !o.is_empty()),
+                    _ => !v.is_null(),
+                })
+            })
+        };
+        let in_format = |step: &Value| {
+            let format = match step_value(step, "format").and_then(Value::as_str).filter(|f| !f.is_empty()) {
+                Some(format) => super::format(format).map(|f| f.id),
+                None => step_value(step, "path").and_then(Value::as_str).and_then(super::format_for_name).map(|f| f.id),
+            };
+            matches!(step.get("command").and_then(Value::as_str), Some("document.save" | "file.saveAs"))
+                && format.is_none_or(|format| format == format_id)
+        };
+        let remembered = run
+            .steps
+            .iter()
+            .rev()
+            .find(|step| in_format(step) && gives_options(step))
+            .map_or_else(|| selects(&|k: &str| saved.get(k).cloned()), |step| selects(&|k: &str| step_value(step, k).cloned()));
+        let artboards = doc.artboards.len() >= least && remembered;
+        let joiner = if format_id == "eps" { "_" } else { "-" };
+        outputs.push(DatasetOutput { ext: default_ext.into(), artboards, joiner, folder: false, map: None });
     }
     for step in run.steps {
         let id = step.get("command").and_then(Value::as_str).unwrap_or("");
@@ -754,8 +924,7 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
                 let format_id = super::format(format.unwrap_or(default_ext)).map(|f| f.id).unwrap_or("vectorcraft");
                 let is_save = matches!(id, "document.save" | "file.saveAs");
                 let params = step.get("params");
-                let given =
-                    |key: &str| params.and_then(|p| p.get(key).or_else(|| p.get("options").and_then(|o| o.get(key)))).and_then(Value::as_bool);
+                let given = |key: &str| step_option(step, key);
                 let artboards = if is_save {
                     // An EPS save with Use Artboards writes `<name>_<artboard>.eps` for two or more
                     // artboards; a step that turns the option off writes no artboard files.
@@ -806,13 +975,35 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
     outputs
 }
 
+/// The save options `st` remembers for a save without options in the format of `ext` (`vectorcraft`
+/// when it is empty): those it was last saved with when that is its format, else none.
+#[cfg(not(target_arch = "wasm32"))]
+fn remembered_options(st: &crate::DocState, ext: &str) -> serde_json::Map<String, Value> {
+    let format = super::format(if ext.is_empty() { "vectorcraft" } else { ext }).map(|f| f.id);
+    if format == Some(st.format) { st.save_options.clone() } else { serde_json::Map::new() }
+}
+
+/// The value of `key` a step gives, beside the path or in its `options`.
+#[cfg(not(target_arch = "wasm32"))]
+fn step_value<'a>(step: &'a Value, key: &str) -> Option<&'a Value> {
+    let params = step.get("params")?;
+    params.get(key).or_else(|| params.get("options").and_then(|o| o.get(key)))
+}
+
+/// The switch `key` a step gives ([`step_value`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn step_option(step: &Value, key: &str) -> Option<bool> {
+    step_value(step, key).and_then(Value::as_bool)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_output_exists(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> bool {
     !dataset_existing_outputs(folder, stem, outputs, doc).is_empty()
 }
 
 /// The files and folders of [`dataset_output_paths`] that already exist, in a destination folder
-/// the batch may read and write, each one a path the batch may read and write.
+/// the batch may read and write, each one a path the batch may read and write. A link counts
+/// whether or not it leads anywhere.
 #[cfg(not(target_arch = "wasm32"))]
 fn dataset_existing_outputs(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> Vec<std::path::PathBuf> {
     let Some(folder) = folder else { return Vec::new() };
@@ -822,8 +1013,11 @@ fn dataset_existing_outputs(folder: Option<&str>, stem: &str, outputs: &[Dataset
     dataset_output_paths(Some(folder), stem, outputs, doc)
         .into_iter()
         .filter(|path| {
+            // A link is an entry of the folder checked above, whatever it leads to; the file access
+            // checks a write to it as it is written.
+            let link = path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink());
             let path_text = path.to_string_lossy();
-            super::may_read(&path_text).is_ok() && super::may_write(&path_text).is_ok() && path.exists()
+            link || super::may_read(&path_text).is_ok() && super::may_write(&path_text).is_ok() && path.exists()
         })
         .collect()
 }
@@ -1838,6 +2032,107 @@ mod tests {
         assert_eq!(file_names(&dest), ["a-Artboard-1.vectorcraft", "a.vectorcraft"], "{r}");
     }
 
+    /// Runs a folder batch of `commands` on `src` into `dest` with `options` → the batch's reply.
+    fn batch_into(src: &std::path::Path, dest: &std::path::Path, options: Value, commands: Value) -> Value {
+        let mut p = json!({"folder": src.to_string_lossy(), "destinationFolder": dest.to_string_lossy(), "commands": commands});
+        if let (Some(p), Some(options)) = (p.as_object_mut(), options.as_object()) {
+            p.extend(options.clone());
+        }
+        Session::new().execute("action.batch", &p).unwrap()
+    }
+
+    /// A step that renames an artboard changes the names of the artboard files a later export
+    /// writes, after Batch picked the file's name: the export fails instead of replacing a file
+    /// that was in the destination folder before the batch.
+    #[test]
+    fn batch_keeps_a_file_named_like_an_artboard_a_step_renamed() {
+        let src = native_source("keep-renamed-src", 2);
+        let dest = tmp("keep-renamed-out");
+        std::fs::write(dest.join("a-Cover.png"), b"keep").unwrap();
+        let commands = json!([
+            {"command": "artboard.setProps", "params": {"index": 0, "name": "Cover"}},
+            {"command": "document.export", "params": {"format": "png", "useArtboards": true}}
+        ]);
+        let r = batch_into(&src, &dest, json!({}), commands);
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("a-Cover.png was in the destination folder before the batch"), "{r}");
+        assert_eq!(std::fs::read(dest.join("a-Cover.png")).unwrap(), b"keep", "{r}");
+        assert_eq!(file_names(&dest), ["a-Cover.png"], "{r}");
+    }
+
+    /// An SVG export that links its images writes each beside the SVG, named after its bytes: a
+    /// file by that name with other bytes stays and the export fails, and a file with the same bytes
+    /// is written again.
+    #[test]
+    fn batch_keeps_a_file_named_like_an_image_an_svg_links_to() {
+        let src = tmp("keep-linked-src");
+        let mut s = super::super::tests_svg::image_session();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let probe = tmp("keep-linked-probe");
+        let r = s.execute("document.export", &json!({"path": probe.join("a.svg").to_string_lossy(), "images": "link"})).unwrap();
+        let linked = std::path::PathBuf::from(r["linked"][0].as_str().unwrap());
+        let name = linked.file_name().unwrap();
+        let commands = json!([{"command": "document.export", "params": {"format": "svg", "images": "link"}}]);
+        for (tag, existing, failed) in [("other", b"keep".to_vec(), 1), ("same", std::fs::read(&linked).unwrap(), 0)] {
+            let dest = tmp(&format!("keep-linked-{tag}"));
+            std::fs::write(dest.join(name), &existing).unwrap();
+            let r = batch_into(&src, &dest, json!({}), commands.clone());
+            assert_eq!(r["failed"], failed, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join(name)).unwrap(), existing, "{tag}: {r}");
+        }
+    }
+
+    /// A step that saves the source file with `separateArtboards` makes the Folder destination's
+    /// save write artboard files too, so an artboard file already in the destination folder numbers
+    /// the name.
+    #[test]
+    fn batch_folder_save_counts_remembered_artboard_files() {
+        let src = native_source("keep-remembered-src", 2);
+        let dest = tmp("keep-remembered-out");
+        std::fs::write(dest.join("a-Artboard-1.vectorcraft"), b"keep").unwrap();
+        let options = json!({"destination": "folder", "overrideSave": false});
+        let r = batch_into(&src, &dest, options, json!([{"command": "document.save", "params": {"separateArtboards": true}}]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read(dest.join("a-Artboard-1.vectorcraft")).unwrap(), b"keep", "{r}");
+        assert_eq!(
+            file_names(&dest),
+            ["a-2-Artboard-1.vectorcraft", "a-2-Artboard-2.vectorcraft", "a-2.vectorcraft", "a-Artboard-1.vectorcraft"],
+            "{r}"
+        );
+    }
+
+    /// A hard link in the destination folder to the source file is a file of its own there: Batch
+    /// exports `a-2.svg` and leaves the link in place.
+    #[cfg(unix)]
+    #[test]
+    fn batch_keeps_a_hard_link_to_the_source_file_in_the_destination_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let src = tmp("keep-hard-link-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = tmp("keep-hard-link-out");
+        std::fs::hard_link(src.join("a.svg"), dest.join("a.svg")).unwrap();
+        let r = batch_into(&src, &dest, json!({}), json!([{"command": "document.export", "params": {"format": "svg"}}]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["a-2.svg", "a.svg"], "{r}");
+        assert_eq!(dest.join("a.svg").metadata().unwrap().ino(), src.join("a.svg").metadata().unwrap().ino(), "{r}");
+    }
+
+    /// A link in the destination folder that leads nowhere keeps its name: Batch exports `a-2.svg`
+    /// instead of writing through or over the link.
+    #[cfg(unix)]
+    #[test]
+    fn batch_keeps_a_dangling_link_in_the_destination_folder() {
+        let src = tmp("keep-dangling-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = tmp("keep-dangling-out");
+        std::os::unix::fs::symlink(dest.join("missing.svg"), dest.join("a.svg")).unwrap();
+        let r = batch_into(&src, &dest, json!({}), json!([{"command": "document.export", "params": {"format": "svg"}}]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert!(dest.join("a.svg").symlink_metadata().unwrap().file_type().is_symlink(), "{r}");
+        assert_eq!(file_names(&dest), ["a-2.svg", "a.svg"], "{r}");
+    }
+
     /// Override Export writes an Export Assets step's files into a folder for each data set inside
     /// the destination folder, under the assets' names.
     #[test]
@@ -2260,7 +2555,7 @@ mod tests {
             resolved: None,
             captured: &std::cell::RefCell::new(Capture::default()),
         };
-        let stems = dataset_stems(&names, "source", "fileNumber", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap();
+        let stems = dataset_stems(&names, "source", "fileNumber", &run, &vectorcraft_doc::Document::new(100.0, 80.0), &Default::default()).unwrap();
         for n in [1, 2, 10, 100, 500] {
             assert_eq!(stems[n - 1], format!("source{n:03}"));
         }
@@ -2287,8 +2582,9 @@ mod tests {
             resolved: None,
             captured: &std::cell::RefCell::new(Capture::default()),
         };
-        assert_eq!(dataset_stems(&[String::new()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
-        assert_eq!(dataset_stems(&["   ".to_string()], "Untitled", "dataSetName", &run, &s.doc().unwrap().doc).unwrap(), ["Untitled001"]);
+        let st = s.doc().unwrap();
+        assert_eq!(dataset_stems(&[String::new()], "Untitled", "dataSetName", &run, &st.doc, &st.save_options).unwrap(), ["Untitled001"]);
+        assert_eq!(dataset_stems(&["   ".to_string()], "Untitled", "dataSetName", &run, &st.doc, &st.save_options).unwrap(), ["Untitled001"]);
     }
 
     #[test]
@@ -2512,7 +2808,8 @@ mod tests {
         };
         crate::file_access::confine(Some(&roots), || {
             assert_eq!(
-                dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap(),
+                dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0), &Default::default())
+                    .unwrap(),
                 ["Alpha"]
             );
             let mut s = with_data_sets(&["Alpha"]);
@@ -2552,7 +2849,7 @@ mod tests {
                 captured: &std::cell::RefCell::new(Capture::default()),
             };
             assert_eq!(
-                dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0))
+                dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0), &Default::default())
                     .unwrap_or_else(|e| panic!("{format}: {e}")),
                 ["Alpha"],
                 "{format}"
@@ -2581,11 +2878,12 @@ mod tests {
             captured: &std::cell::RefCell::new(Capture::default()),
         };
         assert_eq!(
-            dataset_stems(&[".".into(), "..".into()], ".", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap(),
+            dataset_stems(&[".".into(), "..".into()], ".", "dataSetName", &run, &vectorcraft_doc::Document::new(100.0, 80.0), &Default::default())
+                .unwrap(),
             ["Untitled001", "Untitled002"]
         );
         assert_eq!(
-            dataset_stems(&["Alpha".into()], "..", "fileNumber", &run, &vectorcraft_doc::Document::new(100.0, 80.0)).unwrap(),
+            dataset_stems(&["Alpha".into()], "..", "fileNumber", &run, &vectorcraft_doc::Document::new(100.0, 80.0), &Default::default()).unwrap(),
             ["Untitled001"]
         );
         let output = root.join("named");
