@@ -12,7 +12,7 @@ fn folder(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("vc-dom-tracing-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap())
 }
 
 /// A 60 × 60 PNG of a black disc on white.

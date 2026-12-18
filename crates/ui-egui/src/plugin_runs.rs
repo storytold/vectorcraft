@@ -624,14 +624,15 @@ fn finish_worker(app: &mut VectorcraftApp, r: Running, out: Option<Result<Vec<u8
     }
 }
 
-/// Reads the install checks' inboxes, and goes on with each checked install; while a dialog is
-/// open (one an install before it opened to ask, too), a run holds the documents or a script runs,
-/// only a failed or overdue check ends ([`InWorker::watch`]), and a checked install waits.
+/// Reads the install checks' inboxes, and goes on with each checked install; while a dialog or
+/// popup is open (one an install before it opened to ask, too), a run holds the documents or a
+/// script runs, only a failed or overdue check ends ([`InWorker::watch`]), and a checked install
+/// waits. A panel in an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn poll_checks(app: &mut VectorcraftApp) {
     let t = now(app);
     let mut i = 0;
     loop {
-        let dialog = app.any_dialog_open() || app.session.plugin_calls_open() || app.session.script_running();
+        let dialog = app.dialog_has_keys() || app.session.plugin_calls_open() || app.session.script_running();
         let Some(c) = app.plugin_runs.checks.get_mut(i) else { break };
         let checked = loop {
             if dialog {

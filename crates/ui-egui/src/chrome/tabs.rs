@@ -1,8 +1,8 @@
 use super::{Ui, VectorcraftApp, json, zoom_label};
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
-use craft::host::target::Caps;
-use craft::ui::bars::{Bar, BarKind, BreadcrumbBar};
+use craft::host::target::{Caps, Os};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Row;
@@ -175,15 +175,17 @@ pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar
     out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
 }
 
-/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). Tracked shells start on the
-/// press. Other shells start after the pointer passes a click's reach.
+/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). A tracked macOS move starts on the
+/// press. Elsewhere, Windows included, it starts after the pointer passes a click's reach, and a click on the room
+/// does not start a move.
 fn move_by_empty_room(ui: &Ui, strip: &egui::Response, on_tab: bool) {
     let key = strip.id.with("vectorcraft.movesWindow");
     let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
     if pressed {
         let on_room = strip.contains_pointer() && !on_tab;
-        let tracked = shell_of(ui.ctx(), ui.ctx().viewport_id()).caps.contains(Caps::OS_MOVES_TRACKED);
-        if on_room && tracked {
+        let shell = shell_of(ui.ctx(), ui.ctx().viewport_id());
+        let from_press = shell.caps.contains(Caps::OS_MOVES_TRACKED) && shell.os == Os::Mac;
+        if on_room && from_press {
             ui.data_mut(|d| d.remove::<bool>(key));
             WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
         } else {
@@ -283,11 +285,11 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     let entries: Vec<Entry<usize>> = crumbs.iter().enumerate().map(|(i, (_, _, name))| Entry::new(i, name.clone())).collect();
     let mut nav: Option<(&str, serde_json::Value)> = None;
     let mut pattern_cmd: Option<&str> = None;
-    let mut surface_clicked = false;
     // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    Bar::new(tl!("Isolation mode"), BarKind::Options).show(&mut bar_ui, |ui, _| {
-        Row::new().fill().senses_surface().show(ui, |ui, cx| {
+    // The bar must own empty-space presses ahead of the canvas beneath it.
+    let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).background_press(BarBackgroundPress::Absorb).show(&mut bar_ui, |ui, _| {
+        Row::new().fill().show(ui, |ui, _| {
             if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
                 if pattern_edit.is_some() {
                     pattern_cmd = Some("object.pattern.done");
@@ -314,13 +316,11 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                     }
                 }
             }
-            // A click on the bar's own surface, the current object's name included, is the background's.
-            surface_clicked = cx.surface_clicked();
         });
     });
     // A click on the background leaves isolation mode altogether, symbol editing mode included.
     // While a pattern is edited it does nothing: Save a Copy, Done and Cancel end pattern editing.
-    let leave = surface_clicked && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none();
+    let leave = bar.output.response.clicked() && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none();
     if let Some((cmd, params)) = nav {
         app.run(cmd, params).ok();
     }

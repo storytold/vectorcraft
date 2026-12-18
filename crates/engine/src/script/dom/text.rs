@@ -243,8 +243,9 @@ fn set_index(state: &TextState, frames: &mut HashMap<(u64, u64), Log>, key: (u64
         total -= l.index.table_bytes();
         l.index = Rc::new(index);
     }
+    let budget = index_budget();
     for (k, l) in frames.iter_mut() {
-        if total <= INDEX_BUDGET {
+        if total <= budget {
             break;
         }
         if *k != key && !l.index.is_bare() {
@@ -253,6 +254,15 @@ fn set_index(state: &TextState, frames: &mut HashMap<(u64, u64), Log>, key: (u64
         }
     }
     state.table_bytes.set(total);
+}
+
+/// [`INDEX_BUDGET`], or in tests the bytes a test set.
+fn index_budget() -> usize {
+    #[cfg(test)]
+    if let Some(n) = crate::script::TEST_INDEX_BUDGET.with(std::cell::Cell::get) {
+        return n;
+    }
+    INDEX_BUDGET
 }
 
 fn text_of(st: &DocState, id: NodeId) -> Option<&TextObject> {
@@ -306,8 +316,18 @@ fn observe(h: &Host, st: &DocState, id: NodeId) -> std::result::Result<(Rc<Index
             Some(t.plain_text())
         }
     };
-    // Tables given up under the budget are made again from the text the log keeps.
-    let fresh = fresh.or_else(|| frames.get(&key).filter(|l| l.index.is_bare()).map(|l| l.index.text.clone()));
+    // Tables given up under the budget are made again from the text the log keeps, and the run is
+    // charged for the text it reads again.
+    let fresh = match fresh {
+        Some(text) => Some(text),
+        None => match frames.get(&key).filter(|l| l.index.is_bare()) {
+            Some(l) => {
+                h.charge_call(l.index.text.len() as u64)?;
+                Some(l.index.text.clone())
+            }
+            None => None,
+        },
+    };
     if let Some(text) = fresh {
         set_index(&h.dom.text, &mut frames, key, Index::new(text));
     }
@@ -1211,11 +1231,15 @@ fn font_applied(h: &Host, item: Item, (a, b): (usize, usize), (family, style): (
         }
         kept
     });
-    if kept > 0 {
-        let noun = if kept == 1 { "character, which keeps its" } else { "characters, which keep their" };
-        return Err(HostError::Error(format!("textFont: the font has no glyph for {kept} {noun} font because Missing Glyph Protection is on")));
+    match kept {
+        0 => Ok(()),
+        n @ 1 => Err(HostError::Error(format!(
+            "textFont: the font has no glyph for {n} character, which keeps its font because Missing Glyph Protection is enabled"
+        ))),
+        n => Err(HostError::Error(format!(
+            "textFont: the font has no glyph for {n} characters, which keep their font because Missing Glyph Protection is enabled"
+        ))),
     }
-    Ok(())
 }
 
 // ---- paragraph attributes ----

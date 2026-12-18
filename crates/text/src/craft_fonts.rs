@@ -3,13 +3,38 @@
 //! Built with `CRAFT_FONTS_DIR=<craft-fonts checkout>`, [`CRAFT_FONTS`] holds every font in its
 //! manifest (Japanese UI and document fonts, Arabic fonts and Noto Sans Thai); built without it,
 //! it is empty and that text falls back to the installed system fonts. Release builds always set it. See `build.rs`.
+//! Desktop builds read those faces from the font folder installed beside the program
+//! (`font_folder.rs`) and embed only the tab-title face; web builds embed BIZ UDPGothic Regular.
+
+use std::sync::LazyLock;
 
 pub use craft_fonts_build::EmbeddedFace;
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts_build::ServedFace;
 
-/// The craft-fonts faces embedded in the build (empty unless built with `CRAFT_FONTS_DIR`).
-pub static CRAFT_FONTS: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
+/// The craft-fonts faces compiled in: the tab-title face on the desktop, BIZ UDPGothic Regular on
+/// the web.
+static EMBEDDED: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
+
+/// The craft-fonts faces of the build (empty unless built with `CRAFT_FONTS_DIR`): on the desktop,
+/// those of the font folder in manifest order, then the tab-title face. The first use finds the
+/// folder and maps its craft-fonts files; a file the folder lacks leaves its faces out.
+pub static CRAFT_FONTS: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut faces = crate::font_folder::FOLDER.craft_faces();
+    #[cfg(target_arch = "wasm32")]
+    let mut faces = Vec::new();
+    faces.extend_from_slice(EMBEDDED);
+    faces
+});
+
+/// The bundled Inter Regular, as a fallback face of the interface's font stack: it draws the Latin,
+/// Greek and Cyrillic letters and the symbols (▲ ▼) that the framework's subset of Inter leaves out.
+/// Empty without the `bundled-fonts` feature, and on the desktop when the font folder lacks it.
+pub static INTERFACE_FACES: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
+    let inter = |bytes| EmbeddedFace { family: "Inter", style: "Regular", scripts: &["Latn", "Grek", "Cyrl"], index: 0, bytes, role: None };
+    crate::fontdb::inter_regular().map(inter).into_iter().collect()
+});
 
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
 /// text needs them: the `startup` and `demand` lines of `crates/text/web-fonts.txt` (empty unless
@@ -58,7 +83,7 @@ fn is_bold(f: &EmbeddedFace) -> bool {
 /// The craft-fonts faces for Japanese text, best for document text first: Mincho (serif) families,
 /// then the others, regular weights before bold. Empty when built without craft-fonts.
 pub fn japanese_document_fonts() -> Vec<&'static EmbeddedFace> {
-    japanese_document_fonts_from(CRAFT_FONTS)
+    japanese_document_fonts_from(&CRAFT_FONTS)
 }
 
 fn japanese_document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
@@ -75,7 +100,7 @@ fn japanese_document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
 /// The tab-title face (role `tab`), which only document tab titles draw in, is left out.
 /// Empty when built without craft-fonts.
 pub fn document_fonts() -> Vec<&'static EmbeddedFace> {
-    document_fonts_from(CRAFT_FONTS)
+    document_fonts_from(&CRAFT_FONTS)
 }
 
 fn document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
@@ -88,6 +113,16 @@ fn document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
     v.extend(fonts.iter().filter(|f| f.has_script("Geor") && rest(f, &["Arab", "Thai"])));
     v.extend(fonts.iter().filter(|f| rest(f, &["Arab", "Thai", "Geor"])));
     v
+}
+
+/// Whether the build embeds the condensed tab-title face (role `tab`) that document tab titles draw in. False when
+/// built without craft-fonts and in web builds.
+pub fn has_tab_title_face() -> bool {
+    has_tab_title_face_in(&CRAFT_FONTS)
+}
+
+fn has_tab_title_face_in(fonts: &[EmbeddedFace]) -> bool {
+    fonts.iter().any(|f| f.role == Some(craft_fonts_build::TAB_ROLE))
 }
 
 /// The craft-fonts faces for Japanese text, best for UI text first: Gothic (sans) families, then
@@ -140,6 +175,16 @@ mod tests {
         let tab = EmbeddedFace { family: "Noto Sans", style: "Condensed SemiBold", role: Some(craft_fonts_build::TAB_ROLE), ..latin };
         let listed: Vec<_> = document_fonts_from(&[latin, tab]).into_iter().map(|f| f.family).collect();
         assert_eq!(listed, ["Latin"]);
+    }
+
+    #[test]
+    fn the_tab_title_face_is_found_only_by_its_role() {
+        let latin = EmbeddedFace { family: "Latin", style: "Regular", scripts: &["Latn"], index: 0, bytes: &[], role: None };
+        let named_alike = EmbeddedFace { family: "Noto Sans", style: "Condensed SemiBold", ..latin };
+        let tab = EmbeddedFace { role: Some(craft_fonts_build::TAB_ROLE), ..named_alike };
+        assert!(!has_tab_title_face_in(&[]), "no faces");
+        assert!(!has_tab_title_face_in(&[latin, named_alike]), "a condensed face without the tab role");
+        assert!(has_tab_title_face_in(&[latin, tab]), "the tab-role face");
     }
 
     #[test]

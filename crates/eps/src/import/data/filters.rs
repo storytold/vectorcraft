@@ -217,17 +217,17 @@ const MAX_DCT_PIXELS: u64 = 1 << 27;
 fn dct(raw: &[u8]) -> Res<(Vec<u8>, usize, u8)> {
     let end = find(raw, &[0xFF, 0xD9]).map_or(raw.len(), |e| e + 2);
     let jpeg = raw.get(..end).unwrap_or_default();
+    // The header's size is checked before either decoder allocates for it (a progressive JPEG keeps
+    // its coefficients besides its output).
+    let size = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg).into_dimensions();
+    if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > MAX_DCT_PIXELS) {
+        return Err(PsError::Limit("decoded data is too large"));
+    }
     // `cmyk` gives the ink amounts of inverted samples: inverted back, they are the samples.
     if jpeg_components(jpeg) == Some(4)
         && let Some(inks) = ImageBlob::new("image/jpeg", jpeg.to_vec()).cmyk()
     {
         return Ok((inks.data.into_iter().map(|v| 255 - v).collect(), end, 4));
-    }
-    // The header's size is checked before the decoder allocates for it (a progressive JPEG keeps its
-    // coefficients besides its output).
-    let size = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg).into_dimensions();
-    if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > MAX_DCT_PIXELS) {
-        return Err(PsError::Limit("decoded data is too large"));
     }
     let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).map_err(|_| PsError::Ps("ioerror", "DCTDecode".into()))?;
     if img.color().channel_count() == 1 { Ok((img.to_luma8().into_raw(), end, 1)) } else { Ok((img.to_rgb8().into_raw(), end, 3)) }
@@ -518,4 +518,52 @@ pub(super) fn decode(f: &Filter, raw: &[u8]) -> Res<(Vec<u8>, usize, Option<u8>)
         other => return ps_err("undefined", other),
     };
     Ok((data, used, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A baseline CMYK JPEG of `width` × `height` pixels whose every block is blank: one-bit
+    /// Huffman codes for a DC difference of 0 and an end of block, so its scan is all zero bytes.
+    fn blank_cmyk_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut j = vec![0xFF, 0xD8];
+        j.extend([0xFF, 0xEE, 0, 14]);
+        j.extend(b"Adobe");
+        j.extend([0, 100, 0, 0, 0, 0, 0]);
+        j.extend([0xFF, 0xDB, 0, 67, 0]);
+        j.extend([1u8; 64]);
+        j.extend([0xFF, 0xC0, 0, 20, 8]);
+        j.extend(height.to_be_bytes());
+        j.extend(width.to_be_bytes());
+        j.push(4);
+        for id in 1..=4u8 {
+            j.extend([id, 0x11, 0]);
+        }
+        for class in [0x00, 0x10] {
+            j.extend([0xFF, 0xC4, 0, 20, class, 1]);
+            j.extend([0u8; 15]);
+            j.push(0);
+        }
+        j.extend([0xFF, 0xDA, 0, 14, 4]);
+        for id in 1..=4u8 {
+            j.extend([id, 0]);
+        }
+        j.extend([0, 63, 0]);
+        let blocks = usize::from(width).div_ceil(8) * usize::from(height).div_ceil(8) * 4;
+        j.resize(j.len() + (blocks * 2).div_ceil(8), 0);
+        j.extend([0xFF, 0xD9]);
+        j
+    }
+
+    /// A CMYK JPEG past the DCTDecode pixel limit is refused before its inks are decoded, as an RGB
+    /// one is; a small one is read as four channels.
+    #[test]
+    fn cmyk_jpegs_past_the_dct_limit_are_refused() {
+        let (w, h) = (16_384u16, 8_193u16);
+        assert!(u64::from(w) * u64::from(h) > MAX_DCT_PIXELS);
+        assert!(matches!(dct(&blank_cmyk_jpeg(w, h)), Err(PsError::Limit(_))));
+        let (data, _, channels) = dct(&blank_cmyk_jpeg(16, 8)).expect("a small blank CMYK JPEG");
+        assert_eq!((data.len(), channels), (16 * 8 * 4, 4));
+    }
 }

@@ -140,6 +140,8 @@ impl ArtboardOptionsValue {
 
 /// What the dialog shows but does not edit, read from the app when it opens.
 struct Setup {
+    /// The owning document's profiles, retained for delayed picker answers and Custom selections.
+    color_context: super::color_context::ColorContext,
     /// The lengths the fields keep and show.
     lengths: LengthUnits,
     /// The ruler origin X and Y count from.
@@ -250,7 +252,7 @@ impl StackDialog for ArtboardOptionsDialog {
         match key {
             BACKGROUND => {
                 v.custom_background = Some(color);
-                v.color = custom_background_json(color);
+                v.color = custom_background_json(color, &self.setup.color_context.profiles);
             }
             GUIDE_LABEL => {
                 v.custom_guide = Some(color);
@@ -331,9 +333,10 @@ fn swatch(c: &Color) -> Srgba {
     srgba([r, g, b])
 }
 
-/// A picked custom color as the background field keeps it.
-fn custom_background_json(c: Srgba) -> Value {
-    crate::panels::color_json(&Color::rgb(c.r, c.g, c.b))
+/// A picked custom color as the background field keeps it: the RGB color that shows as the picked display sRGB in the
+/// owning document's RGB space.
+fn custom_background_json(c: Srgba, profiles: &vectorcraft_color::cms::Cms) -> Value {
+    crate::panels::color_json(&crate::screen_color::sampled(profiles, [c.r, c.g, c.b]))
 }
 
 /// The nine points are row-major from the top left, as `Anchor9::ALL` and the reference index are.
@@ -514,7 +517,7 @@ fn background_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsV
         }
         Some(ChosenColor::Custom) => {
             if let Some(c) = v.custom_background {
-                v.color = custom_background_json(c);
+                v.color = custom_background_json(c, &s.color_context.profiles);
             }
         }
         _ => {}
@@ -584,6 +587,7 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
     let fills = fill_colors(app);
     value.seed_customs(&fills);
     let setup = Setup {
+        color_context: super::color_context::ColorContext::new(&st.doc),
         lengths: crate::canvas::rulers::general_lengths(app),
         origin: app.ruler_origin(),
         presets: artboard_presets(app),
@@ -644,7 +648,8 @@ pub fn open_new(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// point picked in the dialog.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(host) = app.dialogs() else { return };
-    let Some((target, held, reference)) = host.with(|h| h.get_mut::<ArtboardOptionsDialog>().map(|d| (d.target, d.held.take(), d.value.reference)))
+    let Some((target, color_context, held, reference)) =
+        host.with(|h| h.get_mut::<ArtboardOptionsDialog>().map(|d| (d.target, d.setup.color_context.clone(), d.held.take(), d.value.reference)))
     else {
         return;
     };
@@ -652,7 +657,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.ui.transform_panel.reference_point = reference;
     }
     if let Some(value) = held {
-        let answer = confirm(app, target, &value).map(drop).map_err(Label::from);
+        let answer = confirm(app, target, &color_context, &value).map(drop).map_err(Label::from);
         host.with(|h| {
             if let Some(d) = h.get_mut::<ArtboardOptionsDialog>() {
                 d.held.answer(answer);
@@ -667,7 +672,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 /// used (its column and row), all in one undo step. Fitting applies only to this artboard and never
 /// moves its artwork. The Global checkboxes' preferences are set only after the artboard command
 /// succeeds, so an error leaves them as they were.
-fn confirm(app: &mut VectorcraftApp, target: Target, v: &ArtboardOptionsValue) -> Result<Value, String> {
+fn confirm(
+    app: &mut VectorcraftApp,
+    target: Target,
+    color_context: &super::color_context::ColorContext,
+    v: &ArtboardOptionsValue,
+) -> Result<Value, String> {
     let st = app
         .session
         .active()
@@ -676,6 +686,7 @@ fn confirm(app: &mut VectorcraftApp, target: Target, v: &ArtboardOptionsValue) -
     if st.reverts != target.reverts {
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
+    color_context.validate(&st.doc)?;
     let globals = global_changes(app, v);
     if v.new {
         let r = confirm_new(app, v)?;
@@ -1025,6 +1036,98 @@ mod tests {
         assert_eq!((ab.show_center_mark, ab.show_cross_hairs), (true, true));
     }
 
+    /// A picked custom background shows as the picked colour when the working RGB space is wide, and the list's Custom
+    /// row shows it again when the dialog reopens. It changes Color Settings, so it runs in its own process.
+    #[test]
+    fn a_picked_background_shows_as_picked_in_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        if !crate::testing::in_own_process("dialogs::artboard_options::tests::a_picked_background_shows_as_picked_in_a_wide_working_space") {
+            return;
+        }
+        cms::set_active(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
+        let mut app = app();
+        open(&mut app).unwrap();
+        let picked = Srgba::from_hex("#336699").unwrap();
+        app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
+        ok(&mut app).unwrap();
+        let color = app.session.doc().unwrap().doc.artboards[0].color.unwrap();
+        assert_eq!(rgb8(swatch(&color)), rgb8(picked), "the stored color displays as the picked color");
+        let [r, g, b] = color.to_rgb_uncalibrated();
+        assert_ne!(rgb8(Srgba::rgb(r, g, b)), rgb8(picked), "Display P3 stores other numbers than sRGB");
+        open(&mut app).unwrap();
+        let custom = app.dialogs().unwrap().with(|h| h.get::<ArtboardOptionsDialog>().unwrap().value.custom_background);
+        assert_eq!(custom.map(rgb8), Some(rgb8(picked)));
+    }
+
+    /// A delayed picker answer belongs to the opening document, for existing and new artboards alike.
+    /// Refused confirmation in another document leaves that document unchanged and can be retried in the owner.
+    /// It runs in an isolated process because document activation installs global profiles.
+    #[test]
+    fn picked_background_keeps_the_owning_document_profiles() {
+        use vectorcraft_color::cms;
+        if !crate::testing::in_own_process("dialogs::artboard_options::tests::picked_background_keeps_the_owning_document_profiles") {
+            return;
+        }
+        for (owner, other) in [(cms::SRGB, cms::DISPLAY_P3), (cms::DISPLAY_P3, cms::SRGB)] {
+            for create in [false, true] {
+                let mut app = app();
+                app.run("edit.assignProfile", json!({"rgb": owner})).unwrap();
+                if create {
+                    open_new(&mut app).unwrap();
+                } else {
+                    open(&mut app).unwrap();
+                }
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                app.run("edit.assignProfile", json!({"rgb": other})).unwrap();
+                let before = app.session.active().unwrap().doc.clone();
+                let picked = Srgba::from_hex("#336699").unwrap();
+                app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
+                assert!(ok(&mut app).is_err());
+                assert_eq!(app.session.active().unwrap().doc, before, "refused OK leaves the other drawing alone");
+                app.run("document.activate", json!({"index": 0})).unwrap();
+                ok(&mut app).unwrap();
+                let color = app.session.active().unwrap().doc.artboards.last().unwrap().color.unwrap();
+                assert_eq!(rgb8(swatch(&color)), rgb8(picked), "{owner}, create={create}");
+            }
+        }
+    }
+
+    /// Delayed background answers and existing custom selections must not escape a changed owner context.
+    /// Document profile assignment changes global profiles, so these dialog lifecycles run in isolation.
+    #[test]
+    fn changed_color_context_refuses_artboard_drafts() {
+        use vectorcraft_color::cms;
+        if !crate::testing::in_own_process("dialogs::artboard_options::tests::changed_color_context_refuses_artboard_drafts") {
+            return;
+        }
+        for create in [false, true] {
+            let mut app = app();
+            app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+            if create {
+                open_new(&mut app).unwrap();
+            } else {
+                open(&mut app).unwrap();
+            }
+            app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+            let picked = Srgba::from_hex("#336699").unwrap();
+            app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
+            let before = app.session.active().unwrap().doc.clone();
+            assert!(ok(&mut app).is_err());
+            assert_eq!(app.session.active().unwrap().doc, before, "refused OK preserves the document");
+            assert!(is_open(&app));
+            app.dialogs().unwrap().with(|h| h.cancel_by_id(&crate::testing::ui_context(), id()));
+            if create {
+                open_new(&mut app).unwrap();
+            } else {
+                open(&mut app).unwrap();
+            }
+            app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
+            ok(&mut app).unwrap();
+            let color = app.session.active().unwrap().doc.artboards.last().unwrap().color.unwrap();
+            assert_eq!(rgb8(swatch(&color)), rgb8(picked), "reopening uses the new profile");
+        }
+    }
+
     /// A name that is no field, and a value of the wrong type, are refused and change nothing.
     #[test]
     fn unknown_fields_and_wrong_types_are_refused() {
@@ -1227,5 +1330,58 @@ mod tests {
         set(&app, &[("name", json!("Fresh Draft"))]).unwrap();
         ok(&mut app).unwrap();
         assert_eq!(app.session.active().unwrap().doc.artboards[0].name, "Fresh Draft");
+    }
+
+    /// Left and Right, with or without Shift, move the caret in Width and Height and leave the value; a digit typed
+    /// where the caret went edits the number there. Up still steps the value (#11153).
+    #[test]
+    fn left_and_right_move_the_caret_in_width_and_height_and_leave_the_value() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (label, want, stepped) in [("Width:", (2900.0, 150.0), "201 pt"), ("Height:", (200.0, 1950.0), "151 pt")] {
+            let app = app();
+            let document = app.session.active().unwrap().doc.clone();
+            let undo = undo_len(&app);
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1100.0, 1100.0));
+            open(&mut panel.app()).unwrap();
+            panel.frame();
+            panel.click_role(label, Role::SPIN_BUTTON);
+            let (shown, value) = (panel.value_role(label, Role::SPIN_BUTTON), actual_value(&panel));
+            panel.key(Key::Home, Modifiers::NONE);
+            for (key, mods) in [
+                (Key::ArrowRight, Modifiers::SHIFT),
+                (Key::ArrowLeft, Modifiers::SHIFT),
+                (Key::ArrowRight, Modifiers::NONE),
+                (Key::ArrowLeft, Modifiers::NONE),
+                (Key::ArrowRight, Modifiers::NONE),
+            ] {
+                panel.key(key, mods);
+                assert_eq!(panel.value_role(label, Role::SPIN_BUTTON), shown, "{key:?} with {mods:?} in {label} leaves the value shown");
+                assert_eq!(actual_value(&panel), value, "{key:?} with {mods:?} in {label} leaves the dialog's value");
+            }
+            // The caret is after the first digit: "200" and "150" become "2900" and "1950".
+            panel.type_text("9");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.click("OK");
+            panel.frame();
+            assert!(!is_open(&panel.app()));
+            {
+                let app = panel.app();
+                let rect = boards(&app)[0];
+                assert_eq!((rect.width(), rect.height()), want, "the digit typed after Left and Right lands at the caret in {label}");
+                assert_eq!(undo_len(&app), undo + 1);
+            }
+            panel.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(panel.app().session.active().unwrap().doc, document);
+
+            open(&mut panel.app()).unwrap();
+            panel.frame();
+            panel.click_role(label, Role::SPIN_BUTTON);
+            panel.key(Key::ArrowUp, Modifiers::NONE);
+            assert_eq!(panel.value_role(label, Role::SPIN_BUTTON).as_deref(), Some(stepped), "Up still steps {label} by one");
+        }
     }
 }

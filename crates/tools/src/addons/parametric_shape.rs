@@ -13,11 +13,11 @@
 //! stays editable ([`ParametricShape::recover`]); once its anchors are edited it is a plain path.
 
 use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
+use craft_pathops::addons::pathtools::shapes::fingerprint;
+pub use craft_pathops::addons::pathtools::shapes::{MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools::shapes::fingerprint;
-pub use vectorcraft_pathops::addons::pathtools::shapes::{MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind};
 
 use crate::guides::DrawSnap;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};

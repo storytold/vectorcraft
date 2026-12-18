@@ -163,6 +163,27 @@ fn run_reports_errors() {
     assert!(!out.status.success());
 }
 
+/// A desktop build that can't find its font folder names it in `text.fontList`'s `warnings` and on
+/// stderr after the command; a build that compiles every face in (`VECTORCRAFT_EMBED_FONTS=1`) has
+/// no folder to report.
+#[test]
+fn a_missing_font_folder_is_reported() {
+    let empty = empty_dir(tmp("no-font-folder"));
+    let out = Command::new(crate::bin()).env("VECTORCRAFT_FONTS_DIR", &empty).args(["run", "--cmd", "text.fontList"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let lines = json_lines(&out.stdout);
+    let result = &lines.last().unwrap()["result"];
+    if option_env!("VECTORCRAFT_EMBED_FONTS") == Some("1") {
+        assert_eq!(result.get("warnings"), None, "{result}");
+        assert!(!stderr.contains("vectorcraft-cli: warning:"), "{stderr}");
+    } else {
+        let warning = format!("font folder not found (looked in {}); text uses the other fonts", empty.display());
+        assert_eq!(result["warnings"], json!([warning]), "{result}");
+        assert!(stderr.contains(&format!("vectorcraft-cli: warning: {warning}")), "{stderr}");
+    }
+}
+
 /// The JSON lines `run` printed.
 fn json_lines(stdout: &[u8]) -> Vec<Value> {
     String::from_utf8_lossy(stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()

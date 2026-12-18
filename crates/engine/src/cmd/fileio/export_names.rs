@@ -95,6 +95,7 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
                 }
             }
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
+            portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
         }
         for (p, bytes) in &files {
             write_file(p, bytes)?;
@@ -136,6 +137,75 @@ pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str
         }
     }
     Ok(())
+}
+
+/// Whether `path` is a file in a folder of the document portal (`/run/user/<uid>/doc/<id>/<name>`
+/// or `/run/flatpak/doc/<id>/<name>`), where the save panel's answers point in a Flatpak sandbox.
+/// The portal puts only the name the panel answered into the folder picked in it: a file written
+/// there under another name is written without an error, and the folder gets only a hidden
+/// `.xdp-` file in its place. Empty and `.` components are ignored, so `/run/user/1000/doc/a1b2/./poster.png`
+/// is the same file as `/run/user/1000/doc/a1b2/poster.png`; a path that ends in `/` or `/.` names a folder,
+/// and a path with a `..` component anywhere, the document's folder or the file included, is not recognized.
+pub fn in_document_portal(path: &str) -> bool {
+    if path.ends_with('/') || path.ends_with("/.") || path.split('/').any(|c| c == "..") {
+        return false;
+    }
+    let path = without_dot_components(path);
+    let path = path.as_str();
+    let rest = path.strip_prefix("/run/flatpak/doc/").or_else(|| {
+        let (uid, rest) = path.strip_prefix("/run/user/")?.split_once('/')?;
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.strip_prefix("doc/")
+    });
+    rest.and_then(|r| r.split_once('/')).is_some_and(|(id, name)| !id.is_empty() && !name.is_empty() && !name.contains('/'))
+}
+
+/// `path` with its empty and `.` components left out (`/run//doc/./a` becomes `/run/doc/a`), which
+/// name the same file. `..` components are kept: a link before one changes the folder it leads to.
+fn without_dot_components(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    format!("{}{}", if path.starts_with('/') { "/" } else { "" }, parts.join("/"))
+}
+
+/// An error when `path`, the file an export was asked to write, is in a folder of the document
+/// portal ([`in_document_portal`]) and `paths`, the files the export writes for it, name another
+/// file there: the portal keeps none of those. A spelling of `path` with other empty or `.`
+/// components counts as `path`. Checked before any file is written.
+pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    if !in_document_portal(path) {
+        return Ok(());
+    }
+    let granted = without_dot_components(path);
+    let others = paths.into_iter().filter(|p| without_dot_components(p) != granted).count();
+    if others == 0 {
+        return Ok(());
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Err(EngineError::Other(format!(
+        "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file{s} \
+         with it (a file per artboard, linked images, an image map or a web page's images): change the options so that the \
+         export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder",
+        s = if others == 1 { "" } else { "s" }
+    )))
+}
+
+/// Whether a file an export is about to write may not be replaced without asking
+/// ([`Session::replace_check`]); callable from any thread.
+pub type ReplaceCheck = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The files among `paths`, those an export is about to write, that `check` says to ask about. A
+/// path outside the automation roots in force is not one of them: writing it is refused.
+pub fn replaced<'a>(check: Option<&ReplaceCheck>, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let Some(check) = check else { return Vec::new() };
+    let may_write = |p: &str| crate::file_access::check_write_unrecorded(p).is_ok();
+    paths.into_iter().filter(|p| may_write(p) && check(p)).map(str::to_string).collect()
+}
+
+/// The reply of an export that writes nothing because it would replace `files`.
+pub(crate) fn replaces_reply(files: &[String]) -> Value {
+    json!({ "replaces": files })
 }
 
 /// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
@@ -234,5 +304,74 @@ mod tests {
         let (a, side) = (d.join("a.svg"), d.join("side.svg"));
         assert!(distinct_write_targets([a.to_str().unwrap(), side.to_str().unwrap()]).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A destination compared by its resolved parent, including parents not yet created.
+/// File names follow export case folding; resolved parent identities keep their case.
+pub fn export_destination_key(path: &str) -> std::path::PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    let path = crate::file_access::resolve(path)
+        .ok()
+        .or_else(|| dangling_target(path))
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| std::path::PathBuf::from(path));
+    #[cfg(target_arch = "wasm32")]
+    let path = std::path::PathBuf::from(path);
+    match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+        _ => path,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod destination_tests {
+    use super::export_destination_key;
+
+    #[test]
+    fn destination_keys_keep_non_utf8_targets_distinct() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = vectorcraft_testkit::TempDir::new("export-target-bytes");
+        let key = |name: &str| export_destination_key(dir.join(name).to_str().unwrap());
+        for (name, byte) in [("picture.png", 0xff), ("model.obj", 0xfe)] {
+            let target = std::ffi::OsString::from_vec(vec![b'x', byte]);
+            std::fs::write(dir.join(&target), b"original").unwrap();
+            std::os::unix::fs::symlink(&target, dir.join(name)).unwrap();
+        }
+        assert_ne!(key("picture.png"), key("model.obj"));
+        std::os::unix::fs::symlink("picture.png", dir.join("alias.png")).unwrap();
+        assert_eq!(key("picture.png"), key("alias.png"));
+        std::fs::remove_file(dir.join("picture.png")).unwrap();
+        assert_eq!(key("picture.png"), key("alias.png"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn destinations_keep_case_sensitive_parent_identity() {
+        let dir = vectorcraft_testkit::TempDir::new("export-parent-case");
+        for parent in ["A", "a"] {
+            std::fs::create_dir(dir.join(parent)).unwrap();
+        }
+        std::os::unix::fs::symlink("A/result", dir.join("picture.png")).unwrap();
+        std::os::unix::fs::symlink("a/result", dir.join("model.obj")).unwrap();
+        let key = |p: &str| export_destination_key(&dir.join(p).to_string_lossy());
+        assert_ne!(key("picture.png"), key("model.obj"));
+        assert_eq!(key("picture.png"), key("A/RESULT"));
+        std::os::unix::fs::symlink("A", dir.join("alias")).unwrap();
+        assert_eq!(key("alias/result"), key("A/result"));
+        assert_ne!(key("missing/result"), key("A/result"));
+    }
+
+    #[test]
+    fn destinations_resolve_aliases_above_missing_parents() {
+        let dir = vectorcraft_testkit::TempDir::new("export-destination");
+        std::os::unix::fs::symlink(".", dir.join("alias")).unwrap();
+        let key = |name: &str| export_destination_key(&dir.join(name).to_string_lossy());
+        assert_eq!(key("alias/new/nested/picture.png"), key("new/nested/picture.png"));
+        assert_ne!(key("alias/new/other.png"), key("new/nested/picture.png"));
+        std::os::unix::fs::symlink("missing", dir.join("dangling")).unwrap();
+        assert_ne!(key("dangling/picture.png"), key("new/nested/picture.png"));
+        std::os::unix::fs::symlink("picture.png", dir.join("linked.png")).unwrap();
+        assert_eq!(key("linked.png"), key("picture.png"), "a file link is compared by the file its write creates");
     }
 }

@@ -22,7 +22,24 @@ fn playback_steps(action: &Action) -> Vec<PlayStep> {
     action
         .enabled_steps()
         .flat_map(|(row, step)| match step.params.get("commands").and_then(Value::as_array) {
-            Some(steps) if step.command == "command.batch" => steps.iter().map(|c| PlayStep { row, command: c.clone() }).collect(),
+            Some(steps) if step.command == "command.batch" => steps
+                .iter()
+                .map(|c| {
+                    let mut command = c.clone();
+                    for (key, restrictive) in [("fileAccess", Some(false)), ("requireSavePath", Some(true)), ("standalonePaints", None)] {
+                        if let Some(value) = step.params.get(key)
+                            && (restrictive.is_some_and(|restricted| value.as_bool() == Some(restricted))
+                                || !(value.is_boolean() || (key == "fileAccess" && value.is_null())))
+                            && command.get(key).is_none_or(|value| value.is_boolean() || (key == "fileAccess" && value.is_null()))
+                            && let Some(options) = command.as_object_mut()
+                        {
+                            // Keep malformed batch and step options for preflight. Valid standalone paints remain a step option.
+                            options.insert(key.into(), value.clone());
+                        }
+                    }
+                    PlayStep { row, command }
+                })
+                .collect(),
             _ => vec![PlayStep { row, command: json!({"command": step.command, "params": step.params}) }],
         })
         .map(|mut play| {
@@ -71,7 +88,12 @@ pub(crate) fn add_script_actions(app: &VectorcraftApp, id: &str, params: &mut Va
                     None | Some(Value::Null) => json!({}),
                     Some(p) => p.clone(),
                 };
-                let one = json!({"command": s.command.get("command").cloned().unwrap_or(Value::Null), "params": params});
+                let mut one = json!({"command": s.command.get("command").cloned().unwrap_or(Value::Null), "params": params});
+                for key in ["fileAccess", "requireSavePath", "standalonePaints", "restoredSelection", "keepNewArtPaints"] {
+                    if let Some(value) = s.command.get(key) {
+                        one[key] = value.clone();
+                    }
+                }
                 let place = s.row + 1;
                 if a.steps.get(s.row).is_none_or(|step| step.command != "command.batch") {
                     let mut one = one;
@@ -238,12 +260,14 @@ pub fn play(app: &mut VectorcraftApp, set: usize, idx: usize) -> Result<Value, S
         return Err(format!("step {step} of “{action}” runs the unknown command `{command}`"));
     }
     let name = a.name.clone();
+    let commands = steps.iter().map(|s| s.command.clone()).collect();
     let (rows, steps): (Vec<usize>, Vec<ActionStep>) = steps.into_iter().map(|s| (s.row, s.into_step())).unzip();
     let mut list = ActionList::new();
     list.push(Action::new(name, steps)).map_err(|e| e.to_string())?;
     let playing = Playing {
         list,
         rows,
+        commands,
         from: 0,
         budget: PlaybackBudget::new(),
         options: app.ui.action_playback,
@@ -272,6 +296,8 @@ struct Runner<'a> {
     speed: PlaybackSpeed,
     /// The place in the action of each step of the snapshot ([`Playing::rows`]).
     rows: &'a [usize],
+    /// The snapshot's complete batch steps, including execution options.
+    commands: &'a [Value],
     /// At Accelerated, the end of the steps the last batch ran: the player reaches them after the
     /// batch, and they answer `Done` without running again.
     ran_to: usize,
@@ -309,7 +335,7 @@ impl ActionRunner for Runner<'_> {
                 PlaybackSpeed::Step | PlaybackSpeed::Pause => index + 1,
             };
             self.ran_to = end;
-            run_batch(self.app, &action.name, self.rows.get(index..end).unwrap_or_default(), action.steps.get(index..end).unwrap_or_default())
+            run_batch(self.app, &action.name, self.rows.get(index..end).unwrap_or_default(), self.commands.get(index..end).unwrap_or_default())
         };
         match ran {
             Err(e) => StepOutcome::Failed(e),
@@ -329,8 +355,7 @@ impl ActionRunner for Runner<'_> {
 /// `label`, which is one undo step → their results. A step that fails ends the batch with its
 /// error, which names the step's place in the action ([`step_error`]). The batch rolls back
 /// document changes. Files written by earlier steps stay on disk.
-fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], steps: &[ActionStep]) -> Result<Vec<Value>, String> {
-    let commands: Vec<Value> = steps.iter().map(|s| json!({"command": s.command, "params": s.params})).collect();
+fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], commands: &[Value]) -> Result<Vec<Value>, String> {
     let r = match app.replay("command.batch", json!({"label": label, "commands": commands, "requireSavePath": true})) {
         Ok(r) => r,
         Err(e) => {
@@ -351,7 +376,15 @@ fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], steps: &[Act
 /// Step by Step or Pause For step, and while it waits at a stop. It ends after its last step, and
 /// at a step that fails, whose error it returns: the steps before it stay done.
 fn advance(app: &mut VectorcraftApp, mut playing: Playing) -> Result<Vec<Value>, String> {
-    let mut runner = Runner { app: &mut *app, speed: playing.options.speed, rows: &playing.rows, ran_to: 0, results: vec![], stop: None };
+    let mut runner = Runner {
+        app: &mut *app,
+        speed: playing.options.speed,
+        rows: &playing.rows,
+        commands: &playing.commands,
+        ran_to: 0,
+        results: vec![],
+        stop: None,
+    };
     let report = ActionPlayer::play(&playing.list, 0, playing.from, &mut runner, &mut playing.budget);
     let (results, stop) = (runner.results, runner.stop);
     if let Some(failure) = report.failed {
@@ -482,9 +515,10 @@ fn hold_at_stop(app: &mut VectorcraftApp, mut playing: Playing, params: Value) {
     show_stop_message(app);
 }
 
-/// Opens the message box of the stop the playback waits at, once, when no other dialog is open.
+/// Opens the message box of the stop the playback waits at, once, when no other dialog or popup is
+/// open. A panel in an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn show_stop_message(app: &mut VectorcraftApp) {
-    if app.any_dialog_open() {
+    if app.dialog_has_keys() {
         return;
     }
     let Some(playing) = app.ui.action_playing.as_mut() else { return };
@@ -578,6 +612,8 @@ pub struct Playing {
     list: ActionList,
     /// The place in the action of each step of [`Playing::list`], which an error names.
     rows: Vec<usize>,
+    /// Complete batch wrappers for each snapshot step, preserving execution restrictions.
+    commands: Vec<Value>,
     /// The index in [`Playing::list`] of the next step to play.
     from: usize,
     /// The steps the playback has run, counted against the player's limit.

@@ -1,4 +1,4 @@
-use super::raster::ViewCrop;
+use super::raster::{BandRasterRequest, ViewCrop};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
     Rect, Size, Weak, effects,
@@ -57,12 +57,15 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
     /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
     /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
-    /// The last two values record whether an image was left out and whether draft fallback pixels were drawn.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool),
+    /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback,
+    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures, omitted images and draft fallback pixels.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool),
+    /// document space. The remaining values record decode failures, omitted images, draft fallback
+    /// pixels, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether they
+    /// depend on the frame's allowance.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool, usize, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -89,9 +92,18 @@ pub(crate) struct ShadowEntry {
     /// How many images in the silhouette failed to decode while the raster was made, as
     /// [`PixelEntry::failed`].
     pub(super) failed: u64,
+    /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
+    pub(super) lobe_fallback: bool,
+    /// How many Rasterize band fallbacks each reuse of this shadow reports.
+    pub(super) rasterize_band_fallbacks: u64,
+    /// The banded request, the reach of effects above the shadow, and their crop.
+    pub(super) band_request: Option<(BandRasterRequest, f64, Option<Rect>)>,
+    /// Source pixels the request plans for Rasterize bands in the silhouette.
+    pub(super) banded_pixels: u64,
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,
+    pub(super) contour_fallbacks: usize,
     pub(crate) stamp: u64,
 }
 
@@ -100,6 +112,8 @@ pub(super) struct Shadow {
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
     /// Whether the silhouette contains draft fallback pixels.
     pub(super) showed_still: bool,
+    /// Whether the silhouette depends on the frame's remaining Rasterize band work.
+    pub(super) band_work_fallback: bool,
     /// Raster to view pixels.
     pub(super) at: Affine,
     pub(super) mode: vectorcraft_doc::color::BlendMode,
@@ -241,7 +255,7 @@ pub(crate) struct Reads {
     /// anything, so content that uses a brushed stroke reads everything else too.
     pub(super) brushes: bool,
     /// Type and placed documents, whose art can hold type: the fonts, whether overprinting shows
-    /// ([`crate::proof::overprints`]) and the substitution highlights.
+    /// ([`crate::proof::overprints`]), Discard White Overprint, and the substitution highlights.
     pub(super) text: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
     /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
@@ -348,6 +362,9 @@ impl Reads {
                 self.three_d = true;
             }
             NodeKind::Text(t) => {
+                if let Some(frame) = n.type_path_shape() {
+                    self.add(&frame, drawn, blend_step);
+                }
                 self.text = true;
                 self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
                 self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
@@ -376,6 +393,8 @@ pub(crate) struct Inputs {
     /// A hash of the inputs as found when the raster was made: those every raster reads, those
     /// `reads` names, and what the effects read themselves ([`Inputs::with`]).
     pub(super) key: u64,
+    /// Print plate used by generated brush colors in the raster.
+    pub(super) brush_plate: Option<vectorcraft_doc::BrushPlate>,
     /// The document's resources and the color settings `key` was found with: holding them keeps
     /// the addresses they hashed for their values ([`DocInputs`]).
     pub(super) _doc: Arc<DocInputs>,
@@ -383,7 +402,7 @@ pub(crate) struct Inputs {
 
 impl PartialEq for Inputs {
     fn eq(&self, other: &Self) -> bool {
-        (self.reads, self.key) == (other.reads, other.key)
+        (self.reads, self.key) == (other.reads, other.key) && self.brush_plate == other.brush_plate
     }
 }
 
@@ -453,11 +472,16 @@ pub(super) fn raster_bytes(pm: &vello_cpu::Pixmap) -> usize {
 pub(crate) struct FxGeom {
     pub(crate) node: Arc<Node>,
     pub(super) g: Arc<BezPath>,
+    /// Whether a trimmed stroke fell back to keeping its lobes in the object-level geometry.
+    pub(super) lobe_fallback: bool,
     /// The node with its gradients moved along with its effects, when they move.
     pub(super) carried: Option<Arc<Node>>,
     pub(super) items: Vec<Option<ItemGeom>>,
+    /// Painted bounds for the document raster resolution, measured when object filters need them.
+    pub(super) painted_bounds: Option<(u64, Option<Rect>)>,
     pub(crate) stamp: u64,
 }
 
-/// One appearance item's own effected geometry, and how its gradient follows those effects.
-pub(super) type ItemGeom = (Arc<BezPath>, Arc<effects::Carry>);
+/// One appearance item's own effected geometry, how its gradient follows those effects, and
+/// whether a trimmed stroke fell back to keeping its lobes.
+pub(super) type ItemGeom = (Arc<BezPath>, Arc<effects::Carry>, bool);

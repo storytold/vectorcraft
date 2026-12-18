@@ -135,7 +135,7 @@ USAGE:
   vectorcraft-cli commands
       Print the command catalogue as JSON.
 
-  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--compress] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
       Open IN (any readable format) and export OUT in the format its extension picks (see Writable
       formats). Raster size: --width, else --height (pixels, the other side in proportion, within
       0.01 to 64 pixels per point), else --ppi, else 72 times --scale, else the document's raster
@@ -158,6 +158,8 @@ USAGE:
       given (the app's Save As PDF still defaults to keeping it). With --preserve-editing, when the
       attachment is written the result's warnings say so (it is left out, with its own warning, for
       --artboard or a --range without every artboard).
+      --compress writes native .vectorcraft or .drawcraft output as gzip. It reopens normally in
+      VectorCraft. Omit the flag to keep the output readable as text.
       The result has the export's warnings, and importWarnings for what reading IN left out.
       --ai-version 7 writes a .ai as the legacy version 7 (layers, groups and type kept; one file
       per artboard, OUT-<artboard>.ai when there are several; default pdf, PDF-compatible), with
@@ -221,6 +223,13 @@ fn help_requested(args: &[String], valued: &[&str]) -> bool {
     false
 }
 
+/// The arguments as text, or the error for the first one that is not valid Unicode, named by its
+/// position (1 for the first argument after the program name). Its value is not shown: it may be a
+/// script parameter or document text. `std::env::args` panics on such an argument.
+fn text_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.into_iter().enumerate().map(|(i, a)| a.into_string().map_err(|_| format!("argument {} is not valid Unicode", i + 1))).collect()
+}
+
 /// Prints the usage, for `help`, `--help` and `-h`.
 fn help() -> Result<(), String> {
     out!("{}", usage());
@@ -246,14 +255,21 @@ fn main() -> ExitCode {
     // The Language packs installed in the shared font store; `proof.installPack` returns once
     // installed.
     prefs_dir::use_language_packs();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = match text_args(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "vectorcraft-cli: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Before any subcommand attaches the plug-in folder.
     let safe_mode = args.first().is_some_and(|a| a == "--safe-mode");
     if safe_mode {
         args.remove(0);
         vectorcraft_engine::cmd::plugin::start_in_safe_mode();
     }
-    let r = match args.first().map(String::as_str) {
+    let subcommand = args.first().map(String::as_str);
+    let r = match subcommand {
         // `commands` and `info` take no options, so `--help` or `-h` anywhere after them prints the
         // usage. The other subcommands check for it themselves.
         Some("commands" | "info") if help_requested(&args[1..], &[]) => help(),
@@ -272,6 +288,11 @@ fn main() -> ExitCode {
         }
         Some(other) => Err(format!("unknown subcommand `{other}`\n\n{}", usage())),
     };
+    if subcommand != Some("mcp") {
+        for warning in vectorcraft_text::font_folder_warnings() {
+            let _ = writeln!(std::io::stderr(), "vectorcraft-cli: warning: {warning}");
+        }
+    }
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -458,6 +479,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         (None::<u64>, None::<String>, false, false, false, false);
     let mut size = RasterSize::default();
     let mut decimals = None::<u64>;
+    let mut compress = false;
     // The encoding of a legacy `.ai`'s names that aren't UTF-8, passed on as `document.open`'s
     // `legacyNameEncoding`; the engine checks it.
     let mut legacy_names = None::<String>;
@@ -479,6 +501,7 @@ fn convert(args: &[String]) -> Result<(), String> {
             "--replace-lossy" => replace_lossy = true,
             "--editing-data" => editing_data = true,
             "--preserve-editing" => preserve_editing = true,
+            "--compress" => compress = true,
             "--legacy-name-encoding" => {
                 legacy_names = Some(it.next().cloned().ok_or("--legacy-name-encoding needs an encoding such as windows-949")?);
             }
@@ -489,6 +512,10 @@ fn convert(args: &[String]) -> Result<(), String> {
         }
     }
     let [input, output] = <[String; 2]>::try_from(files).map_err(|_| "convert needs IN and OUT")?;
+    let format = vectorcraft_engine::cmd::fileio::format_for_name(&output);
+    if compress && !format.is_some_and(|f| f.id == "vectorcraft") {
+        return Err("--compress requires native VectorCraft output (.vectorcraft or .drawcraft)".into());
+    }
     let template = is_template(&output);
     if template && (artboard.is_some() || range.is_some()) {
         return Err("a .ait template holds every artboard: --artboard and --range don't apply".into());
@@ -525,7 +552,10 @@ fn convert(args: &[String]) -> Result<(), String> {
         if let Some(decimals) = decimals {
             params["decimals"] = json!(decimals);
         }
-        if vectorcraft_engine::cmd::fileio::format_for_name(&output).is_some_and(|f| f.id == "pdf") {
+        if compress {
+            params["compress"] = json!(true);
+        }
+        if format.is_some_and(|f| f.id == "pdf") {
             params["preserveEditing"] = json!(preserve_editing);
         }
         ("document.export", params)
@@ -540,7 +570,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         out.insert("importWarnings".into(), w.clone());
     }
     if preserve_editing
-        && vectorcraft_engine::cmd::fileio::format_for_name(&output).is_some_and(|f| f.id == "pdf")
+        && format.is_some_and(|f| f.id == "pdf")
         && let Some(obj) = r.as_object_mut()
     {
         // The export leaves the attachment out (with this warning) for --artboard or a --range
@@ -1030,6 +1060,39 @@ mod live_config_tests {
         cfg.allowed = |connect_agents| craft::automation::agents::agents_allowed(false, false, connect_agents);
         let e = LiveBackend::new(cfg).call("document.inspect", json!({})).unwrap_err();
         assert!(e.contains("isn't running"), "{e}");
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod text_args_tests {
+    use std::ffi::OsString;
+
+    use super::text_args;
+
+    /// `a` + a byte (Unix) or an unpaired surrogate (Windows) that is not valid Unicode + `.svg`.
+    fn not_unicode() -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(b"a\xff.svg".to_vec())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[u16::from(b'a'), 0xD800, u16::from(b'.'), u16::from(b's'), u16::from(b'v'), u16::from(b'g')])
+        }
+    }
+
+    #[test]
+    fn an_argument_that_is_not_unicode_is_an_error_not_a_panic() {
+        let e = text_args([OsString::from("convert"), not_unicode(), OsString::from("out.png")]).unwrap_err();
+        assert_eq!(e, "argument 2 is not valid Unicode");
+    }
+
+    #[test]
+    fn unicode_arguments_pass_unchanged() {
+        let args = text_args(["info", "画像 é.svg"].map(OsString::from)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(args, ["info", "画像 é.svg"]);
     }
 }
 

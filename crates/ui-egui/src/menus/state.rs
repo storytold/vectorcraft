@@ -1,12 +1,22 @@
-use super::run::{normalize_panel, toolbar_double, toolbar_panel};
-use super::slots::{perspective_grid, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
+use super::run::{normalize_panel, opt_bool, toolbar_double, toolbar_panel};
+use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
 
-/// Checked state for toggle items.
+/// Whether toggle `id` (params `p`) is on, as a button that shows it pressed reads it: the state a Show or Hide item's
+/// label follows ([`super::labels::flip_state`]), else its [`checked`] state.
+pub(crate) fn toggle_on(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
+    super::labels::flip_state(app, id).or_else(|| checked(app, id, p))
+}
+
+/// Checked state for toggle items. An item whose label flips between what it does (Show Rulers and Hide Rulers) is
+/// not a check item: its label shows the state ([`toggle_on`] reads it).
 pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
+    if super::labels::flips_label(id) {
+        return None;
+    }
     if id == "app.language" {
         let lang = p.get("lang").and_then(Value::as_str).unwrap_or("");
         let pref = app.session.prefs.interface_language.as_str();
@@ -47,7 +57,6 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // Dynamic Text of the first selected type, which the item turns the other way (point type
         // counts as off: the item turns it into area type with Block on).
         "type.dynamicText" => selected_text(|_| true).is_some_and(|t| t.dynamic_text && !matches!(t.kind, vectorcraft_engine::doc::TextKind::Point)),
-        "view.outline" => app.outline_view(),
         "view.pixelPreview" => v.pixel_preview,
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
@@ -57,10 +66,8 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
         "view.smartGuides" => v.smart_guides,
         "edit.autoSpellCheck" => v.auto_spell_check,
-        "view.grid" => v.grid,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
-        "view.rulers" => v.rulers,
         // A View › Rotate View item is checked when the active view is turned to its angle; without
         // a document no item is checked.
         "view.rotate" => app.view().zip(p.get("angle").and_then(Value::as_f64)).is_some_and(|(view, a)| (view.rotation - a).abs() < 1e-9),
@@ -75,7 +82,14 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .and_then(Value::as_str)
             .is_some_and(|g| crate::chrome::CONTROL_BAR_GROUPS.contains(&g) && !app.ui.control_bar_hidden_groups.contains(g)),
         "window.toolbar" => crate::toolbar::shown(&app.ui),
-        "window.toolbarAdvanced" => app.ui.toolbar_advanced,
+        // With an `advanced` param the item picks that layout (the Edit Toolbar drawer's Basic and Advanced rows), and
+        // is checked while the Tools panel has it; omitted or null, it turns Advanced on and off. Any other `advanced`,
+        // which the command rejects, is never checked.
+        "window.toolbarAdvanced" => match opt_bool(p, "advanced") {
+            Ok(None) => app.ui.toolbar_advanced,
+            Ok(Some(advanced)) => advanced == app.ui.toolbar_advanced,
+            Err(_) => false,
+        },
         "window.toolbarCompact" => app.ui.toolbar_compact,
         "window.toolbarColumns" => toolbar_panel(&app.ui, p).is_ok_and(|panel| toolbar_double(&app.ui, &panel)),
         "window.editToolbar" => {
@@ -170,9 +184,9 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 }
 
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on
-/// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), an item
-/// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
-/// ([`east_asian_hidden`]), or a disabled type conversion.
+/// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), a Recent
+/// Fonts slot past the fonts listed, an item another stands in for ([`swapped_out`]) or an East
+/// Asian item with those options hidden ([`east_asian_hidden`]), or a disabled type conversion.
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
     shown_state_with(app, id, p, &mut |id| why_off(app, id))
 }
@@ -193,10 +207,13 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
+        && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
-    if (!en && hide_disabled) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
+    // A Recent Fonts slot past the fonts listed is left out; a listed font stays, dimmed, while no document is open.
+    let unused_font_slot = id.starts_with("type.recentFont") && recent_font_slot(app, id).is_none();
+    if (!en && hide_disabled) || unused_font_slot || swapped_out(id, why_off) || east_asian_hidden(app, id) {
         return None;
     }
     Some((en, checked(app, id, p)))
@@ -255,11 +272,87 @@ pub(crate) fn waits_for_ime(app: &VectorcraftApp, id: &str) -> bool {
             || id.starts_with("edit.paste"))
 }
 
+/// Whether the Home screen covers the active document (`app.home` with a document open): the document is not shown,
+/// so the commands that act on it are off, as with no document open ([`hidden_by_home`]).
+pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
+    app.ui.home.is_some() && app.session.active().is_some()
+}
+
+/// Whether there is an active document and the Home screen leaves it visible.
+fn document_shown(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some() && app.ui.home.is_none()
+}
+
+/// Whether command `id` requires the active document to be shown, so that the Home screen holds it back while it
+/// covers one ([`hidden_by_home`]): an Align panel button, an engine command that can't run with no document open
+/// outside the File menu, and a UI command whose check in [`ui_enabled`] asks whether a document is shown. `file.`
+/// and `window.` commands still run under the Home screen. A command that runs and changes the covered document
+/// closes the Home screen ([`reveal_changed`]).
+fn needs_document(app: &VectorcraftApp, id: &str) -> bool {
+    thread_local! {
+        /// A session with no document open, which the engine's checks run against.
+        static NO_DOCUMENT: vectorcraft_engine::Session = vectorcraft_engine::Session::new();
+    }
+    if crate::panels::align::button(id).is_some() {
+        return true;
+    }
+    if id.starts_with("file.") || id.starts_with("window.") {
+        return false;
+    }
+    if let Some(c) = vectorcraft_engine::find_command(id) {
+        return c.menu.first() != Some(&"File") && NO_DOCUMENT.with(|s| (c.enabled)(s).is_err());
+    }
+    // Only commands that require a visible document call the supplied check.
+    let mut required = false;
+    ui_enabled(app, id, || {
+        required = true;
+        false
+    });
+    required
+}
+
+/// The document the Home screen covers now ([`home_covers_document`]): its id and its contents. [`reveal_changed`]
+/// compares them after a command or a script slice.
+pub(crate) fn covered_document(app: &VectorcraftApp) -> Option<(u64, std::sync::Arc<vectorcraft_doc::Document>)> {
+    home_covers_document(app).then(|| app.session.active().map(|d| (d.uid, std::sync::Arc::clone(&d.doc)))).flatten()
+}
+
+/// Closes the Home screen when the document it covered ([`covered_document`], taken before) has changed since, so an
+/// edit made by a panel's control, the toolbar, a script or an agent shows instead of being made out of sight. A run
+/// that changed nothing leaves the Home screen up, and so does one that made only changes that are not edits, such as
+/// the date a save stamps ([`vectorcraft_engine::DocState::same_content`]).
+pub(crate) fn reveal_changed(app: &mut VectorcraftApp, covered: Option<(u64, std::sync::Arc<vectorcraft_doc::Document>)>) {
+    if let Some((uid, doc)) = covered
+        && app.ui.home.is_some()
+        && app.session.active().is_some_and(|d| d.uid == uid && !d.same_content(&doc))
+    {
+        app.ui.home = None;
+    }
+}
+
+/// Once a frame: closes the Home screen when the document it covered when it was shown (`app.ui.home_document`) has
+/// changed ([`reveal_changed`]), and drops that copy once the Home screen is closed.
+pub(crate) fn reveal_covered_changes(app: &mut VectorcraftApp) {
+    if app.ui.home.is_some() {
+        let covered = app.ui.home_document.clone();
+        reveal_changed(app, covered);
+    }
+    if app.ui.home.is_none() {
+        app.ui.home_document = None;
+    }
+}
+
+/// Whether the Home screen covers the active document and command `id` requires it to be shown.
+/// Menu, palette, and shortcut dispatch use this check before running a command.
+pub(crate) fn hidden_by_home(app: &VectorcraftApp, id: &str) -> bool {
+    home_covers_document(app) && needs_document(app, id)
+}
+
 /// Engine commands that take `ids` and otherwise act on the Appearance panel's subject (the
 /// targeted layer, group or object, else the selection). Without `ids` (or with an empty list) and
 /// without a subject they are off, as the panel's buttons are: in menus, in the command palette and
 /// on their keys.
-pub(super) const SUBJECT_COMMANDS: [&str; 3] = ["appearance.addFill", "appearance.addStroke", "svgFilter.apply"];
+pub(super) const SUBJECT_COMMANDS: [&str; 4] = ["appearance.addFill", "appearance.addStroke", "effect.apply", "svgFilter.apply"];
 
 /// Is there an Appearance panel subject: a targeted layer, group or object, or a selected one?
 pub(super) fn has_subject(app: &VectorcraftApp) -> bool {
@@ -276,16 +369,23 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
 thread_local! {
     /// The ids [`why_off`] was asked about on this thread, in order.
     pub(crate) static WHY_OFF_ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How many times this thread looked for a graph in the current selection.
+    pub(crate) static GRAPH_SELECTION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Why command `id` can't run now ([`enabled`]): `None` while it can, else `Some` with the
 /// engine's reason when the engine's check of an engine command fails, and with the reason of
 /// [`crate::panels::align::why_off`] for an Align panel button. The engine's check runs at most
-/// once.
+/// once. While the Home screen covers the active document, a command that acts on it is off ([`hidden_by_home`]).
 pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
+    why_off_with_graph_selection(app, id, &mut None)
+}
+
+/// The same check, sharing the Graph rows' selection lookup during one menu rebuild.
+pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph_selection: &mut Option<bool>) -> Option<Option<String>> {
     #[cfg(test)]
     WHY_OFF_ASKED.with_borrow_mut(|asked| asked.push(id.to_string()));
-    if waits_for_ime(app, id) {
+    if waits_for_ime(app, id) || hidden_by_home(app, id) {
         return Some(None);
     }
     if SUBJECT_COMMANDS.contains(&id) {
@@ -300,10 +400,18 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     if let Some(b) = crate::panels::align::button(id) {
         return crate::panels::align::why_off(app, &b);
     }
+    if id == "path.join" {
+        return vectorcraft_engine::cmd::can_join_selection(&app.session).err().map(Some);
+    }
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
-                (!vectorcraft_engine::has_graph_selection(&app.session)).then(|| Some("select a graph".into()))
+                let has_graph = *graph_selection.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    GRAPH_SELECTION_WALKS.set(GRAPH_SELECTION_WALKS.get() + 1);
+                    vectorcraft_engine::has_graph_selection(&app.session)
+                });
+                (!has_graph).then(|| Some("select a graph".into()))
             }
             Ok(()) => None,
             // The system clipboard's contents can be pasted into an open document with an empty
@@ -315,7 +423,7 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     if id == "ui.expandDialog" {
         return expand_dialog_off(app);
     }
-    (!ui_enabled(app, id)).then_some(None)
+    (!ui_enabled(app, id, || document_shown(app))).then_some(None)
 }
 
 #[cfg(test)]
@@ -345,13 +453,14 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
     (!expand::has_expandable(&app.session)).then(|| Some(expand::NOTHING_TO_EXPAND.to_string()))
 }
 
-/// Can UI command `id` run now?
-fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
+/// Can UI command `id` run now? Commands that require a visible document ask `document_shown`
+/// before checking their other conditions. This also lets [`needs_document`] query the requirement.
+fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> bool) -> bool {
     match id {
         // Presentation Mode shows no panel.
-        "window.panel" => app.ui.screen_mode < 3,
+        "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
-        "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || d.is_dirty()),
+        "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
         "type.bold"
         | "type.italic"
         | "type.underline"
@@ -359,10 +468,14 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         | "type.subscript"
         | "type.lineComposer"
         | "type.hyphenate"
-        | "type.highlightFontSize" => crate::panels::character::text_style(app).is_some(),
-        id if crate::panels::paragraph::ALIGN_COMMANDS.iter().any(|c| c.0 == id) => crate::panels::character::text_style(app).is_some(),
-        "type.applyBullets" | "type.applyNumbers" | "type.convertListToText" => crate::panels::character::text_style(app).is_some(),
-        id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::can_choose(app, v),
+        | "type.highlightFontSize" => document_shown() && crate::panels::character::text_style(app).is_some(),
+        id if crate::panels::paragraph::ALIGN_COMMANDS.iter().any(|c| c.0 == id) => {
+            document_shown() && crate::panels::character::text_style(app).is_some()
+        }
+        "type.applyBullets" | "type.applyNumbers" | "type.convertListToText" => {
+            document_shown() && crate::panels::character::text_style(app).is_some()
+        }
+        id if let Some(v) = crate::panels::align::align_to_command(id) => document_shown() && crate::panels::align::can_choose(app, v),
         "file.reveal" => app.services.reveal.is_some() && app.session.active().is_some_and(|d| d.path.is_some()),
         "file.cancelExport" | "file.exportInBackground" => app.background.running(crate::background::Kind::Export),
         "file.cancelSave" | "file.saveInBackground" => app.background.running(crate::background::Kind::Save),
@@ -375,82 +488,94 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "imageTrace.cancelRuns" => crate::trace_runs::any_running(app),
         "imageTrace.hideRuns" => crate::trace_runs::any_shown(app),
         "retype.cancelSearch" => crate::retype_runs::any_running(app),
-        "file.place"
-        | "file.export.svg"
-        | "file.export.png"
-        | "file.exportAs"
-        | "file.exportForScreens"
-        | "file.documentSetup"
-        | "view.zoomIn"
-        | "view.zoomOut"
-        | "view.fitArtboard"
-        | "view.fitAll"
-        | "view.actualSize"
-        | "view.outline"
-        | "view.rotate" => app.session.active().is_some(),
-        "view.rotateToSelection" | crate::addons::arrange::ZOOM => app.session.active().is_some_and(|d| !d.selection.objects.is_empty()),
+        "file.place" | "file.export.svg" | "file.export.png" | "file.exportAs" | "file.exportForScreens" | "file.documentSetup" => {
+            app.session.active().is_some()
+        }
+        "view.zoomIn" | "view.zoomOut" | "view.fitArtboard" | "view.fitAll" | "view.actualSize" | "view.outline" | "view.rotate" => document_shown(),
+        // On with no document open, as they were; off while the Home screen covers one.
+        "view.rotateReset"
+        | "view.setZoom"
+        | "view.goToArtboard"
+        | "view.firstArtboard"
+        | "view.previousArtboard"
+        | "view.nextArtboard"
+        | "view.lastArtboard"
+        | "type.findFont"
+        | "ui.bulletsAndNumbering" => document_shown() || app.session.active().is_none(),
+        "view.rotateToSelection" | crate::addons::arrange::ZOOM => {
+            document_shown() && app.session.active().is_some_and(|d| !d.selection.objects.is_empty())
+        }
         id if id.starts_with("file.openRecent") => recent_slot(app, id).is_some(),
         "file.clearRecent" => !app.ui.recent_files.is_empty(),
         "help.clearRecentCommands" => !app.ui.recent_commands.is_empty() || !app.ui.command_uses.is_empty(),
         id if id.starts_with("type.recentFont") => {
-            id["type.recentFont".len()..].parse::<usize>().is_ok_and(|n| n >= 1 && n <= app.recent_fonts().len()) && app.session.active().is_some()
+            document_shown() && id["type.recentFont".len()..].parse::<usize>().is_ok_and(|n| n >= 1 && n <= app.recent_fonts().len())
         }
-        id if saved_selection_slot(id).is_some() => saved_selection_name(app, id).is_some(),
-        id if saved_view_slot(id).is_some() => saved_view(app, id).is_some(),
-        "effect.dialog" | "ui.recolorDialog" | "ui.effectGalleryDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
-        "ui.cropImage" => selected_image(app, |_| true),
-        crate::panels::concept_vector::OPEN => crate::panels::concept_vector::eligible(app).is_ok(),
-        crate::panels::concept_vector::GENERATE => crate::panels::concept_vector::eligible(app).is_ok(),
+        id if saved_selection_slot(id).is_some() => document_shown() && saved_selection_name(app, id).is_some(),
+        id if saved_view_slot(id).is_some() => document_shown() && saved_view(app, id).is_some(),
+        // Read only by [`needs_document`]: `why_off` answers for Expand from [`expand_dialog_off`].
+        "ui.expandDialog" => document_shown(),
+        "ui.livePaintGapOptions" => document_shown() && crate::dialogs::live_paint_gaps::can_open(app),
+        "effect.dialog" | "ui.effectGalleryDialog" => document_shown() && has_subject(app),
+        "ui.recolorDialog" => document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.cropImage" => document_shown() && selected_image(app, |_| true),
+        crate::panels::concept_vector::OPEN => document_shown() && crate::panels::concept_vector::eligible(app).is_ok(),
+        crate::panels::concept_vector::GENERATE => document_shown() && crate::panels::concept_vector::eligible(app).is_ok(),
         crate::panels::concept_vector::CANCEL => app.concept_runs.busy(),
-        "effect.applyLast" | "effect.last" => app.last_effect.is_some() && app.session.active().is_some_and(|d| !d.selection.is_empty()),
-        "pathfinder.repeat" => app.last_pathfinder.as_ref().is_some_and(|op| {
-            let min = crate::panels::pathfinder::minimum_operands(op);
-            crate::panels::pathfinder::operands(app) >= min
-        }),
-        "file.export.pdf" | "ui.savePdfDialog" | "ui.fileInfoDialog" | "ui.rasterEffectsSettingsDialog" | "ui.svgFilterDialog" => {
-            app.session.active().is_some()
+        "effect.applyLast" => document_shown() && app.last_effect.is_some() && has_subject(app),
+        "effect.last" => {
+            document_shown() && app.last_effect.as_ref().is_some_and(|(effect, _)| has_subject(app) && crate::dialogs::effect::can_open(app, effect))
         }
-        "ui.importSvgFilter" => app.session.active().is_some(),
+        "pathfinder.repeat" => {
+            document_shown()
+                && app.last_pathfinder.as_ref().is_some_and(|op| {
+                    let min = crate::panels::pathfinder::minimum_operands(op);
+                    crate::panels::pathfinder::operands(app) >= min
+                })
+        }
+        "file.export.pdf" | "ui.savePdfDialog" | "ui.fileInfoDialog" => app.session.active().is_some(),
+        "ui.rasterEffectsSettingsDialog" | "ui.svgFilterDialog" | "ui.importSvgFilter" => document_shown(),
         crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::summary_open(app),
-        "ui.missingFontsDialog" => !cfg!(target_arch = "wasm32") && app.session.active().is_some(),
-        "ui.findFontsInFolder" => app.session.active().is_some(),
-        "ui.swatchOptions" | "ui.newSwatch" | "ui.newColorGroup" | "ui.colorGroupOptions" => app.session.active().is_some(),
-        "ui.graphicStyleOptions" | "ui.charStyleOptions" | "ui.paraStyleOptions" | "ui.newCharStyle" | "ui.newParaStyle" => {
-            app.session.active().is_some()
-        }
-        "ui.charStyleOptions.resetPanel" => style_tab_resets(app, false),
-        "ui.paraStyleOptions.resetPanel" => style_tab_resets(app, true),
-        "ui.newArtboard" | "artboard.selectAll" | crate::dialogs::check_spelling::COMMAND => app.session.active().is_some(),
+        "ui.missingFontsDialog" => document_shown() && !cfg!(target_arch = "wasm32"),
+        "ui.findFontsInFolder" => document_shown(),
+        "ui.swatchOptions" | "ui.newSwatch" | "ui.newColorGroup" | "ui.colorGroupOptions" => document_shown(),
+        "ui.graphicStyleOptions" | "ui.charStyleOptions" | "ui.paraStyleOptions" | "ui.newCharStyle" | "ui.newParaStyle" => document_shown(),
+        "ui.charStyleOptions.resetPanel" => document_shown() && style_tab_resets(app, false),
+        "ui.paraStyleOptions.resetPanel" => document_shown() && style_tab_resets(app, true),
+        "ui.newArtboard" | "artboard.selectAll" | crate::dialogs::check_spelling::COMMAND => document_shown(),
         "ui.sampleScreenColor" => crate::screen_color::available(app),
-        "ui.newBrush" => app.session.active().is_some(),
-        "ui.brushOptions" => crate::dialogs::brush_options::available(app),
-        "ui.brushObjectOptions" => crate::dialogs::brush_options::object_available(app),
+        "ui.newBrush" => document_shown(),
+        "ui.brushOptions" => document_shown() && crate::dialogs::brush_options::available(app),
+        "ui.brushObjectOptions" => document_shown() && crate::dialogs::brush_options::object_available(app),
         "ui.hyphenation" | "ui.justification" | "ui.tateChuYokoSettings" | "ui.warichuSettings" => {
-            crate::panels::character::text_style(app).is_some()
+            document_shown() && crate::panels::character::text_style(app).is_some()
         }
-        "ui.colorBalanceDialog" | "ui.saturateDialog" | "ui.indexedColorDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.colorBalanceDialog" | "ui.saturateDialog" | "ui.indexedColorDialog" => {
+            document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty())
+        }
         "ui.saveSwatchLibrary" => app.session.active().is_some(),
         id if id.starts_with(crate::panels::swatches::USER_SLOT) => crate::panels::swatches::user_library(app, id).is_some(),
-        "ui.flattenTransparencyDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.flattenTransparencyDialog" => document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.saveGraphicStyleLibrary" => app.session.active().is_some(),
         id if id.starts_with(crate::panels::graphic_styles::USER_SLOT) => crate::panels::graphic_styles::user_library(app, id).is_some(),
         "ui.saveSymbolLibrary" => app.session.active().is_some_and(|d| !d.doc.symbols.is_empty()),
         id if id.starts_with(crate::panels::symbols::USER_SLOT) => crate::panels::symbols::user_library(app, id).is_some(),
         "ui.saveBrushLibrary" => crate::panels::brushes::has_brushes(app),
         id if id.starts_with(crate::panels::brushes::USER_SLOT) => crate::panels::brushes::user_library(app, id).is_some(),
-        "ui.spotColors" => app.session.active().is_some(),
-        "ui.menuDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty() || !d.doc.artboards.is_empty()),
-        "ui.simplifyAuto" | "ui.simplifyMoreOptions" => crate::dialogs::simplify_slider::showing(app),
-        "ui.smoothAuto" => crate::dialogs::smooth_slider::showing(app),
-        "ui.recolorUndo" => crate::dialogs::recolor::can_step(app, true),
-        "ui.recolorRedo" => crate::dialogs::recolor::can_step(app, false),
+        "ui.spotColors" => document_shown(),
+        "ui.menuDialog" => document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty() || !d.doc.artboards.is_empty()),
+        "ui.simplifyAuto" | "ui.simplifyMoreOptions" => document_shown() && crate::dialogs::simplify_slider::showing(app),
+        "ui.smoothAuto" => document_shown() && crate::dialogs::smooth_slider::showing(app),
+        "ui.recolorUndo" => document_shown() && crate::dialogs::recolor::can_step(app, true),
+        "ui.recolorRedo" => document_shown() && crate::dialogs::recolor::can_step(app, false),
         "ui.dialogReset" => crate::dialogs::host::can_reset_top(app),
         "ui.dxfOptionsDialog" => app.session.active().is_some(),
-        "links.editOriginal" | "links.reveal" => selected_image(app, |im| im.link.is_some()) || selected_placed(app),
-        "ui.placementOptionsDialog" => selected_image(app, |_| true) || selected_placed(app),
+        "links.editOriginal" => document_shown() && (selected_image(app, |im| im.link.is_some()) || selected_placed(app)),
+        "links.reveal" => selected_image(app, |im| im.link.is_some()) || selected_placed(app),
+        "ui.placementOptionsDialog" => document_shown() && (selected_image(app, |_| true) || selected_placed(app)),
         "links.copyInfo" => !crate::panels::links::selected_rows_of_app(app).is_empty(),
-        "ui.relinkDialog" => crate::file_asks::can(app, craft::host::PickKind::Open) && (selected_image(app, |_| true) || selected_placed(app)),
-        "ui.findLinksInFolder" => app.session.active().is_some(),
+        "ui.relinkDialog" => document_shown() && crate::dialogs::relink::can_ask(app) && (selected_image(app, |_| true) || selected_placed(app)),
+        "ui.findLinksInFolder" => document_shown(),
         "ui.packageDialog" | "docInfo.save" | "ui.cutDialog" => app.session.active().is_some(),
         "ui.cutDryRun" => crate::dialogs::cut::is_open(app),
         "ui.batchDialog" => !app.ui.actions.actions().is_empty(),
@@ -459,23 +584,25 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         // A browser preview opens a file, and the web build has none to open.
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
         "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.collectForExport" => document_shown(),
+        // On with no document open, as they were; off while the Home screen covers one.
+        "ui.symbolOptions" | "ui.newLayer" => document_shown() || app.session.active().is_none(),
         "css.copy" | "css.exportFile" => app.session.active().is_some(),
         "print.printerSetup" => app.services.print.as_ref().is_some_and(|s| s.has_setup()),
         // Trim View hides the guides and the grid while it is on, so their Show/Hide items wait
         // until it is off (#8363).
-        "view.guides" | "view.grid" => !app.ui.view.trim_view,
+        "view.guides" | "view.grid" => (document_shown() || app.session.active().is_none()) && !app.ui.view.trim_view,
+        "view.trimView" => document_shown() || app.session.active().is_none(),
         "view.refreshMonitorProfile" => app.session.prefs.monitor_profile_display && app.display_profile.has_reader(),
-        "plugin.dialog" => app.session.active().is_some(),
-        crate::dialogs::plugin::EDIT_COMMAND => crate::dialogs::plugin::one_generated_selected(app),
+        "plugin.dialog" => document_shown(),
+        crate::dialogs::plugin::EDIT_COMMAND => document_shown() && crate::dialogs::plugin::one_generated_selected(app),
         // A filter may take no objects and add new ones, so no selection is needed.
-        crate::dialogs::plugin::APPLY_LAST | crate::dialogs::plugin::LAST => {
-            app.session.active().is_some() && crate::dialogs::plugin::last_filter(app).is_some()
-        }
-        "ui.perspectiveGridDialog" | "ui.savePerspectivePreset" => app.session.active().is_some(),
+        crate::dialogs::plugin::APPLY_LAST | crate::dialogs::plugin::LAST => document_shown() && crate::dialogs::plugin::last_filter(app).is_some(),
+        "ui.perspectiveGridDialog" | "ui.savePerspectivePreset" => document_shown(),
         id if id.starts_with(crate::dialogs::perspective_presets::SLOT) => {
-            app.session.active().is_some() && crate::dialogs::perspective_presets::slot_preset(app, id).is_some()
+            document_shown() && crate::dialogs::perspective_presets::slot_preset(app, id).is_some()
         }
-        "ui.perspectivePlane" | "ui.findAndReplace" | "ui.retype" => app.session.active().is_some(),
+        "ui.perspectivePlane" | "ui.findAndReplace" | "ui.retype" => document_shown(),
         "window.newWindow" => app.session.active().is_some(),
         // Tile and Cascade with two windows or more (documents, or views of one from New Window);
         // Float in Window for a current window under the tabs; Float All in Windows while a window

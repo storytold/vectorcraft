@@ -24,6 +24,7 @@ use serde_json::json;
 use vectorcraft_doc::{Unit, finite_in_every_unit};
 
 use crate::VectorcraftApp;
+use crate::caches::SelectionBoxKey;
 use crate::canvas::rulers::unit_kind;
 use crate::menus::cp;
 use crate::panels::empty_state;
@@ -64,9 +65,8 @@ pub(crate) struct Converter {
     pub points: Option<f64>,
     /// The selection's width and height (points) From Selection last read.
     pub size: Option<(f64, f64)>,
-    /// The active document's uid and revision, and the bounds measure (Use Preview Bounds,
-    /// glyph bounds), when [`Converter::size`] was read.
-    pub read_at: Option<ReadAt>,
+    /// The active document's key when [`Converter::size`] was read.
+    pub read_at: Option<SelectionBoxKey>,
     /// Which of them the fields show, and the side Apply sets.
     pub side: Side,
     /// Copy puts the unit after the number.
@@ -105,8 +105,9 @@ impl Converter {
 
     /// Drop the size From Selection read when the active document is no longer the one it was
     /// read from or is measured another way (`now`: its uid and revision, which a change to the
-    /// selection also moves, and the bounds measure). The length the fields show stays.
-    pub fn follow(&mut self, now: Option<ReadAt>) {
+    /// selection also moves, the bounds measure and stroke trimming for preview bounds).
+    /// The length the fields show stays.
+    pub fn follow(&mut self, now: Option<SelectionBoxKey>) {
         if self.size.is_some() && self.read_at != now {
             self.size = None;
             self.read_at = None;
@@ -119,12 +120,11 @@ impl Converter {
     }
 }
 
-/// A document's uid and revision, and the bounds measure.
-pub(crate) type ReadAt = (u64, u64, vectorcraft_effects::preview::Measure);
-
-/// The active document's uid and revision, and the bounds measure.
-pub(crate) fn document_now(app: &VectorcraftApp) -> Option<ReadAt> {
-    app.session.active().map(|st| (st.uid, st.revision, app.session.bounds_measure()))
+/// The active document's key for the selection size.
+pub(crate) fn document_now(app: &VectorcraftApp) -> Option<SelectionBoxKey> {
+    let st = app.session.active()?;
+    let measure = app.session.bounds_measure();
+    Some((st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key)))
 }
 
 /// From Selection: read the selection's width and height into `st`, and show the side picked.
@@ -145,8 +145,12 @@ pub(crate) fn from_selection(app: &mut VectorcraftApp, st: &mut Converter) -> Re
 /// Without a length it does nothing.
 pub(crate) fn apply(app: &mut VectorcraftApp, st: &Converter) -> Result<(), String> {
     let Some(pt) = st.points else { return Ok(()) };
-    let reference = app.selection_box().map_or_else(|| app.ui.transform_panel.reference_point, |b| transform::panel_reference(app, &b).index);
-    let params = json!({ st.side.key(): pt, "reference": reference, "proportional": app.session.prefs.constrain_proportions });
+    let proportional = app.session.prefs.constrain_proportions;
+    let params = match app.selection_page_box() {
+        Some(b) => transform::size_params(&transform::panel_reference(app, &b), st.side.key(), pt, proportional),
+        // `object.setBounds` reports that nothing is selected.
+        None => json!({ st.side.key(): pt }),
+    };
     let params = transform::with_pattern_switches(app, params);
     app.run("object.setBounds", params)?;
     Ok(())
