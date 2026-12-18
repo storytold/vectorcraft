@@ -608,6 +608,11 @@ fn text_as_default_applies_to_embedded_pdfs_without_an_editors_copy() {
     );
     assert_eq!(placed(json!({"path": path, "link": false, "textAsDefault": "outlines"})), (0, false), "from its path, embedded");
     assert!(placed(json!({"path": path, "textAsDefault": "outlines"})).1, "linked");
+    assert_eq!(
+        placed(json!({"path": path, "outlineMissingFonts": true})),
+        (1, false),
+        "selective font outlining must embed the page so the option reaches the PDF importer"
+    );
     assert_eq!(placed(json!({"name": "copy.pdf", "dataBase64": b64(&with_copy), "textAsDefault": "outlines"})), (1, false), "an editor's copy");
     // A PDF that carries its VectorCraft document keeps its text as type too.
     assert!(placed(json!({"name": "native.pdf", "dataBase64": b64(&native), "textAsDefault": "outlines"})).0 > 0, "a VectorCraft document");
