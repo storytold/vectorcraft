@@ -698,7 +698,8 @@ fn edited_library_colors_survive_reload_without_changing_other_items() {
 
 #[test]
 fn library_picker_keeps_its_stored_color_when_only_web_colors_is_remembered() {
-    let ctx = crate::testing::ui_context();
+    // Use a window host so the first picker persists Only Web Colors where the next picker recalls it.
+    let ctx = crate::testing::window_context();
     let mut app = app();
     app.ui_ctx = Some(ctx.clone());
     app.run("library.create", json!({"name": "Brand"})).unwrap();
