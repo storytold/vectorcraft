@@ -178,12 +178,8 @@ fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-fn visit_dict(c: &mut Cur<'_>, version: u16, limits: &Limits, mut visit: impl FnMut(u16, &[u8])) -> Result<(), Error> {
-    let count = usize::from(c.u16()?);
+fn visit_dict(c: &mut Cur<'_>, count: usize, version: u16, limits: &Limits, mut visit: impl FnMut(u16, &[u8])) -> Result<(), Error> {
     let _gap = c.u16()?;
-    if count > limits.max_dict {
-        return Err("the FreeHand file claims a dictionary larger than can be read".into());
-    }
     for _ in 0..count {
         let id = c.u16()?;
         if version <= 8 {
@@ -200,30 +196,45 @@ fn visit_dict(c: &mut Cur<'_>, version: u16, limits: &Limits, mut visit: impl Fn
     Ok(())
 }
 
-/// Tie-break a competing picture signature without inflating the stream or building
-/// the document. Check the supported block, dictionary and nonempty record list.
-/// During acquisition a block extending past the input limit must still stop
-/// the read even if the dictionary is beyond the available prefix.
+/// A complete input needs a dictionary and a nonempty record list to outrank PICT.
 pub fn has_drawing_structure(bytes: &[u8]) -> bool {
-    let Some((start, len)) = locate(bytes) else { return false };
-    let Some(file) = bytes.get(start..) else { return false };
-    let Some(Class::Supported(version)) = classify(file) else { return false };
-    let Some(length) = file.get(8..12).and_then(|b| b.try_into().ok()) else { return false };
-    let offset = u32::from_be_bytes(length) as usize;
+    drawing_structure(bytes) == Structure::Complete
+}
+
+/// During acquisition, a supported header can still lead to a drawing if the
+/// probe stops inside the block, dictionary or type list. Do not read on to find out.
+pub fn may_be_drawing(prefix: &[u8]) -> bool {
+    drawing_structure(prefix) != Structure::Invalid
+}
+
+#[derive(PartialEq, Eq)]
+enum Structure {
+    Invalid,
+    Incomplete,
+    Complete,
+}
+
+/// Check the container without inflating records or building a document.
+fn drawing_structure(bytes: &[u8]) -> Structure {
     let limits = Limits::default();
+    // Hosts can also supply a whole buffer. Keep the probe's work bounded there too.
+    let bytes = bytes.get(..=limits.max_input).unwrap_or(bytes);
+    let Some((start, len)) = locate(bytes) else { return Structure::Invalid };
+    let Some(file) = bytes.get(start..) else { return Structure::Invalid };
+    let Some(Class::Supported(version)) = classify(file) else { return Structure::Invalid };
+    let Some(length) = file.get(8..12).and_then(|b| b.try_into().ok()) else { return Structure::Incomplete };
+    let offset = u32::from_be_bytes(length) as usize;
     if offset <= 12 {
-        return false;
+        return Structure::Invalid;
     }
-    if bytes.len() > limits.max_input && (len > file.len() || offset >= file.len()) {
-        return true;
+    if len > file.len() || offset > file.len() {
+        return Structure::Incomplete;
     }
-    // As in open(), the declared chunk must be present. The dictionary can
-    // follow the data block, so read from the same suffix as the importer.
-    if len > file.len() || offset > limits.max_input {
-        return false;
+    let mut tail = Cur::phased(&file[offset..], Phase::Dict);
+    let Ok(count) = tail.u16().map(usize::from) else { return Structure::Incomplete };
+    if count == 0 || count > limits.max_dict {
+        return Structure::Invalid;
     }
-    let Some(tail) = file.get(offset..) else { return false };
-    let mut tail = Cur::phased(tail, Phase::Dict);
     // One bit per possible u16 type id, independent of the claimed counts.
     let mut named = [0u64; 1024];
     let bit = |id: u16| (usize::from(id) / 64, 1u64 << (id % 64));
@@ -233,19 +244,22 @@ pub fn has_drawing_structure(bytes: &[u8]) -> bool {
             named[word] |= mask;
         }
     };
-    if visit_dict(&mut tail, version, &limits, remember).is_err() {
-        return false;
+    if visit_dict(&mut tail, count, version, &limits, remember).is_err() {
+        // A missing NUL after a full string allowance cannot be repaired by more input.
+        return if tail.remaining() >= limits.max_string { Structure::Invalid } else { Structure::Incomplete };
     }
-    let Ok(count) = tail.u32() else { return false };
-    if !(1..=limits.max_records.min(tail.remaining() / 2)).contains(&(count as usize)) {
-        return false;
+    let Ok(count) = tail.u32() else { return Structure::Incomplete };
+    if !(1..=limits.max_records).contains(&(count as usize)) {
+        return Structure::Invalid;
     }
-    (0..count).all(|_| {
-        tail.u16().is_ok_and(|id| {
-            let (word, mask) = bit(id);
-            named[word] & mask != 0
-        })
-    })
+    for _ in 0..count {
+        let Ok(id) = tail.u16() else { return Structure::Incomplete };
+        let (word, mask) = bit(id);
+        if named[word] & mask == 0 {
+            return Structure::Invalid;
+        }
+    }
+    Structure::Complete
 }
 
 pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
@@ -302,8 +316,12 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     }
     let tail_bytes = file.get(data_len..).ok_or_else(|| Error::new("the FreeHand file is cut off in the dictionary"))?;
     let mut tail = Cur::phased(tail_bytes, Phase::Dict);
+    let count = usize::from(tail.u16()?);
+    if count > limits.max_dict {
+        return Err("the FreeHand file claims a dictionary larger than can be read".into());
+    }
     let mut dict: HashMap<u16, Rc<str>> = HashMap::new();
-    visit_dict(&mut tail, version, limits, |id, name| {
+    visit_dict(&mut tail, count, version, limits, |id, name| {
         dict.entry(id).or_insert_with(|| Rc::from(String::from_utf8_lossy(name).into_owned()));
     })?;
     tail.set_phase(Phase::List);

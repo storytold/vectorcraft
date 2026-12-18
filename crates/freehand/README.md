@@ -60,6 +60,9 @@ as cut off in the header. The optional `0x1C` chunk wrapper is followed until th
 When a PICT frame is also present, the engine tries FreeHand first only for a supported
 block with a dictionary and a nonempty record list. If decoding fails within the input
 limit, it tries the PICT frame. Open and Place report the format that actually loaded.
+While acquiring a file, the engine stops at the first excess byte if a supported
+FreeHand block, dictionary or type list is still incomplete. A PICT frame alone
+cannot justify reading the remaining bytes in that case.
 
 ## Errors
 

@@ -109,6 +109,16 @@ pub fn file_name(name: &str) -> String {
 /// The readable format of a file: from its content (magic bytes) when that tells, else from the
 /// extension of `name`.
 pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
+    detect_with(name, bytes, vectorcraft_freehand::has_drawing_structure)
+}
+
+/// While reading a prefix, a PICT frame cannot rule out a FreeHand drawing
+/// whose dictionary or record list is still arriving.
+pub(super) fn detect_prefix(name: &str, bytes: &[u8]) -> Option<&'static Format> {
+    detect_with(name, bytes, vectorcraft_freehand::may_be_drawing)
+}
+
+fn detect_with(name: &str, bytes: &[u8], drawing: fn(&[u8]) -> bool) -> Option<&'static Format> {
     let by_name = super::formats::recognized_format(&super::extension(name));
     if vectorcraft_affinity::is_affinity(bytes) {
         return format("affinity");
@@ -173,7 +183,7 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     }
     // PICT application data can contain any signature. A FreeHand Data record
     // can itself hold a picture, so check the surrounding container first.
-    if vectorcraft_metafile::is_pict(bytes) && !vectorcraft_freehand::has_drawing_structure(bytes) {
+    if vectorcraft_metafile::is_pict(bytes) && !drawing(bytes) {
         return format("pict");
     }
     if clipboard::looks_like_svg(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])) {

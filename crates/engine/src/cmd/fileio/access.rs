@@ -319,7 +319,7 @@ thread_local! {
 /// ZIP-based CDR needs the directory at the end of the stream. Its local header
 /// rules out a FreeHand drawing even if the name ends in .fh11 or .ft11.
 pub fn check_document_prefix(name: &str, prefix: &[u8]) -> std::io::Result<()> {
-    if !prefix.starts_with(b"PK\x03\x04") && super::detect(name, prefix).is_some_and(|f| f.id == "freehand") {
+    if !prefix.starts_with(b"PK\x03\x04") && super::load::detect_prefix(name, prefix).is_some_and(|f| f.id == "freehand") {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the FreeHand file is larger than can be read"));
     }
     Ok(())

@@ -118,7 +118,7 @@ proptest::proptest! {
                 *slot = b;
             }
         }
-        let _ = read(&bytes, Limits::default());
+        fuzz_read::exercise(&bytes);
     }
 
     // Group A_k names List[A_{k-1}, A_{k-1}]. Level 63 is weighted so that shape is in the run.
@@ -298,13 +298,39 @@ fn picture_tie_break_requires_complete_records_with_known_type_ids() {
     for version in 8..=11 {
         let mut file = synth::demo_at(version);
         assert!(has_drawing_structure(&file));
+        assert!(may_be_drawing(&file));
         for cut in 0..file.len() {
             assert!(!has_drawing_structure(&file[..cut]), "FH{version} cut at {cut}");
+            if cut >= 4 {
+                assert!(may_be_drawing(&file[..cut]), "FH{version} prefix of {cut} bytes");
+            }
         }
         let end = file.len();
         file[end - 2..].copy_from_slice(&u16::MAX.to_be_bytes());
         assert!(!has_drawing_structure(&file));
+        assert!(!may_be_drawing(&file));
     }
+}
+
+#[test]
+fn incomplete_wrapped_drawing_and_invalid_dictionary_are_distinct() {
+    let drawing = synth::demo();
+    let mut wrapped = vec![0x1c, 8, 10, 0x80, 4];
+    wrapped.extend(u32::try_from(drawing.len()).unwrap().to_be_bytes());
+    wrapped.extend(&drawing);
+    for cut in 13..wrapped.len() {
+        assert!(may_be_drawing(&wrapped[..cut]));
+        assert!(!has_drawing_structure(&wrapped[..cut]));
+    }
+    assert!(has_drawing_structure(&wrapped));
+    for dict in [&[0, 0][..], &[0xff, 0xff], &[0, 1, 0, 0, 0, 1, b'X', 0, 0, 0, 0, 0]] {
+        assert!(!may_be_drawing(&synth::envelope(9, &[1, 2], dict)));
+    }
+    let mut dict = vec![0, 1, 0, 0, 0, 1];
+    dict.resize(6 + Limits::default().max_string, b'X');
+    let bytes = synth::envelope(9, &[1, 2], &dict);
+    assert!(may_be_drawing(&bytes[..bytes.len() - 1]));
+    assert!(!may_be_drawing(&bytes));
 }
 
 #[test]

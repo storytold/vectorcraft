@@ -112,6 +112,26 @@ fn freehand_is_readable_and_not_writable() {
 }
 
 #[test]
+fn incomplete_freehand_tails_stop_at_the_probe_even_with_a_pict_frame() {
+    use std::io::Cursor;
+    let frame = [0, 0, 0, 0, 0, 0, 0, 100, 0, 100, 0x11, 1, 0xff];
+    let bare = vectorcraft_freehand::synth::with_pict_header(&frame).unwrap();
+    let offset = u32::from_be_bytes(bare[8..12].try_into().unwrap()) as usize;
+    assert!(vectorcraft_metafile::is_pict(&bare));
+    // Include every possible cut in the dictionary, type count and type IDs.
+    for cut in 512 + frame.len()..bare.len() {
+        let mut input = Cursor::new(&bare);
+        let result = read_document_stream("drawing.bin", &mut input, cut - 1);
+        assert_eq!(input.position(), cut as u64, "read beyond {cut}, dictionary at {offset}");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+    // The same prefix as a complete file can still be a picture.
+    assert_eq!(detect("picture.pct", &bare[..=offset]).unwrap().id, "pict");
+    let encoded = vectorcraft_format::base64_encode(&bare);
+    assert!(check_document_data("drawing.bin", &encoded, offset).is_err());
+}
+
+#[test]
 fn renamed_cdr_package_can_finish_reading_its_directory_past_the_freehand_limit() {
     use craft_cdr::synth::{Member, sample, zip};
     let limit = freehand_input_limit();
