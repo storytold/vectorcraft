@@ -1947,6 +1947,7 @@ mod tests {
         let mut panel = Panel::new(properties_app_with_jobs(jobs.clone()), draw);
         jobs.run_all();
         finish_requested_frames(&mut panel, "layers");
+        assert_eq!(jobs.waiting(), 0, "no job waits before the edit");
         let uid = panel.app().session.active().map(|st| st.uid).expect("a document is open");
         let picture_bytes = |panel: &Panel| crate::panels::layers::layer_thumbnails(panel.ctx(), uid).cache().statistics(panel.ctx()).bytes;
         let before = picture_bytes(&panel);
@@ -2080,8 +2081,8 @@ mod tests {
         assert_ne!(key(&counted), key(&t), "a list count changes the key");
     }
 
-    /// Creates a document with a rectangle selected, after the installed fonts' scan ends. Its background jobs run on
-    /// the calling thread.
+    /// Creates a document with a rectangle selected, after the installed fonts' scan ends. The jobs queued through its
+    /// host run on the calling thread.
     fn properties_app() -> VectorcraftApp {
         // A body that waits for a job's picture (a Layers row thumbnail made on a lane) runs in every pass until the
         // picture lands, and asks for no pass while it waits. On a worker thread, how many passes that takes depends
