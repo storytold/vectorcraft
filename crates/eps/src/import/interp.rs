@@ -95,6 +95,9 @@ pub(crate) struct Interp<'a> {
     max_ops: u64,
     /// Bytes asked for so far (see [`MAX_MEMORY`]).
     allocated: usize,
+    /// Name allocations already charged, retained so pointer identity remains valid after source
+    /// objects are dropped and aliases can be recognized without relying on reference counts.
+    charged_names: Vec<Rc<str>>,
     seed: u32,
     /// The `save`s not restored yet, oldest first.
     saves: Vec<SaveMark>,
@@ -263,6 +266,7 @@ impl<'a> Interp<'a> {
             ops: 0,
             max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
+            charged_names: Vec::new(),
             seed: 1,
             saves: vec![],
             journal: vec![],
@@ -606,6 +610,7 @@ impl<'a> Interp<'a> {
     /// and the time to build it.
     fn charge_scanned(&mut self, o: &Obj, depth: usize) -> Res {
         match o {
+            Obj::Name(name) | Obj::Exec(name) => self.charge_name(name),
             Obj::Str(s) => {
                 self.alloc(s.len())?;
                 self.spend_bytes(s.len())
@@ -617,6 +622,16 @@ impl<'a> Interp<'a> {
             }
             _ => Ok(()),
         }
+    }
+
+    fn charge_name(&mut self, name: &Rc<str>) -> Res {
+        if self.charged_names.iter().any(|known| Rc::ptr_eq(known, name)) {
+            return Ok(());
+        }
+        let tracking = std::mem::size_of::<Rc<str>>();
+        self.alloc(name.len().saturating_add(2 * std::mem::size_of::<usize>()).saturating_add(tracking))?;
+        self.charged_names.push(name.clone());
+        Ok(())
     }
 
     fn resolve(&self, o: Obj, depth: usize) -> Res<Obj> {
@@ -1551,13 +1566,8 @@ impl<'a> Interp<'a> {
         if d.len() >= MAX_ALLOC {
             return Err(PsError::Limit("a dictionary grew too large"));
         }
-        // Scanned names are charged when created. A sole-owned name here is a newly materialized
-        // key (for example, a string converted to text); aliases from scanned names are already
-        // charged and must not be counted again.
-        if let Key::Name(name) = k
-            && Rc::strong_count(name) == 1
-        {
-            self.alloc(name.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
+        if let Key::Name(name) = k {
+            self.charge_name(name)?;
         }
         if d.len() < d.capacity() {
             return Ok(());
@@ -1912,7 +1922,7 @@ mod dictionary_accounting_tests {
         let key = Key::Name(Rc::from("temporary-string-key"));
         let before = interp.allocated;
         interp.reserve_dict_entry(&mut literal, &key).unwrap();
-        assert!(interp.allocated >= before + "temporary-string-key".len() + 2 * std::mem::size_of::<usize>());
+        assert!(interp.allocated >= before + "temporary-string-key".len() + 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Rc<str>>());
     }
 
     #[test]
@@ -1923,13 +1933,23 @@ mod dictionary_accounting_tests {
         let name = interp.scanned(Obj::Name(Rc::from("scanned-name")), false).unwrap();
         let after_scan = interp.allocated;
         let key = name.key().unwrap();
+        drop(name);
         let mut literal = Dict::new();
         interp.reserve_dict_entry(&mut literal, &key).unwrap();
 
-        assert_eq!(
-            interp.allocated - after_scan,
-            dict_raw_buckets(literal.capacity()) * dict_bucket_bytes() + "scanned-name".len() + 2 * std::mem::size_of::<usize>()
-        );
+        assert_eq!(interp.allocated - after_scan, dict_raw_buckets(literal.capacity()) * dict_bucket_bytes());
+    }
+
+    #[test]
+    fn scanned_name_retained_outside_dictionary_stays_charged() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let before = interp.allocated;
+        let name = interp.scanned(Obj::Name(Rc::from("retained-name")), false).unwrap();
+
+        assert!(matches!(name, Obj::Name(_)));
+        assert_eq!(interp.allocated - before, "retained-name".len() + 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Rc<str>>());
     }
 
     #[test]
