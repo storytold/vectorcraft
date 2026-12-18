@@ -40,6 +40,12 @@ fn valid_ppi(ppi: f64) -> bool {
     ppi.is_finite() && PPI_RANGE.contains(&ppi)
 }
 
+/// The resolution to remember for an accepted `ppi`: the engine writes any positive resolution,
+/// so a value outside the range is remembered as the nearest end of it.
+fn remembered_ppi(ppi: f64) -> Option<f64> {
+    (ppi.is_finite() && ppi > 0.0).then(|| ppi.clamp(*PPI_RANGE.start(), *PPI_RANGE.end()))
+}
+
 /// Background param values.
 const BACKGROUNDS: [&str; 3] = ["transparent", "white", "black"];
 /// Their labels, then `Other` (a colour).
@@ -403,7 +409,7 @@ fn integers(params: &mut Value) {
 
 /// Write the file(s) with the chosen options.
 pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFields) -> Result<After, String> {
-    let ppi = fields.number("ppi").filter(|ppi| valid_ppi(*ppi));
+    let ppi = fields.number("ppi").and_then(remembered_ppi);
     let format = fields.text("format").unwrap_or_default().to_string();
     let path = fields.text("path").unwrap_or_default().to_string();
     let id = fileio::format(&format).map_or("png", |f| f.id);

@@ -110,13 +110,24 @@ impl Followup {
     pub(crate) fn run(self, app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
         match self {
             Self::Command(command) => app.run(&command, params),
-            Self::RasterExport(ppi) => crate::io::export_remembering_resolution(
-                app,
-                params["format"].as_str(),
-                params["path"].as_str().map(str::to_string),
-                &params,
-                Some(ppi),
-            ),
+            Self::RasterExport(ppi) => {
+                // As `file.exportAs` through [`VectorcraftApp::run`]: refused while a plug-in run
+                // holds the documents, and counted by the hang beacon.
+                if crate::plugin_runs::holds_documents(app) {
+                    return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+                }
+                app.beacon.command("file.exportAs");
+                crate::prefs_dialog::apply_prefs_resets(app);
+                let result = crate::io::export_remembering_resolution(
+                    app,
+                    params["format"].as_str(),
+                    params["path"].as_str().map(str::to_string),
+                    &params,
+                    Some(ppi),
+                );
+                crate::prefs_dialog::apply_prefs_resets(app);
+                result
+            }
         }
     }
 }
