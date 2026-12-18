@@ -142,6 +142,11 @@ pub struct Prefs {
     pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
+    /// General › Show CMYK and Gray Percents as Whole Numbers (off by default; #12438). On, the CMYK and Gray percent
+    /// fields show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK (such as a
+    /// spectrum pick or a hex value) stores whole percents. Off, they show and take up to two decimals. Colors already
+    /// in the document keep their values.
+    pub whole_ink_percents: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
@@ -730,6 +735,7 @@ impl Default for Prefs {
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
+            whole_ink_percents: false,
             trackpad_rotate_view: true,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
