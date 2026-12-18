@@ -13957,8 +13957,8 @@ Every point a drawing tool places snaps the same way, through one snapper (#506)
 anchors, the shape tools' start and dragged corner or radius (`rectangle`,
 `roundedRectangle`, `ellipse`, `polygon`, `star`, `lineSegment`, `arc`, `spiral`, `rectangularGrid`, `polarGrid`), the
 Three-Point Arc tool's ends and third point, the Type tool's click and frame, and a new artboard's corners. The Pencil ignores Smart Guides and Snap to Point and
-shows no Smart Guides: its strokes and straight lines follow the hand (Snap to Grid and Snap to Pixel still move
-their ends). The point lands on another object's anchor, centre or
+shows no Smart Guides: its strokes and straight lines follow the hand (Snap to Pixel still moves
+their ends, and Snap to Grid a straight line's; a freehand stroke keeps its ends off the grid). The point lands on another object's anchor, centre or
 path ("anchor", "center", "path"), else lines up with the anchors, edges and centres of the art and the artboards (a
 line from the target and "align"); the Pen's lands on the path being drawn too, so a click on its first anchor closes
 it exactly. With `mods.shift` the point keeps to its 45° step from the anchor before it (from `constrainAngle`; a box
@@ -23663,6 +23663,7 @@ the error text. The interactive fallback applies only to ordinary File > Save, n
 
 | Date | Change |
 |---|---|
+| 2026-12-17 | With Snap to Grid on, a freehand Pencil stroke keeps its start and end where the pointer was; its straight lines still snap (#2958). |
 | 2026-11-28 | `pattern.options {proportional}`: a new width or height keeps the tile's proportions, as the Pattern Options panel's Constrain Width and Height Proportions link does (#8566). |
 | 2026-11-27 | Existing 3D effect options: unchanged validated parameters preserve the stored effect, document revision and Undo, including defaults and equivalent numeric JSON. |
 | 2026-11-27 | Brush Options: untouched approval preserves the brush, document revision and Undo; changed settings save in one step. Native UI and automation covered. Scores and estimates unchanged. |

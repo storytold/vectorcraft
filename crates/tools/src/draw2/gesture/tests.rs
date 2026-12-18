@@ -62,10 +62,32 @@ fn pencil_follows_the_hand_and_shows_no_smart_guides() {
     assert_eq!(v["points"][0], json!([102.0, 98.0]));
 }
 
-/// Snap to Grid and Snap to Pixel are not Smart Guides: they still move the Pencil's ends (and an
-/// Alt line's), while the points between follow the hand.
+/// #2958: with Snap to Grid on, a freehand Pencil stroke pressed and released near grid points
+/// starts and ends where the pointer was, with or without Snap to Pixel.
 #[test]
-fn pencil_ends_still_snap_to_the_grid_and_pixels() {
+fn a_freehand_pencil_stroke_keeps_its_ends_off_the_grid() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let grid = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
+    let both = ToolContext { snap_to_grid: true, snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let hand = [(301.3, 302.6), (351.4, 420.2), (447.7, 452.9)];
+    for cx in [&grid, &both] {
+        for q in [hand[0], hand[2]] {
+            let q = Point::new(q.0, q.1);
+            assert!(craft_geom::snap::snap_point_to_grid(q, cx.grid_step()) != q, "{q:?} is off the grid");
+        }
+        let mut t = GestureTool::new("pencil");
+        let acts = drag(&mut t, cx, &hand, Mods::default());
+        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+        assert_eq!(v["points"], json!(hand.map(|(x, y)| [x, y])));
+    }
+}
+
+/// Snap to Pixel is not Smart Guides: it still moves the ends of a freehand Pencil stroke, while
+/// the points between follow the hand. An Alt line ends on the grid or a pixel, whichever snaps.
+#[test]
+fn pencil_ends_still_snap_to_pixels_and_alt_lines_to_the_grid_too() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
@@ -79,11 +101,13 @@ fn pencil_ends_still_snap_to_the_grid_and_pixels() {
     for cx in [&grid, &pixel] {
         let (first, last) = (on(cx, hand[0]), on(cx, hand[2]));
         assert!(first != Point::new(hand[0].0, hand[0].1) && last != Point::new(hand[2].0, hand[2].1));
-        let mut t = GestureTool::new("pencil");
-        let acts = drag(&mut t, cx, &hand, Mods::default());
-        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
-        assert_eq!(v["points"], json!([[first.x, first.y], [351.4, 420.2], [last.x, last.y]]));
-        // Alt's straight line ends on the grid or a pixel too.
+        if !cx.snap_to_grid {
+            let mut t = GestureTool::new("pencil");
+            let acts = drag(&mut t, cx, &hand, Mods::default());
+            let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+            assert_eq!(v["points"], json!([[first.x, first.y], [351.4, 420.2], [last.x, last.y]]));
+        }
+        // Alt's straight line starts and ends on the grid or a pixel.
         let mut t = GestureTool::new("pencil");
         let acts = drag_held(&mut t, cx, &[hand[0], hand[2]], Mods { alt: true, ..Mods::default() });
         let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
@@ -4325,211 +4349,6 @@ fn pencil_alt_toggles_to_smooth_when_enabled_and_closes_when_disabled() {
     let last = acts.last().unwrap();
     assert!(matches!(&last[0], Action::Preview(_, v) if v["closed"] == true && v["style"] == "pencil"));
     assert_eq!(last[1], Action::Commit);
-}
-
-/// #2958: with Snap to Grid the Pencil's ends still land on grid points, but the stroke bends
-/// to them over a few times the distance they moved instead of jumping there: no hook (the
-/// samples keep running forward), and samples away from the ends stay where the hand went.
-#[test]
-fn pencil_strokes_ease_into_ends_snapped_to_the_grid() {
-    let (d, _) = doc_with_rect();
-    let s = Selection::default();
-    let p = paint();
-    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    let step = cx.grid_step();
-    // A straight stroke sampled every 2 pt, both ends between grid points.
-    let (x0, x1, y) = (step * 10.0 + step * 0.45, step * 30.0 + step * 0.45, step * 10.0 + step * 0.4);
-    let pts: Vec<(f64, f64)> = (0..).map(|i| x0 + 2.0 * f64::from(i)).take_while(|x| *x <= x1).map(|x| (x, y)).collect();
-    let mut t = GestureTool::new("pencil");
-    let acts = drag(&mut t, &cx, &pts, Mods::default());
-    let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
-    let out: Vec<(f64, f64)> = v["points"].as_array().unwrap().iter().map(|q| (q[0].as_f64().unwrap(), q[1].as_f64().unwrap())).collect();
-    let on_grid = |v: f64| (v / step - (v / step).round()).abs() < 1e-9;
-    let (first, last) = (out[0], out[out.len() - 1]);
-    assert!(on_grid(first.0) && on_grid(first.1) && on_grid(last.0) && on_grid(last.1), "ends on the grid: {first:?} {last:?}");
-    assert_eq!(out.len(), pts.len(), "a point for each sample: {out:?}");
-    assert!(out.len() >= 2, "at least one pair of points to compare: {out:?}");
-    assert!(out.windows(2).all(|w| w[1].0 > w[0].0), "no hook: the stroke keeps running forward {out:?}");
-    // Halfway along, the hand's points as drawn.
-    let mid = out[out.len() / 2];
-    assert!((mid.1 - y).abs() < 1e-9, "{mid:?}");
-}
-
-/// #3013 review: a stroke shorter than the start's easing has its last sample moved by it; a
-/// release where that sample was drawn still adds no step back to the hand's position.
-#[test]
-fn a_short_eased_stroke_ends_without_a_step_back() {
-    let (mut d, _) = doc_with_rect();
-    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
-    let s = Selection::default();
-    let p = paint();
-    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    let mut t = GestureTool::new("pencil");
-    // Pressed at x 51 (snaps to 100), dragged and released at 200, on a gridline.
-    let acts = drag(&mut t, &cx, &[(51.0, 100.0), (200.0, 100.0), (200.0, 100.0)], Mods::default());
-    let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
-    let xs: Vec<f64> = v["points"].as_array().unwrap().iter().map(|q| q[0].as_f64().unwrap()).collect();
-    assert_eq!(xs.len(), 2, "a point for each sample: {xs:?}");
-    assert!(xs.windows(2).all(|w| w[1] > w[0]), "no step back: {xs:?}");
-    assert_eq!((xs.first().copied(), xs.last().copied()), (Some(100.0), Some(200.0)), "{xs:?}");
-}
-
-/// #3013 review: a short stroke whose start and end snap to the same grid point keeps every
-/// sample, and none is moved by both snaps at once: each moves by at most the larger of them.
-#[test]
-fn a_stroke_whose_ends_snap_together_keeps_its_samples_without_overshoot() {
-    let (mut d, _) = doc_with_rect();
-    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
-    let s = Selection::default();
-    let p = paint();
-    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    // A small loop around (106, 106): both ends snap to the grid point (100, 100).
-    let raw: Vec<(f64, f64)> =
-        (0..=24).map(|i| f64::from(i) * std::f64::consts::TAU / 24.0).map(|a| (106.0 + 4.0 * a.cos(), 106.0 + 4.0 * a.sin())).collect();
-    let mut t = GestureTool::new("pencil");
-    let acts = drag(&mut t, &cx, &raw, Mods::default());
-    let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
-    let out: Vec<(f64, f64)> = v["points"].as_array().unwrap().iter().map(|q| (q[0].as_f64().unwrap(), q[1].as_f64().unwrap())).collect();
-    assert!(out.len() >= raw.len() - 1, "samples kept: {} of {}", out.len(), raw.len());
-    assert_eq!(out[0], (100.0, 100.0));
-    // Both ends moved from the same place to (100, 100): no sample moves further than that.
-    let most = (raw[0].0 - 100.0).hypot(raw[0].1 - 100.0) + 1e-9;
-    for (q, r) in out.iter().zip(&raw).skip(1) {
-        assert!((q.0 - r.0).hypot(q.1 - r.1) <= most, "{q:?} from {r:?}");
-    }
-}
-
-/// #3013 review: where the start's and the end's easing overlap, the samples beside a snapped
-/// end move as that end did, so none steps back past it. Pressed at (51, 151), which snaps to
-/// (100, 200), and released at (200, 151): the sample at x 52 used to land at about 98.2, behind
-/// the start. The same stroke sampled every 2 pt keeps running forward up to its end too.
-#[test]
-fn a_stroke_eased_from_both_ends_at_once_keeps_running_forward() {
-    let (mut d, _) = doc_with_rect();
-    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
-    let s = Selection::default();
-    let p = paint();
-    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    let dense: Vec<(f64, f64)> = (0..75).map(|i| (51.0 + 2.0 * f64::from(i), 151.0)).chain([(200.0, 151.0)]).collect();
-    for raw in [vec![(51.0, 151.0), (52.0, 151.0), (200.0, 151.0)], dense] {
-        let mut t = GestureTool::new("pencil");
-        let acts = drag(&mut t, &cx, &raw, Mods::default());
-        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
-        let out: Vec<(f64, f64)> = v["points"].as_array().unwrap().iter().map(|q| (q[0].as_f64().unwrap(), q[1].as_f64().unwrap())).collect();
-        assert_eq!((out.first().copied(), out.last().copied()), (Some((100.0, 200.0)), Some((200.0, 200.0))), "{out:?}");
-        assert_eq!(out.len(), raw.len(), "a point for each sample: {out:?}");
-        assert!(out.len() >= 2, "at least one pair of points to compare: {out:?}");
-        assert!(out.windows(2).all(|w| w[1].0 > w[0].0), "x keeps increasing: {out:?}");
-    }
-}
-
-/// #3013 review: only the start snaps, the end is already on a grid point. The start's easing
-/// still reaches the end of a stroke this short, and the end does not move, so the sample just
-/// before it used to land past it, at about 200.8. Its share of the start's move is none at the
-/// end, whether or not the end moves.
-#[test]
-fn a_stroke_to_an_end_on_the_grid_does_not_step_back_at_the_end() {
-    let (mut d, _) = doc_with_rect();
-    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
-    let s = Selection::default();
-    let p = paint();
-    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    let mut t = GestureTool::new("pencil");
-    let acts = drag(&mut t, &cx, &[(55.0, 100.0), (120.0, 100.0), (199.0, 100.0), (200.0, 100.0)], Mods::default());
-    let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
-    let xs: Vec<f64> = v["points"].as_array().unwrap().iter().map(|q| q[0].as_f64().unwrap()).collect();
-    assert_eq!((xs.first().copied(), xs.last().copied()), (Some(100.0), Some(200.0)), "{xs:?}");
-    assert_eq!(xs.len(), 4, "a point for each sample: {xs:?}");
-    assert!(xs.windows(2).all(|w| w[1] > w[0]), "x keeps increasing: {xs:?}");
-}
-
-/// #3013 review: `raw` holds where the pointer was for each of `points` on every path that adds
-/// or drops samples: the drag and the release of a freehand stroke, of a straight line and of the
-/// Eraser's marquee.
-#[test]
-fn raw_keeps_one_entry_for_each_point_on_every_path() {
-    let (mut d, _) = doc_with_rect();
-    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
-    let s = Selection::default();
-    let p = paint();
-    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    let in_step = |t: &GestureTool, n: usize, what: &str| assert_eq!((t.points.len(), t.raw.len()), (n, n), "{what}");
-    let up = PointerEvent::new(PointerKind::Up, 320.0, 151.0);
-    let (at, end) = (Point::new(320.0, 151.0), Point::new(300.0, 200.0));
-
-    let mut t = GestureTool::new("pencil");
-    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 51.0, 151.0));
-    for x in [150.0, 250.0] {
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, 151.0));
-    }
-    in_step(&t, 3, "a freehand drag");
-    t.release_freehand(&cx, at, end, &up);
-    in_step(&t, 4, "a freehand release away from the last sample");
-    assert_eq!((t.points.last(), t.raw.last()), (Some(&end), Some(&at)), "the end snaps, from where the pointer was");
-
-    let shift = Mods { shift: true, ..Default::default() };
-    let mut t = GestureTool::new("pencil");
-    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 51.0, 151.0).with_mods(shift));
-    for x in [150.0, 250.0] {
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, 151.0).with_mods(shift));
-    }
-    in_step(&t, 2, "a straight line's drag");
-    assert!(!t.release_straight(&cx, at, end, &up));
-    in_step(&t, 2, "a straight line's release");
-
-    let alt = Mods { alt: true, ..Default::default() };
-    let mut t = GestureTool::new("eraser");
-    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 150.0).with_mods(alt));
-    for x in [120.0, 250.0] {
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, 170.0).with_mods(alt));
-    }
-    in_step(&t, 2, "the Eraser's marquee");
-}
-
-/// A Shift line with Snap to Grid starts on the grid and stays a two-point line from there,
-/// however long the drag: the snapped ends' easing (#2958) is for freehand strokes only.
-#[test]
-fn a_shift_line_with_snap_to_grid_stays_straight_from_the_grid() {
-    let (mut d, _) = doc_with_rect();
-    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
-    let s = Selection::default();
-    let p = paint();
-    let mut cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    cx.smart_guides = false;
-    let shift = Mods { shift: true, ..Default::default() };
-    let mut t = GestureTool::new("pencil");
-    let acts = drag_held(&mut t, &cx, &[(205.0, 196.0), (230.0, 197.0), (260.0, 199.0), (330.0, 203.0)], shift);
-    let last = acts.last().unwrap();
-    let Some(Action::Preview(_, v)) = last.first() else { panic!("{acts:?}") };
-    let pts = v["points"].as_array().unwrap();
-    assert_eq!((pts.len(), &pts[0]), (2, &json!([200.0, 200.0])), "{v}");
-    // Horizontal, as long as the drag from the snapped press.
-    let end = (pts[1][0].as_f64().unwrap(), pts[1][1].as_f64().unwrap());
-    assert!((end.1 - 200.0).abs() < 1e-9 && (end.0 - 200.0 - 130f64.hypot(3.0)).abs() < 1e-9, "{end:?}");
-}
-
-/// #3013 review: Alt pressed after a press whose start snapped to the grid turns the stroke into
-/// a smoothing pass that starts where the press was, not at the snapped point.
-#[test]
-fn a_smoothing_pass_after_a_snapped_press_starts_at_the_press() {
-    let (mut d, id) = doc_with_rect();
-    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
-    let mut s = Selection::default();
-    s.set([id]);
-    let p = paint();
-    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    let mut t = GestureTool::new("pencil");
-    t.set_option("altSmooth", &json!(true));
-    let alt = Mods { alt: true, ..Default::default() };
-    let mut acts = vec![t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 51.0, 151.0))];
-    for x in [150.0, 250.0] {
-        acts.push(t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, 151.0).with_mods(alt)));
-    }
-    acts.push(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 250.0, 151.0).with_mods(alt)));
-    // The pass smooths while it moves, so the release only keeps it.
-    assert_eq!(acts.last(), Some(&vec![Action::Commit]), "{acts:?}");
-    let Some(v) = smoothed(&acts) else { panic!("{acts:?}") };
-    assert_eq!(v["points"][0], json!([51.0, 151.0]), "{v}");
 }
 
 #[test]
