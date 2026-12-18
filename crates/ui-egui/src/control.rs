@@ -182,6 +182,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
         open.insert(0, strip);
     }
+    if let (Some(open), Some(options)) = (dialogs.as_array_mut(), crate::prefs_dialog::inspect_options(app)) {
+        open.push(options);
+    }
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -198,8 +201,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
+        "contourGradientFallback": app.canvas.key.is_some() && app.canvas.contour_fallback,
         // The display profile the canvas is drawn through, or why none (Preferences ›
-        // Performance › Use Monitor Profile for Canvas).
+        // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
         // With Preferences › General › Display Print Size at 100% Zoom on, the measured density of
         // the main window's display in points per inch (null where none was measured), and the
@@ -1120,12 +1124,15 @@ fn leave_out_unreadable_values(v: &mut Value, place: ParamsPlace) {
     }
 }
 
-/// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files,
-/// a library panel's file, folder preferences (saved, and in an open Preferences dialog) and the paths
-/// in recorded actions' steps, outside the read root. The UI state itself is not changed.
+/// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
+/// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
+/// an open Preferences dialog), and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
+    }
+    if let Some(Value::Object(keys)) = ui.get_mut("recent_keys") {
+        keys.retain(|entry, resolved| readable(entry) && resolved.as_str().is_some_and(readable));
     }
     if let Some(Value::Array(panels)) = ui.get_mut("library_panels") {
         for panel in panels.iter_mut().filter_map(Value::as_object_mut) {
@@ -1247,6 +1254,15 @@ const DOCKING_ACTION: &str = "action";
 pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     app.held_set = None;
     app.held_before = Hiding::default();
+    // Before the request and after it: neither it nor the window's next edit can hide a change by undoing it.
+    crate::dialogs::save_pdf::observe(app);
+    let reply = handle_observed(app, ctx, req);
+    crate::dialogs::save_pdf::observe(app);
+    reply
+}
+
+/// [`handle`] between its two looks at the open Save PDF dialog.
+fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     let method = req.method.as_str();
     if vectorcraft_engine::file_access::current().is_none() {
         return dispatch(app, ctx, method, &req.params);
@@ -1538,7 +1554,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             wrap(app.run(id, params))
         }
-        "engine.commands" => ok(all_commands(app)),
+        "engine.commands" => ok(vectorcraft_engine::cmd::filter_command_catalog(all_commands(app), p)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
         // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
         #[cfg(not(target_arch = "wasm32"))]
@@ -1587,12 +1603,20 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Create Object Mosaic and Width Point convert against the selection as it is now.
             crate::dialogs::host::sync(app);
             let Some(dialogs) = app.dialogs() else { return err("no window") };
-            // Preferences takes a request that names it, or the top dialog while no hosted dialog is open
-            // over it.
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
+            if let Some(id) = crate::prefs_dialog::options_id(app) {
+                let target = &p["dialog"];
+                if top || target.as_u64() == Some(id.value()) || target.as_str().and_then(|s| s.parse().ok()) == Some(id.value()) {
+                    return wrap(crate::prefs_dialog::options_method(app, ctx, method, p));
+                }
+            }
+            // Preferences takes a request that names it, or the top dialog while no hosted dialog is open.
             if crate::prefs_dialog::is_open(app)
                 && (p["dialog"] == "preferences" || (top && dialogs.with(|host| craft::automation::dialogs::open_ids(host).is_empty())))
             {
+                if crate::prefs_dialog::options_open(app) {
+                    return err("an options dialog is open over Preferences: confirm or cancel it first");
+                }
                 return wrap(preferences_method(app, method, p));
             }
             // The Simplify and Smooth sliders are the app's own strip over the canvas, not hosted dialogs: they take a
@@ -1649,6 +1673,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 {
                     return Some(wrap(Err(reason)));
                 }
+                // Swatch Conflict's OK asks about the next conflict while one is left, and the question stays open.
+                if method == "ui.dialog.confirm"
+                    && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &params)
+                {
+                    return Some(wrap(r));
+                }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
                 // "top" is the top dialog automation reaches, which leaves out a dialog whose accepted OK closes it.
                 if answer.is_some()
@@ -1685,6 +1715,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
                         let dialog = set_dialog(host, &params);
+                        if answer == "ui.dialog.confirm"
+                            && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))
+                        {
+                            return Some(match wrap(r) {
+                                Reply::Done(reply) => Reply::Done(answered_set(dialog, reply)),
+                                other => other,
+                            });
+                        }
                         if answer == "ui.dialog.confirm"
                             && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
                         {

@@ -7,6 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
+pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
 pub mod brushlib;
@@ -19,6 +20,7 @@ pub mod colortheme;
 pub mod compositefonts;
 mod compoundshape;
 pub mod conceptvector;
+pub(crate) mod connector;
 pub(crate) mod create;
 mod css;
 mod cut;
@@ -30,7 +32,7 @@ mod docmenu;
 pub(crate) mod docsetup;
 mod draw2;
 mod edit;
-mod effectcmd;
+pub(crate) mod effectcmd;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
@@ -58,6 +60,7 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
 pub(crate) mod newart;
@@ -74,6 +77,7 @@ mod panelcmds;
 pub mod params;
 mod path;
 pub use path::can_join_selection;
+pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
 mod patterncmds;
 pub mod patternlib;
@@ -92,6 +96,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
+pub(crate) mod repeater;
 pub mod scripts;
 pub(crate) mod select;
 pub(crate) mod shaper;
@@ -102,6 +107,7 @@ mod stroke;
 mod style;
 pub use style::styled_node;
 pub mod stylelib;
+mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
 mod swatch;
@@ -121,7 +127,9 @@ pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
+pub(crate) mod typepath;
 mod variablecmds;
+pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -132,7 +140,8 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
-use vectorcraft_doc::NodeId;
+pub(crate) use vectorcraft_doc::owns_members_appearance;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::{EngineError, Result, Session};
 
@@ -175,6 +184,54 @@ pub struct CommandInfo {
     /// The same schema in the form an MCP tool's `inputSchema` takes ([`input_schema`]).
     #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
+}
+
+/// Narrows a serialized command catalogue: `filter` (or `query`) on the
+/// id, label and menu path, `menu` on the menu path, `enabledOnly`, and `brief` (no `params`
+/// text, `schema` or `inputSchema`: the full catalogue is too large for many clients, #2173).
+pub fn filter_command_catalog(all: Value, a: &Value) -> Value {
+    let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_lowercase).filter(|s| !s.is_empty());
+    let needle = text("filter").or_else(|| text("query"));
+    let in_menu = text("menu");
+    let enabled_only = a.get("enabledOnly").and_then(Value::as_bool).unwrap_or(false);
+    let brief = a.get("brief").and_then(Value::as_bool).unwrap_or(false);
+    if needle.is_none() && in_menu.is_none() && !enabled_only && !brief {
+        return all;
+    }
+    let Value::Array(list) = all else { return all };
+    let menu_path = |c: &Value, sep: &str| {
+        c.get("menu")
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(sep))
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let hit = |c: &Value| {
+        if enabled_only && c.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        if let Some(m) = &in_menu
+            && !menu_path(c, " > ").contains(m.as_str())
+        {
+            return false;
+        }
+        let Some(n) = &needle else { return true };
+        let field = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_lowercase();
+        field("id").contains(n.as_str()) || field("label").contains(n.as_str()) || menu_path(c, " ").contains(n.as_str())
+    };
+    Value::Array(
+        list.into_iter()
+            .filter(hit)
+            .map(|mut c| {
+                if brief && let Some(o) = c.as_object_mut() {
+                    for key in ["params", "schema", "inputSchema"] {
+                        o.remove(key);
+                    }
+                }
+                c
+            })
+            .collect(),
+    )
 }
 
 /// `schema` as an MCP tool input schema: the root `type` is `"object"`, since the arguments are
@@ -245,6 +302,11 @@ pub fn has_anchors(s: &Session) -> std::result::Result<(), String> {
 pub fn has_multi(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
     if st.selection.len() < 2 { Err("select at least two objects".into()) } else { Ok(()) }
+}
+/// The outermost selected objects in paint order, for commands that act on whole objects.
+/// Returns an empty list when there is no document, no selection, or a selected part of a dynamic symbol instance.
+pub fn selected_root_ids(s: &Session) -> Vec<NodeId> {
+    edit::selected_roots(s).unwrap_or_default()
 }
 /// The isolated group, layer or object in isolation mode. Pattern editing mode, opacity mask
 /// editing and symbol editing mode isolate their own layer, which does not count here; an object
@@ -344,6 +406,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(live::specs());
         v.extend(colorcmds::specs());
         v.extend(colormgmt::specs());
+        v.extend(connector::specs());
         v.extend(typemenu::specs());
         v.extend(textedit::specs());
         v.extend(inline::specs());
@@ -372,6 +435,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(shaper::specs());
         v.extend(brushsym::specs());
         v.extend(patterncmds::specs());
+        v.extend(repeater::specs());
         v.extend(intertwine::specs());
         v.extend(objects_on_path::specs());
         v.extend(prefscmds::specs());
@@ -394,6 +458,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
         v.extend(svgfilter::specs());
+        v.extend(svg_source::specs());
         v.extend(newart::specs());
         v.extend(colortheme::specs());
         v.extend(fileio::pdf::specs());
@@ -455,6 +520,9 @@ pub(crate) fn index_by_id(specs: &[CommandSpec]) -> std::collections::HashMap<&'
 pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<Value> {
     if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
+    }
+    if crate::DRAWS_NEW_ART.contains(&spec.id) {
+        return create::unselected_if_asked(s, p, spec.id, |s| (spec.run)(s, p));
     }
     if matches!(spec.id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
         return paint::object_only(s, p, spec.id, |s| (spec.run)(s, p));
@@ -840,28 +908,50 @@ pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// A group or layer that a paint command gives to its contents: any but a compound shape.
+fn stands_for_contents(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape()
+}
+
+/// Returns the object whose appearance draws selected or given object `n`: the outermost compound
+/// path (#3692) or compound shape `n` is in, at any depth, else `n` itself, for every kind of object.
+/// The compound draws everything in it, including a Live Paint group, which draws nothing of its own
+/// there. [`leaf_targets`] changes this object's paint, and the proxies and the Stroke panel show it.
+pub(crate) fn appearance_owner<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
+    d.appearance_owner(n)
+}
+
 /// Leaves whose appearance a paint command changes: groups and layers expand to their contents,
 /// and compound paths and compound shapes own their members' appearance, so a member stands for
-/// its compound path (#3692) or compound shape, which is listed once.
+/// its compound path or compound shape ([`appearance_owner`]), which is listed once.
 pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
-    use vectorcraft_doc::NodeKind;
+    leaf_targets_with_contents(s, ids, false)
+}
+
+/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups and
+/// layers in a compound expand to their contents too, and a selected member keeps its own stack.
+pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
+    leaf_targets_with_contents(s, ids, true)
+}
+
+fn leaf_targets_with_contents(s: &Session, ids: &[NodeId], contents: bool) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
-    let owns = |n: &vectorcraft_doc::Node| matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape();
-    let compound = |id: NodeId| d.parent_of(id).filter(|p| d.node(*p).is_some_and(owns));
     let mut out = vec![];
     for id in ids {
         // A ruler guide has no appearance to paint, given or in a layer.
         let Some(n) = d.node(*id).filter(|n| !n.is_ruler_guide()) else { continue };
-        match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => n.walk(&mut |c| {
-                if (!c.is_container() && !c.is_ruler_guide()) || owns(c) {
+        let n = if contents { n } else { appearance_owner(d, n) };
+        if stands_for_contents(n) {
+            n.walk(&mut |c| {
+                if (!c.is_container() && !c.is_ruler_guide()) || owns_members_appearance(c) {
                     out.push(c.id)
                 }
-            }),
-            _ => out.push(compound(*id).unwrap_or(*id)),
+            });
+        } else {
+            out.push(n.id);
         }
     }
-    let comp: std::collections::HashSet<NodeId> = out.iter().filter(|id| d.node(**id).is_some_and(owns)).copied().collect();
+    let comp: std::collections::HashSet<NodeId> = out.iter().filter(|id| d.node(**id).is_some_and(owns_members_appearance)).copied().collect();
     if !comp.is_empty() {
         // A compound shape's members lie at any depth in it.
         out.retain(|id| !d.ancestry(*id).is_some_and(|up| up.iter().rev().skip(1).any(|a| comp.contains(a))));
@@ -904,10 +994,14 @@ pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<
 /// The most presets one presets file imports: each is looked up among the saved ones.
 pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 
+#[cfg(test)]
+pub(crate) use effectcmd::effect_lists_matched;
+
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
-pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop};
+pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
+pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
 /// Document Info's category titles, the Objects category's count labels, and how its image rows
 /// write a resolution and a number of bytes.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
@@ -915,14 +1009,20 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::locked_within;
-pub(crate) use object::bounds_rewrite;
-pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned};
+pub use object::selection_has_clipping_release_target;
+pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
+pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
-pub(crate) use paint::{asks_defaults_only, painting_tool_of};
+pub(crate) use paint::painting_tool_of;
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;
+
+/// Whether the command explicitly requests the default-paint route, before it runs.
+pub(crate) fn asks_defaults_only(id: &str, p: &Value) -> bool {
+    paint::asks_defaults_only(p) || (id == "paint.sampleColor" && xform::sample_has_empty_ids(p))
+}
 
 /// What the fill and stroke proxies read from the selected objects, kept with the selection
 /// ([`crate::doc_state::SelectionRecord`]).
@@ -932,6 +1032,8 @@ pub(crate) use paint::SelectionPaints;
 pub(crate) use paint::live_paint_covered;
 #[cfg(test)]
 pub(crate) use paint::{PAINTS_READ, WEIGHTS_READ};
+#[cfg(test)]
+pub(crate) use stroke::ENCLOSURE_NODES_READ;
 
 /// A date param in Unix seconds that defaults to the clock: `None` when absent (now, see
 /// [`clock_date`]), `Some(None)` for null (no date), else `Some(Some(seconds))`.
@@ -1021,6 +1123,10 @@ pub use brushsym::reset_transformation_changes;
 /// Whether an object is a symbol set (the Symbolism Tools Options' Symbol Set Density applies to
 /// the selected ones).
 pub use brushsym::is_symbol_set;
+
+/// The objects the brush commands change, and the brush an object's top stroke draws with (the Brushes
+/// panel and Brush Options read them).
+pub use brushsym::{brush_targets, drawn_brush};
 
 /// The Symbols panel's current symbol, as `symbol.list` answers it (the panel reads it on every
 /// frame without running the command).

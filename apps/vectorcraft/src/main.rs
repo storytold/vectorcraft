@@ -35,6 +35,7 @@ mod build_flavor;
 mod clipboard;
 #[cfg(feature = "wgpu")]
 mod compositor_gpu;
+mod crash_notice;
 mod cursor_theme;
 mod display_profile;
 #[cfg(feature = "wgpu")]
@@ -107,6 +108,7 @@ mod prefs;
 #[cfg(all(test, feature = "wgpu"))]
 use app::bring_window_forward;
 use app::open_or_hold;
+use app::{NOT_UNICODE, report_not_unicode};
 use host_services::{file_service, services, start_pen};
 use prefs::{load_prefs, log_dir, open_store, prefs_enabled};
 
@@ -275,6 +277,9 @@ fn nightly_root() -> Option<&'static std::path::Path> {
 
 struct App {
     app: VectorcraftApp,
+    /// The crash log entries the launch notice is about, with the log folder, until the status bar
+    /// has drawn the notice; then they are marked reported (`crash_notice::mark_reported`).
+    pending_crash_notice: Option<(std::path::PathBuf, crash_notice::Previous)>,
     /// The preferences, written through [`prefs::save_tick`] and on exit.
     settings: SharedSettings<AppSettings>,
     /// Reports preferences that can't be saved.
@@ -312,6 +317,9 @@ struct App {
     min_frame: Option<std::time::Duration>,
     /// When the last frame started, after its wait for [`Self::min_frame`].
     last_frame_began: Option<std::time::Instant>,
+    /// The pen of a native Wayland main window, whose moves and presses the input hook adds to the
+    /// frame ([`tablet::WaylandPen`]); `None` for any other window.
+    wayland_pen: Option<tablet::WaylandPen>,
     /// wgpu draws the window on Metal layers, which [`mac_color_space::tag`] tags; the OpenGL
     /// renderer of a start with no Metal adapter has none (#11042).
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -367,35 +375,87 @@ struct CommandLine {
     new_instance: bool,
     /// `--safe-mode`: no plug-in loads or runs in this launch.
     safe_mode: bool,
+    /// Files whose paths are not valid Unicode, as text with U+FFFD in place of what could not be
+    /// read. The app cannot open them by that path, so it reports them instead.
+    not_unicode: Vec<String>,
+}
+
+/// The arguments as text for the option readers. An argument that is not valid Unicode is handed
+/// on with U+FFFD in place of the bytes that could not be read, and kept in `not_unicode` until the
+/// reader takes it, so the reader can tell it from a name that really contains U+FFFD.
+struct TextArgs<I> {
+    args: I,
+    not_unicode: Option<String>,
+}
+
+impl<I: Iterator<Item = std::ffi::OsString>> Iterator for TextArgs<I> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        let arg = self.args.next()?;
+        Some(arg.into_string().unwrap_or_else(|arg| {
+            let text = arg.to_string_lossy().into_owned();
+            self.not_unicode = Some(text.clone());
+            text
+        }))
+    }
 }
 
 /// Reads the arguments after the program name. The automation roots, the control port and the
 /// presentation overrides (with `VECTORCRAFT_PRESENT_MODE` and `VECTORCRAFT_FRAME_LATENCY` filling
 /// what the flags leave unset) go into `roots_args`, `control` and `presentation`. `Err` is the exit code
 /// when the process ends here: `--version` and `--help` print and succeed; a bad automation or
-/// presentation option or an unknown option prints an error and fails.
+/// presentation option, an unknown option, or an option or option value that is not valid Unicode
+/// prints an error and fails. A file whose name is not valid Unicode goes to `not_unicode`.
 fn read_command_line(
-    mut args: impl Iterator<Item = String>,
+    args: impl Iterator<Item = std::ffi::OsString>,
     control: &mut automation_args::ControlArg,
     roots_args: &mut automation_args::AutomationArgs,
     presentation: &mut presentation::Overrides,
 ) -> Result<CommandLine, std::process::ExitCode> {
+    use std::io::Write as _;
+
+    let mut args = TextArgs { args, not_unicode: None };
     let mut files = Vec::new();
+    let mut not_unicode = Vec::new();
     let mut in_window_menus = std::env::var_os("VECTORCRAFT_IN_WINDOW_MENUS").is_some_and(|v| !v.is_empty() && v != "0");
     let mut new_instance = false;
     let mut safe_mode = false;
     let mut unknown = None;
     while let Some(a) = args.next() {
+        if args.not_unicode.take().is_some() {
+            // A name the app can't hold as text is a file it can't open. One that starts with '-'
+            // would be read as an option (`--automation-read-root=<folder>` included).
+            if a.starts_with('-') && a != "-" {
+                if let Some((option, _)) = a.split_once('=') {
+                    // Either part may contain invalid Unicode. Show only the option name because
+                    // the value may be a token.
+                    let _ = writeln!(std::io::stderr(), "vectorcraft: {option} or its value is not valid Unicode");
+                } else {
+                    let _ = writeln!(std::io::stderr(), "vectorcraft: {a} is not valid Unicode; put -- before a file whose name starts with '-'");
+                }
+                return Err(std::process::ExitCode::FAILURE);
+            }
+            not_unicode.push(a);
+            continue;
+        }
         // After `--`, every argument is a file, even one whose name starts with '-'.
         if a == "--" {
-            files.extend(args.by_ref());
+            while let Some(file) = args.next() {
+                if args.not_unicode.take().is_some() { not_unicode.push(file) } else { files.push(file) }
+            }
             break;
         }
-        match roots_args
+        let consumed = roots_args
             .consume(&a, &mut args)
             .and_then(|root| if root { Ok(true) } else { control.consume(&a, &mut args) })
-            .and_then(|taken| if taken { Ok(true) } else { presentation.consume(&a, &mut args) })
-        {
+            .and_then(|taken| if taken { Ok(true) } else { presentation.consume(&a, &mut args) });
+        if args.not_unicode.take().is_some() {
+            // Report only the option name because the value may be a token.
+            let _ = writeln!(std::io::stderr(), "vectorcraft: the value of {a} is not valid Unicode");
+            return Err(std::process::ExitCode::FAILURE);
+        }
+        match consumed {
             Ok(true) => continue,
             Ok(false) => {}
             Err(e) => {
@@ -449,7 +509,10 @@ fn read_command_line(
             return Err(std::process::ExitCode::FAILURE);
         }
     }
-    Ok(CommandLine { files, in_window_menus, new_instance, safe_mode })
+    for name in &not_unicode {
+        let _ = writeln!(std::io::stderr(), "vectorcraft: {name}: {NOT_UNICODE}");
+    }
+    Ok(CommandLine { files, in_window_menus, new_instance, safe_mode, not_unicode })
 }
 
 /// Whether the window opens through XWayland, for Linux Display Server `pref` (`main`).
@@ -457,16 +520,20 @@ fn read_command_line(
 fn opens_through_xwayland(pref: Option<&str>) -> bool {
     use xwayland::Choice;
     let choice = xwayland::choose(pref, |name| std::env::var_os(name), xwayland::pen_attached);
-    // On native Wayland winit 0.30 receives no pen input, so the log says why the window stays there.
+    // On native Wayland a pen reaches the window only through the compositor's tablet protocol,
+    // when a pen is attached and the compositor offers it (`tablet::wayland_reader_wanted`), so the
+    // log says why the window stays there. The tablet reader logs whether it started.
     match &choice {
         Choice::NotWayland | Choice::Chosen | Choice::Pen(_) => {}
         Choice::NoXDisplay { x11: true } => {
             log::warn!("Linux Display Server is X11, but there is no X display (DISPLAY is unset): opening the window on Wayland")
         }
         Choice::NoXDisplay { x11: false } => log::info!(
-            "opening the window on Wayland, where a pen does not reach it: there is no X display (DISPLAY is unset) to open it through XWayland"
+            "opening the window on Wayland, where an attached pen is read through the compositor's tablet protocol if the compositor offers it: there is no X display (DISPLAY is unset) to open it through XWayland"
         ),
-        Choice::NativeWayland => log::info!("VECTORCRAFT_NATIVE_WAYLAND is set: opening the window on Wayland, where a pen does not reach it"),
+        Choice::NativeWayland => log::info!(
+            "VECTORCRAFT_NATIVE_WAYLAND is set: opening the window on Wayland, where an attached pen is read through the compositor's tablet protocol if the compositor offers it"
+        ),
         Choice::NoPen => log::info!("no pen in /proc/bus/input/devices: opening the window on Wayland"),
         Choice::NoDeviceList(e) => log::warn!("can't look for a pen ({e}): opening the window on Wayland, where a pen does not reach it"),
     }
@@ -476,7 +543,7 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
     if !xwayland::x11_libraries_found() {
         if let Choice::Pen(name) = &choice {
             log::warn!(
-                "pen found ({name}), but the X11 libraries aren't all installed: opening the window on Wayland, where the pen does not reach it"
+                "pen found ({name}), but the X11 libraries aren't all installed: opening the window on Wayland, where the pen is read through the compositor's tablet protocol if the compositor offers it"
             );
         } else {
             log::warn!("Linux Display Server is X11, but the X11 libraries aren't all installed: opening the window on Wayland");
@@ -486,7 +553,7 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
     if let Choice::Pen(name) = &choice {
         log::info!("pen found ({name}): opening the window through XWayland, where the pen works (VECTORCRAFT_NATIVE_WAYLAND=1 keeps Wayland)");
     } else {
-        log::info!("opening the window through XWayland (Preferences › Performance › Linux Display Server)");
+        log::info!("opening the window through XWayland (Preferences › User Interface › Linux Display Server)");
     }
     true
 }
@@ -577,13 +644,6 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         std::process::exit(1);
     }
     Some(early.passthrough_args)
-}
-
-/// The arguments the rest of `main` reads: a nightly's profile tokens were consumed by
-/// `prepare_launch`, leaving any user flags and files to open. A stable launch reads its
-/// arguments exactly as it always did.
-fn launch_arguments(nightly: bool, arguments: &[std::ffi::OsString]) -> Vec<String> {
-    if nightly { arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect() } else { std::env::args().skip(1).collect() }
 }
 
 /// Agents in the open window (`vectorcraft_ui_egui::agents`): while the person lets agents use
@@ -712,9 +772,11 @@ fn main() -> std::process::ExitCode {
     let mut roots_args =
         automation_args::AutomationArgs::new(root_env("VECTORCRAFT_AUTOMATION_READ_ROOT"), root_env("VECTORCRAFT_AUTOMATION_WRITE_ROOT"));
     let mut presentation = presentation::Overrides::default();
-    let given = launch_arguments(nightly, &arguments);
-    let CommandLine { files: command_line_files, in_window_menus, new_instance, safe_mode: safe_mode_flag } =
-        match read_command_line(given.into_iter(), &mut control, &mut roots_args, &mut presentation) {
+    // A nightly's profile tokens were consumed by `prepare_launch`; a stable launch's arguments
+    // come back unchanged. Read as `OsString`: `std::env::args` panics on a name that is not
+    // valid Unicode.
+    let CommandLine { files: command_line_files, in_window_menus, new_instance, safe_mode: safe_mode_flag, not_unicode } =
+        match read_command_line(arguments.into_iter(), &mut control, &mut roots_args, &mut presentation) {
             Ok(command_line) => command_line,
             Err(code) => return code,
         };
@@ -731,6 +793,8 @@ fn main() -> std::process::ExitCode {
     // the log file is attached: a launch that hands its files over leaves the running app's log be.
     #[cfg(not(target_os = "macos"))]
     // A launch that sets the presentation runs as its own app: a running app keeps its own surface.
+    // The running app is handed paths only, so a launch that hands its files over reports the ones
+    // that are not valid Unicode on standard error (`read_command_line`) and not in a window.
     match single_instance::start(control_port.is_some(), new_instance || presentation.is_set(), safe_mode_flag, &command_line_files) {
         single_instance::Start::Forwarded => return std::process::ExitCode::SUCCESS,
         single_instance::Start::Running(primary) => single_instance::hold(primary),
@@ -771,6 +835,8 @@ fn main() -> std::process::ExitCode {
     if let Some(report) = &previous_hang {
         log::warn!("the last session was closed while it did not answer; its report:\n{}", report.trim_end());
     }
+    // Crash log entries that no earlier launch reported (`crash_notice`).
+    let previous_crashes = crash_notice::at_launch(log_dir().filter(|_| prefs_enabled()).as_deref(), std::time::SystemTime::now());
     // The roots confine the control channel: a bad one keeps the app from starting rather than
     // leaving agents unconfined. Without a control port there is nothing to confine.
     let roots = if control_port.is_none() {
@@ -837,7 +903,7 @@ fn main() -> std::process::ExitCode {
     };
     #[cfg(feature = "wgpu")]
     let crash = left_out.crash.clone();
-    // winit picks Wayland whenever `WAYLAND_DISPLAY` is set; Preferences › Performance › Linux
+    // winit picks Wayland whenever `WAYLAND_DISPLAY` is set; Preferences › User Interface › Linux
     // Display Server › X11 opens the window through XWayland instead, where file drops work (#1151),
     // and the other choices do so when a pen is attached, where the pen draws (#2028, #4967).
     #[cfg(target_os = "linux")]
@@ -905,6 +971,10 @@ fn main() -> std::process::ExitCode {
         if options.renderer != eframe::Renderer::Wgpu {
             log::warn!("Metal listed no graphics adapter that could show the window: drawing with OpenGL");
         }
+        // On Windows, undecorated windows that wgpu draws through Direct3D or Vulkan keep their
+        // caption styles, so the desktop animates minimize, maximize, restore, open and close with
+        // the custom title bar (#11286).
+        craft::window::native::set_draws_through_opengl(window_frame::draws_through_opengl(options.renderer));
         // One frame queued, not two: the canvas is rasterized on the CPU and the GPU only
         // composites it, so the window answers the pointer a frame sooner (#444).
         // `--present-mode` and `--frame-latency` change it for a launch, and Low-Latency Drawing
@@ -996,7 +1066,8 @@ fn main() -> std::process::ExitCode {
                 }
                 let spec = main_window_spec(shell_info, windows, host_services::open_link).placement(Arc::new(Mutex::new(placement))).frame(decision);
                 let mut services = services(winit_window.clone());
-                let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, start_pen(&winit_window));
+                let (pen, wayland_reader) = start_pen(&winit_window);
+                let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, pen);
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
                     let ctx = ctx.clone();
@@ -1045,12 +1116,15 @@ fn main() -> std::process::ExitCode {
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 #[cfg(windows)]
                 ctx.add_plugin(host_services::WindowsClipboardRouting::default());
+                vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 #[cfg(windows)]
                 host_services::install_clipboard_focus(ctx);
                 window_frame::install_caption_layout(ctx, |key| std::env::var(key).ok());
                 egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
+                // After the runtime's plugins, so the reader reads the cursor they set for each frame.
+                let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));
                 app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
@@ -1174,13 +1248,31 @@ fn main() -> std::process::ExitCode {
                 });
                 vectorcraft_ui_egui::hang_beacon::watch_input(&vectorcraft_ui_egui::hang_beacon::BEACON, &cc.egui_ctx);
                 hang_watch::start(log_dir().filter(|_| prefs_enabled()), hang.clone());
+                let crash_dir = log_dir().filter(|_| prefs_enabled());
+                let (copy_dir, crash_since) = (crash_dir.clone(), previous_crashes.since);
                 app.services.troubleshooting = Some(Box::new(move || {
-                    hang_watch::troubleshooting(&hang, &vectorcraft_ui_egui::hang_beacon::BEACON, std::time::SystemTime::now())
+                    let mut text = hang_watch::troubleshooting(&hang, &vectorcraft_ui_egui::hang_beacon::BEACON, std::time::SystemTime::now());
+                    text.push_str(&crash_notice::troubleshooting(copy_dir.as_deref(), crash_since));
+                    text
                 }));
                 // A message about the graphics processor, or a stopped plug-in, comes first.
                 if previous_hang.is_some() && app.ui.status.is_empty() {
                     vectorcraft_ui_egui::troubleshooting::last_session_stopped(&mut app);
                 }
+                // A hang report's message comes before the crash log's. The entries are marked
+                // reported once the status bar has drawn the notice; behind another message, or when
+                // a later message replaces it first, they wait for the next launch.
+                let pending_crash_notice = if previous_crashes.text.is_none() {
+                    if let Some(dir) = &crash_dir {
+                        crash_notice::mark_reported(dir, &previous_crashes);
+                    }
+                    None
+                } else if app.ui.status.is_empty() {
+                    vectorcraft_ui_egui::troubleshooting::earlier_session_error(&mut app);
+                    crash_dir.map(|dir| (dir, previous_crashes))
+                } else {
+                    None
+                };
                 // The previous nightly session did not finish normally: say so once, in the window
                 // that is now up, and only then let a clean exit clear the record.
                 if previous_nightly_unclean {
@@ -1233,6 +1325,7 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 let held_files = file_access::unconfined(|| open_or_hold(&mut app, command_line_files));
+                report_not_unicode(&mut app, &not_unicode);
                 // The files Finder or the Dock asked the earlier start to open were lost on the way.
                 // This is set after the renderer notice and the command line's opens, so their
                 // status messages do not replace it.
@@ -1250,6 +1343,7 @@ fn main() -> std::process::ExitCode {
                 let window_frame = window_frame::service(cc, custom_titlebar);
                 Ok(Box::new(App {
                     app,
+                    pending_crash_notice,
                     settings,
                     unsaved,
                     files,
@@ -1267,6 +1361,7 @@ fn main() -> std::process::ExitCode {
                     frame_start: None,
                     min_frame,
                     last_frame_began: None,
+                    wayland_pen,
                     #[cfg(all(target_os = "macos", feature = "wgpu"))]
                     metal_layers: cc.wgpu_render_state.is_some(),
                 }))

@@ -86,10 +86,30 @@ fn lighting_presets_reject_a_mixed_selection_before_changing_any_effect() {
     s.doc_mut().unwrap().mark_saved();
     let before = s.doc().unwrap().doc.clone();
     let history = s.doc().unwrap().history.undo.len();
-    assert!(s.execute("effect.lightingPreset", &json!({"index":0,"item":null,"preset":"right"})).is_err());
-    assert_eq!(s.doc().unwrap().doc, before);
-    assert_eq!(s.doc().unwrap().history.undo.len(), history);
-    assert!(!s.doc().unwrap().is_dirty());
+    for aligned in [false, true] {
+        assert!(s.execute("effect.lightingPreset", &json!({"index":0,"item":null,"preset":"right","aligned":aligned})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), history);
+        assert!(!s.doc().unwrap().is_dirty());
+    }
+}
+
+#[test]
+fn aligned_lighting_preset_updates_every_resolved_effect() {
+    let (mut s, first) = setup("threeD.rotate", Value::Null);
+    let second = s.execute("shape.rectangle", &json!({"x":250,"y":100,"width":80,"height":80})).unwrap()["id"].as_u64().unwrap();
+    let ids = [first.0, second];
+    s.execute("effect.apply", &json!({"effect":"threeD.rotate","item":null,"params":{"rotationX":29}})).unwrap();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let history = s.doc().unwrap().history.undo.len();
+    s.execute("effect.lightingPreset", &json!({"index":0,"item":null,"preset":"right","aligned":true})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), history + 1);
+    let d = &s.doc().unwrap().doc;
+    for (id, rotation) in ids.into_iter().zip([13, 29]) {
+        let effect = &d.node(NodeId(id)).unwrap().appearance.effects[0];
+        assert_eq!(matching_lighting_preset(&effect.params), LIGHTING_PRESETS.iter().position(|preset| preset.id == "right"));
+        assert_eq!(effect.params["rotationX"], rotation);
+    }
 }
 
 #[test]

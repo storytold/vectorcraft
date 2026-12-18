@@ -2,6 +2,7 @@ use super::{
     AngleProfile, Appearance, Arc, Beside, Cap, Color, Document, EngineError, FillRule, Join, Node, NodeId, NodeKind, Paint, PathData, Point,
     PressureProfile, Rect, Result, Selection, Session, SubPath, Value, Vec2, bad, index, json, number_or, po,
 };
+use crate::DocState;
 use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
 
 // ---------- helpers ----------
@@ -263,7 +264,8 @@ pub(super) fn pressure_region(spine: &PathData, size: f64, variation: f64, prof:
     let width = |t: f64| vectorcraft_tools::draw2::pressure_size(size, variation, prof.at(t)) / widest;
     let profile = WidthProfile { points: prof.points.iter().map(|&(t, _)| (t, width(t), width(t))).collect() };
     let round = StrokeLayer { cap: LineCap::Round, join: LineJoin::Round, ..StrokeLayer::new(Paint::None, widest) };
-    let outline = PathData::from_bezpath(&vectorcraft_render::width_outline(&spine.to_bezpath(), widest, &profile, &round, 0.05));
+    let outline = vectorcraft_render::effects::stroke::width_outline_untrimmed(&spine.to_bezpath(), widest, &profile, &round, 0.05);
+    let outline = PathData::from_bezpath(&outline);
     po::try_unite_all(&[(&outline, FillRule::NonZero)]).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -367,8 +369,10 @@ pub(super) fn brush_region(pts: &[Point], size: f64) -> PathData {
 }
 
 /// Path leaves the area tools act on: under the selected objects, or every path when nothing is
-/// selected. Only editable, non-guide paths whose bounds meet `area`.
-pub(super) fn target_paths(doc: &Document, sel: &Selection, area: Rect) -> Vec<NodeId> {
+/// selected. Only editable, non-guide paths whose bounds meet `area`, and in isolation mode only
+/// those in the isolated object.
+pub(super) fn target_paths(st: &DocState, sel: &Selection, area: Rect) -> Vec<NodeId> {
+    let doc = &st.doc;
     let mut out = vec![];
     let mut push = |n: &Node| {
         if let NodeKind::Path { guide: false, path, .. } = &n.kind
@@ -387,7 +391,7 @@ pub(super) fn target_paths(doc: &Document, sel: &Selection, area: Rect) -> Vec<N
             }
         }
     }
-    let editable = doc.editable();
+    let editable = st.editable_in_isolation();
     out.retain(|id| editable(*id));
     out
 }
@@ -397,7 +401,7 @@ pub(super) fn has_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|item| item.is_fill() && item.visible() && !item.paint().is_none())
 }
 
-/// A visible painted stroke keeps open paths on the existing outline-erasure route.
+/// Whether a node has a visible painted stroke with positive width.
 pub(super) fn has_painted_stroke(n: &Node) -> bool {
     n.appearance.items.iter().any(
         |item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.visible && !stroke.paint.is_none() && stroke.width > 0.0),
@@ -418,19 +422,21 @@ pub(super) fn has_painted_ancestor_stroke(doc: &Document, id: NodeId) -> bool {
         .any(|node| matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && has_painted_stroke(node))
 }
 
-/// [`target_paths`] for the tools that cut fills, with each target's geometry and fill rule: the
-/// members of a compound path whose members are all closed paths give the compound path itself,
-/// once, so its fill (holes included) is cut as one shape under its own fill rule.
+/// [`target_paths`] of the selection for the tools that cut fills, with each target's geometry and
+/// fill rule: the members of a compound path whose members are all closed paths give the compound
+/// path itself, once, so its fill (holes included) is cut as one shape under its own fill rule.
 /// With `open_fills`, an open compound with a visible fill and no painted visible stroke does too.
-pub(super) fn fill_targets(doc: &Document, sel: &Selection, area: Rect, open_fills: bool) -> Result<Vec<(NodeId, PathData, FillRule)>> {
+/// An isolated member stays a separate target with its compound’s fill rule.
+pub(super) fn fill_targets(st: &DocState, area: Rect, open_fills: bool) -> Result<Vec<(NodeId, PathData, FillRule)>> {
+    let doc = &st.doc;
     let area_compound = |n: &Node| {
         let filled = open_fills && has_fill(n) && !has_painted_stroke(n) && !has_painted_ancestor_stroke(doc, n.id);
         matches!(&n.kind, NodeKind::Compound { children, .. }
             if children.iter().all(|c| matches!(&c.kind, NodeKind::Path { path, .. } if path.is_closed() || filled)))
     };
-    let editable = doc.editable();
+    let editable = st.editable_in_isolation();
     let mut out: Vec<(NodeId, PathData, FillRule)> = vec![];
-    for id in target_paths(doc, sel, area) {
+    for id in target_paths(st, &st.selection, area) {
         let compound = doc.parent_of(id).and_then(|p| doc.node(p)).filter(|p| area_compound(p) && editable(p.id));
         let target = compound.map_or(id, |c| c.id);
         if out.iter().any(|t| t.0 == target) {
@@ -440,7 +446,14 @@ pub(super) fn fill_targets(doc: &Document, sel: &Selection, area: Rect, open_fil
             Some(NodeKind::Compound { children, rule }) => {
                 (PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.clone()).collect()), *rule)
             }
-            _ => path_of(doc, id)?,
+            _ => {
+                let (pd, rule) = path_of(doc, id)?;
+                let rule = match doc.parent_of(id).and_then(|p| doc.node(p)).map(|p| &p.kind) {
+                    Some(NodeKind::Compound { rule, .. }) => *rule,
+                    _ => rule,
+                };
+                (pd, rule)
+            }
         };
         out.push((target, pd, rule));
     }

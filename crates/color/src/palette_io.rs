@@ -66,7 +66,7 @@ impl PaletteFormat {
             Paint::Solid { .. } => true,
             Paint::Gradient(g) => match self {
                 PaletteFormat::Native => true,
-                PaletteFormat::Css => g.gradient.kind != GradientKind::Freeform,
+                PaletteFormat::Css => !matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
                 PaletteFormat::Gpl | PaletteFormat::Ase => false,
             },
             Paint::None | Paint::Pattern { .. } => false,

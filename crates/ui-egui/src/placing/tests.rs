@@ -105,7 +105,16 @@ fn placed(app: &mut VectorcraftApp) {
 
 /// Waits until the read that was started has finished on its job (the held reader was let go).
 fn read_finished(app: &VectorcraftApp) {
-    app.placing.reading.wait_ended();
+    app.placing.reading.wait_ended(&app.placing.lane);
+}
+
+/// A wait for a Place read to end, when no read was started, fails at once instead of waiting.
+#[test]
+fn a_wait_for_a_read_that_never_started_fails_at_once() {
+    let app = app(true);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_finished(&app)));
+    let text = failed.err().and_then(|p| p.downcast_ref::<&str>().map(|m| (*m).to_string())).unwrap_or_default();
+    assert!(text.contains("the Place worker stopped before a read completed"), "the wait fails at once: {text:?}");
 }
 
 /// Waits until the first file read for Place has been read, then polls once.
@@ -199,6 +208,32 @@ fn a_file_read_off_the_ui_thread_places_as_one_read_at_once() {
         assert!(app.ui.status.is_empty(), "{name}: {}", app.ui.status);
         assert!(!crate::opening::long_operation_busy(&app), "{name}");
     }
+}
+
+/// A file read off the UI thread and placed into the document the Home screen covers shows the document again; a
+/// read that fails places nothing and leaves the Home screen up.
+#[test]
+fn a_file_placed_off_the_ui_thread_under_home_shows_the_document() {
+    let mut app = app(true);
+    app.run("app.home", json!({})).unwrap();
+    let bad = json!({"path": saved("home", "broken.png", b"not a picture"), "at": [200, 150]});
+    start(&mut app, &bad, false).unwrap();
+    placed(&mut app);
+    assert!(app.ui.home.is_some(), "a failed read leaves the Home screen up");
+    let before = state(&app);
+    let good = json!({"path": saved("home", "photo.png", &picture(Png, 30, 20)), "at": [200, 150]});
+    start(&mut app, &good, false).unwrap();
+    assert!(app.ui.home.is_some(), "the Home screen stays while the file is read");
+    placed(&mut app);
+    assert!(state(&app) != before, "the file is placed");
+    assert!(app.ui.home.is_none(), "the changed document shows");
+    // Files loaded into the Place cursor are placed on the canvas: the document shows once the cursor is loaded.
+    app.run("app.home", json!({})).unwrap();
+    let photos = [saved("home", "a.png", &picture(Png, 30, 20)), saved("home", "b.png", &picture(Png, 20, 30))];
+    start_queue(&mut app, &json!({"paths": photos}), false).unwrap();
+    assert!(app.ui.home.is_some(), "the Home screen stays while the files are read");
+    placed(&mut app);
+    assert!(app.ui.home.is_none(), "the loaded cursor shows the document");
 }
 
 /// Another app's bitmap on the system clipboard, and the text beside it, read as the desktop
@@ -330,6 +365,181 @@ fn an_any_thread_clipboard_paste_reads_text_vector_and_picture_on_the_worker() {
         assert_eq!(result.unwrap().unwrap().mime, expected);
         let reads = trace.lock().unwrap();
         assert_eq!(reads.as_slice(), if vector || text == "keep this text" { &[false][..] } else { &[false, true, true][..] });
+    }
+}
+
+/// A system clipboard that keeps what is written to it and reads it back.
+struct Board(Arc<Mutex<Vec<Flavor>>>);
+
+impl Board {
+    /// The first of `mimes` the board holds.
+    fn first_of(board: &Mutex<Vec<Flavor>>, mimes: &[&str]) -> Option<Flavor> {
+        let held = board.lock().unwrap();
+        mimes.iter().find_map(|mime| held.iter().find(|f| *f.mime == **mime).cloned())
+    }
+}
+
+impl ClipboardBackend for Board {
+    fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+        *self.0.lock().unwrap() = flavors.to_vec();
+        Ok(0)
+    }
+    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        Ok(Board::first_of(&self.0, mimes))
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        Board::first_of(&self.0, mimes).is_some()
+    }
+}
+
+/// [`app`] whose system clipboard is a [`Board`] that a paste reads off the UI thread, as another app's
+/// copy is read, whatever clipboard sequence the app's own Copy wrote → the app and the board.
+fn board_app() -> (VectorcraftApp, Arc<Mutex<Vec<Flavor>>>) {
+    let mut app = app(true);
+    let board = Arc::new(Mutex::new(Vec::new()));
+    app.clipboard = Clipboard::new(Board(board.clone()));
+    let read_from = board.clone();
+    app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+        let read_from = read_from.clone();
+        Some(Box::new(move |mimes: &[&str]| Ok(Board::first_of(&read_from, mimes))))
+    }));
+    (app, board)
+}
+
+/// Draws an open path stroked with the Lens width profile, or with `brush` the Tapered Stroke art
+/// brush, and copies it → its id and its stroke.
+fn copy_stroked_path(app: &mut VectorcraftApp, brush: bool) -> (NodeId, vectorcraft_doc::StrokeLayer) {
+    let id = app.run("path.create", json!({"d": "M100 20 L100 280"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    if brush {
+        app.run("brush.apply", json!({"name": "Tapered Stroke"})).unwrap();
+    } else {
+        app.run("stroke.set", json!({"weight": 20, "profile": "lens"})).unwrap();
+    }
+    let st = app.session.doc().unwrap();
+    let id = st.selection.objects[0];
+    let stroke = st.doc.node(id).unwrap().appearance.stroke_at(None).unwrap().clone();
+    app.run("edit.copy", json!({})).unwrap();
+    // The formats are written.
+    assert!(app.written_clipboard_text().is_some_and(|svg| svg.contains("<svg")));
+    (id, stroke)
+}
+
+/// Pastes and waits for the paste's read → the object the paste selected.
+fn paste_one(app: &mut VectorcraftApp) -> vectorcraft_doc::Node {
+    crate::menus::invoke(app, "edit.paste", json!({}));
+    placed(app);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects.len(), 1, "{}", app.ui.status);
+    st.doc.node(st.selection.objects[0]).unwrap().clone()
+}
+
+/// A paste read off the UI thread that finds the formats the app's own Copy wrote, after the
+/// clipboard's sequence moved on, pastes the internal clipboard: a path with a variable-width
+/// stroke or a brush stays a stroked open path, in the document it came from and in another one,
+/// rather than the filled outline its SVG draws.
+#[test]
+fn a_paste_of_the_apps_own_copy_keeps_the_stroke_profile_and_brush() {
+    for (brush, other_document) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut app, _) = board_app();
+        let (source, stroke) = copy_stroked_path(&mut app, brush);
+        if other_document {
+            app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+            if brush {
+                app.run("brush.delete", json!({"name": "Tapered Stroke"})).unwrap();
+                let st = app.session.doc().unwrap();
+                assert!(!vectorcraft_brush::library(&st.doc).iter().any(|b| b.name == "Tapered Stroke"));
+            }
+        }
+
+        let pasted = paste_one(&mut app);
+
+        let case = format!("brush: {brush}, other document: {other_document}");
+        assert!(other_document || pasted.id != source, "{case}: a new object");
+        let path = pasted.path_data().expect("a path");
+        assert!(path.subpaths.first().is_some_and(|part| !part.closed), "{case}: an open subpath");
+        assert_eq!(pasted.appearance.stroke_at(None), Some(&stroke), "{case}");
+        if brush {
+            let st = app.session.doc().unwrap();
+            assert!(vectorcraft_brush::library(&st.doc).iter().any(|b| b.name == "Tapered Stroke"), "{case}");
+        }
+    }
+}
+
+/// A copied gradient mesh keeps its points' colors with Paste, Paste in Front, and Paste in Back.
+#[test]
+fn a_paste_of_the_apps_own_copy_keeps_a_gradient_mesh() {
+    for command in ["edit.paste", "edit.pasteInFront", "edit.pasteInBack"] {
+        let (mut app, _) = board_app();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        let source = app.session.active().unwrap().selection.objects[0];
+        app.run("paint.setFill", json!({"color": "#ff8500"})).unwrap();
+        app.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+        app.run("object.mesh.setPointColor", json!({"id": source.0, "index": 0, "color": "#0000ff"})).unwrap();
+        let colors = |kind: &vectorcraft_doc::NodeKind| match kind {
+            vectorcraft_doc::NodeKind::Mesh(m) => Some((m.rows, m.cols, m.points.iter().map(|p| p.color).collect::<Vec<_>>())),
+            _ => None,
+        };
+        let mesh = colors(&app.session.doc().unwrap().doc.node(source).unwrap().kind).expect("a mesh");
+        app.run("edit.copy", json!({})).unwrap();
+        assert!(app.written_clipboard_text().is_some_and(|svg| svg.contains("<svg")));
+
+        crate::menus::invoke(&mut app, command, json!({}));
+        placed(&mut app);
+
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.selection.objects.len(), 1, "{command}: {}", app.ui.status);
+        let pasted = st.doc.node(st.selection.objects[0]).unwrap();
+        assert_ne!(pasted.id, source, "{command}: a new object");
+        assert_eq!(colors(&pasted.kind), Some(mesh.clone()), "{command}");
+    }
+}
+
+/// Once another app's copy has replaced the internal clipboard, by a paste or by a
+/// `clipboard.importSvg` command, the formats an earlier Copy wrote are no longer the app's own:
+/// when the system clipboard holds them again, Paste loads them rather than pasting what the other
+/// app copied.
+#[test]
+fn formats_of_an_earlier_copy_are_loaded_after_another_apps_copy_replaces_the_internal_clipboard() {
+    use vectorcraft_engine::cmd::clipboard::SVG;
+
+    let red = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+    for by_paste in [true, false] {
+        let (mut app, board) = board_app();
+        copy_stroked_path(&mut app, false);
+        let ours = board.lock().unwrap().clone();
+        if by_paste {
+            *board.lock().unwrap() = vec![Flavor::new(SVG, red.as_bytes().to_vec())];
+            assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Path { .. }), "the other app's rectangle");
+            *board.lock().unwrap() = ours;
+        } else {
+            app.run("clipboard.importSvg", json!({"svg": red})).unwrap();
+        }
+        assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Group { .. }), "by paste: {by_paste}: the earlier copy's SVG, loaded");
+    }
+}
+
+/// A Copy or Cut run through the engine alone, of the same path after an edit, replaces the internal
+/// clipboard without writing formats: the formats the earlier Copy wrote are then loaded as they are,
+/// not taken as the new internal clipboard.
+#[test]
+fn an_engine_copy_or_cut_of_the_same_edited_path_invalidates_earlier_formats() {
+    for command in ["edit.copy", "edit.cut"] {
+        let (mut app, _) = board_app();
+        let (source, stroke) = copy_stroked_path(&mut app, false);
+        app.run("stroke.set", json!({"weight": 10})).unwrap();
+        app.session.execute(command, &json!({})).unwrap();
+
+        let copied = &app.session.clipboard.nodes[0];
+        assert_eq!(copied.id, source);
+        assert_ne!(copied.appearance.stroke_at(None), Some(&stroke));
+        assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Group { .. }), "{command}: the earlier copy's SVG, loaded");
     }
 }
 
@@ -2473,6 +2683,44 @@ fn progress(app: &mut VectorcraftApp, ctx: &egui::Context) -> String {
     texts
 }
 
+/// A ready placement leaves the canvas free to finish a Dimension preview, then places the file.
+#[test]
+fn place_progress_waits_for_a_live_dimension_preview() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut app = app(true);
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    app.select_tool("dimension");
+    let view = vectorcraft_engine::ViewInfo::default();
+    let click = |app: &mut VectorcraftApp, x, y| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            crate::canvas::dispatch(app, &PointerEvent::new(kind, x, y), view);
+        }
+    };
+    click(&mut app, 20.0, 20.0);
+    click(&mut app, 80.0, 20.0);
+    crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Move, 50.0, 60.0), view);
+    assert!(app.session.in_interaction());
+
+    let path = saved("dimension-progress", "Placed.png", &picture(Png, 16, 16));
+    start(&mut app, &json!({"path": path, "at": [250, 180]}), false).unwrap();
+    poll_read(&mut app);
+    assert_eq!(app.placing.pending.len(), 1, "the file waits for the preview");
+    age(&mut app);
+    progress(&mut app, &ctx); // The first frame measures the new window.
+    assert_eq!(progress(&mut app, &ctx), "", "Place progress must leave the Dimension click available");
+    assert!(!app.any_dialog_open());
+
+    click(&mut app, 50.0, 60.0);
+    assert!(!app.session.in_interaction());
+    placed(&mut app);
+    assert!(names(&app).iter().any(|name| name == "Placed.png"));
+    let doc = &app.session.doc().unwrap().doc;
+    assert!(doc.layers.iter().flat_map(|layer| layer.children().into_iter().flatten()).any(|node| node.extras().dimension.is_some()));
+}
+
 /// #5930: placing a file that takes longer than 0.4 s shows a progress window with its name,
 /// an indeterminate moving bar and a Cancel button (Escape); never two modals at once.
 #[test]
@@ -2895,11 +3143,12 @@ fn reselect_and_replay(app: &mut VectorcraftApp, back: &Reselect, other: NodeId)
 fn a_restored_segment_selection_replays_as_segments() {
     let mut app = app(false);
     let (mine, other) = two_rectangles(&mut app);
-    app.run("select.segments", json!({"id": mine.0, "segments": [[0, 1]]})).unwrap();
+    app.run("select.segments", json!({"id": mine.0, "segments": [[0, 1], [0, 3]]})).unwrap();
     assert!(!app.session.doc().unwrap().selection.segments.is_empty());
     let back = swapped_out(&mut app, other);
     reselect_and_replay(&mut app, &back, other);
-    assert!(app.session.doc().unwrap().selection.segments.contains_key(&mine), "the segment is selected again");
+    let segments = &app.session.doc().unwrap().selection.segments[&mine];
+    assert_eq!(segments.iter().copied().collect::<Vec<_>>(), [(0, 1), (0, 3)]);
 }
 
 #[test]

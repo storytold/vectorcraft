@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         // ---------- Blend ----------
         cmd!(
             "object.blend.make",
-            "Make",
+            "Make…",
             ["Object", "Blend"],
             Some("Cmd+Alt+B"),
             "{ids?, steps?: n | distance?: pt | smooth?: bool, orientation?: page|path (default: the Blend Options set with nothing selected, else smooth colour and page), starts?: [anchor index | null, …] (per object of `ids`, else of the selection in paint order: the anchor the blend starts from, counted through the object's subpaths, a compound path's members and a group's paths in order, and an error past the last one or at an interior open anchor; a closed subpath starts there, and an open path's last anchor runs it the other way. A start anchor makes rectangles blend anchor by anchor.), spacing?: smooth|steps|distance (with value), value?: n, easingType?: easeIn|easeOut|easeInOut|easeOutIn, ramp?: pct (0..100), colorShift?: pct (-100..100; 0: even), createSpine?: auto|always|never (default: the mode object.blend.createSpine sets; never: a blend without a spine, which takes no easing)} blend the selected objects (paint order) into a live blend; a blend among them takes the others in as more key objects (keeping its options, name, transparency and whether it has a spine) instead of nesting; run as a command it makes the blend at once, while the menu item and its shortcut open Blend Options first (a live preview; OK makes the blend and keeps its spacing and orientation for new blends) → {id}",
@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, opacity, blend mode, isolation, knockout and opacity mask → {ids}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, opacity, blend mode, isolation, knockout and opacity mask; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
             has_envelope,
             env_expand
         ),
@@ -255,7 +255,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Gradient Mesh…",
             ["Object"],
             None,
-            "{ids?, rows?: n (4), cols?: n (4), appearance?: flat|center|edge, highlight?: % (100), at?: [x,y], tolerance?: pt (0), columns?: as cols} convert filled paths into gradient meshes in their fill colour (a gradient fill: the colour it paints at each point), lightened per `appearance` (with `at`: 1×1 mesh plus lines through that point, or through the nearest point of the edge when `at` is outside within `tolerance`); an embedded image becomes a mesh over its rectangle (its transform kept) whose points take the average colour and opacity of the picture around them (a linked image is refused: embed it first) → {ids, index?}",
+            "{ids?, rows?: n (4), cols?: n (4), appearance?: flat|center|edge, highlight?: % (100), at?: [x,y], tolerance?: pt (0), columns?: as cols} convert paths and compound paths into gradient meshes using their fill paint (a color linked to a global or spot swatch: its points are linked to the swatch at the fill's tint; a gradient fill: the color it paints at each point), lightened per `appearance` (with `at`: 1×1 mesh plus lines through that point, or through the nearest point of the edge when `at` is outside within `tolerance`); an embedded image becomes a mesh over its rectangle (its transform kept) whose points take the average color and opacity of the picture around them (an image stored as CMYK keeps its ink amounts; in a CMYK document other images are separated through its color settings; a linked image is refused: embed it first); a path or compound path with more than one drawable subpath is refused (release it first). Target the whole compound path to convert it. An explicit ID for a compound path member is refused, including during Global Edit. Expand a Shaper group to convert its generated paths, including those wrapped in another group, or remove a source from the group to convert that source. Artwork inside a live dimension is refused. A closed one-anchor subpath counts when a round or projecting cap draws a visible dot. A dashed stroke draws a dot there only if its pattern places one there. If the pattern is invalid or too fine, the stroke draws solid. A solid stroke with a width profile draws no dot there. If the last nonempty subpath is closed, an inside-aligned dot counts only if it overlaps the fill area. An outside-aligned dot counts only if it extends past the fill area. The check uses document stroke width. The path stays unchanged if the overlap check reaches its work limit or dot visibility cannot be determined. A gradient fill's colors are sampled over the bounds of the path's segments, excluding lone anchors → {ids, index? (point in the last returned mesh when at is given), skipped?: [{id, reason}] (distorted or linked images, images with unreadable pixels or unusable geometry, compound path members, live Shaper artwork, artwork inside a live dimension, paths and compound paths with multiple drawable subpaths, an inconclusive dot check, or no usable outline, and eligible paths, compound paths, and images beyond the tolerance of `at`. Other object kinds are ignored), warning?: profile warnings and causes of requested skips and refused Global Edit peer conversions, each once, joined by \"; \", warningDetails?: the same warnings and reasons as separate strings}",
             has_selection,
             mesh_create
         ),
@@ -264,7 +264,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Mesh Point Color",
             [],
             None,
-            "{id, index | points: [index…] | items: [{id, index | points}…], color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1} colour and/or opacity of gradient mesh points (one undo step; an index out of range changes nothing, and so does a call that changes no point, with no undo step)",
+            "{id, index | points: [index…] | items: [{id, index | points}…], color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), swatch?: the name of a colour swatch to use instead of `color` (a global or spot one stays linked), tint?: % of a global or spot `swatch`, opacity?: 0..1} colour and/or opacity of gradient mesh points (one undo step; an index out of range changes nothing, and so does a call that changes no point, with no undo step)",
             has_doc,
             mesh_set_color
         ),
@@ -291,7 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Mesh Line",
             [],
             None,
-            "{id, x, y, color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), tolerance?: pt (0)} add a row and a column through (x, y), inside or on the edge, to a gradient mesh (new point in `color`) or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint); a point outside within `tolerance` of the edge adds them through the nearest point of the edge; at a point that is already a mesh point it adds no line, and records no undo step unless `color` changes a gradient mesh's point (an envelope's points have no color) → {index}",
+            "{id, x, y, color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), swatch?, tint?: % (as object.mesh.setPointColor), tolerance?: pt (0)} add a row and a column through (x, y), inside or on the edge, to a gradient mesh (new point in `color` or `swatch`) or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint); a point outside within `tolerance` of the edge adds them through the nearest point of the edge; at a point that is already a mesh point it adds no line, and records no undo step unless `color` or `swatch` changes a gradient mesh's point (an envelope's points have no color) → {index}",
             has_doc,
             mesh_add_line
         ),
@@ -309,7 +309,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Gradient Mesh",
             ["Object"],
             None,
-            "{} replace the selected meshes by groups of flat-coloured pieces → {ids}",
+            "{} replace the selected meshes by groups of flat-colored pieces that keep the meshes' effects and other object attributes (perspective plane, text wrap). The selected meshes and their Global Edit peers share a limit of 4,000,000 generated objects and must keep the document within the limits for reopening it (4,194,304 objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build). Exceeding a limit or encountering a damaged mesh refuses the entire edit → {ids}",
             has_mesh,
             mesh_expand
         ),

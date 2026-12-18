@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use kurbo::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::Color;
 use crate::freeform::Freeform;
+use crate::{Color, ContourGradient};
 
 mod spread;
 pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded};
@@ -26,13 +26,15 @@ pub enum GradientKind {
     /// half-diagonal is the vector (a diamond when the vector is level), stretched across the
     /// vector by `aspect` (see [`GradientGeom::diamond_frame`]).
     Diamond,
+    /// Stops run a fixed distance in or out from the outline of the painted geometry.
+    Contour,
 }
 
 impl GradientKind {
     /// Every kind, in the order the Gradient panel lists them.
-    pub const ALL: [GradientKind; 5] =
-        [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform];
-    /// Parse a kind name (`linear`, `radial`, `conic`, `diamond`, `freeform`; any case). `angle`
+    pub const ALL: [GradientKind; 6] =
+        [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform, GradientKind::Contour];
+    /// Parse a kind name (`linear`, `radial`, `conic`, `diamond`, `freeform`, `contour`; any case). `angle`
     /// and `conical` also mean conic.
     pub fn parse(s: &str) -> Option<Self> {
         if s.eq_ignore_ascii_case("angle") || s.eq_ignore_ascii_case("conical") {
@@ -47,6 +49,7 @@ impl GradientKind {
             GradientKind::Freeform => "Freeform",
             GradientKind::Conic => "Conic",
             GradientKind::Diamond => "Diamond",
+            GradientKind::Contour => "Contour",
         }
     }
     /// Is it placed by a center (`start`) and an extent around it (radial, conic and diamond),
@@ -468,7 +471,7 @@ impl Gradient {
     /// stops more than once: a linear, radial, conic or diamond gradient with stops that repeats or
     /// reflects? One without stops paints as one that pads.
     pub fn is_spread(&self) -> bool {
-        !self.spread.is_pad() && self.kind != GradientKind::Freeform && !self.stops.is_empty()
+        !self.spread.is_pad() && !matches!(self.kind, GradientKind::Freeform | GradientKind::Contour) && !self.stops.is_empty()
     }
     /// The spread and count as the gradient paints them: Pad and 1 for one that pads (whatever
     /// count it keeps) and for a freeform one, else its spread and [`Self::repeat_count`]. Equal
@@ -807,7 +810,7 @@ impl Gradient {
             [c, m, y, k, o]
         };
         if !self.method.is_classic() {
-            return Some(Ramp { stops: self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect() });
+            return Some(Ramp::from_stops(self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect()));
         }
         let mut stops = Vec::with_capacity(inks.len());
         for (i, s) in self.stops.iter().enumerate() {
@@ -818,7 +821,7 @@ impl Gradient {
                 stops.push((s.offset + (n.offset - s.offset) * s.midpoint, entry(i, 0.5, (s.opacity + n.opacity) / 2.0)));
             }
         }
-        Some(Ramp { stops })
+        Some(Ramp::from_stops(stops))
     }
     /// The same ramp the other way round: the stops in reverse order at mirrored offsets, each
     /// segment's midpoint mirrored with it, and a hue method turned the other way (red to blue
@@ -1368,11 +1371,23 @@ pub struct GradientPaint {
     /// the object's box each render, coloured along the stops).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeform: Option<Freeform>,
+    /// Distance and direction for a contour gradient, independent of any gradient vector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contour: Option<ContourGradient>,
 }
 
 impl GradientPaint {
     pub fn new(gradient: Gradient) -> Self {
-        Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None }
+        Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None }
+    }
+    /// The contour settings of a contour paint, with defaults for a swatch or an unplaced paint.
+    pub fn contour(&self) -> Option<ContourGradient> {
+        (self.gradient.kind == GradientKind::Contour).then(|| self.contour.unwrap_or_default())
+    }
+    /// Whether configured stops are all transparent. A missing ramp is left to the caller's
+    /// missing-stop handling.
+    pub fn has_only_transparent_stops(&self) -> bool {
+        !self.gradient.stops.is_empty() && !self.gradient.stops.iter().any(|stop| stop.opacity > 0.0)
     }
     /// The freeform gradient drawn on box `bounds`: its own points, else the automatic ones
     /// (fitted to the box: [`Freeform::auto`] without a shape to keep them inside).
@@ -1409,12 +1424,17 @@ impl GradientPaint {
     /// Is the gradient placed in its paint's space (its vector, and a freeform gradient's points),
     /// rather than fitted to the object's box on each render?
     pub fn is_placed(&self) -> bool {
-        self.geom.is_some() && (self.gradient.kind != GradientKind::Freeform || self.has_freeform_points())
+        self.geom.is_some()
+            && self.gradient.kind != GradientKind::Contour
+            && (self.gradient.kind != GradientKind::Freeform || self.has_freeform_points())
     }
     /// Fix an unplaced gradient (geom None) to its fit on `bounds`, so it can follow transforms
     /// that refitting wouldn't reproduce (rotation, shear, non-uniform scale, warps).
     /// Freeform gradients get their automatic points.
     pub fn pin(&mut self, bounds: Rect) {
+        if self.gradient.kind == GradientKind::Contour {
+            return;
+        }
         if self.geom.is_none() {
             self.geom = Some(self.resolve(bounds));
         }
@@ -1444,7 +1464,9 @@ impl GradientPaint {
     /// hue wheel (its colours don't mix linearly between the stops, as SVG's and PDF's gradients
     /// do)?
     pub fn draws_as_pixels(&self, fill: bool) -> bool {
-        self.gradient.kind == GradientKind::Freeform || (fill && self.gradient.dither) || !self.gradient.method.is_classic()
+        matches!(self.gradient.kind, GradientKind::Freeform | GradientKind::Contour)
+            || (fill && self.gradient.dither)
+            || !self.gradient.method.is_classic()
     }
     /// A linear, radial, conic or diamond gradient placed on box `bounds` as a `cols` × `rows` grid of
     /// unpremultiplied RGBA8 pixels over `area`, row by row, each sampled at its centre (colours
@@ -1526,6 +1548,9 @@ impl GradientPaint {
 /// vector gradients mix them). `N` counts the channels, with opacity last.
 pub struct Ramp<const N: usize = 4> {
     stops: Vec<(f32, [f32; N])>,
+    // Record-high span ends, with their original stop indices. Binary search preserves the
+    // first matching window even for unsorted offsets; NaN never ends a matching window.
+    ends: Vec<(f32, usize)>,
 }
 
 impl Ramp {
@@ -1537,11 +1562,21 @@ impl Ramp {
                 (t, [r, gr, b, o])
             })
             .collect();
-        Self { stops }
+        Self::from_stops(stops)
     }
 }
 
 impl<const N: usize> Ramp<N> {
+    fn from_stops(stops: Vec<(f32, [f32; N])>) -> Self {
+        let mut ends: Vec<(f32, usize)> = vec![];
+        for (i, (t, _)) in stops.iter().enumerate().skip(1) {
+            if !t.is_nan() && ends.last().is_none_or(|(last, _)| t > last) {
+                ends.push((*t, i));
+            }
+        }
+        Self { stops, ends }
+    }
+
     /// Unpremultiplied colour and opacity at `t`, padded past the ends (transparent black
     /// without stops).
     pub fn at(&self, t: f32) -> [f32; N] {
@@ -1550,12 +1585,15 @@ impl<const N: usize> Ramp<N> {
         if t.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater) {
             return first;
         }
-        for w in self.stops.windows(2) {
-            let ((a, ca), (b, cb)) = (w[0], w[1]);
-            if t <= b {
-                let u = if b > a { (t - a) / (b - a) } else { 1.0 };
-                return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
-            }
+        let span = self.ends.partition_point(|(end, _)| {
+            #[cfg(test)]
+            RAMP_COMPARISONS.with(|n| n.set(n.get() + 1));
+            *end < t
+        });
+        if let Some(&(_, i)) = self.ends.get(span) {
+            let ((a, ca), (b, cb)) = (self.stops[i - 1], self.stops[i]);
+            let u = if b > a { (t - a) / (b - a) } else { 1.0 };
+            return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
         }
         self.stops.last().map_or([0.0; N], |s| s.1)
     }
@@ -1580,6 +1618,11 @@ fn mix32(mut v: u32) -> u32 {
 pub fn dither_noise(x: u32, y: u32, channel: u32) -> f32 {
     let h = mix32(x ^ mix32(y ^ mix32(channel ^ DITHER_SEED)));
     ((h & 0xffff) as f32 + (h >> 16) as f32) / 65535.0 - 1.0
+}
+
+#[cfg(test)]
+thread_local! {
+    static RAMP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

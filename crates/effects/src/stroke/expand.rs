@@ -1,0 +1,665 @@
+//! Constant-width strokes as filled outlines ([`expand`]).
+//!
+//! The outline follows both sides of the path, as kurbo's stroker does, and takes kurbo's parallel
+//! curves, but every part of it is wound the same way. A non-zero fill then paints the union of the
+//! parts: each segment's band, its joins and its caps. Two places need that care:
+//!
+//! - The inner side of a corner passes through the corner itself. Going straight from one band to
+//!   the next draws a triangle wound backward there, which the bands cover only while both segments
+//!   are longer than the stroke is wide.
+//! - Where a curve turns tighter than half the stroke's width, the inner parallel curve runs
+//!   backward past the center of curvature. The outline follows the centers instead, and the part
+//!   beyond them is a contour of its own ([`Tight`]), overlapping toward the curve by up to the
+//!   tolerance so the meeting line lies inside the painted area.
+
+use std::f64::consts::PI;
+
+use super::OUTLINE_TOL;
+
+use kurbo::common::solve_cubic;
+use kurbo::offset::offset_cubic;
+use kurbo::{Affine, Arc, BezPath, Cap, CubicBez, Join, Line, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, Point, QuadBez, Stroke, Vec2};
+
+/// How closely round joins and caps follow their arcs, as a share of half the stroke's width
+/// (the share kurbo's stroker takes).
+const ARC_TOL: f64 = 1e-3;
+/// The smallest turn between two steps of a [`Tight`] part.
+const MIN_TURN: f64 = PI / 256.0;
+/// How many equal parts of a curve [`tight_parts`] looks for tight turns in.
+const PARTS: usize = 8;
+
+/// The outline of `path` stroked with `style`, flattened/fitted to `tol`, to fill with the non-zero
+/// rule: segment bands, joins and caps add up where they overlap. Closed subpaths retain holes
+/// outside those bands.
+pub fn expand(path: &BezPath, style: &Stroke, tol: f64) -> BezPath {
+    expand_lobes(path, style, tol, false).0
+}
+
+/// [`expand`], without the area beyond the centers of tight turns ([`Tight`]) when `trim` is set,
+/// and whether a tight turn had such an area. With `trim` the inner side of a turn tighter than
+/// half the width stops at the turn's centers.
+pub(super) fn expand_lobes(path: &BezPath, style: &Stroke, tol: f64, trim: bool) -> (BezPath, bool) {
+    if !(style.width > 0.0 && style.width.is_finite()) {
+        return (BezPath::new(), false);
+    }
+    if !style.dash_pattern.is_empty() {
+        let dashed = kurbo::dash(path.iter(), style.dash_offset, &style.dash_pattern).collect();
+        return expand_lobes(&dashed, &Stroke { dash_pattern: Default::default(), ..style.clone() }, tol, trim);
+    }
+    let mut ex = Expander {
+        style,
+        half: style.width / 2.0,
+        tol,
+        trim,
+        lobes: false,
+        smooth: 2.0 * tol / style.width,
+        sides: [BezPath::new(), BezPath::new()],
+        far: BezPath::new(),
+        out: BezPath::new(),
+        scratch: BezPath::new(),
+        start: (Point::ZERO, Vec2::ZERO),
+        at: Point::ZERO,
+        dir: Vec2::ZERO,
+    };
+    for el in path.elements() {
+        let from = ex.at;
+        match *el {
+            PathEl::MoveTo(p) => {
+                ex.finish_open();
+                ex.start.0 = p;
+                ex.at = p;
+            }
+            PathEl::LineTo(p) => ex.line(p),
+            PathEl::QuadTo(a, b) => ex.cubic(QuadBez::new(from, a, b).raise()),
+            PathEl::CurveTo(a, b, c) => ex.cubic(CubicBez::new(from, a, b, c)),
+            PathEl::ClosePath => {
+                ex.line(ex.start.0);
+                ex.finish_closed();
+            }
+        }
+    }
+    ex.finish_open();
+    (ex.out, ex.lobes)
+}
+
+/// The outline being built.
+struct Expander<'a> {
+    style: &'a Stroke,
+    half: f64,
+    tol: f64,
+    /// Leave out the parts beyond the centers of tight turns ([`Expander::far`]).
+    trim: bool,
+    /// Whether a subpath had a part beyond the centers of a tight turn.
+    lobes: bool,
+    /// Two segments that turn by no more than this (its sine) meet without a join.
+    smooth: f64,
+    /// The subpath's two sides, both in the direction of travel: at minus and plus half the width
+    /// along [`normal`].
+    sides: [BezPath; 2],
+    /// The parts of the subpath beyond the centers of its tight turns ([`Tight`]).
+    far: BezPath,
+    out: BezPath,
+    scratch: BezPath,
+    /// The subpath's first point and the direction it leaves in.
+    start: (Point, Vec2),
+    /// The last point reached and the direction it was reached in.
+    at: Point,
+    dir: Vec2,
+}
+
+/// The unit normal of unit direction `d` that a positive offset follows ([`offset_cubic`]).
+fn normal(d: Vec2) -> Vec2 {
+    Vec2::new(-d.y, d.x)
+}
+
+/// A handle or a chord no longer than this (squared) gives a curve no direction, as in
+/// [`offset_cubic`].
+const SHORT2: f64 = 1e-12;
+
+/// The directions curve `c` leaves its start and reaches its end in, as [`offset_cubic`] takes them.
+fn ends(c: &CubicBez) -> (Vec2, Vec2) {
+    let first = |vs: [Vec2; 3]| vs.into_iter().find(|v| v.hypot2() > SHORT2).unwrap_or(vs[2]);
+    (first([c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0]), first([c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0]))
+}
+
+/// Adds an arc around `c` from `c + from`, where `out` is, turning by `angle`.
+fn arc(out: &mut BezPath, c: Point, from: Vec2, angle: f64) {
+    let a = Affine::new([from.x, from.y, -from.y, from.x, c.x, c.y]);
+    Arc::new(Point::ORIGIN, (1.0, 1.0), 0.0, angle, 0.0).to_cubic_beziers(ARC_TOL, |p1, p2, p3| out.curve_to(a * p1, a * p2, a * p3));
+}
+
+/// Adds `path`, one open contour, to `out` from its end (where `out` is) back to its start.
+fn extend_reversed(out: &mut BezPath, path: &BezPath) {
+    let els = path.elements();
+    for w in els.windows(2).rev() {
+        let Some(end) = w[0].end_point() else { continue };
+        match w[1] {
+            PathEl::QuadTo(a, _) => out.quad_to(a, end),
+            PathEl::CurveTo(a, b, _) => out.curve_to(b, a, end),
+            PathEl::LineTo(_) | PathEl::MoveTo(_) | PathEl::ClosePath => out.line_to(end),
+        }
+    }
+}
+
+/// The last point of `path`.
+fn last_point(path: &BezPath) -> Option<Point> {
+    path.elements().last().and_then(PathEl::end_point)
+}
+
+impl Expander<'_> {
+    /// Adds the join from the last direction to `tangent` at the current point, or starts the
+    /// subpath's sides there. `reach` is how far the next segment goes.
+    fn join(&mut self, join: Join, tangent: Vec2, reach: f64) {
+        let (p, d) = (self.at, tangent.normalize());
+        let to = normal(d) * self.half;
+        if self.sides[0].elements().is_empty() {
+            self.sides[0].move_to(p - to);
+            self.sides[1].move_to(p + to);
+            self.start.1 = d;
+            return;
+        }
+        let (cross, dot) = (self.dir.cross(d), self.dir.dot(d));
+        // A slight turn needs no join, unless the next segment is so short that the inner side
+        // would run backward.
+        if dot > 0.0 && cross.abs() < self.smooth && self.half * cross.abs() <= reach {
+            return;
+        }
+        let from = normal(self.dir) * self.half;
+        // The outer side is the one the path turns away from. Going by the angle also keeps the
+        // arc of a full reversal, which can read as a turn either way, on the side it is drawn on.
+        let angle = cross.atan2(dot);
+        let (outer, inner, s) = if angle >= 0.0 { (0, 1, -1.0) } else { (1, 0, 1.0) };
+        match join {
+            Join::Miter if 2.0 < (1.0 + dot) * self.style.miter_limit.powi(2) => {
+                self.sides[outer].line_to(p + (from + to) * (s / (1.0 + dot)));
+                self.sides[outer].line_to(p + to * s);
+            }
+            Join::Round => arc(&mut self.sides[outer], p, from * s, angle),
+            Join::Miter | Join::Bevel => self.sides[outer].line_to(p + to * s),
+        }
+        // The inner side passes through the corner, so it never runs backward.
+        self.sides[inner].line_to(p);
+        self.sides[inner].line_to(p - to * s);
+    }
+
+    fn line(&mut self, p: Point) {
+        self.line_joined(self.style.join, p);
+    }
+
+    /// A straight segment to `p` that starts with `join`.
+    fn line_joined(&mut self, join: Join, p: Point) {
+        if p == self.at {
+            return;
+        }
+        let v = p - self.at;
+        self.join(join, v, v.hypot());
+        self.dir = v.normalize();
+        let n = normal(self.dir) * self.half;
+        self.sides[0].line_to(p - n);
+        self.sides[1].line_to(p + n);
+        self.at = p;
+    }
+
+    fn cubic(&mut self, c: CubicBez) {
+        if c.p1 == c.p0 && c.p2 == c.p0 && c.p3 == c.p0 {
+            return;
+        }
+        let cutoff = if self.trim { OUTLINE_TOL } else { self.tol };
+        // A curve too small to have directions goes straight between its turns, if any.
+        if [c.p0, c.p1, c.p2].iter().all(|p| (c.p3 - *p).hypot2() <= SHORT2) {
+            let mut join = self.style.join;
+            for p in folds(&c, self.tol.min(cutoff)).unwrap_or_else(|| vec![c.p3]) {
+                self.line_joined(join, p);
+                join = Join::Round;
+            }
+            return;
+        }
+        let (t0, t1) = ends(&c);
+        self.join(self.style.join, t0, (c.p3 - c.p0).hypot());
+        self.dir = t0.normalize();
+        // A nearly straight fold can still make a tight turn. Classify it on the
+        // original curve before replacing it with straight segments.
+        let parts = if self.trim && !is_collinear(&c) { tight_parts(&c, self.half, cutoff, self.tol) } else { Vec::new() };
+        if parts.is_empty()
+            && let Some(turns) = folds(&c, self.tol.min(cutoff))
+        {
+            // A curve along a line: where it turns back it is round, as a very tight curve is.
+            for p in turns {
+                self.line_joined(Join::Round, p);
+            }
+            self.join(Join::Round, t1, 0.0);
+        } else if self.trim {
+            self.curve_parts(&c, &parts);
+        } else {
+            self.curve_parts(&c, &tight_parts(&c, self.half, cutoff, self.tol));
+        }
+        self.dir = t1.normalize();
+        self.at = c.p3;
+    }
+
+    /// Draw the curve's tight parts and the ordinary offsets between them.
+    fn curve_parts(&mut self, c: &CubicBez, parts: &[Tight]) {
+        if parts.is_empty() {
+            self.parallel(c);
+            return;
+        }
+        // Parts this close leave nothing to draw between them.
+        const GAP: f64 = 1e-8;
+        let mut from = 0.0;
+        for part in parts {
+            if part.t0 > from + GAP {
+                self.part(&c.subsegment(from..part.t0), None);
+            }
+            self.part(&c.subsegment(part.t0..part.t1), Some(part));
+            from = part.t1;
+        }
+        if from < 1.0 - GAP {
+            self.part(&c.subsegment(from..1.0), None);
+        }
+    }
+
+    /// The next part `c` of a curve, `tight` when it turns tighter than half the width. A cusp
+    /// between two parts is round.
+    fn part(&mut self, c: &CubicBez, tight: Option<&Tight>) {
+        let (t0, t1) = ends(c);
+        self.at = c.p0;
+        self.join(Join::Round, t0, f64::INFINITY);
+        match tight {
+            Some(tight) => self.tight(c, tight),
+            None => self.parallel(c),
+        }
+        self.dir = t1.normalize();
+    }
+
+    /// Both parallel curves of `c`, which nowhere turns tighter than half the width.
+    fn parallel(&mut self, c: &CubicBez) {
+        for (side, d) in self.sides.iter_mut().zip([-self.half, self.half]) {
+            offset_cubic(*c, d, self.tol, &mut self.scratch);
+            side.extend(self.scratch.iter().skip(1));
+        }
+    }
+
+    /// The part `c` of a curve that turns as `tight` says: on its outer side the parallel curve, on
+    /// its inner side the centers it turns around, and the area beyond them up to the inner
+    /// parallel curve as a contour of its own. That contour overlaps toward the curve by up to
+    /// `tol`, staying within the main contour's painted area.
+    fn tight(&mut self, c: &CubicBez, tight: &Tight) {
+        let (inner, outer) = if tight.side > 0.0 { (1, 0) } else { (0, 1) };
+        offset_cubic(*c, -tight.side * self.half, self.tol, &mut self.scratch);
+        self.sides[outer].extend(self.scratch.iter().skip(1));
+        offset_cubic(*c, tight.side * self.half, self.tol, &mut self.scratch);
+        let (Some(first), Some(last)) = (self.scratch.elements().first().and_then(PathEl::end_point), last_point(&self.scratch)) else { return };
+        for (x, _) in &tight.centers {
+            self.sides[inner].line_to(*x);
+        }
+        self.sides[inner].line_to(last);
+        // Wound as the sides are: the inner curve runs backward here.
+        if tight.side > 0.0 {
+            self.far.move_to(first);
+            self.far.extend(self.scratch.iter().skip(1));
+            tight.centers.iter().rev().for_each(|(x, inset)| self.far.line_to(*x + *inset));
+        } else {
+            self.far.move_to(last);
+            extend_reversed(&mut self.far, &self.scratch);
+            tight.centers.iter().for_each(|(x, inset)| self.far.line_to(*x + *inset));
+        }
+        self.far.close_path();
+    }
+
+    /// Ends an open subpath with its caps.
+    fn finish_open(&mut self) {
+        if self.sides[0].elements().is_empty() {
+            return;
+        }
+        let n = normal(self.dir) * self.half;
+        let first = normal(self.start.1) * self.half;
+        self.out.extend(self.sides[0].iter());
+        let (end, start) = (self.at, self.start.0);
+        let cap = |out: &mut BezPath, cap: Cap, c: Point, from: Vec2| match cap {
+            Cap::Butt => {}
+            Cap::Round => arc(out, c, from, PI),
+            Cap::Square => {
+                out.line_to(c + from + normal(from));
+                out.line_to(c - from + normal(from));
+            }
+        };
+        cap(&mut self.out, self.style.end_cap, end, -n);
+        if let Some(p) = last_point(&self.sides[1])
+            && self.style.end_cap != Cap::Round
+        {
+            self.out.line_to(p);
+        }
+        extend_reversed(&mut self.out, &self.sides[1]);
+        cap(&mut self.out, self.style.start_cap, start, first);
+        self.out.close_path();
+        self.next_subpath();
+    }
+
+    /// Ends a closed subpath, whose sides are a contour each.
+    fn finish_closed(&mut self) {
+        if self.sides[0].elements().is_empty() {
+            return;
+        }
+        self.join(self.style.join, self.start.1, 0.0);
+        self.out.extend(self.sides[0].iter());
+        self.out.close_path();
+        if let Some(p) = last_point(&self.sides[1]) {
+            self.out.move_to(p);
+            extend_reversed(&mut self.out, &self.sides[1]);
+            self.out.close_path();
+        }
+        self.next_subpath();
+    }
+
+    fn next_subpath(&mut self) {
+        self.lobes |= !self.far.elements().is_empty();
+        if !self.trim {
+            self.out.extend(self.far.iter());
+        }
+        self.far.truncate(0);
+        self.sides.iter_mut().for_each(|s| s.truncate(0));
+    }
+}
+
+fn is_collinear(c: &CubicBez) -> bool {
+    let chord = c.p3 - c.p0;
+    let (a, b) = (c.p1 - c.p0, c.p2 - c.p0);
+    if chord == Vec2::ZERO { a.cross(b) == 0.0 } else { chord.cross(a) == 0.0 && chord.cross(b) == 0.0 }
+}
+
+/// The points curve `c` goes straight between, its end last, when it runs along a line (within
+/// `tol`) and its handles reach an end or past one: where it turns back, and its end.
+fn folds(c: &CubicBez, tol: f64) -> Option<Vec<Point>> {
+    let (d01, d23, chord) = (c.p1 - c.p0, c.p3 - c.p2, c.p3 - c.p0);
+    let along = [d01, d23].into_iter().fold(chord, |a, b| if b.hypot2() > a.hypot2() { b } else { a });
+    let len2 = along.hypot2();
+    let [p0, p1, p2, p3] = [c.p0, c.p1, c.p2, c.p3].map(|p| p.to_vec2().dot(along));
+    // A handle this close to its end (a share of the curve's extent) counts as on it.
+    const NEAR: f64 = 0.01;
+    let onward = p3 > p0 && p1 <= p2 && p1 >= p0 + NEAR * (p3 - p0) && p2 <= p3 - NEAR * (p3 - p0);
+    let off = tol * tol * len2;
+    if onward || [d01, d23, chord].iter().any(|v| v.cross(along).powi(2) >= off) {
+        return None;
+    }
+    let unit = along / len2;
+    let base = c.p0.midpoint(c.p3) - unit * (0.5 * (p0 + p3));
+    let mut out: Vec<Point> = kurbo::common::solve_quadratic(p1 - p0, 2.0 * p2 - 4.0 * p1 + 2.0 * p0, p3 - 3.0 * p2 + 3.0 * p1 - p0)
+        .into_iter()
+        .filter(|t| (1e-6..1.0 - 1e-6).contains(t))
+        .map(|t| {
+            let m = 1.0 - t;
+            base + unit * (m * (m * m * p0 + 3.0 * t * (m * p1 + t * p2)) + t * t * t * p3)
+        })
+        .collect();
+    out.push(c.p3);
+    Some(out)
+}
+
+/// A part of a curve that turns tighter than half the stroke's width.
+struct Tight {
+    /// The part's parameter range.
+    t0: f64,
+    t1: f64,
+    /// The side it turns toward: 1 along [`normal`], −1 against it.
+    side: f64,
+    /// Where each two neighboring normals cross on that side (no farther out than half the
+    /// width), in the direction of travel, without the points a line through the others passes.
+    /// Each center carries the far contour's offset toward the curve along its normal, at most
+    /// `tol` and no farther than the curve itself.
+    centers: Vec<(Point, Vec2)>,
+}
+
+/// Whether the derivative control points leave open the possibility of a radius below `half`.
+pub(super) fn may_turn_tightly(c: &CubicBez, d1: &QuadBez, half: f64) -> bool {
+    // Most curves have room everywhere, which their control points show: the curve is nowhere
+    // slower than `slow` nor bends more than `most`.
+    let [q0, q1, q2] = [d1.p0, d1.p1, d1.p2].map(|p| p.to_vec2());
+    let along = (c.p3 - c.p0).normalize();
+    let slow = q0.dot(along).min(q1.dot(along)).min(q2.dot(along));
+    let most = (2.0 * q0.cross(q1)).abs().max(q0.cross(q2).abs()).max((2.0 * q1.cross(q2)).abs());
+    !(slow > 0.0 && half * most <= slow.powi(3))
+}
+
+/// The parts of `c` that turn tighter than `half`, in order, leaving out those whose inner parallel
+/// curve runs backward by no more than `cutoff`. The retained inner edge is fitted at `tol`.
+fn tight_parts(c: &CubicBez, half: f64, cutoff: f64, tol: f64) -> Vec<Tight> {
+    let d1 = c.deriv();
+    if !may_turn_tightly(c, &d1, half) {
+        return vec![];
+    }
+    let [q0, q1, q2] = [d1.p0, d1.p1, d1.p2].map(|p| p.to_vec2());
+    let d2 = d1.deriv();
+    // The signed curvature is `bend / speed³`.
+    let bend = |t: f64| d1.eval(t).to_vec2().cross(d2.eval(t).to_vec2());
+    let tight = |t: f64| half * bend(t).abs() > d1.eval(t).to_vec2().hypot2().powf(1.5);
+    // Where a curve has no speed at its end its curvature has no value there: look just inside.
+    const EDGE: f64 = 1e-9;
+    let mut at: Vec<f64> = (0..=PARTS).map(|i| (i as f64 / PARTS as f64).clamp(EDGE, 1.0 - EDGE)).collect();
+    // Probe where the curve is slowest as well as the grid.
+    // A curve that stops there (a cusp) has no curvature at that point, only on either side.
+    const ASIDE: f64 = 1e-6;
+    let [a, b, e] = [q0, (q1 - q0) * 2.0, q2 - q1 * 2.0 + q0];
+    let inside = |t: &f64| (EDGE..=1.0 - EDGE).contains(t);
+    let slowest = solve_cubic(a.dot(b), b.dot(b) + 2.0 * a.dot(e), 3.0 * b.dot(e), 2.0 * e.dot(e));
+    at.extend(slowest.into_iter().flat_map(|t| [t - ASIDE, t, t + ASIDE]).filter(inside));
+    // Curvature can peak between those probes: where neither end of an interval turns tightly
+    // but its peak does, the peak is probed too.
+    let curvature = |t: f64| bend(t).abs() / d1.eval(t).to_vec2().hypot2().powf(1.5);
+    at.sort_by(f64::total_cmp);
+    at.dedup();
+    let probes = at.len();
+    for i in 1..probes {
+        let (a, b) = (at[i - 1], at[i]);
+        if tight(a) || tight(b) {
+            continue;
+        }
+        let peak = curvature_peak(&curvature, a, b);
+        if a < peak && peak < b && inside(&peak) && tight(peak) {
+            at.push(peak);
+        }
+    }
+    let flips: Vec<f64> = c.inflections().into_iter().filter(inside).collect();
+    if !at.iter().any(|t| tight(*t)) {
+        return vec![];
+    }
+    at.extend(flips.iter().copied());
+    at.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    let mut open: Option<(f64, f64)> = None;
+    let mut close = |open: &mut Option<(f64, f64)>, t1: f64| {
+        if let Some((t0, side)) = open.take() {
+            let (t0, t1) = (if t0 <= EDGE { 0.0 } else { t0 }, if t1 >= 1.0 - EDGE { 1.0 } else { t1 });
+            out.extend(centers(c, [t0, t1], side, half, cutoff, tol).map(|centers| Tight { t0, t1, side, centers }));
+        }
+    };
+    for w in at.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b <= a {
+            continue;
+        }
+        let side = bend(0.5 * (a + b)).signum();
+        if open.is_some_and(|(_, s)| s != side) || flips.contains(&a) {
+            close(&mut open, a);
+        }
+        // An inflection is not tight, whatever rounding says there.
+        let is = |t: f64| !flips.contains(&t) && tight(t);
+        match (is(a), is(b)) {
+            (true, true) => {
+                open.get_or_insert((a, side));
+            }
+            (true, false) => {
+                open.get_or_insert((a, side));
+                close(&mut open, edge(&tight, a, b));
+            }
+            (false, true) => open = Some((edge(&tight, b, a), side)),
+            (false, false) => {}
+        }
+    }
+    close(&mut open, 1.0);
+    out
+}
+
+/// Searches for a curvature peak inside a probe interval with 24 golden-section steps.
+fn curvature_peak(curvature: &impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> f64 {
+    const RATIO: f64 = 0.618_033_988_749_894_9;
+    let mut left = b - RATIO * (b - a);
+    let mut right = a + RATIO * (b - a);
+    let mut left_value = curvature(left);
+    let mut right_value = curvature(right);
+    for _ in 0..24 {
+        if left_value < right_value {
+            a = left;
+            left = right;
+            left_value = right_value;
+            right = a + RATIO * (b - a);
+            right_value = curvature(right);
+        } else {
+            b = right;
+            right = left;
+            right_value = left_value;
+            left = b - RATIO * (b - a);
+            left_value = curvature(left);
+        }
+    }
+    0.5 * (a + b)
+}
+
+/// Between `on`, where `tight` holds, and `off`, where it doesn't: about the last parameter it
+/// holds at. It stops a little short of it: [`offset_cubic`] takes many more curves for a part that
+/// ends right where its parallel curve has no speed.
+fn edge(tight: &impl Fn(f64) -> bool, mut on: f64, mut off: f64) -> f64 {
+    for _ in 0..11 {
+        let mid = 0.5 * (on + off);
+        if tight(mid) {
+            on = mid;
+        } else {
+            off = mid;
+        }
+    }
+    on
+}
+
+/// Sample a tight part in steps that turn by at most `turn`.
+fn turn_steps(c: &CubicBez, [t0, t1]: [f64; 2], side: f64, turn: f64) -> Option<Vec<(Point, Vec2)>> {
+    let d1 = c.deriv();
+    let (first, last) = ends(&c.subsegment(t0..t1));
+    let dir = |t: f64| {
+        let v = d1.eval(t).to_vec2();
+        // Right at a cusp the curve has no direction: take the one just after it.
+        if v.hypot2() > 1e-24 { v.normalize() } else { d1.eval(t + 1e-9).to_vec2().normalize() }
+    };
+    // The points and directions of the steps, starting from equal parts: no part then turns all
+    // the way round, so its turn can be read from its two ends.
+    let mut steps: Vec<(Point, Vec2)> = vec![(c.eval(t0), first.normalize())];
+    let mut todo = vec![(t1, last.normalize())];
+    todo.extend((1..PARTS).rev().map(|i| t0 + (t1 - t0) * i as f64 / PARTS as f64).map(|t| (t, dir(t))));
+    let mut from = t0;
+    while let Some(&(t, d)) = todo.last() {
+        let Some(&(_, before)) = steps.last() else { break };
+        let angle = side * before.cross(d).atan2(before.dot(d));
+        if !angle.is_finite() {
+            return None;
+        }
+        // Rounding can turn a nearly straight step the other way.
+        if (-1e-6..=turn).contains(&angle) {
+            steps.push((c.eval(t), d));
+        } else if t - from > 1e-12 {
+            let mid = 0.5 * (from + t);
+            todo.push((mid, dir(mid)));
+            continue;
+        } else {
+            // A cusp: the direction turns on the spot.
+            let angle = if angle < 0.0 { angle + 2.0 * PI } else { angle };
+            let n = (angle / turn).ceil().max(1.0) as usize;
+            for k in 1..=n {
+                let (sin, cos) = (side * angle * k as f64 / n as f64).sin_cos();
+                steps.push((c.eval(t), Vec2::new(before.x * cos - before.y * sin, before.x * sin + before.y * cos)));
+            }
+        }
+        from = t;
+        todo.pop();
+    }
+    Some(steps)
+}
+
+/// The centers ([`Tight::centers`]) curve `c` turns around, each with an offset of up to `tol`
+/// toward the curve for the far contour. The lobe qualifies at `cutoff` before the centers are
+/// fitted at the requested tolerance.
+fn centers(c: &CubicBez, range: [f64; 2], side: f64, half: f64, cutoff: f64, tol: f64) -> Option<Vec<(Point, Vec2)>> {
+    let turn_at = |distance: f64| (2.0 * (1.0 - (distance / half).min(1.0)).acos()).max(MIN_TURN);
+    let detect_turn = turn_at(cutoff);
+    let mut steps = turn_steps(c, range, side, detect_turn)?;
+    let offset = |(p, d): (Point, Vec2)| p + normal(d) * (side * half);
+    let back: f64 = steps.windows(2).map(|w| offset(w[0]).distance(offset(w[1]))).sum();
+    if back <= cutoff {
+        return None;
+    }
+    let fit_turn = turn_at(tol);
+    if fit_turn < detect_turn
+        && let Some(refined) = turn_steps(c, range, side, fit_turn)
+    {
+        steps = refined;
+    }
+    let cross = |w: &[(Point, Vec2)]| {
+        let ((p, d), (q, e)) = (w[0], w[1]);
+        let sin = side * d.cross(e);
+        let out = if sin > 1e-12 { ((q - p).cross(normal(e)) / sin).clamp(0.0, half) } else { half };
+        (p + normal(d) * (side * out), normal(d) * (-side * out.min(tol)))
+    };
+    let centers: Vec<(Point, Vec2)> = steps.windows(2).map(cross).collect();
+    let line: Vec<Point> = centers.iter().map(|(x, _)| *x).collect();
+    let keep = corners_of(&line, tol / 2.0);
+    Some(centers.into_iter().zip(keep).filter_map(|(x, keep)| keep.then_some(x)).collect())
+}
+
+/// Which of `pts` a line through them needs to stay within `tol` of them all: its ends, and the
+/// points where it turns.
+pub(super) fn corners_of(pts: &[Point], tol: f64) -> Vec<bool> {
+    let mut keep = vec![false; pts.len()];
+    let Some(last) = pts.len().checked_sub(1) else { return keep };
+    (keep[0], keep[last]) = (true, true);
+    let mut todo = vec![(0, last)];
+    while let Some((a, b)) = todo.pop() {
+        let line = Line::new(pts[a], pts[b]);
+        let far = (a + 1..b).map(|i| (i, line.nearest(pts[i], 1e-9).distance_sq)).max_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((i, d)) = far
+            && d > tol * tol
+        {
+            keep[i] = true;
+            todo.extend([(a, i), (i, b)]);
+        }
+    }
+    keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tight_turn_refines_its_centers_at_fine_tolerances() {
+        // The parabola (t/4, t²/4) curves toward (0, 1/8) at its start, then
+        // flattens. Its radius stays less than the stroke's half-width of 4.
+        let c = CubicBez::new((0.0, 0.0), (1.0 / 12.0, 0.0), (1.0 / 6.0, 1.0 / 12.0), (0.25, 0.25));
+        let cutoff = OUTLINE_TOL;
+        let coarse = tight_parts(&c, 4.0, cutoff, cutoff);
+        let fine = tight_parts(&c, 4.0, cutoff, cutoff / 1000.0);
+        assert_eq!((coarse.len(), fine.len()), (1, 1), "the same lobe qualifies at both tolerances");
+        let exact = Point::new(0.0, 0.125);
+        let error = |part: &Tight| part.centers[0].0.distance(exact);
+        assert!(error(&fine[0]) < error(&coarse[0]) / 4.0, "coarse error {}, fine error {}", error(&coarse[0]), error(&fine[0]));
+    }
+
+    /// A turn tighter than the stroke is found where the curve turns most, even when no grid
+    /// or speed probe lies near it.
+    #[test]
+    fn a_curvature_peak_between_the_probes_is_found() {
+        // Derivative controls (1, 0), (-1.25, -0.64) and (2.86, 1.07), scaled by 100: the
+        // curvature peaks near 0.155 at t = 0.443 and stays below 0.114 at every grid and speed
+        // probe, so a half width of 8.8 turns tighter than the peak and than no probe.
+        let c = CubicBez::new((0.0, 0.0), (100.0 / 3.0, 0.0), (-25.0 / 3.0, -64.0 / 3.0), (87.0, 43.0 / 3.0));
+        let parts = tight_parts(&c, 8.8, 0.01, 0.01);
+        assert!(parts.iter().any(|p| p.t0 < 0.443 && 0.443 < p.t1), "{:?}", parts.iter().map(|p| (p.t0, p.t1)).collect::<Vec<_>>());
+        assert!(tight_parts(&c, 5.0, 0.01, 0.01).is_empty(), "a half width below the tightest turn has room");
+    }
+}

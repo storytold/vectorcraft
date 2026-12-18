@@ -1,7 +1,7 @@
 use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, Justify, Node, NodeId,
-    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
+    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
     font_descriptor, xml_escape,
 };
 
@@ -55,6 +55,9 @@ impl Writer<'_> {
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
+            if vectorcraft_effects::stroke::trims_inner_lobes() {
+                self.warn("Strokes on type kept as text are written without trimming their inner lobes. Outlining the type keeps the trimmed look.");
+            }
             // Weight, cap, join, miter limit and dashes as for object strokes; a gradient spans
             // the text grown by half the weight, as on the canvas.
             let layer = st.stroke_layer();
@@ -67,7 +70,8 @@ impl Writer<'_> {
 
     /// Type: its characters (live text, or glyph outlines when text is exported as outlines) and,
     /// as the canvas paints them, the object's own fills and strokes on the glyph outlines: those
-    /// below the Characters row under the characters, the others over them.
+    /// below the Characters row under the characters, the others over them. The type path paints
+    /// behind the characters through the path writer, including its stack filters.
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in
@@ -97,11 +101,17 @@ impl Writer<'_> {
                 || r.style.diacritic_vertical != 0.0
                 || vectorcraft_doc::CompositeFont::named(&doc.composite_fonts, &r.style.font_family).is_some()
         }) || std::iter::once(&t.para).chain(&t.paras).any(|p| p.tabs.iter().any(|tab| !tab.leader.is_empty()));
+        let contour_text =
+            t.runs.iter().any(|r| [&r.style.fill, &r.style.stroke].iter().any(|p| matches!(p, Paint::Gradient(g) if g.contour().is_some())));
+        if contour_text && !self.opts.outline_text {
+            self.warn("type with contour gradient character paint is exported as outlines and images");
+        }
         let outlined = self.opts.outline_text
             || t.vertical
             || !t.ruby.is_empty()
             || t.stacks_warichu()
             || (inline && matches!(t.kind, TextKind::OnPath { .. }))
+            || contour_text
             || unwritable;
         // Every writer below draws this one layout of the type.
         let db = vectorcraft_text::FontDb::global();
@@ -111,7 +121,9 @@ impl Writer<'_> {
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
-        if !painted && !inline && !apart {
+        // The type path's own fills and strokes paint behind the characters, in the group.
+        let framed = n.type_path_shape();
+        if !painted && !inline && !apart && framed.is_none() {
             #[cfg(test)]
             DRAW_HANDED.with(|d| d.set(true));
             return chars(self, n);
@@ -120,6 +132,12 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
+        if let Some(frame) = framed {
+            let suppressed = self.suppress_identity;
+            self.suppress_identity = true;
+            self.node_body(&frame);
+            self.suppress_identity = suppressed;
+        }
         let mut all = lay.to_bezpath();
         for (_, bar) in vectorcraft_text::decorations(&lay, db, t) {
             all.extend(bar.iter());
@@ -131,7 +149,9 @@ impl Writer<'_> {
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
             if !items.is_empty() {
                 let ap = vectorcraft_doc::Appearance { items: items.to_vec(), ..Default::default() };
-                w.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, tb);
+                let suppressed = std::mem::replace(&mut w.suppress_identity, true);
+                w.shape(&Node::path(n.id, pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, tb);
+                w.suppress_identity = suppressed;
             }
         };
         glyphs(self, below);
@@ -203,17 +223,20 @@ impl Writer<'_> {
         } else {
             String::new()
         };
+        let saved = (self.xf, self.decimals);
+        let xf = self.xf * t.xf;
+        let scale = stroke_scale(xf).filter(|_| t.runs.iter().any(|r| r.style.has_stroke()));
+        let matrix = scale.map(|_| super::paint::exact_matrix(xf));
         self.line(&format!("<g{id}{a}{label}>"));
         self.depth += 1;
-        // The glyphs stay in text space; the text's transform joins the document's meanwhile.
-        let saved = self.xf;
-        self.xf = saved * t.xf;
+        self.xf = xf;
         for ((bp, run), glyphs) in runs.iter().zip(&t.runs).zip(&run_glyphs) {
             // Colour glyphs paint themselves, under their run's paint: bitmap glyphs (emoji) as
             // their images, COLR and SVG glyphs as their art.
             for g in glyphs {
                 if let Some((image, to_text)) = g.placed_image() {
-                    let m = self.matrix(self.xf * to_text);
+                    let image_xf = xf * to_text;
+                    let m = if scale.is_some() { super::paint::exact_matrix(image_xf) } else { self.matrix(image_xf) };
                     let href = self.blob_href(&image.blob);
                     self.line(&format!(
                         "<image width=\"{}\" height=\"{}\" transform=\"{m}\" preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
@@ -229,13 +252,19 @@ impl Writer<'_> {
             if bp.elements().is_empty() {
                 continue;
             }
-            let pd = PathData::from_bezpath(bp);
-            // An unnamed id: the pieces carry no id attribute (the group has it).
-            let glyphs = Node::path(NodeId(u64::MAX), pd.clone(), run.style.appearance());
-            let d = self.path_d(&pd, self.xf);
-            self.shape(&glyphs, &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
+            if let Some(matrix) = &matrix {
+                self.line(&format!("<g transform=\"{matrix}\">"));
+                self.depth += 1;
+                self.glyph_space(xf, scale);
+            }
+            self.glyphs_path(bp, run.style.appearance(), lay.bounds, scale);
+            if matrix.is_some() {
+                (self.xf, self.decimals) = (xf, saved.1);
+                self.depth -= 1;
+                self.line("</g>");
+            }
         }
-        self.xf = saved;
+        (self.xf, self.decimals) = saved;
         self.depth -= 1;
         self.line("</g>");
     }
@@ -392,8 +421,7 @@ impl Writer<'_> {
 
     /// The inside and outside character strokes of live type `t`, laid out as `lay`, over its text
     /// (which goes without them, see [`Self::char_props`]): each such run's stroke on its glyph
-    /// outlines, drawn twice as wide and clipped or masked to its side as aligned path strokes are
-    /// ([`Self::side_attr`]). The text stays live; only the stroke follows the outlines.
+    /// outlines. The text stays live; only the stroke follows the outlines.
     fn aligned_char_strokes(&mut self, t: &TextObject, lay: &vectorcraft_text::TextLayout) {
         if !t.runs.iter().any(|r| aligned(&r.style)) {
             return;
@@ -410,18 +438,47 @@ impl Writer<'_> {
             }
         }
         // The glyphs stay in text space; the text's transform joins the document's meanwhile.
-        let saved = self.xf;
-        self.xf = saved * t.xf;
+        let saved = (self.xf, self.decimals);
+        let xf = self.xf * t.xf;
+        let scale = stroke_scale(xf);
+        if scale.is_some() {
+            self.line(&format!("<g transform=\"{}\">", super::paint::exact_matrix(xf)));
+            self.depth += 1;
+        }
+        self.glyph_space(xf, scale);
         for (run, bp) in t.runs.iter().zip(&outlines).filter(|(r, _)| aligned(&r.style)) {
             if bp.elements().is_empty() {
                 continue;
             }
-            let pd = PathData::from_bezpath(bp);
             let ap = vectorcraft_doc::Appearance { items: vec![AppearanceItem::Stroke(run.style.stroke_layer())], ..Default::default() };
-            let d = self.path_d(&pd, self.xf);
-            self.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
+            self.glyphs_path(bp, ap, lay.bounds, scale);
         }
-        self.xf = saved;
+        if scale.is_some() {
+            self.depth -= 1;
+            self.line("</g>");
+        }
+        (self.xf, self.decimals) = saved;
+    }
+
+    /// Length-changing transforms go on the group so all paints are defined in text space.
+    fn glyph_space(&mut self, xf: Affine, scale: Option<StrokeScale>) {
+        self.xf = if scale.is_some() { Affine::IDENTITY } else { xf };
+        if let Some(scale) = scale {
+            self.decimals = self.decimals.saturating_add(scale.extra_decimals);
+        }
+    }
+
+    /// Paint the glyphs using the whole layout as the paint box.
+    fn glyphs_path(&mut self, path: &BezPath, appearance: vectorcraft_doc::Appearance, bounds: Rect, scale: Option<StrokeScale>) {
+        // The text group, rather than any individual piece, owns the object identity.
+        let suppressed = std::mem::replace(&mut self.suppress_identity, true);
+        // Character strokes are outlined in text space before the instance transforms them.
+        let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
+        let path = PathData::from_bezpath(path);
+        let glyphs = Node::path(NodeId(u64::MAX), path.clone(), appearance);
+        self.glyph_shape(&glyphs, &path, bounds, scale.and_then(|s| s.outline_scale));
+        self.stroke_space = saved_stroke_space;
+        self.suppress_identity = suppressed;
     }
 
     /// One line of laid-out text starting at `start`. Default: a positioned `<tspan>` per segment
@@ -655,6 +712,31 @@ fn aligned(st: &CharStyle) -> bool {
     st.has_stroke() && st.stroke_align != StrokeAlign::Center
 }
 
+#[derive(Clone, Copy)]
+struct StrokeScale {
+    outline_scale: Option<f64>,
+    extra_decimals: u8,
+}
+
+/// Translation, rotation and reflection preserve both stroke weight and dash lengths.
+fn stroke_scale(xf: Affine) -> Option<StrokeScale> {
+    const EPS: f64 = 1e-9;
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let (x, y, dot) = (a.hypot(b), c.hypot(d), a * c + b * d);
+    if !xf.is_finite() || ((x - 1.0).abs() <= EPS && (y - 1.0).abs() <= EPS && dot.abs() <= EPS) {
+        return None;
+    }
+    let length = x.max(y);
+    let outline = x == 0.0 || y == 0.0 || (x - y).abs() > EPS * length || dot.abs() > EPS * length * length;
+    // Each local coordinate is rounded independently. Both errors can add in the same
+    // document-space direction, so use the largest absolute row sum of the transform.
+    let coordinate_scale = (a.abs() + c.abs()).max(b.abs() + d.abs());
+    let extra_decimals = coordinate_scale.log10().ceil().max(0.0) as u8;
+    let scale = a.hypot(c).max(b.hypot(d));
+    let outline_scale = outline.then_some(if scale.is_finite() { scale } else { 1.0 });
+    Some(StrokeScale { outline_scale, extra_decimals })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: each type writer lays `t` out again ([`handed`]) instead of drawing the layout it is
@@ -843,7 +925,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         // Justification…'s Desired word and letter spacing and glyph scaling move characters from
         // where a reader draws them, on every line (Block's word gap among them).
         let spaced = !fewer && !t.layout_justification(style).desired_is_default();
-        let reader = if aki || split_words || spaced || (!fewer && !style.mojikumi.is_none()) {
+        let mojikumi = !style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0);
+        let reader = if aki || split_words || spaced || (!fewer && mojikumi) {
             Some(&*kerned.get_or_insert_with(|| reader_advances(t, lay, true)))
         } else {
             None
@@ -998,6 +1081,8 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
     for p in std::iter::once(&mut set.para).chain(set.paras.iter_mut()) {
         if mojikumi {
             p.mojikumi = vectorcraft_doc::Mojikumi::None;
+            p.mojikumi_before_roman = None;
+            p.mojikumi_after_roman = None;
         }
         // A reader spaces words and letters as the font does.
         p.justification = vectorcraft_doc::JustificationOptions::default();

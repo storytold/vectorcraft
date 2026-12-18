@@ -4,9 +4,10 @@
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::edit;
 
+use super::fonts::font_unavailable;
 use super::menucmds::whole_or;
 use super::stroke::StrokeChange;
 use super::typecmd::refresh_bounds;
@@ -22,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Text",
             [],
             None,
-            "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
+            "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected), paras?: [{…}…] (the attributes of the paragraphs the inserted text is in, one each, as a saved document's text object has them; default: the paragraph the range starts in and the ones the insertion starts keep its attributes), ruby?: [{start, end, text, position?, align?, sizePercent?, overhang?}…] (the object's ruby after the edit; default: the ruby it has moves with the text)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
             has_doc,
             edit_range
         ),
@@ -58,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it, a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available, the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
+            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it, a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available (including any font folder problems), the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
             has_doc,
             set_glyph_alternate
         ),
@@ -67,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it)} the alternate glyphs of that character in its font, what the Glyphs panel's Show › Alternates for Current Selection lists: from the font's OpenType GSUB table, the glyphs that single and alternate substitutions put in place of the character's default glyph, `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`, each glyph once, the default glyph only when `aalt` lists it → {char, font: family, style: style, default: glyph id, chosen: glyph id (the glyph drawn now), alternates: [{gid, feature}]} (empty when the font has none for it; an error when the character's font is not available)",
+            "{id, start: byte (a character of it)} the alternate glyphs of that character in its font, what the Glyphs panel's Show › Alternates for Current Selection lists: from the font's OpenType GSUB table, the glyphs that single and alternate substitutions put in place of the character's default glyph, `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`, each glyph once, the default glyph only when `aalt` lists it → {char, font: family, style: style, default: glyph id, chosen: glyph id (the glyph drawn now), alternates: [{gid, feature}]} (empty when the font has none for it; an error that includes any font folder problems when the character's font is not available)",
             has_doc,
             glyph_alternates
         ),
@@ -85,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -166,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Discard Empty Type",
             [],
             None,
-            "{id} remove text object `id` if it has no characters (what the Type tool does with point type it placed when editing ends). When nothing but that text changed since the step that created it, the steps since are dropped instead, leaving no trace in the history → {removed}",
+            "{id} remove text object `id` if it has no characters (what the Type tool does with point type it placed when editing ends). When nothing but that text changed since the step that created it, discard its creation and later undo steps and clear redo → {removed}",
             has_doc,
             discard_empty
         ),
@@ -282,12 +283,29 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
     let t = text_ref(s, id)?;
     let len = edit::runs_len(&t.runs);
     let (a, b) = range_of(p, len, C)?;
+    let plain = t.plain_text();
+    let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
     let styled: Option<Vec<TextRun>> = match crate::cmd::given(p, "runs") {
         None => None,
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?),
     };
     let insert = text_param(p, "insert", C)?.unwrap_or("").to_string();
     let clear = clear_param(s, p, id, C)?;
+    let paras: Option<Vec<ParaStyle>> = match p.get("paras") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `paras`: {e}")))?),
+    };
+    let ruby: Option<Vec<RubySpan>> = match p.get("ruby") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `ruby`: {e}")))?),
+    };
+    if let Some(given) = paras.as_ref().map(Vec::len) {
+        let breaks = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+        let paragraphs = 1 + styled.as_ref().map_or_else(|| breaks(&insert), |r| r.iter().map(|r| breaks(&r.text)).sum());
+        if given != paragraphs {
+            return Err(bad(C, format!("`paras` must have one entry for each paragraph the inserted text is in ({paragraphs}), not {given}")));
+        }
+    }
     let caret = s.edit("Typing", |d, _| {
         for other in &clear {
             let t = text_mut(d, *other).ok_or(EngineError::NoNode(*other))?;
@@ -299,18 +317,22 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         // Paragraph styles follow the edit: a split paragraph's new one continues its style, a
-        // merge keeps the first paragraph's.
-        let inserted: String = match &styled {
-            Some(r) => r.iter().map(|r| r.text.as_str()).collect(),
-            None => insert.clone(),
-        };
-        t.splice_paras(a, b, &inserted);
-        let caret = match &styled {
-            Some(r) => edit::replace_range_styled(&mut t.runs, a, b, r),
-            None => edit::replace_range(&mut t.runs, a, b, &insert),
-        };
-        // Ruby over the edited text moves with it (its ranges are plain-text bytes).
-        t.ruby_after_replace(a, b, inserted.len());
+        // merge keeps the first paragraph's. Ruby over the edited text moves with it (its ranges
+        // are plain-text bytes).
+        let caret = edit::replace_text(t, a, b, &insert, styled.as_deref());
+        if let Some(paras) = paras {
+            let first = t.paragraphs_in(a, a).start;
+            let mut styles = t.paragraph_styles();
+            for (own, mut given) in styles.iter_mut().skip(first).zip(paras) {
+                given.keep_spacing_in_range();
+                *own = given;
+            }
+            t.set_paragraph_styles(styles);
+        }
+        if let Some(ruby) = ruby {
+            t.ruby = ruby;
+            t.normalize_ruby();
+        }
         refresh_bounds(t);
         Ok(caret)
     })?;
@@ -1340,7 +1362,7 @@ fn glyph_target(t: &TextObject, p: &Value, c: &str) -> Result<(char, std::ops::R
                 Some((face, m)) => (m != vectorcraft_text::FontMatch::Missing).then_some(face),
                 None => db.style_face(&run.style).filter(|_| db.has_family(&run.style.font_family)),
             };
-            let face = face.ok_or_else(|| bad(c, format!("the font {} is not available", run.style.font_family)))?;
+            let face = face.ok_or_else(|| font_unavailable(c, format!("the font {} is not available", run.style.font_family)))?;
             return Ok((ch, start..start + ch.len_utf8(), face));
         }
         at = end;
@@ -1829,11 +1851,11 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => Some(finite_numbers::<2>(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be a point: [x, y]"))?),
     };
-    let start = match at {
-        Some(at) if on_path => craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0),
-        _ => 0.0,
-    };
-    let kind = if on_path { TextKind::OnPath { path: path.clone(), start, end: None } } else { TextKind::Area { frame: path.clone() } };
+    let flip = switch_or(p, "flip", false, C)?;
+    if flip && !on_path {
+        return Err(bad(C, "`flip` is for type along a path: it needs `mode` onPath"));
+    }
+    let kind = if on_path { TextKind::OnPath { path: path.clone(), start: 0.0, end: None } } else { TextKind::Area { frame: path.clone() } };
     let mut t = TextObject {
         vertical: switch_or(p, "vertical", false, C)?,
         kind,
@@ -1857,10 +1879,18 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         list_count: 0,
         file_fonts: None,
         list_level_counts: Vec::new(),
+        type_path_paint: None,
         cached_bounds: None,
         cached_baselines: Vec::new(),
         cached_ink: None,
     };
+    // The type starts at the point of the path nearest `at` as the path runs, flipped or not.
+    if flip {
+        t.flip_on_path();
+    }
+    if let (Some(at), TextKind::OnPath { path, start, .. }) = (at, &mut t.kind) {
+        *start = craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0);
+    }
     super::create::new_type_alignment(s, p, C, &mut t)?;
     if !on_path {
         super::create::new_area_fit(s, p, C, &mut t)?;
@@ -1911,20 +1941,25 @@ pub(crate) fn editing_range(s: &mut Session) -> Result<Option<(NodeId, usize, us
 /// The Type tool's selected text while it edits, as [`editing_range`] reads it, with its typing
 /// session left running.
 pub(crate) fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
+    selection_scope(s).map(|(id, start, end, _)| (id, start, end))
+}
+
+/// The current character range, with the flag for Select All across a threaded story.
+pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
+    if !s.tool_has_text_selection() {
+        return None;
+    }
     let o = s.tool_options();
     let id = o.get("editing").and_then(Value::as_u64).map(NodeId)?;
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
-    Some((id, at("start"), at("end")))
+    let story = o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty());
+    Some((id, at("start"), at("end"), story))
 }
 
 /// The frames of the story whose whole text the Type tool has selected after Select All in a
 /// frame of threaded text, in thread order; empty when its selection is in one type object.
 pub(crate) fn editing_story(s: &Session) -> Vec<NodeId> {
-    let o = s.tool_options();
-    let Some(id) = o.get("editing").and_then(Value::as_u64).map(NodeId) else { return vec![] };
-    if !o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty()) {
-        return vec![];
-    }
+    let Some((id, _, _, true)) = selection_scope(s) else { return vec![] };
     s.active().map(|st| super::threads::story_of(&st.doc, id)).unwrap_or_default()
 }
 
@@ -2177,6 +2212,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             list_count: 0,
             file_fonts: None,
             list_level_counts: Vec::new(),
+            type_path_paint: None,
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
@@ -2234,18 +2270,23 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"removed": false}));
     }
     // The newest step whose document lacks the text created it: when the document now is that one
-    // plus the text (and its id), roll back to it without a trace.
+    // plus the text (and its id), roll back to it without a trace. Intervening identity edits
+    // keep their history even when the palette's final values match the earlier snapshot.
     let st = s.doc_mut()?;
     if st.interaction.is_none()
         && let Some(k) = st.history.undo.iter().rposition(|e| e.doc.node_uncached(id).is_none())
         && let Some(created) = st.history.undo.get(k)
+        && st.history.undo[k..].iter().all(|e| e.swatch_edits.is_empty())
     {
         let mut now = (*st.doc).clone();
         let mut before = (*created.doc).clone();
         before.alloc_id();
         if now.remove(id).is_ok() && now == before {
+            let previous_next_id = st.doc.peek_next_id();
             st.doc = created.doc.clone();
+            st.take_freed_svg_source_targets(previous_next_id);
             st.history.undo.truncate(k);
+            st.history.clear_redo(None);
             st.selection.prune(&st.doc);
             super::globaledit::follow_history(st);
             st.revision += 1;

@@ -65,6 +65,19 @@ fn brush_list_has_the_default_library() {
     assert_eq!(def["angle"], json!(45.0));
 }
 
+/// A current brush name that is not a string is refused and keeps the current brush; null clears it.
+#[test]
+fn set_current_brush_refuses_a_name_that_is_not_a_string() {
+    let mut s = session();
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    s.execute("brush.setCurrent", &json!({"name": "Charcoal"})).unwrap();
+    let e = s.execute("brush.setCurrent", &json!({"name": 5})).unwrap_err().to_string();
+    assert!(e.contains("`name` must be a string"), "{e}");
+    assert_eq!(current(&mut s), "Charcoal");
+    s.execute("brush.setCurrent", &json!({"name": null})).unwrap();
+    assert!(current(&mut s).is_null());
+}
+
 #[test]
 fn apply_and_remove_brush_with_undo() {
     let mut s = session();
@@ -1493,7 +1506,10 @@ fn brush_freehand_refuses_unknown_keys() {
     let spec = crate::cmd::find_command("brush.freehand").unwrap();
     let mut keys = crate::cmd::params::accepted_keys(spec.params).expect("the description names every key");
     keys.sort_unstable();
-    assert_eq!(keys, ["brush", "closed", "connect", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "style"]);
+    assert_eq!(
+        keys,
+        ["brush", "closed", "connect", "dot", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "select", "style"]
+    );
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     select(&mut s, &[a]);

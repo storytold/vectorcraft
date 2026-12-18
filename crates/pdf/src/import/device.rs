@@ -1,3 +1,4 @@
+use crate::import_scan::ImageScope;
 use craft_image_codecs::ChannelLayout;
 
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
@@ -9,6 +10,19 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
     ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, mesh_shading, tag_key,
 };
+
+impl Builder<'_> {
+    fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
+        if let Some(warning) = self.scan.nested_image_warning(self.image_scope, key) {
+            self.warn(warning);
+        } else {
+            let warning = "mixed DeviceN images with unsupported graphics state use their alternate appearance";
+            if !self.warnings.iter().any(|note| note == warning) && crate::import_image::draws_mixed_inks(raster) {
+                self.warn(warning);
+            }
+        }
+    }
+}
 
 impl<'a> Device<'a> for Builder<'_> {
     fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
@@ -231,7 +245,9 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 self.flush_glyphs();
                 self.flush_text();
-                let art = self.nested(self.page, self.blend, |b| {
+                let cache_key = craft::pdf::interpret::CacheKey::cache_key(t3.as_ref());
+                let scope = Some(ImageScope::Type3(cache_key));
+                let art = self.nested(self.page, self.blend, scope, |b| {
                     t3.interpret(b, transform, glyph_transform, paint);
                 });
                 if let Some(nodes) = art {
@@ -257,15 +273,17 @@ impl<'a> Device<'a> for Builder<'_> {
                 // interpreter keys an image by its dictionary, the same for inline images of one
                 // size and encoding (#9247).
                 let inline = if st.dict().obj_id().is_none() { crate::import_scan::hash128(&*st.raw_data()) } else { 0 };
+                let image_key = crate::import_scan::image_key(st);
                 let default_space = r.default_color_space().map(|(_, key)| key);
                 let transfer = self.scan.has_transfer_images || self.nested > 0;
-                let key = crate::import_scan::image_key(st) ^ inline ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
+                let key = image_key ^ inline ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
                 let key = default_space.map_or(key, |default| crate::import_scan::hash128(&(key, default)));
                 let original = st
                     .dict()
                     .get::<craft::pdf::syntax::object::Object<'_>>(b"ColorSpace")
                     .or_else(|| st.dict().get::<craft::pdf::syntax::object::Object<'_>>(b"CS"));
-                let resolved = self.scan.image_spaces.get(&crate::import_scan::image_key(st));
+                // Nested interpretations can reuse a page image with different resources.
+                let resolved = self.scan.image_spaces.get(&image_key).filter(|_| self.nested == 0);
                 let resolved_space = resolved.and_then(Option::as_ref).cloned();
                 let cs = resolved_space.as_ref().or(original.as_ref());
                 // Named spaces can differ between resource scopes. Ambiguous scopes are decoded
@@ -275,14 +293,22 @@ impl<'a> Device<'a> for Builder<'_> {
                 let key = resolved_space
                     .as_ref()
                     .map_or(key, |space| crate::import_scan::hash128(&(key, craft::pdf::interpret::CacheKey::cache_key(space))));
+                let nested_resource = self.nested > 0 && crate::import_image::resource_name(st).is_some();
                 if ambiguous && !white {
                     self.warn("an image has an unresolved or conflicting resource color space; its inks could not be preserved");
+                } else if nested_resource && !white {
+                    self.warn_nested_raster(&r, image_key);
                 }
                 let indexed = crate::import_image::is_indexed(cs);
                 // A Matte soft mask declares preblended image colors, including palette entries.
                 // Keep both colors and alpha on the decoded path instead of retaining those inks.
                 let preserve = !ambiguous && !crate::import_image::has_matte(st) && !(indexed && transfer);
                 let (w, h) = (r.width(), r.height());
+                // Decide native mixed inks per placement before reusing an RGB fallback from
+                // a drawing whose graphics state could not keep its plates.
+                if !white && self.objects_left > 0 && self.draw_mixed_raster(key, &r, transform, cs) {
+                    return;
+                }
                 // Drawn before: the image is there already, so its pixels aren't converted again.
                 if !transfer
                     && !ambiguous
@@ -550,7 +576,7 @@ mod tests {
         let mut context = Context::new(Affine::IDENTITY, page, &cache, pdf.xref(), InterpreterSettings::default());
         builder.begin_page(Scan::default());
         let art = builder
-            .nested(page, super::BlendMode::Normal, |b| {
+            .nested(page, super::BlendMode::Normal, None, |b| {
                 craft::pdf::interpret_page(&pdf.pages()[0], &mut context, b).unwrap();
             })
             .unwrap();

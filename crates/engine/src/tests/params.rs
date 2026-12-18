@@ -53,10 +53,10 @@ fn refusal(id: &str, params: serde_json::Value) -> String {
 fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
     assert_eq!(refusal("file.new", json!({"widht": 300})), "unknown parameter `widht`; did you mean `width`?");
     assert_eq!(refusal("file.new", json!({"Width": 300})), "unknown parameter `Width`; did you mean `width`?");
-    assert_eq!(refusal("select.all", json!({"zzz": 1})), "unknown parameter `zzz`; the command takes no parameters");
+    assert_eq!(refusal("select.none", json!({"zzz": 1})), "unknown parameter `zzz`; the command takes no parameters");
     assert_eq!(
         refusal("shape.line", json!({"x1": 0, "y1": 0, "x2": 5, "y2": 5, "colour": "red"})),
-        "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill"
+        "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill, select"
     );
     for (id, ok) in [
         ("file.new", json!({"width": 300, "title": "a", "artboardLayout": {"anything": 1}})),
@@ -703,6 +703,54 @@ fn effect_params_are_the_effects_own() {
     assert!(s.check_params("effect.setParams", &json!({"index": 7, "params": {"blurr": 3}})).is_ok());
 }
 
+/// Listed texture frames survive reapplication, while invalid edits leave the document intact.
+#[test]
+fn texture_basis_params_round_trip_and_reject_invalid_edits() {
+    for effect in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+        for command in ["effect.apply", "appearance.addEffect"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+            let params = json!({"_textureBasis": [0, 1, -1, 0]});
+            s.execute(command, &json!({"effect": effect, "params": params})).unwrap();
+            let listed = s.execute("effect.list", &json!({})).unwrap();
+            let reapplied = listed["applied"][0]["effects"][0]["params"].clone();
+            assert_eq!(reapplied["_textureBasis"], params["_textureBasis"]);
+            s.execute(command, &json!({"effect": effect, "params": reapplied})).unwrap();
+            let listed = s.execute("effect.list", &json!({})).unwrap();
+            assert_eq!(listed["applied"][0]["effects"][1]["params"]["_textureBasis"], params["_textureBasis"]);
+            s.execute("effect.setParams", &json!({"index": 0, "params": {"_textureBasis": [-1, 0, 0, 1]}})).unwrap();
+            let listed = s.execute("effect.list", &json!({})).unwrap();
+            assert_eq!(listed["applied"][0]["effects"][0]["params"]["_textureBasis"], json!([-1, 0, 0, 1]));
+            let doc = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            for basis in [
+                json!(null),
+                json!("frame"),
+                json!([1, 0, 1]),
+                json!([1, 0, 0, 1, 0]),
+                json!([1, false, 0, 1]),
+                json!([1, 2, 2, 4]),
+                json!([0, 0, 0, 0]),
+                json!([1e-320, 0, 0, 1e-320]),
+            ] {
+                for edit in [command, "effect.setParams"] {
+                    let args = if edit == "effect.setParams" {
+                        json!({"index": 0, "params": {"_textureBasis": basis}})
+                    } else {
+                        json!({"effect": effect, "params": {"_textureBasis": basis}})
+                    };
+                    let error = s.execute(edit, &args).unwrap_err().to_string();
+                    assert!(error.contains("_textureBasis"), "{error}");
+                }
+            }
+            assert_eq!(s.doc().unwrap().doc, doc);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        }
+    }
+    assert!(check_effect_params("effect.apply", "blur.gaussian", &json!({"_textureBasis": [1, 0, 0, 1]})).is_err());
+}
+
 /// An effect parameter that only the effect's params description names, with no dialog default,
 /// is held to the type the effect reads: the earlier 3D Perspective and light, Scribble's
 /// `variation` and an Outline Stroke's `width` are numbers, and a Gaussian Blur's `linear` is true
@@ -712,11 +760,12 @@ fn effect_params_are_the_effects_own() {
 fn an_effect_parameter_without_a_default_is_held_to_its_type() {
     use crate::cmd::params::undefaulted_type;
     use vectorcraft_render::effects::effect_catalog;
-    // Read by checks of their own: a stored texture or a texture to load, an SVG filter and its axes, a Warp's
-    // map, the style of Crop Marks and a custom bevel's name and points.
+    // Read by checks of their own: a stored texture or a texture to load, a stored texture frame,
+    // an SVG filter and its axes, a Warp's map, the style of Crop Marks and a custom bevel's name and points.
     let own_check = |effect: &str, key: &str| match key {
         "textureImage" | "name" | "xml" => true,
         "axes" => effect == "svg.filter",
+        "_textureBasis" => matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer"),
         "version" => effect.starts_with("warp."),
         "style" => effect == "cropMarks",
         "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),
@@ -1181,7 +1230,7 @@ fn saved_same_appearance_can_be_reselected_without_null_item() {
         s.replay("select.same.appearanceAttribute", &json!({"item": item})).unwrap();
         let selected = s.doc().unwrap().selection.objects.clone();
         assert_eq!(selected.len(), 2);
-        let params = &s.doc().unwrap().last_selection_cmd.as_ref().unwrap().1;
+        let params = &s.doc().unwrap().last_selection_cmd.as_ref().unwrap().params;
         assert_eq!(params.get("item"), if item.is_null() { None } else { Some(&item) });
         s.execute("select.reselect", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, selected);
@@ -1216,7 +1265,7 @@ fn saved_selection_filters_can_be_reselected_without_null_options() {
         s.replay(command, &params).unwrap();
         let selected = s.doc().unwrap().selection.objects.clone();
         assert!(!selected.is_empty());
-        assert!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().1.get(key).is_none());
+        assert!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().params.get(key).is_none());
         s.execute("select.reselect", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, selected);
         assert!(s.execute(command, &params).is_err());

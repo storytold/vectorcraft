@@ -19,6 +19,15 @@ use crate::EngineError;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
+            "path.editSegment",
+            "Delete or Straighten Segment",
+            [],
+            None,
+            "{id, subpath?: index (0), segment: index, operation: delete|straighten} delete a path's segment and keep the remaining curves, or straighten just that segment without moving either anchor or its other handle. One undo step",
+            has_doc,
+            edit_segment
+        ),
+        cmd!(
             "path.appendAnchor",
             "Add Anchor (Pen)",
             [],
@@ -77,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach more than 4000000 points from the origin on either axis is an error; with Global Edit on, the change is passed on from what is still selected after that",
             has_doc,
             set_anchors
         ),
@@ -236,14 +245,13 @@ fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], 
 /// Snap pixel-aligned path `id`, or the pixel-aligned compound path that holds it, to the pixel
 /// grid again, with `sel` following its anchors when the snap cuts its Live Corners again with a
 /// different layout ([`remap_corner_anchors`]).
-fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, before: Option<&[Vec<usize>]>) {
+fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, before: Option<&[Vec<usize>]>) -> bool {
     let top = compound_or_self(d, id);
-    if let Some(n) = d.node_mut(top) {
-        super::object::snap_if_aligned(n);
-    }
+    let snapped = d.node_mut(top).is_some_and(super::object::snap_if_aligned);
     if let (Some(before), Some(after)) = (before, corner_sources(d, id)) {
         remap_corner_anchors(sel, id, before, &after);
     }
+    snapped
 }
 
 /// Whether `apply` on a copy of the active document, followed by the pixel-grid snap that
@@ -414,12 +422,13 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
         .chain(sel.anchors.iter().filter(|(id, set)| st.selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id))
         .collect();
     // Segments that hold their anchors and don't bend, with nothing else to move, change nothing.
-    if held && bends.is_empty() && sel.whole().is_empty() && sel.guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
+    let whole = sel.whole();
+    if held && bends.is_empty() && whole.is_empty() && sel.guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
         return ok();
     }
     // Objects selected whole move as objects, and their pattern tiles move with them when
     // `patterns` (default: General › Transform Pattern Tiles) is on.
-    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &sel.whole())?, ..Scaling::default() };
+    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &whole)?, ..Scaling::default() };
     let interpolate = interpolates_handles(s, p, C)?;
     let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
         transform_selected(doc, &sel, live, &plain, craft_geom::Affine::translate(d), sc, interpolate)?;
@@ -432,10 +441,15 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
     // nothing, and record no undo step.
-    if sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(sel.whole()), apply)? {
+    if sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(whole.iter().copied()), apply)? {
         return ok();
     }
-    s.edit(if bends.is_empty() { "Move" } else { "Reshape" }, apply)?;
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        whole.iter().any(|id| ancestors.contains(id)).then_some((craft_geom::Affine::translate(d), sc))
+    };
+    let label = if bends.is_empty() { "Move" } else { "Reshape" };
+    s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), apply)?;
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
     // move that held segments' anchors is not one move of the selection.
     let st = s.doc_mut()?;
@@ -495,24 +509,32 @@ pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Resu
 
 /// [`transform_selected`] on the active document's selection, as one undo step `label`. A
 /// transform other than a move also transforms the selected ruler guides
-/// ([`Document::transform_ruler_guides`], with the guide paths' boxes turned when `turn_box`). Returns the ids of the
-/// guide paths that adds.
+/// ([`Document::transform_ruler_guides`], with `angled` for those turned to an angle). Returns the ids of the
+/// guide paths that adds and whether pixel alignment changed the edited art.
 pub(crate) fn transform_anchors(
     s: &mut Session,
     label: &str,
     xf: craft_geom::Affine,
     sc: Scaling,
     interpolate: bool,
-    turn_box: bool,
-) -> Result<Vec<NodeId>> {
+    angled: vectorcraft_doc::AngledGuides,
+) -> Result<(Vec<NodeId>, bool)> {
     let sel = s.doc()?.selection.clone();
     // As [`transform_selected`] tells a move apart, which moves the guides itself.
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
-    s.edit(label, |doc, live| {
-        transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
-        Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, turn_box) })
-    })
+    let whole = sel.whole();
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        whole.iter().any(|id| ancestors.contains(id)).then_some((xf, sc))
+    };
+    let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
+    let ((guides, snapped), refreshed) = s.edit_reporting_snap(label, mesh_effect, |doc, live| {
+        let snapped = transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
+        let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
+        Ok((guides, snapped))
+    })?;
+    Ok((guides, snapped || refreshed))
 }
 
 /// Apply `xf` to the direct-selected anchors, their handles with them, and (with `sc`) to the
@@ -522,7 +544,7 @@ pub(crate) fn transform_anchors(
 /// are re-mapped ([`move_interpolating_handles`]). A path with rounded Live Corners keeps them
 /// ([`transform_live_corner_anchors`]), and `live_sel` follows its anchors when the recut changes
 /// them, except for the paths in `plain`, which are edited anchor by anchor.
-fn transform_selected(
+pub(super) fn transform_selected(
     doc: &mut Document,
     sel: &Selection,
     live_sel: &mut Selection,
@@ -530,11 +552,12 @@ fn transform_selected(
     xf: craft_geom::Affine,
     sc: Scaling,
     interpolate: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let ids = super::edit::outermost(doc, sel.objects.clone());
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = craft_geom::Vec2::new(c[4], c[5]);
+    let mut snapped = false;
     for id in &ids {
         match sel.anchors.get(id) {
             Some(set)
@@ -543,7 +566,7 @@ fn transform_selected(
                     && let Some(before) = corner_sources(doc, *id)
                     && transform_live_corner_anchors(doc, *id, set, xf, interpolate).is_some() =>
             {
-                snap_keeping_selection(doc, *id, live_sel, Some(&before));
+                snapped |= snap_keeping_selection(doc, *id, live_sel, Some(&before));
             }
             Some(set) => {
                 let path = path_mut(doc, *id)?;
@@ -561,16 +584,14 @@ fn transform_selected(
                 // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps
                 // to the pixel grid again after its anchors move.
                 let top = compound_or_self(doc, *id);
-                if let Some(n) = doc.node_mut(top) {
-                    super::object::snap_if_aligned(n);
-                }
+                snapped |= doc.node_mut(top).is_some_and(super::object::snap_if_aligned);
             }
             None => {
                 if let Some(n) = doc.node_mut(*id) {
                     n.transform(xf, sc);
-                    super::object::keep_pixel_aligned(n, sc);
+                    snapped |= super::object::keep_pixel_aligned(n, sc);
                 }
-                super::object::keep_compound_aligned(doc, *id, sc);
+                snapped |= super::object::keep_compound_aligned(doc, *id, sc);
             }
         }
     }
@@ -579,7 +600,7 @@ fn transform_selected(
             doc.edit_ruler_guide(i, |g| *g = g.moved(delta));
         }
     }
-    Ok(())
+    Ok(snapped)
 }
 
 /// Move the anchors `set` of `path` by `d`, their handles with them, then re-map the two handles
@@ -1051,12 +1072,38 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect::<Result<Vec<_>>>()?,
     );
-    s.edit("Reshape", |d, _| {
+    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
         *path_mut(d, id)? = data;
         super::object::resnap(d, id);
+        if let Some(path) = d.node(id).and_then(Node::path_data) {
+            forget_lost_points(sel, id, &path.subpaths);
+        }
         Ok(())
     })?;
     ok()
+}
+
+/// Takes the anchors, segments and key anchor of path `id` that its new subpaths `subs` no longer
+/// have out of the selection, and deselects the path when none of its selected anchors is left or
+/// it has no points.
+pub(crate) fn forget_lost_points(sel: &mut Selection, id: NodeId, subs: &[SubPath]) {
+    if let Some(anchors) = sel.anchors.get_mut(&id) {
+        anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
+    }
+    if let Some(segments) = sel.segments.get_mut(&id) {
+        segments.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.segment_count()));
+        if segments.is_empty() {
+            sel.segments.remove(&id);
+        }
+    }
+    if sel.key_anchor.is_some_and(|(key, (s, i))| key == id && !subs.get(s).is_some_and(|sp| i < sp.anchors.len())) {
+        sel.key_anchor = None;
+    }
+    if (sel.contains(id) || sel.anchors.contains_key(&id) || sel.segments.contains_key(&id))
+        && (sel.anchors.get(&id).is_some_and(BTreeSet::is_empty) || subs.iter().all(|sp| sp.anchors.is_empty()))
+    {
+        sel.remove(id);
+    }
 }
 
 /// The compound path enclosing `id`, or `id` itself if it is not inside a compound path.
@@ -1199,6 +1246,16 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         // The stroke's width profile and pen recordings turn with the path, read before it turns.
         if let Some(n) = d.node_mut(*id) {
             vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
+            if flip.first() == Some(&true)
+                && let Some(extras) = n.extras_if_any()
+            {
+                if let Some(connector) = &mut extras.connector {
+                    std::mem::swap(&mut connector.start, &mut connector.end);
+                }
+                if let Some(delta) = &mut extras.port_segment_delta {
+                    *delta = -*delta;
+                }
+            }
         }
         let path = path_mut(&mut d, *id)?;
         for (sp, f) in path.subpaths.iter_mut().zip(&flip) {
@@ -2161,16 +2218,57 @@ pub(crate) fn delete_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 /// Anchor Points leaves it. Paths with a selected segment are cut there, as without `keep_joined`
 /// (their selected anchors stay in the path), and objects selected whole are deleted, in the same undo step.
 pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool) -> Result<Value> {
+    delete_path_parts(s, p, keep_joined, None)
+}
+
+fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.editSegment";
+    let id = super::checked_id(s, p.get("id").unwrap_or(&Value::Null), C)?;
+    let si = index_opt(p, "subpath", C)?.unwrap_or(0);
+    let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
+    let doc = &s.doc()?.doc;
+    if !doc.is_editable(id) {
+        return Err(bad(C, "the path is locked or hidden"));
+    }
+    let sp = doc
+        .node(id)
+        .filter(|node| matches!(node.kind, NodeKind::Path { .. }))
+        .and_then(|node| node.path_data())
+        .and_then(|path| path.subpaths.get(si))
+        .filter(|sp| seg < sp.segment_count())
+        .ok_or_else(|| bad(C, "no such segment"))?;
+    match str_param(p, "operation") {
+        Some("delete") => delete_path_parts(s, &json!({}), false, Some((id, si, seg))),
+        Some("straighten") => {
+            if sp.segment_is_line(seg) {
+                return ok();
+            }
+            let next = (seg + 1) % sp.anchors.len();
+            s.edit("Straighten Segment", |doc, _| {
+                let sp = &mut path_mut(doc, id)?.subpaths[si];
+                sp.anchors[seg].h_out = sp.anchors[seg].p;
+                sp.anchors[next].h_in = sp.anchors[next].p;
+                Ok(())
+            })?;
+            ok()
+        }
+        _ => Err(bad(C, "operation must be delete or straighten")),
+    }
+}
+
+fn delete_path_parts(s: &mut Session, p: &Value, keep_joined: bool, target: Option<(NodeId, usize, usize)>) -> Result<Value> {
     // `guides: true` (Cut, #3226): the selected ruler guides go in the same undo step.
     let with_guides = switch_or(p, "guides", false, "path.deleteAnchors")?;
     let keep_empty = switch_or(p, "keepEmpty", false, "path.deleteAnchors")?;
     let st = s.doc()?;
-    let sel = st.selection.anchors.clone();
-    let segments = st.selection.segments.clone();
     // Every anchor selected stores the path as an object, with no `anchors` entry. A marquee that
     // also catches part of another path must still delete those whole objects.
-    let whole = st.selection.whole();
-    s.edit("Clear", |d, selection| {
+    let (sel, segments, whole) = if let Some((id, si, seg)) = target {
+        (BTreeMap::from([(id, BTreeSet::new())]), BTreeMap::from([(id, BTreeSet::from([(si, seg)]))]), Vec::new())
+    } else {
+        (st.selection.anchors.clone(), st.selection.segments.clone(), st.selection.whole())
+    };
+    s.edit(if target.is_some() { "Delete Segment" } else { "Clear" }, |d, selection| {
         if with_guides {
             let gone = selection.guides.clone();
             d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
@@ -2225,7 +2323,6 @@ pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: boo
                             let cuts = subpath_refs(refs, si).collect();
                             without_segments(sp, &cuts)
                         })
-                        .filter(|s| s.anchors.len() >= 2)
                         .collect()
                 } else {
                     // Remove every selected anchor against the original indexes, keeping surviving
@@ -2237,7 +2334,6 @@ pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: boo
                             let gone = subpath_refs(set, si).collect();
                             without_anchors(sp, &gone)
                         })
-                        .filter(|s| s.anchors.len() >= 2)
                         .collect()
                 }
             };
@@ -2911,6 +3007,7 @@ mod tests {
         Selection {
             objects: vec![NodeId(90), NodeId(91)],
             anchors: [(NodeId(90), [(0, 3)].into())].into(),
+            pen_endpoint: vectorcraft_doc::selection::PenEndpoint(Some((NodeId(90), (0, 3)))),
             segments: [(NodeId(91), [(0, 1)].into())].into(),
             key: Some(NodeId(90)),
             target: Some(NodeId(91)),
@@ -2920,6 +3017,7 @@ mod tests {
             key_anchor: Some((NodeId(90), (0, 3))),
             symbol_part: Some(vectorcraft_doc::SymbolPart { instance: NodeId(94), path: vec![0, 2] }),
             on_path_member: Some(NodeId(95)),
+            type_paths: [NodeId(96)].into(),
             new_art: Arc::new([NodeId(90), NodeId(97)].into()),
         }
     }
