@@ -1043,22 +1043,25 @@ mod tests {
     }
 
     /// In a translated interface the Unit menu and the drawing's declared unit under the preview show the unit in that
-    /// language, and the field keeps the English name.
+    /// language, and the field keeps the English name. The caption keeps the drawing's unit when another is chosen.
     #[test]
     fn the_unit_menu_shows_the_units_in_the_interface_language() {
         use crate::i18n::LangExt as _;
         let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
-        let millimeters = crate::i18n::tr(pt, "Millimeters");
-        assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+        let [millimeters, centimeters] = ["Millimeters", "Centimeters"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([millimeters, centimeters], ["Millimeters", "Centimeters"], "pt-br translates both units");
         crate::i18n::set_current(pt);
-        let panel = actual_dialog();
+        let mut panel = actual_dialog();
         let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+        set(&panel.app(), "unit", json!("Centimeters"));
+        panel.frame();
+        let picked = (panel.shows_value(centimeters), panel.shows_value("Centimeters"));
         let texts: Vec<String> = panel.texts().into_iter().map(|(t, _)| t).collect();
         crate::i18n::set_current(crate::i18n::Lang::EN);
-        assert_eq!(shown, (true, false), "{:?}", panel.values());
+        assert_eq!([shown, picked], [(true, false); 2], "{:?}", panel.values());
         let declared: Vec<&String> = texts.iter().filter(|t| t.starts_with("DXF ") && t.contains(" · ")).collect();
         assert!(matches!(declared[..], [d] if d.ends_with(&format!("· {millimeters}"))), "{texts:?}");
-        assert_eq!(host::fields(&panel.app(), KIND)["unit"], "Millimeters");
+        assert_eq!(host::fields(&panel.app(), KIND)["unit"], "Centimeters");
     }
 
     #[test]

@@ -368,7 +368,14 @@ fn transparency(setup: DocSetup, presets: Vec<String>, display: Display) -> Vec<
         PropertyRow::field(grid_preview_row(setup, display)),
         check("simulatePaper", tl!("Simulate Colored Paper")),
         section(tl!("Export and Clipboard Transparency Flattener Settings")),
-        choice("flattenerPreset", tl!("Preset:"), presets.into_iter().map(|p| (p.clone(), p))),
+        choice(
+            "flattenerPreset",
+            tl!("Preset:"),
+            presets.into_iter().map(|p| {
+                let shown = if super::flatten::is_builtin(&p) { tl!(&p).to_string() } else { p.clone() };
+                (p, shown)
+            }),
+        ),
         check("discardWhiteOverprint", tl!("Discard White Overprint in Output")),
     ]
 }
@@ -394,7 +401,7 @@ fn grid_colors_row(setup: DocSetup) -> Param {
         }
         let resolved = grid_colors(&json_map(fields), &setup);
         let menu: Vec<Entry<String>> =
-            GRID_COLOR_PRESETS.iter().map(|(n, _)| *n).chain(["Custom"]).map(|n| Entry::new(n.to_string(), n.to_string())).collect();
+            GRID_COLOR_PRESETS.iter().map(|(n, _)| *n).chain(["Custom"]).map(|n| Entry::new(n.to_string(), tl!(n).to_string())).collect();
         let mut picked = None;
         let (mut wells, mut edits) = ([None; 2], [None; 2]);
         let shown = Stack::new().show(ui, |ui, _| {
@@ -696,15 +703,15 @@ mod tests {
         assert!(panel.shows_value("3.5278 mm"), "{:?}", panel.values());
     }
 
-    /// In a translated interface the Units, Grid Size and Color Mode menus show their choices in that language, and a
-    /// unit picked from the menu is stored under its English name.
+    /// In a translated interface the Units, Grid Size, Grid Colors, flattener Preset and Color Mode menus show their
+    /// choices in that language, and a unit or preset picked is stored under its English name.
     #[test]
     fn menus_show_their_choices_in_the_interface_language() {
         use crate::i18n::LangExt as _;
         let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
-        let words = ["Points", "Medium", "RGB Color", "Units"];
-        let [points, medium, rgb, units] = words.map(|w| crate::i18n::tr(pt, w));
-        assert_eq!(words.map(|w| crate::i18n::tr(pt, w) != w), [true; 4], "pt-br translates {words:?}");
+        let words = ["Points", "Medium", "RGB Color", "Units", "Light", "Low Resolution"];
+        let [points, medium, rgb, units, light, low] = words.map(|w| crate::i18n::tr(pt, w));
+        assert_eq!(words.map(|w| crate::i18n::tr(pt, w) != w), [true; 6], "pt-br translates {words:?}");
         crate::i18n::set_current(pt);
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
@@ -722,12 +729,21 @@ mod tests {
         panel.key(Key::ArrowDown, Modifiers::NONE);
         panel.key(Key::Enter, Modifiers::NONE);
         let picked = panel_values(&panel)["units"].clone();
+        set(&panel.app(), panel.ctx(), "flattenerPreset", json!("Low Resolution"));
         tab(&mut panel, "Transparency");
         let size_shown = (panel.shows_value(medium), panel.shows_value("Medium"));
+        let grid_colors_shown = (panel.shows_value(light), panel.shows_value("Light"));
+        let preset_shown = (panel.shows_value(low), panel.shows_value("Low Resolution"));
         tab(&mut panel, "Color");
         let mode_shown = (panel.shows_value(rgb), panel.shows_value("RGB Color"));
         crate::i18n::set_current(crate::i18n::Lang::EN);
-        assert_eq!([units_shown, size_shown, mode_shown], [(true, false); 3], "Units, Grid Size and Color Mode: {:?}", panel.values());
+        assert_eq!(
+            [units_shown, size_shown, grid_colors_shown, preset_shown, mode_shown],
+            [(true, false); 5],
+            "Units, Grid Size, Grid Colors, Preset and Color Mode: {:?}",
+            panel.values()
+        );
+        assert_eq!(panel_values(&panel)["flattenerPreset"], json!("Low Resolution"), "the field keeps the preset's English name");
         assert_eq!(picked, json!("Picas"), "the field keeps the English unit name");
     }
 
