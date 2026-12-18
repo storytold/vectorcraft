@@ -1,6 +1,44 @@
 use super::*;
 use crate::testutil::*;
-use vectorcraft_doc::{Document, NodeKind, Selection};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Selection};
+
+/// With key-object transforms enabled, the Selection tool's actual handle geometry and drag
+/// matrix use the key object's box. The default continues to use the complete selection box.
+#[test]
+fn selection_box_drag_uses_the_key_object_box_only_when_enabled() {
+    let (mut d, key) = doc_with_rect();
+    let second = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        1,
+        Node::path(second, craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art()),
+    )
+    .unwrap();
+    let mut selection = Selection::default();
+    selection.set([key, second]);
+    selection.key = Some(key);
+    let p = paint();
+
+    for (enabled, handle, destination, expected_scale) in
+        [(false, Point::new(400.0, 400.0), Point::new(500.0, 500.0), 4.0 / 3.0), (true, Point::new(200.0, 200.0), Point::new(300.0, 300.0), 2.0)]
+    {
+        let c = ToolContext {
+            transform_key_object_each: enabled,
+            smart_guides: false,
+            snap_to_point: false,
+            snap_to_grid: false,
+            ..cx(&d, &selection, &p)
+        };
+        assert!(crate::select::bbox_handle_at(&c, handle), "enabled={enabled}");
+        let mut tool = SelectionTool::default();
+        assert_eq!(tool.pointer(&c, &ev(PointerKind::Down, handle.x, handle.y)), vec![Action::Begin("Scale".into())]);
+        let preview = tool.pointer(&c, &ev(PointerKind::Drag, destination.x, destination.y));
+        assert!(
+            matches!(preview.as_slice(), [Action::Preview(command, params)] if command == "object.transform" && (params["matrix"][0].as_f64().unwrap() - expected_scale).abs() < 1e-9),
+            "enabled={enabled}: {preview:?}"
+        );
+    }
+}
 
 /// While an opacity mask is edited, a press on a selected Shaper original shape moves it, over the
 /// art the group shows and over a part of the shape the group does not show. A press on an original

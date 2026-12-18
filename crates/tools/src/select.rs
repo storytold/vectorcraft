@@ -562,6 +562,8 @@ struct Measured {
     /// ([`vectorcraft_doc::hit::live_inputs`]).
     live: u64,
     objects: Vec<NodeId>,
+    key: Option<NodeId>,
+    transform_key_object_each: bool,
     measure: vectorcraft_effects::preview::Measure,
     bounds: Option<Option<Rect>>,
     oriented: Option<Option<OrientedBox>>,
@@ -654,6 +656,8 @@ impl Measured {
             && self.live == vectorcraft_doc::hit::live_inputs()
             && self.measure == cx.bounds_measure()
             && self.objects == cx.selection.objects
+            && self.key == cx.selection.key
+            && self.transform_key_object_each == cx.transform_key_object_each
     }
 }
 
@@ -677,6 +681,8 @@ impl PreviewMemo {
             revision: cx.revision,
             live: vectorcraft_doc::hit::live_inputs(),
             objects: cx.selection.objects.clone(),
+            key: cx.selection.key,
+            transform_key_object_each: cx.transform_key_object_each,
             measure: cx.bounds_measure(),
             bounds: None,
             oriented: None,
@@ -731,13 +737,29 @@ fn remembered<T: Clone>(cx: &ToolContext, slot: impl Fn(&mut Measured) -> &mut O
 /// ([`vectorcraft_effects::preview`]), else geometric bounds, with point type measured by its
 /// glyphs with Measure Type by Glyph Bounds ([`ToolContext::bounds_measure`]).
 pub fn selection_bounds(cx: &ToolContext) -> Option<Rect> {
-    remembered(cx, |m| &mut m.bounds, || vectorcraft_effects::preview::bounds_of_with(cx.doc, &cx.selection.objects, cx.bounds_measure()))
+    remembered(cx, |m| &mut m.bounds, || vectorcraft_effects::preview::bounds_of_with(cx.doc, key_object_box_ids(cx), cx.bounds_measure()))
 }
 
 /// [`selection_bounds`] square to the selection's own angle: the bounding box the Selection tool
 /// shows and drags (rotated after a rotation).
 pub fn selection_box(cx: &ToolContext) -> Option<OrientedBox> {
-    remembered(cx, |m| &mut m.oriented, || vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &cx.selection.objects, cx.bounds_measure()))
+    remembered(cx, |m| &mut m.oriented, || vectorcraft_effects::preview::oriented_bounds_with(cx.doc, key_object_box_ids(cx), cx.bounds_measure()))
+}
+
+/// The Selection and transform-tool box follows the key object only when the opt-in behavior can
+/// transform the other selected objects around their own centers. Direct Selection anchors and
+/// selections without a selected key retain the ordinary selection-wide box.
+fn key_object_box_ids(cx: &ToolContext) -> Vec<NodeId> {
+    if cx.transform_key_object_each
+        && cx.selection.anchors.is_empty()
+        && cx.selection.guides.is_empty()
+        && cx.selection.objects.len() > 1
+        && let Some(key) = cx.selection.key.filter(|key| cx.selection.objects.contains(key))
+    {
+        vec![key]
+    } else {
+        cx.selection.objects.clone()
+    }
 }
 
 /// The bounds a hit test can find the objects in that a click selects for the selected art

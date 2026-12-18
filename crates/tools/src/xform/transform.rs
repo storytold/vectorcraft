@@ -730,7 +730,7 @@ impl Tool for TransformTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
-    use vectorcraft_doc::Selection;
+    use vectorcraft_doc::{Appearance, Node, Selection};
 
     fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
         PointerEvent::new(kind, x, y)
@@ -808,6 +808,36 @@ mod tests {
         assert!((m * Point::new(250.0, 150.0)).distance(Point::new(150.0, 250.0)) < 1e-9);
         let up = t.pointer(&cx, &ev(PointerKind::Up, 150.0, 250.0));
         assert_eq!(up.last(), Some(&Action::Commit));
+    }
+
+    #[test]
+    fn transform_tool_drags_use_key_object_box_and_origin_when_enabled() {
+        let (mut d, key) = doc_with_rect();
+        let second = d.alloc_id();
+        d.insert(
+            Some(d.layers[0].id),
+            1,
+            Node::path(second, craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art()),
+        )
+        .unwrap();
+        let mut s = Selection::default();
+        s.set([key, second]);
+        s.key = Some(key);
+        let p = paint();
+        let c = ToolContext { transform_key_object_each: true, smart_guides: false, snap_to_point: false, snap_to_grid: false, ..cx(&d, &s, &p) };
+        let key_center = Point::new(150.0, 150.0);
+
+        for kind in [TransformKind::Rotate, TransformKind::Scale, TransformKind::Shear, TransformKind::Reflect] {
+            let mut tool = TransformTool::new(kind);
+            assert_eq!(tool.reference_point(&c), Some(key_center), "{kind:?}");
+            assert!(tool.pointer(&c, &ev(PointerKind::Down, 180.0, 150.0)).is_empty(), "{kind:?}");
+            let drag = tool.pointer(&c, &ev(PointerKind::Drag, 160.0, 180.0));
+            assert!(
+                matches!(drag.as_slice(), [Action::Begin(_), Action::Preview(command, _)] if command == "object.transform"),
+                "{kind:?}: {drag:?}"
+            );
+            assert!((matrix(&drag[1]) * key_center).distance(key_center) < 1e-8, "{kind:?}: {:?}", matrix(&drag[1]));
+        }
     }
 
     /// With only a ruler guide selected, the Rotate tool drags about the middle of the guide's

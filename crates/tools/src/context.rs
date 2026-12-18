@@ -301,6 +301,9 @@ pub struct ToolContext<'a> {
     pub raster_sample: u32,
     /// General → Use Preview Bounds: the bounding box measures visual bounds (strokes included).
     pub preview_bounds: bool,
+    /// General → Objects and Transform: when transforming multiple selected objects, use the key
+    /// object's bounds and center as the Selection and transform-tool box.
+    pub transform_key_object_each: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
     pub scale_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
