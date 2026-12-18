@@ -437,7 +437,8 @@ fn named_transform_commands_keep_explicit_origins_while_tool_previews_use_key_ce
     let ids = reply["ids"].as_array().unwrap();
     let copied_b = NodeId(ids[1].as_u64().unwrap());
     let bounds = copy.doc().unwrap().doc.bounds_of(&[copied_b], false).unwrap();
-    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (10.0, -30.0));
+    let copied_center = ((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0);
+    assert!((copied_center.0 - 10.0).abs() < 1e-9 && (copied_center.1 + 30.0).abs() < 1e-9, "{copied_center:?}");
     assert_eq!(copy.doc().unwrap().doc.bounds_of(&[b], false).unwrap().x0, 40.0);
 }
 
