@@ -291,6 +291,116 @@ fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     NodeId(r["id"].as_u64().unwrap())
 }
 
+/// Key-object transform mode is opt-in. When enabled, the key keeps its normal transform and
+/// every other selected root receives the same linear transform about its own geometric center.
+#[test]
+fn key_object_transform_each_is_opt_in_and_keeps_each_objects_center() {
+    let make = || {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let b = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("select.key", &json!({"id": a.0})).unwrap();
+        (s, a, b)
+    };
+    let bounds = |s: &Session, id| s.doc().unwrap().doc.bounds_of(&[id], false).unwrap();
+
+    let (mut off, a, b) = make();
+    assert!(!off.prefs.transform_key_object_each);
+    off.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
+    let off_b = bounds(&off, b);
+    assert_eq!(((off_b.x0 + off_b.x1) / 2.0, (off_b.y0 + off_b.y1) / 2.0), (10.0, 50.0));
+    assert_eq!(bounds(&off, a).width(), 20.0);
+
+    let (mut on, a, b) = make();
+    on.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": true})).unwrap();
+    on.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
+    let on_b = bounds(&on, b);
+    assert_eq!(((on_b.x0 + on_b.x1) / 2.0, (on_b.y0 + on_b.y1) / 2.0), (50.0, 10.0));
+    assert_eq!(on_b.width(), 20.0);
+    assert_eq!(on_b.height(), 20.0);
+    let on_a = bounds(&on, a);
+    assert_eq!(((on_a.x0 + on_a.x1) / 2.0, (on_a.y0 + on_a.y1) / 2.0), (10.0, 10.0));
+    assert_eq!(on.doc().unwrap().selection.objects, vec![a, b]);
+    assert_eq!(on.doc().unwrap().selection.key, Some(a));
+
+    // Undo restores both objects and keeps the same key selection. A nonuniform scale changes
+    // each object's size by the same factors while leaving the non-key object's center in place.
+    on.execute("edit.undo", &json!({})).unwrap();
+    let restored = bounds(&on, b);
+    assert_eq!((restored.x0, restored.y0, restored.x1, restored.y1), (40.0, 0.0, 60.0, 20.0));
+    on.execute("object.transform", &json!({"matrix": [2, 0, 0, 0.5, -10, 5]})).unwrap();
+    let scaled = bounds(&on, b);
+    assert_eq!((scaled.x1 - scaled.x0, scaled.y1 - scaled.y0), (40.0, 10.0));
+    assert_eq!(((scaled.x0 + scaled.x1) / 2.0, (scaled.y0 + scaled.y1) / 2.0), (50.0, 10.0));
+    on.execute("edit.undo", &json!({})).unwrap();
+    let restored = bounds(&on, b);
+    assert_eq!((restored.x0, restored.y0, restored.x1, restored.y1), (40.0, 0.0, 60.0, 20.0));
+    for matrix in [[1.0, 0.0, 0.5, 1.0, -5.0, 0.0], [-1.0, 0.0, 0.0, 1.0, 100.0, 0.0]] {
+        on.execute("object.transform", &json!({"matrix": matrix})).unwrap();
+        let bounds = bounds(&on, b);
+        assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
+    }
+}
+
+#[test]
+fn named_key_object_transform_tools_use_each_centers_but_anchor_selection_and_copies_do_not() {
+    let make = || {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let b = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("select.key", &json!({"id": a.0})).unwrap();
+        s.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": true})).unwrap();
+        (s, a, b)
+    };
+    for (cmd, params) in [
+        ("object.rotate", json!({"angle": 90, "origin": [10, 10]})),
+        ("object.scale", json!({"sx": 200, "sy": 50, "origin": [10, 10]})),
+        ("object.reflect", json!({"axis": "vertical", "origin": [10, 10]})),
+        ("object.shear", json!({"angle": 45, "axis": "horizontal", "origin": [10, 10]})),
+    ] {
+        let (mut s, _, b) = make();
+        s.execute(cmd, &params).unwrap();
+        let bounds = s.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+        assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0), "{cmd}");
+    }
+
+    // Selection-tool bounding-box drags send a matrix through the preview path.
+    let (mut preview, _, b) = make();
+    preview.begin_interaction("Bounding Box").unwrap();
+    preview.preview("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
+    let bounds = preview.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
+    preview.commit_interaction().unwrap();
+
+    // A direct-selected anchor keeps the established shared-matrix behavior.
+    let (mut anchors, a, b) = make();
+    anchors.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]]})).unwrap();
+    anchors.execute("object.rotate", &json!({"angle": 90, "origin": [10, 10]})).unwrap();
+    let bounds = anchors.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (10.0, 50.0));
+
+    // Pure moves retain their common delta, and explicit-ID transforms keep their command scope.
+    let (mut moved, _, b) = make();
+    moved.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 7]})).unwrap();
+    let bounds = moved.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (55.0, 17.0));
+    let (mut explicit, a, b) = make();
+    explicit.execute("object.transform", &json!({"ids": [a.0, b.0], "matrix": [0, 1, -1, 0, 20, 0]})).unwrap();
+    let bounds = explicit.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (10.0, 50.0));
+
+    // Alt-copy style commands do not opt into per-root pivot behavior.
+    let (mut copy, _, b) = make();
+    let reply = copy.execute("object.rotate", &json!({"angle": 90, "origin": [10, 10], "copy": true})).unwrap();
+    let ids = reply["ids"].as_array().unwrap();
+    let copied_b = NodeId(ids[1].as_u64().unwrap());
+    let bounds = copy.doc().unwrap().doc.bounds_of(&[copied_b], false).unwrap();
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (10.0, 50.0));
+    assert_eq!(copy.doc().unwrap().doc.bounds_of(&[b], false).unwrap().x0, 40.0);
+}
+
 /// The active document's selected ruler guides, by their `guide.list` indexes.
 pub(crate) fn selected_guides(s: &Session) -> Vec<usize> {
     let st = s.doc().unwrap();

@@ -93,6 +93,9 @@ pub struct Prefs {
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
     pub use_preview_bounds: bool,
+    /// General › Transform key-object bounding-box and transform-tool drags around each selected
+    /// object's own center when a key object is set.
+    pub transform_key_object_each: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
@@ -715,6 +718,7 @@ impl Default for Prefs {
             select_same_tint_percent: false,
             show_home_screen: true,
             use_preview_bounds: false,
+            transform_key_object_each: false,
             align_optical_centers: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
