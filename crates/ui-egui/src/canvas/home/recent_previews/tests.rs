@@ -67,7 +67,7 @@ fn recent_preview_workers_keep_the_captured_read_scope() {
     let key = ThumbKey::Recent(path.clone());
     let ctx = egui::Context::default();
     let jobs = Arc::new(ManualJobs::new());
-    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let source = RecentPreviews::with_jobs(&ctx, jobs.clone());
     let now = Instant::now();
     let probes = Arc::new(AtomicUsize::new(0));
     vectorcraft_engine::file_access::confine(Some(&roots), || {
