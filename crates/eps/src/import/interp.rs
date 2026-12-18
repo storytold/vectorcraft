@@ -606,6 +606,7 @@ impl<'a> Interp<'a> {
     /// and the time to build it.
     fn charge_scanned(&mut self, o: &Obj, depth: usize) -> Res {
         match o {
+            Obj::Name(name) | Obj::Exec(name) => self.alloc(name.len().saturating_add(2 * std::mem::size_of::<usize>())),
             Obj::Str(s) => {
                 self.alloc(s.len())?;
                 self.spend_bytes(s.len())
@@ -1551,13 +1552,13 @@ impl<'a> Interp<'a> {
         if d.len() >= MAX_ALLOC {
             return Err(PsError::Limit("a dictionary grew too large"));
         }
-        // Lexer-owned names are already budgeted with their source. String keys may create a new
-        // Rc<str>; charge those bytes only when this key is the sole Rc owner, avoiding repeated
-        // charges for aliases copied from names, dictionaries, or other live objects.
+        // Scanned names are charged when created. A sole-owned name here is a newly materialized
+        // key (for example, a string converted to text); aliases from scanned names are already
+        // charged and must not be counted again.
         if let Key::Name(name) = k
             && Rc::strong_count(name) == 1
         {
-            self.alloc(name.len())?;
+            self.alloc(name.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
         }
         if d.len() < d.capacity() {
             return Ok(());
@@ -1807,7 +1808,21 @@ mod dictionary_accounting_tests {
         let key = Key::Name(Rc::from("temporary-string-key"));
         let before = interp.allocated;
         interp.reserve_dict_entry(&mut literal, &key).unwrap();
-        assert!(interp.allocated >= before + "temporary-string-key".len());
+        assert!(interp.allocated >= before + "temporary-string-key".len() + 2 * std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn scanned_name_is_charged_once_when_used_as_dictionary_key() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let name = interp.scanned(Obj::Name(Rc::from("scanned-name")), false).unwrap();
+        let after_scan = interp.allocated;
+        let key = name.key().unwrap();
+        let mut literal = Dict::new();
+        interp.reserve_dict_entry(&mut literal, &key).unwrap();
+
+        assert_eq!(interp.allocated - after_scan, literal.capacity() * dict_bucket_bytes());
     }
 }
 
