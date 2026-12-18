@@ -143,7 +143,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Fonts", &["fontNamesInEnglish", "fontPreview", "fontPreviewSize", "fontSamplesOnWhite", "recentFontsCount", "fontsFolder"]),
             section("Glyphs", &["missingGlyphProtection", "showCharacterAlternates"]),
             section("Text Highlights", &["highlightAlternateGlyphs", "highlightSubstitutedFonts"]),
-            section("Language Options", &["showEastAsianOptions", "showIndicOptions"]),
+            section("Language Options", &["showEastAsianOptions", "warichuPreview", "showIndicOptions"]),
             section("Align to Glyph Bounds", &["alignGlyphBoundsPoint", "alignGlyphBoundsArea", "typeGlyphBounds"]),
         ],
     },

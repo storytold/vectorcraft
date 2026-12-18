@@ -211,6 +211,10 @@ pub struct Prefs {
     pub baseline_shift_increment: f64,
     pub show_east_asian_options: bool,
     pub show_indic_options: bool,
+    /// Type › Preview Warichu Settings as Values Change (VectorCraft's own, off by default): Warichu
+    /// Settings opens with its Preview box on. The dialog's Preview box writes it back when the
+    /// dialog closes.
+    pub warichu_preview: bool,
     pub type_selection_by_path_only: bool,
     pub font_names_in_english: bool,
     pub auto_size_area_type: bool,
@@ -768,6 +772,7 @@ impl Default for Prefs {
             baseline_shift_increment: 2.0,
             show_east_asian_options: false,
             show_indic_options: false,
+            warichu_preview: false,
             type_selection_by_path_only: false,
             font_names_in_english: true,
             auto_size_area_type: false,
