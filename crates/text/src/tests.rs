@@ -1122,6 +1122,44 @@ fn all_caps_keeps_a_fallback_face_that_has_the_capital() {
     assert_eq!(ids, vec![second.id(), second.id()], "{:?}", names(&ids));
 }
 
+/// Synthesized Small Caps draws a titlecase letter (U+01C5) unchanged, so a run's fallback
+/// characters move to a face that has the letter but not its capital; a lowercase letter, drawn
+/// as a smaller capital, still needs a face that has the capital. The run's font has neither
+/// letter: U+01C5 falls back to another loaded face, Deseret long i to the first test
+/// font (which has its capital), and U+F0002 only to the second, which has both letters but no capitals.
+#[test]
+fn small_caps_asks_for_capitals_only_of_the_letters_it_raises() {
+    use crate::test_fonts::repeat_font;
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(repeat_font("Smallcapstest Run", &[('a', 'a')]).unwrap());
+    db.add_font(repeat_font("Smallcapstest First", &[('\u{10428}', 'a'), ('\u{10400}', 'A')]).unwrap());
+    db.add_font(repeat_font("Smallcapstest Second", &[('\u{01C5}', 'D'), ('\u{10428}', 'a'), ('\u{F0002}', 'B')]).unwrap());
+    let run = db.face("Smallcapstest Run", "Regular").unwrap();
+    let first = db.face("Smallcapstest First", "Regular").unwrap();
+    let second = db.face("Smallcapstest Second", "Regular").unwrap();
+    let fallback = |c| db.fallback_for(c, run.id());
+    if fallback('\u{01C5}').is_none_or(|f| f.id() == second.id())
+        || fallback('\u{10428}').map(|f| f.id()) != Some(first.id())
+        || fallback('\u{F0002}').map(|f| f.id()) != Some(second.id())
+    {
+        eprintln!("skipped: no other loaded face has U+01C5, or another has Deseret or U+F0002");
+        return;
+    }
+    let faces = |text: &str, all_caps: bool| -> Vec<u32> {
+        let st = CharStyle { font_family: "Smallcapstest Run".into(), small_caps: Some(0.7), all_caps, ..style(20.0) };
+        layout(&db, &point(text, st)).glyphs.iter().map(|g| g.font_id).collect()
+    };
+    let names = |ids: &[u32]| ids.iter().map(|id| db.face_by_id(*id).map(|f| f.family.clone())).collect::<Vec<_>>();
+    let ids = faces("\u{01C5}\u{F0002}", false);
+    assert_eq!(ids, vec![second.id(), second.id()], "{:?}", names(&ids));
+    let ids = faces("\u{10428}\u{F0002}", false);
+    assert_eq!(ids, vec![first.id(), second.id()], "{:?}", names(&ids));
+    // All Caps draws U+01C5 as its capital, which the second font lacks.
+    let ids = faces("\u{01C5}\u{F0002}", true);
+    assert_eq!(ids.len(), 2, "{:?}", names(&ids));
+    assert_ne!(ids.first(), Some(&second.id()), "{:?}", names(&ids));
+}
+
 #[test]
 fn multiple_runs_and_styles() {
     let mut t = point("", style(10.0));
