@@ -725,7 +725,7 @@ fn library_picker_refuses_replaced_entry_but_accepts_unrelated_edits() {
         let id = app.color_dialogs.pickers.last().unwrap().id;
         if replace {
             app.run("library.removeItem", json!({"kind": "fillColor", "item": "Blue"})).unwrap();
-            app.run("library.add", json!({"kind": "fillColor", "name": "Blue", "color": "#abcdef"})).unwrap();
+            app.run("library.add", json!({"kind": "fillColor", "name": "Blue", "color": "#0044aa"})).unwrap();
         } else {
             app.run("library.editColor", json!({"item": "Other", "color": "#ffffff"})).unwrap();
         }
@@ -734,7 +734,7 @@ fn library_picker_refuses_replaced_entry_but_accepts_unrelated_edits() {
         assert!(dialogs.with(|h| h.confirm_by_id(&ctx, id)));
         crate::dialogs::color_picker::pump(&mut app, &ctx);
         let color = app.session.libraries.get("Brand").unwrap().colors.iter().find(|c| c.name == "Blue").unwrap().color;
-        assert_eq!(color.to_hex(), "#abcdef");
+        assert_eq!(color.to_hex(), if replace { "#0044aa" } else { "#abcdef" });
     }
 }
 
