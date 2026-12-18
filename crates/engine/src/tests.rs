@@ -2712,9 +2712,11 @@ fn inspect_lists_everything() {
 fn inspect_point_ruby_keeps_the_existing_point_text_shape() {
     let mut s = session();
     let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "漢字", "size": 24})).unwrap()["id"].as_u64().unwrap();
-    let node = s.doc_mut().unwrap().doc.node_mut(NodeId(id)).unwrap();
-    let NodeKind::Text(text) = &mut node.kind else { panic!("text.create returns point text") };
-    text.ruby = vec![vectorcraft_doc::RubySpan::new(0, "漢字".len(), "かんじ")];
+    let ruby = vec![vectorcraft_doc::RubySpan::new(0, "漢字".len(), "かんじ")];
+    s.execute("text.editRange", &json!({"id": id, "start": 0, "end": "漢字".len(), "insert": "漢字", "ruby": ruby})).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text.create returns point text") };
+    assert_eq!(text.plain_text(), "漢字");
+    assert_eq!(text.ruby, ruby, "the fixture's benign annotation is stored");
 
     let v = s.execute("document.inspect", &json!({"ids": [id]})).unwrap();
     let summary = &v["nodes"][0];
