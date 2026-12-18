@@ -10396,7 +10396,7 @@ least the copy's diagonal at its largest tone scale as the minimum separation; w
 `rotateByTone` and a nonzero `toneRotation`, that diagonal is multiplied by the grid's stretch ratio. A candidate counts toward `count` only after it
 passes the boundary test, and the layout tries at most 24 candidates per requested copy (400,000
 in all). When the layout's work limit runs out after the first `count` candidates, counting the
-ones the minimum separation rejects, the copies already placed are kept; a copy without a finite
+ones the boundary test or the minimum separation rejects, the copies already placed are kept; a copy without a finite
 transform still refuses the layout. Shapes with limited space may keep fewer copies than requested. `randomize: true`
 advances the seed as one undoable change. Saving with the same seed retains the layout.
 
