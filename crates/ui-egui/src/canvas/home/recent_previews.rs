@@ -11,6 +11,7 @@ use craft::host::{Jobs, Wake, default_jobs};
 use craft::platform::watch::FileStamp;
 use craft::ui::primitives::textures::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::shell::{RecentFile, ThumbKey};
+use vectorcraft_engine::file_access::ScopeHandle;
 
 /// The same on-disk limit as the file manager's thumbnail command.
 const MAX_FILE: u64 = 256 << 20;
@@ -120,7 +121,13 @@ impl RecentPreviews {
             if now >= next {
                 entry.next_check = None;
                 let path = path.clone();
-                self.probes.submit(path.clone(), Priority::VISIBLE, move |_| probe(&path));
+                let scope = ScopeHandle::capture();
+                self.probes.submit(path.clone(), Priority::VISIBLE, move |_| {
+                    scope.run(|| {
+                        vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).ok()?;
+                        probe(&path)
+                    })
+                });
                 if self.probe_retry_at.get().is_none() {
                     self.retry_waiting_probes(now);
                 }
@@ -146,16 +153,23 @@ impl ThumbSource<ThumbKey> for RecentPreviews {
         let Some(stamp) = self.entries.borrow().get(path).and_then(|entry| entry.stamp) else { return ThumbRender::Blank };
         let path = path.clone();
         let side = f64::from(request.side);
+        let scope = ScopeHandle::capture();
         ThumbRender::Later(Box::new(move |cancel| {
-            if cancel.is_cancelled() || FileStamp::at(&path) != Some(stamp) {
+            if cancel.is_cancelled() {
                 return Ok(LoadedPicture::Blank);
             }
-            let picture = vectorcraft_quicklook::read_file(&path, MAX_FILE).and_then(|bytes| vectorcraft_quicklook::thumbnail(&bytes, side, side));
-            let Ok(picture) = picture else { return Ok(LoadedPicture::Blank) };
-            if cancel.is_cancelled() || FileStamp::at(&path) != Some(stamp) || !picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
-                return Ok(LoadedPicture::Blank);
-            }
-            Ok(LoadedPicture::Image(egui::ColorImage::from_rgba_unmultiplied([picture.width as usize, picture.height as usize], &picture.rgba)))
+            scope.run(|| {
+                let allowed = || vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).is_ok();
+                if !allowed() || FileStamp::at(&path) != Some(stamp) {
+                    return Ok(LoadedPicture::Blank);
+                }
+                let picture = vectorcraft_quicklook::read_file(&path, MAX_FILE).and_then(|bytes| vectorcraft_quicklook::thumbnail(&bytes, side, side));
+                let Ok(picture) = picture else { return Ok(LoadedPicture::Blank) };
+                if cancel.is_cancelled() || !allowed() || FileStamp::at(&path) != Some(stamp) || !picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
+                    return Ok(LoadedPicture::Blank);
+                }
+                Ok(LoadedPicture::Image(egui::ColorImage::from_rgba_unmultiplied([picture.width as usize, picture.height as usize], &picture.rgba)))
+            })
         }))
     }
 }

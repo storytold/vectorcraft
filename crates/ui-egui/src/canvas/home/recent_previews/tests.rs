@@ -57,6 +57,39 @@ fn a_recent_native_file_uses_its_embedded_preview_and_keeps_the_icon_without_one
 }
 
 #[test]
+fn recent_preview_workers_keep_the_captured_read_scope() {
+    let dir = TempDir::new("home-recent-preview-scope");
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let path = dir.join("outside.vectorcraft");
+    write_document(&path, Some(([230, 30, 20, 255], 2)));
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[allowed.as_path()], &[]).unwrap().unwrap();
+    let key = ThumbKey::Recent(path.clone());
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let now = Instant::now();
+    let probes = Arc::new(AtomicUsize::new(0));
+    vectorcraft_engine::file_access::confine(Some(&roots), || {
+        source.revision_with(&key, now, {
+            let probes = probes.clone();
+            move |path| {
+                probes.fetch_add(1, Ordering::Relaxed);
+                FileStamp::at(path)
+            }
+        });
+    });
+    jobs.run_all();
+    assert_eq!(probes.load(Ordering::Relaxed), 0, "a denied stamp read never reaches the probe");
+
+    source.entries.borrow_mut().insert(path.clone(), Entry { stamp: FileStamp::at(&path), next_check: None });
+    let request = ThumbRequest::for_cell(32.0, 1.0);
+    let render = vectorcraft_engine::file_access::confine(Some(&roots), || source.render(&key, &request));
+    let ThumbRender::Later(job) = render else { panic!("the preview is deferred") };
+    assert!(matches!(job(&Cancel::new()).unwrap(), LoadedPicture::Blank), "a denied preview read keeps the file icon");
+}
+
+#[test]
 fn replacing_a_recent_file_retires_its_thumbnail_and_ignores_an_older_job() {
     let dir = TempDir::new("home-recent-replace");
     let path = dir.join("art.vectorcraft");
