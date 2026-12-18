@@ -1,6 +1,7 @@
 //! Guides and arc-length positions for path-based Repeaters.
 
 use crate::repeater::MAX_REPEATER_CELLS;
+use crate::repeater_radial::GuideWork;
 use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv, Shape, flatten, segments};
 use craft_geom::{BezPath, PathEl, PathSeg, Point, Vec2};
 use std::borrow::Cow;
@@ -41,6 +42,25 @@ struct ArcSegment {
 /// subpath and copy order, limited to `limit` and the Repeater's global copy budget.
 pub fn path_placements(path: &BezPath, spacing: PathSpacing, shift: f64, limit: usize) -> Vec<PathPlacement> {
     checked_path_placements(path, spacing, shift, limit.min(MAX_REPEATER_CELLS)).unwrap_or_default()
+}
+
+/// Offer guide placements to a shared boundary/copy visitor. A false result means the copy
+/// budget is full. `visit` charges each sampled candidate, rejected ones included, so sampling
+/// stops at the work allowance; an exhausted allowance returns no layout rather than a partial one.
+pub(crate) fn visit_path_guide<W: GuideWork>(
+    guide: &BezPath,
+    spacing: PathSpacing,
+    shift: f64,
+    work: &mut W,
+    mut visit: impl FnMut(PathPlacement, &mut W) -> Option<bool>,
+) -> Option<bool> {
+    work.charge(guide.elements().len())?;
+    let mut more = true;
+    visit_path_placements(guide, spacing, shift, |at| {
+        more = visit(at, work)?;
+        Some(more)
+    })?;
+    Some(more)
 }
 
 /// A guide over the path complexity limit must be distinguished from a valid empty guide.
