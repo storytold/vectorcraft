@@ -590,6 +590,77 @@ fn gradient_frame_replay_infers_item_kind_from_the_selected_frame_rows() {
 }
 
 #[test]
+fn gradient_frame_replay_uses_frame_owned_rows_and_actual_text_ranges() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+    let frame = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame source", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let target = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Frame target", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    for id in [frame, target] {
+        s.execute("select.typePath", &json!({"ids": [id]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    }
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    let action = s.journal_for_action(start);
+    assert_eq!(action[0].1["typePath"], json!(true));
+    assert!(action[0].1.get("item").is_none(), "the action relies on the frame's active proxy kind");
+
+    s.edit("Make the outer row differ from the frame row", |doc, _| {
+        for id in [frame, target] {
+            let node = doc.node_mut(NodeId(id)).unwrap();
+            node.appearance.items = vec![
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(10, 20, 30)))),
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 50, 60)))),
+            ];
+            let NodeKind::Text(text) = &mut node.kind else { panic!("text frame") };
+            let mut path = text.type_path_paint.take().unwrap();
+            path.items = vec![
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(70, 80, 90)))),
+                AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(100, 110, 120)), 1.0)),
+            ];
+            text.type_path_paint = Some(path);
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // The outer text object's active fill row 1 must not become frame row 1 (a stroke).
+    s.execute("select.set", &json!({"ids": [target]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    assert!(s.fill_active);
+    s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
+    assert_eq!(s.appearance_item(), None, "the outer active row is not owned by the selected type path");
+    let outer_before = s.doc().unwrap().doc.node(NodeId(target)).unwrap().appearance.clone();
+    let stroke_before = match &s.doc().unwrap().doc.node(NodeId(target)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref().unwrap().stroke_at(Some(1)).unwrap().paint.clone(),
+        _ => panic!("text frame"),
+    };
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    let node = s.doc().unwrap().doc.node(NodeId(target)).unwrap();
+    let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert!(matches!(path.fill_at(Some(0)).unwrap().paint, Paint::Gradient(_)), "the proxy-kind top frame fill is edited");
+    assert_eq!(path.stroke_at(Some(1)).unwrap().paint, stroke_before, "the outer row index does not retarget frame stroke");
+    assert_eq!(node.appearance, outer_before, "the replay leaves the ordinary appearance stack unchanged");
+
+    s.select_tool("type", Default::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [target]})).unwrap();
+    assert!(!s.doc().unwrap().selection.is_type_paths(), "the frame is selected as an object");
+    assert!(s.tool_has_text_selection(), "the Type tool can carry a range");
+    assert!(crate::cmd::textedit::selection_scope(&s).is_none(), "an active Type tool with a selected object has no text range");
+    s.execute(&action[0].0, &action[0].1).unwrap();
+}
+
+#[test]
 fn a_save_in_a_batch_records_its_date_and_replays_it() {
     let dir = vectorcraft_testkit::TempDir::new("journal-batch");
     let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();

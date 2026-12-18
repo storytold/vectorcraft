@@ -1347,16 +1347,37 @@ fn gradient_edits_stroke_with_replay_targets(s: &Session, p: &Value, item: ItemT
     edits_stroke(s, p, item, !s.fill_active, cmd)
 }
 
-/// Resolve the row kind and any validated frame replay target before editing. Ordinary type-path
-/// resolution stays after the edit's parameter checks, where it can note the journal marker.
-fn gradient_edit_stroke_and_replay_targets(s: &mut Session, p: &Value, item: ItemTarget, cmd: &str) -> Result<(bool, Option<Vec<NodeId>>)> {
-    if p.get("typePath") == Some(&Value::Bool(true)) {
-        let paths = gradient_type_path_targets(s, p, true)?;
-        let stroke = gradient_edits_stroke_with_replay_targets(s, p, item, cmd, &paths)?;
-        return Ok((stroke, Some(paths)));
-    }
-    let stroke = gradient_edits_stroke(s, p, item, cmd)?;
-    Ok((stroke, None))
+/// Prepare tool parameters, target row kind and the validated replay target together. Ordinary
+/// type-path resolution stays after parameter checks, where it may add the journal marker.
+fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<(Option<Value>, ItemTarget, bool, Option<Vec<NodeId>>)> {
+    let replay = p.get("typePath") == Some(&Value::Bool(true));
+    let for_tool = if replay { None } else { super::paint::tool_gradient_params(s, p, cmd)? };
+    let p = for_tool.as_ref().unwrap_or(p);
+    let item = gradient_item_target(s, p, cmd)?;
+    let replay_targets = replay.then(|| gradient_type_path_targets(s, p, true)).transpose()?;
+    let item = if let Some(targets) = replay_targets.as_ref() {
+        match item {
+            ItemTarget::Item { index, explicit: false, .. }
+                if s.appearance_item() != Some(index)
+                    || targets
+                        .first()
+                        .and_then(|id| s.active()?.doc.node(*id))
+                        .and_then(super::typepath::shape_of)
+                        .is_none_or(|path| path.appearance.items.get(index).is_none()) =>
+            {
+                ItemTarget::Top
+            }
+            _ => item,
+        }
+    } else {
+        item
+    };
+    let stroke = if let Some(targets) = replay_targets.as_ref() {
+        gradient_edits_stroke_with_replay_targets(s, p, item, cmd, targets)?
+    } else {
+        gradient_edits_stroke(s, p, item, cmd)?
+    };
+    Ok((for_tool, item, stroke, replay_targets))
 }
 
 /// Edit the targeted gradient, restoring an unpainted type path stroke's weight before fitting
@@ -1366,16 +1387,15 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(kind) = str_param(p, "kind").and_then(GradientKind::parse) {
         check_contour_enabled(s, kind, C)?;
     }
-    // While the active tool paints with the chosen fill or stroke, the gradient it paints with changes; the
-    // selection keeps its own.
-    let for_tool = if p.get("typePath") == Some(&Value::Bool(true)) { None } else { super::paint::tool_gradient_params(s, p, C)? };
+    let (for_tool, item, stroke, replay_targets) = gradient_edit_setup(s, p, C)?;
     let p = for_tool.as_ref().unwrap_or(p);
-    let item = gradient_item_target(s, p, C)?;
-    let (stroke, replay_targets) = gradient_edit_stroke_and_replay_targets(s, p, item, C)?;
     check_switches(p, &["reverse", "dither", "skipFreeform"], C)?;
     check_numbers(p, &["angle"], C)?;
-    let item = item.of_kind(s, !stroke);
-    let type_paths = replay_targets.map_or_else(|| gradient_type_path_targets(s, p, for_tool.is_none()), Ok)?;
+    let item = if replay_targets.is_some() { item } else { item.of_kind(s, !stroke) };
+    let type_paths = match replay_targets {
+        Some(targets) => targets,
+        None => gradient_type_path_targets(s, p, for_tool.is_none())?,
+    };
     let (ids, skipped) = if type_paths.is_empty() { item.targets_and_skipped(s, p, !stroke)? } else { (type_paths.clone(), false) };
     // Objects were given or selected, even when all of them are graph design art left out below, or Live Paint group parts
     // of the other kind left out above: the stroke mode is then not one for new art.
@@ -1621,7 +1641,7 @@ fn gradient_type_path_targets(s: &mut Session, p: &Value, include_selection: boo
         if super::switch_or(p, "defaultsOnly", false, CMD)? {
             return Err(bad(CMD, "`defaultsOnly` cannot be combined with a selected text frame replay"));
         }
-        if s.tool_has_text_selection() {
+        if super::textedit::selection_scope(s).is_some() {
             return Err(bad(CMD, "a recorded frame gradient needs a selected frame, not a character selection"));
         }
         if paths.is_empty() {
