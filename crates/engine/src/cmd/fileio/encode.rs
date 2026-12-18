@@ -1093,6 +1093,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
         return plugin_file(doc, &plugin, f, p);
     }
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
@@ -1104,6 +1105,11 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     // that silently lacks it.
     if f.raster
         && let Some(w) = crate::cmd::rasterfx::undecoded_warning(failed)
+    {
+        enc.warnings.push(w.into());
+    }
+    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
+        && !enc.warnings.iter().any(|note| note.as_str() == w)
     {
         enc.warnings.push(w.into());
     }

@@ -1548,6 +1548,7 @@ fn rasterize_says_when_an_image_could_not_be_decoded() {
     sel(&mut s, &[a, cut]);
     let r = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
     assert!(warns_undecoded(&r), "{r}");
+    assert_eq!(r["warningDetails"], json!([r["warning"]]), "Rasterize returns each warning as a separate string");
     // The image still replaces the selection.
     assert!(matches!(node(&s, id_of(&r)).kind, NodeKind::Image(_)));
     assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(cut).is_none());

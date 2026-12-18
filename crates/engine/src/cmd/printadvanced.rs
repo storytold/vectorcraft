@@ -747,6 +747,7 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         anti_alias,
         rich_black,
         overprint_preview: set.advanced.overprints == PrintOverprints::Simulate,
+        rasterize_bands: true,
         ..Default::default()
     };
     let mut out = doc.clone();
