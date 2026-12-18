@@ -580,3 +580,68 @@ pub struct Perf {
     /// Time plug-in event handlers took before the frame's UI pass, added to its `frame_ms`.
     pub early_events_ms: f64,
 }
+
+/// The parts of a frame around and inside [`Perf::frame_ms`], which `ui.inspect` reports. Every
+/// field describes the main window's last finished frame: the next frame's
+/// [`crate::app::VectorcraftApp::frame_input`] publishes them together, once every pass of that
+/// frame and every end-of-pass hook has run.
+#[derive(Clone, Debug, Default)]
+pub struct FrameSpans {
+    /// Time `frame_input` took before the frame: shortcuts the frame before fired, the menu model
+    /// refresh and the runtime's input. `Perf::frame_ms` leaves it out.
+    pub input_ms: f64,
+    /// How many times `frame_input` has run.
+    pub input_runs: u64,
+    /// Time the panel area (`panel_docking::show`: the docked and floating panels and the canvas
+    /// group) took in the frame's last pass.
+    pub dock_ms: f64,
+    /// Time the document canvases took in the frame's last pass, tiled panes included, with each
+    /// floating document window that pass drew counted by its own last pass.
+    pub canvas_ms: f64,
+    /// The main window's UI passes in the frame, discarded passes included.
+    pub passes: usize,
+    /// Time the main window's UI callback took over every pass of the frame (input handling,
+    /// layout and the plug-in event handlers after the pass), discarded passes included.
+    pub passes_ms: f64,
+    /// Every request the main window's UI callback made in the frame to discard a pass
+    /// (`file:line reason`), a request egui's pass limit denied included; empty when there was
+    /// none. A rerun that an end-of-pass hook asks for counts in `passes` and is not listed.
+    pub discard_reasons: Vec<String>,
+    /// Whether the frame's last pass built an AccessKit tree.
+    pub accesskit: bool,
+    /// The frame running now, published by the next `frame_input`.
+    pub(crate) next_input_ms: f64,
+    pub(crate) next_passes: usize,
+    pub(crate) next_passes_ms: f64,
+    pub(crate) next_discard_reasons: Vec<String>,
+    pub(crate) next_dock_ms: f64,
+    pub(crate) next_accesskit: bool,
+    /// Each window's canvas time in its latest pass, by the pass's number.
+    pub(crate) next_canvas: HashMap<egui::ViewportId, (u64, f64)>,
+}
+
+impl FrameSpans {
+    /// Adds `ms` of canvas time in `viewport`'s pass `pass_nr`. A later pass of the same window,
+    /// a rerun of a discarded pass, replaces the earlier one's time.
+    pub(crate) fn add_canvas(&mut self, viewport: egui::ViewportId, pass_nr: u64, ms: f64) {
+        let entry = self.next_canvas.entry(viewport).or_insert((pass_nr, 0.0));
+        if entry.0 != pass_nr {
+            *entry = (pass_nr, 0.0);
+        }
+        entry.1 += ms;
+    }
+
+    /// Publishes the frame that has finished, when it ran any pass.
+    pub(crate) fn publish(&mut self) {
+        if self.next_passes == 0 {
+            return;
+        }
+        self.input_ms = self.next_input_ms;
+        self.passes = std::mem::take(&mut self.next_passes);
+        self.passes_ms = std::mem::take(&mut self.next_passes_ms);
+        self.discard_reasons = std::mem::take(&mut self.next_discard_reasons);
+        self.dock_ms = self.next_dock_ms;
+        self.accesskit = self.next_accesskit;
+        self.canvas_ms = self.next_canvas.drain().map(|(_, (_, ms))| ms).sum();
+    }
+}
