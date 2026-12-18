@@ -10468,6 +10468,30 @@ ones the boundary test or the minimum separation rejects, the copies already pla
 transform still refuses the layout. Shapes with limited space may keep fewer copies than requested. `randomize: true`
 advances the seed as one undoable change. Saving with the same seed retains the layout.
 
+Shapes (`geometry: "shapes"`) places copies along concentric outlines. `shapeOptions` selects a circle, a rectangle,
+or the closed `boundary` guide. A boundary with several closed contours, such as a compound path, gives one outline
+that follows all of them. Set `rings: 1` for it: when the layout would make more than one outline, including through
+the automatic count, it is refused. `radius` sets the first outline's radius or half-size in points, with zero
+selecting it automatically. `ringSpacing` sets the signed distance between outlines.
+Use a positive distance to grow the outlines, or a negative distance to shrink them. `rings` limits the number of outlines, with zero fitting them automatically.
+`pathOptions` controls copy spacing, placement and scale along the outlines. Inward outlines omit collapsed parts.
+A Boundary guide whose lobes cancel in signed area can use its original outline, but additional offsets require a winding direction.
+
+Template (`geometry: "template"`) repeats named areas from a group. Pass the group's `templateId` to
+`object.repeater.make` with the source artwork and a boundary. Each area fits the first source object with the same
+name into its bounds. A symbol instance without a name uses its symbol definition's name. The template group stays
+editable in the document. Use `object.repeater.options {templateId}` to replace a Repeater's saved template areas.
+The Repeater panel can make a Template Repeater from a selected group, matching artwork and boundary, or use a selected
+group to update an existing Repeater.
+
+Recursion Tiles (`geometry: "recursion"`) compares samples of the boundary artwork. Neighboring tiles with similar
+luminance merge into larger tiles. `recursionOptions` takes `minSize` and `maxSize` in points, and `tolerance` from 0 to
+1. `sampleColors` paints copies with the colors sampled at the tile centers. Edits to the boundary update the sample.
+Recursion Tiles samples every smallest tile before merging. When splitting the region down to `minSize` gives more than
+100,000 tiles, `object.repeater.make` and `object.repeater.options` refuse the layout, and a saved layout over that
+limit draws no copies; the layout is not cut short at the first 100,000 tiles.
+The layout options, template areas and samples save with the document.
+
 `object.repeat.options` refuses a selected Repeater. With `ids` absent, Radial, Grid and Mirror refuse a Repeater only when it is the sole selected Repeat. An explicit target list or multiple selected Repeats instead produces a new Repeat around the targets, including any Repeaters.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
