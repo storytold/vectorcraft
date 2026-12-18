@@ -8,6 +8,8 @@ use vectorcraft_tools::{PointerEvent, PointerKind};
 use super::clip::{assert_outputs_agree, id_of, opaque, render, select};
 use crate::*;
 
+mod template_recursion;
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -289,6 +291,40 @@ fn backdrop_refreshes_when_only_the_boundarys_brush_definition_changes() {
     assert_eq!(undo_steps(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(state(&s).1, before_sample);
+}
+
+#[test]
+fn backdrop_refreshes_when_only_a_symbols_nine_slice_guides_change() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
+    let blue = rect(&mut s, 120.0, 0.0, 5.0, 20.0);
+    let red = rect(&mut s, 125.0, 0.0, 15.0, 20.0);
+    for (id, color) in [(blue, "#0000ff"), (red, "#ff0000")] {
+        s.execute("paint.setFill", &json!({"ids": [id.0], "color": color})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
+    }
+    select(&mut s, &[blue, red]);
+    let instance = id_of(&s.execute("symbol.new", &json!({"name": "Strip"})).unwrap());
+    s.execute("symbol.options", &json!({"name": "Strip", "nineSlice": true, "nineSliceGuides": [0.25, 0.25, 0.25, 0.25]})).unwrap();
+    select(&mut s, &[instance]);
+    s.execute("object.scale", &json!({"sx": 400, "sy": 100})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [instance.0], "name": "Backdrop", "edit": false})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+    select(&mut s, &[boundary, square]);
+    let r = id_of(&s.execute("object.repeater.make", &json!({"colorizer": "backdropContent"})).unwrap());
+    let sample = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(r).unwrap().kind else { panic!("a Repeat") };
+        let RepeatKind::Repeater(g) = &spec.kind else { panic!("a Repeater") };
+        g.backdrop.sample.clone().unwrap()
+    };
+    let before = sample(&s);
+    let steps = undo_steps(&s);
+    s.execute("symbol.options", &json!({"name": "Strip", "nineSliceGuides": [0.05, 0.25, 0.05, 0.25]})).unwrap();
+    assert_ne!(sample(&s), before, "the boundary's pattern draws its symbol with the new guides");
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(sample(&s), before);
 }
 
 #[test]

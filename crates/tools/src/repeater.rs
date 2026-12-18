@@ -125,10 +125,12 @@ impl RepeaterHandles {
             // The handle sits halfway across the gap: the spacing that keeps it under the pointer.
             RepeaterPart::Spacing => {
                 let spacing = |space: f64, extent: f64, delta: f64| {
-                    if delta == 0.0 {
+                    // An axis the drag does not move keeps its spacing unrounded.
+                    let adjustment = round(2.0 * delta);
+                    if adjustment == 0.0 {
                         return space;
                     }
-                    let rounded = round(space + 2.0 * delta);
+                    let rounded = round(space + adjustment);
                     let value = if extent + rounded < MIN_STEP { rounded.max((MIN_STEP - extent).next_up()) } else { rounded };
                     let step = extent + value;
                     if value.is_finite() && step.is_finite() && step >= MIN_STEP { value } else { space }
@@ -517,6 +519,20 @@ mod tests {
         // Half a step across is a 50% shift.
         assert_eq!(h.options(RepeaterPart::ShiftX, Vec2::new(10.0, 3.0)), json!({ "ids": [id.0], "shiftX": 50.0 }));
         assert_eq!(h.options(RepeaterPart::ShiftY, Vec2::new(0.0, -20.0)), json!({ "ids": [id.0], "shiftY": -100.0 }));
+    }
+
+    #[test]
+    fn a_spacing_drag_keeps_the_spacing_of_the_axis_it_does_not_move() {
+        let (mut d, s, id) = with_repeater();
+        if let Some(NodeKind::Repeat(spec)) = d.node_mut(id).map(|n| &mut n.kind)
+            && let RepeatKind::Repeater(g) = &mut spec.kind
+        {
+            (g.space_x, g.space_y) = (10.5678, 10.5678);
+        }
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        let options = h.options(RepeaterPart::Spacing, Vec2::new(5.0, 0.0));
+        assert_eq!(options["spaceY"], json!(10.5678));
+        assert_eq!(options["spaceX"], json!(20.57));
     }
 
     #[test]

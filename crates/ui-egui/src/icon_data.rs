@@ -228,6 +228,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-type-vertical", include_bytes!("../../../assets/icons/dc-type-vertical.svg")),
     ("dc-type-vertical-area", include_bytes!("../../../assets/icons/dc-type-vertical-area.svg")),
     ("dc-type-vertical-path", include_bytes!("../../../assets/icons/dc-type-vertical-path.svg")),
+    ("dc-warichu-auto", include_bytes!("../../../assets/icons/dc-warichu-auto.svg")),
     ("dc-warp", include_bytes!("../../../assets/icons/dc-warp.svg")),
     ("dc-width", include_bytes!("../../../assets/icons/dc-width.svg")),
     ("dc-width-classic", include_bytes!("../../../assets/icons/dc-width-classic.svg")),
