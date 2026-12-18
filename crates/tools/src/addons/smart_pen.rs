@@ -669,7 +669,9 @@ impl Tool for SmartPenTool {
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let mut o = vec![];
+        // An Alt-drag pulls handles from selected type on a path's path (with no path being drawn),
+        // whose anchors the canvas leaves out.
+        let mut o = if self.active(cx).is_none() { crate::direct::type_path_overlays(cx) } else { vec![] };
         if let Some(Press { what: Target::TypePathAnchor { id, si, ai, pending: Some(PulledHandle { handle, .. }), .. }, .. }) = self.press.as_ref()
             && let Some(path) = cx.doc.node(*id).filter(|n| crate::select::is_path_type(n)).and_then(|n| n.anchor_path())
             && let Some(anchor) = path.subpaths.get(*si).and_then(|s| s.anchors.get(*ai))
