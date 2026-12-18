@@ -2276,7 +2276,9 @@ fn explicit_moves_refresh_global_centers_outside_selection_coverage() {
     app.ui.view.object_centers = false;
     frames(&mut app, 2);
     app.run("object.move", json!({"ids": [first.0], "dx": 4, "dy": 0})).unwrap();
-    assert_eq!(frames(&mut app, 2), 0, "the ordinary selected-mark fast path remains when global centers are off");
+    frames(&mut app, 2);
+    // Explicit IDs are not the ordinary selected-object fast path, which has its own zero-build control above.
+    assert!(kept_marks_are_current(&app), "an explicit selected-object move keeps its marks current when global centers are off");
 }
 
 #[test]
