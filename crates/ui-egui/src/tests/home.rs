@@ -685,6 +685,48 @@ fn saved_and_another(name: &str) -> (VectorcraftApp, std::path::PathBuf, String)
     (app, d, path)
 }
 
+/// Asking again for a file that is already open moves it to the top of Open Recent, as opening it
+/// did, under the spelling asked for, and lists it once.
+#[test]
+fn reopening_an_open_file_moves_it_to_the_top_of_open_recent() {
+    let (mut app, d, path) = saved_and_another("recent");
+    let elsewhere = d.join("elsewhere.svg").to_string_lossy().to_string();
+    crate::io::note_recent(&mut app, &elsewhere);
+    assert_eq!(app.ui.recent_files.first(), Some(&elsewhere));
+    assert_eq!(crate::io::open_reporting(&mut app, &path).unwrap()["activated"], true);
+    assert_eq!(app.ui.recent_files, [path.clone(), elsewhere.clone()], "the open file comes first");
+    crate::io::note_recent(&mut app, &elsewhere);
+    let other = d.join(".").join("doc.vectorcraft").to_string_lossy().to_string();
+    assert_eq!(app.run("file.open", json!({"path": other})).unwrap()["activated"], true);
+    assert_eq!(app.ui.recent_files, [other, elsewhere], "listed once, as asked for");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A document opened at once, by path or dropped with its bytes, goes on Open Recent with one note
+/// of its path, not one from the open and another from its caller.
+#[test]
+fn a_document_opened_at_once_is_noted_once() {
+    let d = std::env::temp_dir().join(format!("vc-noted-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("drawing.svg").to_string_lossy().to_string();
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>";
+    std::fs::write(&path, svg).unwrap();
+    let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+    crate::io::RECENT_NOTES.set(0);
+    let r = crate::io::open_file(&mut app, &path, false).unwrap();
+    assert!(r["index"].is_u64(), "the document opened at once: {r}");
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "File › Open");
+    // A drop with no file reader opens the bytes it brings.
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    crate::io::RECENT_NOTES.set(0);
+    crate::place::drop_files(&mut app, vec![(crate::place::DropTarget::Open, ("drawing.svg".into(), Some(path.clone()), svg.to_vec()))]);
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "a drop");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Home shown over the document asked for gives way to it, as it does to any other tab (#5369).
 #[test]
 fn reopening_the_active_document_closes_home() {
@@ -740,6 +782,30 @@ fn reopening_while_a_dialog_is_open_waits_for_it_to_close() {
     close_prompt(&mut app, &ctx);
     crate::opening::poll(&mut app);
     assert_eq!((app.session.documents().len(), app.session.active_index()), (2, Some(0)));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Open files asked for while a dialog is open come forward in the order they were last asked
+/// for once it closes: one asked for again waits once, under the spelling asked for last, so it
+/// ends up active and at the top of Open Recent.
+#[test]
+fn a_file_asked_for_again_while_a_dialog_is_open_comes_forward_last() {
+    let (mut app, d, path) = saved_and_another("queued-recent");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    let again = d.join(".").join("doc.vectorcraft").to_string_lossy().to_string();
+    for asked in [&path, &other, &again] {
+        assert_eq!(crate::io::open_reporting(&mut app, asked).unwrap(), serde_json::Value::Null);
+    }
+    let queued: Vec<&str> = app.opening.activate.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(queued, [other.as_str(), again.as_str()], "the file asked for again waits once, last");
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(0)), "the file asked for last is active");
+    assert_eq!(app.ui.recent_files, [again, other], "and tops Open Recent, listed once");
     let _ = std::fs::remove_dir_all(d);
 }
 
