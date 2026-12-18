@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn korean_document_fallback_stays_background_loaded_and_in_interface_stack() {
         let list = include_str!("../web-fonts.txt");
-        let faces = crate::web_fonts_build::interface_faces(&list).unwrap();
+        let faces = crate::web_fonts_build::interface_faces(list).unwrap();
         assert!(faces.iter().any(|(family, style)| family == "NanumGothic" && style == "Regular"), "Korean interface demand remains available");
         assert!(
             faces.iter().any(|(family, style)| family == "Noto Sans Devanagari" && style == "Regular"),

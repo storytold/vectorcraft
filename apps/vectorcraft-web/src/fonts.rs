@@ -25,6 +25,8 @@ const BACKGROUND_PARALLEL: usize = 4;
 thread_local! {
     /// The background fetch runs once per page, though a graphics restart creates the app again.
     static BACKGROUND_STARTED: Cell<bool> = const { Cell::new(false) };
+    /// The current runner's context, which changes when the graphics restart.
+    static BACKGROUND_CTX: std::cell::RefCell<Option<egui::Context>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Fetches the interface font stack's served faces with the browser's `fetch`, and keeps its time.
@@ -68,24 +70,33 @@ pub async fn load_startup_fonts() -> usize {
 /// a frame after each so the font menus and the canvas pick it up. Only the first call fetches
 /// anything.
 pub fn spawn_background_fonts(ctx: egui::Context) {
+    BACKGROUND_CTX.with(|current| *current.borrow_mut() = Some(ctx));
     if BACKGROUND_STARTED.with(|s| s.replace(true)) {
         return;
     }
     let queue: Rc<Vec<&'static WebFont>> = Rc::new(WEB_FONTS.iter().filter(|f| !f.startup && !f.demand).collect());
     let next = Rc::new(Cell::new(0usize));
     for _ in 0..BACKGROUND_PARALLEL.min(queue.len()) {
-        let (queue, next, ctx) = (queue.clone(), next.clone(), ctx.clone());
+        let (queue, next) = (queue.clone(), next.clone());
         wasm_bindgen_futures::spawn_local(async move {
             loop {
                 let i = next.get();
                 next.set(i + 1);
                 let Some(f) = queue.get(i) else { break };
                 if load(f, BACKGROUND_TIMEOUT_MS).await {
-                    ctx.request_repaint();
+                    request_current_background_repaint();
                 }
             }
         });
     }
+}
+
+fn request_current_background_repaint() {
+    BACKGROUND_CTX.with(|current| {
+        if let Some(ctx) = current.borrow().as_ref() {
+            ctx.request_repaint();
+        }
+    });
 }
 
 /// Fetch one face and add it to the font database. False (and a console warning) on failure.
