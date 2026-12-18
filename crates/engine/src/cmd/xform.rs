@@ -531,8 +531,9 @@ impl EyedropperAttrs {
     }
 }
 
-/// Eyedropper Options (stored in the preferences): the raster sample size and what the Eyedropper
-/// picks up from the object it clicks and applies to the selection (`appearance.copyFrom`).
+/// Eyedropper Options (stored in the preferences): the raster sample size, whether locked layers
+/// and their contents are skipped when picking a source, and what the Eyedropper picks up from the
+/// object it clicks and applies to the selection (`appearance.copyFrom`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct EyedropperOptions {

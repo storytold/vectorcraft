@@ -157,7 +157,8 @@ impl Sampler<'_> {
 }
 
 /// The Eyedropper's hit options: a click inside a fill or among characters samples it too,
-/// whatever Object and Type Object Selection by Path Only say.
+/// whatever Object and Type Object Selection by Path Only say. With Eyedropper Options' Ignore
+/// Locked Layers on, it also skips locked layers and their contents (`skip_locked_layers`).
 fn sample_options(cx: &ToolContext) -> HitOptions {
     HitOptions { path_only: false, type_path_only: false, skip_locked_layers: cx.eyedropper_ignore_locked_layers, ..cx.hit_options() }
 }

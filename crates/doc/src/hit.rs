@@ -644,7 +644,9 @@ pub fn hit_test(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
 }
 
 /// Topmost visible art for read-only sampling: locked objects and template layers participate,
-/// including art outside the editing scope. This never changes their editability.
+/// including art outside the editing scope, except that with `HitOptions::skip_locked_layers` set a
+/// locked layer (a template layer too) and its contents are passed over. This never changes their
+/// editability.
 pub fn hit_test_visible(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     hit_test_skipping(doc, p, opt, &|_| false, false)
 }
@@ -1388,8 +1390,8 @@ fn may_hit(parent: &Node, i: usize, c: &Node, p: Point, opt: HitOptions, symbols
 
 /// Can a click hit `c`, the child `i` of `parent`, or something inside it, wherever it is? Not
 /// when it is hidden, when it can't be edited (`editable_only`), when it is a ruler guide or a
-/// guide while guides are locked or hidden, or when it is the part of a Shaper group that isn't
-/// shown.
+/// guide while guides are locked or hidden, when it is a locked layer and `skip_locked_layers` is
+/// set, or when it is the part of a Shaper group that isn't shown.
 fn may_reach(parent: &Node, i: usize, c: &Node, opt: HitOptions, editable_only: bool) -> bool {
     if shaper_hides(parent, i, opt.scope) {
         return false;

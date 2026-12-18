@@ -9077,8 +9077,9 @@ or `append`. The Live Paint Bucket uses this for Alt-click sampling on vector ar
 pixel and clear the stroke default. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`.
 Alt+Shift-click samples only the color at the pointer into the active paint default through
 `paint.sampleColor {color, ids: []}`. The options live in the preferences:
-`eyedropper.setOptions {sampleSize?, pickUp?, apply?}` (or `prefs.get`/`prefs.set` with key `eyedropper`) reads and
-sets them; a tree names flags under `appearance` (`transparency`, `fill` `{color, transparency, overprint}`, `stroke`
+`eyedropper.setOptions {sampleSize?, ignoreLockedLayers?, pickUp?, apply?}` (or `prefs.get`/`prefs.set` with key
+`eyedropper`) reads and sets them; `ignoreLockedLayers` is a bool, default false, that skips locked layers and their
+contents when picking a source; a tree names flags under `appearance` (`transparency`, `fill` `{color, transparency, overprint}`, `stroke`
 `{color, transparency, overprint, weight, cap, join, miter, dash}`), `character` and `paragraph`, and a bool for a
 branch sets all of it. `paint.sampleColor {color}` puts a sampled color into the active proxy (in a CMYK document an
 RGB color is stored as CMYK, as `paint.setFill` stores it). `paint.sampleColor {color, stop}` recolors that stop of
