@@ -556,6 +556,51 @@ fn web_app() -> (VectorcraftApp, Fake) {
     (app, fake)
 }
 
+/// A [`web_app`], set up by `prepare`, whose filter run, which calls commands, then holds the documents while it waits
+/// for its worker: every command except its Cancel is refused with `PluginBusy`, and no interaction can begin.
+pub(crate) fn held_by_a_run(prepare: impl FnOnce(&mut VectorcraftApp)) -> VectorcraftApp {
+    let (mut app, _) = web_app();
+    prepare(&mut app);
+    hold(&mut app);
+    app
+}
+
+/// Starts a filter run in `app`, a [`web_app`], that calls commands, so it holds the documents while it waits for its
+/// worker, the first the app starts.
+fn hold(app: &mut VectorcraftApp) {
+    let id = "test.ui.web.holds";
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
+    let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "select.all")
+  (data (i32.const 0x2100) "{}")"#;
+    let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 10) (i32.const 0x2100) (i32.const 2)))";
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    app.run("plugin.dialog", json!({"id": id})).unwrap();
+    assert!(plugin_runs::holds_documents(app), "the run holds the documents");
+}
+
+/// A refusal the status line shows while a run holds the documents, as a paint control's, is cleared once the run
+/// ends.
+#[test]
+fn on_the_web_a_refusal_shown_while_a_run_holds_the_documents_clears_when_it_ends() {
+    let (mut app, fake) = web_app();
+    hold(&mut app);
+    let busy = app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap_err();
+    assert_eq!(busy, vectorcraft_engine::EngineError::PluginBusy.to_string());
+    app.status(busy.clone());
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    assert_eq!(app.ui.status, busy, "the run still holds the documents");
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty() && !app.session.plugin_calls_open(), "the run ended");
+    assert_eq!(app.ui.status, "", "the refusal no longer applies");
+}
+
 /// The frame's pump of the dialogs' answers, for a [`web_app`].
 fn pump(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().unwrap();

@@ -89,7 +89,7 @@ use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Label, with_env};
 use craft::ui::text::TextField;
 use egui::{Color32, Rect, Stroke, Ui};
 use serde::{Deserialize, Serialize};
@@ -2124,8 +2124,12 @@ fn show_with(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui) {
     let cx = Pick { tgt: &tgt, color, cms: &cms, behind, cmyk_doc, shown: hsb, drawn: None };
     let set = app.ui.color_wheel.clone();
     let now = ui.input(|i| i.time);
-    // The stack's gap separates the rows.
-    Stack::new().show(ui, |ui, _| show_rows(app, panel, ui, &cx, &set, now));
+    // The stack's gap separates the rows. With no document open the panel has nothing to paint: its rows are dimmed.
+    if super::paint_controls_enabled(app) {
+        Stack::new().show(ui, |ui, _| show_rows(app, panel, ui, &cx, &set, now));
+    } else {
+        with_env(ui, |env| env.enabled = Some(false), |ui| Stack::new().show(ui, |ui, _| show_rows(app, panel, ui, &cx, &set, now)));
+    }
 }
 
 /// The panel's rows: the Fill/Stroke proxy beside the box or the wheel, level with its top, then the opacity row, the

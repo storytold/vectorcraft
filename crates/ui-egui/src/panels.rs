@@ -817,11 +817,26 @@ pub(crate) fn alt_held(ui: &Ui) -> bool {
 }
 
 /// Apply a clicked colour, swatch or None (`params`: `{color}`, `{swatch}` or `{none}`) to the
-/// active proxy, or with Alt held to the inactive one, which stays behind.
+/// active proxy, or with Alt held to the inactive one, which stays behind. An error goes to the status line.
 pub(crate) fn apply_click(app: &mut VectorcraftApp, ui: &Ui, mut params: Value) {
     let alt = alt_held(ui);
     params["focus"] = json!(!alt);
-    app.run(proxy_cmd(app, alt), params).ok();
+    run_or_report(app, proxy_cmd(app, alt), params);
+}
+
+/// Runs command `id` with `params` for a click or drop on a paint control, showing any error it returns in the status
+/// line, including the errors no status line shows otherwise: a UI command's, such as `ui.colorPicker`'s, and the
+/// refusal while a plug-in run holds the documents.
+pub(crate) fn run_or_report(app: &mut VectorcraftApp, id: &str, params: Value) {
+    if let Err(e) = app.run(id, params) {
+        app.status(e);
+    }
+}
+
+/// Whether the Fill/Stroke proxy's wells and buttons and the Color panel's controls can paint: dimmed while
+/// `paint.setFill` can't run, as with no document open.
+pub(crate) fn paint_controls_enabled(app: &VectorcraftApp) -> bool {
+    crate::menus::control_enabled(app, "paint.setFill")
 }
 
 /// Fill and stroke as the proxies show them ([`vectorcraft_engine::Session::proxy_paints`]: the
@@ -1130,8 +1145,9 @@ pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
     run_proxy(app, &out);
 }
 
-/// Draws the Fill/Stroke wells, with the active well in front, and the Swap and Default buttons. The caller can
-/// draw the pair while borrowing the app, then apply its actions with [`run_proxy`].
+/// Draws the Fill/Stroke wells, with the active well in front, and the Swap and Default buttons, dimmed while
+/// [`paint_controls_enabled`] is false. The caller can draw the pair while borrowing the app, then apply its actions
+/// with [`run_proxy`].
 pub(crate) fn draw_proxy(app: &VectorcraftApp, ui: &mut Ui) -> SwatchPairOutput<PanelDrag> {
     let mut picks = Vec::new();
     let props = ProxyInputs::of(app, ui.ctx(), &mut picks, false, false);
@@ -1177,6 +1193,8 @@ struct ProxyInputs<'a> {
     stroke_mixed: bool,
     /// The fill is the active proxy.
     fill_active: bool,
+    /// The proxy can paint ([`paint_controls_enabled`]); with no document open it is dimmed.
+    enabled: bool,
     /// The active document's `uid` and `reverts`, which mark the drags and test the drops.
     current: Option<[u64; 2]>,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -1202,6 +1220,7 @@ impl<'a> ProxyInputs<'a> {
             fill_mixed,
             stroke_mixed,
             fill_active: app.session.fill_active,
+            enabled: paint_controls_enabled(app),
             current: app.session.active().map(|st| [st.uid, st.reverts]),
             lang: crate::i18n::current(),
             fill_width,
@@ -1243,18 +1262,17 @@ fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<Panel
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
         .fill_width(p.fill_width)
+        .enabled(p.enabled)
         .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
         .show(ui)
 }
 
-/// Runs what a Fill/Stroke proxy reported, in order.
+/// Runs what a Fill/Stroke proxy reported, in order, showing a command's error in the status line.
 fn proxy_picks(app: &mut VectorcraftApp, picks: Vec<ProxyPick>) {
     for pick in picks {
         match pick {
-            ProxyPick::Command(cmd, params) => {
-                app.run(cmd, params).ok();
-            }
+            ProxyPick::Command(cmd, params) => run_or_report(app, cmd, params),
             ProxyPick::Dropped(well, drag) => drop_paint(app, well, &drag),
         }
     }
@@ -1267,10 +1285,10 @@ thread_local! {
 }
 
 /// Runs what a Fill/Stroke proxy reported this pass ([`proxy_commands`]): this proxy's, or the
-/// Color panel's, whose wells are the same two.
+/// Color panel's, whose wells are the same two. A command's error goes to the status line.
 pub(crate) fn proxy_events<P>(app: &mut VectorcraftApp, out: &SwatchPairOutput<P>) {
     for (cmd, params) in proxy_commands(out.activated.then_some(out.active), out.double_clicked, out.swap, out.defaults) {
-        app.run(cmd, params).ok();
+        run_or_report(app, cmd, params);
     }
 }
 
@@ -1314,7 +1332,7 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
     }
     if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
         let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
-        app.run(cmd, params).ok();
+        run_or_report(app, cmd, params);
     }
 }
 
@@ -1823,6 +1841,22 @@ pub(crate) fn color_key() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no document open the proxy's controls are dimmed. A proxy command that fails, here the `ui.colorPicker`
+    /// that a well's double click runs, shows its error in the status line. With a document the controls are on and
+    /// the commands run.
+    #[test]
+    fn with_no_document_the_proxy_is_dimmed_and_reports_its_errors() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(!paint_controls_enabled(&app));
+        proxy_picks(&mut app, vec![ProxyPick::Command("ui.colorPicker", json!({ "stroke": false }))]);
+        assert_eq!(app.ui.status, "no document open");
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        assert!(paint_controls_enabled(&app));
+        let stroke = app.session.paint.stroke.clone();
+        proxy_picks(&mut app, vec![ProxyPick::Command("paint.swap", json!({}))]);
+        assert_eq!(app.session.paint.fill, stroke, "the swap runs");
+    }
 
     /// The panel menus' states (the Color and Color Wheel menus) read whether the fill and stroke differ from the
     /// proxies' cache: one walk of the selection for each revision, which the proxies read too.
