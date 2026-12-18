@@ -422,6 +422,44 @@ fn gradient_action_keeps_a_selected_text_frame_target_without_pinning_plain_edit
     );
     assert!(second.runs.iter().all(|run| run.style.fill == Paint::solid(Color::rgb8(80, 90, 100))), "frame replay leaves characters unchanged");
 
+    // Stop-only actions carry the same target marker and edit the selected frame's own stop.
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let stop_start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#123456"}})).unwrap();
+    let stop_action = s.journal_for_action(stop_start);
+    assert_eq!(stop_action[0].1["typePath"], json!(true));
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let before_stop_replay = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_ref().unwrap().fill_paint(),
+        _ => panic!("text frame"),
+    };
+    s.execute(&stop_action[0].0, &stop_action[0].1).unwrap();
+    let after_stop_replay = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_ref().unwrap().fill_paint(),
+        _ => panic!("text frame"),
+    };
+    assert_ne!(after_stop_replay, before_stop_replay, "stop replay edits the selected second frame's gradient");
+    let Paint::Gradient(second_gradient) = &after_stop_replay else { panic!("second frame gradient") };
+    assert_eq!(second_gradient.gradient.stops[0].color, Color::from_hex("#123456").unwrap());
+    assert!(
+        s.execute("paint.editGradient", &json!({"typePath": true, "stop": {"index": 0, "color": "#abcdef"}, "unrelated": true})).is_err(),
+        "the replay marker does not allow unrelated stop-edit keys"
+    );
+    let after_rejected_stop = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_ref().unwrap().fill_paint(),
+        _ => panic!("text frame"),
+    };
+    assert_eq!(after_rejected_stop, after_stop_replay, "a refused stop edit leaves the selected frame unchanged");
+
+    let projected =
+        s.execute("text.create", &json!({"x": 230, "y": 100, "text": "Projected frame", "area": {"width": 80, "height": 40}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    s.execute("select.set", &json!({"ids": [projected]})).unwrap();
+    s.execute("perspective.attach", &json!({"ids": [projected], "plane": "right"})).unwrap();
+    assert!(s.execute(&action[0].0, &action[0].1).is_err(), "perspective-attached text is not a selectable type-path target");
+
     // Ordinary object selection does not acquire a sticky frame target.
     s.execute("select.set", &json!({"ids": [frame]})).unwrap();
     s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();

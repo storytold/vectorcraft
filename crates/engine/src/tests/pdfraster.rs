@@ -375,6 +375,69 @@ fn svg_keeps_a_darkness_shadow_as_a_filter_under_a_hidden_fill() {
     }
 }
 
+/// A red square with `host` effects, in a document of its own, masked by a white square with `art`
+/// effects; `disabled` turns the mask off.
+fn masked_square(host: &[Effect], art: &[Effect], disabled: bool) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let mask_art = art.iter().cloned().fold(rect(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0), Color::rgb(1.0, 1.0, 1.0)), with);
+    let mut n = host.iter().cloned().fold(rect(&mut d, Rect::new(60.0, 60.0, 140.0, 140.0), Color::rgb(1.0, 0.0, 0.0)), with);
+    let mut mask = vectorcraft_doc::OpacityMask::new(mask_art, true);
+    mask.disabled = disabled;
+    n.extras_mut().mask = Some(Box::new(mask));
+    add(&mut d, n);
+    d
+}
+
+/// The art of a disabled opacity mask is not drawn, so its raster effects make no image for PDF,
+/// print or SVG, and its art stays as it is when other objects' effects do make images. An
+/// enabled mask's effects still make images.
+#[test]
+fn a_disabled_opacity_masks_raster_effects_make_no_image() {
+    let radial = Effect { id: "blur.radial".into(), params: json!({}), visible: true };
+    let staged = vec![
+        Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true },
+    ];
+    for art in [vec![blur()], vec![shadow()], vec![radial.clone()], staged.clone()] {
+        let names: Vec<&str> = art.iter().map(|e| e.id.as_str()).collect();
+        let off = masked_square(&[], &art, true);
+        assert!(crate::flatten_raster_effects(&off).is_none(), "{names:?}: PDF and print");
+        assert!(crate::cmd::rasterfx::flatten_pixel_effects(&off).is_none(), "{names:?}: SVG");
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&off, &Default::default()).unwrap();
+        assert!(r.warnings.is_empty(), "{names:?}: {:?}", r.warnings);
+        assert!(!String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"), "{names:?}: no image XObject");
+
+        // When the masked object's own shadow and another object's moved Rasterize image are made,
+        // the disabled mask's art keeps its effects.
+        let mut beside = masked_square(&[shadow()], &art, true);
+        let host = beside.layers[0].children().unwrap()[0].id;
+        let moved = staged.iter().cloned().fold(rect(&mut beside, Rect::new(0.0, 0.0, 40.0, 40.0), Color::rgb(0.0, 0.0, 1.0)), with);
+        add(&mut beside, moved);
+        let flat = crate::flatten_raster_effects(&beside).unwrap();
+        let (mask, images) = mask_images(&flat, host);
+        assert!(mask.disabled, "{names:?}");
+        assert_eq!(images, 0, "{names:?}: no image in the disabled mask's art");
+        assert_eq!(mask.art.appearance.effects, art, "{names:?}: the disabled mask's art keeps its effects");
+
+        let on = masked_square(&[], &art, false);
+        let host = on.layers[0].children().unwrap()[0].id;
+        let flat = crate::flatten_raster_effects(&on).expect("an enabled mask's effects make an image");
+        assert_eq!(mask_images(&flat, host).1, 1, "{names:?}: an image in the enabled mask's art");
+    }
+    let on = masked_square(&[], &[radial], false);
+    let host = on.layers[0].children().unwrap()[0].id;
+    let flat = crate::cmd::rasterfx::flatten_pixel_effects(&on).expect("SVG: an enabled mask's Radial Blur makes an image");
+    assert_eq!(mask_images(&flat, host).1, 1, "SVG: an image in the enabled mask's art");
+}
+
+/// The opacity mask of object `host` in `d`, and how many images its art holds.
+fn mask_images(d: &Document, host: vectorcraft_doc::NodeId) -> (&vectorcraft_doc::OpacityMask, usize) {
+    let mask = d.node(host).and_then(|n| n.extras().mask.as_deref()).expect("the object keeps its mask");
+    let mut images = 0;
+    mask.art.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    (mask, images)
+}
+
 /// Beside raster effects that do draw, a hidden fill's leave the images as they are: a shadow
 /// goes under the vector art, and a blur's image is no larger or finer.
 #[test]

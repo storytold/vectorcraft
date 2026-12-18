@@ -1275,8 +1275,14 @@ fn edit_one_stop(paint: &Paint, patch: &Value, model: Option<&super::paint::Stor
 fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
     let Some(mut stop) = params.get("stop").cloned() else { return Ok(params) };
     edit_one_stop(&Paint::None, &stop, None, false)?;
+    // The frame marker is validated and its selected target resolved by `edit_gradient` before
+    // stop normalization. Preserve the stop allowlist for all other top-level keys.
+    let frame_target = params.get("typePath") == Some(&Value::Bool(true));
     if params.as_object().is_some_and(|object| {
-        object.keys().any(|key| !["stop", "keepModel", "stroke", "item", "aligned", "ids", "id", "defaultsOnly", "target"].contains(&key.as_str()))
+        object.keys().any(|key| {
+            !["stop", "keepModel", "stroke", "item", "aligned", "ids", "id", "defaultsOnly", "target"].contains(&key.as_str())
+                && !(key == "typePath" && frame_target)
+        })
     }) {
         return Err("`stop` cannot be combined with other gradient edits".into());
     }
@@ -1351,37 +1357,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["reverse", "dither", "skipFreeform"], C)?;
     check_numbers(p, &["angle"], C)?;
     let item = item.of_kind(s, !stroke);
-    let mut type_paths = if for_tool.is_none() { super::typepath::gradient_targets(s, p)? } else { vec![] };
-    // A recorded edit of a selected text frame must keep addressing its type path when the
-    // action is replayed with an ordinary selection. This target is deliberately separate from
-    // `ids`, which address object fills and would route the edit to text characters.
-    if let Some(value) = p.get("typePath") {
-        if p.get("ids").is_some_and(|v| !v.is_null()) || p.get("id").is_some_and(|v| !v.is_null()) {
-            return Err(bad(C, "`typePath` cannot be used with `ids` or `id`"));
-        }
-        if value.as_bool() != Some(true) {
-            return Err(bad(C, "`typePath` is an internal replay marker and must be true"));
-        }
-        if s.tool_has_text_selection() {
-            return Err(bad(C, "a recorded frame gradient needs a selected frame, not a character selection"));
-        }
-        let selected = if !type_paths.is_empty() {
-            type_paths
-        } else {
-            let st = s.active().ok_or_else(|| bad(C, "a recorded frame gradient needs one selected text frame"))?;
-            if st.selection.objects.len() != 1 {
-                return Err(bad(C, "a recorded frame gradient needs exactly one selected text frame"));
-            }
-            st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).and_then(super::typepath::shape_of).is_some()).collect()
-        };
-        if selected.len() != 1 {
-            return Err(bad(C, "a recorded frame gradient needs exactly one selected text frame"));
-        }
-        type_paths = selected;
-    } else if type_paths.len() == 1 {
-        // Save the target kind, not the original object's id: Actions replay on the selected frame.
-        s.note_journal("typePath", Value::Bool(true));
-    }
+    let type_paths = gradient_type_path_targets(s, p, for_tool.is_none())?;
     let (ids, skipped) = if type_paths.is_empty() { item.targets_and_skipped(s, p, !stroke)? } else { (type_paths.clone(), false) };
     // Objects were given or selected, even when all of them are graph design art left out below, or Live Paint group parts
     // of the other kind left out above: the stroke mode is then not one for new art.
@@ -1610,6 +1586,38 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.fill = new_default;
     }
     Ok(answer)
+}
+
+/// Resolve the frame-target marker used by recorded gradient edits. It follows one currently
+/// selected frame, not the original object's identity, and refuses ambiguous or incompatible scope.
+fn gradient_type_path_targets(s: &mut Session, p: &Value, include_selection: bool) -> Result<Vec<NodeId>> {
+    const CMD: &str = "paint.editGradient";
+    let mut paths = if include_selection { super::typepath::gradient_targets(s, p)? } else { vec![] };
+    if let Some(value) = p.get("typePath") {
+        if p.get("ids").is_some_and(|v| !v.is_null()) || p.get("id").is_some_and(|v| !v.is_null()) {
+            return Err(bad(CMD, "`typePath` cannot be used with `ids` or `id`"));
+        }
+        if value.as_bool() != Some(true) {
+            return Err(bad(CMD, "`typePath` is an internal replay marker and must be true"));
+        }
+        if s.tool_has_text_selection() {
+            return Err(bad(CMD, "a recorded frame gradient needs a selected frame, not a character selection"));
+        }
+        if paths.is_empty() {
+            let st = s.active().ok_or_else(|| bad(CMD, "a recorded frame gradient needs one selected text frame"))?;
+            if st.selection.objects.len() != 1 {
+                return Err(bad(CMD, "a recorded frame gradient needs exactly one selected text frame"));
+            }
+            paths = st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(super::select::has_selectable_type_path)).collect();
+        }
+        if paths.len() != 1 {
+            return Err(bad(CMD, "a recorded frame gradient needs exactly one selected text frame"));
+        }
+    } else if paths.len() == 1 {
+        // Save the target kind, not the original object's identity: Actions replay on the selected frame.
+        s.note_journal("typePath", Value::Bool(true));
+    }
+    Ok(paths)
 }
 
 /// A painted stroke on a type run without a weight gets 1 pt.

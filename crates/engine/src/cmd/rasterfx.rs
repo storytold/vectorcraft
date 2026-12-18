@@ -879,14 +879,14 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
 }
 
 /// Does `n` hold raster effects that `which` turns into images: its own, its fills' and strokes',
-/// its opacity mask's or (groups and layers) its members'? Hidden objects and template layers
-/// aren't drawn.
+/// its opacity mask's or (groups and layers) its members'? Hidden objects, template layers and
+/// disabled opacity masks aren't drawn.
 fn needs(n: &Node, which: Which) -> bool {
     n.visible
         && !matches!(n.kind, NodeKind::Layer { template: true, .. })
         && (imaged(n, which)
             || n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-            || n.extras().mask.as_ref().is_some_and(|m| needs(&m.art, which))
+            || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs(&m.art, which))
             || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
 }
 
@@ -921,9 +921,11 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
     effect_region(doc, &art, image_scale(doc, n)).is_none_or(|(region, _)| over(region))
 }
 
-/// The art of `n`'s opacity mask with its raster effects as images.
+/// The art of `n`'s opacity mask with its raster effects as images. A disabled mask is not drawn
+/// and keeps its art as it is.
 fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && !m.disabled
         && let Some(art) = walk(out, &m.art, report)
     {
         m.art = Arc::new(art);
@@ -1088,9 +1090,11 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     changed.then_some(m)
 }
 
-/// The art of `n`'s opacity mask with [`staged`] applied; `true` when it changed.
+/// The art of `n`'s opacity mask with [`staged`] applied; `true` when it changed. A disabled mask
+/// keeps its art as it is.
 fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && !m.disabled
         && let Some(art) = staged(out, &m.art, report)
     {
         m.art = Arc::new(art);
@@ -1099,12 +1103,12 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
     false
 }
 
-/// Does `n`, its drawable type path, or anything inside it or its opacity mask, list a Rasterize effect whose image the
-/// Transform effects after it move ([`effects::rasterize_stage`])?
+/// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
+/// image the Transform effects after it move ([`effects::rasterize_stage`])?
 fn holds_stage(n: &Node) -> bool {
     effects::rasterize_stage(&n.appearance.effects).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
-        || n.extras().mask.as_ref().is_some_and(|m| holds_stage(&m.art))
+        || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
 }
 
