@@ -265,8 +265,7 @@ fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>, Vec<(String, Str
         let integrity = web_fonts::sri(sha).ok_or_else(|| format!("bad sha256 for {} {}", e.family, e.style))?;
         let scripts: Vec<String> = scripts.split(',').map(|s| format!("{:?}", s.trim())).collect();
         if e.startup || e.demand {
-            let served_path = file.strip_prefix("fonts/").unwrap_or(file);
-            served_url_rewrites.push((format!("fonts/ui/{served_path}"), web_fonts::url(sha, file)));
+            served_url_rewrites.push((web_fonts::interface_url(file), web_fonts::url(sha, file)));
         }
         let _ = writeln!(
             out,

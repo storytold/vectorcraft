@@ -179,6 +179,7 @@ mod tests {
         let dir = if dir.is_absolute() { dir } else { root.join(dir) };
         let site = tempfile::tempdir().unwrap();
         run_with(root, Some(dir.clone()), Some(site.path().to_path_buf())).unwrap();
+        assert!(!site.path().join("fonts/ui").exists(), "interface faces have no second URL copy");
 
         let list = std::fs::read_to_string(root.join("crates/text/web-fonts.txt")).unwrap();
         let manifest = std::fs::read_to_string(dir.join("fonts/manifest.txt")).unwrap();

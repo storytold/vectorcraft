@@ -84,6 +84,12 @@ pub fn url(sha256: &str, file: &str) -> String {
     format!("fonts/{}/{name}", sha256.get(..16).unwrap_or(sha256))
 }
 
+/// The provider-generated interface URL before rebinding to [`url`]. Its `Embed::serve` call uses
+/// this fixed prefix followed by the manifest path below `fonts/`.
+pub fn interface_url(file: &str) -> String {
+    format!("fonts/ui/{}", file.strip_prefix("fonts/").unwrap_or(file))
+}
+
 /// Rebind the provider-generated interface table's URL fields to the same content-addressed URLs
 /// emitted in `WEB_FONTS`.
 pub fn shared_served_urls(src: &str, rewrites: &[(String, String)]) -> String {
@@ -120,13 +126,24 @@ mod tests {
     }
 
     #[test]
-    fn served_interface_face_uses_the_document_fallback_cache_key() {
-        let sha = "63111b5b2e074dd48cc67692e0a2726d86ee94c1c37fe8598257b7b4e87e869e";
-        let shared = url(sha, "fonts/nanum/NanumGothic.ttf");
-        let served = "fonts/ui/nanum/NanumGothic.ttf".to_owned();
-        let table = format!("ServedFace {{ url: {served:?}, size: 12 }}");
-        assert_eq!(shared_served_urls(&table, &[(served, shared.clone())]), format!("ServedFace {{ url: {shared:?}, size: 12 }}"));
-        assert!(table.contains("fonts/ui/"), "the provider's pre-rewrite URL differs");
+    fn startup_and_demand_faces_share_their_content_addressed_url() {
+        let list = "startup | NanumGothic | Regular\ndemand | Noto Sans Devanagari | Regular\nbackground | Amiri | Bold\n";
+        let interface_faces = interface_faces(list).unwrap();
+        assert_eq!(interface_faces, [("NanumGothic".to_owned(), "Regular".to_owned()), ("Noto Sans Devanagari".to_owned(), "Regular".to_owned())]);
+
+        let entries = [
+            ("NanumGothic", "fonts/nanum/NanumGothic.ttf", "63111b5b2e074dd48cc67692e0a2726d86ee94c1c37fe8598257b7b4e87e869e"),
+            ("Noto Sans Devanagari", "fonts/noto/NotoSansDevanagari.ttf", "bdb350398b4b530216cadcc79117304e9eacd4d151950d0193277e18a0c0d01c"),
+        ];
+        let rewrites: Vec<_> = entries.iter().map(|(_, file, sha)| (interface_url(file), url(sha, file))).collect();
+        let provider_table =
+            entries.iter().map(|(_, file, _)| format!("ServedFace {{ url: {:?} }}", interface_url(file))).collect::<Vec<_>>().join("\n");
+        let shared_table = shared_served_urls(&provider_table, &rewrites);
+        for (_, file, sha) in entries {
+            let shared = url(sha, file);
+            assert!(shared_table.contains(&format!("url: {shared:?}")), "provider URL was not rebound to {shared}");
+        }
+        assert!(!shared_table.contains("fonts/ui/"), "the second URL namespace is eliminated");
     }
 
     #[test]

@@ -206,7 +206,7 @@ mod tests {
             assert_eq!((l.family, l.style, l.startup, l.demand), (w.family, w.style, w.startup, w.demand));
             let face = CRAFT_FONTS.iter().find(|f| f.family == w.family && f.style == w.style);
             assert_eq!(face.map(|f| f.scripts), Some(w.scripts), "{} {}: the manifest's scripts", w.family, w.style);
-            let (dir, name) = w.url.strip_prefix("fonts/").and_then(|r| r.split_once('/')).unwrap();
+            let dir = w.url.strip_prefix("fonts/").and_then(|r| r.split_once('/')).unwrap().0;
             assert!(dir.len() == 16 && dir.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", w.url);
             assert!(w.url.ends_with(".ttf") || w.url.ends_with(".otf"), "{}", w.url);
             assert!(w.integrity.starts_with("sha256-") && w.integrity.len() == "sha256-".len() + 44, "{}", w.integrity);
@@ -243,22 +243,5 @@ mod tests {
             "demand faces stay in the interface stack"
         );
         assert!(!faces.iter().any(|(family, _)| family == "Background Only"), "background faces are excluded from the interface stack");
-    }
-
-    /// Document fallback and interface fetching must use one content-addressed browser URL.
-    #[cfg(target_arch = "wasm32")]
-    #[test]
-    fn startup_font_fallback_and_interface_share_the_same_url() {
-        for served in SERVED_FONTS {
-            let web = WEB_FONTS
-                .iter()
-                .find(|web| web.family == served.family && web.style == served.style)
-                .unwrap_or_else(|| panic!("served interface face {} {} is absent from WEB_FONTS", served.family, served.style));
-            assert!(web.startup || web.demand, "{} {} is not a startup or demand face", web.family, web.style);
-            assert_eq!(served.url, web.url, "{} {} uses one URL for both consumers", web.family, web.style);
-        }
-        if let Some(nanum) = WEB_FONTS.iter().find(|web| web.family == "NanumGothic" && web.startup) {
-            assert!(SERVED_FONTS.iter().any(|served| served.family == nanum.family && served.url == nanum.url));
-        }
     }
 }
