@@ -1,0 +1,1 @@
+Warichu Settings shows Alignment as a row of icon buttons, one per alignment, instead of a dropdown. The alignments the Paragraph panel also has use its icons, and the dialog opens with no button pressed when the selected characters differ (#12457).
