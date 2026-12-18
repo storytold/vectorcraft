@@ -137,6 +137,28 @@ fn a_postscript_ai_that_names_its_prolog_without_including_it_opens_with_its_lay
     assert_eq!(tree(d.layers[1].children().unwrap()), "p");
 }
 
+#[test]
+fn a_missing_legacy_prolog_distinguishes_authored_and_generated_layer_names() {
+    // The named procset is absent, so the layer reader handles the program.
+    let authored = NAMED_PROLOG.replace("(SECTION::Cut) Ln", "(Layer 1) Ln");
+    let r = import(authored.as_bytes()).unwrap();
+    assert!(r.warnings.is_empty() && !r.preview, "{:?}", r.warnings);
+    assert_eq!(r.document.layers[0].name.as_deref(), Some("Layer 1"));
+    assert!(r.document.layers.iter().all(|l| l.extras().auto_layer_name.is_none()));
+
+    // Keep the same header and procset references, with art but no layer operators.
+    let start = NAMED_PROLOG.find("%AI5_BeginLayer").unwrap();
+    let end = NAMED_PROLOG.find("%%PageTrailer").unwrap();
+    let layerless = format!("{}10 10 m\n90 10 L\n90 90 L\n10 10 L\nS\n{}", &NAMED_PROLOG[..start], &NAMED_PROLOG[end..]);
+    let r = import(layerless.as_bytes()).unwrap();
+    assert!(r.warnings.is_empty() && !r.preview, "{:?}", r.warnings);
+    assert_eq!(r.document.layers.len(), 1);
+    let page = &r.document.layers[0];
+    assert_eq!(page.name.as_deref(), Some("Layer 1"));
+    assert_eq!(page.extras().auto_layer_name, Some(1));
+    assert_eq!(tree(page.children().unwrap()), "p");
+}
+
 /// A `.ai` in PostScript form with a pattern defined in the version 7 form (§3.4): the layer keeps
 /// its name, and the pattern is a swatch that fills the path from its offset.
 #[test]
@@ -535,6 +557,7 @@ fn a_legacy_file_without_layers_comes_in_through_its_art_on_one_layer() {
     assert!(r.warnings.is_empty() && !r.preview, "{:?}", r.warnings);
     let d = &r.document;
     assert_eq!(d.layers.len(), 1);
+    assert_eq!(d.layers[0].extras().auto_layer_name, Some(1));
     let art = d.layers[0].children().unwrap();
     assert_eq!(tree(art), "p");
     assert!(art[0].locked, "the lock is kept");

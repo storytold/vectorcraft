@@ -905,6 +905,13 @@ impl Features {
         crate::font_design::outline(path)
     }
 
+    /// Each base glyph followed by its weight masters. Incomplete rules are skipped here; export validates them.
+    pub(crate) fn weight_master_families(&self) -> Vec<Vec<char>> {
+        self.parse_metric_masters(true)
+            .map(|masters| masters.into_iter().map(|(base, sources)| std::iter::once(base).chain(sources).collect()).collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn metric_contour_glyphs(&self, allow_incomplete: bool) -> Result<std::collections::BTreeSet<char>, String> {
         let mut preserved: std::collections::BTreeSet<_> = self.glyph_metrics.keys().copied().collect();
         for (base, masters) in self.parse_metric_masters(allow_incomplete)? {

@@ -4,20 +4,8 @@ use craft_geom::kurbo::{Ellipse, Shape};
 use craft_geom::{Affine, BezPath, Point, Rect, shapes};
 use serde::{Deserialize, Serialize};
 
-use super::LayoutWork;
+use super::{LayoutWork, RepeaterGeometry};
 use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_placements, wave_guide};
-
-/// The geometry that places a Repeater's copies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RepeaterGeometry {
-    #[default]
-    Grid,
-    AlongPath,
-    OffsetPath,
-    ZigZag,
-    Waves,
-}
 
 /// The guide shape before offsets or placement. Default means the boundary for Along Path
 /// and a horizontal line for Offset Path.
@@ -97,12 +85,20 @@ impl RepeaterPath {
             && (0.0..=1000.0).contains(&self.scaling)
             && (0.001..=1e6).contains(&self.spacing)
             && (0.0..=1e6).contains(&self.gap)
-            && (!self.fixed_segment_gap || self.gap >= MIN_FIXED_SEGMENT_GAP)
             && (0.0..=1e6).contains(&self.amplitude)
             && (0.1..=256.0).contains(&self.frequency)
             && self.fixed_count <= 10_000
             && self.fixed_stripes <= 1024
             && self.fixed_segments <= 1024
+    }
+
+    pub(super) fn spacing_mode(&self) -> PathSpacing {
+        match self.mode {
+            PathMode::Nodes => PathSpacing::Nodes { segment_centers: false },
+            PathMode::NodesAndSegments => PathSpacing::Nodes { segment_centers: true },
+            PathMode::Distance if self.fixed_count > 0 => PathSpacing::Count(self.fixed_count as usize),
+            PathMode::Distance => PathSpacing::Distance(self.spacing),
+        }
     }
 
     pub(super) fn visit<'w>(
@@ -114,12 +110,7 @@ impl RepeaterPath {
         work: &mut LayoutWork<'w>,
         mut place: impl FnMut(PathPlacement, &mut LayoutWork<'w>) -> Option<bool>,
     ) -> Option<()> {
-        let spacing = match self.mode {
-            PathMode::Nodes => PathSpacing::Nodes { segment_centers: false },
-            PathMode::NodesAndSegments => PathSpacing::Nodes { segment_centers: true },
-            PathMode::Distance if self.fixed_count > 0 => PathSpacing::Count(self.fixed_count as usize),
-            PathMode::Distance => PathSpacing::Distance(self.spacing),
-        };
+        let spacing = self.spacing_mode();
         // `place` charges each sampled candidate, rejected ones included, so sampling stops at
         // the work allowance or wherever `place` stops it.
         let mut visit_guide = |guide: &BezPath, work: &mut LayoutWork<'w>| {
