@@ -349,6 +349,16 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
     reads_editing_copy(opts).then(|| decoded_copy(opened)).flatten()
 }
 
+/// Refit the editing copy only when the PDF part supplied a subset its type can use.
+pub(super) fn refit_ai_layers(
+    doc: &Document,
+    page: &Document,
+    reread: impl FnOnce(&vectorcraft_eps::PageFonts) -> Option<(Document, Vec<String>)>,
+) -> Option<(Document, Vec<String>)> {
+    let fonts = vectorcraft_eps::PageFonts::of(page);
+    if fonts.can_bind_to(doc) { reread(&fonts) } else { None }
+}
+
 /// A `.ai`, or a PDF saved with the editing data, whose PDF part can't be read (`e`, the import's
 /// error) from the editor's own copy of its art alone, as a file saved without PDF compatibility
 /// is read, its first note saying why. Else `e`: as it is when pages are picked, layers or the
@@ -482,9 +492,11 @@ impl ThreadFont {
     }
 }
 
-/// The characters a subset needs to cover. Layout can take missing spaces from a fallback face.
+/// The characters a subset needs to cover. Layout can take missing whitespace from a fallback
+/// face, and an inline graphic is drawn without a glyph.
 fn subset_chars(run: &TextRun) -> impl Iterator<Item = char> + '_ {
-    drawn_chars(&run.text, run.style.digits).filter(|ch| !ch.is_whitespace())
+    let text = if run.inline.is_some() { "" } else { run.text.as_str() };
+    drawn_chars(text, run.style.digits).filter(|ch| !ch.is_whitespace())
 }
 
 /// Does `t` set type in `font`'s family and style, and does `face` cover the glyphs it needs?
@@ -834,15 +846,17 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             if opts.embedded_fonts
                                 && vectorcraft_eps::PageFonts::wanted_by(&doc, widths().embedded())
                                 && let Ok(r) = imported()
-                                && let Some(private) = editing_copy(o, opts)
-                                && let Ok(refitted) = vectorcraft_eps::ai_layers_alone_decoded_with_fonts(
-                                    private,
-                                    &pages.sizes,
-                                    pages.user_unit,
-                                    opts.legacy_names,
-                                    widths(),
-                                    Some(&vectorcraft_eps::PageFonts::of(&r.document)),
-                                )
+                                && let Some(refitted) = refit_ai_layers(&doc, &r.document, |fonts| {
+                                    vectorcraft_eps::ai_layers_alone_decoded_with_fonts(
+                                        editing_copy(o, opts)?,
+                                        &pages.sizes,
+                                        pages.user_unit,
+                                        opts.legacy_names,
+                                        widths(),
+                                        Some(fonts),
+                                    )
+                                    .ok()
+                                })
                             {
                                 (doc, warnings) = refitted;
                             }

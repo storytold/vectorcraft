@@ -3,7 +3,7 @@
 //! is ([`crate::PageFonts`]).
 
 use kurbo::{Point, Rect, Shape};
-use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, InlineArt, Node, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
 
 use super::file_fonts::keep_copied_page_fonts;
@@ -120,6 +120,23 @@ fn type_from_the_editing_data_takes_a_subset_without_a_variation_selector_glyph(
     assert_eq!(t.plain_text(), "H\u{fe0f}i");
     let [font] = t.file_fonts_in_use() else { panic!("expected a covering file font") };
     assert_eq!(font.key, key);
+}
+
+#[test]
+fn type_with_inline_art_takes_a_subset_covering_its_text() {
+    let postscript = "PageOnlySans-Bold";
+    let page = page(postscript, "Hi");
+    let key = page.images.keys().next().unwrap();
+    let (mut doc, _) = crate::ai_alone(&editing_copy(postscript)).unwrap();
+    let id = doc.layers[0].children().unwrap()[0].id;
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a text object") };
+    t.runs.push(TextRun::inline(InlineArt::new("Mark"), t.runs[0].style.clone()));
+
+    PageFonts::of(&page).keep_in(&mut doc);
+
+    let [t] = texts(&doc)[..] else { panic!("one text object: {:?}", texts(&doc)) };
+    let [font] = t.file_fonts_in_use() else { panic!("expected a covering file font") };
+    assert_eq!(&font.key, key);
 }
 
 #[test]

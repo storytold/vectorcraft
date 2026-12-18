@@ -15,9 +15,11 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, FontMatch, MAX_FILE_GLYPHS, build_file_font, drawn_chars};
 
-/// The characters a subset needs to cover. Layout can take missing spaces from a fallback face.
+/// The characters a subset needs to cover. Layout can take missing whitespace from a fallback
+/// face, and an inline graphic is drawn without a glyph.
 fn subset_chars(run: &TextRun) -> impl Iterator<Item = char> + '_ {
-    drawn_chars(&run.text, run.style.digits).filter(|ch| !ch.is_whitespace())
+    let text = if run.inline.is_some() { "" } else { run.text.as_str() };
+    drawn_chars(text, run.style.digits).filter(|ch| !ch.is_whitespace())
 }
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes).
@@ -277,6 +279,11 @@ impl PageFonts {
         let db = FontDb::global();
         let fonts = carried.into_iter().filter_map(|name| unavailable_font_style(db, super::text::without_subset_tag(name))).collect::<HashSet<_>>();
         !fonts.is_empty() && document_art(doc).any(|root| visit(root, &fonts))
+    }
+
+    /// Does any type in `doc` qualify for one of the recovered subsets?
+    pub fn can_bind_to(&self, doc: &Document) -> bool {
+        !self.fonts.is_empty() && document_art(doc).any(|root| self.wants(root))
     }
 
     /// Give the type of `doc` (read from the same file's editing data) whose runs are set in a font

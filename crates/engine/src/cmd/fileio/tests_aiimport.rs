@@ -1942,27 +1942,27 @@ fn typed_document_in_frame(font: &str, frame: &str) -> String {
     )
 }
 
-/// A `.ai` whose PDF part draws "Hi" in a font it carries that no machine has (`Zyxwvu-Serif`: a
-/// simple TrueType font in WinAnsiEncoding, its program the bundled Source Serif 4's) and `more`
-/// (PDF content) beside it, with the art box `art`, and whose editing data ([`typed_document`])
-/// sets the same story in that font.
-fn carried_font_ai(more: &str, art: Option<[f64; 4]>) -> Vec<u8> {
+const CARRIED_FONT_TEXT: &str = "BT /F1 14 Tf 50 50 Td (Hi) Tj ET";
+
+/// A `.ai` with PDF page `content` and art box `art`. The page has an embedded font resource
+/// (`Zyxwvu-Serif`, with the bundled Source Serif 4's program) that the editing data sets type in.
+fn carried_font_ai(content: &str, art: Option<[f64; 4]>) -> Vec<u8> {
     let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
     let face = vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").unwrap();
     let widths: Vec<String> =
         (32u8..=126).map(|c| format!("{:.0}", face.advance(face.glyph_for(char::from(c))) * 1000.0 / face.units_per_em())).collect();
-    carried_font_pdf(more, art, &typed_document("Zyxwvu-Serif"), &data, &widths.join(" "))
+    carried_font_pdf(content, art, &typed_document("Zyxwvu-Serif"), &data, &widths.join(" "))
 }
 
-/// Wrap the editing copy in a PDF that draws "Hi" in the supplied embedded font.
-fn carried_font_pdf(more: &str, art: Option<[f64; 4]>, private: &str, data: &[u8], widths: &str) -> Vec<u8> {
+/// Wrap the editing copy in a PDF with the supplied embedded font as resource `/F1`.
+fn carried_font_pdf(content: &str, art: Option<[f64; 4]>, private: &str, data: &[u8], widths: &str) -> Vec<u8> {
     let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
     let n = first_extra(1);
     let page = PdfPage {
         resources: format!("/Font << /F1 {} 0 R >>", n + 1),
         entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {n} 0 R /NumBlock 1 >> >> >>"),
         art,
-        ..PdfPage::new(100.0, 100.0, &format!("{more} BT /F1 14 Tf 50 50 Td (Hi) Tj ET"))
+        ..PdfPage::new(100.0, 100.0, content)
     };
     let font = format!(
         "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Zyxwvu-Serif /FirstChar 32 /LastChar 126 /Widths [{widths}] /Encoding /WinAnsiEncoding /FontDescriptor {} 0 R >>",
@@ -1982,8 +1982,8 @@ fn carried_font_pdf(more: &str, art: Option<[f64; 4]>, private: &str, data: &[u8
 /// for a PDF part of type alone; with the PDF part's fonts off, each path uses the fallback.
 #[test]
 fn ai_type_from_the_editing_data_is_drawn_in_the_font_the_pdf_part_carries() {
-    let file = carried_font_ai("0.5 g 10 10 20 20 re f", None);
-    let type_alone = carried_font_ai("", Some([0.0, 0.0, 100.0, 100.0]));
+    let file = carried_font_ai(&format!("0.5 g 10 10 20 20 re f {CARRIED_FONT_TEXT}"), None);
+    let type_alone = carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]));
     let db = vectorcraft_text::FontDb::global();
     let carried = |doc: &Document| {
         let (mut texts, mut glyphs, mut from_file) = (0, 0, 0);
@@ -2020,6 +2020,21 @@ fn ai_type_from_the_editing_data_is_drawn_in_the_font_the_pdf_part_carries() {
     }
 }
 
+#[test]
+fn an_unused_embedded_font_resource_leaves_the_first_editing_read_as_it_is() {
+    let file = carried_font_ai("0.5 g 10 10 20 20 re f", None);
+    let opts = LoadOptions::default();
+    let first = load_with("unused.ai", &file, &LoadOptions { embedded_fonts: false, ..opts.clone() }).unwrap();
+    assert!(first.editing_data);
+    let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
+    assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
+    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+
+    let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("the unused font must not trigger a second read"));
+
+    assert!(refitted.is_none());
+}
+
 /// An editing-data area frame keeps its original height when the PDF font fits its text.
 #[test]
 fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
@@ -2047,7 +2062,7 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
     let glyphs = ['H', 'i'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 400.0 });
     let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
     let widths = "400 ".repeat(95);
-    let file = carried_font_pdf("", Some([0.0, 0.0, 100.0, 100.0]), &private, &bytes, &widths);
+    let file = carried_font_pdf(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &private, &bytes, &widths);
     let height = |options: LoadOptions| {
         let opened = load_with("short.ai", &file, &options).unwrap();
         assert!(opened.editing_data);
