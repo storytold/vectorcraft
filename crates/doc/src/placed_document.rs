@@ -802,7 +802,7 @@ fn retained_cost(read: &ReadDocument) -> usize {
     // Count every owned art root. Graph designs and mounted artwork can retain substantial
     // trees without appearing in layers, symbols, or patterns.
     let document_nodes = roots(&read.doc).fold(0usize, |n, root| n.saturating_add(root.count_with_masks()));
-    let mut nodes = read.art.count_with_masks().saturating_add(document_nodes);
+    let nodes = read.art.count_with_masks().saturating_add(document_nodes);
     let anchors = roots(&read.doc).chain(std::iter::once(&read.art)).fold(0usize, |n, root| {
         let mut count = 0usize;
         walk_all(root, &mut |node| {
