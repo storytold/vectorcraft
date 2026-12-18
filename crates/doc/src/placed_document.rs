@@ -798,8 +798,8 @@ impl Cache {
         bytes.is_none_or(|b| Arc::ptr_eq(&e.bytes, b)).then_some(e)
     }
 
-    fn insert(&mut self, e: Arc<ReadDocument>, retained_cost: usize) {
-        self.insert_with_cost_limits(e, retained_cost, CACHE_SIZE, CACHE_BYTES, CACHE_RETAINED_COST);
+    fn insert(&mut self, e: &Arc<ReadDocument>, retained_cost: usize) {
+        self.insert_with_cost_limits(e.clone(), retained_cost, CACHE_SIZE, CACHE_BYTES, CACHE_RETAINED_COST);
     }
 
     #[cfg(test)]
@@ -950,7 +950,7 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     let cost = retained_cost(&e);
     let mut cache = cache();
     crate::cancel::check().ok()?;
-    cache.insert(e.clone(), cost);
+    cache.insert(&e, cost);
     Some(e)
 }
 
@@ -989,7 +989,7 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     let cost = retained_cost(&e);
     let mut cache = cache();
     crate::cancel::check().ok()?;
-    cache.insert(e.clone(), cost);
+    cache.insert(&e, cost);
     Some(e)
 }
 
@@ -1058,7 +1058,7 @@ pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Docume
         drop_revision: DropRevision::default(),
     });
     let cost = retained_cost(&read);
-    cache().insert(read, cost);
+    cache().insert(&read, cost);
 }
 
 /// The id the read art's own nodes take (their object's, once expanded).
@@ -1446,6 +1446,28 @@ mod tests {
         assert_eq!(aggregate_limited.entries.len(), 1, "aggregate estimated cost stays bounded");
         assert!(aggregate_limited.entries.contains_key(&("newest".into(), false)), "LRU entry is evicted first");
         assert_eq!(oldest.key, "oldest", "aggregate-cost eviction preserves active readers");
+    }
+
+    #[test]
+    fn newly_primed_read_survives_count_trim_with_other_reads_pinned() {
+        let mut cache = Cache::default();
+        let pinned: Vec<_> = (0..CACHE_SIZE)
+            .map(|i| {
+                let read = cache_entry(&format!("pinned-{i}"), 1);
+                cache.insert(&read, retained_cost(&read));
+                read
+            })
+            .collect();
+        assert_eq!(cache.entries.len(), CACHE_SIZE);
+
+        let primed = cache_entry("new-prime", 1);
+        let bytes = primed.bytes.clone();
+        cache.insert(&primed, retained_cost(&primed));
+        assert_eq!(cache.entries.len(), CACHE_SIZE + 1, "active reads may temporarily exceed the soft count target");
+        drop(primed);
+
+        assert!(cache.get("new-prime", false, Some(&bytes)).is_some(), "the cache retains the primed read after the caller releases its Arc");
+        assert_eq!(pinned.len(), CACHE_SIZE, "existing prepared owners remain alive during insertion");
     }
 
     #[test]
