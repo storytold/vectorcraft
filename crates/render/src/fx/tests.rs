@@ -1428,6 +1428,7 @@ fn feather_fades_to_nothing_at_the_outline_on_a_coarse_grid() {
         assert!(edge > WHITE * 9 / 10, "the {name} outline is nearly clear: {edge}");
     }
     let row: Vec<u32> = (17..=50).map(|x| lum(feather.pixel(x, 50))).collect();
+    assert!(row.len() > 1, "the row reaches inside the object: {row:?}");
     assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
 }
 
