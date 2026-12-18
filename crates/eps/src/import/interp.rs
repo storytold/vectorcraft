@@ -1548,11 +1548,19 @@ impl<'a> Interp<'a> {
         if d.contains_key(k) {
             return Ok(());
         }
-        if d.len() < d.capacity() {
-            return Ok(());
-        }
         if d.len() >= MAX_ALLOC {
             return Err(PsError::Limit("a dictionary grew too large"));
+        }
+        // Lexer-owned names are already budgeted with their source. String keys may create a new
+        // Rc<str>; charge those bytes only when this key is the sole Rc owner, avoiding repeated
+        // charges for aliases copied from names, dictionaries, or other live objects.
+        if let Key::Name(name) = k
+            && Rc::strong_count(name) == 1
+        {
+            self.alloc(name.len())?;
+        }
+        if d.len() < d.capacity() {
+            return Ok(());
         }
         let next_len = d.len().saturating_add(1);
         // Bound HashMap growth before calling `try_reserve`, which can allocate. This generous
@@ -1762,10 +1770,11 @@ mod dictionary_accounting_tests {
         literal.try_reserve(1).unwrap();
         interp.allocated = MAX_MEMORY;
         let key = Key::name("reserved");
+        let alias = key.clone();
 
-        interp.reserve_dict_entry(&mut literal, &key).unwrap();
-        literal.insert(key.clone(), Obj::Int(1));
-        assert_eq!(literal.get(&key), Some(&Obj::Int(1)));
+        interp.reserve_dict_entry(&mut literal, &alias).unwrap();
+        literal.insert(alias.clone(), Obj::Int(1));
+        assert_eq!(literal.get(&alias), Some(&Obj::Int(1)));
     }
 }
 
