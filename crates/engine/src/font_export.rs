@@ -1055,6 +1055,33 @@ pub fn validate_png_sample(sample: &str) -> Result<(), String> {
     proof_lines(sample, true).map(|_| ())
 }
 
+/// Checks the web font package's sample limits before a save destination is chosen.
+pub fn validate_web_sample(sample: &str) -> Result<(), String> {
+    web_sample_lines(sample).map(|_| ())
+}
+
+/// The specimen's lines. A line ends at a line feed, a carriage return or both, as it does in the
+/// HTML page.
+fn web_sample_lines(sample: &str) -> Result<Vec<&str>, String> {
+    let error = || "Use 1 to 20 proof lines of up to 80 characters each.".to_owned();
+    let mut lines = Vec::new();
+    let mut rest = sample;
+    loop {
+        if lines.len() == 20 {
+            return Err(error());
+        }
+        let end = rest.find(['\r', '\n']);
+        let line = &rest[..end.unwrap_or(rest.len())];
+        if line.chars().take(81).count() > 80 {
+            return Err(error());
+        }
+        lines.push(line);
+        let Some(end) = end else { break };
+        rest = &rest[end + if rest[end..].starts_with("\r\n") { 2 } else { 1 }..];
+    }
+    Ok(lines)
+}
+
 pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
     let lines = proof_lines(sample, true)?;
     if lines.len() == 1 {
@@ -1067,6 +1094,116 @@ pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Fe
         sheet.data_mut()[start..start + row.data().len()].copy_from_slice(row.data());
     }
     Ok(sheet)
+}
+
+/// The files of a web font package: the WOFF2 and WOFF fonts, a CSS file whose `@font-face` rule
+/// lists the WOFF2 file first and the WOFF file as its fallback, and an HTML specimen that sets
+/// each sample line in the font. The specimen repeats the rule with both fonts embedded, so it
+/// opens from a local folder without a web server. The sample takes 1 to 20 lines of up to 80
+/// characters each.
+pub fn web_package_files(letters: &Letters, family: &str, pairs: &str, sample: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let lines = web_sample_lines(sample)?;
+    let crate::font_formats::WebFonts { ttf, woff2, woff } = crate::font_formats::web_fonts(letters, family, pairs)?;
+    let family = family.trim();
+    let style = letters.plan.style;
+    let stem = crate::cmd::library::file_stem_for(&format!("{family}-{}", style.label().replace(' ', "")));
+    let face = WebFace::read(&ttf, style.italic())?;
+    let url = url_path(&stem);
+    let name = css_string(family);
+    let rule = |src: &str| {
+        format!(
+            "@font-face {{\n  font-family: {name};\n  src: {src};\n  font-weight: {};\n{}  font-style: {};\n  font-display: swap;\n}}\n",
+            face.weight, face.stretch, face.style
+        )
+    };
+    let css = rule(&format!("url(\"{url}.woff2\") format(\"woff2\"), url(\"{url}.woff\") format(\"woff\")"));
+    let embedded = rule(&format!(
+        "url(\"data:font/woff2;base64,{}\") format(\"woff2\"), url(\"data:font/woff;base64,{}\") format(\"woff\")",
+        vectorcraft_format::base64_encode(&woff2),
+        vectorcraft_format::base64_encode(&woff)
+    ));
+    let title = vectorcraft_svg::xml_escape(&format!("{family} {}", style.label()));
+    let mut specimen = String::new();
+    for line in lines {
+        let text = if line.is_empty() { "&#160;".to_owned() } else { vectorcraft_svg::xml_escape(line) };
+        specimen.push_str(&format!("<p dir=\"auto\">{text}</p>\n"));
+    }
+    let shown_style = if style.italic() { "italic" } else { "normal" };
+    let html = format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<style>\n{embedded}.specimen {{ font-family: {name}; font-weight: {}; font-style: {shown_style}; font-size: 48px; line-height: 1.25; }}\n.specimen p {{ margin: 0; white-space: pre-wrap; }}\n</style>\n</head>\n<body>\n<h1>{title}</h1>\n<div class=\"specimen\">\n{specimen}</div>\n</body>\n</html>\n",
+        face.default_weight
+    );
+    Ok(vec![
+        (format!("{stem}.woff2"), woff2),
+        (format!("{stem}.woff"), woff),
+        (format!("{stem}.css"), css.into_bytes()),
+        (format!("{stem}.html"), html.into_bytes()),
+    ])
+}
+
+/// The web font package as one ZIP archive.
+pub fn web_package(letters: &Letters, family: &str, pairs: &str, sample: &str) -> Result<Vec<u8>, String> {
+    fileio::zip::store(&web_package_files(letters, family, pairs, sample)?)
+}
+
+/// The `@font-face` descriptors of a compiled face. A variable face lists its weight, width and
+/// slant axis ranges.
+struct WebFace {
+    weight: String,
+    stretch: String,
+    style: String,
+    default_weight: u16,
+}
+
+impl WebFace {
+    fn read(ttf: &[u8], italic: bool) -> Result<Self, String> {
+        use skrifa::{MetadataProvider, raw::TableProvider};
+        let font = skrifa::FontRef::new(ttf).map_err(|e| e.to_string())?;
+        let default_weight = font.os2().map_err(|e| e.to_string())?.us_weight_class();
+        let axes = font.axes();
+        let range = |tag: &[u8; 4]| axes.iter().find(|axis| axis.tag() == skrifa::Tag::new(tag)).map(|axis| (axis.min_value(), axis.max_value()));
+        let weight = range(b"wght").map_or_else(|| default_weight.to_string(), |(min, max)| format!("{min:.0} {max:.0}"));
+        let stretch = range(b"wdth").map_or_else(String::new, |(min, max)| format!("  font-stretch: {min:.0}% {max:.0}%;\n"));
+        // A negative slnt value leans to the right, which CSS writes as a positive oblique angle.
+        let style = match range(b"slnt") {
+            _ if italic => "italic".to_owned(),
+            Some((min, max)) => format!("oblique {:.0}deg {:.0}deg", 0. - max, 0. - min),
+            None => "normal".to_owned(),
+        };
+        Ok(Self { weight, stretch, style, default_weight })
+    }
+}
+
+/// A CSS string. Quotes, backslashes, angle brackets and control characters are escaped, so the
+/// string can also appear inside an HTML `style` element.
+fn css_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '<' | '>' => out.push_str(&format!("\\{:x} ", u32::from(ch))),
+            _ if ch.is_control() => out.push_str(&format!("\\{:x} ", u32::from(ch))),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A relative URL path for a file name, with every byte outside the unreserved set percent-encoded.
+fn url_path(name: &str) -> String {
+    let mut out = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
@@ -1266,8 +1403,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     }
     let family = text("family")?.ok_or_else(|| bad(cmd, "Specify a font family."))?;
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
-    let bytes = if matches!(format, "png" | "csv") {
-        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+    let bytes = if matches!(format, "png" | "csv" | "web") {
         let default: String = letters.keys().take(80).collect();
         let requested_sample = text("sample")?;
         let sample = if format == "csv" && p.get("sample").is_some() {
@@ -1275,6 +1411,13 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         } else {
             requested_sample.filter(|s| !s.is_empty()).unwrap_or(&default)
         };
+        if format == "web" {
+            let files = web_package_files(&letters, family, pairs, sample).map_err(|e| bad(cmd, e))?;
+            let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+            let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
+            return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len(),"files":names}));
+        }
+        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         if format == "csv" {
             spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
         } else {
@@ -1282,7 +1425,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         }
     } else {
         if p.get("sample").is_some() {
-            return Err(bad(cmd, "Only PNG and CSV proofs accept sample text."));
+            return Err(bad(cmd, "Only PNG proofs, CSV proofs and web font packages accept sample text."));
         }
         export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
@@ -5469,6 +5612,157 @@ mod tests {
         assert!(export_csv(Some(&"A\n".repeat(20))).is_err());
         assert!(export_csv(Some("B")).is_err());
         Ok(())
+    }
+
+    type FontTables = Vec<([u8; 4], Vec<u8>)>;
+
+    /// The tables of a WOFF file, or of a WOFF2 file with untransformed tables, with the `head`
+    /// table's checksum adjustment and created and modified times cleared.
+    fn tables_without_times(font: &[u8]) -> Result<FontTables, String> {
+        let be32 = |at: usize| -> Result<u32, String> {
+            font.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| "Truncated font".to_owned())
+        };
+        let count = usize::from(u16::from_be_bytes([font[12], font[13]]));
+        let mut tables = Vec::new();
+        if font.starts_with(b"wOFF") {
+            for row in (0..count).map(|index| 44 + 20 * index) {
+                let (offset, length) = (be32(row + 4)? as usize, be32(row + 8)? as usize);
+                tables.push((be32(row)?.to_be_bytes(), font[offset..offset + length].to_vec()));
+            }
+        } else {
+            assert_eq!(&font[..4], b"wOF2");
+            // The directory gives each table's tag (head is known tag 1) and length, and one
+            // Brotli stream holds the tables in order.
+            let mut pos = 48;
+            let mut rows = Vec::new();
+            for _ in 0..count {
+                let flags = font[pos];
+                pos += 1;
+                let tag = match flags & 63 {
+                    63 => {
+                        pos += 4;
+                        be32(pos - 4)?.to_be_bytes()
+                    }
+                    1 => *b"head",
+                    known => [0, 0, 0, known],
+                };
+                let mut length = 0;
+                loop {
+                    let byte = font[pos];
+                    pos += 1;
+                    length = (length << 7) | usize::from(byte & 127);
+                    if byte < 128 {
+                        break;
+                    }
+                }
+                rows.push((tag, length));
+            }
+            let mut stream = Vec::new();
+            brotli::BrotliDecompress(&mut &font[pos..], &mut stream).map_err(|e| e.to_string())?;
+            let mut offset = 0;
+            for (tag, length) in rows {
+                tables.push((tag, stream[offset..offset + length].to_vec()));
+                offset += length;
+            }
+        }
+        for (tag, data) in &mut tables {
+            if tag == b"head" {
+                data[8..12].fill(0);
+                data[20..36].fill(0);
+            }
+        }
+        Ok(tables)
+    }
+
+    #[test]
+    fn web_font_package_holds_both_fonts_a_matching_rule_and_the_sample_specimen() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let outline = shapes::rectangle(Rect::new(20., 50., 280., 600.));
+        let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        session.execute("document.setFontSettings", &json!({"family":"Proof Sans","sample":"A\r\n<A&>"})).map_err(|e| e.to_string())?;
+        let mut run = |params: Value| -> Result<(Value, Vec<u8>), String> {
+            let data = session.execute("document.exportFont", &params).map_err(|e| e.to_string())?;
+            let bytes = vectorcraft_format::base64_decode(data["dataBase64"].as_str().ok_or("Missing data")?).ok_or("Invalid data")?;
+            Ok((data, bytes))
+        };
+        let (result, zip) = run(json!({"format":"web"}))?;
+        let names = ["Proof Sans-Regular.woff2", "Proof Sans-Regular.woff", "Proof Sans-Regular.css", "Proof Sans-Regular.html"];
+        assert_eq!(result["files"], json!(names));
+        assert_eq!(result["glyphs"], 1);
+        let files = fileio::zip::entries(&zip)?;
+        assert_eq!(files.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), names);
+        // The package's fonts are the files the woff2 and woff formats write, apart from the time of export.
+        assert_eq!(tables_without_times(&files[0].1)?, tables_without_times(&run(json!({"format":"woff2"}))?.1)?);
+        assert_eq!(tables_without_times(&files[1].1)?, tables_without_times(&run(json!({"format":"woff"}))?.1)?);
+        let css = std::str::from_utf8(&files[2].1).map_err(|e| e.to_string())?;
+        assert!(css.contains("font-family: \"Proof Sans\";"), "{css}");
+        assert!(css.contains(r#"src: url("Proof%20Sans-Regular.woff2") format("woff2"), url("Proof%20Sans-Regular.woff") format("woff");"#), "{css}");
+        assert!(css.contains("font-weight: 400;\n  font-style: normal;"), "{css}");
+        let html = std::str::from_utf8(&files[3].1).map_err(|e| e.to_string())?;
+        // The specimen embeds both fonts in the same order, so it opens from a folder.
+        let embedded = css.replace(
+            r#"url("Proof%20Sans-Regular.woff2") format("woff2"), url("Proof%20Sans-Regular.woff") format("woff")"#,
+            &format!(
+                "url(\"data:font/woff2;base64,{}\") format(\"woff2\"), url(\"data:font/woff;base64,{}\") format(\"woff\")",
+                vectorcraft_format::base64_encode(&files[0].1),
+                vectorcraft_format::base64_encode(&files[1].1)
+            ),
+        );
+        assert!(html.contains(&format!("<style>\n{embedded}.specimen {{")), "{html}");
+        assert!(!html.contains("<link"), "{html}");
+        assert!(html.contains("<p dir=\"auto\">A</p>\n<p dir=\"auto\">&lt;A&amp;&gt;</p>\n</div>"), "{html}");
+
+        // An explicit sample replaces the saved one, and an empty one sets the mapped characters.
+        let (_, zip) = run(json!({"format":"web","sample":""}))?;
+        let html = String::from_utf8(fileio::zip::entries(&zip)?.remove(3).1).map_err(|e| e.to_string())?;
+        assert!(html.contains("<div class=\"specimen\">\n<p dir=\"auto\">A</p>\n</div>"), "{html}");
+        let (_, zip) = run(json!({"format":"web","sample":"A\n\nA\rA"}))?;
+        let html = String::from_utf8(fileio::zip::entries(&zip)?.remove(3).1).map_err(|e| e.to_string())?;
+        // Each line takes its own direction, as in the PNG proof.
+        assert!(html.contains("<p dir=\"auto\">A</p>\n<p dir=\"auto\">&#160;</p>\n<p dir=\"auto\">A</p>\n<p dir=\"auto\">A</p>"), "{html}");
+        // The specimen takes the same limits as a proof sheet, a single line included, and a bare
+        // carriage return ends a line.
+        assert!(validate_web_sample(&format!("{}A", "A\r\n".repeat(19))).is_ok());
+        for sample in ["A".repeat(81), "A\n".repeat(20), "A\r".repeat(20)] {
+            let error = run(json!({"format":"web","sample":sample})).err().ok_or("A sample past the limits exported")?;
+            assert!(error.contains("Use 1 to 20 proof lines of up to 80 characters each."), "{error}");
+        }
+        let error = run(json!({"format":"ttf","sample":"A"})).err().ok_or("A TTF export accepted a sample")?;
+        assert!(error.contains("Only PNG proofs, CSV proofs and web font packages accept sample text."), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn web_font_rule_describes_the_style_and_variable_axes() -> Result<(), String> {
+        let rect = |w| (Rect::new(20., 0., w, 650.).to_path(0.1), 600);
+        let glyphs = || Letters::from([('A', rect(300.)), ('B', rect(500.))]);
+        let css = |features: Features| -> Result<String, String> {
+            let mut letters = glyphs();
+            features.apply(&mut letters)?;
+            let files = web_package_files(&letters, "Proof", "", "AB")?;
+            let html = String::from_utf8(files[3].1.clone()).map_err(|e| e.to_string())?;
+            Ok(format!("{}{html}", String::from_utf8(files[2].1.clone()).map_err(|e| e.to_string())?))
+        };
+        let bold = css(Features { style: Style::BoldItalic, italic_angle: -12, ..Default::default() })?;
+        assert!(bold.contains("url(\"Proof-BoldItalic.woff2\")"), "{bold}");
+        assert!(bold.contains("font-weight: 700;\n  font-style: italic;"), "{bold}");
+        assert!(bold.contains("font-weight: 700; font-style: italic;"), "{bold}");
+        let variable = css(Features { weight_masters: "A=B".into(), width_axis: true, slant_axis: true, ..Default::default() })?;
+        assert!(variable.contains("font-weight: 400 900;\n  font-stretch: 75% 100%;\n  font-style: oblique 0deg 12deg;"), "{variable}");
+        // The specimen shows the default instance.
+        assert!(variable.contains("font-weight: 400; font-style: normal;"), "{variable}");
+        Ok(())
+    }
+
+    #[test]
+    fn web_font_names_are_escaped_for_css_and_urls() {
+        assert_eq!(css_string("A \"B\" \\ </style>\n"), "\"A \\\"B\\\" \\\\ \\3c /style\\3e \\a \"");
+        assert_eq!(url_path("Proof Sans-Régular_1.~"), "Proof%20Sans-R%C3%A9gular_1.~");
     }
 
     #[test]

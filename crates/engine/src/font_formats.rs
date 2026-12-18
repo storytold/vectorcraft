@@ -38,6 +38,21 @@ pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str)
     }
 }
 
+/// A compiled TTF with the WOFF2 and WOFF files that the `woff2` and `woff` formats write.
+pub(crate) struct WebFonts {
+    pub ttf: Vec<u8>,
+    pub woff2: Vec<u8>,
+    pub woff: Vec<u8>,
+}
+
+/// Compiles the TTF once and wraps it as WOFF, and compiles the WOFF2 file.
+pub(crate) fn web_fonts(letters: &Letters, family: &str, pairs: &str) -> Result<WebFonts, String> {
+    let ttf = export(letters, family, pairs, "ttf")?;
+    let woff = woff(&ttf, letters.plan.metadata.version_parts()?)?;
+    let woff2 = crate::font_design::compile_woff2(letters, family.trim(), pairs)?;
+    Ok(WebFonts { ttf, woff2, woff })
+}
+
 fn woff(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     let face = ttf_parser::RawFace::parse(ttf, 0).map_err(|e| e.to_string())?;
     let mut out = vec![0; 44 + 20 * usize::from(face.table_records.len())];
