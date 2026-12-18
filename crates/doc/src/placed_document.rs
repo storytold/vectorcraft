@@ -734,9 +734,15 @@ impl Cache {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         self.entries.insert((e.key.clone(), e.preview), Entry { e, used: self.clock });
-        // The least recently used go while over both limits.
+        self.trim(CACHE_SIZE, CACHE_BYTES);
+    }
+
+    /// Keep each limit independently bounded. Input bytes are a proxy for parsed-art memory,
+    /// while the entry cap also bounds many tiny files whose decoded documents are larger than
+    /// their source bytes.
+    fn trim(&mut self, max_entries: usize, max_bytes: usize) {
         let mut total: usize = self.entries.values().map(|x| x.e.bytes.len()).sum();
-        while self.entries.len() > CACHE_SIZE && total > CACHE_BYTES {
+        while self.entries.len() > max_entries || total > max_bytes {
             let Some(k) = self.entries.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()) else { break };
             if let Some(x) = self.entries.remove(&k) {
                 total = total.saturating_sub(x.e.bytes.len());
@@ -1185,6 +1191,40 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
 mod tests {
     use super::*;
     use crate::NodeId;
+
+    fn cache_entry(key: &str, byte_count: usize) -> Arc<ReadDocument> {
+        Arc::new(ReadDocument {
+            key: key.into(),
+            preview: false,
+            bytes: Arc::new(vec![0; byte_count]),
+            frame: Rect::new(0.0, 0.0, 1.0, 1.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(Document::new(1.0, 1.0)),
+        })
+    }
+
+    #[test]
+    fn cache_evicts_for_each_limit_and_keeps_live_readers_valid() {
+        let mut cache = Cache::default();
+        let first = cache_entry("first", 1);
+        cache.insert(first.clone());
+        for i in 0..3 {
+            cache.insert(cache_entry(&format!("tiny{i}"), 1));
+        }
+        cache.trim(3, 10);
+        assert_eq!(cache.entries.len(), 3);
+        assert!(!cache.entries.contains_key(&("first".into(), false)));
+        assert_eq!(first.key, "first", "eviction leaves active Arc readers valid");
+
+        let mut byte_limited = Cache::default();
+        let older = cache_entry("older", 4);
+        byte_limited.insert(older.clone());
+        byte_limited.insert(cache_entry("newer", 1));
+        byte_limited.trim(10, 4);
+        assert_eq!(byte_limited.entries.len(), 1);
+        assert!(byte_limited.entries.contains_key(&("newer".into(), false)));
+        assert_eq!(older.key, "older", "byte eviction leaves active Arc readers valid");
+    }
 
     fn placed(key: &str) -> PlacedDocument {
         PlacedDocument {
