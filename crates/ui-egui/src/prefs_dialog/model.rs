@@ -292,6 +292,8 @@ impl Live<'_> {
             // The Classic colour scheme has its own accent.
             "uiAccent" => crate::theme::Scheme::parse(self.text_of("uiColorScheme")).unwrap_or_default() == crate::theme::Scheme::Modern,
             "editOriginal" => !self.bool_of("editOriginalSystemDefaults"),
+            // The interval of Save Changes to File Automatically.
+            "saveToFileInterval" => self.bool_of("saveToFileAutomatically"),
             _ => true,
         }
     }
@@ -307,6 +309,8 @@ impl Live<'_> {
             // The macOS menu bar is the system's, and Alt (Option) does not reach it.
             "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
+            // The web saves by downloading: it makes no automatic saves.
+            "saveToFileAutomatically" | "saveToFileInterval" => !cfg!(target_arch = "wasm32"),
             // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
             // the label's semibold face.
             "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
