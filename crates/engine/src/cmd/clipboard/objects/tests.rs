@@ -515,3 +515,56 @@ fn gray_is_lightness_in_the_format_and_ink_in_vectorcraft() {
     assert_eq!(s.colour.space, ColourSpace::Gray);
     assert!((s.colour.components[0] - 0.2).abs() < 1e-6, "{:?}", s.colour.components);
 }
+
+/// A frame of two 40 pt columns, a one-line paragraph, then an inline table `height` high,
+/// pasted: the bounds of the table's cells.
+fn inline_table_in_columns(height: f64) -> Rect {
+    use craft_objects::model::{CellFormat, CellFormatId, Table, TableRow};
+    let text = "Heading\n\u{FFFC}";
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+    let anchor = Paragraph { table: Some(CoId(5)), ..Paragraph::default() };
+    payload.stories = vec![Story {
+        text: text.into(),
+        paragraphs: vec![Paragraph::default(), anchor],
+        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
+        frames: vec![CoId(1)],
+    }];
+    let mut table = Table::new(vec![80.0], vec![TableRow::new(height)]);
+    let black = Colour { space: ColourSpace::Gray, components: vec![0.0], profile: None, spot: None };
+    table.formats =
+        vec![CellFormat { fills: vec![CoPaint::Solid(Solid { colour: black, opacity: 1.0, swatch: None, tint: None })], ..CellFormat::default() }];
+    if let Some(cell) = table.cell_mut(0, 0) {
+        cell.format = Some(CellFormatId(0));
+    }
+    let mut node = CoNode::new(CoId(5), CoKind::Table(table));
+    node.name = "Table".into();
+    payload.inline_tables.push(node);
+    let path = SubPath::from_geom(&shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 40.0)));
+    let mut frame = Text::new(StoryId(0), Frame::Area { path });
+    (frame.columns, frame.gutter) = (std::num::NonZeroU32::new(2).unwrap(), 10.0);
+    let mut n = CoNode::new(CoId(1), CoKind::Text(frame));
+    n.transform = Some(Affine::translate((100.0, 300.0)));
+    payload.nodes = vec![n];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let mut bounds = None;
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if c.name.as_deref() == Some("Table") {
+                bounds = c.geometric_bounds();
+            }
+        });
+    }
+    bounds.expect("the table pastes as a group named after it")
+}
+
+/// An inline table goes in the column its paragraph ends in, below that paragraph, and whole to
+/// the top of the next column when the room left there is too short for it.
+#[test]
+fn an_inline_table_goes_to_the_next_column_when_it_does_not_fit() {
+    let fits = inline_table_in_columns(10.0);
+    assert!((fits.x0 - 100.0).abs() < 1e-6 && fits.y0 > 305.0 && fits.y1 <= 340.0, "{fits:?}");
+    let moved = inline_table_in_columns(30.0);
+    assert!((moved.x0 - 205.0).abs() < 1e-6 && (moved.y0 - 300.0).abs() < 1e-6, "{moved:?}");
+}

@@ -503,10 +503,13 @@ pub(super) fn prepare(r: &mut Reader, roots: &[co::Node]) {
 }
 
 /// Where a table lifted out of a story whose frames are `frames` goes, as craft-objects
-/// recommends: in the frame that shows the end of paragraph `after`, its top just below that
-/// paragraph's last line (the top of the first frame when `after` is `None`) and its start side,
-/// by the table's direction, at the frame's start edge. The frame's id and the table's transform
-/// in the frame node's own space; `None` when no frame of the story pastes as type.
+/// recommends, read per column: in the column that shows the end of paragraph `after`, its top
+/// just below that paragraph's last line (the top of the first column when `after` is `None`) and
+/// its start side, by the table's direction, at the column's start edge. A table taller than the
+/// room left there goes whole to the top of the next column, of that frame or the story's next,
+/// that is tall enough, as a story moves a table that doesn't fit; when none is, it stays below
+/// the paragraph. The frame's id and the table's transform in the frame node's own space; `None`
+/// when no frame of the story pastes as type.
 pub(super) fn inline_table_place(r: &Reader, frames: &[co::NodeId], after: Option<usize>, table: &co::Table) -> Option<(co::NodeId, Affine)> {
     let shown: Vec<(co::NodeId, &TextObject)> = frames.iter().filter_map(|id| Some((*id, r.texts.get(id)?))).collect();
     let refs: Vec<&TextObject> = shown.iter().map(|(_, t)| *t).collect();
@@ -528,28 +531,41 @@ pub(super) fn inline_table_place(r: &Reader, frames: &[co::NodeId], after: Optio
     }
     let (id, t) = *shown.get(at)?;
     let layout = vectorcraft_text::layout(FontDb::global(), t);
-    let area = match &t.kind {
-        TextKind::Area { frame } => frame.bounds(),
-        _ => None,
-    };
-    let top = match local {
-        Some(p) => {
-            let text = t.plain_text();
-            let start: usize = text.split('\n').take(p).map(|s| s.len() + 1).sum();
-            let end = start + text[start..].find('\n').unwrap_or(text.len() - start);
-            let line = layout.lines.iter().rev().find(|l| l.start >= start && l.end <= end).or(layout.lines.last());
-            line.map(|l| l.baseline + l.descent)
-        }
-        None => None,
-    };
-    let top = top.or(area.map(|b| b.y0)).or(layout.lines.first().map(|l| l.baseline - l.ascent)).unwrap_or(0.0);
-    let (left, right) = area.map_or((layout.bounds.x0, layout.bounds.x1), |b| (b.x0, b.x1));
-    let x = match table.direction {
-        co::Direction::Rtl => right - table.columns.iter().sum::<f64>(),
-        _ => left,
-    };
+    // Paragraph `after`'s last line: below it, in its column.
+    let line = local.and_then(|p| {
+        let text = t.plain_text();
+        let start: usize = text.split('\n').take(p).map(|s| s.len() + 1).sum();
+        let end = start + text[start..].find('\n').unwrap_or(text.len() - start);
+        layout.lines.iter().rev().find(|l| l.start >= start && l.end <= end).or(layout.lines.last())
+    });
     // Pasted type is horizontal: its lines' space is its text space.
-    Some((id, t.xf * Affine::translate((x, top))))
+    let placed = |t: &TextObject, column: Rect, top: f64| {
+        let x = match table.direction {
+            co::Direction::Rtl => column.x1 - table.width(),
+            _ => column.x0,
+        };
+        t.xf * Affine::translate((x, top))
+    };
+    let column = line.map_or(0, |l| l.region);
+    let Some(&first) = layout.frames.get(column) else {
+        // Point and on-path type have no columns: below the line, at the text's start edge.
+        let top = line.map(|l| l.baseline + l.descent).or(layout.lines.first().map(|l| l.baseline - l.ascent)).unwrap_or(0.0);
+        return Some((id, placed(t, layout.bounds, top)));
+    };
+    let top = line.map_or(first.y0, |l| l.baseline + l.descent);
+    let height = table.height();
+    if top + height <= first.y1 + 1e-6 {
+        return Some((id, placed(t, first, top)));
+    }
+    // The columns after it, in this frame and then the story's later frames.
+    let later = layout.frames[column + 1..].iter().map(|c| (id, t, *c));
+    let next_frames =
+        shown[at + 1..].iter().flat_map(|&(id, t)| vectorcraft_text::layout(FontDb::global(), t).frames.into_iter().map(move |c| (id, t, c)));
+    let fits = later.chain(next_frames).find(|(_, _, c)| height <= c.height() + 1e-6);
+    Some(match fits {
+        Some((id, t, c)) => (id, placed(t, c, c.y0)),
+        None => (id, placed(t, first, top)),
+    })
 }
 
 /// Every text node among `nodes` and their members, by id. Fallbacks hold no text.
