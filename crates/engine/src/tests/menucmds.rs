@@ -4159,6 +4159,23 @@ fn change_case_changes_only_the_selected_characters() {
     assert_eq!(plain(&s, u), "other");
 }
 
+/// A `start` or `end` inside a character is refused, and the text and its undo history stay as they
+/// are: `ſ` takes two bytes, and upper case would replace all of it with `S`.
+#[test]
+fn change_case_refuses_a_range_that_splits_a_character() {
+    let mut s = session();
+    let t = text(&mut s, "ſtop");
+    let undo = history(&s);
+    for (start, end) in [(0, 1), (1, 3), (1, 1)] {
+        let err = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": start, "end": end})).unwrap_err().to_string();
+        assert!(err.contains("inside a character"), "{start}..{end}: {err}");
+        assert_eq!((plain(&s, t), history(&s)), ("ſtop".to_string(), undo), "{start}..{end}");
+    }
+    let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 2})).unwrap();
+    assert_eq!(plain(&s, t), "Stop");
+    assert_eq!(done["end"], json!(1), "where the changed characters end");
+}
+
 /// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence
 /// case leaves the first word of a frame that starts mid-sentence in lower case.
 #[test]
@@ -4186,6 +4203,31 @@ fn change_case_reads_the_frames_of_a_threaded_story_as_one_text() {
     let word = first + second[first..].find(' ').unwrap_or(second.len() - first);
     s.execute("type.changeCase", &json!({"case": "sentence", "id": b.0, "start": first, "end": word})).unwrap();
     assert_eq!(plain(&s, b), second, "the sentence started in the first frame");
+}
+
+/// Change Case over every frame of a threaded story looks up which frame follows which once for the
+/// command, not once for each frame.
+#[test]
+fn change_case_goes_through_the_threads_once_for_many_frames() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(6);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let mut frames = vec![a];
+    for k in 0..5 {
+        frames.push(rect(&mut s, 200.0 + 160.0 * f64::from(k), 10.0, 150.0, 60.0));
+    }
+    sel(&mut s, &frames);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, frames[3]).trim().is_empty(), "the story runs on into the fourth frame");
+    let ids: Vec<u64> = frames.iter().map(|f| f.0).collect();
+    let scans = crate::cmd::threads::thread_scans();
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": ids})).unwrap();
+    assert_eq!(crate::cmd::threads::thread_scans() - scans, 1, "the threads are gone through once");
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    let read: String = frames.iter().map(|f| plain(&s, *f)).collect();
+    assert_eq!(read, expected[..read.len()], "the frames read as one text");
 }
 
 /// Georgian has no word capitals: title and sentence case leave Mkhedruli lower case (and bring

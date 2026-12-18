@@ -227,14 +227,17 @@ pub struct CanvasCache {
     pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
     /// The identity of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
     /// the menus' state key leaves such a release out, unless its press came away from the canvas or the tool edits
-    /// text (`menus::model::last_press`).
+    /// text and the release changed the caret's facts (`menus::model::last_press`).
     pub(crate) pressed_at: Option<InputPass>,
     /// The identity and button mask of the last pass with presses on an unobstructed canvas. The menus use the mask
-    /// to track presses away from the canvas and count canvas presses during text editing (`menus::model::last_press`).
+    /// to track presses away from the canvas and to check canvas presses during text editing (`menus::model::last_press`).
     pub(crate) pointer_presses_at: Option<(InputPass, u8)>,
     /// The identity of the last pass in which the canvas or nothing had the focus, so that the canvas or the app's
     /// shortcuts took its keys: the menus' state key leaves those keys out (`menus::model::last_press`).
     pub(crate) keys_at: Option<InputPass>,
+    /// The identity of the last pass in which the Type tool's editor held the focus, so that the edit took its keys:
+    /// the menus check what those keys changed in the text (`menus::model::last_press`).
+    pub(crate) type_keys_at: Option<InputPass>,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
     /// next reading; `None` before the first pass.
     pub host_caps_lock: Option<bool>,

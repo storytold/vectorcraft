@@ -193,6 +193,7 @@ impl VectorcraftApp {
                 pressed_at: None,
                 pointer_presses_at: None,
                 keys_at: None,
+                type_keys_at: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
                 scroll_bar_strips: (0.0, 0.0),
@@ -284,6 +285,7 @@ impl VectorcraftApp {
             retype_runs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
+            autosave: Default::default(),
             recovery: Default::default(),
             closing: None,
             prefs: None,
@@ -755,6 +757,9 @@ impl VectorcraftApp {
         }
         if let Some(wait) = recovery::frame(self, now) {
             // The timer and heartbeat run in an idle window too.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        if let Some(wait) = crate::autosave::frame(self, now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
         crate::keymap::note_os(ctx);
