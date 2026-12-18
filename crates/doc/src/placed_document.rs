@@ -1518,7 +1518,6 @@ mod tests {
         source.insert(Some(layer), 0, node.clone()).unwrap();
         let prepared = source.with_placed_art().into_owned();
         let held = prepared.mounted_placement(&p).expect("with_placed_art retains the loaded read").clone();
-        assert!(Arc::ptr_eq(&held, prepared.mounted_placement(&p).unwrap()), "the prepared output owns the same read Arc");
         let prepared_bytes = &prepared.images.get(&p.key).expect("prepared placement bytes").bytes;
         assert!(Arc::ptr_eq(prepared_bytes, &held.bytes), "the retained read is bound to the prepared source bytes");
         cache().entries.remove(&(p.key.clone(), false));
@@ -2036,16 +2035,21 @@ mod tests {
             d.insert(Some(layer), i, Node::new(NodeId(100 + i as u64), NodeKind::PlacedDocument(Box::new(placed(&key))))).unwrap();
         }
         let prepared = d.with_placed_art();
-        let _scope = prepared.use_prepared_placed_reads();
         let mut empty = 0;
         let mut scoped_reads = 0;
-        prepared.visit_placed(|n, p| {
-            let bytes = &prepared.images.get(&p.key).expect("placed file bytes").bytes;
-            scoped_reads += usize::from(prepared_read(p, Some(bytes)).is_some());
-            empty += usize::from(p.art(n).is_empty());
-        });
+        {
+            let _scope = prepared.use_prepared_placed_reads();
+            prepared.visit_placed(|n, p| {
+                let bytes = &prepared.images.get(&p.key).expect("placed file bytes").bytes;
+                scoped_reads += usize::from(prepared_read(p, Some(bytes)).is_some());
+                empty += usize::from(p.art_in(n, Some(&prepared)).is_empty());
+            });
+        }
         assert_eq!(scoped_reads, n, "the render scope retains every read beyond the global LRU count target");
-        assert_eq!(empty, 0, "every file of the document is kept read");
+        assert_eq!(empty, 0, "every file expands through the prepared document");
+        let mut legacy_empty = 0;
+        d.visit_placed(|n, p| legacy_empty += usize::from(p.art(n).is_empty()));
+        assert_eq!(legacy_empty, 0, "legacy art lookup uses the globally discoverable retained reads after scope exit");
     }
 
     #[test]
