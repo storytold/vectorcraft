@@ -954,6 +954,10 @@ pub struct UiState {
     /// File → Open Recent Files, most recent first.
     #[serde(default)]
     pub recent_files: Vec<String>,
+    /// UTF-8 paths resolved on disk when entries in [`Self::recent_files`] were noted.
+    /// File → Open Recent Files uses matching cached paths to find entries to resolve again.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub recent_keys: HashMap<String, String>,
     /// The folder each kind of file pick chose last, by the pick's purpose: the next pick of that
     /// kind starts there (the desktop host's file service).
     #[serde(default)]
@@ -1776,6 +1780,7 @@ impl Default for UiState {
             legacy_shortcuts: LegacyShortcuts::default(),
             touch_workspace_restore: None,
             recent_files: vec![],
+            recent_keys: HashMap::new(),
             last_folders: HashMap::new(),
             recent_fonts: vec![],
             recent_commands: vec![],
