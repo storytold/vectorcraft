@@ -116,7 +116,8 @@ impl VectorcraftApp {
                     },
                 ))
             }
-        };
+        }
+        .limits(crate::sysclip::CLIPBOARD_LIMITS);
         // PLAN: the hosts (hub-w3) replace `host` with the one they build (files, settings, jobs); every frame installs it through `frame_input`.
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
         Self {

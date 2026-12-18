@@ -44,6 +44,11 @@ pub fn register_formats() {
     VECTORCRAFT_CLIP.register();
 }
 
+/// The system clipboard's size limits: craft-libs' defaults, which the other Craft apps copy and
+/// paste under too. Copy leaves out VectorCraft's copy or the objects when larger than
+/// `app_bytes` ([`copy_parts`]), and a paste reads either up to the same size, on Windows too.
+pub const CLIPBOARD_LIMITS: ClipboardLimits = ClipboardLimits::DEFAULT;
+
 /// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
 /// Craft apps' objects ([`CRAFT_OBJECTS`]), then SVG, PDF, PNG and EMF as Include SVG Code (`svg`),
 /// On Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them
@@ -1039,7 +1044,7 @@ impl VectorcraftApp {
         let svg = self.session.prefs.copy_as_svg && !svg_refused;
         let (pdf, emf) = (self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
         let notes = Arc::new(Mutex::new(snapshot.copy_note().into_iter().collect::<Vec<_>>()));
-        let parts = copy_parts(&snapshot, svg, pdf, emf, ClipboardLimits::DEFAULT.app_bytes, &notes);
+        let parts = copy_parts(&snapshot, svg, pdf, emf, CLIPBOARD_LIMITS.app_bytes, &notes);
         let latest = self.clipboard_publishing.latest.clone();
         let n = latest.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.clipboard_publishing.pending = true;

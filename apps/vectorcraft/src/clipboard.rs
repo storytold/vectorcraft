@@ -24,6 +24,7 @@ use std::path::PathBuf;
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, LaterRead, SystemClipboard, TryLaterRead};
 use vectorcraft_engine::cmd::clipboard::{BITMAP, COPIES, FILE_HEAD, Flavour, PNG, TEXT, file_flavour};
+use vectorcraft_ui_egui::sysclip::CLIPBOARD_LIMITS;
 #[cfg(windows)]
 use vectorcraft_ui_egui::sysclip::{ClipboardReadError, DeferredClipboardRead};
 
@@ -227,21 +228,28 @@ fn bounded(f: Flavour, limit: u64) -> Result<Flavor, ClipboardError> {
 /// and a copy have their own limits: [`foreign_limit`]).
 const MAX_BYTES: usize = 64 << 20;
 
-/// The most bytes a paste takes of a format `mime` from another app: `own` for a bitmap or a copy
-/// ([`COPIES`]), which have limits of their own, and at most [`MAX_BYTES`] for any other.
-fn foreign_limit(mime: &str, own: u64) -> u64 {
-    if mime == BITMAP || mime == PNG || COPIES.contains(&mime) { own } else { own.min(MAX_BYTES as u64) }
+/// The most bytes a paste takes of a format `mime` from another app: for a copy ([`COPIES`]) what
+/// Copy writes of one ([`CLIPBOARD_LIMITS`]), for a bitmap `bitmap`, for any other [`MAX_BYTES`].
+fn foreign_limit(mime: &str, bitmap: u64) -> u64 {
+    if COPIES.contains(&mime) {
+        CLIPBOARD_LIMITS.app_bytes
+    } else if mime == BITMAP || mime == PNG {
+        bitmap
+    } else {
+        MAX_BYTES as u64
+    }
 }
 
 /// The limit a read of the first of `mimes` runs under, given the caller's `limit`: the largest of
-/// their [`foreign_limit`]s. The format read is then held to its own ([`within_limit`]).
+/// their [`foreign_limit`]s, a bitmap's the caller's. The format read is then held to its own
+/// ([`within_limit`]).
 fn read_limit(mimes: &[&str], limit: u64) -> u64 {
-    mimes.iter().map(|mime| foreign_limit(mime, limit)).max().unwrap_or(0)
+    mimes.iter().map(|mime| foreign_limit(mime, limit).min(limit)).max().unwrap_or(0)
 }
 
 /// `f`, unless it is more than its [`foreign_limit`] under the caller's `limit`.
 fn within_limit(f: Flavor, limit: u64) -> Result<Flavor, ClipboardError> {
-    let limit = foreign_limit(&f.mime, limit);
+    let limit = foreign_limit(&f.mime, limit).min(limit);
     if f.data.len() as u64 > limit {
         return Err(ClipboardError::TooLarge { limit });
     }
@@ -506,7 +514,7 @@ mod win {
 
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardReadError, ClipboardStamp, DeferredClipboardRead, Flavor, MAX_BYTES, MAX_URIS, PNG, TEXT,
-        TryLaterRead, after_files, asked, bounded, copied_file, copied_paths, first_read, open_ui_clipboard, same_offer, takes_files,
+        TryLaterRead, after_files, asked, bounded, copied_file, copied_paths, first_read, foreign_limit, open_ui_clipboard, same_offer, takes_files,
     };
 
     /// The most bytes of pixels a paste takes from a bitmap the clipboard holds, VectorCraft's own
@@ -618,8 +626,8 @@ mod win {
     }
 
     /// The first of `mimes` the offer `copied` captured holds: a copied file that is art, else the
-    /// first format that reads ([`first_read`]), each at most [`MAX_BYTES`]; a PNG or a bitmap's
-    /// pixels at most [`MAX_BITMAP_BYTES`], so any image whose pixels fit also pastes from its PNG.
+    /// first format that reads ([`first_read`]), each at most its [`foreign_limit`]; a PNG or a
+    /// bitmap's pixels at most [`MAX_BITMAP_BYTES`], so any image whose pixels fit also pastes from its PNG.
     /// A PNG over its limit is not read again as the bitmap, whose read takes the PNG first. The file list and the formats are each read in one opening of the clipboard
     /// checked against `copied` ([`with_unchanged`]); the copied files are read from disk between
     /// them, with the clipboard closed.
@@ -634,7 +642,7 @@ mod win {
         if let Some(f) = copied_file(paths, mimes) {
             return Ok(Some(bounded(f, MAX_BYTES as u64)?));
         }
-        let limit = |mime: &str| if mime == BITMAP || mime == PNG { MAX_BITMAP_BYTES } else { MAX_BYTES as u64 };
+        let limit = |mime: &str| foreign_limit(mime, MAX_BITMAP_BYTES);
         let formats = with_unchanged(copied, mode, || {
             let mut png_too_large = false;
             first_read(asked(mimes), |mime| {
@@ -1148,6 +1156,18 @@ mod tests {
         cb.system.flavors.push(Flavor::new(TEXT, b"text".to_vec()));
         cb.system.files_fail = Some(ClipboardError::Busy);
         assert_eq!(cb.read(&PASTE_ORDER, u64::MAX).err(), Some(ClipboardError::Busy));
+    }
+
+    /// A copy (VectorCraft's own or the Craft apps' objects) pastes up to the size Copy writes one
+    /// at ([`CLIPBOARD_LIMITS`]), in this process's reads and in the Windows offer read.
+    #[test]
+    fn a_copy_pastes_up_to_the_size_copy_writes_it_at() {
+        for mime in COPIES {
+            assert_eq!(foreign_limit(mime, 0), CLIPBOARD_LIMITS.app_bytes, "{mime}");
+        }
+        let large = vec![0; MAX_BYTES + 1];
+        let mut cb = fake_clipboard(Fake { flavors: vec![Flavor::new(COPIES[0], large)], ..Fake::default() });
+        assert!(cb.read(&[COPIES[0]], CLIPBOARD_LIMITS.app_bytes).unwrap().is_some());
     }
 
     /// Another app's PDF of more than [`MAX_BYTES`] is refused under the caller's larger limit, at
