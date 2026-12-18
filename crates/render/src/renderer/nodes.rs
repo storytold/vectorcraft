@@ -22,7 +22,7 @@ type ClipPaintParts = (Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// The key of `a`'s cull bounds in [`Renderer::geom`]: its address, and in its lowest bits what the
 /// bounds depend on besides `a`. For an object other than a path that is the mode it is measured in
-/// ([`LayerMode`]): it sets the mode of the layers in it ([`LayerMode::inside`]), a group's included, and
+/// ([`LayerMode`]): it sets the mode of the layers in it ([`enter_layer`]), a group's included, and
 /// whether placed documents are crossed ([`vectorcraft_doc::placed_document::Crossed`]), since the
 /// art its effects make from a placed document in it is the crossed box then. Placed documents are
 /// crossed only in a mode. A node's address is aligned to 8 bytes, so no other node has that key.
