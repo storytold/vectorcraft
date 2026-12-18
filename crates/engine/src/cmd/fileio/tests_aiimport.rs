@@ -3239,7 +3239,43 @@ fn a_native_thread_drops_a_stale_reference_when_rebinding_a_covering_subset() {
     let last = imported_frame(&doc, b);
     assert_eq!(last.plain_text(), "HXi");
     assert!(last.runs.iter().any(|r| r.style.font_family == stale.family && r.text.contains('X')));
-    assert_eq!(last.file_fonts_in_use(), [chosen], "the stale subset has no glyph for X");
+    assert_eq!(last.file_fonts_in_use(), [chosen], "the changed frame keeps only its measuring subset");
+}
+
+#[test]
+fn a_native_thread_drops_a_locally_covering_subset_when_the_frames_text_changes() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 1000.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut partial = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    partial.family = "Zyxwvu Locally Covered".into();
+
+    // Only the first line fits here. The partial subset covers i on the second line but lacks X on the first.
+    let NodeKind::Text(first) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    first.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    first.area.first_baseline_min = 20.0;
+    let mut base = first.runs[0].style.clone();
+    base.leading = Some(100.0);
+    let mut alternate = base.clone();
+    alternate.font_family = partial.family.clone();
+    first.runs = vec![
+        vectorcraft_doc::TextRun::new("H", base.clone()),
+        vectorcraft_doc::TextRun::new("X", alternate.clone()),
+        vectorcraft_doc::TextRun::new("\nH", base),
+        vectorcraft_doc::TextRun::new("i", alternate.clone()),
+    ];
+    first.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![chosen.clone()], &first.plain_text())));
+
+    let NodeKind::Text(last) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    last.runs[0].style = alternate;
+    last.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![partial.clone()], &last.plain_text())));
+    assert_eq!(last.file_fonts_in_use(), std::slice::from_ref(&partial));
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    assert_eq!(imported_frame(&doc, a).plain_text(), "HX\n");
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "Hii");
+    assert_eq!(last.file_fonts_in_use(), [chosen], "the changed frame drops the subset that only covers its own slice");
 }
 
 #[test]

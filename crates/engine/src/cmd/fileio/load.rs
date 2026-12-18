@@ -450,9 +450,10 @@ pub(super) fn editing_only_attachment(opened: &vectorcraft_pdf::Opened) -> Optio
 
 /// Imports use the first carried subset that covers the thread's text in a missing family and
 /// style. Native files use a covering subset when every active binding for that family and style
-/// names its key. When rebinding a native frame, keep its other active bindings if its text is
-/// unchanged or their subsets cover the new text. A restored editing copy keeps its saved text
-/// and recomputes the frame properties that depend on the rest of the thread.
+/// names its key. A native frame whose text changes uses substitutes for families and styles
+/// without a measuring subset. A frame whose text stays the same keeps its other active bindings.
+/// A restored editing copy keeps its saved text and recomputes the frame properties that depend on
+/// the rest of the thread.
 pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, imported: bool) {
     if doc.text_threads.is_empty() {
         return;
@@ -473,8 +474,9 @@ pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, import
 }
 
 /// Reflow the threads of `doc` that changed since `before` ([`crate::cmd::threads::reflow`]),
-/// using the native binding rules in [`initialize_file_threads`]. A frame that keeps its text
-/// keeps its active bindings, including partial subsets. Unchanged threads keep their frames.
+/// using the native binding rules in [`initialize_file_threads`]. A frame whose text changes draws
+/// in the measuring subsets and substitutes used to fit it. A frame that keeps its text keeps
+/// its active bindings, including partial subsets. Unchanged threads keep their frames.
 pub(crate) fn reflow_threads_keeping_file_fonts(before: &Document, doc: &mut Document) {
     // Reflow's rule for a changed thread, read before any frame is prepared.
     let carried = carry_file_fonts_through_threads(doc, false, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
@@ -636,9 +638,9 @@ fn carry_file_fonts_through_threads(doc: &mut Document, imported: bool, flows: i
 
 /// After flow, clear the runs' temporary face IDs and bind the chosen subsets for the text each
 /// frame now holds. Imports also bind fallbacks for installed faces. When a native frame receives
-/// a chosen subset, keep previously active references for other families and styles if the text
-/// is unchanged or their faces cover the new text. Without a chosen subset, its remaining saved
-/// bindings keep their old hash.
+/// a chosen subset, keep previously active references for other families and styles only if the
+/// frame's text is unchanged. Without a chosen subset, its remaining saved bindings keep their
+/// old hash.
 fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>) {
     if carried.is_empty() {
         return;
@@ -654,16 +656,10 @@ fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>) {
             let mut fonts = file_fonts_for_frame(t, &fonts);
             if !fonts.is_empty() {
                 let text = t.plain_text();
-                let text_unchanged = original_text.as_deref() == Some(text.as_str());
-                if let Some(saved) = t.file_fonts.take() {
-                    fonts.extend(saved.fonts.into_iter().filter(|font| {
-                        active_keys.contains(&font.key)
-                            && (text_unchanged
-                                || images
-                                    .get(&font.key)
-                                    .and_then(|blob| db.keep_file_font(blob))
-                                    .is_some_and(|face| file_font_covers(font, &face, t)))
-                    }));
+                if original_text.as_deref() == Some(text.as_str())
+                    && let Some(saved) = t.file_fonts.take()
+                {
+                    fonts.extend(saved.fonts.into_iter().filter(|font| active_keys.contains(&font.key)));
                 }
                 t.file_fonts = Some(Box::new(FileFonts::new(fonts, &text)));
                 db.bind_file_fonts(t, |key| images.get(key));

@@ -310,8 +310,12 @@ fn refreshing_fonts_keeps_the_carried_font_when_threaded_text_flows() {
     let first_text = first.plain_text();
     assert_eq!(format!("{first_text}{}", last.plain_text()), story);
     assert!(!first_text.is_empty() && first_text.len() < first_len, "the wide subset pushes text into the second frame");
+    let db = FontDb::global();
     for frame in [first, last] {
         assert!(frame.file_fonts_in_use().contains(&font));
+        let laid = vectorcraft_text::layout(db, &frame);
+        assert!(!laid.glyphs.is_empty());
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)));
     }
 }
 
