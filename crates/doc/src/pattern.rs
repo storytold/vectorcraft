@@ -1593,8 +1593,15 @@ impl RepeatSpec {
         if !symbols.measures_exact_geometry() {
             return self.template_bounds(symbols, to_frame, pad());
         }
-        // Reserve the work of fitting the named sources, which measures them in the Template's axes.
-        let fitting = self.repeated().iter().fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, true)));
+        // Reserve the work of fitting the sources named by an area, which measures them in the
+        // Template's axes ([`Self::template_sources`]).
+        let RepeatKind::Repeater(grid) = &self.kind else { return None };
+        let names: HashSet<_> = grid.template.as_deref().map(|t| t.areas().iter().map(|area| area.name.as_str()).collect()).unwrap_or_default();
+        let fitting = self
+            .repeated()
+            .iter()
+            .filter(|node| template_name(node).is_some_and(|name| names.contains(name)))
+            .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, true)));
         if symbols.charge_repeat_measurement(fitting).is_none() {
             return self.interrupted_template_bounds(to_frame, pad);
         }
@@ -2895,6 +2902,37 @@ mod tests {
         grid.clipped = true;
         let clipped = Node::new(NodeId(21), NodeKind::Repeat(repeat));
         assert_eq!(clipped.geometric_bounds_with(&symbols), Some(Rect::new(0.0, 0.0, 30.0, 30.0)));
+    }
+
+    #[test]
+    fn exact_template_bounds_reserve_fitting_only_for_named_sources() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+
+        let mut tile = sq(0.0, 0.0, 10.0);
+        Arc::make_mut(&mut tile).name = Some("Tile".into());
+        // A source no area names is not fitted, however dense it is.
+        let anchors = 200_000;
+        let mut dense = craft_geom::BezPath::new();
+        dense.move_to((0.0, 0.0));
+        for i in 1..anchors {
+            dense.line_to((i as f64 * 1e-3, (i % 2) as f64));
+        }
+        let unnamed = Arc::new(Node::path(NodeId(3), craft_geom::PathData::from_bezpath(&dense), Appearance::default_art()));
+        let mut repeat = RepeatSpec::repeater(vec![tile, unnamed], sq(0.0, 0.0, 30.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.clipped = false;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) }]).map(Box::new);
+        let doc = Document::new(100.0, 100.0);
+        let node = Node::new(NodeId(20), NodeKind::Repeat(repeat.clone()));
+        let drawn = repeat.expand(Some(&doc)).iter().filter_map(|copy| copy.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap();
+
+        // Leave less work than measuring the unnamed source takes.
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - anchors / 2).unwrap();
+        let measured = node.geometric_bounds_with(&limited).unwrap();
+        assert!(!limited.geometric_work_limit_hit());
+        assert!(measured.inflate(1e-9, 1e-9).contains_rect(drawn) && drawn.inflate(1e-9, 1e-9).contains_rect(measured), "{measured:?} {drawn:?}");
     }
 
     #[test]
