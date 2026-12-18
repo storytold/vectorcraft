@@ -1826,6 +1826,8 @@ mod dictionary_accounting_tests {
         let mut interp = Interp::new(b"", GState::default(), out);
         let d = interp.user.clone();
         let key = Key::name("accounting-test");
+        let Key::Name(name) = &key else { panic!("the accounting key is a name") };
+        let name_charge = name.len() + 6 * std::mem::size_of::<usize>();
         let before = interp.allocated;
         let capacity_before = d.borrow().capacity();
 
@@ -1833,7 +1835,7 @@ mod dictionary_accounting_tests {
         let after_insert = interp.allocated;
         let capacity_after = d.borrow().capacity();
         let raw_growth = dict_raw_buckets(capacity_after) - dict_raw_buckets(capacity_before);
-        assert_eq!(after_insert - before, raw_growth * dict_bucket_bytes());
+        assert_eq!(after_insert - before, name_charge + raw_growth * dict_bucket_bytes());
 
         interp.insert(&d, key.clone(), Some(Obj::Int(2))).unwrap();
         assert_eq!(interp.allocated, after_insert);
@@ -1896,8 +1898,10 @@ mod dictionary_accounting_tests {
         let mut interp = Interp::new(b"", GState::default(), out);
         let mut literal = Dict::new();
         literal.try_reserve(1).unwrap();
-        interp.allocated = MAX_MEMORY;
         let key = Key::name("reserved");
+        let Key::Name(name) = &key else { panic!("the reserved key is a name") };
+        interp.charge_name(name).unwrap();
+        interp.allocated = MAX_MEMORY;
         let alias = key.clone();
 
         interp.reserve_dict_entry(&mut literal, &alias).unwrap();
