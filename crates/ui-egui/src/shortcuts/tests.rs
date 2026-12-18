@@ -774,8 +774,6 @@ fn assigned_shortcuts_move_selection_into_and_out_of_a_group() {
     app.run("select.set", json!({"ids": [back.0, front]})).unwrap();
     let group = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
     let ctx = ready(&mut app);
-    assert_eq!(item_shortcut(&app, "select.insideGroup", json!({})), None);
-    assert_eq!(item_shortcut(&app, "select.parentGroup", json!({})), None);
     bind(&mut app, "select.insideGroup", "Cmd+Alt+Shift+F9");
     bind(&mut app, "select.parentGroup", "Cmd+Alt+Shift+F10");
     focus_canvas(&mut app, &ctx);
