@@ -1304,8 +1304,10 @@ mod tests {
             doc: Arc::new(doc.clone()),
         };
         let mut masked_doc = doc;
-        let mut masked = Node::group(NodeId(1), vec![]);
-        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::group(NodeId(2), vec![]), true)));
+        let masked_id = masked_doc.alloc_id();
+        let mask_id = masked_doc.alloc_id();
+        let mut masked = Node::group(masked_id, vec![]);
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::group(mask_id, vec![]), true)));
         let layer = masked_doc.layers[0].id;
         masked_doc.insert(Some(layer), 0, masked).unwrap();
         let masked = ReadDocument { doc: Arc::new(masked_doc), ..unmasked.clone() };
