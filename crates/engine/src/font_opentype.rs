@@ -61,6 +61,62 @@ pub struct Features {
     pub preview_slant: i8,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ligature_carets: String,
+    #[serde(skip_serializing_if = "FontMetrics::is_default", deserialize_with = "FontMetrics::deserialize_object")]
+    pub font_metrics: FontMetrics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct FontMetrics {
+    pub ascent: Option<i16>,
+    pub descent: Option<i16>,
+    pub line_gap: i16,
+    pub cap_height: Option<i16>,
+    pub x_height: Option<i16>,
+    pub space_advance: u16,
+}
+
+impl Default for FontMetrics {
+    fn default() -> Self {
+        Self { ascent: None, descent: None, line_gap: 0, cap_height: None, x_height: None, space_advance: 300 }
+    }
+}
+
+impl FontMetrics {
+    pub(crate) fn has_typographic_override(self) -> bool {
+        self.ascent.is_some() || self.descent.is_some() || self.line_gap != 0
+    }
+
+    fn deserialize_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::{Deserialize as _, de::Error as _};
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(D::Error::custom("Specify a font metrics object."));
+        }
+        serde_json::from_value(value).map_err(D::Error::custom)
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn vertical(self, baseline: i16) -> (i16, i16) {
+        (self.ascent.unwrap_or(baseline), self.descent.unwrap_or(baseline - 1000))
+    }
+
+    pub(crate) fn validate(self, baseline: i16) -> Result<(), String> {
+        let (ascent, descent) = self.vertical(baseline);
+        if !(0..=16000).contains(&ascent) || !(-16000..=0).contains(&descent) || ascent == descent {
+            return Err("Use an ascent from 0 to 16,000 and a descent from -16,000 to 0, with a positive total height.".into());
+        }
+        if !(0..=16000).contains(&self.line_gap) || self.space_advance > 16000 {
+            return Err("Use a line gap and space advance from 0 to 16,000 font units.".into());
+        }
+        if [self.cap_height, self.x_height].into_iter().flatten().any(|height| !(1..=16000).contains(&height)) {
+            return Err("Use a cap height and x-height from 1 to 16,000 font units.".into());
+        }
+        Ok(())
+    }
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -158,6 +214,7 @@ impl Default for Features {
             preview_width: 100,
             preview_slant: 0,
             ligature_carets: String::new(),
+            font_metrics: FontMetrics::default(),
         }
     }
 }
@@ -170,6 +227,7 @@ pub(crate) struct Plan {
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub masters: BTreeMap<char, char>,
+    pub font_metrics: FontMetrics,
     bearing_placements: BTreeMap<char, BearingPlacement>,
     pub palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
     replacements: BTreeMap<Tag, BTreeMap<char, char>>,
@@ -233,6 +291,17 @@ impl Plan {
 
     pub(crate) fn is_variable(&self) -> bool {
         !self.masters.is_empty() || self.width_axis || self.slant_axis
+    }
+
+    /// The longest glyph context any substitution or mark rule reads, counting input and lookahead
+    /// glyphs but not backtrack: ligature components, a fraction with the digit after it, a
+    /// contextual alternate with the glyph after it, or a mark with its base.
+    pub(crate) fn max_context(&self) -> usize {
+        let ligatures = self.ligatures.keys().map(Vec::len);
+        let fractions = self.fractions.keys().map(|input| input.len() + 1);
+        let contextual = (!self.contextual.is_empty()).then_some(2);
+        let marks = self.anchors.positions_marks().then_some(2);
+        ligatures.chain(fractions).chain(contextual).chain(marks).max().unwrap_or(1)
     }
 
     pub(crate) fn palette_color(&self, palette: usize, color: [u8; 3]) -> [u8; 3] {
@@ -502,7 +571,8 @@ impl Features {
         let glyph = |s: &str| -> Result<char, String> {
             one_char(s).filter(|c| letters.contains_key(c)).ok_or_else(|| format!("Use one mapped character.\n{s}"))
         };
-        let mut plan = Plan::default();
+        self.font_metrics.validate(letters.baseline)?;
+        let mut plan = Plan { font_metrics: self.font_metrics, ..Default::default() };
         self.metadata.validate()?;
         plan.metadata.clone_from(&self.metadata);
         for (seq, dst) in rules(&self.ligatures)? {
