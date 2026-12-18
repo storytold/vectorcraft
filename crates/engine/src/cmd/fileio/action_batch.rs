@@ -318,11 +318,9 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
         let own = place.as_ref().filter(|(_, own)| *own).map(|(name, _)| name.clone());
         let pick = |doc: &vectorcraft_doc::Document| {
             let outputs = dataset_output_extensions(&run, doc, &ext);
-            let existing = |stem: &str| -> Vec<String> {
-                dataset_existing_outputs(run.dest_folder, stem, &outputs, doc)
-                    .iter()
-                    .filter_map(|path| path.file_name().and_then(|name| name.to_str()).map(str::to_lowercase))
-                    .collect()
+            // Only the source file itself may be replaced by its own output ([`same_entry`]).
+            let existing = |stem: &str| {
+                dataset_existing_outputs(run.dest_folder, stem, &outputs, doc).iter().any(|out| !same_entry(out, std::path::Path::new(path)))
             };
             picker.pick(&base, |stem| output_names(run.dest_folder, stem, &outputs, doc), existing, own.as_deref())
         };
@@ -386,6 +384,27 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>) -> Result<Value> {
     Ok(json!({"processed": processed, "count": processed.len(), "failed": failed, "stopped": false}))
 }
 
+/// Whether `a` and `b` name the same directory entry: a file whose name differs from the other's
+/// only in case is another file on a case-sensitive file system, and a link to a file is an entry
+/// of its own. On Unix the device and inode of each entry are compared, so two spellings of one
+/// name on a case-insensitive volume are the same entry.
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.symlink_metadata(), b.symlink_metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` name the same directory entry: neither is a link and both resolve to the
+/// same path.
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let link = |p: &std::path::Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+    !link(a) && !link(b) && std::fs::canonicalize(a).ok().is_some_and(|c| std::fs::canonicalize(b).ok() == Some(c))
+}
+
 /// The output stem for a source file's name without its extension: without trailing periods and
 /// spaces and with `-` after a Windows device name ([`super::screens::name_without_device`]), and
 /// "file" when nothing is left. Other characters stay, so `a\b` and `a:b` keep their names on Linux
@@ -421,8 +440,9 @@ fn name_in_folder(path: &str, folder: Option<&str>) -> Option<(String, bool)> {
 /// earlier source used it or when one of the files or the folder it writes has the name of a file
 /// or folder an earlier source wrote (`a.svg` writes the file `a.svg`, so the Export for Screens
 /// folder of `a.svg.svg` is `a.svg-2`), a name in `written` from the start (the source files and
-/// subfolders in the destination folder) or the name of a file or folder already in the destination
-/// folder, other than its own file's. Names are compared without case.
+/// subfolders in the destination folder) other than its own file's, or the name of a file or folder
+/// already in the destination folder other than the source file itself. Names are compared without
+/// case.
 #[cfg(not(target_arch = "wasm32"))]
 struct StemPicker {
     stems: std::collections::HashSet<String>,
@@ -431,18 +451,16 @@ struct StemPicker {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl StemPicker {
-    /// `names` gives the names in lower case of what a stem writes, `existing` those of them that are
-    /// already in the destination folder; `own` is the source's own name.
-    fn pick(&mut self, base: &str, names: impl Fn(&str) -> Vec<String>, existing: impl Fn(&str) -> Vec<String>, own: Option<&str>) -> String {
+    /// `names` gives the names in lower case of what a stem writes, `existing` whether one of them,
+    /// other than the source file itself, is already in the destination folder; `own` is the
+    /// source's own name.
+    fn pick(&mut self, base: &str, names: impl Fn(&str) -> Vec<String>, existing: impl Fn(&str) -> bool, own: Option<&str>) -> String {
         let mut name = base.to_string();
         let mut n = 1usize;
         loop {
             let lower = name.to_lowercase();
             let outputs = names(&name);
-            if !self.stems.contains(&lower)
-                && outputs.iter().all(|f| !self.written.contains(f) || own == Some(f.as_str()))
-                && existing(&name).iter().all(|f| own == Some(f.as_str()))
-            {
+            if !self.stems.contains(&lower) && outputs.iter().all(|f| !self.written.contains(f) || own == Some(f.as_str())) && !existing(&name) {
                 self.stems.insert(lower);
                 self.written.extend(outputs);
                 return name;
@@ -1651,6 +1669,63 @@ mod tests {
         }
     }
 
+    /// On a case-sensitive file system, `a.SVG` saved in place as `a.svg` does not replace the other
+    /// source file `a.svg`: only the source file itself may take its output's name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_does_not_save_over_a_source_file_whose_name_differs_only_in_case() {
+        let src = tmp("in-place-case");
+        write_svg(&src, "a.SVG", "#f00");
+        if src.join("a.svg").exists() {
+            // The temporary folder is on a case-insensitive volume.
+            return;
+        }
+        write_svg(&src, "a.svg", "#0f0");
+        let mut s = Session::new();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src.to_string_lossy(),
+                    "destination": "folder",
+                    "destinationFolder": src.to_string_lossy(),
+                    "commands": [{"command": "object.unlockAll", "params": {}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&src), ["a-2.svg", "a.SVG", "a.svg"], "{r}");
+        for (file, fill) in [("a-2.svg", "#ff0000"), ("a.svg", "#00ff00")] {
+            let svg = std::fs::read_to_string(src.join(file)).unwrap();
+            assert!(svg.contains(fill), "{file}: {svg}");
+        }
+    }
+
+    /// A link in the destination folder to the source file is a file of its own there: Batch
+    /// exports `a-2.svg` and leaves the link in place.
+    #[cfg(unix)]
+    #[test]
+    fn batch_keeps_a_link_to_the_source_file_in_the_destination_folder() {
+        let src = tmp("keep-link-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = tmp("keep-link-out");
+        std::os::unix::fs::symlink(src.join("a.svg"), dest.join("a.svg")).unwrap();
+        let mut s = Session::new();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": src.to_string_lossy(),
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.export", "params": {"format": "svg"}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert!(dest.join("a.svg").symlink_metadata().unwrap().file_type().is_symlink(), "{r}");
+        assert_eq!(file_names(&dest), ["a-2.svg", "a.svg"], "{r}");
+    }
+
     /// Saves `a.vectorcraft`, with `artboards` artboards and a rectangle, into a new source folder
     /// named for `tag`.
     fn native_source(tag: &str, artboards: u32) -> std::path::PathBuf {
@@ -1694,7 +1769,11 @@ mod tests {
     #[test]
     fn batch_keeps_an_existing_file_named_like_an_image_map() {
         let src = tmp("keep-map-src");
-        write_svg(&src, "a.svg", "#f00");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20, "artboards": 1})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
+        s.execute("attributes.set", &json!({"url": "https://example.com/a", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
         let dest = tmp("keep-map-out");
         std::fs::write(dest.join("a.html"), b"keep").unwrap();
         let mut s = Session::new();
@@ -1710,8 +1789,7 @@ mod tests {
             .unwrap();
         assert_eq!(r["failed"], 0, "{r}");
         assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{r}");
-        assert!(dest.join("a-2.jpg").exists(), "{r}");
-        assert!(!dest.join("a.jpg").exists(), "{r}");
+        assert_eq!(file_names(&dest), ["a-2.html", "a-2.jpg", "a.html"], "{r}");
     }
 
     /// An export step that gives `useArtboards: false` writes one file, so an artboard file already
