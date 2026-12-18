@@ -527,7 +527,7 @@ fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<
         Stack::new().show(ui, |ui, _| {
             if let Some((revision, image)) = preview {
                 let image = || (**image).clone();
-                Picture::new(tl!("Page preview"), token, &image).revision(*revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
+                Picture::new(tl!("Page preview"), token, image).revision(*revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
             }
             let mut to = None;
             Row::new().show(ui, |ui, _| {

@@ -173,9 +173,9 @@ fn objects_round_trip_through_craft_objects() {
             p => panic!("{p:?}"),
         })
         .collect();
-    let NodeKind::Group { children: was, .. } = &clip.nodes[2].kind else { unreachable!() };
+    let NodeKind::Group { children: was, .. } = &clip.nodes[2].kind else { panic!("{:?}", clip.nodes[2].kind) };
     for (i, (stops, geom)) in gradients.into_iter().enumerate() {
-        let Paint::Gradient(g) = was[1].appearance.items[i].paint() else { unreachable!() };
+        let Paint::Gradient(g) = was[1].appearance.items[i].paint() else { panic!("item {i} is not a gradient") };
         let mut want = g.geom.unwrap();
         want.transform(page, g.gradient.kind);
         assert_eq!(stops, g.gradient.stops);

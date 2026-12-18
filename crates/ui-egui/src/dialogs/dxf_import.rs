@@ -317,7 +317,7 @@ impl StackDialog for DxfImportDialog {
             .show(ui, |ui, form, c| {
                 Row::new().show(ui, |ui, _| {
                     Stack::new().show(ui, |ui, _| {
-                        Picture::new(tl!("Preview"), token, &picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
+                        Picture::new(tl!("Preview"), token, picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
                         Text::new(declared.clone()).show(ui);
                     });
                     Stack::new().show(ui, |ui, _| {

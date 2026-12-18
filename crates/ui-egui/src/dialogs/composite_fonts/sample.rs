@@ -302,7 +302,7 @@ pub(super) fn show(ui: &mut Ui, fields: &mut Map<String, Value>, f: &CompositeFo
     let render = || image(f, zoom_now, &marks, ppp, ink);
     let entries: Vec<Entry<u64>> = ZOOMS.iter().map(|z| Entry::new(*z, format!("{z}%"))).collect();
     Row::new().show(ui, |ui, _| {
-        Picture::new(tl!("Sample"), PICTURE_KEY, &render)
+        Picture::new(tl!("Sample"), PICTURE_KEY, render)
             .revision(revision)
             .aspect(ThumbAspect::new(WIDTH as u16, HEIGHT as u16))
             .extent(PictureSize::Sample(ThumbSize::Large))

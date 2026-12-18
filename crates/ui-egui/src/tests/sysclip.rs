@@ -1281,7 +1281,8 @@ fn the_worker_makes_the_formats_the_session_makes() {
             background::wait_all(app);
             let mut public: Vec<&str> = written(&board).into_iter().filter(|m| ![PRIVATE, OBJECTS].contains(m)).collect();
             let mut mimes = mimes.to_vec();
-            (public.sort(), mimes.sort());
+            public.sort();
+            mimes.sort();
             assert_eq!(public, mimes, "{what}");
             let session = made(app);
             let dated = mimes.contains(&PDF) && vectorcraft_doc::metadata::output_time() != second;

@@ -897,7 +897,7 @@ fn show_cursor(app: &VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) -> Optio
         Some((key, image)) => {
             let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
             let [w, h] = image.size;
-            Picture::new(name.to_string(), key as u64, &|| image.clone())
+            Picture::new(name.to_string(), key as u64, || image.clone())
                 .revision(revision)
                 .aspect(ThumbAspect::new(side(w), side(h)))
                 .extent(PictureSize::Thumb(ThumbSize::Medium))

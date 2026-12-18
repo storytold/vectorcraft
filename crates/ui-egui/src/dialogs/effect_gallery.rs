@@ -490,7 +490,7 @@ impl StackDialog for EffectGalleryDialog {
             // the end, as the Filter Gallery page lays them out.
             Stack::new().show(ui, |ui, _| {
                 Row::new().show(ui, |ui, _| {
-                    Picture::new(tl!("Preview"), key, &image).extent(PictureSize::DevicePixels).show(ui);
+                    Picture::new(tl!("Preview"), key, image).extent(PictureSize::DevicePixels).show(ui);
                     let tree = FilterTree::new(index, &layer.filter, &thumbs, &Thumbs).show(ui);
                     if let Some(filter) = tree.picked {
                         changes.push(EffectChange::set_filter(current, filter));
