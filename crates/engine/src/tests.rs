@@ -359,6 +359,9 @@ fn key_object_set_bounds_preview_fits_the_key_but_transforms_every_selected_root
     assert_eq!(key_bounds.width(), 40.0);
     assert_eq!(other_bounds.width(), 80.0);
     assert_eq!((other_bounds.x0 + other_bounds.x1) / 2.0, 60.0);
+    s.commit_interaction().unwrap();
+    assert!(s.execute("object.setBounds", &json!({"width": 40.0, "keyObjectEach": "true"})).is_err());
+    assert!(s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 1, 0], "keyObjectEach": "true"})).is_err());
 }
 
 #[test]
