@@ -1710,6 +1710,94 @@ fn dict_raw_buckets(capacity: usize) -> usize {
     capacity.saturating_mul(8).saturating_add(6) / 7
 }
 
+/// An array or string index.
+/// The number a string holds by the PostScript syntax (`cvi`, `cvr`: PLRM 3rd ed., chapter 8),
+/// radix numbers such as `16#20` included.
+fn string_number(s: &[u8]) -> Res<f64> {
+    let text = String::from_utf8_lossy(s);
+    match number(text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')) {
+        Some(Obj::Int(i)) => Ok(i as f64),
+        Some(Obj::Real(r)) => Ok(r),
+        _ => ps_err("typecheck", ""),
+    }
+}
+
+fn index(k: &Obj) -> Res<usize> {
+    match *k {
+        Obj::Int(i) if i >= 0 => Ok(i as usize),
+        _ => ps_err("rangecheck", "an index"),
+    }
+}
+
+/// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
+/// and one that can't be a key here (an array, a dictionary, a real with a fraction) is in no
+/// dictionary, since `put` here refuses it.
+fn known(d: &DictRef, k: &Obj) -> Res<bool> {
+    match k.key() {
+        Some(key) => Ok(d.borrow().contains_key(&key)),
+        None if matches!(k, Obj::Null) => ps_err("typecheck", "known"),
+        None => Ok(false),
+    }
+}
+
+/// `eq`: numbers by value, strings and names by text, composites by identity.
+fn equal(a: &Obj, b: &Obj) -> bool {
+    match (a, b) {
+        (Obj::Null, Obj::Null) | (Obj::Mark, Obj::Mark) => true,
+        (Obj::Bool(x), Obj::Bool(y)) => x == y,
+        (Obj::Array { items: x, .. }, Obj::Array { items: y, .. }) => x.same(y),
+        (Obj::Dict(x), Obj::Dict(y)) => Rc::ptr_eq(x, y),
+        (Obj::Op(x), Obj::Op(y)) => x == y,
+        _ => match (a.as_num(), b.as_num()) {
+            (Some(x), Some(y)) => x == y,
+            _ => matches!((a.text(), b.text()), (Some(x), Some(y)) if x == y),
+        },
+    }
+}
+
+/// The text `cvs` writes for `o`.
+fn show_text(o: &Obj) -> String {
+    match o {
+        Obj::Int(i) => i.to_string(),
+        Obj::Real(r) => {
+            let s = format!("{r}");
+            if s.contains('.') || s.contains('e') { s } else { format!("{s}.0") }
+        }
+        Obj::Bool(b) => b.to_string(),
+        Obj::Name(n) | Obj::Exec(n) => n.to_string(),
+        Obj::Str(s) | Obj::ExecStr(s) => String::from_utf8_lossy(&s.borrow()).into_owned(),
+        Obj::Op(op) => op.name().to_string(),
+        _ => "--nostringval--".into(),
+    }
+}
+
+/// `v` in `radix`, as `cvrs` writes it (negative numbers as their 32-bit two's complement).
+fn radix_text(v: i64, radix: u32) -> String {
+    let mut n = if v < 0 { u64::from(v as u32) } else { v as u64 };
+    if n == 0 {
+        return "0".into();
+    }
+    let mut digits = vec![];
+    while n > 0 {
+        digits.push(std::char::from_digit((n % u64::from(radix)) as u32, radix).unwrap_or('0').to_ascii_uppercase());
+        n /= u64::from(radix);
+    }
+    digits.iter().rev().collect()
+}
+
+/// A matrix from six numbers.
+pub(crate) fn matrix_of(items: &[Obj]) -> Option<Affine> {
+    let [a, b, c, d, e, f] = items else { return None };
+    let v = [a, b, c, d, e, f].map(|o| o.as_num().filter(|v| v.is_finite()));
+    let [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)] = v else { return None };
+    Some(Affine::new([a, b, c, d, e, f]))
+}
+
+/// A matrix as an array.
+pub(crate) fn matrix_obj(m: Affine) -> Obj {
+    Obj::array(m.as_coeffs().iter().map(|v| Obj::Real(*v)).collect())
+}
+
 #[cfg(test)]
 mod dictionary_accounting_tests {
     use super::*;
@@ -1841,92 +1929,4 @@ mod dictionary_accounting_tests {
 
         assert_eq!(interp.allocated - after_scan, dict_raw_buckets(literal.capacity()) * dict_bucket_bytes());
     }
-}
-
-/// An array or string index.
-/// The number a string holds by the PostScript syntax (`cvi`, `cvr`: PLRM 3rd ed., chapter 8),
-/// radix numbers such as `16#20` included.
-fn string_number(s: &[u8]) -> Res<f64> {
-    let text = String::from_utf8_lossy(s);
-    match number(text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')) {
-        Some(Obj::Int(i)) => Ok(i as f64),
-        Some(Obj::Real(r)) => Ok(r),
-        _ => ps_err("typecheck", ""),
-    }
-}
-
-fn index(k: &Obj) -> Res<usize> {
-    match *k {
-        Obj::Int(i) if i >= 0 => Ok(i as usize),
-        _ => ps_err("rangecheck", "an index"),
-    }
-}
-
-/// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
-/// and one that can't be a key here (an array, a dictionary, a real with a fraction) is in no
-/// dictionary, since `put` here refuses it.
-fn known(d: &DictRef, k: &Obj) -> Res<bool> {
-    match k.key() {
-        Some(key) => Ok(d.borrow().contains_key(&key)),
-        None if matches!(k, Obj::Null) => ps_err("typecheck", "known"),
-        None => Ok(false),
-    }
-}
-
-/// `eq`: numbers by value, strings and names by text, composites by identity.
-fn equal(a: &Obj, b: &Obj) -> bool {
-    match (a, b) {
-        (Obj::Null, Obj::Null) | (Obj::Mark, Obj::Mark) => true,
-        (Obj::Bool(x), Obj::Bool(y)) => x == y,
-        (Obj::Array { items: x, .. }, Obj::Array { items: y, .. }) => x.same(y),
-        (Obj::Dict(x), Obj::Dict(y)) => Rc::ptr_eq(x, y),
-        (Obj::Op(x), Obj::Op(y)) => x == y,
-        _ => match (a.as_num(), b.as_num()) {
-            (Some(x), Some(y)) => x == y,
-            _ => matches!((a.text(), b.text()), (Some(x), Some(y)) if x == y),
-        },
-    }
-}
-
-/// The text `cvs` writes for `o`.
-fn show_text(o: &Obj) -> String {
-    match o {
-        Obj::Int(i) => i.to_string(),
-        Obj::Real(r) => {
-            let s = format!("{r}");
-            if s.contains('.') || s.contains('e') { s } else { format!("{s}.0") }
-        }
-        Obj::Bool(b) => b.to_string(),
-        Obj::Name(n) | Obj::Exec(n) => n.to_string(),
-        Obj::Str(s) | Obj::ExecStr(s) => String::from_utf8_lossy(&s.borrow()).into_owned(),
-        Obj::Op(op) => op.name().to_string(),
-        _ => "--nostringval--".into(),
-    }
-}
-
-/// `v` in `radix`, as `cvrs` writes it (negative numbers as their 32-bit two's complement).
-fn radix_text(v: i64, radix: u32) -> String {
-    let mut n = if v < 0 { u64::from(v as u32) } else { v as u64 };
-    if n == 0 {
-        return "0".into();
-    }
-    let mut digits = vec![];
-    while n > 0 {
-        digits.push(std::char::from_digit((n % u64::from(radix)) as u32, radix).unwrap_or('0').to_ascii_uppercase());
-        n /= u64::from(radix);
-    }
-    digits.iter().rev().collect()
-}
-
-/// A matrix from six numbers.
-pub(crate) fn matrix_of(items: &[Obj]) -> Option<Affine> {
-    let [a, b, c, d, e, f] = items else { return None };
-    let v = [a, b, c, d, e, f].map(|o| o.as_num().filter(|v| v.is_finite()));
-    let [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)] = v else { return None };
-    Some(Affine::new([a, b, c, d, e, f]))
-}
-
-/// A matrix as an array.
-pub(crate) fn matrix_obj(m: Affine) -> Obj {
-    Obj::array(m.as_coeffs().iter().map(|v| Obj::Real(*v)).collect())
 }
