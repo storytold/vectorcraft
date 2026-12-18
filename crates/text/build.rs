@@ -149,7 +149,7 @@ fn main() {
     }
     write_if_changed(&out.join("web_fonts.rs"), &format!("&[\n{web}]\n"));
     if wasm {
-        let served = match interface_faces() {
+        let served = match read_list().and_then(|list| web_fonts::interface_faces(&list)) {
             Ok(faces) => fonts()
                 .filter(move |f| faces.iter().any(|(family, style)| f.family == *family && f.style == *style))
                 .serve(out.join("served"), "fonts/ui/")
@@ -223,12 +223,6 @@ fn from_workspace(dir: PathBuf) -> PathBuf {
 
 /// The one craft-fonts face web builds embed (family, style).
 const WEB_FONT: (&str, &str) = ("BIZ UDPGothic", "Regular");
-
-/// The `web-fonts.txt` faces the interface's text needs (`startup` and `demand`), as (family, style).
-fn interface_faces() -> Result<Vec<(String, String)>, String> {
-    let list = read_list()?;
-    Ok(web_fonts::parse_list(&list)?.into_iter().filter(|e| e.startup || e.demand).map(|e| (e.family.to_owned(), e.style.to_owned())).collect())
-}
 
 /// `web-fonts.txt`'s text.
 fn read_list() -> Result<String, String> {

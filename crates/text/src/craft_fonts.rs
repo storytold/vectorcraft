@@ -229,6 +229,21 @@ mod tests {
         assert!(WEB_FONTS.iter().all(|w| !(w.startup && w.demand)));
     }
 
+    #[test]
+    fn korean_startup_fallback_is_selected_for_the_interface() {
+        let list = format!("{}\nbackground | Background Only | Regular\n", include_str!("../web-fonts.txt"));
+        let faces = crate::web_fonts_build::interface_faces(&list).unwrap();
+        assert!(
+            faces.iter().any(|(family, style)| family == "NanumGothic" && style == "Regular"),
+            "the Korean startup face is served to interface text"
+        );
+        assert!(
+            faces.iter().any(|(family, style)| family == "Noto Sans Devanagari" && style == "Regular"),
+            "demand faces stay in the interface stack"
+        );
+        assert!(!faces.iter().any(|(family, _)| family == "Background Only"), "background faces are excluded from the interface stack");
+    }
+
     /// Moving NanumGothic to startup keeps it available to the Korean interface's served font stack.
     #[cfg(target_arch = "wasm32")]
     #[test]

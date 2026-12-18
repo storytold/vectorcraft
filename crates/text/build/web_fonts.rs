@@ -40,6 +40,12 @@ pub fn parse_list(text: &str) -> Result<Vec<Listed<'_>>, String> {
     Ok(out)
 }
 
+/// The faces the web build serves to the interface: startup fallbacks and the faces fetched on
+/// demand when interface text needs their scripts. Background-only faces are not part of its stack.
+pub fn interface_faces(text: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(parse_list(text)?.into_iter().filter(|face| face.startup || face.demand).map(|face| (face.family.to_owned(), face.style.to_owned())).collect())
+}
+
 /// Standard base64 (RFC 4648, with padding).
 pub fn base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
