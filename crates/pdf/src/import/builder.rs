@@ -1476,6 +1476,7 @@ impl<'p> Builder<'p> {
             None => (None, 1.0),
         };
         let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, scale));
+        let has_paint = paint.is_some();
         let look = Look {
             font: font_key,
             family: info.family,
@@ -1492,7 +1493,7 @@ impl<'p> Builder<'p> {
         // installed, let the device interpret that program as paths instead of retaining live
         // text that would render with an unrelated system fallback. Authored ActualText remains
         // searchable text, as it does for outline glyphs.
-        if self.outline_missing_fonts && !authored && paint.is_some() && self.missing_embedded_type3_font(font_key) {
+        if self.outline_missing_fonts && !authored && has_paint && self.missing_embedded_type3_font(font_key) {
             return false;
         }
         if authored {
