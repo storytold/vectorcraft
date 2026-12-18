@@ -239,6 +239,8 @@ impl Headless {
                 UiRequest::Dialog(k, p) => out.push(json!({"dialog": k, "params": p})),
                 UiRequest::Panel(panel) => out.push(json!({"panel": panel})),
                 UiRequest::Status(msg) => out.push(json!({"status": msg})),
+                // Headless has no status bar to clear.
+                UiRequest::ClearStatus(_) => {}
                 // The place cursor's file, placed at once.
                 UiRequest::Place(p) => {
                     self.session.execute("file.place", &p).map_err(|e| e.to_string())?;
@@ -299,6 +301,20 @@ impl Headless {
         let key = s(p, "key").ok_or("missing `key`")?;
         let b = |n: &str| opt_bool(p, n).map(|on| on.unwrap_or(false));
         let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd: b("cmd")?, ctrl: b("ctrl")?, ..Mods::default() };
+        // A character an open on-canvas value box takes (a digit, a decimal sign, a unit's letter)
+        // is typed in it, ahead of what the key does otherwise. Shift uppercases letters; a digit
+        // or punctuation key produces a different character when shifted and stays out.
+        let text = if mods.shift { key.to_ascii_uppercase() } else { key.to_string() };
+        if key.chars().count() == 1
+            && !(mods.cmd || mods.ctrl || mods.alt)
+            && (!mods.shift || key.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+            && self.session.tool_value_box_takes(&text)
+        {
+            let mut out = vec![];
+            let reqs = self.session.tool_typed_text(&text, self.view).map_err(|e| e.to_string())?;
+            self.apply_ui_requests(reqs, &mut out)?;
+            return Ok(json!({"handledBy": "tool", "requests": out}));
+        }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
         // a selection marquee is dragged); otherwise it is a shortcut.
         let mut tk = tool_key(key);
@@ -307,10 +323,12 @@ impl Headless {
         {
             tk = None;
         }
-        // A busy tool (pen path in progress, shape being dragged) gets its keys first, as do keys
-        // the tool claims (the Gradient tool's selected stop takes Delete and the arrows).
+        // An active text edit keeps Backspace and Delete after the pointer has been released.
+        // A busy tool and a tool that claims a specific key also take it before commands.
         if let Some(k) = tk
-            && (self.session.tool_busy() || self.session.tool_claims_key(k, self.view))
+            && (self.session.tool_busy()
+                || self.session.tool_claims_key(k, self.view)
+                || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
@@ -433,7 +451,7 @@ impl Headless {
                 };
                 self.exec(&id, &params)
             }
-            "engine.commands" => Ok(self.commands()),
+            "engine.commands" => Ok(vectorcraft_engine::cmd::filter_command_catalog(self.commands(), p)),
             "document.inspect" => self.exec("document.inspect", p),
             "document.node" => self.exec("document.node", p),
             "document.json" => self.exec("document.json", &json!({})),

@@ -85,59 +85,12 @@ pub(crate) use wrapped_dialog;
 /// A confirmation: its tag is an [`Asked`].
 pub(crate) struct Question(StandardPrompt);
 
-/// What an approved confirmation runs. Raster Options carries its accepted resolution
-/// through the retry without exposing that intent as a command option.
-#[derive(Clone)]
-pub(crate) enum Followup {
-    Command(String),
-    RasterExport(f64),
-}
-
-impl From<&str> for Followup {
-    fn from(command: &str) -> Self {
-        Self::Command(command.to_string())
-    }
-}
-
-impl Followup {
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Self::Command(command) => command,
-            Self::RasterExport(_) => "file.exportAs",
-        }
-    }
-
-    pub(crate) fn run(self, app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
-        match self {
-            Self::Command(command) => app.run(&command, params),
-            Self::RasterExport(ppi) => {
-                // As `file.exportAs` through [`VectorcraftApp::run`]: refused while a plug-in run
-                // holds the documents, and counted by the hang beacon.
-                if crate::plugin_runs::holds_documents(app) {
-                    return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
-                }
-                app.beacon.command("file.exportAs");
-                crate::prefs_dialog::apply_prefs_resets(app);
-                let result = crate::io::export_remembering_resolution(
-                    app,
-                    params["format"].as_str(),
-                    params["path"].as_str().map(str::to_string),
-                    &params,
-                    Some(ppi),
-                );
-                crate::prefs_dialog::apply_prefs_resets(app);
-                result
-            }
-        }
-    }
-}
-
 /// What OK does: writes bytes taken when the question was asked, for one.
 pub(crate) type Then = Box<dyn FnOnce(&mut VectorcraftApp) -> Result<Value, String> + Send>;
 
-/// The tag of a confirmation ([`ask`]): what OK runs, and the access it runs under.
+/// The tag of a confirmation ([`ask`]): the command OK runs, and the access it runs under.
 struct Asked {
-    command: Followup,
+    command: String,
     params: Value,
     /// Run on OK instead of `command` ([`ask_then`]).
     then: Option<Then>,
@@ -176,10 +129,8 @@ pub(crate) struct ReplaceFiles {
     pub(crate) files: Vec<String>,
     /// The files an earlier OK allowed.
     pub(crate) allowed: Vec<String>,
-    /// The command OK runs again on that document.
-    pub(crate) command: Followup,
-    /// Its params.
-    pub(crate) params: Value,
+    /// The write OK runs again on that document.
+    pub(crate) then: Then,
     /// The automation roots in force when asked: the command runs again under them.
     pub(crate) scope: ScopeHandle,
     /// Automation asked ([`VectorcraftApp::automation_asked`]): the command runs again as automation.
@@ -193,9 +144,16 @@ pub fn ask(app: &mut VectorcraftApp, message: &str, detail: &str, command: &str,
 }
 
 /// Ask about the active document. OK is valid only while that document is active.
-pub(crate) fn ask_in_document(app: &mut VectorcraftApp, message: &str, detail: &str, command: impl Into<Followup>, params: Value) {
+pub(crate) fn ask_in_document(app: &mut VectorcraftApp, message: &str, detail: &str, command: &str, params: Value) {
     if let Some(document) = app.session.active().map(|st| DocumentOwner { uid: st.uid, reverts: None }) {
         ask_for(app, Some(document), message, detail, command, params);
+    }
+}
+
+/// Ask about the active document. OK runs `then` only while that document is active.
+pub(crate) fn ask_in_document_then(app: &mut VectorcraftApp, message: &str, detail: &str, then: Then) {
+    if let Some(document) = app.session.active().map(|st| DocumentOwner { uid: st.uid, reverts: None }) {
+        ask_with(app, Some(document), message, detail, String::new(), Value::Null, Some(then));
     }
 }
 
@@ -208,10 +166,10 @@ pub(crate) fn ask_in_document_contents(app: &mut VectorcraftApp, message: &str, 
 
 /// Ask `message` (with an optional `detail` line); OK runs `then`.
 pub(crate) fn ask_then(app: &mut VectorcraftApp, message: &str, detail: &str, then: Then) {
-    ask_with(app, None, message, detail, Followup::Command(String::new()), Value::Null, Some(then));
+    ask_with(app, None, message, detail, String::new(), Value::Null, Some(then));
 }
 
-fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &str, detail: &str, command: impl Into<Followup>, params: Value) {
+fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &str, detail: &str, command: &str, params: Value) {
     ask_with(app, document, message, detail, command.into(), params, None);
 }
 
@@ -220,7 +178,7 @@ fn ask_with(
     document: Option<DocumentOwner>,
     message: &str,
     detail: &str,
-    command: Followup,
+    command: String,
     params: Value,
     then: Option<Then>,
 ) {
@@ -282,28 +240,32 @@ fn open_or_wait<D: StackDialog>(host: &mut DialogHost, dialog: D) {
 /// document `doc` (its uid) writes, which the save panel did not ask about (a file per artboard, a
 /// linked image). OK runs `command` with `params` again on that document, now replacing those
 /// files and `allowed` (those an earlier OK allowed); Cancel writes nothing.
-pub(crate) fn ask_replace_files(
-    app: &mut VectorcraftApp,
-    doc: u64,
-    files: &[String],
-    allowed: &[String],
-    command: impl Into<Followup>,
-    params: Value,
-) {
+pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], command: &str, params: Value) {
+    let command = command.to_string();
+    ask_replace_files_then(app, doc, files, allowed, Box::new(move |app| app.run(&command, params)));
+}
+
+/// Ask before replacing `files`. OK runs `then` on document `doc` and allows replacing those files and `allowed`.
+pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], then: Then) {
+    ask_replace_files_noting(app, doc, files, allowed, "", then);
+}
+
+/// A late collision can follow completed output files. Explain what Cancel still skips.
+pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, then: Then) {
     let Some(dialogs) = app.dialogs() else {
         return;
     };
     let name = |f: &String| vectorcraft_engine::cmd::fileio::file_name(f);
     let first = files.first().map(name).unwrap_or_default();
-    let prompt = StandardPrompt::replace_file(first, None).lines(files.iter().skip(1).map(|f| name(f).into())).tag(ReplaceFiles {
-        doc,
-        files: files.to_vec(),
-        allowed: allowed.to_vec(),
-        command: command.into(),
-        params,
-        scope: ScopeHandle::capture(),
-        automated: app.automation_asked(),
-    });
+    let prompt =
+        StandardPrompt::replace_file(first, None).paragraph(note.to_string()).lines(files.iter().skip(1).map(|f| name(f).into())).tag(ReplaceFiles {
+            doc,
+            files: files.to_vec(),
+            allowed: allowed.to_vec(),
+            then,
+            scope: ScopeHandle::capture(),
+            automated: app.automation_asked(),
+        });
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
     dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt)));
@@ -313,8 +275,9 @@ pub(crate) fn ask_replace_files(
 /// tool names in `p` (`token`, `missing` and `style`: "family style" names, `more`: how many more
 /// there are). The detail names each font (family and style, the family's own names, which are
 /// not translated). OK starts the edit where the type was clicked; Cancel and Escape start nothing.
-/// While another dialog is open (a press sent with `ui.pointer` reaches the tool then), that dialog
-/// stays and the Type tool forgets the edit, as Cancel would.
+/// While another dialog or a popup is open (a press sent with `ui.pointer` reaches the tool then),
+/// it stays and the Type tool forgets the edit, as Cancel would. A panel in an icon column's flyout
+/// does not count, and the question asks over it ([`VectorcraftApp::dialog_has_keys`]).
 pub(crate) fn ask_missing_font_edit(app: &mut VectorcraftApp, p: &Value) {
     let Some(token) = p.get("token").and_then(Value::as_u64) else {
         return;
@@ -323,7 +286,7 @@ pub(crate) fn ask_missing_font_edit(app: &mut VectorcraftApp, p: &Value) {
         answer_missing_font_edit(app, token, false);
         return;
     };
-    if app.any_dialog_open() && !dialogs.with(|host| host.is_open::<MissingFontQuestion>()) {
+    if app.dialog_has_keys() && !dialogs.with(|host| host.is_open::<MissingFontQuestion>()) {
         answer_missing_font_edit(app, token, false);
         return;
     }
@@ -378,7 +341,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         } else if let Err(e) = scope.run(|| {
             crate::file_asks::as_automated(app, automated, |app| match then {
                 Some(then) => then(app),
-                None => command.run(app, params),
+                None => app.run(&command, params),
             })
         }) {
             app.status(e);
@@ -412,7 +375,7 @@ pub(crate) fn open_question(app: &VectorcraftApp) -> Option<(String, String, Str
     app.dialogs()?.with(|host| {
         let prompt = &host.get::<Question>()?.0;
         let asked = prompt.tag_as::<Asked>()?;
-        Some((prompt.shown_message(&app.host), prompt.shown_paragraphs(&app.host).join("\n"), asked.command.name().to_string()))
+        Some((prompt.shown_message(&app.host), prompt.shown_paragraphs(&app.host).join("\n"), asked.command.clone()))
     })
 }
 

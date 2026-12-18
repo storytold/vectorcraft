@@ -44,7 +44,7 @@ pub fn whiten(n: &mut Node) {
         white(item.paint_mut());
     }
     match &mut n.kind {
-        NodeKind::Mesh(m) => m.points.iter_mut().for_each(|p| p.color = Color::WHITE),
+        NodeKind::Mesh(m) => m.points.iter_mut().for_each(|p| p.set_paint(&Paint::solid(Color::WHITE))),
         NodeKind::Text(t) => t.runs.iter_mut().for_each(|r| {
             white(&mut r.style.fill);
             white(&mut r.style.stroke);

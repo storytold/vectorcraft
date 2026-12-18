@@ -267,7 +267,7 @@ fn owner(n: &Node) -> Option<u32> {
 
 /// Each marks group on the marks layer of `d`, with the id of the artboard it belongs to.
 pub(crate) fn managed_owners(d: &Document) -> std::collections::HashMap<NodeId, u32> {
-    marks_layer(d).and_then(|l| l.children()).into_iter().flatten().filter_map(|k| Some((k.id, owner(k)?))).collect()
+    d.screen_print_marks_owners()
 }
 
 /// The id of the marks layer of `d`, when it has one.

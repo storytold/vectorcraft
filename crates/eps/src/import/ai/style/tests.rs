@@ -1596,14 +1596,16 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
     assert!(color(&simple(&format!("{dots}\n{ink}"))).is_some());
 }
 
+fn simple_style_paint(paint: &str) -> Option<Result<Vec<StyleItem>, ()>> {
+    let data = format!("/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n{paint}/Paint ;\n/Def ;\n");
+    art_styles_in(data.as_bytes(), &mut Names::default()).remove("S").and_then(|s| s.one_paint)
+}
+
 /// A style that is one paint reads as the fill and stroke its `Xd` turns on, in the paint's colors
 /// and the stroke's style; one that turns on a paint not read here, or has no `Xd`, isn't read.
 #[test]
 fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
-    let one = |paint: &str| {
-        let data = format!("/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n{paint}/Paint ;\n/Def ;\n");
-        art_styles_in(data.as_bytes(), &mut Names::default()).remove("S").and_then(|s| s.one_paint)
-    };
+    let one = simple_style_paint;
     let stroke = "0 R\n0 1 1 0 K\n1 J 2 j 3 w 4 M [2 1]0 d\n";
     let Some(Ok(items)) = one(&format!("0 O\n0 0 1 0 k\n{stroke}1 1 Xd\n")) else { panic!("{:?}", one(stroke)) };
     let [
@@ -1631,24 +1633,39 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
     assert!(matches!(fill_and_stroke_gradient, Some(Ok(i)) if matches!(i.as_slice(), [StyleItem::Fill(_)])));
     // A gradient instance's fill is its swatch at its angle; its stroke, after a solid one too, is a
     // gradient naming its swatch at its angle, at the stroke's weight.
-    let gradient_fill = one("0 Bb\n2 (Sky) 0 0 30 100 1 0 0 1 0 0 Bg\n0 BB\n0 1 Xd\n");
-    assert_eq!(gradient_fill, Some(Ok(vec![StyleItem::Gradient { name: Some("Sky".into()), angle: 30.0 }])));
+    let gradient = "0 Bb\n2 (Sky) 0 0 30 100 1 0 0 1 0 0 Bg\n0 BB";
+    let gradient_fill = Some(Ok(vec![StyleItem::Gradient { name: Some("Sky".into()), angle: 30.0 }]));
+    assert_eq!(one(&format!("{gradient}\n0 1 Xd\n")), gradient_fill);
     let gradient_stroke = one("0 R\n0 1 1 0 K\n1 Bb\n0 0 0 0 Bh\n2 (Ramp) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB\n2 w\n1 0 Xd\n");
     let Some(Ok(items)) = &gradient_stroke else { panic!("{gradient_stroke:?}") };
     let [StyleItem::Stroke { paint: Paint::Gradient(g), width, .. }] = items.as_slice() else { panic!("{items:?}") };
     assert_eq!((g.swatch.as_deref(), g.angle, g.geom, *width), (Some("Ramp"), 90.0, None, 2.0));
-    // Not read: no `Xd`, a pattern fill, a pattern stroke, a gradient outside a gradient instance, a
-    // paint turned on with no color.
+    // Reject incomplete or unsupported paint operations.
     for paint in [
         format!("0 0 1 0 k\n{stroke}"),
-        "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
+        "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
         "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n1 0 Xd\n".to_string(),
         "2 (Sky) 0 0 0 100 1 0 0 1 0 0 Bg\n0 1 Xd\n".to_string(),
-        "0 Bb\n2 (Sky) 0 0 0 100 1 0 0 1 0 0 Bg\n0 BB\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
         "0 0 1 0 k\n1 1 Xd\n".to_string(),
     ] {
         assert_eq!(one(&paint), Some(Err(())), "{paint}");
     }
+}
+
+#[test]
+fn a_simple_style_uses_its_last_named_fill_and_keeps_the_pattern_placement() {
+    let gradient = "0 Bb\n2 (Sky) 0 0 30 100 1 0 0 1 0 0 Bg\n0 BB";
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p";
+    for paint in [format!("{dots}\n0 1 Xd\n"), format!("{gradient}\n{dots}\n0 1 Xd\n")] {
+        let Some(Ok(items)) = simple_style_paint(&paint) else { panic!("the pattern should be read: {paint}") };
+        assert!(
+            matches!(items.as_slice(), [StyleItem::Pattern { name, matrix: Some(matrix), .. }]
+                if name == "Dots" && *matrix == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            "{paint}"
+        );
+    }
+    let gradient_fill = Some(Ok(vec![StyleItem::Gradient { name: Some("Sky".into()), angle: 30.0 }]));
+    assert_eq!(simple_style_paint(&format!("{dots}\n{gradient}\n0 1 Xd\n")), gradient_fill);
 }
 
 /// A `/SymbolArt` entry cut short (no `; (key)` after it) leaves what follows to be read: here the

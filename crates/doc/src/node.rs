@@ -25,22 +25,26 @@ mod opacity;
 mod ops;
 mod wire;
 
+pub(crate) use ops::presized_bezpath;
+
 pub use attributes::{
     ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies,
 };
 #[cfg(test)]
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
-pub use clip::{ClipPaint, Uniter};
+pub use clip::{ClipPaint, Intersector, Uniter};
 pub use extras::{Extras, ExtrasMut, NodeExtras};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};
+pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
 pub use live_shape::{LiveShape, Scaling};
 pub use opacity::{Knockout, OpacityMask, whiten};
 pub use ops::{flattens, keeps_gradient_fit};
 pub(crate) use ops::{held_guides, map_held, strip_held};
 use wire::NodeWire;
 pub(crate) use wire::counted_list;
+pub(crate) use wire::with_separate_node_budget;
 pub use wire::{MAX_READ_NODES, with_node_budget};
 
 fn yes() -> bool {

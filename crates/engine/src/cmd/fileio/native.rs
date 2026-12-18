@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
-use vectorcraft_format::{PREVIEW_MAX, SaveOptions};
+use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
 
 use super::super::{EngineError, Result, bad};
 use super::{Format, FormatOption};
@@ -32,8 +32,8 @@ pub const OPTIONS: &[FormatOption] = &[
     FormatOption {
         name: "preview",
         ty: "boolean",
-        default: "false",
-        description: "embed a PNG preview of the first artboard (at most 256 pixels on its longer side) for file browsers",
+        default: "true",
+        description: "embed a PNG preview of the first artboard (at most 1024 pixels on its longer side) for file browsers; false leaves it out (a smaller file)",
     },
     FormatOption {
         name: "precision",
@@ -142,7 +142,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
 struct NativeOptions {
     compress: Option<bool>,
     version: Option<u32>,
-    preview: bool,
+    preview: Option<bool>,
     precision: Option<Value>,
     include_linked: bool,
     embed_profiles: Option<bool>,
@@ -173,7 +173,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
     so.check().map_err(|e| bad(cmd, e.to_string()))?;
     let pdf = o.pdf_compatible.unwrap_or(true);
     so.pdf_compatible = Some(pdf);
-    Ok((so, Extras { preview: o.preview, pdf }))
+    Ok((so, Extras { preview: o.preview.unwrap_or(true), pdf }))
 }
 
 /// The `precision` option `v`: a whole number of decimal places, 0 to
@@ -207,6 +207,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     } else {
         std::borrow::Cow::Borrowed(doc)
     };
+    let _reads = full.use_prepared_placed_reads();
     // With a precision, the preview and PDF show the rounded art the file holds.
     let drawn = match so.precision {
         Some(decimals) if extras.preview || extras.pdf => Cow::Owned(rounded(&full, so.version, decimals)),
@@ -315,10 +316,19 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions) -> Result<V
     vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// The first artboard (else the art) as a PNG fitted into [`PREVIEW_MAX`] pixels (`None`: nothing
-/// to show).
+/// The first artboard (else the art) as a PNG fitted into [`PREVIEW_SIDE`] pixels and compressed at
+/// the fast zlib effort (`None`: nothing to show).
 pub(crate) fn preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
-    vectorcraft_render::encode::first_artboard_png(doc, PREVIEW_MAX).map_err(EngineError::Other)
+    vectorcraft_render::encode::first_artboard(doc, PREVIEW_SIDE)
+        .map(|img| img.to_png_with(craft_image_codecs::PngCompression::Fast))
+        .transpose()
+        .map_err(EngineError::Other)
+}
+
+/// [`preview_png`] fitted into [`vectorcraft_format::PREVIEW_MAX`] pixels, for thumbnails kept
+/// inside other files (library graphics).
+pub(crate) fn small_preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
+    vectorcraft_render::encode::first_artboard_png(doc, vectorcraft_format::PREVIEW_MAX).map_err(EngineError::Other)
 }
 
 /// `p` with `compress` from the Use Compression preference when it doesn't say (saves only;

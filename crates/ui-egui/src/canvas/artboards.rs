@@ -1,11 +1,15 @@
 use craft::behavior::{CanvasView, EditEvent};
+use craft::keymap::Mods;
 use craft::ui::canvas::{ArtboardEdge, PageBorder, PageFrame, Pasteboard, PasteboardColor, PasteboardOutput};
 use craft::ui::contract::{Rename, Show as _};
+use craft::ui::display::{Picture, PictureSize};
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::primitives::Checker;
 use craft::ui::style::DataColor;
 use craft_geom::{BezPath, Point};
 use egui::Color32;
 use serde_json::json;
+use vectorcraft_doc::GridSize;
 
 use super::{BodyKind, CanvasSpace, VectorcraftApp};
 use crate::View;
@@ -24,10 +28,16 @@ fn closed(r: craft_geom::Rect) -> BezPath {
     path
 }
 
-/// The transparency grid's cells: the setup's two colors and its cell size.
-pub(super) fn checker_of(setup: &vectorcraft_doc::DocSetup) -> Checker {
-    let [light, dark] = setup.grid_colors.map(|c| DataColor::new(crate::panels::c32(&c)));
-    Checker::new().size(setup.grid_size.cell()).colors(light, dark)
+fn checker_of(size: GridSize, colors: [Color32; 2]) -> Checker {
+    let [light, dark] = colors.map(DataColor::new);
+    Checker::new().size(size.cell()).colors(light, dark)
+}
+
+/// A sample using the same cell size and first color as the visible canvas checkerboard.
+pub(crate) fn transparency_grid_preview(label: &'static str, size: GridSize, colors: [Color32; 2]) -> Picture<'static> {
+    let checker = checker_of(size, colors);
+    Picture::painter(label, ThumbAspect::new(14, 9), move |cx, rect| cx.checker_with(&checker, rect, egui::CornerRadius::ZERO))
+        .extent(PictureSize::Sample(ThumbSize::Medium))
 }
 
 /// The page frames of document `st` seen through `view`: one per artboard, named "01 - name" with the
@@ -40,6 +50,10 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
     let setup = &st.doc.setup;
     let paper = paper_color(setup);
     let grid = shows_transparency_grid(st);
+    let checker = (!outline && grid).then(|| {
+        let (size, colors) = app.session.prefs.transparency_grid_appearance(setup);
+        checker_of(size, colors.map(|c| crate::panels::c32(&c)))
+    });
     let named = app.session.tool_id() == "artboard" || st.doc.artboards.len() > 1;
     st.doc
         .artboards
@@ -52,8 +66,8 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
             }
             if outline {
                 frame.fill(DataColor::new(Color32::WHITE))
-            } else if grid {
-                frame.checker(checker_of(setup))
+            } else if let Some(checker) = checker {
+                frame.checker(checker)
             } else {
                 frame.fill(DataColor::new(artboard_paper(ab, paper)))
             }
@@ -98,7 +112,7 @@ pub(super) fn pasteboard_color(app: &VectorcraftApp, st: &vectorcraft_engine::Do
 /// renames it. Returns the document point for the pasteboard menu. `Begin` and `Cancel` change nothing.
 pub(super) fn apply(app: &mut VectorcraftApp, out: &PasteboardOutput) -> Option<Point> {
     if let Some((i, mods)) = out.name_clicked {
-        select_named_artboard(app, i, mods.shift);
+        select_named_artboard(app, i, mods);
     }
     if let Some(EditEvent::Commit { after: Rename { key, name, .. }, .. }) = &out.rename {
         commit_artboard_name(app, *key, name);
@@ -187,7 +201,7 @@ pub(super) fn artboard_paper(ab: &vectorcraft_doc::Artboard, paper: Color32) -> 
 
 /// The transparency grid covers the artboards of document `st`: it is shown, and the Background
 /// Contents are transparent.
-pub(super) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
+pub(crate) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
     st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent
 }
 
@@ -203,19 +217,21 @@ pub(super) fn fades_outside_artboards(app: &VectorcraftApp) -> bool {
         && (prefs.artboard_update_while_dragging || !app.session.tool_transforming())
 }
 
-pub(super) fn select_named_artboard(app: &mut VectorcraftApp, index: usize, shift: bool) {
-    let n = app.session.active().map(|st| st.doc.artboards.len()).unwrap_or(0);
-    if index >= n {
-        return;
-    }
-    if let Some(v) = app.view_mut() {
-        v.artboard = index;
-    }
-    if app.session.tool_id() == "artboard" {
-        if shift {
-            crate::panels::artboards::toggle(app, index, n);
-        } else {
-            app.session.set_tool_option("active", &json!(index));
+pub(super) fn select_named_artboard(app: &mut VectorcraftApp, index: usize, mods: Mods) {
+    let Some(boards) = app.session.active().map(|st| &st.doc.artboards) else { return };
+    let Some(board) = boards.get(index) else { return };
+    let enter_tool = !board.locked && mods.is_none() && app.session.tool_id() != "artboard";
+    if mods.shift && app.session.tool_id() == "artboard" {
+        let n = boards.len();
+        if let Some(view) = app.view_mut() {
+            view.artboard = index;
+        }
+        crate::panels::artboards::toggle(app, index, n);
+    } else {
+        // Entry starts the tool on the view's active artboard.
+        crate::panels::artboards::select(app, index);
+        if enter_tool {
+            app.select_tool("artboard");
         }
     }
 }
