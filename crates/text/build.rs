@@ -156,8 +156,8 @@ fn main() {
                 .filter(move |f| faces.iter().any(|(family, style)| f.family == *family && f.style == *style))
                 .serve(out.join("served"), "fonts/ui/")
                 .write("craft_fonts_served.rs")
-                .and_then(|_| rewrite_served_urls(&out.join("craft_fonts_served.rs"), &served_url_rewrites))
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())
+                .and_then(|_| rewrite_served_urls(&out.join("craft_fonts_served.rs"), &served_url_rewrites).map_err(|e| e.to_string())),
             Err(e) => Err(e),
         };
         if let Err(e) = served {
