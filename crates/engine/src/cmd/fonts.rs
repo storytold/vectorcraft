@@ -859,6 +859,28 @@ impl<'a> Printed<'a> {
         }
     }
 
+    fn overset_text_findings(&mut self, n: &Node, area: &PrintAreas<'_>) {
+        if !(self.preflight.is_some() || self.check_ruby) {
+            return;
+        }
+        let NodeKind::Text(t) = &n.kind else { return };
+        if !n.geometric_bounds().is_some_and(|bounds| area.meets(bounds)) {
+            return;
+        }
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
+            if layout.overflow {
+                report.overflow.insert(owner);
+            }
+            if layout.ruby_omitted {
+                report.ruby_omitted.insert(owner);
+            }
+        }
+        if self.check_ruby && layout.ruby_omitted {
+            self.ruby_omitted.insert(self.owner.unwrap_or(n.id));
+        }
+    }
+
     fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
         // shadowed…), drawn from its members' shapes.
@@ -875,25 +897,8 @@ impl<'a> Printed<'a> {
             && !open
             && !bounds.is_some_and(|b| a.meets(b))
         {
-            // An entirely overset frame paints nothing, but is still a delivery problem. Keep
-            // the export walk unchanged; only preflight checks the frame itself in this case.
-            if (self.preflight.is_some() || self.check_ruby)
-                && let NodeKind::Text(t) = &n.kind
-                && n.geometric_bounds().is_some_and(|b| a.meets(b))
-            {
-                let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-                if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
-                    if layout.overflow {
-                        p.overflow.insert(owner);
-                    }
-                    if layout.ruby_omitted {
-                        p.ruby_omitted.insert(owner);
-                    }
-                }
-                if self.check_ruby && layout.ruby_omitted {
-                    self.ruby_omitted.insert(self.owner.unwrap_or(n.id));
-                }
-            }
+            // Overset text paints nothing, but retain its output findings without recursing.
+            self.overset_text_findings(n, a);
             return;
         }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
