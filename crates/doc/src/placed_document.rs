@@ -1542,9 +1542,10 @@ mod tests {
         let held = prepared.mounted_placement(&p).expect("with_placed_art retains the loaded read").clone();
         let prepared_bytes = &prepared.images.get(&p.key).expect("prepared placement bytes").bytes;
         assert!(Arc::ptr_eq(prepared_bytes, &held.bytes), "the retained read is bound to the prepared source bytes");
-        cache().entries.remove(&(p.key.clone(), false));
+        let retained_limit = retained_cost(&held).saturating_sub(1);
+        cache().insert_with_limits(held.clone(), CACHE_SIZE, CACHE_BYTES, retained_limit);
 
-        assert!(!cache().entries.contains_key(&(p.key.clone(), false)), "the strong global entry was evicted");
+        assert!(!cache().entries.contains_key(&(p.key.clone(), false)), "the retained-cost gate rejects the strong global entry");
         assert!(Arc::ptr_eq(&read_cached(&p).unwrap(), &held), "public cached read resolves the active evicted read");
         assert!(!p.art(&node).is_empty(), "placed art remains available from its active owner");
         drop(held);
