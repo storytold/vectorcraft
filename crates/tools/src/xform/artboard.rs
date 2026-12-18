@@ -421,14 +421,11 @@ impl ArtboardTool {
         true
     }
 
-    /// A pasteboard press in the edge band drops the secondary selection if it ends as a click without fittable artwork.
-    fn finish_edge_click(&mut self, cx: &ToolContext, start: Point, end: Point, mods: Mods) {
-        if !self.others.is_empty()
-            && mods == Mods::default()
-            && start.distance(end) < cx.tol(3.0)
-            && cx.doc.artboard_at(start).is_none()
-            && fittable_bounds(cx, start).is_none()
-        {
+    /// A pasteboard press in the edge band that does not become a resize drops the secondary
+    /// selection, as a plain pasteboard press does, whatever the release modifiers or the art
+    /// under it.
+    fn finish_edge_click(&mut self, cx: &ToolContext, start: Point) {
+        if cx.doc.artboard_at(start).is_none() {
             self.others.clear();
         }
     }
@@ -610,7 +607,7 @@ impl Tool for ArtboardTool {
                     }
                     Drag::Resize { began: true, .. } => vec![Action::Commit],
                     Drag::Resize { handle, rect, grab, edge: true, .. } => {
-                        self.finish_edge_click(cx, handle.pos(rect) - grab, p, m);
+                        self.finish_edge_click(cx, handle.pos(rect) - grab);
                         vec![]
                     }
                     Drag::Create { toggle: Some((i, at)), .. } if p.distance(at) < cx.tol(5.0) => {
@@ -693,6 +690,9 @@ impl Tool for ArtboardTool {
                 // cancels the gesture; the next one leaves the tool.
                 let dragging = self.drag.is_some();
                 let previewed = matches!(self.drag, Some(Drag::Move { began: true, .. } | Drag::Resize { began: true, .. }));
+                if let Some(Drag::Resize { handle, rect, grab, edge: true, began: false, .. }) = self.drag {
+                    self.finish_edge_click(cx, handle.pos(rect) - grab);
+                }
                 self.end_drag();
                 if previewed {
                     vec![Action::Cancel]

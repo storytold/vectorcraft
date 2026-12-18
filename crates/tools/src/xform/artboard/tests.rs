@@ -602,8 +602,8 @@ fn scale_art_resizes_proportionally_without_snapping_to_its_art() {
     assert!((v["height"].as_f64().unwrap() - 113.0).abs() < 1e-9);
 }
 
-/// Over an artboard's right or bottom edge the cursor shows Move and a click selects that
-/// artboard, as on its left or top edge.
+/// Over the right or bottom edge of an artboard that is not active the cursor shows Move and a
+/// click selects that artboard, as on its left or top edge.
 #[test]
 fn a_click_on_an_artboards_right_or_bottom_edge_selects_it() {
     let d = two_boards();
@@ -674,6 +674,27 @@ fn an_empty_exterior_edge_click_drops_only_the_secondary_selection() {
         } else {
             assert_eq!(args["indices"], expected);
         }
+    }
+}
+
+#[test]
+fn an_exterior_edge_press_that_never_resizes_drops_the_secondary_selection() {
+    let mut d = two_boards();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 500.0, 500.0);
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+
+    // Released with Shift held, or cancelled with Escape before the release.
+    for escape in [false, true] {
+        let mut t = ArtboardTool::default();
+        t.set_option("selected", &json!([0, 1]));
+        t.pointer(&c, &ev(PointerKind::Down, 502.0, 70.0));
+        if escape {
+            t.key(&c, ToolKey::Escape, Mods::default());
+        } else {
+            t.pointer(&c, &PointerEvent { mods: Mods { shift: true, ..Mods::default() }, ..ev(PointerKind::Up, 502.0, 70.0) });
+        }
+        assert_eq!(t.options()["selected"], json!([0]), "escape: {escape}");
     }
 }
 

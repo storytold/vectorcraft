@@ -255,8 +255,7 @@ fn exterior_edge_click_distinguishes_unfittable_art_from_a_suppressed_fit() {
         let moved = &s.doc().unwrap().doc.artboards;
         let dx = moved[0].rect.x0 - original[0].x0;
         assert!(dx > 0.0, "Right Arrow moves the active artboard");
-        let expected = if suppress_fit { dx } else { 0.0 };
-        assert_eq!(moved[1].rect.x0 - original[1].x0, expected, "Right Arrow only includes the other board after a suppressed fit");
+        assert_eq!(moved[1].rect.x0 - original[1].x0, 0.0, "the exterior click drops the other board from the selection, fit or not");
     }
 }
 
