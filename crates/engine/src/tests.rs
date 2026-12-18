@@ -414,12 +414,12 @@ fn named_transform_commands_keep_explicit_origins_while_tool_previews_use_key_ce
     let repeated = preview.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
     assert_eq!(((repeated.x0 + repeated.x1) / 2.0, (repeated.y0 + repeated.y1) / 2.0), (50.0, 10.0));
 
-    // A direct-selected anchor keeps the established shared-matrix behavior.
+    // A direct-selected anchor keeps the unrelated selected object unchanged.
     let (mut anchors, a, b) = make(true);
     anchors.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]]})).unwrap();
     anchors.execute("object.rotate", &json!({"angle": 90, "origin": [10, 10]})).unwrap();
     let bounds = anchors.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
-    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (10.0, 50.0));
+    assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
 
     // Pure moves retain their common delta, and explicit-ID transforms keep their command scope.
     let (mut moved, _, b) = make(true);

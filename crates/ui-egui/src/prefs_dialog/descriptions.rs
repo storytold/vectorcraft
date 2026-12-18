@@ -33,7 +33,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "usePreviewBounds",
         "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
     ),
-    ("transformKeyObjectEach", "With a selected key object, Selection bounding-box and transform-tool drags transform each selected object around its own center; explicit commands and pure moves keep their usual behavior."),
+    (
+        "transformKeyObjectEach",
+        "With a selected key object, Selection bounding-box and transform-tool drags transform each selected object around its own center; explicit commands and pure moves keep their usual behavior.",
+    ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
         "displayPrintSize",
