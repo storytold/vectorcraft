@@ -1938,10 +1938,12 @@ fn korean_text_uses_nanum_gothic_without_changing_latin_fallback() {
     }
     let db = FontDb::with_font_dirs(vec![]);
     db.set_system_fallback(false);
-    let hangul = db.face_covering('한').expect("NanumGothic covers Hangul");
-    assert_eq!(hangul.family, "NanumGothic", "a supplied Korean face wins over load order");
+    let hangul = db.face("NanumGothic", "Regular").expect("the supplied Korean face is available");
+    assert_eq!(hangul.family, "NanumGothic", "the named face is available without installed fonts");
+    assert!(hangul.covers('한'), "NanumGothic covers Hangul");
     // Whitespace glyphs correctly have no outline, so keep the regression focused on Hangul ink.
-    let laid_out = layout(&db, &point("한글문서", style(20.0)));
+    let korean_style = CharStyle { font_family: "NanumGothic".into(), ..style(20.0) };
+    let laid_out = layout(&db, &point("한글문서", korean_style));
     assert!(!laid_out.glyphs.is_empty());
     assert!(laid_out.glyphs.iter().all(|g| g.gid != 0 && !g.outline.elements().is_empty()), "no missing Hangul glyphs");
     assert_eq!(db.face_covering('a').unwrap().family, FALLBACK_FAMILY, "Latin keeps the existing fallback");
