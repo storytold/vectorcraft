@@ -1934,6 +1934,34 @@ mod dictionary_accounting_tests {
     }
 
     #[test]
+    fn untracked_name_with_a_live_owner_is_charged_once_as_a_dictionary_key() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let name = Obj::Name(Rc::from("retained-dictionary-key"));
+        let key = name.key().unwrap();
+        let Key::Name(name_ref) = &key else { panic!("name must produce a name key") };
+        assert_eq!(Rc::strong_count(name_ref), 2, "the source object remains live beside its key");
+
+        let dict = new_dict();
+        let before = interp.allocated;
+        let capacity_before = dict.borrow().capacity();
+        interp.insert(&dict, key.clone(), Some(Obj::Int(1))).unwrap();
+        let after_insert = interp.allocated;
+        let capacity_after = dict.borrow().capacity();
+        let name_charge = "retained-dictionary-key".len() + 6 * std::mem::size_of::<usize>();
+        let bucket_charge = (dict_raw_buckets(capacity_after) - dict_raw_buckets(capacity_before)) * dict_bucket_bytes();
+
+        assert_eq!(after_insert - before, name_charge + bucket_charge);
+        assert!(Rc::strong_count(name_ref) >= 3, "the source, key, and dictionary keep the name live");
+
+        interp.insert(&dict, key, Some(Obj::Int(2))).unwrap();
+        assert_eq!(interp.allocated, after_insert, "replacing the same key must not charge it again");
+        assert!(matches!(dict.borrow().get(&Key::name("retained-dictionary-key")), Some(Obj::Int(2))));
+        assert!(matches!(name, Obj::Name(_)), "keep the original owner alive through insertion");
+    }
+
+    #[test]
     fn scanned_name_is_charged_once_when_used_as_dictionary_key() {
         let doc = vectorcraft_doc::Document::new(10.0, 10.0);
         let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
