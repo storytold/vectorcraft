@@ -10373,6 +10373,17 @@ rotation, and spacing. The `radialOptions` object accepts partial updates.
 - Sunflower uses `density` from 0.125 to 8 and `absoluteSpacing` to use the copy spacing
   directly in points. A nonzero `pathOptions.fixedCount` sets the total number of points.
 
+The `random`, `dispersed`, `halton`, `hammersley`, and `scattered` geometries position copies
+using seeded point distributions. `scatterOptions` accepts `count` (1–100,000),
+`minimumSeparation` in points, and `seed` (an unsigned 32-bit integer). Halton also accepts distinct,
+coprime `baseX` and `baseY` values from 2 through 257, defaulting to 2 and 3. Scattered uses at
+least the copy's diagonal at its largest tone scale as the minimum separation; with
+`rotateByTone` and a nonzero `toneRotation`, that diagonal is multiplied by the grid's stretch ratio. A candidate counts toward `count` only after it
+passes the boundary test, and the layout tries at most 24 candidates per requested copy (400,000
+in all). When the layout's work limit runs out after the first `count` candidates, the copies
+already placed are kept. Shapes with limited space may keep fewer copies than requested. `randomize: true`
+advances the seed as one undoable change. Saving with the same seed retains the layout.
+
 `object.repeat.options` refuses a selected Repeater. With `ids` absent, Radial, Grid and Mirror refuse a Repeater only when it is the sole selected Repeat. An explicit target list or multiple selected Repeats instead produces a new Repeat around the targets, including any Repeaters.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
