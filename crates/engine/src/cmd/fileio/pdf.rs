@@ -16,7 +16,7 @@ use vectorcraft_pdf::{
 use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, flatten_document_noting_in, see_through_images};
+use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, see_through_images};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -698,8 +698,10 @@ fn encode_carrying_at(
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
     let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, set, p, &regions));
-    let (flat, flattened, gradients) = flat?;
+    let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
+    // An image the flattener draws into a raster on the pages is not one the PDF writer checks.
+    let undecoded = flat_notes.undecoded.then_some(super::super::rasterfx::UNDECODED);
     if let Some(o) = flattened {
         let kind = if set.standard.flattens() { set.standard.label() } else { set.compatibility.label() };
         let line_ppi = o.line_art_ppi.round() as u32;
@@ -707,15 +709,20 @@ fn encode_carrying_at(
         notes.push(Note::loss(format!(
             "transparency is flattened into opaque art and images ({kind} files have none) at {line_ppi} ppi line art and text, {grad_ppi} ppi gradients and meshes: see the flattener preset"
         )));
-        if gradients {
+        if flat_notes.gradients {
             notes.push(Note::loss(GRADIENTS_RASTERIZED));
         }
     }
+    if let Some(text) = undecoded
+        && !notes.iter().any(|n| n.text == text)
+    {
+        notes.push(Note::loss(text));
+    }
     let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), &regions);
     let r = super::super::rasterfx::export_pdf_with_report(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
-    // The flattener, the editing data and the PDF pages can report the same fallback.
+    // The flattener, the editing data, and the PDF pages can report the same fallback or decode failure.
     for warning in r.warnings.into_iter().chain(fallback.then(|| STROKE_OUTLINE_LOBES.to_string())) {
-        if warning != STROKE_OUTLINE_LOBES || !notes.iter().any(|n| n.text == warning) {
+        if (warning != STROKE_OUTLINE_LOBES && undecoded != Some(warning.as_str())) || !notes.iter().any(|n| n.text == warning) {
             notes.push(Note::loss(warning));
         }
     }
@@ -741,16 +748,17 @@ fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<F
 /// options over it; images with see-through pixels and colorized images, including those in
 /// pattern tiles, count as transparency. Rasterized areas are clipped to their regions and keep no
 /// alpha, and discarded overprints are dropped. Layers the pages leave out (non-printing ones, unless asked
-/// for) are left out of the flattening, hidden. → the document to write (`None`: `doc` as it is)
-/// and whether its transparency was flattened and a gradient or mesh went into an image.
+/// for) are left out of the flattening, hidden. → the document to write (`None`: `doc` as it is),
+/// whether its transparency was flattened, and whether an image made on the pages holds a gradient
+/// or mesh or misses an image that couldn't be decoded.
 fn flatten_for(
     cmd: &str,
     doc: &Document,
     set: &PdfSettings,
     p: &Value,
     regions: &[craft_geom::Rect],
-) -> Result<(Option<Document>, Option<FlattenOptions>, bool)> {
-    let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, false)) };
+) -> Result<(Option<Document>, Option<FlattenOptions>, OutputNotes)> {
+    let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
     let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
     let shown = printed.map(|layers| {
         let mut d = doc.clone();
@@ -763,10 +771,10 @@ fn flatten_for(
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;
     o.preserve_alpha = false;
-    let (flat, gradients) = flatten_document_noting_in(shown.as_ref().unwrap_or(doc), &o, regions)?;
+    let (flat, notes) = flatten_document_noting_in(shown.as_ref().unwrap_or(doc), &o, regions)?;
     Ok(match flat {
-        Some(flat) => (Some(flat), Some(o), gradients),
-        None => (shown, None, false),
+        Some(flat) => (Some(flat), Some(o), notes),
+        None => (shown, None, OutputNotes::default()),
     })
 }
 

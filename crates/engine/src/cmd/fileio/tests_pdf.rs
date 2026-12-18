@@ -501,6 +501,98 @@ fn every_pdf_leaves_out_an_image_that_cant_be_decoded() {
     assert!(s.clipboard_flavours().iter().any(|f| f.mime == crate::cmd::clipboard::PDF));
 }
 
+/// A PDF that flattens transparency draws the image under a see-through object into the flattened
+/// raster. When that image can't be decoded, the PDF's warnings say so, once.
+#[test]
+fn flattened_pdf_warns_about_an_image_that_cant_be_decoded() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(1);
+    let rect = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    let cut = crate::tests_menucmds::place_undecodable_png(&mut s);
+    // The see-through rectangle above the image: the flattener draws both into one raster.
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [rect.0], "opacity": 50})).unwrap();
+    let placed = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    assert!(placed.x0 < 50.0 && placed.y0 < 40.0, "the image lies under the rectangle: {placed:?}");
+    for (cmd, p) in [
+        ("document.exportPdf", json!({"compatibility": "1.3", "thumbnails": false})),
+        ("document.exportPdf", json!({"standard": "pdfX1a", "thumbnails": false})),
+        ("document.export", json!({"format": "pdf", "compatibility": "1.3", "thumbnails": false})),
+    ] {
+        let v = s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+        let w = warnings(&v);
+        assert!(w.iter().any(|w| w.starts_with("transparency is flattened")), "{cmd} {p}: {w:?}");
+        assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{cmd} {p}: {w:?}");
+    }
+    // With art on the pasteboard, Preserve Editing writes an editing copy of the art as well: the
+    // note still comes once.
+    s.execute("shape.rectangle", &json!({"x": 150, "y": 10, "width": 20, "height": 20})).unwrap();
+    let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": true, "thumbnails": false})).unwrap();
+    assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // A second image away from the see-through art stays an image on the page, so the flattener
+    // and the PDF writer both miss an image: the note still comes once.
+    let apart = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    s.execute("object.move", &json!({"ids": [apart.0], "dx": 30, "dy": 30})).unwrap();
+    let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "thumbnails": false})).unwrap();
+    assert!(warnings(&v).iter().any(|w| w.starts_with("transparency is flattened")), "{}", v["warnings"]);
+    assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
+    // Without transparency to flatten, the note still comes once, from the PDF writer.
+    s.execute("object.setProps", &json!({"ids": [rect.0], "opacity": 100})).unwrap();
+    let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "thumbnails": false})).unwrap();
+    assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
+}
+
+/// A flattened image on an artboard the PDF leaves out gives no note about an image that
+/// couldn't be decoded; the PDF of that artboard does.
+#[test]
+fn flattened_pdf_notes_only_images_missing_on_its_pages() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let rect = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    let cut = crate::tests_menucmds::place_undecodable_png(&mut s);
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [rect.0], "opacity": 50})).unwrap();
+    // Both onto the second artboard, clear of the first.
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let (dx, dy) = (boards[1].x0 - boards[0].x0, boards[1].y0 - boards[0].y0);
+    s.execute("object.move", &json!({"ids": [rect.0, cut.0], "dx": dx, "dy": dy})).unwrap();
+    let placed = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    assert!(boards[1].contains_rect(placed) && placed.intersect(boards[0]).area() <= 0.0, "{placed:?} {boards:?}");
+    let notes = |s: &mut Session, range: &str| {
+        let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "thumbnails": false, "range": range})).unwrap();
+        assert!(warnings(&v).iter().any(|w| w.starts_with("transparency is flattened")), "range {range}: {}", v["warnings"]);
+        warnings(&v).iter().filter(|w| *w == NOTE).count()
+    };
+    for (range, count) in [("1", 0), ("2", 1), ("1-2", 1)] {
+        assert_eq!(notes(&mut s, range), count, "range {range}");
+    }
+    // A see-through rectangle across both artboards over the damaged image and over an image that
+    // decodes on the first artboard: the flattener makes one image across both, and only the PDF
+    // of the second artboard misses an image.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([30, 200, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let r = s.execute("file.place", &json!({"name": "good.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let good = r["ids"][0].as_u64().unwrap();
+    let bounds = |s: &Session, id: u64| s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).and_then(|n| n.geometric_bounds()).unwrap();
+    let at = bounds(&s, good);
+    s.execute("object.move", &json!({"ids": [good], "dx": boards[0].x0 + 20.0 - at.x0, "dy": boards[0].y0 + 20.0 - at.y0})).unwrap();
+    let both = boards[0].union(boards[1]).inflate(-5.0, -5.0);
+    let r = s.execute("shape.rectangle", &json!({"x": both.x0, "y": both.y0, "width": both.width(), "height": both.height()})).unwrap();
+    let wide = r["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"ids": [wide, rect.0], "opacity": 50})).unwrap();
+    assert!(boards[0].contains_rect(bounds(&s, good)), "{:?}", bounds(&s, good));
+    let span = bounds(&s, wide);
+    assert!(span.intersect(boards[0]).area() > 0.0 && span.intersect(boards[1]).area() > 0.0, "{span:?} {boards:?}");
+    for (range, count) in [("1", 0), ("2", 1)] {
+        assert_eq!(notes(&mut s, range), count, "range {range} with the rectangle across both artboards");
+    }
+}
+
 #[test]
 fn export_pdf_writes_a_path() {
     let mut s = session(2);

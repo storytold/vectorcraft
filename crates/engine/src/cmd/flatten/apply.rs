@@ -81,6 +81,9 @@ pub(super) struct Area {
     pub(super) whole: bool,
     /// The clipped paths where a gradient or mesh shows in this raster.
     pub(super) gradients: Vec<PathData>,
+    /// The part of this raster's outline on the first output region that counts a decode failure.
+    /// Without output regions, a decode failure marks the whole outline.
+    undecoded: Vec<PathData>,
 }
 
 impl Area {
@@ -205,7 +208,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             let plain = shown(&plain);
             flatten_group(&plain.iter().collect::<Vec<_>>(), o, cmyk)
         });
-        let Some((regions, area)) = group.flatten() else {
+        let Some((flat_regions, mut area)) = group.flatten() else {
             // Transparent art that its clip groups or clipping layers hide entirely draws nothing:
             // it is removed.
             let hides = |i: usize| see_through[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
@@ -223,11 +226,34 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         if let Some(error) = composited.iter().find_map(|&i| outline_errors[i].take()) {
             return Err(error);
         }
-        let raster = match area.as_ref().filter(|_| render) {
+        let raster = match area.as_mut().filter(|_| render) {
             Some(a) => {
                 // Drawn as planned: the image can land outside the clip groups and clipping layers
                 // around its art.
-                Some(render_raster(&baked, &shown(&art), a.rect, a.ppi, a.clip.clone(), o)?)
+                let drawn = shown(&art);
+                let failed = vectorcraft_render::decode_failures();
+                let raster = render_raster(&baked, &drawn, a.rect, a.ppi, a.clip.clone(), o)?;
+                if vectorcraft_render::decode_failures() > failed {
+                    let outline = a.outline();
+                    if let Some(rs) = regions {
+                        let scale = raster_scale(a.rect, a.ppi);
+                        for r in rs {
+                            let part = a.rect.intersect(*r);
+                            if part.area() <= 0.0 || !draws_undecoded(&baked, &drawn, part, scale, o)? {
+                                continue;
+                            }
+                            let part_outline = shapes::rectangle(part);
+                            let hit = po::boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, po::BoolOp::Intersect);
+                            if po::area(&hit, FillRule::NonZero) > 1e-6 {
+                                a.undecoded.push(hit);
+                                break;
+                            }
+                        }
+                    } else {
+                        a.undecoded = vec![outline];
+                    }
+                }
+                Some(raster)
             }
             None => None,
         };
@@ -235,7 +261,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             [i] => Lines::of(&art[*i]),
             _ => None,
         };
-        out.flat.push(Flat { roots: ids, regions, area, raster, lines });
+        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines });
     }
     let mut resolved = std::collections::BTreeMap::new();
     for flat in &mut out.flat {
@@ -599,7 +625,7 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
     let area = raster_rect.map(|rect| {
         let clip = o.clip_complex_regions.then(|| PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect()));
         let ppi = if gradients_only { o.gradient_ppi } else { o.line_art_ppi };
-        Area { rect, ppi, clip: clip.filter(|c| !c.is_empty()), whole: all, gradients }
+        Area { rect, ppi, clip: clip.filter(|c| !c.is_empty()), whole: all, gradients, undecoded: vec![] }
     });
     let vector = vector.into_iter().map(|(k, f)| (regions[k].path.clone(), f)).collect();
     Some((vector, area))
@@ -1033,6 +1059,22 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
     Ok(Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip })
 }
 
+/// Whether drawing `part` at the flattening raster's scale counts an image decode failure.
+fn draws_undecoded(doc: &Document, art: &[Node], part: Rect, scale: f64, o: &FlattenOptions) -> Result<bool> {
+    let tmp = isolated_doc(doc, art.to_vec());
+    let mut renderer = vectorcraft_render::Renderer::new();
+    let opts = vectorcraft_render::RenderOptions {
+        background: (!o.preserve_alpha).then_some([255; 4]),
+        skip_templates: true,
+        rasterize_bands: true,
+        ..Default::default()
+    };
+    let failed = vectorcraft_render::decode_failures();
+    renderer.render_region_with(&tmp, part, scale, &opts);
+    vectorcraft_doc::cancel::check()?;
+    Ok(vectorcraft_render::decode_failures() > failed)
+}
+
 /// Pixels per point of an image of `rect` at `ppi`: lower when the image would be larger than
 /// [`MAX_PIXELS`], or have a side longer than the renderer draws (the image grows by a pixel on
 /// each side and is rounded up to whole pixels).
@@ -1166,11 +1208,21 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat.or(expanded), gradients))
 }
 
-/// Whole-document flattening with outline failures and the gradient warning restricted to output pages.
-pub(crate) fn flatten_document_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, bool)> {
+/// What the images a flattening makes hold where they reach the output pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutputNotes {
+    /// A gradient or mesh went into an image.
+    pub(crate) gradients: bool,
+    /// An image in the art couldn't be decoded and is missing from an image.
+    pub(crate) undecoded: bool,
+}
+
+/// Whole-document flattening with outline failures and the gradient and undecoded-image notes
+/// restricted to output pages.
+pub(crate) fn flatten_document_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
     let expanded = expand_transparent_tile_images(doc, o)?;
-    let (flat, gradients) = flatten_expanded_noting_in(expanded.as_ref().unwrap_or(doc), o, regions)?;
-    Ok((flat.or(expanded), gradients))
+    let (flat, notes) = flatten_expanded_noting_in(expanded.as_ref().unwrap_or(doc), o, regions)?;
+    Ok((flat.or(expanded), notes))
 }
 
 fn has_layer_container_transparency(n: &Node) -> bool {
@@ -1202,19 +1254,20 @@ pub(crate) fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Opt
 
 /// The flattened document, and whether a gradient or mesh went into an image.
 pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Result<(Option<Document>, bool)> {
-    let mut gradients = false;
-    let flat = flatten_expanded_with(doc, o, &mut gradients, None)?;
-    Ok((flat, gradients))
+    let mut notes = OutputNotes::default();
+    let flat = flatten_expanded_with(doc, o, &mut notes, None)?;
+    Ok((flat, notes.gradients))
 }
 
-/// Whole-document flattening with outline failures and gradient raster reporting limited to output pages.
-pub(crate) fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, bool)> {
-    let mut gradients = false;
-    let flat = flatten_expanded_with(doc, o, &mut gradients, Some(regions))?;
-    Ok((flat, gradients))
+/// Whole-document flattening with outline failures and the gradient and undecoded-image notes
+/// limited to output pages.
+pub(crate) fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
+    let mut notes = OutputNotes::default();
+    let flat = flatten_expanded_with(doc, o, &mut notes, Some(regions))?;
+    Ok((flat, notes))
 }
 
-fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut bool, regions: Option<&[Rect]>) -> Result<Option<Document>> {
+fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, notes: &mut OutputNotes, regions: Option<&[Rect]>) -> Result<Option<Document>> {
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
@@ -1232,7 +1285,7 @@ fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut boo
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
     let plan = plan(&d, &roots, o, true, regions)?;
-    *gradients = plan.flat.iter().filter_map(|f| f.area.as_ref()).flat_map(|a| &a.gradients).any(|path| {
+    let on_output = |path: &PathData| {
         regions.is_none_or(|rs| {
             rs.iter().any(|r| {
                 path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0)
@@ -1242,7 +1295,10 @@ fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut boo
                     ) > 1e-6
             })
         })
-    });
+    };
+    let areas = || plan.flat.iter().filter_map(|f| f.area.as_ref());
+    notes.gradients = areas().flat_map(|a| &a.gradients).any(on_output);
+    notes.undecoded = areas().flat_map(|a| &a.undecoded).any(on_output);
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         if changed {
             if o.no_transparency.is_some() {
