@@ -13,7 +13,7 @@ use craft::ui::canvas_controls::{Marquee, MarqueeLook, Measure, SelectionOutline
 use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Remember as _, Role, Show as _, announce};
 use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
-use craft::ui::style::{ComponentStyle, DataColor, Metrics, StyleColor, StyleCx, TypeRole, UiTokens};
+use craft::ui::style::{ComponentStyle, DataColor, Metrics, RuleLook, RuleWidth, StyleColor, StyleCx, TypeRole, UiTokens};
 use craft_geom::BezPath;
 use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
 use vectorcraft_tools::Overlay;
@@ -291,9 +291,10 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
                 stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
             }
             Overlay::GridSnapGuide { a, b, color } => {
-                let pattern = Dashes::new(draw.width(StrokeWidth::Thin), draw.dashes().gap);
-                let run = [view.to_screen(*a), view.to_screen(*b)];
-                draw.dashed(&run, pattern, StrokeWidth::Thin, data(*color));
+                // One-pixel line dashes can disappear when a view puts them between physical pixels.
+                let [red, green, blue] = *color;
+                let look = RuleLook { color: Color32::from_rgb(red, green, blue), width: RuleWidth::Points(draw.width(StrokeWidth::Thin)) };
+                draw.dotted_rule_with(&look, view.to_screen(*a), view.to_screen(*b), draw.dashes().gap);
             }
             Overlay::Anchor { p, color, filled, size } => {
                 let size = options.anchor_size.unwrap_or(*size);

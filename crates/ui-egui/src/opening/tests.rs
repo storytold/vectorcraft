@@ -803,7 +803,7 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
-/// A PDF read off the UI thread takes the PDF Text preference: with Outlines its text opens as
+/// A PDF read off the UI thread takes the Import PDF Text As preference: with Outlines its text opens as
 /// outlines, with Editable as type.
 #[test]
 fn a_pdf_opened_off_the_ui_thread_takes_the_pdf_text_preference() {
@@ -948,6 +948,77 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     assert!(long_operation_busy(&app), "the status bar still shows them");
     open_ready(&mut app);
     assert_eq!(app.session.documents().len(), before + 2);
+}
+
+/// A PDF of several pages counts its pages in the progress window as the thread reads them; a
+/// file that reports no pages keeps the moving bar without a count.
+#[test]
+fn a_pdf_being_opened_counts_its_pages_in_the_progress_window() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    let pages: Vec<PdfPage> = (0..4).map(|n| PdfPage::new(100.0, 80.0, &format!("0 0 1 rg {} 10 20 20 re f", 10 * n))).collect();
+    start(&mut app, "/art/Pages.pdf", pdf(&pages, None));
+    // The file has been read; its result waits for the next poll, so the window still shows it.
+    wait_read(&mut app);
+    assert_eq!(app.opening.pending[0].pages.counts(), Some((4, 4)), "the report after the last page");
+    age(&mut app);
+    progress(&mut app, &ctx); // a new window measures itself unseen first
+    let texts = progress(&mut app, &ctx);
+    assert!(texts.contains("Opening Pages.pdf…") && texts.contains("Page 4 of 4"), "{texts}");
+    open_ready(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc.artboards.len(), 4);
+    start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
+    wait_read(&mut app);
+    assert_eq!(app.opening.pending[0].pages.counts(), None, "a VectorCraft document reports no pages");
+    age(&mut app);
+    progress(&mut app, &ctx);
+    let texts = progress(&mut app, &ctx);
+    assert!(texts.contains("Opening Big.vectorcraft…") && !texts.contains("Page "), "{texts}");
+    open_ready(&mut app);
+}
+
+/// The page count of a PDF being opened is announced through a polite live region in the frame
+/// that first shows it. Later repaints with the same count stay quiet, and the next PDF announces
+/// its count even when the window title and count match the previous PDF's.
+#[test]
+fn a_pdf_page_count_is_announced_once_while_it_opens() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    app.adopt_context(&ctx);
+    let pages: Vec<PdfPage> = (0..3).map(|n| PdfPage::new(100.0, 80.0, &format!("0 0 1 rg {} 10 20 20 re f", 10 * n))).collect();
+    start(&mut app, "/art/Pages.pdf", pdf(&pages, None));
+    wait_read(&mut app);
+    age(&mut app);
+    // Whether the frame at `time` seconds carries the count in a polite status node.
+    let announces = |app: &mut VectorcraftApp, time: f64| {
+        let raw = egui::RawInput { time: Some(time), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| crate::export_progress::show(app, ui));
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Status
+                && node.live() == Some(egui::accesskit::Live::Polite)
+                && node.label().is_some_and(|text| text.contains("Page 3 of 3"))
+        })
+    };
+    let first = announces(&mut app, 0.0) | announces(&mut app, 0.05);
+    assert!(first, "the count is announced when the window shows it");
+    assert!(!announces(&mut app, 0.5) && !announces(&mut app, 0.6), "an unchanged count is not announced on later repaints");
+    open_ready(&mut app);
+
+    app.now_override = Some(0.6);
+    start(&mut app, "/other/Pages.pdf", pdf(&pages, None));
+    wait_read(&mut app);
+    age(&mut app);
+    let second = announces(&mut app, 0.65) | announces(&mut app, 0.7);
+    assert!(second, "the next PDF announces the same count again");
+    open_ready(&mut app);
 }
 
 #[test]

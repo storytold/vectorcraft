@@ -533,7 +533,7 @@ fn bleed_row(ui: &mut egui::Ui, s: &mut DocSettings, memory: &mut Memory, length
         }
     };
     if compact {
-        Stack::new().show(ui, |ui, _| {
+        Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| (0..2).for_each(|i| side_field(ui, i)));
             Row::new().show(ui, |ui, _| {
                 (2..4).for_each(|i| side_field(ui, i));
@@ -1517,48 +1517,42 @@ mod tests {
         assert!(app.dialogs().unwrap().with(|h| h.is_open::<Hosted>()), "New Document stays open after saving a preset");
     }
 
-    /// The four Bleed fields stay inside the dialog in a 1280 by 900 window; in one row, Right ran past the dialog's
-    /// right edge.
+    /// The four Bleed fields stay inside the narrow dialog, with a stack gap before the second row's captions.
     #[test]
     fn bleed_fields_stay_inside_the_dialog() {
         let mut app = app();
         open(&mut app);
-        let ctx = ctx(&app);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
-        // Each frame gives the app's input once, as the hosts do.
-        let frame = |app: &mut VectorcraftApp, i: u32| {
-            let mut raw = egui::RawInput { time: Some(0.1 * f64::from(i)), screen_rect: Some(screen), ..Default::default() };
-            app.adopt_context(&ctx);
-            app.raw_input(&ctx, &mut raw);
-            craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
-            let mut out = ctx.run_ui(raw, |ui| app.ui(ui));
-            out.textures_delta.clear();
-            out
-        };
-        (0..3).for_each(|i| drop(frame(&mut app, i)));
-        let out = frame(&mut app, 3);
-        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.as_ref().map_or(&[][..], |update| update.nodes.as_slice());
         let bounds = |label: Option<&str>, role: egui::accesskit::Role| {
             let found = nodes.iter().find(|(_, n)| n.role() == role && label.is_none_or(|l| n.label() == Some(l)));
             let (_, n) = found.unwrap_or_else(|| panic!("no {role:?} {label:?}"));
             n.bounds().expect("bounds")
         };
         let dialog = bounds(None, egui::accesskit::Role::Dialog);
-        for side in ["Top", "Bottom", "Left", "Right"] {
-            let field = bounds(Some(side), egui::accesskit::Role::SpinButton);
-            assert!(dialog.x0 <= field.x0 && field.x1 <= dialog.x1, "Bleed {side} {field:?} stays inside the dialog {dialog:?}");
+        let [top, bottom, left, right] = ["Top", "Bottom", "Left", "Right"].map(|side| bounds(Some(side), egui::accesskit::Role::SpinButton));
+        for field in [top, bottom, left, right] {
+            assert!(dialog.x0 <= field.x0 && field.x1 <= dialog.x1, "Bleed field {field:?} stays inside the dialog {dialog:?}");
+        }
+        let first_row_end = top.y1.max(bottom.y1);
+        let stack = f64::from(craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap.stack);
+        for (side, field) in [("Left", left), ("Right", right)] {
+            let caption = crate::tests_labels::text_shapes(&out)
+                .into_iter()
+                .filter(|(text, _)| text.galley.text() == side)
+                .map(|(text, transform)| f64::from((transform * text.galley.rect.translate(text.pos.to_vec2())).top()))
+                .find(|y| *y >= first_row_end && *y < field.y0)
+                .unwrap_or_else(|| panic!("no {side} caption above {field:?} in the second Bleed row"));
+            let gap = caption - first_row_end;
+            assert!(gap + 0.5 >= stack, "{side} caption stands {gap} points below the first Bleed row");
         }
     }
 
-    /// The rows of Preset Details stand at least the framework's stack gap apart: the Height caption sits that far
-    /// below the Width field, and the Top bleed field that far below Height. Before, the rows were a tight gap apart
-    /// and each caption touched the field above it.
+    /// The title and tabs stand apart, and Preset Details uses the comfortable stack gap even in the compact layout.
+    /// Height sits that far below Width, and Bleed that far below Height.
     #[test]
     fn preset_details_rows_stand_a_stack_gap_apart() {
-        use craft::ui::contract::Gap;
-        let mut stack = 0.0;
-        let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| stack = Gap::Stack.points(ui));
-        theme.textures_delta.clear();
+        let stack = craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap.stack;
         let mut app = app();
         open(&mut app);
         let out = laid_out(&mut app);
@@ -1578,6 +1572,11 @@ mod tests {
         let caption_below = |text: &str, y: f64| {
             captions.iter().filter(|(t, r)| t == text && f64::from(r.top()) >= y - 1.0).map(|(_, r)| f64::from(r.top())).fold(f64::INFINITY, f64::min)
         };
+        let (_, title) = captions.iter().find(|(name, _)| name == "New Document").expect("the dialog title");
+        let title_bottom = f64::from(title.bottom());
+        let recent = caption_below("Recent", title_bottom);
+        let gap = recent - title_bottom;
+        assert!(recent.is_finite() && gap + 0.5 >= f64::from(stack), "Recent sits {gap} points below the title, at least the stack gap {stack}");
         let height_caption = caption_below("Height", width.y1);
         assert!(height_caption.is_finite(), "no Height caption stands below the Width field {width:?}");
         let gap = height_caption - width.y1;

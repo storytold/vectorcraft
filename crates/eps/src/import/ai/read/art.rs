@@ -9,9 +9,9 @@ use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BezPath, CANVAS_CENTRE, FillLayer, ImageBlob, ImageObject, Inks, Instance, LinkInfo, Node,
     NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
-use vectorcraft_doc::PlacedDocument;
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::placed_document::key_for;
+use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
 /// Open-check results by content and nesting depth: the remaining depth changes their warnings.
@@ -76,12 +76,14 @@ fn readable_eps(bytes: &[u8]) -> Option<Vec<String>> {
 impl<'a> Reader<'a> {
     /// Do the bytes `eps` of an included EPS file read ([`readable_eps`])? When they do, what reading
     /// them warns of is a warning of this file's too.
-    fn read_included(&mut self, eps: &[u8]) -> bool {
-        let Some(warnings) = readable_eps(eps) else { return false };
+    fn read_included(&mut self, eps: &[u8]) -> Result<bool, String> {
+        let read = readable_eps(eps);
+        cancel::check().map_err(|e| e.to_string())?;
+        let Some(warnings) = read else { return Ok(false) };
         for w in warnings {
             self.warn(&format!("a placed EPS file: {w}"));
         }
-        true
+        Ok(true)
     }
 
     /// A text object (`/AI11Text`): an empty group standing for it, named after its story.
@@ -169,8 +171,9 @@ impl<'a> Reader<'a> {
         }
         let target = self.space().transform_rect_bbox(art_box);
         let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
-        let read = match vectorcraft_pdf::import_with_report(&pdf, &opts) {
+        let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
+            Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
             Err(e) => {
                 self.warn(&format!("{NON_NATIVE_ART_UNREAD} ({e})"));
                 return Ok(());
@@ -417,8 +420,15 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Stroke the path just painted (a gradient-filled one, `1 BB` or `2 BB`) with the stroke's state.
-    pub(super) fn stroke_last(&mut self) {
+    /// Stroke the path just painted (`1 BB` or `2 BB`) with the current stroke state, routing it
+    /// to the text path's own appearance while inside `Tp` and `TP`. Close its last subpath first
+    /// when `close_path` is true (`2 BB`), merging coincident endpoints through the path conversion;
+    /// preserve its closure for `1 BB`.
+    pub(super) fn stroke_last(&mut self, close_path: bool) {
+        if self.in_text_path() {
+            self.stroke_text_path(close_path);
+            return;
+        }
         let gs = self.gs.clone();
         if !self.after_object {
             return;
@@ -429,6 +439,20 @@ impl<'a> Reader<'a> {
         }
         let st = self.stroke_layer(gs.stroke.clone(), &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
+        if close_path
+            && let NodeKind::Path { path, .. } = &mut n.kind
+            && let Some(subpath) = path.subpaths.last_mut()
+            && !subpath.closed
+        {
+            let mut bp = BezPath::new();
+            subpath.to_bezpath_into(&mut bp);
+            let kinds: Vec<_> = subpath.anchors.iter().skip(1).map(|a| a.kind).collect();
+            close(&mut bp);
+            if let Some(closed) = path_data(&bp, &kinds).subpaths.pop() {
+                *subpath = closed;
+            }
+            subpath.closed = true;
+        }
         let mut a = (*n.appearance).clone();
         a.items.push(AppearanceItem::Stroke(st));
         n.appearance = a.into();
@@ -436,7 +460,7 @@ impl<'a> Reader<'a> {
 
     /// A stroke of `paint` with graphics state `gs`'s weight, caps, joins, miter limit, dashes and
     /// overprint, its weight and dashes at the scale the art is read at ([`Self::space_scale`]).
-    fn stroke_layer(&mut self, paint: Paint, gs: &GState) -> StrokeLayer {
+    pub(super) fn stroke_layer(&mut self, paint: Paint, gs: &GState) -> StrokeLayer {
         let k = self.space_scale();
         let mut st = StrokeLayer::new(paint, gs.line_width() * k);
         st.cap = gs.cap;
@@ -971,7 +995,7 @@ impl<'a> Reader<'a> {
                     && b.width() > 0.0
                     && b.height() > 0.0
                     && eps_box(&eps).is_some()
-                    && self.read_included(&eps) =>
+                    && self.read_included(&eps)? =>
             {
                 let Some((placed, blob)) = self.placed_eps(m, path.clone(), eps, folder.clone(), hidden) else { return Ok(()) };
                 if let Some((png, w, h)) = preview {

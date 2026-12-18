@@ -292,6 +292,8 @@ pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
             json!({"hSpacing": h_spacing, "vSpacing": v_spacing, "rows": rows, "cols": cols, "gridType": grid_type.id(), "flipRows": flip_rows, "flipCols": flip_cols})
         }
         RepeatKind::Mirror { angle, .. } => json!({"angle": angle}),
+        // The Repeater panel holds a Repeater's options.
+        RepeatKind::Repeater(_) => return None,
     })
 }
 

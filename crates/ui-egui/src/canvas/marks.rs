@@ -242,7 +242,8 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
             app.canvas.print_tiling = None;
         }
-        let pages = cached(&mut app.canvas.print_tiling, (key, stamp), || {
+        let trim = vectorcraft_render::effects::stroke::trim_key();
+        let pages = cached(&mut app.canvas.print_tiling, (key, stamp, trim), || {
             let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
             result.unwrap_or_default()
@@ -283,12 +284,18 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
 /// is the active document's ([`super::plugin_overlays`]); kept in [`crate::CanvasCache::plugin_overlays`].
 fn plugin_marks(app: &mut VectorcraftApp) -> Vec<Arc<PluginOverlay>> {
     let uid = app.session.active().map(|st| st.uid as usize);
-    let frame = app.canvas.shown.as_ref().filter(|_| uid.is_some() && app.canvas.key.as_ref().map(|k| k.doc) == uid);
-    let Some((doc, opts)) = frame else {
+    let key = app.canvas.key.as_ref().filter(|key| Some(key.doc) == uid);
+    let Some(((doc, opts), key)) = app.canvas.shown.as_ref().zip(key) else {
         app.canvas.plugin_overlays = None;
         return Vec::new();
     };
-    let o = super::plugin_overlays::PluginOverlays::of_frame(app.canvas.plugin_overlays.take(), doc, opts, OVERLAY_MAX_ANCHORS);
+    let o = super::plugin_overlays::PluginOverlays::of_frame(
+        app.canvas.plugin_overlays.take(),
+        doc,
+        opts,
+        key.trim_inner_stroke_lobes,
+        OVERLAY_MAX_ANCHORS,
+    );
     let shown = o.overlays().cloned().collect();
     app.canvas.plugin_overlays = Some(o);
     shown

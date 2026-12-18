@@ -1681,6 +1681,164 @@ fn an_undo_scope_in_an_open_group_takes_back_only_its_own_edits() {
     assert_eq!(objects(&s), 0, "one undo takes back the group's edits");
 }
 
+#[test]
+fn canceling_an_undo_scope_preserves_redo_steps() {
+    for joined in [false, true] {
+        let mut s = Session::new();
+        let rect = json!({"x": 10, "y": 10, "width": 100, "height": 50});
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        let previous_future = s.doc().unwrap().doc.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+
+        if joined {
+            s.begin_undo_group();
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.end_undo_scope(scope, true);
+        if joined {
+            s.end_undo_group(false);
+        }
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before), "the canceled edits were rolled back");
+        s.execute("edit.redo", &json!({})).expect("the first redo survives cancellation");
+        s.execute("edit.redo", &json!({})).expect("the second redo survives cancellation");
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &previous_future), "redo restores the original future");
+    }
+}
+
+#[test]
+fn canceling_an_undo_group_after_undoing_its_edit_preserves_redo_steps() {
+    for new_edit in [false, true] {
+        let mut s = Session::new();
+        let rect = |x| json!({"x": x, "y": 10, "width": 100, "height": 50});
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        s.execute("shape.rectangle", &rect(10)).unwrap();
+        let first = s.doc().unwrap().doc.clone();
+        s.execute("shape.rectangle", &rect(20)).unwrap();
+        let both = s.doc().unwrap().doc.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+
+        s.begin_undo_group();
+        s.execute("shape.rectangle", &rect(30)).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        if new_edit {
+            s.execute("shape.rectangle", &rect(40)).unwrap();
+        }
+        s.end_undo_group(true);
+
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, first);
+        assert_eq!(documents(&replayed(&s)), documents(&s));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, both);
+        assert_eq!(documents(&replayed(&s)), documents(&s));
+        assert!(s.execute("edit.redo", &json!({})).is_err());
+    }
+}
+
+#[test]
+fn canceling_an_undo_group_keeps_older_steps_undone_during_the_group_redoable() {
+    for new_edit in [false, true] {
+        let mut s = Session::new();
+        let rect = |x| json!({"x": x, "y": 10, "width": 100, "height": 50});
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let empty = s.doc().unwrap().doc.clone();
+        s.execute("shape.rectangle", &rect(10)).unwrap();
+        let first = s.doc().unwrap().doc.clone();
+        s.execute("shape.rectangle", &rect(20)).unwrap();
+        let both = s.doc().unwrap().doc.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        s.begin_undo_group();
+        s.execute("shape.rectangle", &rect(30)).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        if new_edit {
+            s.execute("command.batch", &json!({"commands": [{"command": "edit.undo"}]})).unwrap();
+            s.execute("shape.rectangle", &rect(40)).unwrap();
+        } else {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.end_undo_group(true);
+
+        assert_eq!(s.doc().unwrap().doc, empty);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, first);
+        assert_eq!(documents(&replayed(&s)), documents(&s));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, both);
+        assert_eq!(documents(&replayed(&s)), documents(&s));
+        assert!(s.execute("edit.redo", &json!({})).is_err());
+    }
+}
+
+#[test]
+fn canceling_an_undo_group_after_unchanged_symbol_editing_restores_each_redo_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("shape.rectangle", &rect_step(20)["params"]).unwrap();
+    let first = s.doc().unwrap().doc.clone();
+    s.execute("shape.rectangle", &rect_step(40)["params"]).unwrap();
+    let both = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.begin_undo_group();
+    for _ in 0..2 {
+        s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+    }
+    s.end_undo_group(true);
+
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, first);
+    assert_eq!(documents(&replayed(&s)), documents(&s));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, both);
+    assert_eq!(documents(&replayed(&s)), documents(&s));
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+}
+
+#[test]
+fn canceling_a_joined_scope_restores_an_undone_group_edit_until_the_group_is_canceled() {
+    let mut s = Session::new();
+    let rect = |x| json!({"x": x, "y": 10, "width": 100, "height": 50});
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("shape.rectangle", &rect(10)).unwrap();
+    let original = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+
+    s.begin_undo_group();
+    s.execute("shape.rectangle", &rect(20)).unwrap();
+    let grouped = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("shape.rectangle", &rect(30)).unwrap();
+    s.end_undo_scope(scope, true);
+
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, grouped);
+    s.end_undo_group(true);
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, original);
+    assert_eq!(documents(&replayed(&s)), documents(&s));
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+}
+
 /// A canceled undo scope that joined an open group forgets the journal entries it cut: when a command
 /// in another document takes the same entry number, a later cancel of the group keeps that entry, and
 /// the journal replays to the same documents.

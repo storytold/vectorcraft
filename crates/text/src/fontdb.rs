@@ -53,10 +53,9 @@ pub use dirs::{
 };
 #[cfg(test)]
 pub(crate) use dirs::{sfnt_of, uses_font_service};
-#[cfg(feature = "bundled-fonts")]
-pub(crate) use face::INTER_REGULAR;
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
+pub(crate) use face::inter_regular;
 pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
 #[cfg(test)]
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
@@ -428,6 +427,11 @@ mod bundled_catalog_tests {
         // A lookup that only the catalog answers finds a bundled face.
         assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));
         assert!(db.catalog().families().iter().any(|f| f == "Inter"), "font pickers list a bundled family");
+        let document = crate::craft_fonts::document_fonts();
+        assert!(!document.is_empty() || std::env::var_os("CRAFT_FONTS_REQUIRED").is_none(), "a required build has the folder's faces");
+        for face in document {
+            assert!(db.catalog().families().iter().any(|f| f == face.family), "font pickers list {} from the font folder", face.family);
+        }
         assert_eq!(bundled_in_catalog(db.catalog()), added, "later reads add them no second time");
     }
 }

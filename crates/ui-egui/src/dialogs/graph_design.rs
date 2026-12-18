@@ -658,8 +658,13 @@ fn column_options(ui: &mut egui::Ui, options: &mut ColumnOptions) {
 /// The design `key` drawn in the preview's square, or an empty square without one.
 fn preview(ui: &mut egui::Ui, lists: &Lists, key: Option<&DesignKey>) {
     let shown = key.and_then(|key| lists.art(key));
-    let revision = shown.as_ref().map(|(.., revision)| *revision).unwrap_or_default();
-    let image = || shown.as_ref().map_or_else(blank, |(doc, art, _)| thumbnail(doc, art));
+    let trim = vectorcraft_render::effects::stroke::trim_key();
+    let revision = shown.as_ref().map(|(.., revision)| Revision::of(&(revision.get(), trim))).unwrap_or_default();
+    let image = || {
+        shown
+            .as_ref()
+            .map_or_else(blank, |(doc, art, _)| vectorcraft_render::effects::stroke::with_trim_inner_lobes(trim & 1 != 0, || thumbnail(doc, art)))
+    };
     Picture::new("", Revision::of(&key).get(), &image).revision(revision).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
 }
 

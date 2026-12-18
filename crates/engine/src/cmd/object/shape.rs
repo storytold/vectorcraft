@@ -215,7 +215,7 @@ fn carry(old: &LiveShape, new: &LiveShape) -> Option<Affine> {
 pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(
         p,
-        &["constrainPie", "invertPie", "makeSidesEqual", "rectanglesOnly", "relativeRadii", "strokes", "patterns"],
+        &["constrainPie", "invertPie", "makeSidesEqual", "rectanglesOnly", "recoverRoundedCorners", "relativeRadii", "strokes", "patterns"],
         "object.setLiveShape",
     )?;
     check_numbers(p, &["radius", "sides", "points", "ratio"], "object.setLiveShape")?;
@@ -236,10 +236,13 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         ),
         Some(v) => return Err(bad("object.setLiveShape", format!("`items` must be an array of {{id, corners?}}, not {v}"))),
     };
-    let ids = match &items {
+    let mut ids = match &items {
         Some(items) => items.iter().map(|(id, _)| *id).collect(),
         None => targets(s, p)?,
     };
+    // Restore recovered metadata and remap the drawn selection only once per object.
+    let mut seen = BTreeSet::new();
+    ids.retain(|id| seen.insert(*id));
     let shared = corners_param(p)?;
     let corners_of = |id: NodeId| match &items {
         Some(items) => items.iter().find(|(i, _)| *i == id).and_then(|(_, c)| c.clone()),
@@ -365,12 +368,24 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // Expanded paths keep their geometry until an explicit corner edit recovers their outline.
+    let recovered: std::collections::BTreeMap<_, _> = if p["recoverRoundedCorners"] == true {
+        ids.iter()
+            .filter_map(|id| match &st.doc.node(*id)?.kind {
+                NodeKind::Path { path, live: None, .. } => LiveCorners::recover_shape(path).map(|shape| (*id, shape)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let has_values = |id: &NodeId| {
         let Some(NodeKind::Path { path, live, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return true };
         if lines.contains_key(id) {
             return false;
         }
-        match live.as_deref() {
+        let live = live.as_deref().or_else(|| recovered.get(id));
+        match live {
             Some(l @ LiveShape::Polygon { sides: now, .. })
                 if !(sides.is_none_or(|n| n.clamp(3, 1000) == u64::from(*now))
                     && (!equal || l.polygon_sides_equal())
@@ -391,17 +406,17 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             Some(l @ LiveShape::Rectangle { .. }) if rectangle_angle.is_some_and(|a| !at_angle(l.shape_angle(), a)) => return false,
             _ => {}
         }
-        if relative_radii.is_some_and(|on| takes_rounding(live.as_deref()) && live.as_deref().is_some_and(LiveShape::radii_relative) != on) {
+        if relative_radii.is_some_and(|on| takes_rounding(live) && live.is_some_and(LiveShape::radii_relative) != on) {
             return false;
         }
         if radius.is_none() && kind.is_none() {
             return true;
         }
-        let Some(c) = LiveCorners::new(path, live.as_deref()) else { return true };
+        let Some(c) = LiveCorners::new(path, live) else { return true };
         let picked = corners_of(*id).unwrap_or_else(|| c.picked(st.selection.anchors.get(id)));
         // Setting a radius folds a scale left in a rectangle's transform into its size, which
         // changes it. A kind the corners already have leaves the rectangle as it is.
-        (radius.is_none() || live.as_deref().is_none_or(|l| l.folded() == *l))
+        (radius.is_none() || live.is_none_or(|l| l.folded() == *l))
             && picked.iter().all(|k| {
                 *k < c.base.anchor_count()
                     // A radius stored in document units can be larger than it draws; a relative
@@ -516,7 +531,8 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 return None;
             }
             let partial = st.selection.anchors.get(id)?;
-            let c = st.doc.node(*id).and_then(LiveCorners::of)?;
+            let NodeKind::Path { path, live, .. } = &st.doc.node(*id)?.kind else { return None };
+            let c = LiveCorners::new(path, live.as_deref().or_else(|| recovered.get(id)))?;
             let picked = c.corners_of(partial);
             (!picked.is_empty()).then_some((*id, picked))
         })
@@ -531,6 +547,11 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 let bbox_angle = n.bbox_angle;
                 n.transform(xf, sc);
                 n.bbox_angle = bbox_angle;
+            } else if matches!(old, LiveShape::Line { a, b } if a == b) && matches!(new, LiveShape::Line { a, b } if a != b) {
+                // Lengthening a point creates new line geometry with no affine map from the old line.
+                let mut extras = n.extras_mut();
+                extras.port_frame = None;
+                extras.port_segment_delta = None;
             }
             if let NodeKind::Path { path, live, .. } = &mut n.kind {
                 *live = Some(Box::new(new.clone()));
@@ -539,6 +560,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
         for id in &ids {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
+            if let Some(shape) = recovered.get(id) {
+                *live = Some(Box::new(shape.clone()));
+            }
             if let Some(on) = relative_radii
                 && let Some(l) = live.as_deref_mut()
             {

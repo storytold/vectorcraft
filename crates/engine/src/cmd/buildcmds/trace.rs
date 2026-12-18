@@ -509,7 +509,8 @@ fn trace_group_colors(c: &str, s: &Session, name: &str) -> Result<Vec<(Color, Pa
 struct LibraryColor {
     /// The swatch's color, converted to a display key on the worker when CMYK inks are read.
     color: Color,
-    /// The swatch's RGB key from [`Color::to_rgba8`], used when tracing decoded RGB.
+    /// The swatch's RGB key from [`Color::to_rgba8`] through the document's color settings, used
+    /// when tracing decoded RGB.
     decoded: [u8; 3],
     /// The swatch's own solid paint, with its color model kept and its link removed.
     paint: Paint,
@@ -526,24 +527,32 @@ fn trace_library(c: &str, s: &Session, params: &mut tr::TraceParams) -> Result<V
     let group = params.color_group.as_deref().filter(|g| !g.is_empty());
     let key = group.unwrap_or(params.library.as_str());
     let missing = || bad(c, format!("no swatch library `{key}` (see swatch.library.list; \"document\": the document's swatches)"));
-    let colors: Vec<(Color, Paint)> = match group {
-        Some(name) => trace_group_colors(c, s, name)?,
-        None if key == crate::cmd::swatchlib::DOCUMENT_SWATCHES => {
-            let d = &s.active().ok_or_else(missing)?.doc;
-            d.swatches_iter().filter_map(|w| trace_swatch_paint(d, w)).collect()
+    let resolve = || -> Result<Vec<LibraryColor>> {
+        let colors: Vec<(Color, Paint)> = match group {
+            Some(name) => trace_group_colors(c, s, name)?,
+            None if key == crate::cmd::swatchlib::DOCUMENT_SWATCHES => {
+                let d = &s.active().ok_or_else(missing)?.doc;
+                d.swatches_iter().filter_map(|w| trace_swatch_paint(d, w)).collect()
+            }
+            None => crate::cmd::swatchlib::library_colors(s, key).ok_or_else(missing)?.into_iter().map(|c| (c, Paint::solid(c))).collect(),
+        };
+        if colors.is_empty() {
+            return Err(bad(c, format!("`{key}` has no colours")));
         }
-        None => crate::cmd::swatchlib::library_colors(s, key).ok_or_else(missing)?.into_iter().map(|c| (c, Paint::solid(c))).collect(),
+        Ok(colors
+            .into_iter()
+            .map(|(color, paint)| {
+                let [r, g, b, _] = color.to_rgba8(1.0);
+                LibraryColor { color, decoded: [r, g, b], paint }
+            })
+            .collect())
     };
-    if colors.is_empty() {
-        return Err(bad(c, format!("`{key}` has no colours")));
-    }
-    let library: Vec<LibraryColor> = colors
-        .into_iter()
-        .map(|(color, paint)| {
-            let [r, g, b, _] = color.to_rgba8(1.0);
-            LibraryColor { color, decoded: [r, g, b], paint }
-        })
-        .collect();
+    // Linked swatches resolve and the keys are made through the document's own color settings,
+    // not the process-wide active settings, which another document can change meanwhile.
+    let library = match s.active() {
+        Some(st) => vectorcraft_color::cms::with_active(crate::cmd::colormgmt::doc_cms(&st.doc), resolve)?,
+        None => resolve()?,
+    };
     params.swatches = library.iter().map(|l| l.decoded).collect();
     Ok(library)
 }
@@ -694,6 +703,8 @@ fn color_groups(cmd: &str, d: &mut Document, items: Vec<Arc<Node>>) -> Result<Ve
     // Grouped by the paint: unlinked (its exact color components), linked (the swatch and its
     // exact tint), a gradient, or another paint (its label). Unlinked solids are named #rrggbb,
     // so two groups can share a name; a swatch may also be named as a color's #rrggbb or "Gradients".
+    // The #rrggbb goes through the document's own color settings, not the process-wide active ones.
+    let doc_cms = crate::cmd::colormgmt::doc_cms(d);
     #[derive(PartialEq, Eq, Hash)]
     enum PaintKey {
         Solid([u32; 5]),
@@ -759,7 +770,9 @@ fn color_groups(cmd: &str, d: &mut Document, items: Vec<Arc<Node>>) -> Result<Ve
                 let name = if *tint < 1.0 { format!("{n} {percent}%") } else { n.clone() };
                 (PaintKey::Linked(n.clone(), tint.to_bits()), name)
             }
-            Paint::Solid { color, .. } => (PaintKey::Solid(color.key()), color.to_hex()),
+            Paint::Solid { color, .. } => {
+                (PaintKey::Solid(color.key()), vectorcraft_color::cms::with_active(Arc::clone(&doc_cms), || color.to_hex()))
+            }
             Paint::Gradient(_) => (PaintKey::Gradient, "Gradients".to_string()),
             other => (PaintKey::Other(other.label()), other.label()),
         };
@@ -2046,20 +2059,23 @@ mod color_group_tests {
     /// Different CMYK inks stay in separate groups even when their display hex names match.
     #[test]
     fn color_groups_distinguish_cmyk_inks_with_the_same_hex() {
+        let mut d = Document::new(100.0, 100.0);
+        // Names go through the document's settings, whatever another test makes active.
+        let doc_cms = crate::cmd::colormgmt::doc_cms(&d);
+        let hex = |c: &Color| vectorcraft_color::cms::with_active(Arc::clone(&doc_cms), || c.to_hex());
         let a = Color::cmyk(0.2, 0.4, 0.6, 0.1);
         let b = (1_u32..=64)
             .map(|step| Color::cmyk(0.2 + step as f32 * 0.000001, 0.4, 0.6, 0.1))
-            .find(|color| color.to_hex() == a.to_hex() && color.key() != a.key())
+            .find(|color| hex(color) == hex(&a) && color.key() != a.key())
             .expect("nearby distinct CMYK inks with the same display hex");
-        assert_eq!(a.to_hex(), b.to_hex());
+        assert_eq!(hex(&a), hex(&b));
         assert_ne!(a.key(), b.key());
 
-        let mut d = Document::new(100.0, 100.0);
         let items = vec![area(&mut d, 0.0, 0.0, 10.0, 10.0, a), area(&mut d, 20.0, 0.0, 30.0, 10.0, b), area(&mut d, 40.0, 0.0, 50.0, 10.0, a)];
         let original: Vec<_> = items.iter().map(|n| n.id).collect();
         let groups = color_groups("imageTrace.makeAndExpand", &mut d, items).unwrap();
         assert_eq!(groups.len(), 2);
-        assert!(groups.iter().all(|g| g.name.as_deref() == Some(a.to_hex().as_str())));
+        assert!(groups.iter().all(|g| g.name.as_deref() == Some(hex(&a).as_str())));
         let members: Vec<Vec<_>> = groups.iter().map(|g| g.children().unwrap().iter().map(|n| n.id).collect()).collect();
         assert_eq!(members, vec![vec![original[0], original[2]], vec![original[1]]]);
     }
@@ -2205,6 +2221,23 @@ mod color_group_tests {
         let groups = color_groups("imageTrace.makeAndExpand", &mut d, items).unwrap();
         let names: Vec<_> = groups.iter().map(|g| g.name.clone().unwrap_or_default()).collect();
         assert_eq!(names, ["Gradients", "#339933", "Gradients"]);
+    }
+
+    /// A group of unlinked solids is named by its color through the document's settings,
+    /// whatever settings are active on the thread that groups the paths.
+    #[test]
+    fn color_group_names_use_the_document_settings_not_the_active_ones() {
+        use vectorcraft_color::cms;
+        let green = Color::rgb(0.2, 0.6, 0.2);
+        let mut d = Document::new(100.0, 100.0);
+        let doc_cms = crate::cmd::colormgmt::doc_cms(&d);
+        let wide = Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..doc_cms.settings().clone() }).unwrap());
+        let expected = cms::with_active(doc_cms, || green.to_hex());
+        assert_ne!(cms::with_active(Arc::clone(&wide), || green.to_hex()), expected, "the fixture needs settings that show the color differently");
+        let items = vec![area(&mut d, 0.0, 0.0, 10.0, 10.0, green)];
+        let groups = cms::with_active(wide, || color_groups("imageTrace.makeAndExpand", &mut d, items)).unwrap();
+        let names: Vec<_> = groups.iter().map(|g| g.name.clone().unwrap_or_default()).collect();
+        assert_eq!(names, [expected]);
     }
 }
 
@@ -2787,7 +2820,9 @@ mod cmyk_tests {
         for handed_in in [false, true] {
             let mut s = session(true);
             let blue = Color::cmyk(128.0 / 255.0, 64.0 / 255.0, 0.0, 0.0);
-            let [r, g, b, _] = blue.to_rgba8(1.0);
+            // Through the document's settings, as the keys are made, whatever another test makes active.
+            let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+            let [r, g, b, _] = cms::with_active(doc_cms, || blue.to_rgba8(1.0));
             let inks = Inks::new(40, 20, [255 - r, 255 - g, 255 - b, 0].repeat(800)).unwrap();
             let blob = truncated_strip_cmyk_tiff(&inks, Some(&icc));
             assert!(blob.is_cmyk());
@@ -2854,6 +2889,36 @@ mod cmyk_tests {
             assert!(!fills.is_empty());
             assert!(fills.iter().all(|c| *c == blue), "handed_in={handed_in}: {fills:?}");
         }
+    }
+
+    /// Document Library keys for decoded RGB go through the document's color settings, whatever
+    /// settings are active on the thread that prepares the trace.
+    #[test]
+    fn decoded_library_keys_use_the_document_settings_not_the_active_ones() {
+        use vectorcraft_color::cms;
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let blue = Color::cmyk(128.0 / 255.0, 64.0 / 255.0, 0.0, 0.0);
+        s.edit("trace swatches", |d, _| {
+            d.swatches.clear();
+            d.swatches.push(Swatch { name: "Trace blue".into(), paint: Paint::solid(blue), global: false, spot: false });
+            d.swatch_groups.clear();
+            Ok(())
+        })
+        .unwrap();
+        let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let other = Arc::new(doc_cms.with_cmyk_icc(&cms::icc_bytes(cms::FOGRA51_CMYK).unwrap()).unwrap());
+        let key = |c: Arc<cms::Cms>| {
+            let [r, g, b, _] = cms::with_active(c, || blue.to_rgba8(1.0));
+            [r, g, b]
+        };
+        let expected = key(doc_cms);
+        assert_ne!(key(Arc::clone(&other)), expected, "the fixture needs settings that show the swatch differently");
+        let params = json!({"params": {"mode": "color", "palette": "documentLibrary", "library": "document", "gradients": false}});
+        let prepared = cms::with_active(other, || prepare(&s, "imageTrace.makeAndExpand", &params)).unwrap();
+        let [library] = prepared.library.as_slice() else { panic!("one fixture swatch") };
+        assert_eq!(library.decoded, expected);
+        assert_eq!(prepared.trace.swatches, vec![expected]);
     }
 
     #[test]
@@ -3310,11 +3375,11 @@ mod cmyk_tests {
         // keys made without the embedded profile pick it, while through that profile it shows away
         // from the region and the blue swatch's own inks match it.
         let shown_f = shown.map(|v| f32::from(v) / 255.0);
-        let working = cms::active();
+        let working = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
         let [c, m, y, k] = working.srgb_to_cmyk(shown_f, working.settings().intent);
         let decoy = Color::cmyk(c, m, y, k);
         let plain = |c: &Color| {
-            let [r, g, b, _] = c.to_rgba8(1.0);
+            let [r, g, b, _] = cms::with_active(Arc::clone(&working), || c.to_rgba8(1.0));
             apart([r, g, b].map(|v| f32::from(v) / 255.0), shown_f)
         };
         assert!(plain(&decoy) < plain(&blue), "shown={shown:?} decoy={decoy:?}");

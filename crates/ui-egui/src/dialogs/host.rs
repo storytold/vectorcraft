@@ -42,6 +42,9 @@ pub(crate) struct HeldOptions {
 /// Rolls back what a held dialog did, when it is cancelled.
 pub(crate) type Cancel = Box<dyn FnOnce(&mut VectorcraftApp)>;
 
+/// What a held dialog's OK runs with its answer; an `Err` keeps the dialog open with the reason under its rows.
+pub(crate) type HeldOk<A> = Box<dyn FnMut(&mut VectorcraftApp, &A) -> Result<(), String>>;
+
 /// Runs one held dialog's pass; `Some(cancelled)` once the dialog is gone.
 type Drain = Box<dyn FnMut(&mut VectorcraftApp) -> Option<bool>>;
 

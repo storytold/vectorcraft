@@ -61,12 +61,14 @@ pub mod flattener_presets;
 pub(crate) mod form;
 pub(crate) mod free_distort;
 pub mod freehand;
+pub(crate) mod glyph_snap_options;
 pub(crate) mod gradient_stop;
 pub mod graph_data;
 pub mod graph_design;
 pub mod graph_type;
 pub mod graphic_style_options;
 pub mod halftone;
+mod halftone_pictures;
 pub(crate) mod host;
 pub mod hpgl_options;
 pub mod hyphenation;
@@ -138,6 +140,7 @@ pub mod save_style_library;
 pub mod save_swatch_library;
 pub mod save_symbol_library;
 pub(crate) mod saved_names;
+mod screen_extended;
 pub(crate) mod screen_formats;
 pub mod script_check;
 pub mod script_run;
@@ -242,6 +245,8 @@ mod tests_dxf;
 mod tests_screen_assets;
 #[cfg(test)]
 mod tests_screens;
+#[cfg(test)]
+mod tests_screens_extended;
 
 #[cfg(test)]
 mod tests_eps;

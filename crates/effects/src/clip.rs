@@ -3,7 +3,7 @@
 
 use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
+use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
@@ -14,6 +14,33 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
 /// ([`Node::clip_parts`]). `None` when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite, &intersect))
+}
+
+/// The clipping outline being drawn or written, with warnings from the baked geometry it uses.
+pub fn clip_outline_for_output(clip: &Node) -> Option<(BezPath, FillRule)> {
+    fn note(n: &Node) {
+        use crate::stroke::{note_baked_compound_lobe_fallback, note_baked_lobe_fallback};
+
+        match &n.kind {
+            NodeKind::Compound { .. } => note_baked_compound_lobe_fallback(n),
+            NodeKind::Group { children, clip: true } => children.first().into_iter().for_each(|child| note(child)),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                for child in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
+                    note(child);
+                }
+            }
+            NodeKind::Path { path, guide, .. } if *guide || path.is_empty() => return,
+            NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => return,
+            _ => {}
+        }
+        note_baked_lobe_fallback(n);
+    }
+
+    let outline = clip_outline(clip)?;
+    if !outline.0.elements().is_empty() {
+        note(clip);
+    }
+    Some(outline)
 }
 
 /// [`clip_outline`] of a clipping path that a live geometry effect reshapes, or that clips by its
@@ -150,7 +177,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     }
     // Type, as its painted outlines that its effects reshape as an export evaluates them.
     if matches!(cur.kind, NodeKind::Text(_))
-        && let Some(mut o) = crate::outline_text(cur)
+        && let Some(mut o) = crate::reshape::outline_text_with_frame(cur, false)
     {
         o.visible = n.visible;
         o.appearance.effects = n.appearance.effects.clone();
@@ -424,10 +451,16 @@ fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]
     out
 }
 
-/// Text as one path of its glyph outlines, in document space.
 fn outline_text(n: &Node) -> Option<Node> {
+    outline_clip_glyphs(n, None)
+}
+
+/// Text as one path of its glyph outlines, in document space. Inline symbols can affect
+/// layout through their bounds. Only the glyph contours supply clipping geometry.
+pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath();
+    let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
+    let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).to_bezpath();
     bp.apply_affine(t.xf);
     Some(Node::path(n.id, PathData::from_bezpath(&bp), Appearance::default()))
 }

@@ -5,9 +5,11 @@ use std::sync::Arc;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
+/// A new document with no creation date, so documents from separate sessions compare equal
+/// whenever each was created.
 fn session() -> Session {
     let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600, "created": null})).unwrap();
     s
 }
 

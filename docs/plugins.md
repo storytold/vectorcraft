@@ -290,7 +290,7 @@ puts it (or in its plug-in's submenu) as well.
 
 **Preference folder.** Edit › Preferences › Plug-ins & Scratch Disks › *Additional Plug-ins Folder*: when set, every
 `*.wasm` in that folder (not recursive) is installed at startup and whenever the preference changes (desktop builds;
-the web build installs from bytes). On the desktop, Choose… beside the field picks the folder; the dialog refuses a
+the web build installs from bytes). On the desktop, Browse… beside the field picks the folder; the dialog refuses a
 picked or typed folder whose contents can't be listed, and `prefs.set` refuses such a folder too. A folder load reads at
 most 1,000 `.wasm` files, the first ones by file name (VectorCraft's own limit); its report counts the files left out
 (`leftOut`). An entry that is not a regular file, such as a subfolder or a named pipe with a `.wasm` name, is listed in

@@ -311,7 +311,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             if mixed {
                 items.push((tl!("Make Clipping Mask"), "dc-pf-crop", "object.clippingMask.make", none()));
             } else {
-                items.push((tl!("Unite"), "squares-unite", "object.pathfinder.unite", none()));
+                items.push((tl!("Unite"), "squares-unite", TASK_BAR_UNITE, none()));
             }
         } else if is_trace {
             items.push((tl!("Expand"), "maximize-2", "imageTrace.expand", none()));
@@ -499,6 +499,8 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let paints = chip_paints(app, ui.ctx());
     let has_shape = offer.shape.is_some();
     let mut run: Option<(&'static str, serde_json::Value)> = None;
+    // Whether Alt was held for the click that set `run`.
+    let mut alt = false;
     let mut show_swatches = false;
     let area = super::bar_area(app, ui, space.view.rect);
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
@@ -524,8 +526,12 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
                     if IconButton::new(IconSpec::svg(IconId::new(icon))).label(*label).show(ui).clicked() {
                         run = Some((*cmd, params.clone()));
                     }
-                } else if Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).show(ui).clicked() {
-                    run = Some((*cmd, params.clone()));
+                } else {
+                    let button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).show(ui);
+                    if button.clicked() {
+                        run = Some((*cmd, params.clone()));
+                        alt = button.mods.alt;
+                    }
                 }
             }
             // Type's font family, font style and Font Size, which act as the Character panel's do: on the
@@ -567,9 +573,14 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
                                 .overlay(|overlay| overlay.opened_by(&props.response, Trigger::Click))
                                 .show(ui, |ui, _| crate::panels::transform::live_shape_rows(app, ui, shape, live, true));
                         } else {
-                            // The Lock button is off in isolation mode, as Object › Lock › Selection is.
+                            // The Lock button is off in isolation mode, as Object › Lock › Selection is. Its tip
+                            // names the key Object › Lock › Selection has on this platform, as the menus write it.
+                            let label = match crate::menus::shortcut_of(app, "object.lock") {
+                                Some(chord) => format!("{} ({})", tl!("Lock"), chord.display(crate::keymap::platform())),
+                                None => tl!("Lock").to_string(),
+                            };
                             let lock = IconButton::new(IconSpec::svg(IconId::new("lock")))
-                                .label(tl!("Lock (⌘2)"))
+                                .label(label)
                                 .enabled(crate::menus::enabled(app, "object.lock"))
                                 .show(ui);
                             if lock.clicked() {
@@ -609,6 +620,12 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         // The convert buttons convert the direct-selected anchors, as the Control bar's buttons do.
         Some((TASK_BAR_TO_CORNER, _)) => crate::menus::invoke(app, "path.convertAnchors", json!({"to": "corner"})),
         Some((TASK_BAR_TO_SMOOTH, _)) => crate::menus::invoke(app, "path.convertAnchors", json!({"to": "smooth"})),
+        // Unite is the Pathfinder panel's Shape Mode: Alt, read from the click, and the Compound
+        // Shapes setting make a compound shape, and selected members take the mode (#6333).
+        Some((TASK_BAR_UNITE, _)) => {
+            let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+            crate::panels::pathfinder::shape_mode(app, "unite", vectorcraft_doc::ShapeMode::Add, members, alt);
+        }
         Some((c, p)) => crate::menus::invoke(app, c, p),
         None => {}
     }
@@ -669,7 +686,7 @@ pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 41] = [
     ("convertToSmooth", TASK_BAR_TO_SMOOTH, None),
     ("group", "object.group", None),
     ("makeClippingMask", "object.clippingMask.make", None),
-    ("unite", "object.pathfinder.unite", None),
+    ("unite", TASK_BAR_UNITE, None),
     ("expand", "imageTrace.expand", None),
     ("editClippingPath", "object.clippingMask.editMask", None),
     ("releaseClippingMask", "object.clippingMask.release", None),
@@ -770,8 +787,8 @@ fn artboard_items(items: &mut Vec<Action>) {
 fn link_items(app: &VectorcraftApp, id: u64, linked: bool, items: &mut Vec<Action>) {
     use crate::place::LinkAction;
     let relink = || (tl!("Relink…"), "link", TASK_BAR_RELINK, json!({ "ids": [id] }));
-    // The web build's picks give a file's name and contents, not a path the dialog can relink to.
-    let can_relink = crate::menus::enabled(app, TASK_BAR_RELINK) && !crate::io::is_web(app);
+    // The command's rule leaves Relink out in the web build ([`crate::dialogs::relink::can_ask`]).
+    let can_relink = crate::menus::enabled(app, TASK_BAR_RELINK);
     if !linked {
         if can_relink {
             items.push(relink());
@@ -839,3 +856,6 @@ const TASK_BAR_TO_CORNER: &str = "taskBar.toCorner";
 /// anchors or a path selected whole with Direct Selection. The bar's Smooth button runs
 /// `object.path.smooth` instead.
 const TASK_BAR_TO_SMOOTH: &str = "taskBar.toSmooth";
+
+/// The Contextual Task Bar's Unite button for two or more selected objects.
+const TASK_BAR_UNITE: &str = "taskBar.unite";

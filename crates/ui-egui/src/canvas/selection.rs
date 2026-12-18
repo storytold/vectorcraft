@@ -517,6 +517,8 @@ pub struct HoverObjectKey {
     at: Point,
     mods: Mods,
     doc: (u64, u64),
+    /// The stroke trimming key for hit testing and color sampling.
+    trim: u64,
     selection: vectorcraft_doc::Selection,
     isolation: Option<NodeId>,
     options: serde_json::Value,
@@ -538,12 +540,14 @@ pub struct HoverObjectKey {
 fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewInfo) -> Option<HoverTarget> {
     let st = app.session.active()?;
     let s = &app.session;
+    let trim = vectorcraft_render::effects::stroke::trim_key();
     let cached = app.canvas.hover_object.as_ref().filter(|(k, _)| {
         let HoverObjectKey {
             tool,
             at: k_at,
             mods: k_mods,
             doc,
+            trim: k_trim,
             selection,
             isolation,
             options,
@@ -561,6 +565,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
             && *tool == s.tool_id()
             && *k_mods == mods
             && *doc == (st.uid, st.revision)
+            && *k_trim == trim
             && *isolation == st.isolation
             && *fill_active == s.fill_active
             && *stop == s.shown_stop()
@@ -582,6 +587,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
         at,
         mods,
         doc: (st.uid, st.revision),
+        trim,
         selection: st.selection.clone(),
         isolation: st.isolation,
         options: app.session.tool_options(),
@@ -1097,7 +1103,7 @@ fn handle_end_fill(style: HandleStyle) -> MarkFill {
 
 /// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order, except that the handle
 /// ends are sized with the anchors ([`handle_end_side`]) and Solid and Large ends are filled with the path's color
-/// ([`handle_end_fill`]): every outline, the selected segment, then of the anchors and handles near `rect` and the
+/// ([`handle_end_fill`]): visible outlines, the selected segment, then of the anchors and handles near `rect` and the
 /// handles of the other paths' selected anchors that reach near `rect`: every handle's line, then every handle's end,
 /// then every anchor. Each anchor and handle end paints over a ring in the halo color just outside its edge, and its
 /// fill and edge are one shape under `joins`.
@@ -1107,6 +1113,8 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     let path_color = |path: &EditPath| path.color.map(Color32::from);
     let [anchor_side, handle_side] = mark_sides(options, look);
     let circles = set.shown == AnchorsShown::Curvature;
+    // SelectionOutline normally paints the paths separately. The marks pass still paints a selected segment.
+    let draw_outlines = !options.thickness.is_some_and(|thickness| thickness <= 0.0);
     let line = |out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, segment: bool, color: Option<Color32>| {
         let named = if segment { look.thick } else { look.medium };
         let ink = color.unwrap_or(look.line);
@@ -1124,9 +1132,11 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     };
     for path in set.paths {
         let color = path.color.map(Color32::from).or(option_color);
-        for sub in &path.subpaths {
-            for (points, closed) in path_runs(view, &sub.bez_path()) {
-                line(out, points, closed, false, color);
+        if draw_outlines {
+            for sub in &path.subpaths {
+                for (points, closed) in path_runs(view, &sub.bez_path()) {
+                    line(out, points, closed, false, color);
+                }
             }
         }
         if set.segment_mark == SegmentMark::Line
@@ -1375,8 +1385,16 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     } else if kind != BodyKind::Pane && app.hover_doc.is_none() {
         app.canvas.hover_outline.clear();
     }
-    let key = marks_key(app, st, tool, tool_points);
     let view = view_key(app, st, tool, tool_points);
+    if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {
+        // A temporary deselection paints no marks. Keep the last selection's marks only
+        // while the same drawing and display settings still hold them.
+        if app.canvas.selection_marks.as_ref().is_some_and(|kept| kept.view != view || kept.doc.as_ptr() != Arc::as_ptr(&st.doc)) {
+            app.canvas.selection_marks = None;
+        }
+        return;
+    }
+    let key = marks_key(app, st, tool, tool_points);
     let marks = match app.canvas.selection_marks.take() {
         Some(kept) if kept.key == key => kept,
         Some(kept) if kept.view == view && kept.selection == st.selection => {

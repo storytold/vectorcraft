@@ -145,7 +145,7 @@ const ROUGHEN_ARCLEN_ACCURACY: f64 = 1e-4;
 /// it applies to, as [`transform_map`] reads them; `None` when it also scales, rotates or reflects,
 /// or moves by a random share, or moves pattern paints along (Transform Patterns), or scales
 /// strokes while leaving the geometry (Scale Strokes & Effects with Transform Objects off).
-pub(crate) fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
+pub fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
     let (m, copies) = transform_map(Rect::ZERO, p, 0);
     let [a, b, c, d, x, y] = m.as_coeffs();
     // Transform Patterns moves the patterns along; with Transform Objects off, Scale Strokes &
@@ -153,6 +153,13 @@ pub(crate) fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
     let o = TransformOptions::of(p);
     let plain = !flag(p, "random", false) && !o.patterns && (o.objects || !o.strokes);
     (plain && [a, b, c, d] == [1.0, 0.0, 0.0, 1.0]).then_some((Vec2::new(x, y), copies))
+}
+
+/// The displacement and copy count of a visible Transform that only translates its artwork.
+pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, usize)> {
+    (effect.visible && effect.id == "distort.transform")
+        .then(|| crate::merged_params(&effect.id, &effect.params))
+        .and_then(|params| transform_move(&params))
 }
 
 /// The offsets at which Transform effects with params `ps`, applied in order, place `path`, the

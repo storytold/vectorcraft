@@ -5,6 +5,7 @@ use super::handlers::{
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
 use vectorcraft_doc::resample::{Resample, fitted};
+use vectorcraft_engine::cmd::filter_command_catalog;
 
 /// The `menu` argument of the command listings.
 pub(super) const MENU_FILTER: &str =
@@ -54,61 +55,17 @@ pub(super) fn trace_views(a: &Args) -> Result<bool, String> {
     }
 }
 
-/// The command catalogue narrowed by the listing tools' arguments: `filter` (or `query`) on the
-/// id, label and menu path, `menu` on the menu path, `enabledOnly`, and `brief` (no `params`
-/// text, `schema` or `inputSchema`: the full catalogue is too large for many clients, #2173).
-fn filter_commands(all: Value, a: &Args) -> Value {
-    let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_lowercase).filter(|s| !s.is_empty());
-    let needle = text("filter").or_else(|| text("query"));
-    let in_menu = text("menu");
-    let enabled_only = a.get("enabledOnly").and_then(Value::as_bool).unwrap_or(false);
-    let brief = a.get("brief").and_then(Value::as_bool).unwrap_or(false);
-    let Value::Array(list) = all else { return all };
-    let menu_path = |c: &Value, sep: &str| {
-        c.get("menu")
-            .and_then(Value::as_array)
-            .map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(sep))
-            .unwrap_or_default()
-            .to_lowercase()
-    };
-    let hit = |c: &Value| {
-        if enabled_only && c.get("enabled").and_then(Value::as_bool) == Some(false) {
-            return false;
-        }
-        if let Some(m) = &in_menu
-            && !menu_path(c, " > ").contains(m.as_str())
-        {
-            return false;
-        }
-        let Some(n) = &needle else { return true };
-        let field = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_lowercase();
-        field("id").contains(n.as_str()) || field("label").contains(n.as_str()) || menu_path(c, " ").contains(n.as_str())
-    };
-    Value::Array(
-        list.into_iter()
-            .filter(hit)
-            .map(|mut c| {
-                if brief && let Some(o) = c.as_object_mut() {
-                    for key in ["params", "schema", "inputSchema"] {
-                        o.remove(key);
-                    }
-                }
-                c
-            })
-            .collect(),
-    )
-}
-
 fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, String> {
     let j = |v: Value| Ok(ToolResult::json(&v));
     match name {
         "command_list" => {
             let all = b.call("engine.commands", json!({}))?;
+            // A connected app may predate filtered control requests. Filter its ordinary catalogue here.
             let mut filters = a.clone();
             if let Some(v) = filters.remove("enabled_only") {
                 filters.insert("enabledOnly".into(), v);
             }
-            j(filter_commands(all, &filters))
+            j(filter_command_catalog(all, &Value::Object(filters)))
         }
         "command_batch" => command_batch(b, a),
         "render_preview" => render_preview(b, a),
@@ -119,7 +76,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         }
         "list_commands" => {
             let all = b.call("engine.commands", json!({}))?;
-            let list = filter_commands(all, a);
+            let list = filter_command_catalog(all, &Value::Object(a.clone()));
             j(json!({"count": list.as_array().map_or(0, Vec::len), "commands": list}))
         }
         "command_run" | "run_command" | "invoke_menu" => {

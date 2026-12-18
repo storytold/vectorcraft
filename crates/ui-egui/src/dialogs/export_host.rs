@@ -34,6 +34,8 @@ pub(crate) enum Export {
     Svg {
         /// What OK does.
         mode: svg_options::Mode,
+        /// The name Save counted up from, when this dialog continues a suggested web save.
+        suggested_from: Option<String>,
     },
     /// EPS Options.
     Eps,
@@ -235,7 +237,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             }
             continue;
         }
-        if let Export::Svg { mode } = kind {
+        if let Export::Svg { mode, .. } = kind {
             if footer.as_deref() == Some(svg_options::BROWSER_ACTION)
                 && let Some(fields) = fields_of(app, id)
             {

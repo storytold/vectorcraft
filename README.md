@@ -201,7 +201,7 @@ its name, such as `WGPU_ADAPTER_NAME=nvidia` (see [`docs/development.md`](docs/d
 
 On native Wayland, winit 0.30 does not deliver dropped files. To open an SVG, use File › Open;
 to place artwork in the current document, copy and paste the file in a file manager. For file
-drag-and-drop, set **Preferences › Performance › Linux Display Server** to **X11 (XWayland)** and restart, or start
+drag-and-drop, set **Preferences › User Interface › Linux Display Server** to **X11 (XWayland)** and restart, or start
 the app with `WAYLAND_DISPLAY= vectorcraft`: the window then opens through XWayland, where drops work
 (see [`docs/development.md`](docs/development.md#linux-wayland-and-x11)).
 
@@ -213,9 +213,11 @@ Wayland). For a pen attached later, set the same preference to **X11 (XWayland)*
 
 ### Use it from Claude Code and other agents
 
-The MCP client starts `vectorcraft-cli` itself; register it by its absolute path (`cargo install --path
-apps/vectorcraft-cli --locked` from the repository root puts it in Cargo's `bin` folder, and release packages
-ship it beside the app).
+The MCP client starts `vectorcraft-cli` itself; register it by its absolute path
+(`VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` from the repository root puts it in
+Cargo's `bin` folder with its fonts compiled in, and release packages ship it beside the app). In PowerShell, run
+`$env:VECTORCRAFT_EMBED_FONTS = '1'`, then `cargo install --path apps/vectorcraft-cli --locked`, then
+`Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
 (*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
@@ -253,7 +255,7 @@ doesn't write Affinity files. Current `.af` validation includes 33 pinned files,
 and every-board SVG/PDF/PSD export, with fixes for Affinity 3 artboards, source-backed JPEGs and text runs.
 [Scope and limits](crates/affinity/README.md); [source audit and remaining gaps](docs/affinity-validation.md).
 The interface
-speaks English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
+is available in languages such as English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
 [localization-parity.md](docs/localization-parity.md) has the details.
 The scores are self-assessed from our code against public documentation;
 [target-app-parity.md](docs/target-app-parity.md#how-this-was-measured-2026-10-10) explains how far to trust them.

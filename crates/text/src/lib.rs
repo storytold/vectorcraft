@@ -20,6 +20,8 @@ pub mod edit;
 pub mod embed;
 mod features;
 mod file_font;
+#[cfg(not(target_arch = "wasm32"))]
+mod font_folder;
 mod fontdb;
 mod harakat;
 pub mod hyphen;
@@ -68,6 +70,36 @@ pub use vectorcraft_doc::{AreaFit, FirstBaseline, TextFlow, VerticalAlign};
 
 /// Paragraph composer; stored per text object in [`vectorcraft_doc::ParaStyle::composer`].
 pub use vectorcraft_doc::Composer;
+
+/// The problems found so far with the `fonts` folder that desktop builds read most fonts from: no
+/// folder found, an `id.txt` that is missing or holds another build's id, or a listed file that is
+/// missing, can't be opened, has the wrong size, or contains an unreadable face. Each one is also
+/// logged. Empty before the first font lookup, in builds that compile every face in
+/// (`VECTORCRAFT_EMBED_FONTS=1`), and on the web.
+pub fn font_folder_warnings() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        font_folder::warnings()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
+
+/// The number of warnings in [`font_folder_warnings`], without allocating or locking. Zero before
+/// the first font lookup, in builds that compile every face in (`VECTORCRAFT_EMBED_FONTS=1`), and on
+/// the web.
+pub fn font_folder_warning_count() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        font_folder::warning_count()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
 
 /// Layout parameters that the document model doesn't store per object (Area Type Options,
 /// composer, OpenType features). [`layout`] takes rows/columns/inset/first baseline from the object.

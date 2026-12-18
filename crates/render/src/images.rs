@@ -262,6 +262,10 @@ pub(crate) struct ImageStore {
     ///
     /// [`Undecoded::Unreadable`]: crate::paint::Undecoded::Unreadable
     undecodable: HashMap<Arc<str>, bool>,
+    /// Whether the decoded pixels of a single colorized image, by their key, are black and white
+    /// once colorized ([`bilevel`]): found by the renderer that decoded them, read by every
+    /// renderer, the canvas's quick fill too, which only draws kept pixels.
+    bilevel: HashMap<ImageKey, bool>,
 }
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
@@ -270,7 +274,16 @@ fn pixmap_bytes(pm: &Pixmap) -> usize {
 
 impl ImageStore {
     pub(crate) fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, budget, tick: 0, added: 0, ids: HashMap::new(), undecodable: HashMap::new() }
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            budget,
+            tick: 0,
+            added: 0,
+            ids: HashMap::new(),
+            undecodable: HashMap::new(),
+            bilevel: HashMap::new(),
+        }
     }
 
     /// How many entries and undecodable notes have been added to the store.
@@ -293,6 +306,24 @@ impl ImageStore {
             self.added += 1;
             self.undecodable.insert(content, false);
         }
+    }
+
+    /// Whether the decoded pixels kept as `key` are black and white once colorized, when a
+    /// renderer has found it ([`Self::keep_bilevel`]).
+    pub(crate) fn kept_bilevel(&self, key: &ImageKey) -> Option<bool> {
+        self.bilevel.get(key).copied()
+    }
+
+    /// Keep whether the decoded pixels `key` are black and white once colorized. Past 1024
+    /// answers, those of images the store holds no pixels of go: a frame that only draws kept
+    /// pixels can still read the others.
+    pub(crate) fn keep_bilevel(&mut self, key: ImageKey, bilevel: bool) {
+        if self.bilevel.len() >= 1024 {
+            let Self { entries, bilevel, .. } = self;
+            let held: std::collections::HashSet<&Arc<str>> = entries.keys().map(|k| &k.content).collect();
+            bilevel.retain(|k, _| held.contains(&k.content));
+        }
+        self.bilevel.insert(key, bilevel);
     }
 
     /// The pixels of `key`, marked as just used.
@@ -418,14 +449,14 @@ pub fn image_cache_bytes() -> usize {
     store().bytes()
 }
 
-/// Keep `img`, the decoded pixels of `blob`, in the store as a renderer keeps the pixels it
-/// decodes, so the first render that draws `blob` uses them instead of decoding it. Returns whether
-/// `img` was kept or the store already held `blob`'s pixels. It returns false, without looking at
-/// the store, for a CMYK image and for pixels a renderer would refuse to decode: more than the
-/// decode allowance as RGBA, or more than fits beside the pixels being drawn now. The store then
-/// drops the least recently used entries beyond its budget, as it does whenever a renderer adds
-/// pixels, and returns false when that leaves `img` out: pixels larger than the budget are never
-/// kept.
+/// Keep `img`, the decoded pixels of `blob` in sRGB (as [`ImageBlob::checked_with_pixels`] gives
+/// them), in the store as a renderer keeps the pixels it decodes, so the first render that draws
+/// `blob` uses them instead of decoding it. Returns whether `img` was kept or the store already held
+/// `blob`'s pixels. It returns false, without looking at the store, for a CMYK image and for pixels
+/// a renderer would refuse to decode: more than the decode allowance as RGBA, or more than fits
+/// beside the pixels being drawn now. The store then drops the least recently used entries beyond
+/// its budget, as it does whenever a renderer adds pixels, and returns false when that leaves `img`
+/// out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
     if lut.is_some() || !crate::paint::within_allowance(img.width(), img.height()) {
@@ -519,6 +550,23 @@ pub(crate) fn half_inks(inks: &Inks) -> Option<Inks> {
 /// is short of), and that size.
 fn half_with<T: Copy>(src: &[T], w: usize, h: usize, blank: T, mean: impl Fn([T; 4]) -> T) -> (Vec<T>, usize, usize) {
     let (ow, oh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+    if w != 0
+        && h != 0
+        && let Some(complete) = w.checked_mul(h).and_then(|size| src.get(..size))
+    {
+        let mut data = Vec::with_capacity(ow * oh);
+        let mut rows = complete.chunks_exact(w);
+        while let Some(top) = rows.next() {
+            let bottom = rows.next().unwrap_or(top);
+            let (top_pairs, top_edge) = top.as_chunks::<2>();
+            let (bottom_pairs, bottom_edge) = bottom.as_chunks::<2>();
+            data.extend(top_pairs.iter().zip(bottom_pairs).map(|(&[tl, tr], &[bl, br])| mean([tl, tr, bl, br])));
+            if let Some((&top, &bottom)) = top_edge.first().zip(bottom_edge.first()) {
+                data.push(mean([top, top, bottom, bottom]));
+            }
+        }
+        return (data, ow, oh);
+    }
     let at = |x: usize, y: usize| src.get(y.min(h.saturating_sub(1)) * w + x.min(w.saturating_sub(1))).copied().unwrap_or(blank);
     let data = (0..oh)
         .flat_map(|y| (0..ow).map(move |x| (x, y)))
@@ -810,6 +858,20 @@ pub(crate) fn stacked_region(images: &[Arc<Pixmap>], tints: &[Tint], level: u8, 
     Some(out.into_iter().map(|data| Pixmap::from_parts(data, ow, oh)).collect())
 }
 
+/// Whether an image drawn with `m` (image pixels → device pixels) is magnified: each of its
+/// pixels covers at least a device pixel every way, rotated or skewed (the smaller singular value
+/// of the linear part is at least 1).
+pub(crate) fn magnified(m: craft_geom::Affine) -> bool {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    let (p, q) = (a * a + b * b + c * c + d * d, a * d - b * c);
+    // The greater singular value, then the smaller from their product |q|: taking the smaller one
+    // as a difference of near-equal values loses it when one way is stretched far more than the other.
+    let greater = ((p + ((p * p - 4.0 * q * q).max(0.0)).sqrt()) / 2.0).sqrt();
+    let s = if greater > 0.0 { q.abs() / greater } else { 0.0 };
+    // Within rounding of 1:1 counts as magnified: nearest and bilinear sampling draw it alike.
+    s.is_finite() && s >= 1.0 - 1e-6
+}
+
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel
 /// of the halved image still covers at most one device pixel each way, at most down to one pixel.
 pub(crate) fn mip_level(m: craft_geom::Affine, w: u16, h: u16) -> u8 {
@@ -1045,6 +1107,30 @@ mod tests {
         assert_eq!((h.width(), h.height()), (2, 1));
         assert_eq!(h.data()[0].r, 50);
         assert_eq!(h.data()[1].r, 140, "the last column repeats");
+    }
+
+    #[test]
+    fn half_keeps_row_order_and_repeats_both_edges_for_each_channel() {
+        for (w, h) in [(1usize, 1usize), (1, 7), (9, 1), (4, 6), (7, 11), (9, 12), (8, 9)] {
+            let values: Vec<[u8; 4]> = (0..w * h).map(|i| [i as u8, (3 * i + 21) as u8, (2 * i + 15) as u8, (6 * i + 55) as u8]).collect();
+            let inks = Inks::new(w as u32, h as u32, values.clone().into_flattened()).unwrap();
+            let inks = half_inks(&inks).unwrap();
+            assert_eq!((inks.width as usize, inks.height as usize), (w.div_ceil(2), h.div_ceil(2)));
+            for (y, row) in inks.data.as_chunks::<4>().0.chunks_exact(w.div_ceil(2)).enumerate() {
+                for (x, sample) in row.iter().enumerate() {
+                    let expected: [u8; 4] = std::array::from_fn(|channel| {
+                        let mut sum = 0u16;
+                        for sy in [2 * y, (2 * y + 1).min(h - 1)] {
+                            for sx in [2 * x, (2 * x + 1).min(w - 1)] {
+                                sum += u16::from(values[sy * w + sx][channel]);
+                            }
+                        }
+                        ((sum + 2) / 4) as u8
+                    });
+                    assert_eq!(*sample, expected, "image {w}x{h}, output {x},{y}");
+                }
+            }
+        }
     }
 
     /// Clear white and translucent paper need different filtering even with identical darkness.

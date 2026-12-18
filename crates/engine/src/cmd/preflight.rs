@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_text::{FontDb, FontMatch};
 
+use super::links::{LinkBase, PlateChecks, check_plate_links, plate_links};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, number_or, text_param};
 
 const COMMAND: &str = "document.preflight";
@@ -23,6 +24,47 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
+    check_with_plates(s, p, None, None)
+}
+
+impl Session {
+    /// Snapshot cached print sources for content verification on the panel's job runner.
+    pub fn preflight_print_link_check(&mut self) -> Option<impl FnOnce() + Send + use<>> {
+        self.preflight_print_art.start_link_check()
+    }
+
+    /// Invalidate the cached print report's artwork when its worker finds changed content.
+    pub fn poll_preflight_print_links(&mut self) -> bool {
+        self.preflight_print_art.poll_link_check()
+    }
+
+    /// Refresh the desktop panel using its cached print artwork and the link worker's plate checks.
+    /// Cached print sources are checked by metadata here and by fingerprint in the panel's job.
+    pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
+        self.plate_scan_requested = true;
+        let checks = if let Some(checks) = self.scanned_plate_links() {
+            checks.clone()
+        } else {
+            let links = plate_links(&self.doc()?.doc);
+            if let Some(checks) = self.scanned_plate_links_after_edit(&links) {
+                checks.clone()
+            } else {
+                PlateChecks { pending: links.into_iter().flat_map(|link| link.ids).collect(), ..PlateChecks::default() }
+            }
+        };
+        if p.get("output").and_then(Value::as_str) == Some("print") {
+            let mut cache = std::mem::take(&mut self.preflight_print_art);
+            let report = check_with_plates(self, p, Some(checks), Some(&mut cache));
+            self.preflight_print_art = cache;
+            report
+        } else {
+            self.preflight_print_art = Default::default();
+            check_with_plates(self, p, Some(checks), None)
+        }
+    }
+}
+
+fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, cache: Option<&mut super::print::PreviewArtCache>) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -35,21 +77,35 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
         None => (0..s.doc()?.doc.artboards.len()).collect(),
     };
-    let statuses = super::links::statuses(s.doc()?);
+    let st = s.doc()?;
+    let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
+    let mut statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
     let context = if output == "print" {
-        super::print::preflight_context(s, &indices)?
+        let context = super::print::preflight_context(s, &indices, cache, &checks.changed)?;
+        // A placement reduced to its preview no longer carries a link in the prepared art.
+        // Its original status still explains the fallback.
+        statuses.extend(super::links::document_statuses(&context.art, LinkBase::of(st), Some(&checks.changed)));
+        context
     } else {
-        let st = s.doc()?;
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
         let warnings = if output == "pdf" { cmyk_document_warning(st, &indices, &statuses).into_iter().collect() } else { vec![] };
-        super::print::PreflightContext { layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings }
+        super::print::PreflightContext {
+            art: std::borrow::Cow::Borrowed(&st.doc),
+            layers: vectorcraft_pdf::PrintLayers::Visible,
+            bitmap: false,
+            pages,
+            warnings,
+        }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
-    let st = s.doc()?;
-    let doc = st.doc.with_placed_art();
+    let _reads = (output == "print").then(|| context.art.use_prepared_placed_reads());
+    let (doc, incomplete) = super::print::inspect_print_placements(&context.art, context.bitmap);
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, context.layers);
-    let typed = super::fonts::preflight_type(&doc, &layers, &areas);
+    let typed = super::fonts::preflight_type(&doc, &layers, &areas, output == "print");
+    let mut output_warnings = super::print::fallback_warnings(&typed.fallbacks);
+    output_warnings.extend(incomplete.map(str::to_owned));
+    output_warnings.extend(context.warnings);
     let mut findings = vec![];
     let db = FontDb::global();
     for (font, ids) in typed.fonts {
@@ -65,7 +121,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     for id in typed.overflow {
         findings.push(finding("text", "overflow", id, &doc));
     }
-    let mut resolution_unchecked = 0usize;
+    let (mut links_unchecked, mut resolution_unchecked) = (0usize, 0usize);
     for (source, owner) in typed.images {
         if let Some((status, _, _)) = statuses.get(&source) {
             let code = match status.as_str() {
@@ -77,6 +133,8 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut f = finding("links", code, owner, &doc);
                 f["sourceId"] = json!(source.0);
                 findings.push(f);
+            } else if checks.pending.contains(&source) {
+                links_unchecked += 1;
             }
         }
         // A vector placed document has no single bitmap resolution. Its embedded artwork, and
@@ -89,6 +147,11 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             resolution_unchecked += 1;
             continue;
         };
+        // The saved preview's pixels cannot establish the placed artwork's resolution.
+        if doc.is_placed_preview(&im.key) {
+            resolution_unchecked += 1;
+            continue;
+        }
         let bounds = doc.node(source).and_then(|n| vectorcraft_render::painted_bounds(&doc, n));
         // A distorted image is measured at its middle, as Link Info measures it.
         let xf = doc.node(source).and_then(vectorcraft_doc::image_quad::nearest_affine).unwrap_or(im.xf);
@@ -114,7 +177,11 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let checks = KINDS.map(|kind| {
         let count = findings.iter().filter(|f| f["kind"] == kind).count();
-        let not_checked = if kind == "resolution" { resolution_unchecked } else { 0 };
+        let not_checked = match kind {
+            "links" => links_unchecked,
+            "resolution" => resolution_unchecked,
+            _ => 0,
+        };
         let status = if count > 0 {
             "failed"
         } else if not_checked > 0 {
@@ -126,7 +193,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     });
     Ok(json!({
         "output": output, "minPpi": min_ppi, "artboards": indices, "checks": checks,
-        "findings": findings, "outputWarnings": context.warnings,
+        "findings": findings, "outputWarnings": output_warnings,
         "limitations": ["These checks do not certify an exported file.", "Resolution inside symbols, patterns, brushes, opacity masks and placed documents is not checked."]
     }))
 }
@@ -134,9 +201,9 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 /// The links' statuses as [`super::links::statuses`] gives them.
 type LinkStatuses = std::collections::BTreeMap<NodeId, (super::links::Status, Option<String>, bool)>;
 
-/// The document, revision, artboards and link statuses of the last [`cmyk_document_warning`], and
-/// its answer.
-type CmykCheck = ((u64, u64, Vec<usize>, LinkStatuses), Option<String>);
+/// The document, revision, artboards, link statuses and stroke trimming key of the last
+/// [`cmyk_document_warning`], and its answer.
+type CmykCheck = ((u64, u64, Vec<usize>, LinkStatuses, u64), Option<String>);
 
 thread_local! {
     static CMYK_CHECKED: std::cell::RefCell<Option<CmykCheck>> = const { std::cell::RefCell::new(None) };
@@ -150,7 +217,8 @@ thread_local! {
 /// The PDF export's warning about the RGB colors and images of the CMYK document of `st`, for the
 /// pages of `artboards` with the default PDF settings (Output › Color conversion › No conversion,
 /// which writes RGB images in RGB); `None` for an RGB document, or when it has none of either. The
-/// export runs in memory and caches its warning by document revision, artboards and link statuses.
+/// export runs in memory and caches its warning by document revision, artboards, link statuses
+/// and stroke trimming.
 /// Links shown as previews are checked on every call. A failed export produces a warning
 /// with the error, and the next check tries the export again.
 fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &LinkStatuses) -> Option<String> {
@@ -158,7 +226,7 @@ fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &L
         return None;
     }
     let has_preview = statuses.values().any(|(_, _, preview)| *preview);
-    let key = (!has_preview).then(|| (st.uid, st.revision, artboards.to_vec(), statuses.clone()));
+    let key = (!has_preview).then(|| (st.uid, st.revision, artboards.to_vec(), statuses.clone(), vectorcraft_render::effects::stroke::trim_key()));
     if let Some(key) = &key
         && let Some(warning) = CMYK_CHECKED.with_borrow(|c| c.as_ref().filter(|(k, _)| k == key).map(|(_, w)| w.clone()))
     {

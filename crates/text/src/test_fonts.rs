@@ -232,6 +232,20 @@ pub const VARIABLE_WIDEN: f32 = 0.25;
 /// `Version 1.000`. `None` when it can't
 /// be built.
 pub fn variable_font() -> Option<Vec<u8>> {
+    variable_font_with(VARIABLE_FAMILY, *b"wght")
+}
+
+/// The family of [`space_axis_tag_font`].
+pub const SPACE_AXIS_TAG_FAMILY: &str = "Spacetag Sans";
+
+/// [`variable_font`] as family [`SPACE_AXIS_TAG_FAMILY`], its one axis tagged ` wgh`: a tag that starts with a
+/// space, which the OpenType tag rules do not allow but a font file can hold. `None` when it can't be built.
+pub fn space_axis_tag_font() -> Option<Vec<u8>> {
+    variable_font_with(SPACE_AXIS_TAG_FAMILY, *b" wgh")
+}
+
+/// [`variable_font`]'s face as family `family`, with `axis_tag` as its axis's tag.
+fn variable_font_with(family: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
@@ -257,7 +271,7 @@ pub fn variable_font() -> Option<Vec<u8>> {
     }
     let gvar = Gvar::new(variations, 1).ok()?;
     let axis = VariationAxisRecord {
-        axis_tag: Tag::new(b"wght"),
+        axis_tag: Tag::new(&axis_tag),
         min_value: Fixed::from_i32(400),
         default_value: Fixed::from_i32(400),
         max_value: Fixed::from_i32(700),
@@ -272,12 +286,13 @@ pub fn variable_font() -> Option<Vec<u8>> {
     };
     let instances = vec![instance(257, 400), instance(258, 550), instance(259, 700), instance(260, 600), instance(261, 650)];
     let fvar = Fvar::new(AxisInstanceArrays::new(vec![axis], instances));
+    let (full_name, postscript_name) = (format!("{family} Regular"), format!("{}-Regular", family.replace(' ', "")));
     let name = name_table(&[
-        (1, VARIABLE_FAMILY),
+        (1, family),
         (2, "Regular"),
-        (4, "Varitest Sans Regular"),
+        (4, &full_name),
         (5, "Version 1.000"),
-        (6, "VaritestSans-Regular"),
+        (6, &postscript_name),
         (256, "Weight"),
         (257, "Normal"),
         (258, "SemiBold"),

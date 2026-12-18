@@ -18,7 +18,7 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 /// graphic style library files open in the library panel, Libraries panel files are added to it,
 /// flattener, PDF, print, perspective grid and export presets files are imported, a shortcut set another
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
-/// (`.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
+/// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
 /// a document opened now (its `warnings` say what didn't come in as it was), else null.
 pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) -> Result<Value, String> {
     open_bytes_with(app, name, bytes, path, &Value::Null)
@@ -42,11 +42,11 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return dialogs::shortcut_import::open(app, name, bytes).map(|_| Value::Null);
     }
     if opens == Some(OpensAs::Script) {
-        let p = match path {
+        let params = match path {
             Some(path) => json!({ "path": path }),
-            None => json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}),
+            None => vectorcraft_engine::cmd::scripts::check_bytes_params(name, bytes),
         };
-        return dialogs::script_check::command(app, &p).map(|_| Value::Null);
+        return dialogs::script_check::check(app, params).map(|_| Value::Null);
     }
     if let Some(OpensAs::Presets { import: "imageTrace.presets.import", .. }) = opens {
         return dialogs::tracing_presets::open_file(app, bytes).map(|_| Value::Null);
@@ -187,12 +187,22 @@ pub(crate) fn asks_first(r: &Value) -> bool {
 /// A line about the document's linked files comes before the notes ([`show_opened`]).
 pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     app.sync_views();
-    // The file the document came from: a change another app makes to it is told when Save writes.
     let index = r["index"].as_u64().and_then(|i| usize::try_from(i).ok());
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
         && let Some(path) = &st.path
     {
-        app.saves.known_now(st.uid, Path::new(path));
+        // Another document may have taken this name while the open waited for an answer.
+        if crate::io::is_web(app)
+            && let Some(name) = host_file_name(path)
+            && host_name_taken(app, &name, Some(st.uid))
+        {
+            if let Some(st) = app.session.document_mut(st.uid) {
+                st.path = None;
+            }
+        } else {
+            // A change another app makes to this file is reported when Save writes.
+            app.saves.known_now(st.uid, Path::new(path));
+        }
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -652,8 +662,72 @@ pub fn report_open_error(app: &mut VectorcraftApp, name: &str, e: &str) {
 /// also one that a worker's check of a plug-in module finds after it returned
 /// ([`crate::plugin_runs::report_checks_as_opened`]).
 pub fn open_bytes_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) {
+    open_bytes_reporting_at(app, name, bytes, None);
+}
+
+/// [`open_bytes_reporting`] for a file the hosting page handed over (web: `vectorcraft:open`,
+/// `window.vectorcraft.openFile`). With File Handling › `hostSaveInPlace` on, a document opens
+/// with the file's name as the page receives it (`host_file_name`) as its file, read in the format
+/// that name gives, so Save writes it back under that name in its format where a document opened
+/// from a file of that format saves back; off, or for a file that is not a document (a plug-in, a
+/// library, presets), it opens as any other bytes do. While another open document already saves
+/// under that name, or when the cleaned name is longer than [`HOST_FILE_NAME_LIMIT`] characters
+/// (the page would cut its extension), the new one opens untitled, so its first Save asks.
+pub fn open_page_file_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) {
+    let cleaned = cleaned_host_file_name(name);
+    let file = cleaned
+        .as_ref()
+        .filter(|file| {
+            app.session.prefs.host_save_in_place
+                && file.chars().count() <= HOST_FILE_NAME_LIMIT
+                && opens_as(file).is_none()
+                && !host_name_taken(app, file, None)
+        })
+        .cloned();
+    // A file that saves back opens under that name, so the format read is the one written.
+    let read_as = file.clone().unwrap_or_else(|| name.to_string());
+    open_bytes_reporting_at(app, &read_as, bytes, file);
+}
+
+/// The most characters of a file name the hosting page receives (craft-web-host's `MAX_NAME_CHARS`).
+pub(super) const HOST_FILE_NAME_LIMIT: usize = 255;
+
+/// A file name as the hosting page receives it with `vectorcraft:save`: [`cleaned_host_file_name`]
+/// cut to at most [`HOST_FILE_NAME_LIMIT`] characters.
+pub(crate) fn host_file_name(raw: &str) -> Option<String> {
+    cleaned_host_file_name(raw).map(|name| name.chars().take(HOST_FILE_NAME_LIMIT).collect())
+}
+
+/// A file name cleaned as the hosting page cleans it, before its length limit: the writer's
+/// `fileio::file_name`, then craft-web-host's `cleaned_name` (the last `/` or `\` component,
+/// control characters dropped, surrounding space trimmed). `None` when nothing is left, or only
+/// `.` or `..`.
+pub(super) fn cleaned_host_file_name(raw: &str) -> Option<String> {
+    let name = fileio::file_name(raw);
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    (!matches!(trimmed, "" | "." | "..")).then(|| trimmed.to_owned())
+}
+
+/// Whether an open document other than the one with `uid` has a file the hosting page receives
+/// under `name` ([`host_file_name`]).
+pub(crate) fn host_name_taken(app: &VectorcraftApp, name: &str, uid: Option<u64>) -> bool {
+    other_host_names(app, uid).any(|other| other == name)
+}
+
+/// Host filenames belonging to other open documents, including files written beside them.
+pub(super) fn other_host_names(app: &VectorcraftApp, uid: Option<u64>) -> impl Iterator<Item = String> + '_ {
+    app.session.documents().iter().filter(move |st| Some(st.uid) != uid).flat_map(move |st| {
+        let beside = app.saves.written_beside.get(&st.uid).filter(|_| app.services.host_bridge);
+        st.path.iter().chain(beside.into_iter().flatten()).filter_map(|path| host_file_name(path))
+    })
+}
+
+/// [`open_bytes_reporting`] with the document's file `path`.
+fn open_bytes_reporting_at(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) {
     let from = crate::plugin_runs::checks_started(app);
-    match open_bytes(app, name, bytes, None) {
+    match open_bytes(app, name, bytes, path) {
         Ok(_) => crate::plugin_runs::report_checks_as_opened(app, from, name),
         Err(e) => report_open_error(app, name, &e),
     }
@@ -760,7 +834,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A script is read by `script.check`, up to its limit.
     if opens_as(path) == Some(OpensAs::Script) {
-        dialogs::script_check::command(app, &json!({ "path": path }))?;
+        dialogs::script_check::check(app, json!({ "path": path }))?;
         note_recent(app, path);
         return Ok(Value::Null);
     }
@@ -845,12 +919,30 @@ fn open_template(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Optio
 /// shows 0 to this many of them.
 pub const MAX_RECENT_FILES: usize = 30;
 
-/// Put `path` at the top of File → Open Recent Files.
+/// Put `path` at the top of File → Open Recent Files, removing every entry that spells the same path
+/// another way: an equal path, the path `path` resolves to on disk, or an entry that resolved to that
+/// path when it was noted ([`UiState::recent_keys`](crate::state::UiState::recent_keys)) and still
+/// does. Hard links are separate paths and stay listed. Only `path` and those entries are resolved,
+/// each only when it may be read, and a resolved path that is not UTF-8 is not kept.
 pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
-    let r = &mut app.ui.recent_files;
-    r.retain(|p| p != path);
-    r.insert(0, path.to_string());
-    r.truncate(MAX_RECENT_FILES);
+    let canonical = vectorcraft_engine::file_access::check_read(path).ok().and_then(|()| std::fs::canonicalize(path).ok());
+    let resolved = canonical.as_deref().and_then(Path::to_str);
+    let ui = &mut app.ui;
+    let (files, keys) = (&mut ui.recent_files, &mut ui.recent_keys);
+    let still = |p: &str, c: &Path| vectorcraft_engine::file_access::check_read(p).is_ok() && std::fs::canonicalize(p).is_ok_and(|now| now == c);
+    let resolves_here = |p: &String| {
+        canonical
+            .as_deref()
+            .is_some_and(|c| Path::new(p) == c || (resolved.is_some_and(|r| keys.get(p).map(String::as_str) == Some(r)) && still(p, c)))
+    };
+    files.retain(|p| Path::new(p) != Path::new(path) && !resolves_here(p));
+    files.insert(0, path.to_string());
+    files.truncate(MAX_RECENT_FILES);
+    match resolved {
+        Some(resolved) => keys.insert(path.to_string(), resolved.to_string()),
+        None => keys.remove(path),
+    };
+    keys.retain(|p, _| files.contains(p));
 }
 
 /// The recent files File → Open Recent Files lists.

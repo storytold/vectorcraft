@@ -331,3 +331,40 @@ fn a_retained_unpainted_path_keeps_the_paint_its_plugin_supplies() {
         assert_eq!(image.pixel(120, 50)[3] > 0, installed, "the retained path paints only through its available effect");
     }
 }
+
+/// A brush edit invalidates bounds measured from a frame's solid art, including parent bounds.
+#[test]
+fn review11_frame_solid_bounds_follow_brush_library() {
+    for container in ["text", "group", "symbol"] {
+        let mut d = document();
+        let mut ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+        ap.fill_mut().unwrap().effects.push(Effect { id: "threeD.extrude".into(), params: json!({"depth": 10}), visible: true });
+        ap.stroke_mut().unwrap().brush = Some(BRUSH.into());
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "", vectorcraft_doc::CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: square_at(100.0) };
+        t.type_path_paint = Some(Box::new(ap));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let root = match container {
+            "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+            "symbol" => {
+                d.symbols.push(Symbol { dynamic: false, name: "Frame".into(), art: Arc::new(text) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Frame".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        d.insert(Some(d.layers[0].id), 0, root).unwrap();
+        let root = d.layers[0].children().unwrap()[0].clone();
+        let mut r = Renderer::new();
+        r.check_symbols(&d);
+        let before = r.bounds_of(&d.symbol_boxes(), &root).unwrap();
+        let mut lib = vectorcraft_brush::library(&d);
+        let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib.iter_mut().find(|b| b.name == BRUSH).unwrap().kind else { panic!("brush") };
+        c.size = 80.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        r.check_symbols(&d);
+        let after = r.bounds_of(&d.symbol_boxes(), &root).unwrap();
+        let fresh = Renderer::new().bounds_of(&d.symbol_boxes(), &root).unwrap();
+        assert!(fresh.width() > before.width());
+        assert_eq!(after, fresh);
+    }
+}

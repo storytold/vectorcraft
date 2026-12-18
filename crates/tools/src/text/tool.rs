@@ -1,8 +1,8 @@
 use super::plain::{char_range_to_bytes, plain_ceil_boundary, plain_chars_after, plain_chars_before, plain_floor_boundary, plain_len};
 use super::ports::{ported, ports, ports_shown};
 use super::{
-    Action, BezPath, Cursor, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect, Shape,
-    SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
+    Action, BezPath, Cursor, DrawingSelection, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect,
+    Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
 };
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`].
@@ -51,6 +51,7 @@ impl Tool for TypeTool {
                 }
             }
             self.fresh = before.fresh.filter(|id| self.editing == Some(*id));
+            self.before_new = before.before_new.filter(|_| self.editing == before.editing);
             (self.caret, self.anchor) = (before.caret, before.anchor);
         }
         self.selecting = false;
@@ -64,7 +65,13 @@ impl Tool for TypeTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Down => {
-                let before = super::BeforePress { editing: self.editing, fresh: self.fresh, caret: self.caret, anchor: self.anchor };
+                let before = super::BeforePress {
+                    editing: self.editing,
+                    fresh: self.fresh,
+                    before_new: self.before_new.clone(),
+                    caret: self.caret,
+                    anchor: self.anchor,
+                };
                 if let Some(byte) = self.hit_edited(cx, ev.pos) {
                     let same = self.clicks.0.is_some_and(|q| (q - ev.pos).hypot() <= cx.tol(4.0));
                     let n = if same { self.clicks.1 + 1 } else { 1 };
@@ -99,9 +106,12 @@ impl Tool for TypeTool {
             }
             PointerKind::Drag => {
                 if self.selecting {
-                    if let Some(t) = self.current(cx) {
+                    if let Some(id) = self.editing
+                        && let Some(t) = self.current(cx)
+                        && let Some(local) = Self::layout_point(cx, id, &t, ev.pos)
+                    {
                         let lay = self.layout(&t);
-                        self.caret = vectorcraft_text::hit_byte(&lay, t.xf.inverse() * ev.pos);
+                        self.caret = vectorcraft_text::hit_byte(&lay, local);
                         self.clicks = (None, 0);
                     }
                 } else if self.press.is_some() {
@@ -424,7 +434,8 @@ impl Tool for TypeTool {
             None => self.caret.min(self.anchor),
         };
         let (a, b) = vectorcraft_text::caret_position(&lay, at.min(len));
-        Some((t.xf * a, t.xf * b))
+        let projection = Self::point_type_projection(cx, self.editing?, &t);
+        Some((Self::page_point(&t, projection, a)?, Self::page_point(&t, projection, b)?))
     }
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.prev_tool = None;
@@ -507,6 +518,9 @@ impl Tool for TypeTool {
             None => json!({"editing": null, "prevTool": self.prev_tool}),
         }
     }
+    fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        std::mem::replace(&mut self.before_new, before)
+    }
     /// `select {start, end}` / `selectAll` / `copy` (with `runs` of the selection) /
     /// `commitTyping` (the caller commits the engine interaction) / `missingFontEdit {token, ok}`
     /// (the answer to the question about type in missing fonts; never a saved setting).
@@ -532,6 +546,9 @@ impl Tool for TypeTool {
                     v.get("caret").or_else(|| v.get("end")).and_then(Value::as_u64),
                 ) && let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b))
                 {
+                    if self.editing != Some(NodeId(id)) {
+                        self.before_new = None;
+                    }
                     self.start_editing(NodeId(id), b);
                     self.anchor = a;
                     // The frames of a threaded story whose whole text Select All selected.
@@ -586,6 +603,11 @@ impl Tool for TypeTool {
                 self.typing = None;
                 self.preedit = None;
                 self.editing = None;
+                self.fresh = None;
+                // An option cannot restore the selection. Drop the pending restoration, including
+                // the copy a dropped press could bring back.
+                self.before_new = None;
+                self.before_press = None;
                 self.story.clear();
                 self.prev_tool = None;
             }
@@ -653,9 +675,16 @@ impl Tool for TypeTool {
                 }
             }
         }
-        let Some(t) = self.current(cx) else { return o };
+        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else { return o };
         let lay = self.layout(&t);
         let len = t.plain_text().len();
+        let projection = Self::point_type_projection(cx, id, &t);
+        let page = |p| Self::page_point(&t, projection, p);
+        let line = |a, b| Some((page(a)?, page(b)?));
+        let caret_line = |at| {
+            let (a, b) = vectorcraft_text::caret_position(&lay, at);
+            line(a, b).map(|(a, b)| Overlay::Line { a, b, color: [0, 0, 0], dashed: false })
+        };
         // Frame / baseline path of the edited object.
         let frame: Option<BezPath> = match &t.kind {
             TextKind::Area { frame } => Some(frame.to_bezpath()),
@@ -671,8 +700,9 @@ impl Tool for TypeTool {
             // Marked text: a thin underline, a thick one under the clause being converted.
             let under = |o: &mut Vec<Overlay>, r: Range<usize>, width: f32| {
                 for q in vectorcraft_text::selection_quads(&lay, r.start.min(len), r.end.min(len)) {
-                    let (l, rr) = (t.xf * q[3], t.xf * q[2]);
-                    o.push(Overlay::Path { path: craft_geom::Line::new(l, rr).to_path(0.1), color: [0, 0, 0], width, dashed: false });
+                    if let Some((left, right)) = line(q[3], q[2]) {
+                        o.push(Overlay::Path { path: craft_geom::Line::new(left, right).to_path(0.1), color: [0, 0, 0], width, dashed: false });
+                    }
                 }
             };
             under(&mut o, pe.range.clone(), 1.0);
@@ -680,16 +710,16 @@ impl Tool for TypeTool {
                 Some(r) if !r.is_empty() => under(&mut o, pe.range.start + r.start..pe.range.start + r.end, 2.5),
                 _ => {
                     let at = pe.range.start + pe.active.as_ref().map_or(pe.range.len(), |r| r.start);
-                    let (p, q) = vectorcraft_text::caret_position(&lay, at.min(len));
-                    o.push(Overlay::Line { a: t.xf * p, b: t.xf * q, color: [0, 0, 0], dashed: false });
+                    o.extend(caret_line(at.min(len)));
                 }
             }
         } else if a == b {
-            let (p, q) = vectorcraft_text::caret_position(&lay, self.caret.min(len));
-            o.push(Overlay::Line { a: t.xf * p, b: t.xf * q, color: [0, 0, 0], dashed: false });
+            o.extend(caret_line(self.caret.min(len)));
         } else {
             for q in vectorcraft_text::selection_quads(&lay, a, b) {
-                o.push(Overlay::Highlight { quad: q.map(|p| t.xf * p), color: [60, 120, 255, 90] });
+                if let [Some(a), Some(b), Some(c), Some(d)] = q.map(page) {
+                    o.push(Overlay::Highlight { quad: [a, b, c, d], color: [60, 120, 255, 90] });
+                }
             }
         }
         // The whole story is selected: the other frames' text is highlighted too, also when the

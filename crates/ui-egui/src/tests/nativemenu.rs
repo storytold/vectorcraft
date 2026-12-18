@@ -63,6 +63,21 @@ fn settings_lists_every_preferences_page() {
     assert_eq!(crate::prefs_dialog::page(&m.app), Some("Units"));
 }
 
+#[test]
+fn native_help_and_app_menus_keep_community_routes_on_home() {
+    let mut m = Mac::new(true);
+    m.app.run("app.home", json!({})).unwrap();
+    m.frame(vec![]);
+    assert!(menus::home_showing(&m.app));
+    let layout = mac_layout(&m.app.menus.bar, &menus::native::options());
+    let help = layout.bar.menus.iter().find(|menu| menu.role == MenuRole::Help).expect("the Help menu");
+    for id in ["help.discord", "help.website", "help.appPage", "help.github"] {
+        assert!(help.children.iter().any(|row| matches!(row, Node::Item(item) if item.command.id == id)), "{id} is in Help");
+    }
+    let app = layout.bar.menus.iter().find(|menu| menu.role == MenuRole::App).expect("the app menu");
+    assert!(app.children.iter().any(|row| matches!(row, Node::Item(item) if item.command.id == "help.about")));
+}
+
 /// The default shortcut of command `id`, as the shortcut editor lists it.
 fn default_chord(id: &str) -> Option<Chord> {
     crate::shortcut_editor::default_command_shortcut(id).and_then(crate::keymap::stored::parse_vc)
@@ -485,9 +500,7 @@ fn a_native_undo_and_redo_key_equivalent_each_change_the_canvas_once() {
     let id = vectorcraft_doc::NodeId(id);
     m.frame(vec![]);
     for (chord, shift, present) in [("Cmd+Z", false, false), ("Cmd+Shift+Z", true, true)] {
-        let mut modifiers = if crate::keymap::platform().is_mac() { Modifiers::MAC_CMD } else { Modifiers::CTRL };
-        modifiers.command = true;
-        modifiers.shift = shift;
+        let modifiers = craft::keymap::Mods { shift, ..craft::keymap::Mods::CMD }.to_egui(craft::keymap::egui::platform(&m.ctx));
         m.fake.report(MenuEvent::Key(Chord::parse(chord).unwrap()));
         m.frame(vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
         assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} with the native key-up");

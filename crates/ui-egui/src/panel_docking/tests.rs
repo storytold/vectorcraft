@@ -10,6 +10,9 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::*;
 use crate::tests_synthetic::key_frame;
 
+mod appearance_flyout;
+mod color_flyout;
+
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
 struct Harness {
@@ -1394,21 +1397,58 @@ fn body_width(h: &Harness, title: &str) -> f32 {
         .unwrap_or_else(|| panic!("{title}'s body is drawn"))
 }
 
-/// A floating panel's side dragged in past `PANEL_MIN_WIDTH` stops at the minimum.
+/// A floating panel stops at its minimum width. Appearance reserves more width for its row controls.
 #[test]
 fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
+    for (panel, title, minimum) in [("stroke", "Stroke", PANEL_MIN_WIDTH), ("appearance", "Appearance", APPEARANCE_MIN_WIDTH)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.float", json!({"panel": panel, "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+        h.frames(3);
+        let before = body_width(&h, title);
+        assert!((before - 400.0).abs() < 1.0, "{title} keeps a width above its minimum: {before}");
+        let rect = floating_window(&h.layout(), panel).unwrap_or_else(|| panic!("{title} floats")).rect;
+        let grip = pos2(rect.right() - 1.0, rect.center().y);
+        h.drag(grip, grip - vec2(300.0, 0.0));
+        let after = body_width(&h, title);
+        assert!(after < before - 1.0, "the drag narrowed {title}: {before} to {after}");
+        assert!((after - minimum).abs() < 1.0, "{title} stops at {minimum} points: {after}");
+    }
+}
+
+/// A short docked Repeater form scrolls its last buttons into the visible panel body.
+#[test]
+fn a_short_repeater_panel_scrolls_its_last_controls_into_view() {
     let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "stroke", "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+    h.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    h.app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    h.app.run("select.all", json!({})).unwrap();
+    h.app.run("object.repeater.make", json!({})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "repeater"})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "transparency", "below": "repeater"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "repeater", "column": 1})).unwrap();
+    let mut layout = h.layout();
+    layout.apply(Action::resize_group("repeater".into(), Some(150.0))).unwrap();
+    h.set_layout(layout);
     h.frames(3);
-    let before = body_width(&h, "Stroke");
-    assert!((before - 400.0).abs() < 1.0, "a float wider than the minimum keeps its width: {before}");
-    let rect = floating_window(&h.layout(), "stroke").expect("Stroke floats").rect;
-    // The window's right side is its resize grip; the drag goes 300 pt in, well past the minimum.
-    let grip = pos2(rect.right() - 1.0, rect.center().y);
-    h.drag(grip, grip - vec2(300.0, 0.0));
-    let after = body_width(&h, "Stroke");
-    assert!(after < before - 1.0, "the drag narrowed the window: {before} to {after}");
-    assert!(after >= PANEL_MIN_WIDTH - 0.5, "dragged in past the minimum: {after}");
+    let body = h.named("Repeater", egui::accesskit::Role::TabPanel).expect("the Repeater body is drawn");
+    let footer_visible = |h: &Harness| {
+        ["Expand", "Release"]
+            .iter()
+            .all(|label| h.named(label, egui::accesskit::Role::Button).is_some_and(|rect| rect.is_positive() && body.contains_rect(rect)))
+    };
+    assert!(!footer_visible(&h), "the form is taller than its visible body {body:?}");
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..10 {
+        h.frame(vec![Event::PointerMoved(body.center()), wheel.clone()]);
+    }
+    h.frames(10);
+    assert!(footer_visible(&h), "scrolling brings Expand and Release inside the visible panel body");
 }
 
 /// #8307: Swatches with more swatches than fit, floating or docked above Transparency and sized
@@ -1801,6 +1841,113 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             h.frames(1);
             assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
         }
+    }
+}
+
+/// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
+/// the panel its open binding names, so the binding follows the pick.
+#[test]
+fn a_tab_picked_in_an_open_flyout_is_the_panel_it_draws() {
+    for auto_collapse in [false, true] {
+        let mut h = Harness::new();
+        h.app.session.prefs.auto_collapse_icon_panels = auto_collapse;
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn");
+        h.click(tab.center());
+        h.frames(2);
+        assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: in front");
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: drawn");
+    }
+}
+
+/// "Opacity:" and "Characters" in the Appearance panel's flyout open their panel's popover and it stays open: the
+/// flyout also draws its body in a pass that shows no rows, which must not put the popover away.
+#[test]
+fn the_appearance_flyout_links_keep_their_popover_open() {
+    for (link, panel) in [("Opacity:", "transparency"), ("Characters", "character")] {
+        let mut h = Harness::new();
+        let text = h.app.run("text.create", json!({"x": 10, "y": 50, "text": "Hi"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [text]})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Link && node.label() == Some(link))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{link} is drawn"));
+        h.click(at);
+        h.frames(5);
+        assert_eq!(h.app.ui.transient_panel.as_deref(), Some(panel), "{link}: the popover stays open");
+    }
+}
+
+/// Hiding the panels puts the Appearance flyout's popovers away: reopening it, as its shortcut does, with no press
+/// that would dismiss one, must not draw them again.
+#[test]
+fn a_popover_does_not_come_back_when_the_hidden_appearance_flyout_shows_again() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        h.app.run("window.panels", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.ui.open_panel, None, "{label}: hiding the panels closes the flyout");
+        h.app.run("window.panels", json!({})).unwrap();
+        h.frames(2);
+        h.app.run("window.panel", json!({"panel": "appearance"})).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("appearance"), "{label}: the flyout opens again");
+        assert!(!open(&h), "{label}: without its popover");
+    }
+}
+
+/// The Appearance body replays, without running, while the pointer is elsewhere: that is not the panel hidden, and
+/// its popover is still open when the pointer comes back.
+#[test]
+fn a_popover_survives_the_pointer_leaving_the_appearance_flyout_and_returning() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        let away = h.canvas().center();
+        h.frame(vec![Event::PointerMoved(away)]);
+        h.frames(10);
+        h.frame(vec![Event::PointerMoved(at)]);
+        h.frames(3);
+        assert!(open(&h), "{label}: still open");
     }
 }
 

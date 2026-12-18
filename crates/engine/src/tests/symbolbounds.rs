@@ -287,28 +287,33 @@ fn set_bounds_measures_an_instance_as_one_object_past_4096_objects_in_its_art() 
 }
 
 #[test]
-fn set_bounds_measures_a_turned_instance_by_the_box_around_its_turned_art_box() {
-    // A symbol whose art is a filled circle of radius 10 around the origin, and an instance of it
-    // turned 30° at (100, 100) whose bounding box stands square to the page: the box around the
-    // art's 20 × 20 box turned 30°, 27.32 wide. Set to 40 wide from its left edge, it is 40 wide.
+fn set_bounds_measures_a_turned_instance_by_its_placed_outline() {
+    // The placed curve gives the width of a turned circle. The corners of its cached
+    // unturned box extend beyond the curve when measured in page axes.
     let mut d = Document::new(400.0, 400.0);
     let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-    let circle = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), filled);
+    let mut path = shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0));
+    let circle = Node::path(d.alloc_id(), path.clone(), filled);
     d.symbols.push(Symbol { dynamic: false, name: "Disc".into(), art: Arc::new(circle) });
     let xf = Affine::translate((100.0, 100.0)) * Affine::rotate(30f64.to_radians());
+    let cached = xf.transform_rect_bbox(path.bounds().unwrap());
+    path.transform(xf);
+    let drawn = path.bounds().unwrap();
     let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Disc".into(), xf });
     let (layer, id) = (d.layers[0].id, instance.id);
     d.insert(Some(layer), 0, instance).unwrap();
-    let mut s = Session::new();
-    s.add_document(d, None);
-    run(&mut s, "prefs.set", json!({"key": "usePreviewBounds", "value": true}));
-    run(&mut s, "select.set", json!({"ids": [id.0]}));
-    let before = s.transform_bounds(&[id]).unwrap();
-    let turned = 20.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
-    assert!((before.width() - turned).abs() < 1e-9, "{before:?}");
-    run(&mut s, "object.setBounds", json!({"width": 40, "reference": 0}));
-    let after = s.transform_bounds(&[id]).unwrap();
-    assert!((after.width() - 40.0).abs() < 1e-9 && (after.x0 - before.x0).abs() < 1e-9, "{before:?} {after:?}");
+    for (basis, strokes) in [("box", false), ("box", true), ("page", false), ("page", true)] {
+        let mut s = Session::new();
+        s.add_document(d.clone(), None);
+        run(&mut s, "prefs.set", json!({"key": "usePreviewBounds", "value": true}));
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let before = s.transform_bounds(&[id]).unwrap();
+        assert!(close(Some(before), drawn), "{basis}, strokes {strokes}: {before:?}");
+        assert!(cached.width() > before.width(), "{cached:?} vs {before:?}");
+        run(&mut s, "object.setBounds", json!({"width": 40, "reference": 0, "basis": basis, "strokes": strokes}));
+        let after = s.transform_bounds(&[id]).unwrap();
+        assert!((after.width() - 40.0).abs() < 1e-9 && (after.x0 - before.x0).abs() < 1e-9, "{basis}, strokes {strokes}: {before:?} {after:?}");
+    }
 }
 
 #[test]

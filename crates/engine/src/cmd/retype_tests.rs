@@ -3131,6 +3131,167 @@ fn an_image_holding_its_own_pixels_is_read_from_them() {
     assert_eq!(r["texts"], json!(["Type"]), "{r}");
 }
 
+/// The family of [`mirrored_letter_font`].
+const MIRRORED_LETTER_FAMILY: &str = "Retype Mirrored Crowd";
+
+/// A face of `count` glyphs, each `letter` (in document space, y down) turned by another angle and
+/// mirrored, mapped to the Yi syllables from U+A000 on (private-use characters are not matched). A
+/// mirror image is no turn of the letter, so these glyphs are close in proportion but do not fit.
+fn mirrored_letter_font(letter: &kurbo::BezPath, count: usize) -> Vec<u8> {
+    use kurbo::{Affine, Shape};
+    let bb = letter.bounding_box();
+    // Written y down where the font is y up: each glyph is the letter mirrored top to bottom.
+    let at = Affine::translate((350.0, 350.0)) * Affine::scale(600.0 / bb.height()) * Affine::translate(-bb.center().to_vec2());
+    let glyphs: Vec<vectorcraft_text::FileGlyph> = (0..count)
+        .map(|i| vectorcraft_text::FileGlyph {
+            ch: char::from_u32(0xA000 + i as u32).unwrap(),
+            outline: Affine::rotate_about(std::f64::consts::TAU * i as f64 / count as f64, kurbo::Point::new(350.0, 350.0)) * at * letter.clone(),
+            advance: 700.0,
+        })
+        .collect();
+    let info = vectorcraft_text::FileFontInfo {
+        family: MIRRORED_LETTER_FAMILY.into(),
+        style: "Regular".into(),
+        postscript: "RetypeMirroredCrowd-Regular".into(),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    vectorcraft_text::build_file_font(&info, &glyphs).unwrap()
+}
+
+#[test]
+fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_in_its_neighbors_face() {
+    use kurbo::Shape;
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let threshold = super::image::threshold_param("type.retype", &json!({})).unwrap();
+    let (mut letters, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(threshold)).unwrap();
+    letters.sort_by(|a, b| a.path.bounding_box().x0.total_cmp(&b.path.bounding_box().x0));
+    assert_eq!(letters.len(), 4, "T, y, p and e");
+    let y = letters[1].path.clone();
+    let db = vectorcraft_text::FontDb::global();
+    // The crowd has more outlines close to the y than near matching can compare.
+    db.add_font(mirrored_letter_font(&y, 320));
+    let (crowd, source) = (db.face(MIRRORED_LETTER_FAMILY, "Regular").unwrap(), db.face("Source Sans 3", "Regular").unwrap());
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(letters.iter().map(|pc| (&pc.path, &[][..])), tolerance);
+    let build = |faces| vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &keys, &near);
+    let index = build(vec![source.clone(), crowd]);
+    let groups = vec![vec![]; letters.len()];
+    let mut found = super::match_pieces(&letters, &groups, &[&index], 0.0, tolerance);
+    assert!(found[1].is_empty(), "the y matches nothing in the first index");
+    let build_shared = |faces, near: &[vectorcraft_text::retype::NearKey]| {
+        vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &std::collections::BTreeSet::new(), near)
+    };
+    let mut no_votes = vec![vec![]; letters.len()];
+    assert!(super::matched_in_shared_faces(&letters, &mut no_votes, |_, _| panic!("no faces to index"), 0.0, tolerance).is_empty());
+    let mut empty_index = found.clone();
+    assert!(super::matched_in_shared_faces(&letters, &mut empty_index, |_, _| Default::default(), 0.0, tolerance).is_empty());
+    assert!(empty_index[1].is_empty(), "a failed retry leaves the shape unmatched");
+    let rescued = super::matched_in_shared_faces(&letters, &mut found, build_shared, 0.0, tolerance);
+    assert!(
+        rescued.contains(&1) && found[1].iter().flatten().any(|m| m.face.id() == source.id() && m.ch == 'y'),
+        "shared-face matching finds the Source Sans 3 y"
+    );
+    // The T, p and e are glyphs of Source Sans 3, so the y is looked for among its glyphs too. Both
+    // families are named, so both are among the faces compared first, whatever else is loaded.
+    let r = s.execute("type.retype", &json!({"installed": false, "fonts": ["Source Sans 3", MIRRORED_LETTER_FAMILY]})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "{r}");
+    assert_eq!((r["unmatched"].clone(), r["imageLettersUnmatched"].clone()), (json!([]), json!(0)), "{r}");
+
+    letters[2].path = kurbo::BezPath::new();
+    letters[2].image = None;
+    for i in 0..9 {
+        let x = f64::from(i) * 10.0;
+        letters[2].path.extend(kurbo::Rect::new(x, 0.0, x + 5.0, 5.0).to_path(0.1).iter());
+    }
+    found[2].clear();
+    let rescued = super::matched_in_shared_faces(&letters[1..3], &mut found[1..3], |_, _| panic!("unexpected index build"), tolerance, tolerance);
+    assert!(rescued.is_empty());
+}
+
+#[test]
+fn shared_face_retry_only_indexes_the_highest_ranked_faces() {
+    use vectorcraft_text::{FontDb, FontFace, retype::RetypeIndex};
+
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Typ", "size": 36}));
+    let (pieces, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(g)], None).unwrap();
+    let db = FontDb::global();
+    let faces = [
+        ("Source Sans 3", "Regular"),
+        ("Source Sans 3", "Bold"),
+        ("Source Sans 3", "Semibold"),
+        ("Source Sans 3", "Italic"),
+        ("Source Serif 4", "Regular"),
+    ]
+    .map(|(family, style)| db.face(family, style).unwrap());
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(pieces.iter().map(|pc| (&pc.path, &[][..])), tolerance);
+    let index = RetypeIndex::build_near(db, [faces[0].clone()], &keys, &near);
+    let t = index.all_matches(&pieces[0].path).into_iter().find(|m| m.ch == 'T').unwrap();
+    // All five faces match one part. The last one also matches a second part. Two matches of the
+    // bold face on the same part count as one vote, using that part's closest match.
+    let candidate = |face: usize, residual: f64| {
+        let mut m = t.clone();
+        m.face = faces[face].clone();
+        m.residual = residual;
+        m.exact = false;
+        m
+    };
+    let mut found = vec![
+        vec![vec![candidate(0, 0.01), candidate(1, 0.04), candidate(1, 0.02), candidate(2, 0.03), candidate(3, 0.02), candidate(4, 0.04)]],
+        vec![vec![candidate(4, 0.04)]],
+        vec![],
+    ];
+    let build_calls = std::cell::Cell::new(0);
+    let build = |ranked: Vec<std::sync::Arc<FontFace>>, near: &[vectorcraft_text::retype::NearKey]| {
+        build_calls.set(build_calls.get() + 1);
+        assert_eq!(ranked.iter().map(|f| f.id()).collect::<Vec<_>>(), [4, 0, 1, 3].map(|i| faces[i].id()));
+        assert_eq!(near, &[vectorcraft_text::retype::near_key(&pieces[2].path).unwrap()]);
+        RetypeIndex::default()
+    };
+    assert!(super::matched_in_shared_faces(&pieces, &mut found, build, tolerance, 0.0).is_empty());
+    assert_eq!(build_calls.get(), 1);
+    assert!(found[2].is_empty());
+}
+
+#[test]
+fn shared_face_retry_skips_new_keys_after_the_limit_and_keeps_known_keys() {
+    use kurbo::Shape;
+    let limit = vectorcraft_text::retype::MAX_NEAR_KEYS;
+    let piece = |i: usize| super::Piece {
+        id: NodeId(i as u64),
+        parent: None,
+        after_barrier: false,
+        path: kurbo::Rect::new(0.0, 0.0, 1.0, (i + 1) as f64).to_path(0.1),
+        nonzero: true,
+        filled: true,
+        appearance: vectorcraft_doc::Appearance::default(),
+        opacity: 1.0,
+        blend: vectorcraft_color::BlendMode::Normal,
+        keeps_outline: false,
+        image: None,
+    };
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let mut pieces: Vec<_> = (0..=limit).map(piece).collect();
+    pieces.push(piece(0));
+    let mut kept = piece(0);
+    kept.keeps_outline = true;
+    pieces.push(kept);
+    let mut image = piece(0);
+    image.image = Some(NodeId(1));
+    pieces.push(image);
+    let found = vec![vec![]; pieces.len()];
+
+    let (misses, keys) = super::shared_face_misses(&pieces, &found, tolerance, 0.0);
+    assert_eq!(misses.len(), limit + 1, "one shape per distinct key and one repeat");
+    assert_eq!(misses[limit - 1], (limit - 1, tolerance), "the last new key that fits");
+    assert_eq!(misses[limit], (limit + 1, tolerance), "the late repeat still gets a retry");
+    assert_eq!(keys.len(), limit);
+}
+
 #[test]
 fn an_image_whose_pixels_are_missing_or_unreadable_stops_the_command_and_changes_nothing() {
     for bytes in [None, Some(vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3])] {

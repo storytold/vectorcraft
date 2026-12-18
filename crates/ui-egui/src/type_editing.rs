@@ -7,7 +7,9 @@
 
 // PLAN: assumed `craft = { workspace = true }` in this crate's Cargo.toml (owner: hub-w1); `craft_ui` does not re-export
 // the editor input types, so they come through the `craft::behavior` facade.
-use craft::behavior::{EditCommand, EditorInput, Granularity, Metrics, MoveMods, NavMove, PartKey, Sense, SurroundingUnit as ImeUnit, TextPos};
+use craft::behavior::{
+    EditCommand, EditorInput, Granularity, Metrics, MoveMods, NavMove, PartKey, PressPhase, Sense, SurroundingUnit as ImeUnit, TextPos,
+};
 use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides};
 use craft::ui::contract::{
     CommandSet, Commands as _, Common, Component, Cx, EditorStep, Focus as _, MeasureCx, NoValue, Outcome, PaintUi, PartsCx, Props as _,
@@ -15,6 +17,7 @@ use craft::ui::contract::{
 };
 use craft::ui::primitives::{EditorPurpose, EditorState};
 use craft::ui::runtime::focus::{self, FocusTarget, KeyUse};
+use craft::ui::runtime::overlay;
 use craft::ui::runtime::pending::Pending;
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::style::{ComponentStyle, StyleCx};
@@ -128,6 +131,34 @@ pub(crate) enum TypeEditorCommand {
     ResetHorizontalScale,
     #[command(label = "Create Outlines")]
     CreateOutlines,
+    /// Step the type with the Left arrow: the editor's key table reads Option+Left and Option+Right as word moves on
+    /// macOS and gives Alt+Up and Alt+Down no move, so the Alt+arrow chords are commands and reach the tool with Alt.
+    #[command(
+        label = "Step Type Spacing Left",
+        default = "Alt+Left",
+        default = "Alt+Shift+Left",
+        default = "Cmd+Alt+Left",
+        default = "Cmd+Alt+Shift+Left"
+    )]
+    StepLeft,
+    #[command(
+        label = "Step Type Spacing Right",
+        default = "Alt+Right",
+        default = "Alt+Shift+Right",
+        default = "Cmd+Alt+Right",
+        default = "Cmd+Alt+Shift+Right"
+    )]
+    StepRight,
+    #[command(label = "Step Type Spacing Up", default = "Alt+Up", default = "Alt+Shift+Up", default = "Cmd+Alt+Up", default = "Cmd+Alt+Shift+Up")]
+    StepUp,
+    #[command(
+        label = "Step Type Spacing Down",
+        default = "Alt+Down",
+        default = "Alt+Shift+Down",
+        default = "Cmd+Alt+Down",
+        default = "Cmd+Alt+Shift+Down"
+    )]
+    StepDown,
 }
 
 /// The app command each of the Type tool's commands in [`TypeEditorCommand`] runs: production ran their chords while
@@ -178,6 +209,18 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
 pub(crate) const TYPE_EDITOR_SCOPE: craft::ui::runtime::commands::CommandScope = <TypeEditorCommand as CommandSet>::SCOPE;
 
 impl TypeEditorCommand {
+    /// The arrow key of a command that steps the type (kerning or tracking, leading, baseline shift), which the tool
+    /// reads with Alt held; `None` for the other commands.
+    fn step_key(self) -> Option<ToolKey> {
+        Some(match self {
+            Self::StepLeft => ToolKey::Left,
+            Self::StepRight => ToolKey::Right,
+            Self::StepUp => ToolKey::Up,
+            Self::StepDown => ToolKey::Down,
+            _ => return None,
+        })
+    }
+
     /// The character the command types, with the text its key types without Alt; `None` for the other commands.
     fn character(self) -> Option<(char, &'static str)> {
         Some(match self {
@@ -468,7 +511,14 @@ impl Component for TypeEditor<'_> {
                         fired.command = CommandRef::new(id);
                         crate::shortcuts::run_fired(self.app, &self.ctx, &fired);
                     }
-                    None => self.run(command, view),
+                    None => match command.step_key() {
+                        // The chord's Shift and command modifier go with it: the tool reads which attribute and how far.
+                        Some(key) if self.app.session.tool_wants_text() => {
+                            text_key(self.app, key, Mods { alt: true, shift: fired.mods.shift, cmd: fired.mods.cmd, ..Mods::default() });
+                        }
+                        Some(_) => {}
+                        None => self.run(command, view),
+                    },
                 },
                 _ => {}
             }
@@ -512,12 +562,75 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::
     Some(out.response.id)
 }
 
-/// A press on the document canvas focuses the canvas, so during it the keys are the tool's (a held Space moves a zoom
-/// marquee). Called in the pass its press ends, after the tool host: while the edit goes on (the press placed the
-/// caret, or a held Space or Cmd+Space lent a view tool), `editor`, the part shown in this pass, takes the keys back,
-/// so typing goes on in the text as in production.
-pub(crate) fn keep_keys(app: &VectorcraftApp, ctx: &egui::Context, editor: egui::Id) {
-    if app.session.tool_wants_text() {
+/// What [`keep_keys`] keeps between passes of the keys' way out of the edit.
+#[derive(Default)]
+pub(crate) struct KeysAway {
+    /// A pointer press set the focus and keyboard navigation has yet to move it. A popup, menu or dialog preserves
+    /// how its opener got the focus.
+    by_pointer: bool,
+    /// What had the focus in the last pass, and whether a pointer button was pressed in it.
+    last: (Option<egui::Id>, bool),
+    /// A popup, a menu or a dialog was open in the last pass.
+    layer: bool,
+    /// A panel was open in an icon column's flyout in the last pass.
+    flyout: bool,
+}
+
+/// Called in every pass that showed `editor`, the edit's part, after the tool host on `canvas`: while the edit goes on
+/// and nothing else has a use for the keys, they are the edit's, so a letter typed in it chooses no tool.
+///
+/// A press on the document canvas focuses the canvas. A press of the Type tool in type gives the keys back at once, so
+/// keys that arrive before its release is read are typed. During a press that its release may end in new type, and during
+/// a press of a lent tool (Cmd+Space's zoom marquee), the keys go back when the press ends. A press on a control that
+/// types nothing (an alignment button) leaves the focus nowhere, and a popup, menu or dialog that closes leaves it on
+/// the canvas or on the control that opened it: the keys go back once the button is up. A text field keeps them, and so
+/// does what Tab or F6 reached, a control or the canvas itself.
+pub(crate) fn keep_keys(app: &mut VectorcraftApp, ctx: &egui::Context, canvas: egui::Id, editor: egui::Id, press: PressPhase) {
+    let (pressed, up) = ctx.input(|i| (i.pointer.any_pressed(), !i.pointer.any_down()));
+    let focused = ctx.memory(|m| m.focused());
+    let layer = app.dialog_has_keys();
+    // A popup open over a flyout hides it here, so the flyout counts as it was until the popup closes.
+    let flyout = if layer { app.canvas.type_keys_away.flyout } else { app.any_dialog_open() };
+    let came_with_open = focus::focus_came_with_open(ctx);
+    let away = &mut app.canvas.type_keys_away;
+    let had_layer = std::mem::replace(&mut away.layer, layer);
+    let had_flyout = std::mem::replace(&mut away.flyout, flyout);
+    let closed = !layer && (had_layer || had_flyout && !flyout);
+    let (last, last_pressed) = std::mem::replace(&mut away.last, (focused, pressed));
+    // A press moves the focus as its pass ends, so in the next pass only a move since that end is a key's.
+    let moved = if last_pressed { focused.and_then(|id| ctx.read_response(id)).is_some_and(|r| r.gained_focus()) } else { focused != last };
+    let by_key = moved && !pressed && !layer && !closed && !came_with_open;
+    // The overlay stack still has the popup's rect in the pass that dismisses it.
+    let outside_popup = pressed
+        && layer
+        && overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|entry| {
+            entry.rank == overlay::Rank::Popup
+                && ctx.input(|i| {
+                    i.events.iter().any(|event| matches!(event, egui::Event::PointerButton { pos, pressed: true, .. } if !entry.rect.contains(*pos)))
+                })
+        });
+    away.by_pointer = pressed && (!layer || outside_popup) || away.by_pointer && !by_key;
+    // No key chose the focus, so the canvas gives it back.
+    let unchosen = focused.is_none() || away.by_pointer;
+    // The focus a popup left on its opener, or a panel's flyout took for its first control, as the pointer opened it.
+    let given = away.by_pointer && (closed || flyout && came_with_open);
+    if !app.session.tool_wants_text() {
+        return;
+    }
+    let back = match press {
+        PressPhase::Release { .. } | PressPhase::Cancel { .. } => true,
+        PressPhase::Down { .. }
+            if !crate::canvas::view_tool_held(app)
+                && crate::canvas::shown_tool(app, ctx) == app.session.tool_id()
+                && !app.session.tool_edits_on_release() =>
+        {
+            // The press ends a composition, as losing the keys does.
+            keep_marked_text(app);
+            true
+        }
+        _ => up && !layer && (unchosen && crate::canvas::canvas_has_keys(app, canvas) || given && !WindowHost::of(ctx).typing()),
+    };
+    if back {
         focus::request(ctx, FocusTarget::Id(editor));
     }
 }

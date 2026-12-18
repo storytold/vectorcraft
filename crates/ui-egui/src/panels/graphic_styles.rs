@@ -9,33 +9,37 @@
 //! style's look, on New Graphic Style it is duplicated, on Delete Graphic Style it is deleted as
 //! the button deletes. Art or an appearance dropped on the panel becomes a new style, and dropped
 //! on a style with Alt held replaces that style with its look (`graphicStyle.redefine`). The
-//! Control bar's Style picker lists the same styles ([`style_picker`]). Graphic style libraries open
-//! in library panels ([`GraphicStyleLibraries`]).
+//! Control bar's Style link and chip open the same panel in one popover ([`style_control`]). Graphic
+//! style libraries open in library panels ([`GraphicStyleLibraries`]).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use craft::behavior::overlay::{Align, Side};
 use craft::behavior::{EditEvent, GesturePhase, IconId, Selection};
+use craft::ui::buttons::{Button, ButtonFrame, ButtonOutput};
+use craft::ui::contract::overlay::{Anchor, Place};
 use craft::ui::contract::{
-    Bind, DropAt, DropPayload, DropPlace, Entry, ListDrag, MemoProps, PopupKind, ReorderMove, SelectMode, Show as _, ShowContainer as _, Trigger,
+    Bind, DropAt, DropPayload, DropPlace, Entry, ListDrag, MemoProps, PopupKind, Props as _, ReorderMove, SelectMode, Show as _, ShowContainer as _,
+    Trigger,
 };
 use craft::ui::display::{Divider, Picture, PictureSize, Text};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::patterns::presets::{
-    PickerField, PresetBrowser, PresetDrop, PresetEvent, PresetFns, PresetPicker, PresetReorder, PresetRow, PresetSource, PresetState, PresetView,
+    PresetBrowser, PresetDrop, PresetEvent, PresetFns, PresetReorder, PresetRow, PresetSource, PresetState, PresetView,
 };
+use craft::ui::popover::Popover;
 use craft::ui::primitives::{
-    ContentPainterCx, FacePaint, IconSpec, PaintShape, Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions,
-    Thumbnails,
+    ContentPainterCx, IconSpec, PaintShape, Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
 };
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput, Panel};
 use craft::ui::style::DataColor;
 use craft_geom::{Affine, Point, shapes};
-use egui::{Color32, Rect, TextureHandle, Ui, pos2};
+use egui::{Color32, Rect, TextureHandle, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::style_libs::STYLE_LIBRARIES;
@@ -127,8 +131,6 @@ type Looks = ((u64, u64, u64), Arc<Vec<u64>>);
 pub(crate) struct GraphicStylesPanel {
     /// The browser's view settings.
     state: PresetState<StyleKey>,
-    /// The Control bar picker's view settings.
-    picker_state: PresetState<StyleKey>,
     /// The styles selected in the panel; the lead is the one the Symbol Styler applies.
     selection: Selection<StyleKey>,
     /// What the thumbnails show the styles on.
@@ -320,9 +322,10 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
 }
 
 /// The version of the picture of a style with look hash `hash` shown as `look`: Override Character
-/// Color changes only how type takes a style.
+/// Color changes only how type takes a style, and stroke trimming changes how strokes draw.
 fn thumb_revision(hash: u64, look: ThumbLook) -> Revision {
-    Revision::of(&(hash, look.preview, look.preview == Preview::Text && look.override_chars))
+    let trim = vectorcraft_render::effects::stroke::trim_generation();
+    Revision::of(&(hash, look.preview, look.preview == Preview::Text && look.override_chars, trim))
 }
 
 /// The styles of a document version as the panel's presets and their thumbnails: the framework asks for a picture
@@ -384,11 +387,12 @@ fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, thumbs: &Thumbnails<StyleK
 /// Style `g` on a copy of the first selected object (else on the preview shape), `px` pixels square
 /// on white; a style with no fill and no stroke shows the object outlined in black and filled with
 /// white, under a red slash, as [`render`] shows it. One texture, made again only when the
-/// document, the style's look or the size changes.
+/// document, the style's look, the size or stroke trimming changes.
 fn object_preview(app: &VectorcraftApp, ctx: &egui::Context, g: &GraphicStyle, look: u64, preview: Preview, px: u32) -> Option<TextureHandle> {
     let st = app.session.active()?;
     let slot = egui::Id::unique("gs-large");
-    let key = egui::Id::unique((st.uid, st.revision, look, px, preview, app.session.prefs.override_char_color));
+    let trim = vectorcraft_render::effects::stroke::trim_generation();
+    let key = egui::Id::unique((st.uid, st.revision, look, px, preview, app.session.prefs.override_char_color, trim));
     if let Some((k, tex)) = ctx.data(|d| d.get_temp::<(egui::Id, TextureHandle)>(slot))
         && k == key
     {
@@ -488,7 +492,7 @@ fn doomed(names: &[String]) -> Vec<String> {
     if names.iter().all(|n| n == DEFAULT_GRAPHIC_STYLE) { Vec::new() } else { names.to_vec() }
 }
 
-/// The footer's actions, by their index in the order [`show`] gives them: the first [`AT_START`] sit at the start
+/// The footer's actions, by their index in the order [`panel_body`] gives them: the first [`AT_START`] sit at the start
 /// edge (Library, Break Link), then Delete at the end edge with New before it.
 const AT_LIBRARY: usize = 0;
 const AT_BREAK_LINK: usize = 1;
@@ -496,11 +500,17 @@ const AT_DELETE: usize = 2;
 const AT_NEW: usize = 3;
 const AT_START: usize = 2;
 
+/// The Graphic Styles panel, in the room its dock or window gives it.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    show_with_thumbnails(app, ui, STYLE_THUMBS);
+    panel_body(app, ui, STYLE_THUMBS, 0);
 }
 
-fn show_with_thumbnails(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str) {
+/// The thumbnails a row of the grid holds in the Control bar's popover, which takes its width from its content.
+const POPOVER_COLUMNS: u16 = 6;
+
+/// The panel's contents. `columns` is the grid's width in thumbnails where the panel takes its width from its content
+/// (a popover); 0 where it is given its width.
+fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, columns: u16) {
     // The document is shared (an `Arc`): holding it while drawing copies nothing.
     let Some((uid, reverts, doc)) = app.session.active().map(|d| (d.uid, d.reverts, d.doc.clone())) else {
         super::empty_state(ui, "dc-graphic-styles", tl!("No document"), tl!("Open a document to see its graphic styles."));
@@ -559,6 +569,7 @@ fn show_with_thumbnails(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static s
                     .select(SelectMode::Multi)
                     .selection(Bind::bound(&mut panel.selection))
                     .view_lock(view.preset_view())
+                    .columns(columns)
                     .reorder(PresetReorder::items())
                     .drag_payload(move |drag: &ListDrag<StyleKey>| Some(StyleDrag { document: uid, reverts, name: drag.grabbed.clone() }))
                     .empty(tl!("Select styled art and click New Graphic Style."))
@@ -597,9 +608,9 @@ fn show_with_thumbnails(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static s
 }
 
 /// The panel in the pop-up of the Control bar's Style link, under a menu for the pop-up's own view and previews.
-pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
+fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     popup_view::menu_button(ui, popup_menu_rows);
-    popup_view::show(app, ui, |app, ui| show_with_thumbnails(app, ui, POPUP_STYLE_THUMBS));
+    popup_view::show(app, ui, |app, ui| panel_body(app, ui, POPUP_STYLE_THUMBS, POPOVER_COLUMNS));
 }
 
 /// Is the selection linked to style `name` with its look?
@@ -744,40 +755,83 @@ fn footer_drop(app: &mut VectorcraftApp, index: usize, grabbed: &str, alt: bool)
     }
 }
 
-/// The Control bar's Style picker: the styles in a popover, the field a swatch of the style the selection is
-/// linked to (white when it is not, [`linked_face`]); picking one applies it to the selection, with Alt on top of its
-/// look.
-pub(crate) fn style_picker(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(doc) = app.session.active().map(|d| d.doc.clone()) else { return };
-    let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
-    let looks = look_hashes(&mut panel, app);
-    let mut linked: Option<StyleKey> = app.session.selection_graphic_style().filter(|(_, linked)| *linked).map(|(g, _)| g.name.clone());
-    let thumbs = style_thumbs(app, &doc, &looks, panel.preview, STYLE_THUMBS);
-    let face = linked_face(thumbs, &doc, &looks, linked.as_deref());
-    let source = style_source(thumbs);
-    let out = PresetPicker::new(tl!("Graphic Styles").to_string(), Bind::bound(&mut linked), &source, Bind::bound(&mut panel.picker_state))
-        .field(PickerField::Thumbnail)
-        .face_thumb(face)
-        .show(ui);
-    app.ui.graphic_styles_panel = panel;
-    if let Some(name) = out.picked {
-        run_status(app, "graphicStyle.apply", json!({ "name": name, "add": out.mods.alt }));
-    }
+/// The control of the Control bar's Style pair whose click last opened their popover or moved to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StyleOpener {
+    /// The "Style:" link.
+    Link,
+    /// The chip after it.
+    Chip,
 }
 
-/// The Style picker's field: the thumbnail of the style `linked` from the panel's thumbnails (`thumbs`, over the
-/// shared `doc` and `looks`), white while the selection is linked to no style, as production's Style chip showed it.
-fn linked_face(thumbs: StyleThumbs<'_>, doc: &Arc<Document>, looks: &Arc<Vec<u64>>, linked: Option<&str>) -> FacePaint {
-    use std::hash::{Hash, Hasher};
-    let StyleThumbs { uid, revision, look, store, .. } = thumbs;
-    let linked = linked.unwrap_or_default().to_owned();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (uid, revision, &linked, look.preview, look.override_chars).hash(&mut hasher);
-    let (doc, looks) = (Arc::clone(doc), Arc::clone(looks));
-    FacePaint::new(hasher.finish(), move |cx, rect| {
-        let thumbs = StyleThumbs { uid, revision, d: &doc, looks: &looks, look, store };
-        paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), store), &thumbs, &linked);
-    })
+/// The Control bar's Style link and chip. Both open the Graphic Styles panel in one popover under the chip: a second
+/// click on the same control closes it, and a click on the other one leaves it open where it is. The chip shows the
+/// style the selection is linked to ([`style_chip`]). Escape gives the keyboard focus back to the control whose click
+/// opened the popover. A pass that does not show the pair closes it.
+pub(crate) fn style_control(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let slot = ui.scope_id().with("graphic_styles_popover");
+    // The opener and the pass that last showed the pair: an opener kept from before a pass without the pair is dropped.
+    let pass = ui.ctx().cumulative_pass_nr();
+    let kept = ui.data(|d| d.get_temp::<(Option<StyleOpener>, u64)>(slot));
+    let mut opener = kept.filter(|&(_, shown)| shown.saturating_add(1) >= pass).and_then(|(opener, _)| opener);
+    // Both controls report the state the popover had when the pass began; a pass that changes it asks for another.
+    let declared = opener.is_some();
+    let link = super::option_link(tl!("Style:")).popup(PopupKind::Dialog).expanded(declared).show(ui);
+    let Some(chip) = style_chip(app, ui, declared) else {
+        ui.data_mut(|d| d.remove::<(Option<StyleOpener>, u64)>(slot));
+        return;
+    };
+    let clicked = if chip.clicked() { Some(StyleOpener::Chip) } else { link.clicked().then_some(StyleOpener::Link) };
+    if let Some(clicked) = clicked {
+        opener = (opener != Some(clicked)).then_some(clicked);
+    }
+    // The popover hangs from the pair, so that a press on either control is not one outside it, moved along to start
+    // where the chip does.
+    let (pair, rtl) = (link.response.rect.union(chip.response.rect), app.ui_direction().is_rtl());
+    let shift = if rtl { chip.response.rect.right() - pair.right() } else { chip.response.rect.left() - pair.left() };
+    let mut open = opener.is_some();
+    let focus_back = if opener == Some(StyleOpener::Link) { &link.response } else { &chip.response };
+    Popover::new(tl!("Graphic Styles"), Bind::bound(&mut open))
+        .collection_body()
+        .overlay(|overlay| {
+            overlay
+                .place(Place::anchored(Anchor::Rect(pair), Side::Below, Align::Start).offset(vec2(shift, 0.0)))
+                .opened_by(focus_back, Trigger::Manual)
+                .opener_anchor(Anchor::Rect(pair))
+        })
+        .show(ui, |ui, _| popover(app, ui));
+    if open != declared {
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(slot, (opener.filter(|_| open), pass)));
+}
+
+/// The Style chip: the thumbnail of the style the selection is linked to, white while it is linked to none, beside the
+/// dropdown arrow, which reports whether the popover it opens is `open`. `None` without a document.
+fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui, open: bool) -> Option<ButtonOutput> {
+    let doc = app.session.active().map(|d| d.doc.clone())?;
+    let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
+    let looks = look_hashes(&mut panel, app);
+    let linked: Option<StyleKey> = app.session.selection_graphic_style().filter(|(_, linked)| *linked).map(|(g, _)| g.name.clone());
+    let thumbs = style_thumbs(app, &doc, &looks, panel.preview, STYLE_THUMBS);
+    app.ui.graphic_styles_panel = panel;
+    let shown = linked.clone().unwrap_or_default();
+    // Decorative: the chip's description names the style.
+    let face = Picture::painter("", ThumbAspect::SQUARE, move |cx, rect| {
+        paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), STYLE_THUMBS), &thumbs, &shown);
+    });
+    let chip = Button::new(tl!("Graphic Styles"))
+        .painted("")
+        .picture(ThumbAspect::SQUARE, face)
+        .trailing_icon(IconId::new("chevron-down"))
+        .frame(ButtonFrame::Dropdown)
+        .popup(PopupKind::Dialog)
+        .expanded(open);
+    let chip = match linked {
+        Some(name) => chip.description(name),
+        None => chip,
+    };
+    Some(chip.show(ui))
 }
 
 /// A new style from the selection, first asking for its name (`ask`) in Graphic Style Options.

@@ -161,6 +161,26 @@ fn restored_recovery_copies_keep_the_original_pdf_preference() {
 }
 
 #[test]
+fn restored_recovery_copies_keep_the_original_preview_choice() {
+    let dir = crate::tests_links::Folder::new("recovered-preview-choice");
+    for preview in [false, true] {
+        let (mut s, store) = session();
+        s.execute("file.saveAs", &json!({"path": dir.file(&format!("original-{preview}.vectorcraft")), "preview": preview})).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 80, "y": 20, "width": 20, "height": 20})).unwrap();
+        let copied = s.execute("file.recovery.save", &json!({})).unwrap();
+        let file = format!("{}.vectorcraft", copied["saved"][0]["file"].as_str().unwrap());
+        assert!(vectorcraft_format::preview(&store.read(&file).unwrap()).is_none(), "the copy itself has none");
+        drop(s);
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        assert_eq!(s.doc().unwrap().save_options.get("preview"), Some(&json!(preview)));
+        let saved = s.execute("document.save", &json!({})).unwrap();
+        let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+        assert_eq!(vectorcraft_format::preview(&bytes).is_some(), preview);
+    }
+}
+
+#[test]
 fn recovered_standard_svg_save_as_keeps_physical_size() {
     let dir = crate::tests_links::Folder::new("recovered-standard-svg-sizing");
     let source = dir.file("source.svg");
@@ -256,6 +276,7 @@ fn recovery_save_writes_modified_documents_once() {
     assert_eq!(store.list().unwrap(), [format!("{area}/Untitled-1-1.json"), format!("{area}/Untitled-1-1.vectorcraft")]);
     let doc = store.read(&format!("{area}/Untitled-1-1.vectorcraft")).unwrap();
     assert_eq!(vectorcraft_format::load(&doc).unwrap().node_count(), s.documents()[0].doc.node_count());
+    assert!(vectorcraft_format::preview(&doc).is_none(), "a recovery copy carries no preview");
     // Unchanged since: nothing written again.
     let again = s.execute("file.recovery.save", &json!({})).unwrap();
     assert!(again["saved"].as_array().unwrap().is_empty());
@@ -321,6 +342,93 @@ fn a_crash_leaves_copies_that_restore_modified_and_titled() {
     // Restored once: nothing is left to restore.
     assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 0);
     assert!(s.execute("file.recovery.restore", &json!({"file": format!("{mine}/Poster-1")})).is_err(), "an open document's copy");
+}
+
+#[test]
+fn canceled_restore_leaves_the_copy_available_for_retry() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    let (mut s, store) = session();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let file = saved["saved"][0]["file"].as_str().unwrap();
+    drop(s);
+
+    let mut s = relaunch(&store);
+    let token = CancelToken::new();
+    token.cancel();
+    for params in [json!({"file": file}), json!({})] {
+        let result = scope(&token, None, || s.execute("file.recovery.restore", &params));
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert!(s.documents().is_empty());
+        let listed = s.execute("file.recovery.list", &json!({})).unwrap();
+        assert_eq!(listed["copies"][0]["file"], file);
+    }
+
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(s.documents().len(), 1);
+}
+
+#[test]
+fn canceled_restore_returns_the_copy_already_opened() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    struct CancelOnRead {
+        inner: Arc<MemoryStore>,
+        entry: String,
+        token: CancelToken,
+    }
+
+    impl RecoveryStore for CancelOnRead {
+        fn list(&self) -> std::result::Result<Vec<String>, String> {
+            self.inner.list()
+        }
+        fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+            if name == self.entry {
+                self.token.cancel();
+            }
+            self.inner.read(name)
+        }
+        fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+            self.inner.write(name, bytes)
+        }
+        fn remove(&self, name: &str) -> std::result::Result<(), String> {
+            self.inner.remove(name)
+        }
+        fn location(&self) -> String {
+            self.inner.location()
+        }
+        fn lock(&self, area: &str) -> std::result::Result<cmd::recovery::Lock, String> {
+            self.inner.lock(area)
+        }
+    }
+
+    let (mut s, store) = session();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let mut files: Vec<_> = saved["saved"].as_array().unwrap().iter().map(|row| row["file"].as_str().unwrap()).collect();
+    files.sort_unstable();
+    let second = files[1];
+    drop(s);
+
+    let token = CancelToken::new();
+    let mut s = Session::new();
+    s.recovery.set_store(Arc::new(CancelOnRead { inner: store, entry: format!("{second}.vectorcraft"), token: token.clone() }));
+    let result = scope(&token, None, || s.execute("file.recovery.restore", &json!({}))).unwrap();
+    assert!(token.is_cancelled());
+    assert_eq!(result["cancelled"], true);
+    assert_eq!(s.documents().len(), 1);
+    assert_eq!(result["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(result["restored"][0]["file"], s.doc().unwrap().recovery.as_ref().unwrap().file.as_str());
+    assert_eq!(result["failed"], json!([]));
+
+    let listed = s.execute("file.recovery.list", &json!({})).unwrap();
+    let pending = listed["copies"].as_array().unwrap().iter().find(|row| row["file"] == second).unwrap();
+    assert_eq!(pending["open"], false);
+    let result = s.execute("file.recovery.restore", &json!({"file": second})).unwrap();
+    assert!(result.get("cancelled").is_none());
+    assert_eq!(restored(result), 1);
+    assert_eq!(s.documents().len(), 2);
 }
 
 /// A threaded frame whose first paragraph continues from the frame before is restored without

@@ -11,6 +11,8 @@ use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageObject, Node, NodeId, NodeKind, TextObject};
 
+use crate::EngineError;
+
 use super::super::place::pt_per_px;
 use super::super::{fileio, links};
 use super::{Clipboard, CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
@@ -657,20 +659,25 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     let opts = fileio::LoadOptions { password: str_param(p, "password").map(str::to_string), ..Default::default() };
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
-    if editing
-        && let Ok(loaded) = fileio::load_with("Clipboard.ai", &bytes, &opts)
-        && (loaded.editing_data || loaded.restored)
-    {
-        return import_loaded(s, p, C, loaded);
+    if editing {
+        match vectorcraft_doc::cancel::quiet(|| fileio::load_with("Clipboard.ai", &bytes, &opts)) {
+            Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded),
+            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+            _ => {}
+        }
     }
+    let import_error = |e| match e {
+        EngineError::Cancelled => e,
+        _ => bad(C, e.to_string()),
+    };
     let (mut doc, warnings) = match fileio::page_document(&bytes, page - 1, &opts) {
         // For a .ai saved without PDF compatibility, the clipboard takes every object of its
         // editing data, as document.open reads it.
         Err(e) if fileio::is_placeholder(&e) => {
-            let loaded = fileio::load_with("Clipboard.ai", &bytes, &opts).map_err(|e| bad(C, e.to_string()))?;
+            let loaded = fileio::load_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
             return import_loaded(s, p, C, loaded);
         }
-        read => read.map_err(|e| bad(C, e.to_string()))?,
+        read => read.map_err(import_error)?,
     };
     doc.drop_edit_modes();
     let clip = Clipboard::from_document(&doc);

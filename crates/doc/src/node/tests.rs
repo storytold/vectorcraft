@@ -12,6 +12,7 @@ fn extras_are_written_flat_in_order() {
         let mut e = n.extras_mut();
         e.mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true)));
         e.trace = Some(Box::new(serde_json::json!({"preset": "p"})));
+        e.auto_layer_name = Some(6);
         e.series_index = Some(2);
         e.graph_design_art = true;
         e.type_outlines = true;
@@ -60,6 +61,7 @@ fn extras_are_written_flat_in_order() {
         "appearance",
         "mask",
         "trace",
+        "auto_layer_name",
         "series_index",
         "graph_design_art",
         "type_outlines",
@@ -557,6 +559,107 @@ fn unplaced_gradients_pin_only_when_a_refit_would_differ() {
     assert!((s.unwrap().length() - 102.0).abs() < 1e-9);
 }
 
+/// Area type or type on an open diagonal path, with gradient fill and stroke. With `placed`, both
+/// gradients are pinned to a box away from the type path.
+fn gradient_type_path_node(on_path: bool, placed: bool) -> Node {
+    use crate::TextKind;
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let mut t = TextObject::point(Point::new(20.0, 30.0), "Hi", Default::default());
+    t.kind = if on_path {
+        TextKind::OnPath {
+            path: PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 50.0)], false)),
+            start: 0.0,
+            end: None,
+        }
+    } else {
+        TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)) }
+    };
+    let grad = || Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut ap = Appearance::basic(grad(), grad(), 8.0);
+    if placed {
+        ap.pin_gradients(Rect::new(-80.0, -60.0, -10.0, -20.0));
+    }
+    t.type_path_paint = Some(Box::new(ap));
+    Node::new(NodeId(2), NodeKind::Text(Box::new(t)))
+}
+
+/// Rotation pins fitted type path gradients to the original frame and stroke bounds, then
+/// moves both gradients with the path. Gradients that were already placed keep their own vectors.
+#[test]
+fn type_path_gradients_follow_rotation() {
+    let a = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    for on_path in [false, true] {
+        for placed in [false, true] {
+            let mut n = gradient_type_path_node(on_path, placed);
+            let before = n.type_path_shape().unwrap();
+            let bounds = before.geometric_bounds().unwrap();
+            let stroke_bounds = before.appearance.stroke().unwrap().paint_bounds(bounds);
+            let geoms: Vec<_> = before.appearance.gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect();
+            n.transform(a, false);
+            let after = n.type_path_shape().unwrap();
+            for (g, old) in after.appearance.gradients().zip(&geoms) {
+                let moved = g.geom.expect("rotation pins the gradient");
+                assert!(moved.start.distance(a * old.start) < 1e-9, "{on_path} {placed}: {moved:?}");
+                assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path} {placed}: {moved:?}");
+            }
+            assert_eq!(after.appearance.gradients().count(), geoms.len());
+        }
+    }
+}
+
+/// Rotation with a uniform scale pins type path gradients to the original paint bounds before
+/// scaling stroke widths, then moves their vectors with the geometry.
+#[test]
+fn type_path_gradients_pin_before_scaling_strokes() {
+    let a = Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(2.0);
+    for on_path in [false, true] {
+        let mut n = gradient_type_path_node(on_path, false);
+        let before = n.type_path_shape().unwrap();
+        let bounds = before.geometric_bounds().unwrap();
+        let stroke_bounds = before.appearance.stroke().unwrap().paint_bounds(bounds);
+        let geoms: Vec<_> = before.appearance.gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect();
+        n.transform(a, Scaling { strokes: true, ..Default::default() });
+        let after = n.type_path_shape().unwrap();
+        assert!(after.appearance.stroke_width() > before.appearance.stroke_width());
+        for (g, old) in after.appearance.gradients().zip(&geoms) {
+            let moved = g.geom.expect("rotation pins the gradient before scaling strokes");
+            assert!(moved.start.distance(a * old.start) < 1e-9, "{on_path}: {moved:?}");
+            assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path}: {moved:?}");
+        }
+        assert_eq!(after.appearance.gradients().count(), geoms.len());
+    }
+}
+
+/// Flattening leaves fitted type path gradients unplaced only when requested. Already placed
+/// gradients still follow the transform, and disabling the exception pins fitted gradients.
+#[test]
+fn flattening_type_paths_can_keep_gradient_fit() {
+    let a = Affine::new([1.0, 0.0, 0.0, 0.0, 7.0, 9.0]);
+    for on_path in [false, true] {
+        for placed in [false, true] {
+            for keep_fit_when_flat in [false, true] {
+                let mut n = gradient_type_path_node(on_path, placed);
+                let before = n.type_path_shape().unwrap();
+                let bounds = before.geometric_bounds().unwrap();
+                let stroke_bounds = before.appearance.stroke().unwrap().paint_bounds(bounds);
+                let geoms: Vec<_> = before.appearance.gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect();
+                n.transform(a, Scaling { keep_fit_when_flat, ..Default::default() });
+                let after = n.type_path_shape().unwrap();
+                for (g, old) in after.appearance.gradients().zip(&geoms) {
+                    if keep_fit_when_flat && !placed {
+                        assert!(g.geom.is_none(), "a fitted gradient stays fitted on a flattened path");
+                    } else {
+                        let moved = g.geom.expect("a placed or pinned gradient stays placed");
+                        assert!(moved.start.distance(a * old.start) < 1e-9, "{on_path} {placed} {keep_fit_when_flat}: {moved:?}");
+                        assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path} {placed} {keep_fit_when_flat}: {moved:?}");
+                    }
+                }
+                assert_eq!(after.appearance.gradients().count(), geoms.len());
+            }
+        }
+    }
+}
+
 #[test]
 fn display_names() {
     let p = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
@@ -705,6 +808,84 @@ fn type_visual_bounds_grow_with_the_character_stroke() {
     assert_eq!(node(&t).visual_bounds(), Some(g), "no stroke, no growth");
 }
 
+#[test]
+fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both_axes() {
+    use crate::text::{CharStyle, TextObject};
+    let style = CharStyle { stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+    t.xf = Affine::scale_non_uniform(3.0, 0.5) * t.xf;
+    let margins = t.char_stroke_outsets();
+    assert!(margins.x > margins.y);
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    let flat = n.geometric_bounds().unwrap();
+    assert_eq!(n.visual_bounds(), Some(flat.inflate(margins.x, margins.y)));
+
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(perspective));
+    let projected = n.geometric_bounds().unwrap();
+    assert_ne!(projected, flat);
+    // The canvas outlines strokes under uneven scaling and projects them with the glyphs.
+    let h = n.projection().unwrap();
+    let reach = h.map_rect_bbox(flat.inflate(margins.x, margins.y)).unwrap();
+    let side = |near: f64, far: f64| near.max(far).max(margins.x);
+    let (mx, my) = (side(projected.x0 - reach.x0, reach.x1 - projected.x1), side(projected.y0 - reach.y0, reach.y1 - projected.y1));
+    assert!(mx > margins.x, "the projection widens the left side of the stroke");
+    assert_eq!(n.visual_bounds(), Some(projected.inflate(mx, my)));
+}
+
+/// Strokes outlined under uneven scaling grow with a projection that enlarges them, while their
+/// contour distance stays in document units.
+#[test]
+fn perspective_type_visual_bounds_take_in_strokes_the_projection_enlarges() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::text::{CharStyle, TextObject};
+    let contour = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    }));
+    let style = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+    t.xf = Affine::scale_non_uniform(2.0, 3.0) * t.xf;
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(perspective));
+    let projected = n.geometric_bounds().unwrap();
+    // Half of the 4 pt weight, stretched 2 × and 3 ×, enlarged 4 ×, plus the 20 pt contour.
+    let v = n.visual_bounds().unwrap();
+    let grown = [projected.x0 - v.x0, v.x1 - projected.x1, projected.y0 - v.y0, v.y1 - projected.y1];
+    for (got, want) in grown.into_iter().zip([36.0, 36.0, 44.0, 44.0]) {
+        assert!((got - want).abs() < 1e-9, "grew {grown:?}, want 36 across and 44 down");
+    }
+}
+
+/// Projected type keeps the full outward contour distance on fills and strokes at any scale.
+#[test]
+fn perspective_type_visual_bounds_keep_the_whole_contour_distance() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::text::{CharStyle, TextObject};
+    let contour = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    }));
+    let fill = CharStyle { fill: contour.clone(), ..Default::default() };
+    let stroke = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
+    for (style, scale, grow, flat_grow) in [(fill, 0.25, 20.0, 5.0), (stroke.clone(), 0.25, 20.5, 5.5), (stroke, 2.0, 24.0, 44.0)] {
+        let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+        t.xf = Affine::scale(scale) * t.xf;
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let flat = n.geometric_bounds().unwrap();
+        assert_eq!(n.visual_bounds(), Some(flat.inflate(flat_grow, flat_grow)), "unprojected type scales the contour");
+
+        let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+        perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(perspective));
+        let projected = n.geometric_bounds().unwrap();
+        assert_eq!(n.visual_bounds(), Some(projected.inflate(grow, grow)), "projected type keeps the contour distance");
+    }
+}
+
 /// A group holding a path, a compound, an image and a nested group, as a file writes it.
 fn nested_group() -> Node {
     let path = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
@@ -797,6 +978,39 @@ fn fields_before_the_type_are_buffered_within_the_value_budget() {
     let written = serde_json::to_string(&Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), vec![]))])).unwrap();
     assert!(with_buffered_value_budget(0, || read(&written)).is_ok(), "a saved object buffers nothing: {written}");
     assert!(read(reordered).is_ok(), "no budget outside a read");
+}
+
+#[test]
+fn repeat_kind_rejects_duplicate_type_tags() {
+    let read = serde_json::from_str::<crate::RepeatKind>;
+    assert!(matches!(read(r#"{"hSpacing":1,"vSpacing":2,"type":"grid","futureField":true}"#).unwrap(), crate::RepeatKind::Grid { .. }));
+    for json in [
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"type":"mirror"}"#,
+        r#"{"hSpacing":1,"type":"grid","type":"grid","vSpacing":2}"#,
+        r#"{"type":"repeater","type":"grid"}"#,
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"typ\u0065":"mirror"}"#,
+    ] {
+        let why = read(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
+}
+
+#[test]
+fn node_kind_rejects_duplicate_type_tags() {
+    let json = r#"{"id":1,"kind":{"type":"group","children":[],"type":"compound"}}"#;
+    let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+    assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+}
+
+#[test]
+fn reordered_node_rejects_duplicate_type_tags_in_buffered_maps() {
+    for json in [
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"group","children":[],"type":"compound"}}],"type":"group"}}"#,
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"repeat","kind":{"type":"mirror","hSpacing":1,"vSpacing":2,"type":"grid"},"source":[]}}],"type":"group"}}"#,
+    ] {
+        let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
 }
 
 /// A compound path's path is its members' paths one after another, open and closed, empty
@@ -1085,6 +1299,32 @@ fn changed_nodes_pairs_moved_nodes_by_id() {
     assert_eq!(changed_nodes(&[], &after).count(), 3);
 }
 
+/// Translation moves SVG filter origins on type paths, including fill and stroke effects,
+/// by the same transform used for an ordinary path's appearance.
+#[test]
+fn type_path_svg_filter_origins_follow_translation() {
+    let a = Affine::translate((17.0, -9.0));
+    for on_path in [false, true] {
+        let mut n = gradient_type_path_node(on_path, false);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not text") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        let effect = crate::Effect { id: Appearance::SVG_FILTER.into(), params: serde_json::json!({"origin": [3.0, 5.0]}), visible: true };
+        ap.effects.push(effect.clone());
+        for item in &mut ap.items {
+            item.effects_mut().push(effect.clone());
+        }
+        let mut path = Node::path(NodeId(3), t.type_path_outline().unwrap(), t.type_path_paint.as_deref().unwrap().clone());
+        n.transform(a, Scaling::default());
+        path.transform(a, Scaling::default());
+        let after = n.type_path_shape().unwrap();
+        let effects = after.appearance.effects.iter().chain(after.appearance.items.iter().flat_map(|i| i.effects().iter()));
+        for effect in effects {
+            assert_eq!(effect.params["origin"], serde_json::json!([20.0, -4.0]));
+        }
+        assert_eq!(after.appearance, path.appearance);
+    }
+}
+
 /// Clipping marks survive on their intended containers, with old files and wrong kinds staying plain.
 #[test]
 fn clipping_marks_read_only_for_their_container_kind() {
@@ -1105,6 +1345,56 @@ fn clipping_marks_read_only_for_their_container_kind() {
         value["clip_intersect"] = "invalid".into();
         assert!(serde_json::from_value::<Node>(value).is_err(), "malformed marks fail to read");
     }
+}
+
+/// A node whose kind changed in place keeps only the marks its new kind holds: the overlap mark
+/// on a plain group, the Release mark on a clip group, and the corners and embedded profile on an
+/// image. A native file reads back the same marks.
+#[test]
+fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
+    let image = ImageObject { key: "k".into(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut clip = Node::group(NodeId(1), vec![Arc::new(path.clone())]);
+    clip.set_clips(true);
+    let quad = Box::new([Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(2.0, 2.0), Point::new(0.0, 1.0)]);
+    // (kind, keeps the overlap mark, keeps the Release mark, keeps the image marks)
+    let cases = [
+        (path.kind.clone(), false, false, false),
+        (NodeKind::Group { children: vec![], clip: false }, true, false, false),
+        (clip.kind, false, true, false),
+        (NodeKind::Image(Box::new(image)), false, false, true),
+    ];
+    for (kind, overlap, wrapper, image_marks) in cases {
+        let mut n = Node::new(NodeId(5), kind);
+        {
+            let mut e = n.extras_mut();
+            (e.clip_intersect, e.clip_wrapper, e.embedded_profile, e.image_quad) = (true, true, true, Some(quad.clone()));
+        }
+        let saved = serde_json::to_value(&n).unwrap();
+        n.drop_marks_of_other_kinds();
+        let e = n.extras();
+        let what = format!("{:?}", n.kind);
+        assert_eq!((e.clip_intersect, e.clip_wrapper), (overlap, wrapper), "{what}");
+        assert_eq!(e.embedded_profile, image_marks, "{what}");
+        assert_eq!(e.image_quad, image_marks.then(|| quad.clone()), "{what}");
+        // A file reads back the same marks, except an image's corners, which it also checks
+        // against the image's pixels.
+        let read: Node = serde_json::from_value(saved).unwrap();
+        let r = read.extras();
+        assert_eq!((r.clip_intersect, r.clip_wrapper, r.embedded_profile), (overlap, wrapper, image_marks), "{what}: read");
+        if !image_marks {
+            assert!(r.image_quad.is_none(), "{what}: read");
+        }
+    }
+    // Corners alone on a path are cleared too.
+    let mut cornered = path.clone();
+    cornered.extras_mut().image_quad = Some(quad);
+    cornered.drop_marks_of_other_kinds();
+    assert_eq!(cornered, path, "a path holds no image corners");
+    // A node with no marks stays as it is.
+    let mut plain = path.clone();
+    plain.drop_marks_of_other_kinds();
+    assert_eq!(plain, path);
 }
 
 /// Changing clipping kind normalizes marks just as saving and reopening would.
@@ -1139,6 +1429,67 @@ fn clipping_kind_transitions_normalize_marks() {
     assert_eq!(path, before, "unsupported kinds remain untouched");
 }
 
+/// Frame-only clip paint is detected and each operation occurs in only its own branch.
+#[test]
+fn review6_clip_frame_paint_splits_once() {
+    let mut t = crate::TextObject::point(Point::ZERO, "", crate::CharStyle::default());
+    t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    t.runs.clear();
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(t)));
+    let paint = n.clip_paint();
+    let background = paint.background.unwrap();
+    assert!(background.appearance.fill().is_some());
+    assert!(background.appearance.stroke().is_some());
+    assert!(paint.fill.is_none() && paint.stroke.is_none());
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.runs = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default()).runs;
+    for run in &mut t.runs {
+        run.style.stroke = Paint::solid(Color::BLACK);
+        run.style.stroke_width = 1.0;
+    }
+    let painted = n.clip_paint();
+    for part in [painted.fill.as_ref().unwrap(), painted.stroke.as_ref().unwrap()] {
+        let NodeKind::Text(t) = &part.kind else { panic!("expected text") };
+        assert!(t.type_path_paint.is_none());
+    }
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    for run in &mut t.runs {
+        run.style.stroke = Paint::None;
+    }
+    assert_eq!(n.clip_paint().background.unwrap().appearance, background.appearance);
+    assert!(n.clip_paint().stroke.is_none());
+    n.visible = false;
+    assert!(n.clip_paint().background.is_none());
+    n.visible = true;
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    let ap = t.type_path_paint.as_mut().unwrap();
+    ap.fill_mut().unwrap().visible = false;
+    ap.stroke_mut().unwrap().visible = false;
+    assert!(n.clip_paint().background.is_none());
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.runs.clear();
+    t.type_path_paint = None;
+    assert!(n.clip_paint().background.is_none());
+    assert!(n.clip_paint().fill.is_none());
+    assert!(n.clip_paint().stroke.is_none());
+}
+
+/// A translucent frame stroke is detected while character paint is opaque and object rows are empty.
+#[test]
+fn type_path_frame_stroke_transparency_is_independent_of_characters() {
+    let mut t = crate::TextObject::point(Point::ZERO, "Text", crate::CharStyle::default());
+    t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)) };
+    let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    gradient.gradient.stops[0].opacity = 0.5;
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::Gradient(Box::new(gradient)), 3.0)));
+    let mut n = Node::new(NodeId(10), NodeKind::Text(Box::new(t)));
+    assert!(n.shows_transparency());
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.type_path_paint.as_mut().unwrap().stroke_mut().unwrap().visible = false;
+    assert!(!n.shows_transparency());
+}
+
 #[test]
 fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     let rect = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 2.0)), Appearance::default_art()));
@@ -1170,4 +1521,18 @@ fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
     q.set_clipping_path(false);
     assert!(!q.is_clipping_path() && q.extras_box().is_none());
+}
+
+#[test]
+fn automatic_layer_names_read_the_previous_wire_key() {
+    let mut layer = Node::layer(NodeId(1), "Layer 1", crate::LayerColor::Preset(0));
+    layer.extras_mut().auto_layer_name = Some(1);
+    let mut wire = serde_json::to_value(layer).unwrap();
+    let previous = wire.as_object_mut().unwrap().remove("auto_layer_name").unwrap();
+    wire.as_object_mut().unwrap().insert("eps_page_layer".into(), previous);
+    let read: Node = serde_json::from_value(wire).unwrap();
+    assert_eq!(read.extras().auto_layer_name, Some(1));
+    let saved = serde_json::to_value(read).unwrap();
+    assert_eq!(saved["auto_layer_name"], 1);
+    assert!(saved.get("eps_page_layer").is_none());
 }
