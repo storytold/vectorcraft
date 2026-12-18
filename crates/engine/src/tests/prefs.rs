@@ -2520,6 +2520,27 @@ fn deferred_preview_overlays_are_cached_across_redraws() {
     assert_eq!(s.doc().unwrap().revision, rev, "the preview command is not run again");
 }
 
+/// Deferred Selection-tool feedback measures the key box from a key-object resize preview.
+#[test]
+fn deferred_key_object_resize_shows_the_same_key_box_as_the_handle() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let key = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let other = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [key.0, other.0]})).unwrap();
+    s.execute("select.key", &json!({"id": key.0})).unwrap();
+    set_pref(&mut s, "transformKeyObjectEach", json!(true));
+    set_pref(&mut s, "realTimeDrawing", json!(false));
+    let view = ViewInfo::default();
+    s.select_tool("selection", view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 20.0, 20.0), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 40.0, 40.0), view).unwrap();
+
+    let (box_, _) = s.deferred_transform_box().expect("deferred key-object box");
+    assert!((box_.rect.width() - 40.0).abs() < 1e-9);
+    assert!((box_.rect.height() - 40.0).abs() < 1e-9);
+}
+
 /// With Real-time Drawing off, a moved selection whose outlines have more points than the canvas
 /// outlines (100,000) shows its moved bounds instead (#525, #2460).
 #[test]

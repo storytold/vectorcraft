@@ -2518,7 +2518,18 @@ impl Session {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
                 .active()
-                .map(|st| (st.selection.objects.clone(), st.selection.objects.first().map(|id| st.doc.layer_color(*id))))
+                .map(|st| {
+                    let selection = &st.selection;
+                    let key = (p["keyObjectEach"].as_bool() == Some(true)
+                        && selection.anchors.is_empty()
+                        && selection.guides.is_empty()
+                        && selection.objects.len() > 1)
+                        .then(|| selection.key.filter(|key| selection.objects.contains(key)))
+                        .flatten();
+                    let objects = key.map_or_else(|| selection.objects.clone(), |key| vec![key]);
+                    let color = objects.first().map(|id| st.doc.layer_color(*id));
+                    (objects, color)
+                })
                 .unwrap_or_default();
             let transform_box = if self.measures_deferred_box() { self.transform_box(&objects).zip(color) } else { None };
             (overlays, transform_box)
