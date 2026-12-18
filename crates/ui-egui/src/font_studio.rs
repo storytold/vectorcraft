@@ -1455,14 +1455,14 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             body(ui);
         });
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-            let viewport_width = scroll.inner_rect.width();
+            let scrollbar = if scroll.content_size.y > scroll.inner_rect.height() { ui.spacing().scroll.allocated_width() } else { 0. };
+            let viewport_width = body_width - scrollbar;
             let content_width = scroll.content_size.x;
-            // Wrapped labels can fill the viewport. Keep the last measurement when the widths match within rounding.
-            if (content_width - viewport_width).abs() > 1. / ui.pixels_per_point()
+            // Keep the previous floor unless the content exceeds the offered width by more than a pixel.
+            if content_width - viewport_width > 1. / ui.pixels_per_point()
                 && let Some(layer) = ui.ctx().memory(|memory| memory.area_rect(ui.layer_id().id))
             {
                 let chrome = (layer.width() - body_width).max(0.);
-                let scrollbar = (body_width - viewport_width).max(0.);
                 measured_width = content_width + chrome + scrollbar;
             }
         }
@@ -2945,6 +2945,16 @@ mod tests {
             assert!((dialog(&panel).width() - narrow.width()).abs() < 0.5, "the dialog width stays stable");
             assert!((current_floor - floor).abs() < 0.5, "the body width floor stays stable");
         }
+
+        panel.focus("Reset metrics A");
+        assert!(panel.focused("Reset metrics A"), "Reset metrics A receives focus");
+        let ctx = panel.ctx();
+        let reset = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id)).expect("Reset metrics A has a focused response");
+        assert!(dialog(&panel).contains_rect(reset.rect), "the unclipped Reset metrics button fits inside the dialog");
+        assert!(
+            reset.interact_rect.expand(0.5).contains_rect(reset.rect) && reset.rect.expand(0.5).contains_rect(reset.interact_rect),
+            "the Reset metrics interaction rect matches the unclipped rect within 0.5 points"
+        );
     }
 
     /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
