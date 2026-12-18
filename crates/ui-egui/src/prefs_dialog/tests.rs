@@ -1307,6 +1307,7 @@ fn dimmed_rows_follow_the_settings_they_depend_on() {
         ("holdShortcuts", "keyHoldDelay", json!(true), json!(false)),
         ("fontPreview", "fontSamplesOnWhite", json!(true), json!(false)),
         ("showToolTips", "showToolCards", json!(true), json!(false)),
+        ("saveToFileAutomatically", "saveToFileInterval", json!(true), json!(false)),
     ];
     for (master, dependent, on, off) in switches {
         for (value, enabled) in [(on, true), (off, false)] {
