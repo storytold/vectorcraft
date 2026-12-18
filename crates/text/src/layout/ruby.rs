@@ -68,8 +68,20 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
     let mut by_byte: Vec<usize> = (0..cx.out.glyphs.len()).collect();
     by_byte.sort_by_key(|&i| byte_of(i));
     let longest = cx.out.glyphs.iter().map(|g| g.len.max(1)).max().unwrap_or(1);
-    let style_name_bytes = |i: usize| cx.out.glyphs.get(i).map_or(0, |glyph| cx.set_style_at(glyph.byte).style_name.as_deref().map_or(0, str::len));
-    if !ruby_layout_within_budget(&t.ruby, text_len, &by_byte, byte_of, style_name_bytes, longest, MAX_RUBY_LAYOUT_WORK) {
+    let owned_style_bytes = |i: usize| {
+        cx.out.glyphs.get(i).map_or(0, |glyph| {
+            let style = cx.set_style_at(glyph.byte);
+            style.font_family.len()
+                + style.font_style.len()
+                + style.font_version.as_deref().map_or(0, str::len)
+                + style.font_axes.keys().map(String::len).sum::<usize>()
+                + style.features.iter().map(String::len).sum::<usize>()
+                + style.style_name.as_deref().map_or(0, str::len)
+                + style.language.as_deref().map_or(0, str::len)
+                + style.glyph_alternate.as_ref().map_or(0, |glyph| glyph.font.len() + glyph.version.len())
+        })
+    };
+    if !ruby_layout_within_budget(&t.ruby, text_len, &by_byte, byte_of, owned_style_bytes, longest, MAX_RUBY_LAYOUT_WORK) {
         // Keep all persisted annotations unchanged and leave the ordinary base layout visible.
         // Returning no pieces also avoids exposing a partially laid-out subset of the readings.
         return Vec::new();
@@ -141,9 +153,10 @@ fn ruby_layout_within_budget(
         if work > limit {
             return false;
         }
-        // `ruby_piece_for_line` clones the base CharStyle into every reading piece. Charge the
-        // owned style-name bytes before those clones are made. Charging each candidate glyph is
-        // conservative because a line produces at most one piece.
+        // `ruby_piece_for_line` clones the base CharStyle into every reading piece. Charge its
+        // document-owned strings and collection keys before those clones are made. Paint source
+        // vectors are Arc-backed, so their clone is a refcount increment rather than a deep copy.
+        // Charging each candidate glyph is conservative because a line produces at most one piece.
         for &glyph in by_byte.get(lo..hi).unwrap_or_default() {
             work = work.saturating_add(style_name_bytes(glyph));
             if work > limit {
@@ -472,7 +485,7 @@ mod resource_budget_tests {
     }
 
     #[test]
-    fn ruby_work_budget_charges_owned_style_names_before_piece_cloning() {
+    fn ruby_work_budget_charges_owned_style_data_before_piece_cloning() {
         let glyph_bytes = [0, 1, 2];
         let by_byte = [0, 1, 2];
         let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
