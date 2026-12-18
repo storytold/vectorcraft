@@ -233,7 +233,22 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "window": [r.width(), r.height()],
         "documents": app.session.documents().iter().map(|d| json!({"title": d.title(), "dirty": d.is_dirty()})).collect::<Vec<_>>(),
         "activeDocument": app.session.active_index(),
-        "perf": {"frameMs": app.perf.frame_ms, "renderMs": app.perf.render_ms, "fps": app.perf.fps},
+        // `frameMs` is the presented UI pass. The other spans describe the main window's last
+        // finished frame (`FrameSpans`): `inputMs` is the work before it, which `frameMs` leaves
+        // out, and `passesMs` adds the passes egui discarded.
+        "perf": {
+            "frameMs": app.perf.frame_ms,
+            "renderMs": app.perf.render_ms,
+            "fps": app.perf.fps,
+            "inputMs": app.spans.input_ms,
+            "inputRuns": app.spans.input_runs,
+            "dockMs": app.spans.dock_ms,
+            "canvasMs": app.spans.canvas_ms,
+            "passes": app.spans.passes,
+            "passesMs": app.spans.passes_ms,
+            "discardReasons": app.spans.discard_reasons,
+            "accesskit": app.spans.accesskit,
+        },
         "graphicsAdapter": app.graphics_adapter,
         // The menus are in the macOS menu bar rather than the window.
         "nativeMenuBar": app.services.native_menu.is_some(),

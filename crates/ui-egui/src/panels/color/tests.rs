@@ -592,7 +592,7 @@ fn color_panel_events_run_their_commands() {
     assert_eq!(crate::panels::color_guide::base_color(&app).to_hex(), "#ff0000");
     // A recolour click: Invert on the selected stop.
     let tgt = target_now(&app);
-    recolor(&mut app, &tgt, true, false);
+    recolor(&mut app, &tgt, true, false).unwrap();
     assert_eq!(stop_hexes(&app), ["#ffffff", "#00ffff"]);
     // A mode change converts the colour.
     app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
@@ -615,7 +615,7 @@ fn a_global_colour_shows_the_tint_row_and_the_t_row_sets_its_tint() {
     let tgt = target_now(&app);
     assert!(matches!(shown(&app, &tgt), ColorPanelShown::Tint(_)), "a swatch-linked colour shows Tint");
     let tint = tgt.tint().expect("the tint");
-    apply_tint(&mut app, &tgt, tint, 0.4, Live::Released);
+    apply_tint(&mut app, &tgt, tint, 0.4, Live::Released).unwrap();
     let Paint::Solid { swatch, tint, .. } = crate::panels::current_paints(&app).0 else { panic!("still solid") };
     assert_eq!(swatch.as_deref(), Some("Ink"), "the link stays");
     assert!((tint - 0.4).abs() < 1e-3, "{tint}");
@@ -1119,6 +1119,91 @@ fn a_cmyk_percent_typed_with_decimals_keeps_two() {
         let number: String = shown.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
         assert_eq!(number, text, "{typed} shows as {text}: {shown}");
     }
+}
+
+/// With no document open the panel has nothing to paint, so its Fill well and its menu's Invert and Complement are
+/// dimmed; a new document turns them on.
+#[test]
+fn with_no_document_the_color_panel_is_dimmed() {
+    use crate::tests::panel_harness::Panel;
+    let recolors = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        menu_states(app, &mut states);
+        [ColorPanelCommand::Invert, ColorPanelCommand::Complement]
+            .map(|command| states.get(&CommandRef::from(command)).is_some_and(|state| state.is_enabled()))
+    };
+    let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
+    panel.frame();
+    assert!(!panel.enabled("Fill"), "no document: the Fill well is dimmed");
+    assert_eq!(recolors(&panel.app()), [false, false], "no document: Invert and Complement are off");
+    let invert = CommandRef::from(ColorPanelCommand::Invert).id;
+    let refused = panel.app().run(&invert, json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.ends_with("no document open")), "no document: Invert gives an error, {refused:?}");
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Fill"), "a document: the Fill well takes input");
+    assert_eq!(recolors(&panel.app()), [true, true], "a document: Invert and Complement are on");
+    // A None fill left behind by the last document closed gives the same error.
+    panel.app().run("paint.setFill", json!({"none": true})).unwrap();
+    panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+    let refused = panel.app().run(&invert, json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.ends_with("no document open")), "a None fill: Invert gives an error, {refused:?}");
+}
+
+/// A color the panel can't apply, as with no document open, does not become the Color Guide's base, and its error
+/// shows in the status line; with a document the same pick becomes the base.
+#[test]
+fn a_pick_that_fails_leaves_the_color_guide_base() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let red = Color::rgb8(255, 0, 0);
+    choose(&mut app, &Target::Paint(Some(Color::BLACK), None), red, Live::Released, false);
+    assert_eq!(app.ui.color_guide_base, None, "the failed pick is not the base");
+    assert!(app.ui.status.ends_with("no document open"), "{}", app.ui.status);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    choose(&mut app, &Target::Paint(Some(Color::BLACK), None), red, Live::Released, false);
+    assert_eq!(app.ui.color_guide_base, Some(red), "the applied pick is the base");
+}
+
+/// A tint the panel can't apply, once its document has closed, does not become the Color Guide's base; in a
+/// document the same tint does.
+#[test]
+fn a_tint_that_fails_leaves_the_color_guide_base() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    let tgt = target_now(&app);
+    let tint = tgt.tint().expect("the tint");
+    app.ui.color_guide_base = None;
+    choose_tint(&mut app, &tgt, tint, 0.4, Live::Released);
+    assert!(app.ui.color_guide_base.is_some(), "the applied tint is the base");
+    app.ui.color_guide_base = None;
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    choose_tint(&mut app, &tgt, tint, 0.3, Live::Released);
+    assert_eq!(app.ui.color_guide_base, None, "the failed tint is not the base");
+}
+
+/// While a plug-in run holds the documents, a color or tint picked in the panel is refused: the refusal shows in the
+/// status line, the fill keeps its paint and the pick does not become the Color Guide's base.
+#[test]
+fn a_pick_refused_while_a_run_holds_the_documents_shows_its_error() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+        app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    });
+    let tgt = target_now(&app);
+    let fill = app.session.paint.fill.clone();
+    app.ui.color_guide_base = None;
+    for phase in [Live::Dragging, Live::Released] {
+        app.status("");
+        choose(&mut app, &tgt, Color::rgb8(255, 0, 0), phase, false);
+        assert_eq!(app.ui.status, busy, "{phase:?}: the refused pick shows why");
+        app.status("");
+        choose_tint(&mut app, &tgt, tgt.tint().expect("the tint"), 0.3, phase);
+        assert_eq!(app.ui.status, busy, "{phase:?}: the refused tint shows why");
+    }
+    assert_eq!(app.session.paint.fill, fill, "the fill keeps its paint");
+    assert_eq!(app.ui.color_guide_base, None, "a refused pick is not the base");
 }
 
 /// The number the Cyan field of `panel` shows, without its unit.
