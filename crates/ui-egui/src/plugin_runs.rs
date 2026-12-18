@@ -482,6 +482,10 @@ pub fn poll(app: &mut VectorcraftApp) {
             Ended::Thread(done) => finish(app, r, done.map(|d| *d)),
             Ended::Worker(out) => finish_worker(app, r, out),
         }
+        // A refusal shown while a run held the documents, as a paint control reports it, no longer applies.
+        if !holds_documents(app) && app.ui.status == EngineError::PluginBusy.to_string() {
+            app.ui.status.clear();
+        }
     }
 }
 
