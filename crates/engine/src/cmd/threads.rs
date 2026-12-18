@@ -132,6 +132,16 @@ fn continued_marks(frames: &[&TextObject]) -> Vec<bool> {
     vectorcraft_text::thread::continued(frames)
 }
 
+/// Is a node of `thread` in `doc` not the same node as in `before` (changed, added or removed)?
+/// [`reflow`] flows such a thread again.
+pub(crate) fn frames_changed(before: &Document, doc: &Document, thread: &[NodeId]) -> bool {
+    thread.iter().any(|id| match (before.node(*id), doc.node(*id)) {
+        (Some(a), Some(b)) => !std::ptr::eq(a, b),
+        (None, None) => false,
+        _ => true,
+    })
+}
+
 /// Re-flow every thread with a frame that changed between `before` and `doc` (structural sharing
 /// makes "changed" a pointer comparison). Deleted frames' text flows into the remaining ones; a
 /// frame that is now point type leaves its thread with the text it holds.
@@ -153,12 +163,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         .collect();
     let mut kept = vec![];
     for (thread, lost) in threads {
-        let changed = lost
-            || thread.iter().any(|id| match (before.node(*id), doc.node(*id)) {
-                (Some(a), Some(b)) => !std::ptr::eq(a, b),
-                (None, None) => false,
-                _ => true,
-            });
+        let changed = lost || frames_changed(before, doc, &thread);
         // When no frame changed, the thread keeps its area-type frames and their text is not copied.
         if !changed {
             let live: Vec<NodeId> = thread.into_iter().filter(|id| text_of(doc, *id).is_some()).collect();

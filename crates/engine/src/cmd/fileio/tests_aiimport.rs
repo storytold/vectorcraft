@@ -2035,6 +2035,43 @@ fn an_unused_embedded_font_resource_leaves_the_first_editing_read_as_it_is() {
     assert!(refitted.is_none());
 }
 
+fn built_carried_font_ai(content: &str, art: Option<[f64; 4]>, private: &str, chars: &[char]) -> Vec<u8> {
+    let info = vectorcraft_text::FileFontInfo {
+        family: "Zyxwvu Serif".into(),
+        style: "Regular".into(),
+        postscript: "Zyxwvu-Serif".into(),
+        ascent: 280.0,
+        descent: -100.0,
+        fs_type: None,
+    };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 0.0, 300.0, 250.0), 0.1);
+    let glyphs: Vec<_> = chars.iter().map(|&ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 400.0 }).collect();
+    let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
+    carried_font_pdf(content, art, private, &bytes, &"400 ".repeat(95))
+}
+
+#[test]
+fn a_kept_subset_missing_a_glyph_leaves_the_first_editing_read_as_it_is() {
+    let file = built_carried_font_ai("BT /F1 14 Tf 50 50 Td (H) Tj ET", Some([0.0, 0.0, 100.0, 100.0]), &typed_document("Zyxwvu-Serif"), &['H']);
+    let opts = LoadOptions::default();
+    let first = load_with("partial.ai", &file, &LoadOptions { embedded_fonts: false, ..opts.clone() }).unwrap();
+    assert!(first.editing_data);
+    let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
+    assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
+    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+    let mut kept = false;
+    page.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            kept |= t.plain_text() == "H" && !t.file_fonts_in_use().is_empty();
+        }
+    });
+    assert!(kept, "the PDF import must keep the subset for H");
+
+    let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("a subset missing i must not trigger a second read"));
+
+    assert!(refitted.is_none());
+}
+
 /// An editing-data area frame keeps its original height when the PDF font fits its text.
 #[test]
 fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
@@ -2050,19 +2087,7 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
         .join(" ");
     let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {segments} ] >> /2 << /0 1 >> >> >>");
     let private = typed_document_in_frame("Zyxwvu-Serif", &frame);
-    let info = vectorcraft_text::FileFontInfo {
-        family: "Zyxwvu Serif".into(),
-        style: "Regular".into(),
-        postscript: "Zyxwvu-Serif".into(),
-        ascent: 280.0,
-        descent: -100.0,
-        fs_type: None,
-    };
-    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 0.0, 300.0, 250.0), 0.1);
-    let glyphs = ['H', 'i'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 400.0 });
-    let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
-    let widths = "400 ".repeat(95);
-    let file = carried_font_pdf(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &private, &bytes, &widths);
+    let file = built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &private, &['H', 'i']);
     let height = |options: LoadOptions| {
         let opened = load_with("short.ai", &file, &options).unwrap();
         assert!(opened.editing_data);
@@ -2975,6 +3000,65 @@ fn an_imported_thread_reopens_in_its_carried_font_after_a_native_save() {
     }
 }
 
+/// Text Wrap shapes rebuilt after the type is measured reflow an imported thread in its carried font.
+#[test]
+fn an_imported_thread_keeps_its_carried_font_when_wrap_shapes_change_after_measuring() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (doc, a, b) = thread_with_carried_font(&story);
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 70, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    // The wrap edit reflowed the story: bind the carried font to the first frame's new text, as
+    // an import does.
+    let images = doc.images.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    let font = vectorcraft_doc::FileFont { family: "Zyxwvu Carried".into(), style: "Regular".into(), key: "carried".into() };
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |k| images.get(k)));
+    // The story flows first as if the file saved no wrap shapes for the first frame.
+    assert!(!t.wrap.is_empty(), "the rectangle wraps the first frame");
+    t.wrap.clear();
+    load::initialize_file_threads(&mut doc, false, true);
+    let unwrapped = imported_frame(&doc, a).plain_text();
+    assert!(!imported_frame(&doc, a).file_fonts_in_use().is_empty());
+
+    assert!(crate::cmd::textwrap::refresh_after_measurement(&mut doc).is_none());
+
+    assert!(!imported_frame(&doc, a).wrap.is_empty(), "the wrap shapes were rebuilt");
+    let wrapped = imported_frame(&doc, a).plain_text();
+    assert!(wrapped.len() < unwrapped.len(), "the wrap takes room from the first frame: {wrapped:?} {unwrapped:?}");
+    let db = vectorcraft_text::FontDb::global();
+    for id in [a, b] {
+        let t = imported_frame(&doc, id);
+        if t.plain_text().is_empty() {
+            continue;
+        }
+        assert!(!t.file_fonts_in_use().is_empty(), "{:?}", t.plain_text());
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{:?}", t.plain_text());
+    }
+    assert_eq!(format!("{}{}", imported_frame(&doc, a).plain_text(), imported_frame(&doc, b).plain_text()), story);
+}
+
+/// A thread in a carried font whose frames did not change is left as it is by a reflow.
+#[test]
+fn an_unchanged_thread_in_a_carried_font_is_left_alone_by_reflow() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    load::initialize_file_threads(&mut doc, false, true);
+    let before = doc.clone();
+
+    crate::cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut doc);
+
+    for id in [a, b] {
+        assert!(std::ptr::eq(before.node(id).unwrap(), doc.node(id).unwrap()), "frame {id:?} was rebuilt");
+    }
+    assert_eq!(doc.text_threads, before.text_threads);
+}
+
 /// A frame keeps only the thread's fonts that its final runs use.
 #[test]
 fn threaded_frames_keep_only_the_carried_fonts_they_use() {
@@ -3089,6 +3173,38 @@ fn assert_native_thread_keeps_saved_subsets(first_part: &str, second_part: &str,
             assert_eq!(db.face_by_id(g.font_id).unwrap().file_data(), bytes.as_slice(), "{part:?}");
         }
     }
+}
+
+#[test]
+fn a_native_thread_keeps_a_partial_subset_when_reflow_leaves_a_frames_text_unchanged() {
+    let (mut doc, a, b) = thread_with_two_subsets("HiX", "", 400.0);
+    let complete = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let partial = vectorcraft_doc::FileFont { family: "Zyxwvu Partial Carried".into(), style: "Italic".into(), key: "second-subset".into() };
+    let NodeKind::Text(last) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    last.file_fonts = None;
+
+    let images = doc.images.clone();
+    let NodeKind::Text(first) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    let base = first.runs[0].style.clone();
+    let mut alternate = base.clone();
+    alternate.font_family = partial.family.clone();
+    alternate.font_style = partial.style.clone();
+    // The partial subset has i but lacks X.
+    first.runs = vec![vectorcraft_doc::TextRun::new("H", base), vectorcraft_doc::TextRun::new("iX", alternate)];
+    first.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![complete.clone(), partial.clone()], &first.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(first, |key| images.get(key)));
+    assert!(first.file_fonts_in_use().contains(&partial));
+
+    let before = doc.clone();
+    // The second frame changes, so the story flows again; all of it still fits the first frame.
+    let _ = doc.node_mut(b);
+    assert!(crate::cmd::threads::frames_changed(&before, &doc, &[b]));
+    crate::cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut doc);
+
+    let first = imported_frame(&doc, a);
+    assert_eq!(first.plain_text(), "HiX");
+    assert!(first.file_fonts_in_use().contains(&complete));
+    assert!(first.file_fonts_in_use().contains(&partial));
 }
 
 #[test]

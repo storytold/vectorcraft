@@ -140,8 +140,8 @@ fn layer_tree(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// its editing copy (`private`, the joined `AIPrivateData` or `AIPDFPrivateData` streams) instead,
 /// as [`layered`] reads an EPS: with the layers and objects of the file, its artboards (with the
 /// PDF part's bleed), and the art that lies outside them, which its PDF part doesn't have. Type
-/// set in fonts that aren't available and that the PDF part carries is drawn in the PDF part's
-/// copies of them ([`crate::PageFonts`]), as the PDF part's type is. `warnings` are the notes of
+/// set in an unavailable font uses the PDF part's subset ([`crate::PageFonts`]) when PDF import
+/// kept it for editable text and it covers the needed characters. `warnings` are the notes of
 /// reading the PDF part; the notes returned are those, then the layers'
 /// notes, or a note saying why the layers weren't read when the editing data can't be decompressed
 /// or its layers can't be read. The flag returned is `true` when the document is the one read from
