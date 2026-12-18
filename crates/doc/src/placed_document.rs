@@ -738,6 +738,7 @@ impl Cache {
         self.insert_with_cost_limits(e, retained_cost, CACHE_SIZE, CACHE_BYTES, CACHE_RETAINED_COST);
     }
 
+    #[cfg(test)]
     fn insert_with_limits(&mut self, e: Arc<ReadDocument>, max_entries: usize, max_bytes: usize, max_retained_cost: usize) {
         let retained_cost = retained_cost(&e);
         self.insert_with_cost_limits(e, retained_cost, max_entries, max_bytes, max_retained_cost);
