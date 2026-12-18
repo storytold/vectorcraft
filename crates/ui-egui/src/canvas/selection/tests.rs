@@ -277,6 +277,15 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     assert!(outlines(&app, st)[0].paths[0].elements().len() < 10, "a rectangle, not the outline");
     assert!(shown_paths(&marks(&app)).is_empty(), "no anchors either");
     assert!(dots(&app, st).origins.is_empty());
+    app.run("attributes.set", json!({"showCenter": true})).unwrap();
+    app.ui.view.object_centers = true;
+    assert_eq!(
+        dots(&app, app.session.active().unwrap()).centers.len(),
+        1,
+        "the center has its own one-per-visible-object budget, independent of the outline and anchor budget"
+    );
+    app.ui.view.object_centers = false;
+    app.run("edit.undo", json!({})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(200))})).unwrap();
     let st = app.session.active().unwrap();
@@ -1408,6 +1417,26 @@ fn the_view_toggle_keeps_deselected_shape_centers_at_anchor_size() {
     assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(30.0, 30.0)));
     assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(220.0, 30.0)), "a path with Show Center enabled is included");
     assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(350.0, 55.0)), "a visible shape inside a clipping group is included");
+
+    // The canvas paints the global centers even after `select.none`; a direct `dots` query alone
+    // would miss `show`'s empty-selection early return.
+    let ctx = egui::Context::default();
+    app.run("select.none", json!({})).unwrap();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let out = canvas_frame(&mut app, &ctx, vec![]);
+    let center = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(30.0, 30.0));
+    let painted_center = crate::tests::labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(center) < 1.0));
+    assert!(painted_center, "Show Object Centers paints the deselected object's center on the canvas");
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(false));
+    canvas_frame(&mut app, &ctx, vec![]);
+    let out = canvas_frame(&mut app, &ctx, vec![]);
+    let hidden_center = crate::tests::labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(center) < 1.0));
+    assert!(!hidden_center, "turning Show Object Centers off hides the deselected object's center");
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(true));
 
     app.session.prefs.anchor_size = 7;
     assert_eq!(dots(&app, app.session.active().unwrap()).grow, 4.0, "center marks follow Selection & Anchor Display › Size");

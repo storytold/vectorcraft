@@ -614,7 +614,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
 /// The dots of the selection: point type's origin, the centre of each object that shows it, and the key anchor.
 pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     let mut out = Dots { grow: grow(&app.session.prefs), ..Dots::default() };
-    if hidden(app) || too_big(app, st) {
+    if hidden(app) || (!app.ui.view.object_centers && too_big(app, st)) {
         return out;
     }
     let symbols = st.doc.symbol_boxes();
@@ -1408,7 +1408,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         app.canvas.hover_outline.clear();
     }
     let view = view_key(app, st, tool, tool_points);
-    if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {
+    if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() && !app.ui.view.object_centers {
         // A temporary deselection paints no marks. Keep the last selection's marks only
         // while the same drawing and display settings still hold them.
         if app.canvas.selection_marks.as_ref().is_some_and(|kept| kept.view != view || kept.doc.as_ptr() != Arc::as_ptr(&st.doc)) {
