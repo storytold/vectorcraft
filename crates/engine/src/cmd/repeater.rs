@@ -17,8 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::repeater::{
-    BACKDROP_SIDE, BackdropMode, BackdropSample, MIN_FIXED_SEGMENT_GAP, RepeaterGeometry, RepeaterGrid, RepeaterPath, RepeaterRadial,
-    RepeaterScatter,
+    BACKDROP_SIDE, BackdropMode, BackdropSample, MIN_FIXED_SEGMENT_GAP, RepeaterGeometry, RepeaterGrid, RepeaterPath, RepeaterRadial, RepeaterScatter,
 };
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;

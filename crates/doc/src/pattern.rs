@@ -964,8 +964,6 @@ struct RepeatLayout {
     /// Bounds in this Repeat's measurement frame, retained for an enclosing Repeater.
     frame_bounds: Option<Rect>,
     frame_to_doc: Affine,
-    /// The fitted boxes of an unclipped Template, with their transforms to document space.
-    template_footprints: Vec<(Affine, Rect)>,
 }
 
 struct TemplateSources<'a> {
@@ -1030,9 +1028,6 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             }
             if m == Affine::IDENTITY {
                 layout.bounds
-            } else if !layout.template_footprints.is_empty() {
-                // A Template's copies are fitted boxes: transform each one, not their union.
-                layout.template_footprints.iter().map(|&(transform, bounds)| (m * transform).transform_rect_bbox(bounds)).reduce(|a, b| a.union(b))
             } else {
                 // Reuse the measured box instead of laying out a transformed clone.
                 layout.frame_bounds.filter(|_| !layout.interrupted).map(|b| (m * layout.frame_to_doc).transform_rect_bbox(b))
@@ -1683,19 +1678,26 @@ impl RepeatSpec {
         let RepeatPlacements { kept: instances, generated: placement_count, grid_source } = placements.unwrap_or_default();
         let transforms: Vec<Affine> = instances.iter().map(|instance| instance.transform).collect();
         let clipped = matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped);
-        let mut template_footprints = Vec::new();
+        // Each unclipped Template copy is a fitted box: measure the boxes in a frame one at a time.
+        let footprints = |frame: Affine| {
+            let sources = template.as_ref()?;
+            instances.iter().filter_map(|instance| sources.footprint(instance)).map(|(m, b)| (frame * m).transform_rect_bbox(b)).reduce(|a, b| a.union(b))
+        };
         let bounds = if refused {
             self.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0)
-        } else if let Some(sources) = template.as_ref().filter(|_| !clipped) {
-            template_footprints.extend(instances.iter().filter_map(|instance| sources.footprint(instance)));
-            template_footprints.iter().map(|&(m, bounds)| m.transform_rect_bbox(bounds)).reduce(|a, b| a.union(b))
+        } else if template.is_some() && !clipped {
+            footprints(Affine::IDENTITY)
         } else if template.is_some() {
             self.placed_boxes(Rect::ZERO, &transforms)
         } else {
             source.and_then(|source| self.placed_boxes(source, &transforms))
         };
         let (frame_bounds, frame_to_doc) = match &self.kind {
-            RepeatKind::Repeater(grid) if !grid.clipped && grid.geometry != RepeaterGeometry::Template && !transforms.is_empty() => {
+            RepeatKind::Repeater(grid) if !grid.clipped && template.is_some() && !refused => {
+                let frame = grid.source_frame();
+                (footprints(frame), frame.inverse())
+            }
+            RepeatKind::Repeater(grid) if !grid.clipped && !transforms.is_empty() => {
                 let frame = grid.source_frame();
                 let bounds = grid_source.and_then(|source| {
                     transforms
@@ -1706,7 +1708,7 @@ impl RepeatSpec {
             }
             _ => (bounds, Affine::IDENTITY),
         };
-        let layout = Arc::new(RepeatLayout { placement_count, bounds, interrupted, frame_bounds, frame_to_doc, template_footprints });
+        let layout = Arc::new(RepeatLayout { placement_count, bounds, interrupted, frame_bounds, frame_to_doc });
         count.layouts.borrow_mut().insert(key, layout.clone());
         layout
     }
@@ -2684,9 +2686,8 @@ mod tests {
         grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) }]).map(Box::new);
         assert!(repeat.repeater_fit_valid(), "tiny positive sources must fit");
         assert!(repeat.instances(None) > 0);
-        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
-        grid.geometry = RepeaterGeometry::Grid;
-        assert!(!repeat.repeater_fit_valid(), "ordinary size guard remains active");
+        let empty = RepeatSpec::repeater(vec![sq(0.0, 0.0, 0.0)], sq(0.0, 0.0, 30.0));
+        assert!(!empty.repeater_fit_valid(), "a Grid still refuses a source with no size");
     }
 
     #[test]
