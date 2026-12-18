@@ -1080,7 +1080,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
             last_solid: app.session.last_solid,
             last_gradient: app.session.last_gradient.clone(),
             color: crate::panels::color_key(),
-            enabled: CHIP_COMMANDS.map(|cmd| crate::menus::enabled(app, cmd)),
+            enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
             lang,
             picked: Outbox::new(&mut clicked),
         };

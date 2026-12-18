@@ -836,7 +836,7 @@ pub(crate) fn run_or_report(app: &mut VectorcraftApp, id: &str, params: Value) {
 /// Whether the Fill/Stroke proxy's wells and buttons and the Color panel's controls can paint: dimmed while
 /// `paint.setFill` can't run, as with no document open.
 pub(crate) fn paint_controls_enabled(app: &VectorcraftApp) -> bool {
-    crate::menus::enabled(app, "paint.setFill")
+    crate::menus::control_enabled(app, "paint.setFill")
 }
 
 /// Fill and stroke as the proxies show them ([`vectorcraft_engine::Session::proxy_paints`]: the

@@ -365,6 +365,15 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
     why_off(app, id).is_none()
 }
 
+/// Can a panel's or the toolbar's control run engine command `id` now? As [`enabled`], except that the Home screen
+/// covering the document leaves the control on: its edit shows the document ([`reveal_changed`]).
+pub(crate) fn control_enabled(app: &VectorcraftApp, id: &str) -> bool {
+    match vectorcraft_engine::find_command(id) {
+        Some(c) if home_covers_document(app) => (c.enabled)(&app.session).is_ok(),
+        _ => enabled(app, id),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The ids [`why_off`] was asked about on this thread, in order.

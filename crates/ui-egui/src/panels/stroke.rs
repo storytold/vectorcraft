@@ -660,7 +660,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let translated = crate::i18n::tr(lang, "Miter Limit");
     // With no document open `stroke.set` can't run, and the panel's controls are dimmed.
     let group = |app: &mut VectorcraftApp, ui: &mut Ui| {
-        let enabled = crate::menus::enabled(app, "stroke.set");
+        let enabled = crate::menus::control_enabled(app, "stroke.set");
         FieldGroup::new(tl!("Stroke Options")).enabled(enabled).show(ui, |ui, _| rows(app, ui));
     };
     if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
@@ -1827,5 +1827,8 @@ mod tests {
         panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
         panel.frame();
         assert!(panel.enabled_role("Weight", role), "a document: the Weight field takes input");
+        panel.app().run("app.home", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.enabled_role("Weight", role), "Home over a document: the Weight field takes input");
     }
 }

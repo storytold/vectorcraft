@@ -2106,6 +2106,16 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     for label in paint {
         assert!(!disabled(&nodes, label), "a document: {label} takes clicks");
     }
+    // Home over the document leaves the paint controls on, since an edit made with one shows the document. The drawing
+    // modes change no artwork, so they stay off under Home, as their menu commands are.
+    app.run("app.home", json!({})).unwrap();
+    let nodes = settled(&mut app, &ctx, 2.0, TALL);
+    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)"];
+    let off: Vec<&str> = paint.into_iter().filter(|label| !modes.contains(label) && disabled(&nodes, label)).collect();
+    assert!(off.is_empty(), "Home over a document: {off:?} are dimmed");
+    for label in modes {
+        assert!(disabled(&nodes, label), "Home over a document: {label} is dimmed");
+    }
 }
 
 /// A double click on a tool button shows the error of options that can't open, such as the Artboard tool's with no
