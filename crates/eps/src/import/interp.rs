@@ -1410,11 +1410,18 @@ impl<'a> Interp<'a> {
                 self.push_interval(Obj::Str(s), 0, from.len())?;
             }
             Obj::Dict(d) => {
-                let from = self.pop_dict()?.borrow().clone();
-                for (k, v) in from {
-                    self.insert(&d, k, Some(v))?;
-                }
-                self.push(Obj::Dict(d))?;
+                let source = self.pop_dict()?;
+                let temporary_bytes = source.borrow().len().saturating_mul(std::mem::size_of::<(Key, Obj)>());
+                self.alloc(temporary_bytes)?;
+                let result = (|| {
+                    let from: Vec<_> = source.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    for (k, v) in from {
+                        self.insert(&d, k, Some(v))?;
+                    }
+                    self.push(Obj::Dict(d))
+                })();
+                self.unalloc(temporary_bytes);
+                result?;
             }
             _ => return ps_err("typecheck", "copy"),
         }
@@ -1541,6 +1548,9 @@ impl<'a> Interp<'a> {
         if d.contains_key(k) {
             return Ok(());
         }
+        if d.len() < d.capacity() {
+            return Ok(());
+        }
         if d.len() >= MAX_ALLOC {
             return Err(PsError::Limit("a dictionary grew too large"));
         }
@@ -1561,6 +1571,15 @@ impl<'a> Interp<'a> {
     /// Account a freshly built map and its shared mutable handle.
     pub(crate) fn account_new_dict(&mut self, d: &Dict) -> Res {
         self.alloc(dict_handle_bytes().saturating_add(d.capacity().saturating_mul(dict_bucket_bytes())))
+    }
+
+    /// Precharge a cloned map plus one possible inserted key before its allocation occurs.
+    pub(crate) fn account_dict_clone_with_entry(&mut self, d: &Dict) -> Res {
+        let growth_bound = d.len().saturating_add(1).checked_next_power_of_two().unwrap_or(usize::MAX).saturating_mul(4);
+        let bytes = dict_handle_bytes()
+            .saturating_add(d.capacity().saturating_mul(dict_bucket_bytes()))
+            .saturating_add(growth_bound.saturating_mul(dict_bucket_bytes()));
+        self.alloc(bytes)
     }
 
     // ---------- resources ----------
@@ -1732,6 +1751,21 @@ mod dictionary_accounting_tests {
         assert!(matches!(interp.reserve_dict_entry(&mut literal, &Key::name("budget")), Err(PsError::Limit(_))));
         assert_eq!(literal.capacity(), 0);
         assert!(literal.is_empty());
+    }
+
+    #[test]
+    fn insertion_with_reserved_capacity_needs_no_growth_budget() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let mut literal = Dict::new();
+        literal.try_reserve(1).unwrap();
+        interp.allocated = MAX_MEMORY;
+        let key = Key::name("reserved");
+
+        interp.reserve_dict_entry(&mut literal, &key).unwrap();
+        literal.insert(key.clone(), Obj::Int(1));
+        assert_eq!(literal.get(&key), Some(&Obj::Int(1)));
     }
 }
 

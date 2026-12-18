@@ -265,6 +265,7 @@ impl Interp<'_> {
             MakePattern => {
                 let m = self.pop_matrix()?;
                 let d = self.pop_dict()?;
+                self.account_dict_clone_with_entry(&d.borrow())?;
                 let mut copy = d.borrow().clone();
                 copy.insert(Key::name("VCMatrix"), matrix_obj(self.g.ctm * m));
                 self.push(Obj::dict(copy))?;
