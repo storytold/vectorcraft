@@ -1709,7 +1709,7 @@ mod dictionary_accounting_tests {
 
         interp.insert(&d, key.clone(), Some(Obj::Int(2))).unwrap();
         assert_eq!(interp.allocated, after_insert);
-        assert_eq!(d.borrow().get(&key), Some(&Obj::Int(2)));
+        assert!(matches!(d.borrow().get(&key), Some(Obj::Int(2))));
 
         interp.insert(&d, key.clone(), None).unwrap();
         assert_eq!(interp.allocated, after_insert);
@@ -1744,7 +1744,7 @@ mod dictionary_accounting_tests {
         literal.insert(key.clone(), Obj::Int(2));
 
         assert_eq!(literal.len(), 1);
-        assert_eq!(literal.get(&key), Some(&Obj::Int(2)));
+        assert!(matches!(literal.get(&key), Some(Obj::Int(2))));
         assert_eq!(interp.allocated, charged);
     }
 
@@ -1774,7 +1774,7 @@ mod dictionary_accounting_tests {
 
         interp.reserve_dict_entry(&mut literal, &alias).unwrap();
         literal.insert(alias.clone(), Obj::Int(1));
-        assert_eq!(literal.get(&alias), Some(&Obj::Int(1)));
+        assert!(matches!(literal.get(&alias), Some(Obj::Int(1))));
     }
 }
 
