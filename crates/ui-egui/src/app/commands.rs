@@ -283,7 +283,8 @@ fn substitute_warnings_follow_current_font_inventory() {
 }
 
 impl VectorcraftApp {
-    /// Run a UI or engine command by id.
+    /// Run a UI or engine command by id. While the Home screen covers the active document, a command that changes that
+    /// document closes the Home screen, so the document shows with the change.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_command(id, params, false)
     }
@@ -334,7 +335,11 @@ impl VectorcraftApp {
         let status_sets = self.ui.status_sets;
         // A tool interaction can change the stops between commands, and this command may change them again.
         panels::tabs::retire_replaced_pick(self);
+        // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
+        // shows the document again.
+        let covered = menus::covered_document(self);
         let result = self.run_now(id, params, for_download, saving_draft);
+        menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
         if saving_draft
             && (id == "document.save" || self.ui.status_sets == status_sets)

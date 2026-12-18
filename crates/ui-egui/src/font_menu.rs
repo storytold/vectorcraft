@@ -187,6 +187,21 @@ fn added_clock() -> SystemTime {
     }
 }
 
+/// While the Recently Added filter is on, the instant its cached list may next change and whether that instant has
+/// passed. The list still includes the font at that instant, so it counts as passed only once the clock is strictly
+/// past it. `None` while the filter is off or the list has no such instant.
+pub(crate) fn recently_added_recheck(app: &VectorcraftApp) -> Option<(SystemTime, bool)> {
+    recently_added_recheck_at(app, added_clock())
+}
+
+fn recently_added_recheck_at(app: &VectorcraftApp, now: SystemTime) -> Option<(SystemTime, bool)> {
+    if !app.ui.font_filters.sets.iter().any(|set| set == ADDED_SET) {
+        return None;
+    }
+    let at = app.canvas.recently_added.as_ref().and_then(|(_, _, _, recheck_at)| *recheck_at)?;
+    Some((at, now > at))
+}
+
 /// The families the picker for `family` shows: its field, filters and sets drawn in `ui`.
 fn show_picker(
     app: &mut VectorcraftApp,
