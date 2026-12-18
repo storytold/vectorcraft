@@ -854,7 +854,9 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     let e = Arc::new(ReadDocument { key: p.key.clone(), preview: false, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
     crate::cancel::check().ok()?;
     let cost = retained_cost(&e);
-    cache().insert(e.clone(), cost);
+    let mut cache = cache();
+    crate::cancel::check().ok()?;
+    cache.insert(e.clone(), cost);
     Some(e)
 }
 
@@ -883,7 +885,9 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     let e = Arc::new(ReadDocument { key: p.key.clone(), preview: true, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
     crate::cancel::check().ok()?;
     let cost = retained_cost(&e);
-    cache().insert(e.clone(), cost);
+    let mut cache = cache();
+    crate::cancel::check().ok()?;
+    cache.insert(e.clone(), cost);
     Some(e)
 }
 
