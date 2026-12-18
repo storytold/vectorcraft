@@ -1,6 +1,12 @@
 use super::driver::layout;
 use super::{Affine, CharStyle, Ctx, EPS, Point, PositionedGlyph, RubyAlign, RubyPosition, Shape, TextKind, TextObject};
 
+/// Maximum work one text object's ruby annotations may add to layout. The budget charges the
+/// candidate glyph indices that would be copied per span and the persisted reading bytes that
+/// would be trimmed, split and shaped. This keeps malformed overlapping annotations from
+/// multiplying layout work while leaving the base text intact.
+const MAX_RUBY_LAYOUT_WORK: usize = 200_000;
+
 /// Ruby (furigana): lays each reading out over its base text in line space, grows the line's
 /// ascent/descent so the ruby fits, and moves the lines after it on in the block direction.
 ///
@@ -52,12 +58,21 @@ struct PlacedRuby {
 fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
     use std::collections::BTreeMap;
 
+    if t.ruby.is_empty() {
+        return Vec::new();
+    }
+
     let text_len = cx.text.len();
     // The glyphs by their byte, to find a span's without a scan of them all for each span.
     let byte_of = |i: usize| cx.out.glyphs.get(i).map_or(0, |g| g.byte);
     let mut by_byte: Vec<usize> = (0..cx.out.glyphs.len()).collect();
     by_byte.sort_by_key(|&i| byte_of(i));
     let longest = cx.out.glyphs.iter().map(|g| g.len.max(1)).max().unwrap_or(1);
+    if !ruby_layout_within_budget(&t.ruby, text_len, &by_byte, byte_of, longest, MAX_RUBY_LAYOUT_WORK) {
+        // Keep all persisted annotations unchanged and leave the ordinary base layout visible.
+        // Returning no pieces also avoids exposing a partially laid-out subset of the readings.
+        return Vec::new();
+    }
     let mut pieces = Vec::new();
     for span in &t.ruby {
         let (start, end) = (span.start.min(text_len), span.end.min(text_len));
@@ -86,6 +101,46 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
         collect_ruby_pieces_for_span(cx, span, start, total, &by_line, &mut pieces);
     }
     pieces
+}
+
+fn ruby_layout_within_budget(
+    spans: &[vectorcraft_doc::text::RubySpan],
+    text_len: usize,
+    by_byte: &[usize],
+    byte_of: impl Fn(usize) -> usize,
+    longest: usize,
+    limit: usize,
+) -> bool {
+    let mut work = 0usize;
+    for span in spans {
+        work = work.saturating_add(1);
+        if work > limit {
+            return false;
+        }
+        let (start, end) = (span.start.min(text_len), span.end.min(text_len));
+        if start >= end {
+            continue;
+        }
+
+        // Reading processing is linear in its input bytes. Charge it before trimming or shaping.
+        work = work.saturating_add(span.text.len());
+        if work > limit {
+            return false;
+        }
+        if span.text.trim().is_empty() {
+            continue;
+        }
+
+        // This is the same conservative candidate range copied below. Charging before `to_vec`
+        // bounds both the temporary copy and the subsequent ordering/filtering work.
+        let hi = by_byte.partition_point(|&i| byte_of(i) < end);
+        let lo = by_byte.partition_point(|&i| byte_of(i).saturating_add(longest) <= start).min(hi);
+        work = work.saturating_add(hi.saturating_sub(lo));
+        if work > limit {
+            return false;
+        }
+    }
+    true
 }
 
 fn collect_ruby_pieces_for_span(
@@ -380,5 +435,26 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
         warichu: None,
         warichu_line: 0.0,
         off_path: false,
+    }
+}
+
+#[cfg(test)]
+mod resource_budget_tests {
+    use super::ruby_layout_within_budget;
+    use vectorcraft_doc::text::RubySpan;
+
+    #[test]
+    fn ruby_work_budget_bounds_repeated_glyph_candidates_without_rejecting_disjoint_spans() {
+        let glyph_bytes = [0, 1, 2, 3, 4, 5];
+        let by_byte = [0, 1, 2, 3, 4, 5];
+        let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
+
+        let disjoint = [RubySpan::new(0, 1, "a"), RubySpan::new(2, 3, "b"), RubySpan::new(4, 5, "c")];
+        assert!(ruby_layout_within_budget(&disjoint, 6, &by_byte, byte_of, 1, 9));
+
+        let overlapping = [RubySpan::new(0, 3, "a"), RubySpan::new(0, 3, "b")];
+        let byte_of = |i: usize| glyph_bytes.get(i).copied().unwrap_or(0);
+        assert!(!ruby_layout_within_budget(&overlapping, 6, &by_byte, byte_of, 1, 9));
+        assert_eq!(overlapping.len(), 2, "the budget check does not rewrite stored annotations");
     }
 }
