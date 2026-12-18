@@ -9,7 +9,7 @@ description = "VectorCraft engine: sessions, history, selection, the command reg
 workspace = true
 
 [features]
-default = ["bundled-fonts", "heif"]
+default = ["bundled-fonts", "heif", "craft-objects"]
 # The fonts vectorcraft-text bundles (see its `bundled-fonts`). Embedders that supply every font at
 # run time (`vectorcraft_text::FontDb::add_font`) build with `default-features = false`.
 bundled-fonts = ["vectorcraft-text/bundled-fonts"]
@@ -17,6 +17,11 @@ bundled-fonts = ["vectorcraft-text/bundled-fonts"]
 # feature still recognizes the files and refuses them with a message. The apps list it beside
 # `bundled-fonts`.
 heif = ["dep:heic-rs", "dep:rayon"]
+# Copy and paste with the other Craft apps through the craft-objects clipboard format
+# (`cmd::clipboard::objects`). Its bundles are zip files, and zip picks getrandom's wasm source, so
+# the feature belongs to the apps, not to a library build of the engine. vectorcraft-ui-egui turns it
+# on for the apps that use its clipboard.
+craft-objects = ["dep:craft-objects", "dep:md-5"]
 
 [dependencies]
 craft-codepage = { workspace = true }
@@ -25,7 +30,7 @@ craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
-craft-objects = { workspace = true }
+craft-objects = { workspace = true, optional = true }
 write-fonts = "0.48.1"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
 ttf-parser = "0.25.1"
@@ -83,7 +88,7 @@ encoding_rs = { workspace = true }
 kurbo = { workspace = true }
 # The ICC profile IDs craft-objects payloads name their colour profiles by. Already in Cargo.lock
 # (vectorcraft-pdf).
-md-5 = { version = "0.10", default-features = false }
+md-5 = { version = "0.10", default-features = false, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -49,17 +49,26 @@ pub const DWG: &str = "image/vnd.dwg";
 pub const HPGL: &str = "application/vnd.hp-hpgl";
 /// The Craft apps' shared format for copied objects (craft-objects; craft-platform's
 /// `CRAFT_OBJECTS`).
+#[cfg(feature = "craft-objects")]
 pub const OBJECTS: &str = "application/x-craft-objects-v1";
 /// What Paste reads from the system clipboard when it doesn't hold this process's own copy (whose
 /// snapshot Paste takes without a read), best first: a copy another VectorCraft process made
 /// ([`PRIVATE`]), the Craft apps' objects ([`OBJECTS`]), then what other apps copy: vector art
 /// before text, text before bitmaps (word processors offer a picture of copied text too).
+#[cfg(feature = "craft-objects")]
 pub const PASTE_ORDER: [&str; 8] = [PRIVATE, OBJECTS, SVG, PDF, EPS, EMF, TEXT, BITMAP];
-/// The types of [`PASTE_ORDER`] that paste as a decoded copy ([`Clipboard::from_private`],
-/// [`super::objects::from_objects`]): one that doesn't decode gives way to the types after it.
-pub const COPIES: &[&str] = PASTE_ORDER.split_at(2).0;
+/// What Paste reads from the system clipboard when it doesn't hold this process's own copy, best
+/// first: a copy another VectorCraft process made ([`PRIVATE`]), then what other apps copy.
+#[cfg(not(feature = "craft-objects"))]
+pub const PASTE_ORDER: [&str; 7] = [PRIVATE, SVG, PDF, EPS, EMF, TEXT, BITMAP];
+/// How many of [`PASTE_ORDER`]'s types, from the first, are [`COPIES`].
+const COPY_TYPES: usize = if cfg!(feature = "craft-objects") { 2 } else { 1 };
+/// The types of [`PASTE_ORDER`] that paste as a decoded copy ([`Clipboard::from_private`], and
+/// `objects::from_objects` with the `craft-objects` feature): one that doesn't decode gives way to
+/// the types after it.
+pub const COPIES: &[&str] = PASTE_ORDER.split_at(COPY_TYPES).0;
 /// The types of [`PASTE_ORDER`] other apps copy.
-pub const PUBLIC_ORDER: &[&str] = PASTE_ORDER.split_at(2).1;
+pub const PUBLIC_ORDER: &[&str] = PASTE_ORDER.split_at(COPY_TYPES).1;
 /// The types Paste asks for that a copied CAD drawing or plot file ([`DXF`], [`DWG`], [`HPGL`])
 /// pastes as.
 const VECTOR_ART: [&str; 4] = [SVG, PDF, EPS, EMF];

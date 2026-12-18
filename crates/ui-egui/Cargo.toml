@@ -55,7 +55,8 @@ vectorcraft-brush = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-tools = { workspace = true }
-vectorcraft-engine = { workspace = true }
+# `craft-objects`: the system clipboard reads and writes the other Craft apps' copies (sysclip.rs).
+vectorcraft-engine = { workspace = true, features = ["craft-objects"] }
 vectorcraft-svg = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-three-d = { workspace = true }

@@ -10,6 +10,7 @@
 //! text besides it (see `flavours`).
 
 mod flavours;
+#[cfg(feature = "craft-objects")]
 pub mod objects;
 mod private;
 pub(crate) mod resources;
@@ -26,11 +27,13 @@ use vectorcraft_doc::{
     Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
 };
 
-pub use craft_objects::Report;
-pub use craft_objects::model::Feature;
+#[cfg(feature = "craft-objects")]
+pub use craft_objects::{Report, model::Feature};
+#[cfg(feature = "craft-objects")]
+pub use flavours::OBJECTS;
 pub use flavours::{
-    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour,
-    is_address, names_a_picture,
+    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
+    names_a_picture,
 };
 pub use flavours::{ImageRead, read_image, read_pixels};
 pub use private::PRIVATE;

@@ -14,9 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_doc::{Artboard, Guide, NodeId, TypeFragment, Unit};
 
+#[cfg(feature = "craft-objects")]
 use craft_objects::Report;
 
-use super::{Clipboard, OBJECTS, SourceLayer, SymbolOptions, objects};
+use super::{Clipboard, SourceLayer, SymbolOptions};
+#[cfg(feature = "craft-objects")]
+use super::{OBJECTS, objects};
 use crate::cmd::{Result, bad};
 
 /// The private flavour's MIME type.
@@ -137,6 +140,7 @@ impl Clipboard {
     }
 }
 
+#[cfg(feature = "craft-objects")]
 impl Clipboard {
     /// The clipboard as the Craft apps' objects ([`OBJECTS`]): a craft-objects bundle of
     /// [`objects::to_objects`]. `None` when it can't be encoded, or when a paste would refuse it
@@ -231,6 +235,7 @@ mod tests {
     }
 
     /// A copy that decodes to nothing pastable is refused, so the paste takes the next type on offer.
+    #[cfg(feature = "craft-objects")]
     #[test]
     fn a_copy_with_nothing_to_paste_is_refused() {
         let empty = craft_objects::Payload::new(craft_objects::model::Generator { app: "Test".into(), version: "1".into() });
