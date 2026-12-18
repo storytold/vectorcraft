@@ -305,7 +305,7 @@ fn character_link_uses_the_docked_character_layout() {
     for panel in [&docked, &bar] {
         let horizontal = panel.rect("Horizontal scale");
         let vertical = panel.rect("Vertical scale");
-        assert!(vertical.center().x > horizontal.center().x, "scale fields share a row");
+        assert!(vertical.center().x < horizontal.center().x, "scale fields share a row");
         assert!((vertical.center().y - horizontal.center().y).abs() < 4.0);
         assert!(panel.shows("Baseline shift"));
         assert!(panel.shows("Tracking"));
