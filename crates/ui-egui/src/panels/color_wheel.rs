@@ -964,8 +964,8 @@ fn vision_row(ui: &mut Ui, cms: &Cms, color: Option<&Color>) {
 
 /// What the color behind the selection depends on: the document and its revision, the selected
 /// objects, the picked object of a dynamic symbol instance, the on-screen Appearance of Black and
-/// the color settings ([`under`]).
-pub(super) type BehindKey = (u64, u64, Vec<NodeId>, Option<Vec<u32>>, String, Under);
+/// the color settings ([`under`]) and stroke trimming.
+pub(super) type BehindKey = (u64, u64, Vec<NodeId>, Option<Vec<u32>>, String, Under, u64);
 
 /// What the contrast row's answer depends on.
 #[derive(Clone, Debug, PartialEq)]
@@ -993,6 +993,8 @@ pub(super) struct RatioKey {
     /// The on-screen Appearance of Black.
     pub(super) black_on_screen: String,
     pub(super) under: Under,
+    /// The stroke trimming setting used to sample the art behind the selection.
+    pub(super) trim: Option<u64>,
     /// The picked gradient mesh points, which the active tool keeps without a revision.
     pub(super) mesh_points: Vec<(NodeId, Vec<usize>)>,
     /// Whether the Live Paint Bucket paints, which gives the proxies its paints without a revision.
@@ -1270,7 +1272,15 @@ fn background(app: &mut VectorcraftApp, panel: &mut WheelUi) -> Option<Color> {
         return Some(c);
     }
     let st = app.session.active()?;
-    let key: BehindKey = (st.uid, st.revision, st.selection.objects.clone(), picked_part(st), app.session.prefs.black_on_screen.clone(), under());
+    let key: BehindKey = (
+        st.uid,
+        st.revision,
+        st.selection.objects.clone(),
+        picked_part(st),
+        app.session.prefs.black_on_screen.clone(),
+        under(),
+        vectorcraft_render::effects::stroke::trim_key(),
+    );
     let hex = match &panel.behind {
         Some((k, hex)) if *k == key => hex.clone(),
         _ => {
@@ -1315,6 +1325,7 @@ fn measure(app: &VectorcraftApp, panel: &mut WheelUi) -> Measured {
         freeform_point: app.session.selected_freeform_point(),
         black_on_screen: app.session.prefs.black_on_screen.clone(),
         under: under(),
+        trim: pinned.is_none().then(vectorcraft_render::effects::stroke::trim_key),
         mesh_points: app.session.fill_mesh_points(),
         bucket: app.session.tool_paints(!app.session.fill_active),
         category,

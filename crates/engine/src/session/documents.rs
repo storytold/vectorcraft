@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use vectorcraft_doc::{Node, TextObject};
+use vectorcraft_render::effects::stroke;
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
@@ -33,11 +34,17 @@ impl Session {
         // Clicks and marquees find paths, compound paths, groups and layers where their geometry
         // effects draw them.
         vectorcraft_doc::hit::set_drawn_art(vectorcraft_render::effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(
+            stroke::trimmed_stroke_hit,
+            stroke::trimmed_stroke_hit_segment,
+            stroke::trims_inner_lobes,
+            stroke::curve_may_have_inner_lobe,
+        );
         // Clicks find a blend's steps and an envelope's distorted art where the canvas draws them,
-        // evaluated again when the fonts, the hyphenation exceptions or the plug-ins change.
+        // evaluated again when the fonts, hyphenation exceptions, plug-ins or stroke trimming change.
         vectorcraft_doc::hit::set_live_art(vectorcraft_render::effects::expand_live, || {
             let mut h = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision()), &mut h);
+            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()), &mut h);
             std::hash::Hasher::finish(&h)
         });
         // Envelopes map type from the bounds of its glyph outlines, underlines and strikethroughs.
@@ -95,6 +102,7 @@ impl Session {
             tool_set_since_reset: false,
             draw_mode: DrawMode::Normal,
             draw_inside: None,
+            draw_mode_picks: 0,
             untitled_counter: 0,
             menu: Default::default(),
             gradient_stop: None,
@@ -146,11 +154,14 @@ impl Session {
             activations: 0,
             ui_language: None,
             journal_note: Default::default(),
+            batch_input_notes: None,
             note_depth: 1,
             journal_query: false,
             defaults_only_ran: None,
             explicit_undo_group: None,
             batch_stash: None,
+            batch_step_prefix: None,
+            restoring_selection: false,
             batch_steps: None,
             batch_paint_docs: Vec::new(),
             swatch_renames: Default::default(),
@@ -169,13 +180,17 @@ impl Session {
             place_cursor_requests: false,
             package_hand_off: None,
             screens_hand_off: None,
+            web_hand_off: None,
+            replace_check: None,
             recovery: Default::default(),
             in_tool_actions: false,
+            pending_deselection: false,
             plugin_events: Default::default(),
             plugin_event_frames: false,
             settled_warnings: None,
             held_interaction: None,
             previewing: false,
+            checking_before_edit: false,
             decoded_images: Default::default(),
             envelope_defaults: None,
             liquify_stroke: None,
@@ -259,8 +274,42 @@ impl Session {
     }
 
     /// Finish the tool's pending work in the current document and give it fresh state, so nothing
-    /// (e.g. uncommitted typing) leaks into the document we are switching to.
+    /// (e.g. uncommitted typing) leaks into the document we are switching to. Draw Inside ends as
+    /// well: the object it draws into belongs to the document being left, and node ids start again
+    /// at 1 in every document, so the same id names an unrelated object in the next one. Draw
+    /// Inside goes back to Draw Normal, and the document being left keeps its object for
+    /// [`Self::resume_draw_inside`]; Draw Behind, which names no object, stays.
     fn reset_tool_for_doc_switch(&mut self) {
+        if self.active.is_none() {
+            return;
+        }
+        self.restart_tool();
+        let inside = self.draw_inside.take().filter(|_| self.draw_mode == crate::DrawMode::Inside);
+        if self.draw_mode == crate::DrawMode::Inside {
+            self.draw_mode = crate::DrawMode::Normal;
+        }
+        let picks = self.draw_mode_picks;
+        if let Some(st) = self.active_mut() {
+            st.draw_inside_left = inside.map(|t| (t, picks));
+        }
+    }
+
+    /// Draw Inside comes back on the object the current document drew into when another document
+    /// became current ([`DocState::draw_inside_left`]), unless a drawing mode was picked meanwhile,
+    /// Draw Inside or Draw Behind is on, or the object is no longer in the document.
+    pub(super) fn resume_draw_inside(&mut self) {
+        let picks = self.draw_mode_picks;
+        let idle = self.draw_mode == crate::DrawMode::Normal && self.draw_inside.is_none();
+        let Some(st) = self.active_mut() else { return };
+        let left = st.draw_inside_left.take();
+        if let Some((t, _)) = left.filter(|(t, at)| idle && *at == picks && st.doc.node(*t).is_some()) {
+            self.draw_mode = crate::DrawMode::Inside;
+            self.draw_inside = Some(t);
+        }
+    }
+
+    /// Finish the tool's pending work in the current document and give it fresh state.
+    fn restart_tool(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -290,9 +339,10 @@ impl Session {
     }
 
     /// Finish the tool's pending work and give it fresh state, as a switch to another document
-    /// does, while the current document stays the same (a switch to another view of it).
+    /// does, while the current document stays the same (a switch to another view of it). Draw
+    /// Inside keeps drawing into the same object.
     pub fn reset_tool(&mut self) {
-        self.reset_tool_for_doc_switch();
+        self.restart_tool();
     }
 
     /// The tab indices of the open documents from the front: the current document first, then
@@ -332,6 +382,7 @@ impl Session {
             if switched {
                 self.sync_front_composite_fonts();
                 self.sync_front_profiles();
+                self.resume_draw_inside();
             }
             true
         } else {
@@ -383,7 +434,7 @@ impl Session {
     /// not only in the layers (#1738).
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
-        let warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
+        let mut warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
         // Inline graphics in text take their size from their symbols' art (not saved either).
         doc.resolve_inline_art();
         let mut uncached = |t: &TextObject| t.cached_bounds.is_none();
@@ -393,6 +444,9 @@ impl Session {
         // The symbols' type is measured now: the inline graphics showing those symbols take their
         // art's measured size, a symbol's type before the type that shows that symbol inline.
         doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+        if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+            warnings.push(warning.into());
+        }
         warnings
     }
 
@@ -414,6 +468,9 @@ impl Session {
             // been measured again: the text holding one whose size changed is measured again too,
             // a symbol's type before the type that shows that symbol inline.
             doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+            if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+                log::warn!("{warning}");
+            }
         });
     }
 
@@ -421,8 +478,8 @@ impl Session {
     /// (Refresh Font List, in this session or another of the process) → whether some document
     /// still waits, so the app looks again. As [`Session::poll_language_packs`], it is a change
     /// that is not an edit: no undo step, and a saved document stays saved. Only what measuring
-    /// changes is replaced: a document whose type measures as it did stays the same document, and
-    /// only threads with a frame that changed flow again and only area type on a layer that
+    /// changes is replaced, and live Repeater backdrops that may draw text are sampled again.
+    /// Only threads with a frame that changed flow again and only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
     /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
@@ -540,6 +597,7 @@ impl Session {
 
     /// Replace the document in tab `index` (File → Revert): new content, cleared history and
     /// selection, saved state. The tab keeps its place, path, format and view.
+    /// Replacing the current document ends Draw Inside.
     pub fn replace_document(&mut self, index: usize, mut doc: Document) -> bool {
         if index >= self.docs.len() {
             return false;
@@ -688,6 +746,7 @@ impl Session {
         }
         self.sync_front_composite_fonts();
         self.sync_front_profiles();
+        self.resume_draw_inside();
         true
     }
 
@@ -746,12 +805,12 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    if trees.is_empty() && original.is_empty() {
-        st.doc.type_measured.set(now);
-        return false;
-    }
+    let changed = !(trees.is_empty() && original.is_empty());
+    let before = st.doc.clone();
     st.change_unsaved(|doc| {
-        let before = doc.clone();
+        if !changed {
+            return;
+        }
         let d = Arc::make_mut(doc);
         let mut trees = trees.into_iter().peekable();
         for (i, tree) in text_trees_mut(d).enumerate() {
@@ -780,10 +839,12 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         let edited = d.symbol_edit.as_ref().map(|e| e.changed);
         let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
         let old_art = symbol_art(d);
-        if d.symbol_edit.is_some()
-            && let Err(e) = cmd::symboledit::sync(&before, d)
-        {
-            log::warn!("the symbol being edited keeps its type as measured before: {e}");
+        if d.symbol_edit.is_some() {
+            let mut staged = d.clone();
+            match cmd::symboledit::sync(&before, &mut staged, &mut cmd::textwrap::WrapRefreshBudget::new()) {
+                Ok(_) => *d = staged,
+                Err(e) => log::warn!("the symbol being edited keeps its type as measured before: {e}"),
+            }
         }
         // When that changes the symbol (its area type took new wrap shapes), its inline graphics
         // follow it and the threads they are in flow again, as after an edit.
@@ -802,9 +863,39 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         if d.mask_edit.is_some() {
             cmd::maskedit::sync(d);
         }
-        d.type_measured.set(now);
     });
-    true
+    let sampled_changed = refresh_font_backdrops(st).unwrap_or_else(|e| {
+        log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
+        false
+    });
+    st.doc.type_measured.set(now);
+    changed || sampled_changed
+}
+
+/// Stage sampling and everything it invalidates together, outside edit history.
+fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
+    let mut sampled = st.doc.clone();
+    let mut selection = st.selection.clone();
+    let mut inline = st.inline_resolved.clone();
+    super::edit::refresh_repeater_dependents(
+        &mut sampled,
+        &mut selection,
+        &mut inline,
+        &st.doc,
+        &HashSet::new(),
+        &mut cmd::textwrap::WrapRefreshBudget::new(),
+        true,
+    )?;
+    if Arc::ptr_eq(&sampled, &st.doc) {
+        return Ok(false);
+    }
+    if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
+        after.changed = before.changed;
+    }
+    st.change_unsaved(|doc| *doc = sampled);
+    st.selection = selection;
+    st.inline_resolved = inline;
+    Ok(true)
 }
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it

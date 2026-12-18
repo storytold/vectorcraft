@@ -113,6 +113,7 @@ impl RasterExportOptions {
             precise: true,
             // Shapes meeting edge to edge leave no seam (#983).
             supersample: true,
+            rasterize_bands: true,
             rich_black: self.rich_black,
             ..Default::default()
         }
@@ -282,6 +283,7 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 /// with additional visible layer effects is measured as a whole to include their reach. The geometry
 /// effects of a layer without a Pathfinder effect, and a non-clipping layer's own effects other
 /// than geometry and Pathfinder effects, are not measured. `None` when no object overlaps `rect`.
+/// Fit to Artwork Bounds measures the full swept stroke, including inner lobes.
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
     art_bounds_on_with(doc, rect, None)
 }
@@ -292,9 +294,10 @@ impl crate::Renderer {
     /// objects' bounds in a layer's evaluated Pathfinder and geometry art are also kept for the
     /// pass. What it keeps is measured with the document's symbol boxes as it first measured them,
     /// and found by the objects' addresses: give each document its own renderer. Kept bounds are
-    /// measured again when placed files are read or let go, fonts change, or plug-ins change.
+    /// measured again when placed files are read or let go, fonts change, plug-ins change, or stroke trimming changes.
     pub fn art_bounds_on(&mut self, doc: &Document, rect: Rect) -> Option<Rect> {
         self.check_reads_and_fonts();
+        self.check_trim_lobes();
         if crate::effects::plugin_revision() != self.plugin_revision {
             self.check_plugins(doc);
         }

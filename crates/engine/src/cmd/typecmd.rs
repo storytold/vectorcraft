@@ -10,7 +10,7 @@ use vectorcraft_doc::{
 };
 
 use super::edit::selected_roots;
-use super::pathops::{length_given, number_given, shape_node};
+use super::pathops::{length_given, number_given, shape_node, with_trim_param};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, cmd, color_value, f64_req, has_doc, has_selection, index, index_opt, number_or,
     object_param, ok, switch_or, targets, text_param,
@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -716,7 +716,12 @@ fn type_piece(d: &mut Document, t: &TextObject, bounds: kurbo::Rect, run: usize,
     out
 }
 
-fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
+fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, "type.createOutlines", create_text_outlines)
+}
+
+/// Outline the selected type and any glyph strokes that require filled paths.
+fn create_text_outlines(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
     let ids = s.edit("Create Outlines", |d, sel| {
         let texts = outline_texts(d, &roots)?;

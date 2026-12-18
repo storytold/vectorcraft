@@ -46,13 +46,14 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
+use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at};
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
-use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
+use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
+use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{PointSnap, RotationEdges, Targets, distance_guides, hold_on_path};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
@@ -1160,9 +1161,9 @@ fn raster_coverage(
                         craft_geom::FillRule::EvenOdd => w % 2 != 0,
                     }
                 }
-                // Brush pieces can paint beyond the ordinary stroke tested by hits(). The
-                // broad phase still limits their coverage to the source/effect bounds.
-                vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.brush.is_some() || stroke.hits(&bp, rule, p, 0.0),
+                // Brush pieces can paint beyond the ordinary stroke. The broad phase still
+                // limits their coverage to the source/effect bounds.
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.brush.is_some() || painted_stroke_hit(stroke, &bp, rule, p, 0.0),
             })
         })
     })
@@ -1986,9 +1987,10 @@ impl Tool for SelectionTool {
                 self.last_backquote = ev.backquote;
                 self.last_box_pos = Some(p);
                 self.last_box_alt = m.alt;
-                let (a, deg) = rotate_for_drag(center, start, p, m.shift);
+                let ticks = if self.cmd.suspends_snapping(m) { TickSnap::NONE } else { TickSnap::rotation(cx) };
+                let (a, deg) = rotate_for_drag_ticked(center, start, p, m.shift, ticks);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                self.guides.clear();
+                self.guides = rotation_ticks(cx, center, start, p);
                 let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.

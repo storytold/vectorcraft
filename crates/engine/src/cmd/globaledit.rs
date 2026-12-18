@@ -866,12 +866,14 @@ impl Changed {
     }
 
     /// Give `n` what changed, from `model` (the changed member placed on `n`).
-    fn apply(&self, model: Node, n: &mut Node) {
+    fn apply(&self, model: Node, n: &mut Node, check_outline: &OutlineCheck<'_>) -> Result<()> {
         self.apply_properties(&model, n);
         if self.outline {
+            check_outline(n, &model)?;
             n.kind = model.kind;
             n.bbox_angle = model.bbox_angle;
         }
+        Ok(())
     }
 
     fn apply_properties(&self, model: &Node, n: &mut Node) {
@@ -988,44 +990,50 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
             let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _ } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
-        (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => {
-            let StrokeLayer {
-                source_inks: _,
-                plate_source: _,
-                brush_placement: _,
-                paint,
-                width,
-                cap,
-                join,
-                miter_limit,
-                align,
-                dash,
-                start_arrow,
-                end_arrow,
-                arrow_scale,
-                profile,
-                brush,
-                brush_options,
-                opacity,
-                blend,
-                visible,
-                effects,
-                arrow_align,
-                overprint,
-                gradient_mode,
-                pressure: _,
-                tilt: _,
-                bearing: _,
-                rotation: _,
-                wheel: _,
-            } = m;
-            give_fields!(a, b, n: paint, width, cap, join, miter_limit, align, dash, start_arrow, end_arrow, arrow_scale, profile, brush, brush_options, opacity, blend, visible, effects, arrow_align, overprint, gradient_mode);
-            // A stroke's own brush settings go with the brush they set: a new brush takes the model's.
-            if a.brush != b.brush {
-                n.brush_options = brush_options.clone();
-            }
-        }
+        (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),
         _ => {}
+    }
+}
+
+fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut StrokeLayer) {
+    let StrokeLayer {
+        source_inks: _,
+        plate_source: _,
+        brush_placement: _,
+        paint,
+        width,
+        cap,
+        join,
+        miter_limit,
+        align,
+        dash,
+        start_arrow,
+        end_arrow,
+        arrow_scale,
+        profile,
+        profile_start,
+        brush,
+        brush_options,
+        opacity,
+        blend,
+        visible,
+        effects,
+        arrow_align,
+        overprint,
+        gradient_mode,
+        pressure: _,
+        tilt: _,
+        bearing: _,
+        rotation: _,
+        wheel: _,
+    } = m;
+    give_fields!(a, b, n: paint, width, cap, join, miter_limit, align, dash, start_arrow, end_arrow, arrow_scale, profile, profile_start, brush, brush_options, opacity, blend, visible, effects, arrow_align, overprint, gradient_mode);
+    if n.profile.is_none() {
+        n.profile_start = 0.0;
+    }
+    // A stroke's own brush settings go with the brush they set: a new brush takes the model's.
+    if a.brush != b.brush {
+        n.brush_options = brush_options.clone();
     }
 }
 
@@ -1171,7 +1179,7 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
         }
     }
     if give_node {
-        changed.apply(m, n);
+        changed.apply(m, n, ctx.check_outline)?;
     }
     Ok(!check_slots)
 }
@@ -1183,8 +1191,10 @@ struct GiveContext<'a> {
     session_id: u64,
     mesh_effect: MeshEffect<'a>,
     result: &'a mut Propagation,
+    check_outline: &'a OutlineCheck<'a>,
 }
 
+type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
 type MeshTransform<'a> = dyn Fn(&Document, NodeId) -> Option<(Affine, Scaling)> + 'a;
 
 fn expanded_here(n: &Node, session_id: u64) -> bool {
@@ -1467,13 +1477,15 @@ pub(crate) struct Propagation {
 /// member that is shown, unlocked and has no placement recorded by the command gets what changed
 /// about it, placed by the members' transforms. → the members it changed so (which
 /// [`Session::edit`] checks stay within the canvas,
-/// as it checks the selection), and why any mesh conversions were refused.
+/// as it checks the selection), and why any mesh conversions were refused. Check each copied
+/// outline before it replaces the peer's geometry and before alignment can change it.
 pub(crate) fn propagate(
     before: &Document,
     d: &mut Document,
     ge: &GlobalEdit,
     selected: [&[NodeId]; 2],
     mesh_effect: MeshEffect<'_>,
+    check_outline: &OutlineCheck<'_>,
 ) -> Result<Propagation> {
     let mut models = ge.members.iter().filter_map(|(id, xf)| {
         let (a, b) = (before.node(*id)?, d.node(*id)?);
@@ -1508,7 +1520,7 @@ pub(crate) fn propagate(
         }
         let Some(mut n) = d.node(*id).cloned() else { continue };
         let placement = *xf * back;
-        let mut ctx = GiveContext { before, doc: d, placement, session_id: ge.id, mesh_effect, result: &mut result };
+        let mut ctx = GiveContext { before, doc: d, placement, session_id: ge.id, mesh_effect, result: &mut result, check_outline };
         let original = (replay_affine && n.children().is_some()).then(|| n.clone());
         let snap = if let Some(snap) = ctx.apply_mesh_effect(was, &model, &mut n)? {
             snap

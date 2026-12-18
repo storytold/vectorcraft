@@ -3,6 +3,7 @@
 //! square to it: scaling by a side handle stretches it along its own width or height. Path
 //! geometry is still baked; Object ▸ Transform ▸ Reset Bounding Box sets the angle back to 0.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
@@ -11,6 +12,10 @@ use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 /// Angles closer than this (degrees) are the same.
 const EPS_DEG: f64 = 1e-6;
+
+/// Answers of [`Node::adds_no_selection_bounds`] by member and whether an enclosing container
+/// paints it, kept for one walk over a subtree.
+type SelectionBoundsSeen = HashMap<(*const Node, bool), bool>;
 
 /// A bounding box square to a frame turned by `angle`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,20 +165,137 @@ impl Node {
         self.bounds_after_transform(symbols, to_frame, visual, true)
     }
 
+    /// Measures this object for sizing or moving it as a selection, in the frame `a` maps document
+    /// coordinates to ([`Node::bounds_in_frame`]). Hidden members move with the object. A member
+    /// clip group adds its frame when it shows art or a containing group paints it. A clip group
+    /// selected on its own keeps its frame when all its contents are hidden. An unclipped group
+    /// selected on its own keeps its editing bounds when all members are hidden.
+    pub fn transform_bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
+        self.transform_bounds_with_member_paint_in(symbols, a, visual, false)
+    }
+
+    /// Measures Transform bounds with `painted` set when an enclosing container paints the
+    /// object's shape. The box includes those member shapes. The caller measures the enclosing
+    /// container's strokes separately.
+    pub fn transform_bounds_with_member_paint_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, painted: bool) -> Option<Rect> {
+        let bounds = self.measure_after_transform(symbols, a, visual, true, true, painted);
+        if bounds.is_none() && self.all_group_members_hidden(painted) {
+            return self.bounds_in_frame(symbols, a, visual);
+        }
+        bounds
+    }
+
+    /// Returns whether this is an unclipped container with no members that add selection bounds.
+    /// `painted` indicates that an enclosing container paints along its members.
+    pub fn all_group_members_hidden(&self, painted: bool) -> bool {
+        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
+            && self.drawn_children().all(|child| child.adds_no_selection_bounds(painted || self.appearance.paints_members()))
+    }
+
+    /// Returns whether this member contributes no selection bounds. A clip group or clip layer
+    /// contributes its frame when it shows art or an enclosing container paints it.
+    pub fn adds_no_selection_bounds(&self, painted: bool) -> bool {
+        self.all_group_members_hidden(painted) || (!painted && self.is_clip_without_art())
+    }
+
+    /// [`Node::adds_no_selection_bounds`], keeping each member's answer in `seen` so one walk over
+    /// a subtree asks once for each member.
+    fn adds_no_selection_bounds_in(&self, painted: bool, seen: &mut SelectionBoundsSeen) -> bool {
+        // Only a group or layer can leave its bounds out, and only its answer needs a subtree walk.
+        if !matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            return false;
+        }
+        let key = (std::ptr::from_ref(self), painted);
+        if let Some(&adds_none) = seen.get(&key) {
+            return adds_none;
+        }
+        let all_hidden = matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && {
+            let painted = painted || self.appearance.paints_members();
+            self.drawn_children().all(|child| child.adds_no_selection_bounds_in(painted, seen))
+        };
+        let adds_none = all_hidden || (!painted && self.is_clip_without_art());
+        seen.insert(key, adds_none);
+        adds_none
+    }
+
+    /// Whether this object, or one of its members, is shown apart from a clipping frame. A hidden
+    /// object or a guide shows nothing. An unclipped group or layer shows art when a member it
+    /// draws does ([`Node::drawn_children`], an Image Trace object's source image in its source
+    /// view included) or when its appearance paints a member's shape. A clip group or layer shows
+    /// art when a member after its clipping path does, when the clipping path paints a background,
+    /// fill or stroke, or when the group's own appearance draws a fill or stroke. Any other object
+    /// shows art.
+    pub fn shows_art(&self) -> bool {
+        self.visible && self.shows_drawn_art()
+    }
+
+    /// [`Node::shows_art`] for an object its container draws, whatever its own visibility.
+    fn shows_drawn_art(&self) -> bool {
+        if self.is_guide() {
+            return false;
+        }
+        match &self.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
+                let paints_members = self.appearance.paints_members();
+                self.drawn_children().any(|child| child.shows_drawn_art() || (paints_members && child.has_member_shape()))
+            }
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                let Some((clip, members)) = children.split_first() else { return false };
+                if members.iter().any(|child| child.shows_art()) || self.appearance.has_drawn_fill() || self.appearance.has_drawn_stroke() {
+                    return true;
+                }
+                let paint = clip.clip_paint();
+                [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| part.visible)
+            }
+            _ => true,
+        }
+    }
+
+    /// Returns whether this visible object supplies a shape for a containing group's paint.
+    fn has_member_shape(&self) -> bool {
+        self.visible
+            && match &self.kind {
+                NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => true,
+                NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => self.geometric_bounds().is_some(),
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                    self.is_compound_shape() || children.iter().any(|child| child.has_member_shape())
+                }
+                _ => crate::live::is_live(self),
+            }
+    }
+
+    /// Whether this is a clip group or clip layer that shows no art ([`Node::shows_art`]), whatever
+    /// its own visibility.
+    fn is_clip_without_art(&self) -> bool {
+        matches!(self.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) && !self.shows_drawn_art()
+    }
+
     fn bounds_after_transform(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool) -> Option<Rect> {
+        self.measure_after_transform(symbols, a, visual, frame, false, false)
+    }
+
+    /// Measures editing bounds, or with `selection`, selection bounds. `painted` keeps clip frames
+    /// used by enclosing appearances when measuring a selection.
+    fn measure_after_transform(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool, selection: bool, painted: bool) -> Option<Rect> {
         match &self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if frame || !self.is_layer() => {
                 // The group's own strokes paint along its members, placed by `a` (as in `visual_bounds`).
-                let stroked = visual && self.appearance.painted_strokes().next().is_some();
-                self.editing_children().iter().filter(|c| !self.is_layer() || c.visible || visual).fold(None, |acc, c| {
-                    let bounds = c.bounds_after_transform(symbols, a, visual, frame);
+                // A selection box also takes in the reach of the group's own contour fills.
+                let fills = selection && self.appearance.fill_outset() > 0.0;
+                let stroked = visual && (fills || self.appearance.painted_strokes().next().is_some());
+                let painted = painted || (selection && self.appearance.paints_members());
+                let measure = |acc, c: &Arc<Node>| {
+                    if selection && c.adds_no_selection_bounds(painted) {
+                        return acc;
+                    }
+                    let bounds = c.measure_after_transform(symbols, a, visual, frame, selection, painted);
                     let own = if stroked && frame {
                         match &c.kind {
                             NodeKind::Repeat(_) if c.visible && !c.is_guide() => {
                                 let outset = self.appearance.outset();
                                 bounds.map(|b| b.inflate(outset, outset))
                             }
-                            _ => c.container_strokes_in_frame(&self.appearance, symbols, a),
+                            _ => c.container_paint_in_frame(&self.appearance, symbols, a, fills, selection.then_some(painted)),
                         }
                     } else if stroked {
                         let mut placed = (**c).clone();
@@ -183,9 +305,14 @@ impl Node {
                         None
                     };
                     union_opt(union_opt(acc, bounds), own)
-                })
+                };
+                if selection {
+                    self.drawn_children().fold(None, measure)
+                } else {
+                    self.editing_children().iter().filter(|c| !self.is_layer() || c.visible || visual).fold(None, measure)
+                }
             }
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !(selection && a == Affine::IDENTITY) => {
                 let clip = children.first()?;
                 if clip.clips_by_overlap() && !(visual && clip.extras().clip_pieces) {
                     let placed = clip.in_measuring_frame(a, frame);
@@ -193,6 +320,13 @@ impl Node {
                 }
                 let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces;
                 clip.bounds_after_transform(symbols, a, visual && stroked, frame)
+            }
+            _ if selection && a == Affine::IDENTITY => {
+                if visual {
+                    self.visual_bounds_with(symbols)
+                } else {
+                    self.geometric_bounds_with(symbols)
+                }
             }
             NodeKind::Intertwine { children } if frame => {
                 children.iter().fold(None, |acc, c| union_opt(acc, c.bounds_after_transform(symbols, a, visual, frame)))
@@ -224,17 +358,76 @@ impl Node {
 
     /// Measure a container's inherited strokes along members in the requested frame.
     pub fn container_strokes_in_frame(&self, appearance: &crate::Appearance, symbols: &SymbolBoxes, frame: Affine) -> Option<Rect> {
-        if !self.visible || self.is_guide() || appearance.painted_strokes().next().is_none() {
+        self.container_paint_in_frame(appearance, symbols, frame, false, None)
+    }
+
+    /// Measures the paint of a container's `appearance` along this member of a selection, in the
+    /// frame `frame` maps document coordinates to. The box includes the container's contour fills
+    /// when `fills` is set. Members that add no selection bounds ([`Node::adds_no_selection_bounds`])
+    /// are left out, as the Transform box leaves them out. `painted` is set when an enclosing
+    /// container paints its members' shapes.
+    pub fn container_paint_on_selection_in_frame(
+        &self,
+        appearance: &crate::Appearance,
+        symbols: &SymbolBoxes,
+        frame: Affine,
+        fills: bool,
+        painted: bool,
+    ) -> Option<Rect> {
+        self.container_paint_in_frame(appearance, symbols, frame, fills, Some(painted))
+    }
+
+    /// [`Node::container_strokes_in_frame`], also measuring the container's contour fills when
+    /// `fills` is set. With `selection` (whether an enclosing container paints its members'
+    /// shapes), members that add no selection bounds ([`Node::adds_no_selection_bounds`]) are left
+    /// out.
+    fn container_paint_in_frame(
+        &self,
+        appearance: &crate::Appearance,
+        symbols: &SymbolBoxes,
+        frame: Affine,
+        fills: bool,
+        selection: Option<bool>,
+    ) -> Option<Rect> {
+        self.container_paint_walk(appearance, symbols, frame, fills, selection, &mut HashMap::new())
+    }
+
+    /// [`Node::container_paint_in_frame`], with `seen` holding the answers of
+    /// [`Node::adds_no_selection_bounds_in`] so the walk asks once for each member.
+    fn container_paint_walk(
+        &self,
+        appearance: &crate::Appearance,
+        symbols: &SymbolBoxes,
+        frame: Affine,
+        fills: bool,
+        selection: Option<bool>,
+        seen: &mut SelectionBoundsSeen,
+    ) -> Option<Rect> {
+        let paints = appearance.painted_strokes().next().is_some() || (fills && appearance.fill_outset() > 0.0);
+        if !self.visible || self.is_guide() || !paints {
             return None;
         }
         match &self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => {
-                self.editing_children().iter().filter_map(|c| c.container_strokes_in_frame(appearance, symbols, frame)).reduce(|a, b| a.union(b))
+                // Hidden members paint nothing, so the drawn members give the same box as all of them.
+                let selection = selection.map(|painted| painted || self.appearance.paints_members());
+                // A group whose members all add no selection bounds is measured by its editing
+                // bounds ([`Node::transform_bounds_in`]), so the paint follows all its members.
+                let selection = selection.filter(|painted| self.drawn_children().any(|c| !c.adds_no_selection_bounds_in(*painted, seen)));
+                self.drawn_children()
+                    .filter_map(|c| {
+                        if selection.is_some_and(|painted| c.adds_no_selection_bounds_in(painted, seen)) {
+                            return None;
+                        }
+                        c.container_paint_walk(appearance, symbols, frame, fills, selection, seen)
+                    })
+                    .reduce(|a, b| a.union(b))
             }
             NodeKind::Repeat(repeat) => {
                 let outset = appearance.outset();
                 repeat.bounds_in_frame(symbols, frame, true).map(|b| b.inflate(outset, outset))
             }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if frame == Affine::IDENTITY => self.painted_by_container(appearance, Some(symbols)),
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                 let placed = self.in_measuring_frame(frame, true);
                 placed.painted_by_container(appearance, Some(symbols))

@@ -438,6 +438,418 @@ fn selecting_symbol_instances_during_a_panel_fields_preview_ends_the_type_edit()
     assert_eq!(s.tool_options()["editing"], serde_json::Value::Null);
 }
 
+/// A copy made inside a dialog's preview, before an edit from outside the dialog changes its document, is journaled
+/// before that edit: a replay copies the art the preview showed, and the document and the selection replay as they
+/// were left, whether the dialog is then committed or canceled.
+#[test]
+fn a_dialog_rebase_journals_the_commands_run_inside_its_preview() {
+    for commit in [false, true] {
+        for delete in [false, true] {
+            let at = format!("commit {commit}, delete {delete}");
+            let (mut s, target, other) = two_squares(true);
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            let previous = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            let start = s.journal.len();
+            s.begin_interaction("Transform").unwrap();
+            s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+            let batch = json!({"commands": [
+                {"command": "object.transform", "params": {"ids": [target.0], "matrix": [1, 0, 0, 1, 30, 15]}},
+                {"command": "select.set", "params": {"ids": [target.0]}}
+            ]});
+            s.preview("command.batch", &batch).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+            assert_ne!(copied, previous, "{at}: the copy holds the previewed square");
+            let base = s.doc().unwrap().doc.clone();
+            if delete {
+                s.execute("edit.clear", &json!({"ids": [target.0]})).unwrap();
+            } else {
+                s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+            }
+            assert_ne!(s.doc().unwrap().doc, base, "{at}: the outside edit changes the document");
+            let rebased = s.doc().unwrap().doc.clone();
+            if commit {
+                s.commit_interaction().unwrap();
+            } else {
+                s.cancel_interaction().unwrap();
+                assert_eq!(s.doc().unwrap().doc, rebased, "{at}: a cancel leaves the outside edit without the preview");
+            }
+            assert_eq!(s.execute("clipboard.exportSvg", &json!({})).unwrap(), copied, "{at}: the copy stays");
+            replay_from(&s, start, &mut replayed);
+            assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "{at}");
+            assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection, "{at}");
+            assert_eq!(replayed.doc().unwrap().history.undo.len(), s.doc().unwrap().history.undo.len(), "{at}");
+            assert_eq!(replayed.paint, s.paint, "{at}");
+            assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), copied, "{at}: the replay copies the preview");
+            // An action plays a batch's steps one by one, so it leaves out the preview a replay takes back.
+            let action = s.journal_for_action(start);
+            assert!(action.iter().all(|(_, p)| p.get("discardedPreview").is_none()), "{at}");
+            assert_eq!(action.len() + 1, s.journal.len() - start, "{at}: only the preview's entry is left out");
+            let mut action_played = Session::new();
+            for (id, p) in s.journal.iter().take(start) {
+                action_played.replay(id, p).unwrap();
+            }
+            for (id, p) in &action {
+                action_played.replay(id, p).unwrap();
+            }
+            assert_eq!(action_played.doc().unwrap().doc, s.doc().unwrap().doc, "{at}: the action leaves the preview off");
+        }
+    }
+}
+
+/// A dialog's preview that sets only the new-art fill, with a copy made inside it, replays with the fill the dialog's
+/// cancel puts back after an edit from outside the dialog changed its document.
+#[test]
+fn a_rebased_defaults_only_preview_replays_with_the_fill_its_cancel_leaves() {
+    let (mut s, _, other) = two_squares(true);
+    s.prefs.new_art_basic = true;
+    let mut replayed = Session::new();
+    replayed.prefs.new_art_basic = true;
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Fill").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("paint.setFill", &json!({"color": "#00ffff", "defaultsOnly": true})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.paint, s.paint, "the replay leaves the fill the cancel put back");
+}
+
+/// An undo group canceled from outside a dialog's preview takes the entries the preview acted on out of the journal (here
+/// the square it previews), so the copy made inside the preview is not journaled either, and the journal still replays.
+#[test]
+fn a_canceled_undo_group_leaves_a_dialog_previews_copy_out_of_the_journal() {
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+    let drawn = s.doc().unwrap().selection.objects[0];
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [drawn.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(drawn).is_none(), "the cancel takes the drawn square back");
+    s.commit_interaction().unwrap();
+    let entries = s.journal.since(start);
+    assert!(!entries.iter().any(|(_, p)| p.get("discardedPreview").is_some()), "{entries:?}");
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// A copy made inside a dialog's preview of art an open undo group drew is journaled in that group when an edit from
+/// outside the dialog changes its document, so canceling the group afterwards drops it with the art, and the journal
+/// still replays.
+#[test]
+fn a_rebased_dialog_previews_copy_leaves_the_journal_with_its_canceled_undo_group() {
+    let (mut s, _, other) = two_squares(true);
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+    let drawn = s.doc().unwrap().selection.objects[0];
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [drawn.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(drawn).is_none(), "the cancel takes the drawn square back");
+    s.commit_interaction().unwrap();
+    assert!(!s.journal.iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy leaves with the group");
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// A dialog's preview that paints the selection and makes another layer current, with a copy made inside it, replays
+/// with the Recent Colors and the current layer the dialog's cancel leaves after an edit from outside the dialog
+/// changed its document.
+#[test]
+fn a_rebased_dialog_preview_replays_with_the_recent_colors_and_layer_its_cancel_leaves() {
+    let (mut s, target, _) = two_squares(true);
+    let first = s.doc().unwrap().active_layer.unwrap();
+    let added = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Fill").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let batch = json!({"commands": [
+        {"command": "paint.setFill", "params": {"ids": [target.0], "color": "#ff0000"}},
+        {"command": "layer.setCurrent", "params": {"id": added}}
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // An edit that selects nothing, so no selection step makes a layer current.
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#101010"})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    assert_eq!(s.doc().unwrap().active_layer, Some(first), "the cancel makes the first layer current again");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.recent_colors, s.recent_colors, "the canceled fill is not a recent color");
+    assert_eq!(replayed.last_solid, s.last_solid);
+    assert_eq!(replayed.doc().unwrap().active_layer, s.doc().unwrap().active_layer, "the first layer is current");
+}
+
+/// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops
+/// the square the batch drew leaves the copy made inside the preview of that square out of the journal too, and the
+/// journal still replays.
+#[test]
+fn a_canceled_undo_group_that_rewrites_a_batch_leaves_a_dialog_previews_copy_out_of_the_journal() {
+    let (mut s, _, _) = two_squares(true);
+    let first = s.doc().unwrap().active_layer.unwrap();
+    let added = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+    // A group the app begins (a scrubbed field) has no journal entry of its own that the cancel removes.
+    s.begin_undo_group();
+    let batch = json!({"commands": [
+        {"command": "shape.rectangle", "params": {"x": 200, "y": 200, "width": 30, "height": 30}},
+        {"command": "layer.setCurrent", "params": {"id": added}}
+    ]});
+    s.execute("command.batch", &batch).unwrap();
+    let drawn = s.doc().unwrap().selection.objects[0];
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [drawn.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(drawn).is_none(), "the cancel takes the drawn square back");
+    let layer_step = |(id, p): &(String, serde_json::Value)| {
+        id == "command.batch" && p["commands"].as_array().is_some_and(|c| c.len() == 1 && c[0]["command"] == "layer.setCurrent")
+    };
+    assert!(s.journal.iter().any(layer_step), "the batch keeps its layer step");
+    s.commit_interaction().unwrap();
+    assert!(!s.journal.iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy leaves with the square");
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// A dialog's preview, with a copy made inside it, that Deselect from outside the dialog takes off the document while
+/// an undo group with nothing in it yet is open and a step can be redone replays with the group as the live session
+/// has it, so a Redo and a canceled group then leave the same document.
+#[test]
+fn a_rebased_dialog_preview_replays_with_the_undo_group_as_it_was() {
+    let (mut s, target, other) = two_squares(true);
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [target.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.doc().unwrap().history.undo.len(), s.doc().unwrap().history.undo.len());
+    assert_eq!(replayed.doc().unwrap().history.redo.len(), s.doc().unwrap().history.redo.len());
+}
+
+/// A dialog's preview that changes the color mode, with a copy made inside it, that Deselect from outside the dialog
+/// takes off the document leaves the paints the earlier color mode change recorded, so its Undo and Redo replay with
+/// the paints they have in the live session.
+#[test]
+fn a_rebased_color_mode_preview_replays_without_changing_the_earlier_steps_paints() {
+    let (mut s, _, _) = two_squares(true);
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ffff", "defaultsOnly": true})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Document Color Mode").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("command.batch", &json!({"commands": [{"command": "file.documentColorMode", "params": {"mode": "rgb"}}]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.paint, s.paint, "Redo puts back the paints the color mode change recorded");
+}
+
+/// A swatch renamed by a dialog's preview, with a copy made inside it, reaches no swatch change record when the
+/// preview is taken back after an edit from outside the dialog, in the live session and in a replay.
+#[test]
+fn a_rebased_dialog_preview_replays_without_its_swatch_rename() {
+    let (mut s, _, other) = two_squares(true);
+    s.execute("swatch.new", &json!({"name": "Teal", "color": "#008080"})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(s.take_swatch_renames(), replayed.take_swatch_renames());
+    let start = s.journal.len();
+    s.begin_interaction("Swatch Options").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("swatch.edit", &json!({"name": "Teal", "newName": "Preview teal"})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    assert_eq!(s.take_swatch_renames(), vec![], "the live preview's rename is not recorded");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.take_swatch_renames(), vec![], "the replayed preview's rename is not recorded");
+}
+
+/// A save made inside a dialog's preview that changes no art dates the document, and a replay of the rebased preview
+/// keeps those dates. A Caps Lock step in the preview leaves the host's override flag alone in the replay too.
+#[test]
+fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-save");
+    let (mut s, target, other) = two_squares(true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let batch = json!({"commands": [
+        {"command": "select.set", "params": {"ids": [target.0, other.0]}},
+        {"command": "view.capsLock", "params": {"on": true}}
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    let path = dir.join("preview.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": path, "modified": 2_000_000_100})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(2_000_000_100), "the save dates the document");
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(2_000_000_100), "the dates stay after the cancel");
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the save is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "the replay keeps the save's dates");
+    assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+    assert_eq!(replayed.caps_lock_set, s.caps_lock_set, "the preview's Caps Lock step sets no override");
+}
+
+/// A dialog's preview whose edits cancel out, with a copy made inside it, replays on a saved document so that undoing the
+/// outside edit that rebased the preview leaves the replayed document saved, as it leaves the live one.
+#[test]
+fn a_rebased_dialog_preview_that_cancels_out_replays_with_the_saved_document() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-saved");
+    let (mut s, target, other) = two_squares(true);
+    let path = dir.join("saved.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert!(!replayed.doc().unwrap().is_dirty(), "the replay saves the document");
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let batch = json!({"commands": [
+        {"command": "object.move", "params": {"ids": [target.0], "dx": 10, "dy": 0}},
+        {"command": "object.move", "params": {"ids": [target.0], "dx": -10, "dy": 0}}
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    s.execute("edit.undo", &json!({})).unwrap();
+    replayed.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().is_dirty(), "the undo returns the live document to the saved one");
+    assert!(!replayed.doc().unwrap().is_dirty(), "the undo returns the replayed document to the saved one");
+}
+
+/// A Save As inside a dialog's preview that changes only the selection, stamping the dates the document already has,
+/// leaves the document saved after Deselect from outside the dialog and a cancel, in the live session and in a replay.
+#[test]
+fn a_rebased_dialog_previews_save_with_the_same_dates_replays_as_saved() {
+    let dir = vectorcraft_testkit::TempDir::new("rebased-preview-same-dates");
+    let (mut s, _, other) = two_squares(true);
+    let first = dir.join("first.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": first, "modified": 2_000_000_100})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    let second = dir.join("second.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.saveAs", &json!({"path": second, "modified": 2_000_000_100})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the save is journaled");
+    assert!(!s.doc().unwrap().is_dirty(), "the live document stays saved");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert!(!replayed.doc().unwrap().is_dirty(), "the replayed document stays saved");
+}
+
+/// `prefs.import` is refused as a dialog's preview, which takes back the preview before it as any failed preview does,
+/// so a copy made inside the dialog and an edit from outside it leave a journal that replays.
+#[test]
+fn a_dialog_refuses_prefs_import_as_its_preview() {
+    let (mut s, target, other) = two_squares(true);
+    let base = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Preferences").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.transform", &json!({"ids": [target.0], "matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"uiAccent": "green"}}).to_string();
+    let e = s.preview("prefs.import", &json!({"data": file})).unwrap_err().to_string();
+    assert!(e.contains("`prefs.import` runs on its own, not as a preview"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, base, "the refusal takes back the earlier preview");
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    let mut replayed = Session::new();
+    for (id, p) in s.journal.iter() {
+        replayed.replay(id, p).unwrap_or_else(|e| panic!("{id} replays: {e}"));
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// Canceling an undo group of another document from outside a dialog's preview leaves the copy made inside the preview
+/// in the journal, so a replay copies what the live copy copied.
+#[test]
+fn canceling_another_documents_undo_group_keeps_a_dialog_previews_copy() {
+    let (mut s, _, other) = two_squares(true);
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 30, "height": 30})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).ok(), Some(copied), "the replay copies the preview");
+}
+
 /// Every object of the first layer but `other`, as the document has it.
 fn others(s: &Session, other: NodeId) -> Vec<vectorcraft_doc::Node> {
     let d = &s.doc().unwrap().doc;

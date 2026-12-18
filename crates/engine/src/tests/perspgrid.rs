@@ -513,6 +513,263 @@ fn snap_to_grid_lands_drawn_and_moved_art_on_gridlines() {
     }
 }
 
+/// `select: false` on the drawn shape changes only the selection: a shape whose projection
+/// reaches past the canvas is refused either way, and the documents stay alike.
+#[test]
+fn drawing_in_perspective_checks_the_projected_shape_even_when_it_stays_unselected() {
+    let objects = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |c| c.len())).sum::<usize>();
+    let start = || {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        s
+    };
+    let (mut selected, mut unselected) = (start(), start());
+    let prior = unselected.doc().unwrap().selection.objects.clone();
+    let g = grid(&selected);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    // Toward the far side of the left plane a wide enough rectangle's corner runs off the canvas.
+    let draw = |s: &mut Session, width: f64, select: bool| {
+        let rect = json!({"x": at[0], "y": at[1], "width": width, "height": 10, "select": select});
+        s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": rect, "plane": "left", "at": at, "snap": false}))
+    };
+    let out_of_range = |e: &EngineError| e.to_string().contains("coordinates out of range");
+    let mut refused = 0;
+    for i in 0..5000 {
+        let width = 615.0 + 0.002 * f64::from(i);
+        match (draw(&mut selected, width, true), draw(&mut unselected, width, false)) {
+            (Ok(_), Ok(_)) => {
+                assert_eq!(unselected.doc().unwrap().selection.objects, prior, "{width}: the drawn shape stays unselected");
+                run(&mut selected, "edit.undo", json!({}));
+                run(&mut unselected, "edit.undo", json!({}));
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(out_of_range(&a), out_of_range(&b), "{width}: {a} / {b}");
+                refused += usize::from(out_of_range(&a));
+            }
+            (a, b) => panic!("{width}: selected {a:?}, unselected {b:?}"),
+        }
+        assert_eq!((objects(&selected), undo_len(&selected)), (objects(&unselected), undo_len(&unselected)), "{width}");
+        assert_eq!(unselected.doc().unwrap().selection.objects, prior, "{width}");
+    }
+    assert!(refused > 0, "some widths reach past the canvas");
+}
+
+/// A drawing in perspective that is refused leaves the document, its selection and its undo and
+/// redo steps as they were, whether or not the shape would be selected; one that is kept is one
+/// undo step.
+#[test]
+fn a_refused_drawing_in_perspective_leaves_the_document_and_its_history_as_they_were() {
+    let start = || {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+        s
+    };
+    let mut s = start();
+    let g = grid(&s);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    let draw = |s: &mut Session, width: f64, select: bool| {
+        let rect = json!({"x": at[0], "y": at[1], "width": width, "height": 10, "select": select});
+        s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": rect, "plane": "left", "at": at, "snap": false}))
+    };
+    let out_of_range = |e: &EngineError| e.to_string().contains("coordinates out of range");
+    // Toward the far side of the left plane a wide enough rectangle's corner runs off the canvas.
+    let mut probe = start();
+    let width = (0..5000)
+        .map(|i| 615.0 + 0.002 * f64::from(i))
+        .find(|&w| match draw(&mut probe, w, true) {
+            Ok(_) => {
+                run(&mut probe, "edit.undo", json!({}));
+                false
+            }
+            Err(e) => out_of_range(&e),
+        })
+        .expect("some width reaches past the canvas");
+
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "edit.undo", json!({}));
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        ((*st.doc).clone(), st.selection.objects.clone(), st.history.step(), st.history.undo.len(), st.history.redo.len())
+    };
+    let before = state(&s);
+    assert_eq!(before.4, 1, "a step to redo");
+    // Refused before it changes anything, it leaves the revision too: nothing needs redrawing.
+    let revision = s.doc().unwrap().revision;
+    assert!(s.execute("perspective.draw", &json!({})).is_err());
+    assert!(state(&s) == before && s.doc().unwrap().revision == revision, "a bad param changes nothing");
+    for select in [true, false] {
+        let error = draw(&mut s, width, select).unwrap_err();
+        assert!(out_of_range(&error), "{select}: {error}");
+        assert!(state(&s) == before, "{select}: the refused drawing left nothing behind");
+    }
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |c| c.len())).sum::<usize>(), 2, "the step kept to redo");
+
+    let kept = state(&s);
+    draw(&mut s, 100.0, false).unwrap();
+    assert_eq!(undo_len(&s), kept.3 + 1, "one step");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.as_ref() == &kept.0, "one undo takes the drawing back");
+}
+
+/// A failed projection rolls back the shape and keeps deferred typing as its own edit.
+#[test]
+fn a_refused_drawing_in_perspective_keeps_deferred_typing() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let g = grid(&s);
+    // The flat rectangle's left edge lies on the left plane's vanishing line.
+    let rect = json!({"x": g.vp_left, "y": g.horizon + 100.0, "width": 20, "height": 10});
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original", "size": 20}))["id"].as_u64().unwrap());
+    let text = |s: &Session| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t.plain_text(),
+        _ => panic!("the object should be text"),
+    };
+    let view = ViewInfo::default();
+    s.prefs.real_time_drawing = false;
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": "Original".len()}));
+    s.tool_text("Pending", view).unwrap();
+    assert!(s.unapplied_interaction_preview().is_some());
+    assert_eq!(text(&s), "Original");
+    let steps = undo_len(&s);
+
+    let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "snap": false});
+    let error = s.execute("perspective.draw", &params).unwrap_err();
+    assert!(error.to_string().contains("beyond the plane's horizon"), "{error}");
+    assert!(!s.in_interaction());
+    assert_eq!(text(&s), "Pending");
+    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 1);
+    assert_eq!(undo_len(&s), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "Original");
+}
+
+#[test]
+fn a_perspective_arc_records_easing_only_on_the_drawing() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let g = grid(&s);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    let id = run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original"}))["id"].clone();
+    let view = ViewInfo::default();
+    s.prefs.real_time_drawing = false;
+    s.prefs.ease_arc_ends = true;
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id, "start": 0, "end": "Original".len()}));
+    s.tool_text("Pending", view).unwrap();
+    let start = s.journal.len();
+
+    let arc = json!({"x1": 0, "y1": 0, "x2": 20, "y2": 10, "slope": 50});
+    run(&mut s, "perspective.draw", json!({"command": "shape.arc", "params": arc, "plane": "left", "at": at, "snap": false}));
+
+    let steps = s.journal_for_action(start);
+    assert_eq!(steps[0].0, "text.editRange");
+    assert!(steps[0].1.get("easeEnds").is_none(), "{steps:?}");
+    assert_eq!(steps[1].0, "perspective.draw");
+    assert_eq!(steps[1].1["params"]["easeEnds"], true);
+}
+
+#[test]
+fn a_refused_edit_preflight_preserves_the_outer_journal_notes() {
+    let mut s = session();
+    s.note_depth = s.depth;
+    s.note_journal("outer", json!(true));
+    let error = s.check_before_edit(|s| {
+        s.note_journal("outer", json!(false));
+        s.note_journal("preflight", json!(true));
+        Err(crate::EngineError::Other("refused before editing".into()))
+    });
+    assert!(error.is_err());
+    assert_eq!(s.journal_note, serde_json::from_value(json!({"outer": true})).unwrap());
+}
+
+/// A malformed drawing request is refused before it commits deferred typing.
+#[test]
+fn a_malformed_drawing_request_leaves_deferred_typing_pending() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original", "size": 20}))["id"].as_u64().unwrap());
+    let view = ViewInfo::default();
+    s.prefs.real_time_drawing = false;
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": "Original".len()}));
+    s.tool_text("Pending", view).unwrap();
+    let steps = undo_len(&s);
+
+    let params = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 10}, "plane": "sideways"});
+    assert!(s.execute("perspective.draw", &params).is_err());
+    assert!(s.execute("perspective.draw", &json!({"command": "text.create", "plane": "left"})).is_err());
+    for (command, shape) in [
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 10, "select": "no"})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 10, "sides": 3})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": "wide", "height": 10})),
+        ("shape.ellipse", json!({"x": 0, "y": 0, "width": 20, "height": 10, "anchors": 1})),
+    ] {
+        let params = json!({"command": command, "params": shape, "plane": "left"});
+        assert!(s.execute("perspective.draw", &params).is_err(), "{params}");
+        assert!(s.unapplied_interaction_preview().is_some(), "{params}: the typing is still pending");
+    }
+
+    assert_eq!(undo_len(&s), steps);
+}
+
+/// A script's savepoint can roll back a successful draw and restore all pending redo steps.
+#[test]
+fn a_perspective_drawing_keeps_redo_for_the_enclosing_script_savepoint() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let g = grid(&s);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    let ids = [10, 40].map(|x| NodeId(run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap()));
+    for _ in 0..ids.len() {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc().unwrap().history.redo.len(), ids.len());
+    let save = crate::script::Savepoint::take(&mut s, "perspective.draw");
+    let rect = json!({"x": at[0], "y": at[1], "width": 100, "height": 10});
+    let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "at": at, "snap": false});
+    let drawn = NodeId(run(&mut s, "perspective.draw", params)["id"].as_u64().unwrap());
+    assert!(s.doc().unwrap().doc.node(drawn).is_some());
+
+    // Reject the result after the draw, as the script does when it exceeds its growth budget.
+    assert!(save.restore(&mut s));
+    assert!(s.doc().unwrap().doc.node(drawn).is_none());
+    for id in ids {
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc().unwrap().selection.objects, [id]);
+    }
+}
+
+/// Inside a script's savepoint, a refused projection leaves the undo and redo steps as they were
+/// and the savepoint still holds the history.
+#[test]
+fn a_refused_drawing_inside_a_script_savepoint_leaves_its_history_as_it_was() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let g = grid(&s);
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo) = (undo_len(&s), s.doc().unwrap().history.redo.len());
+    assert_eq!(redo, 1);
+    let save = crate::script::Savepoint::take(&mut s, "perspective.draw");
+    // The flat rectangle's left edge lies on the left plane's vanishing line.
+    let rect = json!({"x": g.vp_left, "y": g.horizon + 100.0, "width": 20, "height": 10});
+    let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "snap": false});
+    let error = s.execute("perspective.draw", &params).unwrap_err();
+    assert!(error.to_string().contains("beyond the plane's horizon"), "{error}");
+
+    let history = &s.doc().unwrap().history;
+    assert_eq!((history.undo.len(), history.redo.len()), (undo, redo));
+    assert!(history.held, "the savepoint keeps its hold");
+    save.keep(&mut s);
+    assert!(!s.doc().unwrap().history.held);
+}
+
 #[test]
 fn grid_overlays_use_the_colours_opacity_and_rulers() {
     let mut s = session();
@@ -561,6 +818,7 @@ fn screen() -> ScreenFrame {
         right: craft_geom::Vec2::new(0.5, 0.0),
         down: craft_geom::Vec2::new(0.0, 0.5),
         size: (1000.0, 700.0),
+        bars: (0.0, 0.0),
     }
 }
 
@@ -622,6 +880,54 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
     assert_eq!(grid(&s).plane, Plane::Left, "a hidden widget takes no clicks");
     assert!(s.execute("perspective.widget.options", &json!({"position": "middle"})).is_err());
     assert!(s.execute("perspective.widget.options", &json!({"show": "yes"})).is_err());
+}
+
+#[test]
+fn the_hide_grid_button_beside_the_plane_widget_hides_the_grid() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    for zoom in [0.5, 2.0] {
+        let view = ViewInfo {
+            zoom,
+            screen: Some(ScreenFrame { right: craft_geom::Vec2::new(1.0 / zoom, 0.0), down: craft_geom::Vec2::new(0.0, 1.0 / zoom), ..screen() }),
+            ..Default::default()
+        };
+        for corner in WidgetCorner::ALL {
+            run(&mut s, "perspective.widget.options", json!({"position": corner.id()}));
+            for tool in ["perspectiveGrid", "perspectiveSelection"] {
+                s.select_tool(tool, view).unwrap();
+                assert!(grid(&s).visible, "{tool}: choosing it shows the grid");
+                run(&mut s, "perspective.plane.set", json!({"plane": "right"}));
+                let d = &s.doc().unwrap().doc;
+                let place = WidgetPlace { screen: view.screen.as_ref(), corner };
+                let q = grid(&s).hide_button_at(d, 1.0 / view.zoom, place).unwrap();
+                let x = Point::new((q[0].x + q[2].x) / 2.0, (q[0].y + q[2].y) / 2.0);
+                let dot = face(&s, view, corner, Plane::None);
+                let what = format!("{zoom} {corner:?} {tool}");
+                // The dot only clears the active plane.
+                let n = undo_len(&s);
+                click(&mut s, dot, view);
+                assert_eq!(grid(&s).plane, Plane::None, "{what}");
+                assert!(grid(&s).visible, "{what}");
+                // The Hide Grid button hides the grid, with no undo step, and selects nothing.
+                click(&mut s, x, view);
+                assert!(!grid(&s).visible, "{what}");
+                assert_eq!(undo_len(&s), n, "{what}");
+                assert!(s.doc().unwrap().selection.is_empty(), "{what}");
+                assert!(!s.overlays(view).iter().any(|o| matches!(o, Overlay::GridLine { .. })), "{what}: no grid lines drawn");
+                run(&mut s, "perspective.grid.show", json!({"visible": true}));
+            }
+        }
+    }
+    // A hidden widget has no Hide Grid button.
+    run(&mut s, "perspective.widget.options", json!({"show": false, "position": "topLeft"}));
+    let view = windowed();
+    let q = grid(&s)
+        .hide_button_at(&s.doc().unwrap().doc, 1.0 / view.zoom, WidgetPlace { screen: view.screen.as_ref(), corner: WidgetCorner::TopLeft })
+        .unwrap();
+    s.select_tool("selection", view).unwrap();
+    click(&mut s, Point::new((q[0].x + q[2].x) / 2.0, (q[0].y + q[2].y) / 2.0), view);
+    assert!(grid(&s).visible);
 }
 
 #[test]

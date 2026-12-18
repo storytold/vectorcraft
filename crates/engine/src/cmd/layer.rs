@@ -201,7 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Target",
             [],
             None,
-            "{id, add?: bool} or {range: [id…], add?: bool} target a layer, group or object as clicking its target circle in the Layers panel does: a layer gets its visible, unlocked art (its sublayers' too) selected and becomes the current layer, and appearance.*, effect.*, transparency.* and the opacity-mask commands without `ids` then act on the layer itself; anything else is selected. `add` (Ctrl/Cmd-click): the item joins the selection, or leaves it when all selected; nothing is targeted. `range` (Shift-click, the rows from the last circle clicked to this one): the art of every listed row that is visible, unlocked and inside the isolated group is selected, or added to the selection with `add` (Shift+Ctrl/Cmd-click); nothing is targeted. Any other selection change ends the targeting (`document.inspect` → target) → {id, selected: [..]} (with `range`: {range, selected})",
+            "{id, add?: bool, preserveSelection?: bool} or {range: [id…], add?: bool} target a layer, group or object as clicking its target circle in the Layers panel does: a layer gets its visible, unlocked art (its sublayers' too) selected and becomes the current layer, and appearance.*, effect.*, transparency.* and the opacity-mask commands without `ids` then act on the layer itself; anything else is selected. `add` (Ctrl/Cmd-click): the item joins the selection, or leaves it when all selected; nothing is targeted. `range` (Shift-click, the rows from the last circle clicked to this one): the art of every listed row that is visible, unlocked and inside the isolated group is selected, or added to the selection with `add` (Shift+Ctrl/Cmd-click); nothing is targeted. With `preserveSelection: true`, target a single layer, keep the selection's objects and points, and end editing of any selected symbol part, Objects on Path member or type path. Cannot be combined with a range or `add: true`. Any other selection change ends the targeting (`document.inspect` → target) → {id, selected: [..]} (with `range`: {range, selected})",
             has_doc,
             target
         ),
@@ -353,6 +353,9 @@ fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
             }
         } else {
             let name = if xml_id { vectorcraft_doc::xml_id::to_object_name(v) } else { v.to_string() };
+            if n.extras().auto_layer_name.is_some() {
+                n.extras_mut().auto_layer_name = None;
+            }
             n.name = Some(name.chars().take(512).collect());
         }
     }
@@ -410,7 +413,11 @@ fn changes_options(n: &Node, p: &Value, xml_id: bool) -> bool {
         NodeKind::Layer { color, template, printable, preview, dim_images, .. } => Some((*color, *template, *printable, *preview, *dim_images)),
         _ => None,
     };
-    after.name != n.name || after.visible != n.visible || after.locked != n.locked || options(&after) != options(n)
+    after.extras().auto_layer_name != n.extras().auto_layer_name
+        || after.name != n.name
+        || after.visible != n.visible
+        || after.locked != n.locked
+        || options(&after) != options(n)
 }
 
 /// Bad values in Layer Options params, as an error for `cmd`.
@@ -455,7 +462,11 @@ fn paste_remembers_layers(s: &mut Session, p: &Value) -> Result<Value> {
 /// The Layers panel's target circle.
 fn target(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.target";
+    let preserve = switch_or(p, "preserveSelection", false, C)?;
     if let Some(ids) = ids_param(p, "range", C)? {
+        if preserve {
+            return Err(bad(C, "`preserveSelection` needs a single layer id"));
+        }
         return target_range(s, p, ids);
     }
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -469,15 +480,27 @@ fn target(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let layer = n.is_layer();
     let rows = st.layer_rows.clone();
-    if switch_or(p, "add", false, C)? {
+    let add = switch_or(p, "add", false, C)?;
+    if preserve {
+        if !layer || add {
+            return Err(bad(C, "`preserveSelection` needs a layer id with `add` off"));
+        }
+        s.select(|_, sel| {
+            sel.symbol_part = None;
+            sel.on_path_member = None;
+            sel.type_paths.clear();
+            sel.target = Some(id);
+        })?;
+    } else if add {
         s.select(|d, sel| sel.toggle_target(d, id))?;
     } else {
         s.select(|d, sel| sel.set_target(d, id))?;
     }
+    let make_current = layer && !s.restoring_selection;
     let st = s.doc_mut()?;
     // Targeting doesn't change which rows are highlighted.
     st.layer_rows = rows;
-    if layer {
+    if make_current {
         st.active_layer = Some(id);
     }
     Ok(json!({ "id": id.0, "selected": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
@@ -714,12 +737,21 @@ fn highlight(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.setProps";
     let xml_id = s.prefs.identify_objects_by == "xmlId";
-    check_options(C, p, xml_id)?;
     // A ruler guide's row takes visible and locked: its own eye and lock.
     let ids = rows_or_guides_param(s, p, C, true)?;
     if ids.is_empty() {
         return Err(bad(C, "no rows"));
     }
+    // An explicit assignment of the stored name makes an automatic name authored.
+    // It needs no XML ID conversion, even when the stored name contains spaces.
+    let same_automatic_name = str_param(p, "name").is_some_and(|name| {
+        s.doc().is_ok_and(|st| {
+            ids.iter().all(|id| st.doc.node(*id).is_some_and(|n| n.name.as_deref() == Some(name)))
+                && ids.iter().any(|id| st.doc.node(*id).is_some_and(|n| n.extras().auto_layer_name.is_some()))
+        })
+    });
+    let xml_id = xml_id && !same_automatic_name;
+    check_options(C, p, xml_id)?;
     if let Some(v) = str_param(p, "name").filter(|v| !v.trim().is_empty()) {
         let name = if xml_id { vectorcraft_doc::xml_id::to_object_name(v) } else { v.to_string() };
         super::buildcmds::check_part_name(&s.doc()?.doc, &ids, &name)?;
@@ -1171,7 +1203,7 @@ fn video_pixel_aspect(p: &Value, cmd: &str) -> Result<Option<f64>> {
     }
 }
 
-fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
     let d0 = &s.doc()?.doc;
     let def = d0.default_new_artboard_rect();
     let color = artboard_color(p, "artboard.new")?.flatten();

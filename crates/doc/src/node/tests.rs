@@ -12,6 +12,7 @@ fn extras_are_written_flat_in_order() {
         let mut e = n.extras_mut();
         e.mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true)));
         e.trace = Some(Box::new(serde_json::json!({"preset": "p"})));
+        e.auto_layer_name = Some(6);
         e.series_index = Some(2);
         e.graph_design_art = true;
         e.type_outlines = true;
@@ -60,6 +61,7 @@ fn extras_are_written_flat_in_order() {
         "appearance",
         "mask",
         "trace",
+        "auto_layer_name",
         "series_index",
         "graph_design_art",
         "type_outlines",
@@ -823,7 +825,65 @@ fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both
     n.extras_mut().perspective = Some(Box::new(perspective));
     let projected = n.geometric_bounds().unwrap();
     assert_ne!(projected, flat);
-    assert_eq!(n.visual_bounds(), Some(projected.inflate(margins.x, margins.x)));
+    // The canvas outlines strokes under uneven scaling and projects them with the glyphs.
+    let h = n.projection().unwrap();
+    let reach = h.map_rect_bbox(flat.inflate(margins.x, margins.y)).unwrap();
+    let side = |near: f64, far: f64| near.max(far).max(margins.x);
+    let (mx, my) = (side(projected.x0 - reach.x0, reach.x1 - projected.x1), side(projected.y0 - reach.y0, reach.y1 - projected.y1));
+    assert!(mx > margins.x, "the projection widens the left side of the stroke");
+    assert_eq!(n.visual_bounds(), Some(projected.inflate(mx, my)));
+}
+
+/// Strokes outlined under uneven scaling grow with a projection that enlarges them, while their
+/// contour distance stays in document units.
+#[test]
+fn perspective_type_visual_bounds_take_in_strokes_the_projection_enlarges() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::text::{CharStyle, TextObject};
+    let contour = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    }));
+    let style = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+    t.xf = Affine::scale_non_uniform(2.0, 3.0) * t.xf;
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(perspective));
+    let projected = n.geometric_bounds().unwrap();
+    // Half of the 4 pt weight, stretched 2 × and 3 ×, enlarged 4 ×, plus the 20 pt contour.
+    let v = n.visual_bounds().unwrap();
+    let grown = [projected.x0 - v.x0, v.x1 - projected.x1, projected.y0 - v.y0, v.y1 - projected.y1];
+    for (got, want) in grown.into_iter().zip([36.0, 36.0, 44.0, 44.0]) {
+        assert!((got - want).abs() < 1e-9, "grew {grown:?}, want 36 across and 44 down");
+    }
+}
+
+/// Projected type keeps the full outward contour distance on fills and strokes at any scale.
+#[test]
+fn perspective_type_visual_bounds_keep_the_whole_contour_distance() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::text::{CharStyle, TextObject};
+    let contour = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    }));
+    let fill = CharStyle { fill: contour.clone(), ..Default::default() };
+    let stroke = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
+    for (style, scale, grow, flat_grow) in [(fill, 0.25, 20.0, 5.0), (stroke.clone(), 0.25, 20.5, 5.5), (stroke, 2.0, 24.0, 44.0)] {
+        let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+        t.xf = Affine::scale(scale) * t.xf;
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let flat = n.geometric_bounds().unwrap();
+        assert_eq!(n.visual_bounds(), Some(flat.inflate(flat_grow, flat_grow)), "unprojected type scales the contour");
+
+        let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+        perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(perspective));
+        let projected = n.geometric_bounds().unwrap();
+        assert_eq!(n.visual_bounds(), Some(projected.inflate(grow, grow)), "projected type keeps the contour distance");
+    }
 }
 
 /// A group holding a path, a compound, an image and a nested group, as a file writes it.
@@ -918,6 +978,39 @@ fn fields_before_the_type_are_buffered_within_the_value_budget() {
     let written = serde_json::to_string(&Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), vec![]))])).unwrap();
     assert!(with_buffered_value_budget(0, || read(&written)).is_ok(), "a saved object buffers nothing: {written}");
     assert!(read(reordered).is_ok(), "no budget outside a read");
+}
+
+#[test]
+fn repeat_kind_rejects_duplicate_type_tags() {
+    let read = serde_json::from_str::<crate::RepeatKind>;
+    assert!(matches!(read(r#"{"hSpacing":1,"vSpacing":2,"type":"grid","futureField":true}"#).unwrap(), crate::RepeatKind::Grid { .. }));
+    for json in [
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"type":"mirror"}"#,
+        r#"{"hSpacing":1,"type":"grid","type":"grid","vSpacing":2}"#,
+        r#"{"type":"repeater","type":"grid"}"#,
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"typ\u0065":"mirror"}"#,
+    ] {
+        let why = read(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
+}
+
+#[test]
+fn node_kind_rejects_duplicate_type_tags() {
+    let json = r#"{"id":1,"kind":{"type":"group","children":[],"type":"compound"}}"#;
+    let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+    assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+}
+
+#[test]
+fn reordered_node_rejects_duplicate_type_tags_in_buffered_maps() {
+    for json in [
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"group","children":[],"type":"compound"}}],"type":"group"}}"#,
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"repeat","kind":{"type":"mirror","hSpacing":1,"vSpacing":2,"type":"grid"},"source":[]}}],"type":"group"}}"#,
+    ] {
+        let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
 }
 
 /// A compound path's path is its members' paths one after another, open and closed, empty
@@ -1428,4 +1521,18 @@ fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
     q.set_clipping_path(false);
     assert!(!q.is_clipping_path() && q.extras_box().is_none());
+}
+
+#[test]
+fn automatic_layer_names_read_the_previous_wire_key() {
+    let mut layer = Node::layer(NodeId(1), "Layer 1", crate::LayerColor::Preset(0));
+    layer.extras_mut().auto_layer_name = Some(1);
+    let mut wire = serde_json::to_value(layer).unwrap();
+    let previous = wire.as_object_mut().unwrap().remove("auto_layer_name").unwrap();
+    wire.as_object_mut().unwrap().insert("eps_page_layer".into(), previous);
+    let read: Node = serde_json::from_value(wire).unwrap();
+    assert_eq!(read.extras().auto_layer_name, Some(1));
+    let saved = serde_json::to_value(read).unwrap();
+    assert_eq!(saved["auto_layer_name"], 1);
+    assert!(saved.get("eps_page_layer").is_none());
 }

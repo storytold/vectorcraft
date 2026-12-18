@@ -33,6 +33,7 @@ use egui::{Color32, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Knockout, Node, NodeId, OpacityMask};
 use vectorcraft_engine::cmd::TransparencyInfo;
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::{current_paints, current_transparency, live_run, selection_len};
 use crate::VectorcraftApp;
@@ -101,6 +102,8 @@ pub(crate) struct MaskKey {
 pub(crate) struct MaskThumbs<'a> {
     doc: &'a Arc<Document>,
     revision: u64,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
 }
 
 thread_local! {
@@ -128,13 +131,17 @@ fn thumb_image(doc: &Arc<Document>, obj: &Node, own_mask: bool, px: u32, bg: Opt
 
 impl ThumbSource<MaskKey> for MaskThumbs<'_> {
     fn revision(&self, key: &MaskKey, _: &ThumbRequest) -> Revision {
-        Revision::of(&(self.revision, key.node, key.bg, key.own_mask))
+        Revision::of(&(self.revision, key.node, key.bg, key.own_mask, self.trim))
     }
 
     fn render(&self, key: &MaskKey, request: &ThumbRequest) -> ThumbRender {
         let Some(obj) = super::layers::node_arc(self.doc, key.node) else { return ThumbRender::Blank };
         let (doc, px, bg, own_mask) = (self.doc.clone(), request.side, key.bg, key.own_mask);
-        let job: ThumbJob = Box::new(move |_| Ok(thumb_image(&doc, &obj, own_mask, px, bg).map_or(LoadedPicture::Blank, LoadedPicture::Image)));
+        let trim = self.trim & 1 != 0;
+        let job: ThumbJob = Box::new(move |_| {
+            let img = with_trim_inner_lobes(trim, || thumb_image(&doc, &obj, own_mask, px, bg));
+            Ok(img.map_or(LoadedPicture::Blank, LoadedPicture::Image))
+        });
         let _: Option<LoadFailure> = None;
         ThumbRender::Later(job)
     }
@@ -170,7 +177,7 @@ fn mask_row(
     object: bool,
 ) -> Vec<CollectionEvent<(), RowEvent>> {
     let Some(st) = app.session.active() else { return vec![] };
-    let source = MaskThumbs { doc: &st.doc, revision: st.revision };
+    let source = MaskThumbs { doc: &st.doc, revision: st.revision, trim: trim_key() };
     let store = Thumbnails::<MaskKey>::in_context(ui.ctx(), "vc-mask-thumbs", ThumbnailOptions::new());
     let request = mask_thumb_request(ui);
     let state_of = |ui: &Ui, node: NodeId, bg, own_mask| {
@@ -730,7 +737,9 @@ mod tests {
         run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
         let mut panel = Panel::new(app, show);
         let blank = |v: Option<String>| v.is_none_or(|v| v.is_empty());
-        assert!(blank(panel.value("Opacity")) && blank(panel.value("Blend Mode")));
+        // The opacity field is blank, and the blend mode menu has no mode: it reads as mixed.
+        assert!(blank(panel.value("Opacity")));
+        assert_eq!(panel.value("Blend Mode").as_deref(), Some("Mixed"));
         run_cmd(&mut panel.app(), "select.set", json!({"ids": [a]}));
         panel.frame();
         assert_eq!((panel.value("Opacity").as_deref(), panel.value("Blend Mode").as_deref()), (Some("50%"), Some("Screen")));

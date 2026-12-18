@@ -4,6 +4,7 @@ pub struct Letters {
     pub(crate) plan: crate::font_opentype::Plan,
     pub(crate) baseline: i16,
     pub(crate) glyphs: BTreeMap<char, (BezPath, u16)>,
+    pub(crate) fitted_offsets: BTreeMap<char, f64>,
 }
 
 impl std::ops::Deref for Letters {
@@ -16,7 +17,7 @@ impl std::ops::Deref for Letters {
 #[cfg(test)]
 impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     fn from(entries: [(char, (BezPath, u16)); N]) -> Self {
-        Self { baseline: 800, glyphs: entries.into(), plan: Default::default() }
+        Self { baseline: 800, glyphs: entries.into(), plan: Default::default(), fitted_offsets: BTreeMap::new() }
     }
 }
 
@@ -25,6 +26,7 @@ use write_fonts::{
     FontBuilder,
     tables::{
         cmap::{Cmap, CmapSubtable, EncodingRecord, PlatformId, SequentialMapGroup},
+        gdef::Gdef,
         glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
         head::{Flags, Head, MacStyle},
         hhea::Hhea,
@@ -243,6 +245,8 @@ pub(crate) fn has_fill(path: &BezPath) -> Result<bool, String> {
 }
 
 pub(crate) const MAX_PAIRS: usize = 10920;
+pub const MAX_MAPPED_GLYPHS: usize = 65_000;
+pub(crate) const GLYPH_LIMIT_ERROR: &str = "Map between 1 and 65,000 glyphs.";
 
 pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, String> {
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
@@ -268,40 +272,70 @@ pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, Str
     Ok(pairs)
 }
 
-fn add_kerning(font: &mut FontBuilder<'_>, ids: &BTreeMap<char, u16>, input: &str) -> Result<(), String> {
+fn add_positioning(
+    font: &mut FontBuilder<'_>,
+    ids: &BTreeMap<char, u16>,
+    input: &str,
+    anchors: &crate::font_components::Anchors,
+    mut gdef: Option<Gdef>,
+) -> Result<(), String> {
     use write_fonts::tables::{
         gpos::{Gpos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
         layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord},
     };
     use write_fonts::types::GlyphId16;
     let mut pairs = BTreeMap::new();
+    let positions_marks = anchors.positions_marks();
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
     for (a, b, value) in parse_pairs(input)? {
+        if positions_marks && (anchors.is_mark(a) || anchors.is_mark(b)) {
+            return Err("Use spacing glyphs in kerning pairs when mark positioning is enabled.".into());
+        }
         let key = (*ids.get(&a).ok_or(invalid)?, *ids.get(&b).ok_or(invalid)?);
         if pairs.insert(key, value).is_some() {
             return Err(invalid.into());
         }
     }
-    let n = pairs.len() as u16;
-    let power = n.ilog2() as u16;
-    let range = 6 << power;
-    let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
-    let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
-    for ((a, b), v) in pairs {
-        words.extend([a, b, v as u16]);
-        sets.entry(GlyphId16::new(a)).or_default().push(PairValueRecord::new(
-            GlyphId16::new(b),
-            ValueRecord::default().with_x_advance(v),
-            ValueRecord::default(),
-        ));
+    let mut features = Vec::new();
+    let mut lookups = Vec::new();
+    if !pairs.is_empty() {
+        let n = pairs.len() as u16;
+        let power = n.ilog2() as u16;
+        let range = 6 << power;
+        let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
+        let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
+        for ((a, b), v) in pairs {
+            words.extend([a, b, v as u16]);
+            sets.entry(GlyphId16::new(a)).or_default().push(PairValueRecord::new(
+                GlyphId16::new(b),
+                ValueRecord::default().with_x_advance(v),
+                ValueRecord::default(),
+            ));
+        }
+        let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
+        let coverage = sets.keys().copied().collect();
+        let pos = PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect());
+        lookups.push(PositionLookup::Pair(Lookup::new(flags, vec![pos.into()])));
+        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
+        font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
     }
-    let coverage = sets.keys().copied().collect();
-    let pos = PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect());
-    let lookup = PositionLookup::Pair(Lookup::new(LookupFlag::empty(), vec![pos.into()]));
-    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(vec![0])), vec![]))]);
-    let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0]))]);
-    font.add_table(&Gpos::new(scripts, features, LookupList::new(vec![lookup]))).map_err(|e| e.to_string())?;
-    font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
+    if let Some((lookup, classes)) = anchors.positioning(ids) {
+        features.push(FeatureRecord::new(Tag::new(b"mark"), Feature::new(None, vec![lookups.len() as u16])));
+        lookups.push(lookup);
+        gdef.get_or_insert_with(Gdef::default).glyph_class_def = Some(classes).into();
+    }
+    if let Some(gdef) = gdef {
+        font.add_table(&gdef).map_err(|e| e.to_string())?;
+    }
+    if !features.is_empty() {
+        let lang = LangSys::new((0..features.len() as u16).collect());
+        let mut tags = std::collections::BTreeSet::from([Tag::new(b"DFLT")]);
+        if anchors.positions_marks() {
+            tags.extend(anchors.positioned_scripts());
+        }
+        let scripts = ScriptList::new(tags.into_iter().map(|tag| ScriptRecord::new(tag, Script::new(Some(lang.clone()), vec![]))).collect());
+        font.add_table(&Gpos::new(scripts, FeatureList::new(features), LookupList::new(lookups))).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -310,8 +344,8 @@ pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) ->
     if family.is_empty() || family.len() > 48 || !family.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-') {
         return Err("Use 1 to 48 letters A to Z, digits, spaces or hyphens for the family.".into());
     }
-    if letters.is_empty() || letters.len() > 65000 {
-        return Err("Map between 1 and 65,000 glyphs.".into());
+    if letters.is_empty() || letters.len() > MAX_MAPPED_GLYPHS {
+        return Err(GLYPH_LIMIT_ERROR.into());
     }
     for (&ch, (_, width)) in letters.iter() {
         if ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') || *width > 16000 {
@@ -320,7 +354,7 @@ pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) ->
     }
     if !pairs.trim().is_empty() {
         let ids = letters.keys().enumerate().map(|(i, &c)| (c, i as u16 + 2)).collect();
-        add_kerning(&mut FontBuilder::new(), &ids, pairs)?;
+        add_positioning(&mut FontBuilder::new(), &ids, pairs, &letters.plan.anchors, None)?;
     }
     Ok(())
 }
@@ -518,7 +552,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         max_component_depth: Some(0),
     };
     let mut font = FontBuilder::new();
-    crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, cff)?;
+    let gdef = crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, cff)?;
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
@@ -535,9 +569,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }
-    if !pairs.trim().is_empty() {
-        add_kerning(&mut font, &ids, pairs)?;
-    }
+    add_positioning(&mut font, &ids, pairs, &letters.plan.anchors, gdef)?;
     let bytes = font.build();
     ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     Ok(bytes)

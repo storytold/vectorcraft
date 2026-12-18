@@ -193,6 +193,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
+                scroll_bar_strips: (0.0, 0.0),
                 committed_preview: false,
                 value_keys: vec![],
                 value_said: None,
@@ -335,6 +336,8 @@ impl VectorcraftApp {
             queued_profile_opens: Default::default(),
             pen_end: Default::default(),
             ticked_pass: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            font_folder_warnings_shown: 0,
             #[cfg(test)]
             now_override: None,
             #[cfg(test)]
@@ -387,6 +390,9 @@ impl VectorcraftApp {
         }
         if let Some(write) = s.write_shared.take() {
             s.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| file_access::check_write(p).and_then(|()| write(p, b))));
+        }
+        if let Some(write) = s.write_new.take() {
+            s.write_new = Some(Arc::new(move |p: &str, b: &[u8]| file_access::check_write(p).and_then(|()| write(p, b))));
         }
         if let Some(stream) = s.stream_shared.take() {
             s.stream_shared = Some(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
@@ -817,6 +823,8 @@ impl VectorcraftApp {
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
                 app.canvas.panes.drops = floats.then(Vec::new);
+                // Tiled panes and a floating document do not draw through `canvas::show`.
+                canvas::end_released_trace_hold(app, ui.ctx());
                 if !canvas::tiled_area(app, ui) {
                     if floats {
                         let rect = ui.available_rect_before_wrap();
@@ -861,6 +869,13 @@ impl VectorcraftApp {
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
                 io::save::after_ui(self, &ctx);
+                // A font folder problem that a font lookup found, in this pass or before, shows in
+                // the status bar once, in the next frame.
+                #[cfg(not(target_arch = "wasm32"))]
+                if vectorcraft_text::font_folder_warning_count() > self.font_folder_warnings_shown {
+                    self.report_font_folder_warnings(vectorcraft_text::font_folder_warnings());
+                    ctx.request_repaint();
+                }
                 // What the canvas, a panel, a dialog or a window key changed in this pass reaches
                 // the plug-ins that react to it now, since an idle app draws no further frame; a
                 // line a handler wrote shows in the next one. The handlers' time counts toward the
@@ -901,10 +916,10 @@ impl VectorcraftApp {
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
-            .title_bar_if(true, |_| None, chrome::app_bar)
+            .title_bar_if(true, |app| chrome::title_version(app, &ctx), chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
-                |_| None,
+                |app| chrome::control_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::control_bar(app, ui);
                 },
@@ -912,14 +927,14 @@ impl VectorcraftApp {
             .options_place(Bind::bound(&mut control_bar_place))
             .status(
                 self.ui.status_bar,
-                |_| None,
+                |app| chrome::status_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::status_bar(app, ui);
                 },
             )
             .bottom(
                 Slot::new(chrome::HINT_SLOT).visible(self.ui.help_bar),
-                |_| None,
+                |app| chrome::hint_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::hint_bar(app, ui);
                 },

@@ -16,6 +16,91 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::ZoomField;
 use vectorcraft_engine::WindowView;
 
+/// The navigation controls' displayed values and their conversion inputs.
+#[derive(PartialEq)]
+struct Navigation {
+    cur: usize,
+    zoom: Option<f64>,
+    document: Size,
+    scaling: f32,
+    print: Option<f64>,
+    shown_zoom: Option<f64>,
+    has_view: bool,
+    turned: usize,
+    degrees: f64,
+}
+
+impl Navigation {
+    fn of(app: &VectorcraftApp) -> Self {
+        let st = app.session.active();
+        let count = st.map_or(0, |d| d.doc.artboards.len());
+        let cur = crate::panels::artboards::selected(app, count);
+        let view = app.view();
+        let rotation = view.map_or(0.0, |v| v.rotation);
+        let print = app.print_ppi();
+        Self {
+            cur,
+            zoom: app.canvas_view().map(|v| v.zoom),
+            document: st.and_then(|d| d.doc.artboards.get(cur)).map_or(Size::new(1.0, 1.0), |a| Size::new(a.rect.width(), a.rect.height())),
+            scaling: app.ui_scaling(),
+            print,
+            shown_zoom: view.map(|v| crate::state::zoom_display_percent(v.zoom, print)),
+            has_view: view.is_some(),
+            turned: ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX),
+            // Adding 0.0 turns the -0 of a small negative angle into 0.
+            degrees: rotation.round() + 0.0,
+        }
+    }
+}
+
+fn pointer_readout(app: &VectorcraftApp) -> ([String; 2], &'static str) {
+    let unit = app.session.general_unit();
+    let origin = app.ruler_origin();
+    let pointer = [("X", app.hover_doc.map(|p| p.x - origin.x)), ("Y", app.hover_doc.map(|p| p.y - origin.y))]
+        .map(|(axis, value)| value.map(|v| format!("{axis}: {}", unit.readout(v))).unwrap_or_default());
+    (pointer, unit.suffix())
+}
+
+fn timing_readout(app: &VectorcraftApp, render: &str, ui_name: &str) -> [String; 3] {
+    let fps = if app.perf.fps > 0.0 { format!("{:.0} fps", app.perf.fps) } else { "\u{2013} fps".into() };
+    [format!("{render} {:.1} ms", app.perf.render_ms), format!("{ui_name} {:.1} ms", app.perf.frame_ms), fps]
+}
+
+/// Sample at the status slot's turn. Clock repaint scheduling and crash-log acknowledgement
+/// happen in the body, so those passes must run it.
+pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    if app.ui.status_bar_show == StatusBarShow::DateTime || app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
+        return None;
+    }
+    let held = crate::canvas::held_mods(ctx);
+    let lang = crate::i18n::current();
+    let busy = busy_labels(app);
+    let message = busy.is_empty().then(|| {
+        let notes = status_notes(&app.ui);
+        (status_message(app), (!notes.is_empty()).then(|| listed_notes(&app.ui, notes, MAX_LISTED_NOTES)))
+    });
+    let artboards = crate::dock::inputs::derived(ctx, "status-artboard-names", app.session.active().map(|d| (d.uid, d.reverts, d.revision)), || {
+        app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
+    });
+    Some(crate::dock::inputs::generation(
+        ctx,
+        "status-slot",
+        (
+            Navigation::of(app),
+            artboards,
+            pointer_readout(app),
+            timing_readout(app, crate::i18n::tr_ctx(lang, "diagnostics", "render"), crate::i18n::tr_ctx(lang, "diagnostics", "ui")),
+            super::control_bar::SnapChecks::of(app),
+            app.ui.status_bar_show,
+            info_text(app, &held).0,
+            app.session.script_running(),
+            busy.first().map(|label| crate::i18n::msg(label)),
+            busy.len(),
+            message,
+        ),
+    ))
+}
+
 /// Shows the status bar: zoom, rotation, artboard navigator, the info field with its Show menu, the readouts, Stop,
 /// the background-work progress and last the message, so a narrow bar elides the message before anything else.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -24,40 +109,21 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
     }
-    let print = app.print_ppi();
     let st = app.session.active();
-    let nab = st.map_or(0, |d| d.doc.artboards.len());
-    let cur = crate::panels::artboards::selected(app, nab);
-    let view = app.view();
-    let rotation = view.map_or(0.0, |v| v.rotation);
+    let nav = Navigation::of(app);
     let lang = crate::i18n::current();
-    let canvas_zoom = app.canvas_view().map(|v| v.zoom);
-    // PLAN: assumed Artboard::rect has `width()` and `height()`.
-    let document = st.and_then(|d| d.doc.artboards.get(cur)).map_or(Size::new(1.0, 1.0), |a| Size::new(a.rect.width(), a.rect.height()));
-    let scaling = app.ui_scaling();
-    let turned = ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX);
-    // An angle between the presets, from the Rotate View tool or `view.rotate`, shows in whole degrees; adding 0.0
-    // turns the -0 of a small negative angle into 0.
-    let degrees = rotation.round() + 0.0;
     let mut picks = Vec::new();
     let shows: Vec<Entry<StatusBarShow>> =
         StatusBarShow::ALL.into_iter().map(|s| Entry::new(s, s.label()).checked(app.ui.status_bar_show == s)).collect();
-    let unit = app.session.general_unit();
     let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
     let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
     let busy = busy_labels(app);
-    let shown_zoom = view.map(|v| crate::state::zoom_display_percent(v.zoom, print));
 
     let (mut show_pick, mut stop) = (None, false);
     let mut snapping = Vec::new();
     // With no hover point the axes stay empty and keep their width.
-    let origin = app.ruler_origin();
-    let pointer = [("X", app.hover_doc.map(|p| p.x - origin.x)), ("Y", app.hover_doc.map(|p| p.y - origin.y))]
-        .map(|(axis, value)| value.map(|v| format!("{axis}: {}", unit.readout(v))).unwrap_or_default());
-    let suffix = unit.suffix();
-    // No rate until the window has drawn continuously for a moment (`frame_rate`).
-    let fps = if app.perf.fps > 0.0 { format!("{:.0} fps", app.perf.fps) } else { "\u{2013} fps".into() };
-    let times = [format!("{render} {:.1} ms", app.perf.render_ms), format!("{ui_name} {:.1} ms", app.perf.frame_ms), fps];
+    let (pointer, suffix) = pointer_readout(app);
+    let times = timing_readout(app, render, ui_name);
     let checks = super::control_bar::SnapChecks::of(app);
     // Convenience controls leave first: direct toggles, then the menu. The existing timings and pointer position
     // retain their priority, and all trailing groups leave before the navigation, info field or message narrows.
@@ -82,16 +148,24 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
     Bar::new(tl!("Status Bar"), BarKind::Status).trailing(readouts).show(ui, |ui, _| {
-        let zoom =
-            ZoomControls { zoom: canvas_zoom, document, scaling, print, shown_zoom, has_view: view.is_some(), lang, picked: Outbox::new(&mut picks) };
+        let zoom = ZoomControls {
+            zoom: nav.zoom,
+            document: nav.document,
+            scaling: nav.scaling,
+            print: nav.print,
+            shown_zoom: nav.shown_zoom,
+            has_view: nav.has_view,
+            lang,
+            picked: Outbox::new(&mut picks),
+        };
         let _ = MemoView::new("status-bar-zoom", zoom, show_zoom).show(ui);
-        let rotation = Rotation { has_view: view.is_some(), turned, degrees, lang, picked: Outbox::new(&mut picks) };
+        let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-rotation", rotation, show_rotation).show(ui);
         // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
         // centers it on its line.
         Divider::vertical().show(ui);
         let artboards = st.map_or_else(Vec::new, |d| d.doc.artboards.iter().map(|a| a.name.as_str()).collect());
-        let navigator = ArtboardNavigator { cur, artboards, lang, picked: Outbox::new(&mut picks) };
+        let navigator = ArtboardNavigator { cur: nav.cur, artboards, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-artboards", navigator, show_artboards).show(ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
@@ -1061,6 +1135,11 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_list(warnings);
     }
+    if let Some((original, parts)) = &app.ui.status_print_parts
+        && original == status
+    {
+        return crate::i18n::msg_print_parts(parts);
+    }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
     {
@@ -1094,6 +1173,10 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         && is(before, kept, after)
     {
         return crate::i18n::msg_keeping(before, kept, after);
+    }
+    let fallback = vectorcraft_engine::LOBE_FALLBACK_WARNING;
+    if let Some(warning) = status.strip_suffix(fallback).and_then(|base| base.strip_suffix("; ")) {
+        return format!("{}; {}", crate::i18n::msg(warning), crate::i18n::msg(fallback));
     }
     crate::i18n::msg(status)
 }

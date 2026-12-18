@@ -22,7 +22,7 @@ fn view(app: &VectorcraftApp) -> CanvasView {
 
 fn layout(app: &mut VectorcraftApp, show: Show) -> Layout {
     let (view, info) = (view(app), app.view_info());
-    app.session.with_tool_context(info, |cx| Layout::of(cx, &view, show))
+    app.session.with_tool_context(info, |cx| Layout::of(cx, &view, show, None))
 }
 
 fn widgets(l: &Layout, w: Widget) -> usize {
@@ -479,4 +479,30 @@ fn repeater_review_repeater_widgets_survive_overlapping_box_handles() {
     assert!(held.is_some());
     advance(&mut app, &mut held, Widget::Repeater, Gesture::Release(craft_geom::Point::new(3.0, 3.0)), Mods::default());
     assert_eq!(app.session.execute("object.repeater.info", &json!({})).unwrap()["repeaters"][0]["spaceX"], json!(0.0));
+}
+
+#[test]
+fn review_shift_handles_keep_their_grab_offset_during_preview() {
+    for (index, delta) in [(1, DocVec::new(4.0, 0.0)), (2, DocVec::new(0.0, 4.0))] {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({"extentW":20,"extentH":20,"spaceX":0,"spaceY":0,"shiftX":100,"shiftY":100})).unwrap();
+        let info = app.view_info();
+        let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().parts()[index].1);
+        let mut held = None;
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+        let pointer = at + delta;
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(pointer), Mods::default());
+        let Some(Held { drag: Drag::Repeater(drag), .. }) = held.as_ref() else { panic!("shift drag") };
+        assert!(drag.adjusting());
+        let view = view(&app);
+        let visible = shown(&app, "selection");
+        let layout = app.session.with_tool_context(info, |cx| Layout::of(cx, &view, visible, Some(drag)));
+        let drawn = layout.grid[index].at;
+        assert!(drawn.distance(view.to_screen(pointer)) < 0.1, "{drawn:?} should be under the pointer");
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Cancel, Mods::default());
+        assert!(held.is_none());
+    }
 }

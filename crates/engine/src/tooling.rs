@@ -3,6 +3,7 @@
 use craft_geom::Point;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, Selection};
+use vectorcraft_render::effects::stroke::trim_key;
 use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
 use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
@@ -20,6 +21,8 @@ pub(crate) struct FreeformPointPick {
 pub(crate) struct HoverKey {
     /// The active document's uid and revision, which moves with the selection.
     doc: Option<(u64, u64)>,
+    /// The stroke trimming setting used for the hover hit test.
+    trim: u64,
     tool: &'static str,
     mods: Mods,
     /// The selection tool and the part selection tool chosen last.
@@ -244,6 +247,9 @@ impl Session {
         let mesh_points = (Self::picks_mesh_points(id) && Self::picks_mesh_points(self.tool.id()))
             .then(|| self.tool.options().get("meshPoints").cloned())
             .flatten();
+        // Transfer the pending restoration with the range. Without a handoff, deactivation
+        // can restore the prior selection.
+        let before_text = text_selection.as_ref().and_then(|_| self.tool.replace_text_reselection(None));
         self.deactivate_tool(view)?;
         self.keep_tool_settings();
         self.tool = self.make_tool(id);
@@ -253,6 +259,7 @@ impl Session {
         self.freeform_point_pick = None;
         if let Some(selection) = text_selection {
             self.tool.set_option("textSelection", &selection);
+            self.tool.replace_text_reselection(before_text);
         }
         if let Some(points) = mesh_points {
             self.tool.set_option("meshPoints", &points);
@@ -422,6 +429,7 @@ impl Session {
         let p = &self.prefs;
         HoverKey {
             doc: self.active().map(|d| (d.uid, d.revision)),
+            trim: trim_key(),
             tool: self.tool.id(),
             mods: *mods,
             last_tools: (self.last_selection_tool, self.last_part_selection_tool),
@@ -661,10 +669,25 @@ impl Session {
     where
         R: Default,
     {
+        self.with_tool_cx_for(view, false, f)
+    }
+
+    fn with_tool_cx_for<R>(&mut self, view: ViewInfo, lender: bool, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
+    where
+        R: Default,
+    {
         let Some(st) = self.active.and_then(|i| self.docs.get(i)) else { return R::default() };
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let smart_guides = view.smart_guides && !view.pixel_preview;
         let (pick_stop, armed_for_tool) = self.pick_stop();
+        let menu = &self.menu;
+        let cancel_selection = st.interaction.as_ref().map(|it| {
+            move || {
+                let mut restored = Selection::clone(&it.selection);
+                crate::deselect_hidden(menu, &it.doc, &mut restored);
+                restored
+            }
+        });
         let cx = ToolContext {
             doc: &st.doc,
             ruler_origin: st.doc.ruler_origin_for(view.artboard),
@@ -675,6 +698,7 @@ impl Session {
                     && it.preview.as_ref().is_some_and(|(cmd, _)| cmd == "text.editRange")
             }),
             selection: &st.selection,
+            cancel_selection: cancel_selection.as_ref().map(|restored| restored as &dyn Fn() -> Selection),
             zoom: view.zoom,
             isolation: st.isolation,
             paint: &self.paint,
@@ -716,6 +740,7 @@ impl Session {
             slices_hidden: self.menu.slices_hidden,
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
+            select_new_art: self.prefs.select_newly_drawn_objects,
             selection_tolerance: self.prefs.selection_tolerance,
             marquee_mode: match self.prefs.marquee_selection.as_str() {
                 "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
@@ -729,6 +754,7 @@ impl Session {
             type_path_only: self.prefs.type_selection_by_path_only,
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
+            paintbrush_click_dot: self.prefs.paintbrush_click_draws_dot,
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
@@ -747,6 +773,7 @@ impl Session {
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
             distance_guides: self.prefs.distance_guides,
+            rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             snap_to_last_location: self.prefs.snap_to_last_location,
             force_snap_to_grid: self.prefs.force_snap_to_grid,
             snapping_tolerance: self.prefs.snapping_tolerance,
@@ -755,6 +782,7 @@ impl Session {
             } else {
                 &[]
             },
+            type_path_angle_ticks: self.prefs.type_path_angle_ticks,
             screen: view.screen,
             plane_widget: self.prefs.perspective_widget.show.then_some(self.prefs.perspective_widget.position),
             plane_targets: self.prefs.perspective_widget.targets(),
@@ -762,13 +790,23 @@ impl Session {
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
         };
-        let tool = &mut self.tool;
+        let tool = if lender {
+            let Some(tool) = &mut self.lender else { return R::default() };
+            tool
+        } else {
+            &mut self.tool
+        };
         match crate::guard::catch_panic(|| f(tool.as_mut(), &cx)) {
             Ok(r) => r,
             Err(msg) => {
                 // A bug in the tool: start it afresh and drop its half-done drag.
-                let id = self.tool.id();
-                self.tool = self.make_tool(id);
+                let id = tool.id();
+                let tool = self.make_tool(id);
+                if lender {
+                    self.lender = Some(tool);
+                } else {
+                    self.tool = tool;
+                }
                 let _ = self.cancel_interaction();
                 self.tool_panic = Some(EngineError::Internal { cmd: format!("tool `{id}`"), msg });
                 R::default()
@@ -835,7 +873,10 @@ impl Session {
     /// Objects on Path selected, or with multiple objects selected, since a preview can change other
     /// paths or their eligibility for joins. Every preview is also applied with New Art Has Basic
     /// Appearance off when the interaction began with a selection, since previews then carry the
-    /// inherited new-art paints forward. The decision is made again after each event that is not a drag.
+    /// inherited new-art paints forward. None of these apply while the selection tool moves or copies
+    /// the selection ([`Self::tool_moves_selection`]): only the last preview of the run is applied.
+    /// The drag that opens the move or copy is recognized as soon as it is fed, so later drags
+    /// in the batch hold their previews. The decision is made again after each event that is not a drag.
     /// Feeding stops after a sample that fails, that asks the frontend for more than a status
     /// message, or that leaves the tool computing an edit on another thread, so the frontend acts
     /// on it before the samples after it.
@@ -845,7 +886,7 @@ impl Session {
         let mut ui = vec![];
         let mut failed = None;
         let mut fed = 0;
-        let mut holds = self.holds_previews || !self.preview_affects_later_samples();
+        let mut holds = self.holds_previews || self.sampled_previews_held();
         let outer = std::mem::replace(&mut self.holds_previews, holds);
         for ev in evs {
             fed += 1;
@@ -861,8 +902,11 @@ impl Session {
             }
             let result = self.pointer(ev, view);
             if ev.kind != PointerKind::Drag {
-                holds = outer || !self.preview_affects_later_samples();
+                holds = outer || self.sampled_previews_held();
                 self.holds_previews = holds;
+            } else if !holds && self.tool_moves_selection() {
+                holds = true;
+                self.holds_previews = true;
             }
             match result {
                 Ok(asks) => {
@@ -888,6 +932,20 @@ impl Session {
             }
         };
         (fed, r)
+    }
+
+    /// Whether [`Self::pointer_samples`] applies only the last of a run of previews.
+    fn sampled_previews_held(&self) -> bool {
+        self.tool_moves_selection() || !self.preview_affects_later_samples()
+    }
+
+    /// Whether the selection tool's Move or Copy drag is open, its own or lent by Cmd. Each of its
+    /// previews comes from the pointer and the snap targets gathered when the move began, not from
+    /// the document the preview before it left, so the samples of one frame need only the last
+    /// preview applied, however many objects are selected.
+    pub fn tool_moves_selection(&self) -> bool {
+        self.tool.id() == "selection"
+            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_joined && matches!(it.label.as_str(), "Move" | "Copy"))
     }
 
     /// Whether each preview must run because it can change other paths, their eligibility for joins,
@@ -1704,6 +1762,15 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
+    /// The perspective grid's overlays: the grid, and the Plane Switching Widget with its Hide Grid
+    /// button while the widget shows (the start of [`Self::overlays`]).
+    pub fn grid_overlays(&self, view: ViewInfo) -> Vec<Overlay> {
+        let Some(d) = self.active() else { return vec![] };
+        let w = self.prefs.perspective_widget;
+        let place = w.show.then_some(WidgetPlace { screen: view.screen.as_ref(), corner: w.position });
+        vectorcraft_tools::distort::perspective::grid_overlays_in(&d.doc, 1.0 / view.zoom.max(1e-9), place)
+    }
+
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();
@@ -1722,11 +1789,7 @@ impl Session {
             v.extend(d.overlays());
         }
         let deferred_preview = self.unapplied_interaction_preview();
-        if let Some(d) = self.active() {
-            let w = self.prefs.perspective_widget;
-            let place = w.show.then_some(WidgetPlace { screen: view.screen.as_ref(), corner: w.position });
-            v.splice(0..0, vectorcraft_tools::distort::perspective::grid_overlays_in(&d.doc, 1.0 / view.zoom.max(1e-9), place));
-        }
+        v.splice(0..0, self.grid_overlays(view));
         // Global Edit: the objects edited with the selected one are highlighted; before it starts,
         // with the Selection tool, the objects it would take (none with Highlight Similar Objects off).
         let ge_on = self.active().is_some_and(|d| d.global_edit.is_some());
@@ -2054,15 +2117,22 @@ impl Session {
 
     /// Let the active tool finish work a command from outside it ended ([`vectorcraft_tools::Tool::after_command`]):
     /// the Type tool and the Eyedropper clear a character range whose text is no longer selected,
-    /// and the Curvature Circle tool lets the pointer reach its circles once none is selected.
+    /// and the Curvature Circle tool lets the pointer reach its circles after Deselect or a selection change.
     /// After `edit.undo` or `edit.redo` (`cmd`), the tool is told first, so the Type tool puts the
     /// caret where the step changed the text.
     pub(crate) fn after_command(&mut self, cmd: Option<&str>) {
+        if cmd == Some("select.none") {
+            self.notify_deselection();
+        }
         // A panel field's tentative text stays out of the Type tool's undo tracking while the selection stays the same.
         if self.field_preview_open() && self.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| *it.selection == st.selection)) {
             return;
         }
-        if self.in_tool_actions || (!self.tool.wants_text() && !matches!(self.tool.id(), "eyedropper" | vectorcraft_tools::curvature_circle::ID)) {
+        let circle = self.tool.id() == vectorcraft_tools::curvature_circle::ID;
+        if self.in_tool_actions
+            || (circle && (self.previewing || self.in_interaction()))
+            || (!circle && !self.tool.wants_text() && self.tool.id() != "eyedropper")
+        {
             return;
         }
         if let Some(cmd @ ("edit.undo" | "edit.redo")) = cmd {
@@ -2072,6 +2142,22 @@ impl Session {
         // The command itself succeeded: a failure here only leaves the edit as it was.
         if let Err(e) = self.apply_actions(acts) {
             log::warn!("ending the text edit: {e}");
+        }
+    }
+
+    /// Let the Curvature Circle tool reach the circles it drew after Deselect.
+    pub(crate) fn notify_deselection(&mut self) {
+        if self.previewing || self.in_interaction() {
+            return;
+        }
+        let circle = self.tool.id() == vectorcraft_tools::curvature_circle::ID;
+        let lending = self.lender.as_ref().is_some_and(|tool| tool.id() == vectorcraft_tools::curvature_circle::ID);
+        if circle || lending {
+            if self.in_tool_actions {
+                self.pending_deselection = true;
+            } else {
+                self.with_tool_cx_for(self.last_view, lending, |t, cx| t.notify(cx, "select.none"));
+            }
         }
     }
 
@@ -2140,6 +2226,9 @@ impl Session {
         };
         self.in_tool_actions = outer;
         self.back_to_painter = outer_painter;
+        if !outer && std::mem::take(&mut self.pending_deselection) {
+            self.notify_deselection();
+        }
         if !outer && self.depth == 0 {
             self.trim_histories();
             self.plugin_events_after_command();
@@ -2166,9 +2255,12 @@ impl Session {
     /// in place of the one kept before it, and the kept preview is applied before any other action.
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
+        // A preview of these actions failed: the tool's later status messages, and the clearing of
+        // one, describe a drawing that did not happen, so they are not applied.
+        let mut failed = false;
         for a in acts {
             if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held)) {
-                self.run_preview(&cmd, &p, &mut ui);
+                failed |= !self.run_preview(&cmd, &p, &mut ui);
             }
             match a {
                 Action::Begin(label) => {
@@ -2216,10 +2308,11 @@ impl Session {
                             it.preview = Some((cmd, p));
                             it.preview_warn_on_snap = false;
                             it.preview_queued = true;
-                            it.preview_commands.clear();
+                            it.clear_preview_commands();
                             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
                             st.restore_isolation(isolation, &undone, isolation_changes);
                             crate::cmd::globaledit::follow_history(st);
+                            st.take_freed_svg_source_targets(undone.peek_next_id());
                         }
                         self.sync_front_profiles();
                         crate::cmd::compositefonts::sync(self);
@@ -2233,15 +2326,16 @@ impl Session {
                     }
                     // This preview replaces a held preview of the same command.
                     self.sampled_preview = None;
-                    self.run_preview(&cmd, &p, &mut ui);
+                    failed |= !self.run_preview(&cmd, &p, &mut ui);
                 }
                 // The drag is over: the dabs of a Liquify stroke have no further use.
                 Action::Commit => {
                     self.liquify_stroke = None;
-                    let deferred = self.unapplied_interaction_preview();
-                    if let Some((cmd, p)) = deferred {
+                    let mut drawn = None;
+                    if let Some((cmd, p)) = self.interaction_preview_for_commit() {
                         match self.preview(&cmd, &p) {
                             Ok(v) => {
+                                drawn = v.get("id").and_then(Value::as_u64).map(NodeId);
                                 if let Some(w) = v.get("warning").and_then(Value::as_str)
                                     && !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))
                                 {
@@ -2250,12 +2344,16 @@ impl Session {
                             }
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
+                                failed = true;
                                 self.cancel_interaction()?;
                                 continue;
                             }
                         }
                     }
-                    self.commit_interaction()?
+                    self.commit_interaction()?;
+                    if let Some(id) = drawn {
+                        self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
+                    }
                 }
                 Action::Cancel => {
                     self.liquify_stroke = None;
@@ -2283,18 +2381,35 @@ impl Session {
                         ui.push(UiRequest::Status(warnings.join("; ")));
                     }
                 }
-                Action::Exec(cmd, p) => {
+                Action::Exec(cmd, mut p) => {
+                    // A click that draws (the Flare tool's, a shape the Shaper recognizes) leaves the
+                    // selection as it was while Select Newly Drawn Objects is off.
+                    if !self.prefs.select_newly_drawn_objects {
+                        keep_selection_on_shape_draw(&cmd, &mut p);
+                    }
                     // A command's warning (Crop Image's when the image couldn't be decoded) goes to the
                     // status bar too.
-                    if let Some(w) = self.execute(&cmd, &p)?.get("warning").and_then(Value::as_str) {
+                    let result = self.execute(&cmd, &p)?;
+                    if let Some(w) = result.get("warning").and_then(Value::as_str) {
                         ui.push(UiRequest::Status(w.to_string()));
+                    }
+                    if let Some(id) = result.get("id").and_then(Value::as_u64) {
+                        self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, NodeId(id)));
                     }
                 }
                 Action::Dialog(k, p) => ui.push(UiRequest::Dialog(k, p)),
                 Action::Panel(panel) => ui.push(UiRequest::Panel(panel)),
                 Action::SwitchTool(t) => ui.push(UiRequest::SwitchTool(t)),
-                Action::Status(msg) => ui.push(UiRequest::Status(msg)),
-                Action::ClearStatus(msg) => ui.push(UiRequest::ClearStatus(msg)),
+                Action::Status(msg) if !failed => ui.push(UiRequest::Status(msg)),
+                Action::Status(_) => {}
+                Action::Reselect(before) => {
+                    let st = self.doc()?;
+                    let uid = st.uid;
+                    let selection = before.into_selection(&st.doc);
+                    self.restore_tool_selection(uid, selection)?;
+                }
+                Action::ClearStatus(msg) if !failed => ui.push(UiRequest::ClearStatus(msg)),
+                Action::ClearStatus(_) => {}
                 Action::Notify(what) => {
                     let view = self.last_view;
                     self.with_tool_cx(view, |t, cx| t.notify(cx, &what));
@@ -2304,9 +2419,29 @@ impl Session {
         Ok(ui)
     }
 
+    /// What still needs to run before a tool edit is kept. Shape previews select what they draw
+    /// so the canvas can outline it. On release with auto-selection off, apply the same edit once
+    /// more from the snapshot, with selection disabled, also when the drag joined a panel's open
+    /// preview. A deferred edit only needs one application at commit. When another command ran
+    /// after the last preview, keep its edits in place and settle the selection at commit.
+    pub(crate) fn interaction_preview_for_commit(&self) -> Option<(String, Value)> {
+        if !self.prefs.select_newly_drawn_objects
+            && let Some(it) = self.active().and_then(|d| d.interaction.as_ref()).filter(|it| it.tool_joined && it.preview_commands.is_empty())
+            && let Some((cmd, mut params)) = it.preview.clone()
+        {
+            if cmd == "command.batch" && crate::cmd::fileio::is_shape_trail(&params) {
+                return Some(("shape.drawTrail".into(), params));
+            }
+            if keep_selection_on_shape_draw(&cmd, &mut params) {
+                return Some((cmd, params));
+            }
+        }
+        self.unapplied_interaction_preview()
+    }
+
     /// Applies the tool's preview of `cmd` with `p`. Its warning goes to `ui` once; a failed preview
-    /// is logged and leaves the interaction open.
-    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) {
+    /// is logged and leaves the interaction open. Returns whether the preview applied.
+    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) -> bool {
         self.clear_deferred_overlay_cache();
         match self.preview(cmd, p) {
             Ok(v) => {
@@ -2315,8 +2450,12 @@ impl Session {
                 {
                     ui.push(UiRequest::Status(w.to_string()));
                 }
+                true
             }
-            Err(e) => log::warn!("preview {cmd}: {e}"),
+            Err(e) => {
+                log::warn!("preview {cmd}: {e}");
+                false
+            }
         }
     }
 
@@ -2346,14 +2485,15 @@ impl Session {
     /// outlines from the objects it touched (and, during a handle resize or while a shape is drawn,
     /// their transform box), then put the document back at the interaction snapshot.
     fn deferred_feedback(&mut self, cmd: &str, p: &Value) -> Option<&DeferredFeedback> {
-        if !self.deferred_overlay_cache.as_ref().is_some_and(|f| f.cmd == cmd && f.params == *p) {
-            let feedback = self.measure_deferred_preview(cmd, p)?;
+        let trim = trim_key();
+        if !self.deferred_overlay_cache.as_ref().is_some_and(|f| f.cmd == cmd && f.params == *p && f.trim == trim) {
+            let feedback = self.measure_deferred_preview(cmd, p, trim)?;
             self.deferred_overlay_cache = Some(feedback);
         }
         self.deferred_overlay_cache.as_ref()
     }
 
-    fn measure_deferred_preview(&mut self, cmd: &str, p: &Value) -> Option<DeferredFeedback> {
+    fn measure_deferred_preview(&mut self, cmd: &str, p: &Value, trim: u64) -> Option<DeferredFeedback> {
         let (snapshot, selection, isolation, revision, paint, interaction_fields) = {
             let st = self.active()?;
             let it = st.interaction.as_ref()?;
@@ -2367,6 +2507,7 @@ impl Session {
                 it.plane_placed,
                 it.preview_commands.clone(),
                 it.preview_queued,
+                it.preview_selection_changed,
                 it.preview_warn_on_snap,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
@@ -2384,7 +2525,9 @@ impl Session {
             (vec![], None)
         };
         if let Ok(st) = self.doc_mut() {
+            let previous_next_id = st.doc.peek_next_id();
             st.doc = snapshot;
+            st.take_freed_svg_source_targets(previous_next_id);
             st.selection = selection;
             // A measured preview that removed the isolated object leaves isolation mode as it was.
             st.isolation = isolation;
@@ -2396,13 +2539,39 @@ impl Session {
                 it.plane_placed = interaction_fields.3;
                 it.preview_commands = interaction_fields.4;
                 it.preview_queued = interaction_fields.5;
-                it.preview_warn_on_snap = interaction_fields.6;
+                it.preview_selection_changed = interaction_fields.6;
+                it.preview_warn_on_snap = interaction_fields.7;
             }
         }
         self.pending_paint = paint;
         // A measurement for canvas feedback leaves the preview count as it was.
         self.preview_count = preview_count;
-        Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), overlays, transform_box })
+        Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), trim, overlays, transform_box })
+    }
+}
+
+/// Commands used by drawing previews that honor Select Newly Drawn Objects.
+pub(crate) fn is_drawing_preview(command: &str, params: &Value) -> bool {
+    let draw = if command == "perspective.draw" { params["command"].as_str().unwrap_or_default() } else { command };
+    draws_selectable_art(draw) || (command == "command.batch" && crate::cmd::fileio::is_shape_trail(params))
+}
+
+fn draws_selectable_art(command: &str) -> bool {
+    crate::DRAWS_SHAPE.contains(&command) || crate::DRAWS_NEW_ART.contains(&command)
+}
+
+/// Preserve the pre-gesture selection for a single drawing command ([`crate::DRAWS_SHAPE`] or
+/// [`crate::DRAWS_NEW_ART`]), flat or in perspective: `select: false` goes into its params. False
+/// when `cmd` is no such command or already has `select: false`.
+pub(crate) fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> bool {
+    fn preserve(params: &mut Value) -> bool {
+        let Some(fields) = params.as_object_mut() else { return false };
+        fields.insert("select".into(), Value::Bool(false)) != Some(Value::Bool(false))
+    }
+
+    match cmd {
+        "perspective.draw" => params["command"].as_str().is_some_and(draws_selectable_art) && params.get_mut("params").is_some_and(preserve),
+        _ => draws_selectable_art(cmd) && preserve(params),
     }
 }
 
@@ -2410,6 +2579,8 @@ impl Session {
 pub(crate) struct DeferredFeedback {
     cmd: String,
     params: Value,
+    /// The stroke trimming setting used to measure the preview.
+    trim: u64,
     overlays: Vec<Overlay>,
     transform_box: Option<(vectorcraft_doc::OrientedBox, [u8; 3])>,
 }

@@ -30,7 +30,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::primitives::IconSpec;
 use craft::ui::rails::{DrawerGroup, DropAt, LastUsed, SlotId, ToolRailOutput, ToolSlot, ToolbarDrawer, ToolbarEdit};
-use craft::ui::runtime::commands::CommandRef;
+use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_tools::{TOOL_GROUPS, ToolInfo, tool_info};
@@ -569,6 +569,25 @@ fn run(app: &mut VectorcraftApp, id: &str, p: Value) {
     }
 }
 
+/// The layouts the drawer's menu offers for the Tools panel, each with its English label and the
+/// `advanced` param of the `window.toolbarAdvanced` row that picks it.
+const LAYOUTS: [(&str, bool); 2] = [("Basic", false), ("Advanced", true)];
+
+/// The drawer menu row that switches the Tools panel to the Advanced layout, or to Basic.
+fn layout_command(advanced: bool) -> CommandRef {
+    CommandRef::with_params("window.toolbarAdvanced", json!({ "advanced": advanced }))
+}
+
+/// Publishes the states of the drawer menu's Basic and Advanced rows: each is named by its layout,
+/// shown in the UI language, and checked while the Tools panel has that layout.
+pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
+    for (label, advanced) in LAYOUTS {
+        let command = layout_command(advanced);
+        let on = crate::menus::checked(app, &command.id, &command.params).unwrap_or(false);
+        states.set(command, CommandState::new().title(crate::i18n::t(label)).checked(on));
+    }
+}
+
 /// Whether the All Tools drawer lists `tool`.
 fn listed_tool(tool: &str) -> bool {
     groups().iter().any(|(_, gs)| gs.iter().any(|g| g.iter().any(|t| t.id == tool)))
@@ -596,13 +615,8 @@ pub(crate) fn drawer(app: &mut VectorcraftApp, ui: &mut Ui, rail_out: &ToolRailO
         .collect();
     // Basic and Advanced show which layout the Tools panel has; Reset is the footer's Restore Defaults.
     let command = |id: &str, p: Value| PanelRow::Command(CommandRef::with_params(id, p));
-    let rows = vec![
-        command("window.toolbarAdvanced", json!({ "advanced": false })),
-        command("window.toolbarAdvanced", json!({ "advanced": true })),
-        PanelRow::Separator,
-        command("window.toolbar.new", json!({})),
-        command("window.toolbar.manage", json!({})),
-    ];
+    let mut rows: Vec<PanelRow> = LAYOUTS.iter().map(|&(_, advanced)| PanelRow::Command(layout_command(advanced))).collect();
+    rows.extend([PanelRow::Separator, command("window.toolbar.new", json!({})), command("window.toolbar.manage", json!({}))]);
     // A Learn link's tool that no shown toolbar holds: its row wears the mark, scrolled into view once.
     let located = locate::wanted(&app.ui, &Home::Drawer);
     let reveal = locate::take_reveal(&mut app.ui, &Home::Drawer, listed_tool);

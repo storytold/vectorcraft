@@ -143,10 +143,14 @@ impl Session {
         self.poll_fonts();
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
+        let restoration = self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id);
+        let was_restoring = self.restoring_selection;
+        self.restoring_selection |= restoration;
         let r = self.revealing(|s| {
             let saved = s.replaying;
             cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, run_spec, preview))
         });
+        self.restoring_selection = was_restoring;
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections
@@ -154,7 +158,10 @@ impl Session {
         {
             st.selections = st.selections.wrapping_add(1);
         }
-        r
+        match r {
+            Err(e) if restoration => cmd::fileio::skipped_restoration(&e).ok_or(e),
+            r => r,
+        }
     }
 
     /// Run `f`, a top-level entry that changes the active document's rows, current layer or
@@ -329,10 +336,12 @@ impl Session {
         // be recorded twice and replay differently).
         if self.depth == 0 {
             self.journal_note.clear();
+            self.batch_input_notes = None;
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;
             self.batch_stash = None;
+            self.batch_step_prefix = None;
             self.batch_steps = None;
         }
         // A selection-only command given `ids` (or `id`) selects them first, in the same undo step
@@ -341,7 +350,13 @@ impl Session {
         let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer, d.selections));
         // Only a selection command that changes the selection loads its paints for new art: other
         // commands, and clicking what is already selected, keep a sampled paint in the proxies.
-        let selection_was = (id.starts_with("select.") || id == "layer.target").then(|| self.active().map(|d| d.selection.clone())).flatten();
+        let selection_was = cmd::select::loads_paints(id, run_params).then(|| self.active().map(|d| d.selection.clone())).flatten();
+        let drawing_state = self
+            .active()
+            .filter(|d| {
+                !self.previewing && self.depth == 0 && d.interaction.as_ref().is_some_and(|it| it.tool_joined && !it.preview_selection_changed)
+            })
+            .map(|d| (d.selection.clone(), self.paint.clone()));
         let run = |s: &mut Session| {
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
@@ -378,6 +393,13 @@ impl Session {
             cmd::compositefonts::sync(self);
         }
         let r = r?;
+        if id == "path.appendAnchor"
+            && self.in_tool_actions
+            && self.tool.id() == "pen"
+            && let Some(st) = self.active_mut()
+        {
+            st.selection.pen_endpoint.0 = st.selection.anchors.iter().next().and_then(|(&id, refs)| refs.first().map(|&anchor| (id, anchor)));
+        }
         if self.depth == 0 {
             // A color-mode history step restores exact new-art colors; selection inheritance
             // must not immediately replace that restoration.
@@ -387,8 +409,12 @@ impl Session {
                 _ => false,
             });
             if !restored {
+                let keep_paints = self.restoring_selection && run_params[cmd::fileio::KEEP_NEW_ART_PAINTS] == true;
+                if keep_paints {
+                    self.note_defaults_only();
+                }
                 self.inherit_new_art();
-                if selection_was.is_some_and(|was| self.active().is_some_and(|d| d.selection != was)) {
+                if !keep_paints && selection_was.is_some_and(|was| self.active().is_some_and(|d| d.selection != was)) {
                     self.load_selection_paints();
                 }
             }
@@ -419,11 +445,13 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        let unchanged_settings = (id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false))
+            || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
             && !unchanged_settings
+            && !crate::command_sets::svg_source_unchanged(id, &r)
             && self.depth == 0
             && !(id == "select.all" && self.tool_wants_text() && typing)
             && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))
@@ -431,10 +459,14 @@ impl Session {
             // Session::preview takes the notes for previews itself, after execute returns.
             let p = self.noted(params);
             let ran_defaults_only = self.defaults_only_ran.is_some();
+            let basic = self.prefs.new_art_basic;
             // Refreshing fonts changes shared font state and measured bounds, not artwork. It
             // survives preview cancellation and must not turn layout cache changes into an undo step.
             // Commands that leave typing active are already accepted independently of its
             // replaceable text preview. Journal them now without consuming that preview.
+            let (selection_changed, defaults_changed) = drawing_state.map_or((false, false), |(selection, paint)| {
+                (self.active().is_some_and(|st| st.selection != selection), ran_defaults_only && self.paint != paint)
+            });
             if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts" && !typing) {
                 // Commands run directly in a panel's preview change its shown document. Keep them
                 // with the preview for replay; replacing or canceling the preview discards them too.
@@ -447,6 +479,8 @@ impl Session {
                 // Cancellation must preserve the baseline defaults even when the restored selection
                 // would otherwise replace them through appearance inheritance.
                 it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &p);
+                it.preview_selection_changed |= selection_changed;
+                it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
                 it.preview_commands.push((id.to_string(), p));
             } else {
                 self.note_shape_drawn(id, &p);
@@ -530,7 +564,7 @@ impl Session {
     /// perspective plane as `perspective.draw` naming one, and as a step of `command.batch`), unless
     /// saved steps are playing or a script runs.
     pub(crate) fn note_shape_drawn(&mut self, id: &str, params: &Value) {
-        let shape = |id: &str| DRAWS_SHAPE.contains(&id);
+        let shape = |id: &str| DRAWS_SHAPE.contains(&id) || id == "shape.drawTrail";
         let draws = |id: &str, params: Option<&Value>| {
             shape(id) || (id == "perspective.draw" && params.and_then(|p| p.get("command")).and_then(Value::as_str).is_some_and(shape))
         };
@@ -553,11 +587,14 @@ impl Session {
     }
 
     /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
+    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now, and without the
+    /// preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
             .iter()
+            // An action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+            .filter(|(id, p)| !(id == "command.batch" && p.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
@@ -607,6 +644,7 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // So does a noted `editing`: the frame Select All selected in the text being edited.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -619,7 +657,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
@@ -637,18 +675,25 @@ impl Session {
         r
     }
 
-    /// A top-level command: a panic (a bug) becomes [`EngineError::Internal`] and every open
-    /// document goes back to how it was before the command (its art, selection, interaction and
-    /// undo history), and the same document stays active, instead of crashing the frontend.
+    /// A top-level command turns a panic into [`EngineError::Internal`]. It restores the art,
+    /// selection and interaction of each document that is still open. The guard restores undo
+    /// history outside script runs. During a script run, the run's own rollback restores it.
+    /// The guard also restores the active document, drawing mode and Draw Inside target if that
+    /// document is still open. If it stayed closed, the surviving active document can resume
+    /// Draw Inside.
     pub(crate) fn run_guarded(&mut self, id: &str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         // In a script's run a panic ends the run, and the run's rollback puts the histories back.
         let in_run = self.script_in_run;
         let snapshot: Vec<_> = self
             .docs
             .iter()
-            .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
+            .map(|d| {
+                let history = (!in_run).then(|| d.history.clone());
+                (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), history, d.svg_source_targets.clone(), d.draw_inside_left)
+            })
             .collect();
         let active = self.active().map(|d| d.uid);
+        let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
@@ -656,15 +701,24 @@ impl Session {
                 self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
-                for (uid, doc, selection, interaction, history) in snapshot {
+                self.batch_step_prefix = None;
+                self.restoring_selection = false;
+                for st in &mut self.docs {
+                    if !snapshot.iter().any(|saved| saved.0 == st.uid) {
+                        st.draw_inside_left = None;
+                    }
+                }
+                for (uid, doc, selection, interaction, history, svg_source_targets, draw_inside_left) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
                         st.rollbacks += 1;
                     }
                     st.doc = doc;
+                    st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
                     st.interaction = interaction;
+                    st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;
                     if let Some(history) = history {
                         st.history = history;
@@ -675,6 +729,15 @@ impl Session {
                 }
                 if let Some(i) = active.and_then(|uid| self.docs.iter().position(|d| d.uid == uid)) {
                     self.active = Some(i);
+                }
+                (self.draw_mode, self.draw_inside, self.draw_mode_picks) = drawing;
+                if self.active().map(|d| d.uid) != active {
+                    // Drop the closed document's target, then check the fallback tab's parked target.
+                    if self.draw_mode == crate::DrawMode::Inside {
+                        self.draw_mode = crate::DrawMode::Normal;
+                        self.draw_inside = None;
+                    }
+                    self.resume_draw_inside();
                 }
                 Err(EngineError::Internal { cmd: id.to_string(), msg })
             }

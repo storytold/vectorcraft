@@ -72,6 +72,10 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
+    /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
+    /// the click draws nothing.
+    pub paintbrush_click_draws_dot: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -89,6 +93,8 @@ pub struct Prefs {
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
     pub use_preview_bounds: bool,
+    /// Align and Distribute use enclosed outlines and glyph ink for object centers.
+    pub align_optical_centers: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -120,6 +126,12 @@ pub struct Prefs {
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
     pub scale_strokes: bool,
+    /// General › Trim Inner Stroke Lobes on Tight Curves (process-wide, off by default): where a
+    /// stroke is wider than twice the radius a curve turns with, its inner side stops at the
+    /// center of the turn when the trimmed outline can be filled. This applies on the canvas,
+    /// in Outline Stroke and in exports ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]).
+    /// With trimming off, plain, solid, centered strokes paint up to half their width along the curve's normals.
+    pub trim_inner_stroke_lobes: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -162,6 +174,9 @@ pub struct Prefs {
     /// Off (the default), a selection tool click inside a closed path with no fill starts a
     /// marquee; on, it selects the path when no other object is hit there (#9175).
     pub select_inside_unfilled_shapes: bool,
+    /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
+    /// default); off, the selection from before stays.
+    pub select_newly_drawn_objects: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -246,10 +261,15 @@ pub struct Prefs {
     pub transform_tools_guides: bool,
     pub construction_guides: bool,
     pub construction_angles: String,
+    /// Angle Ticks for Type on a Path: with Smart Guides on, dragging a bracket of type on a
+    /// circle or an ellipse shows angle ticks around it and snaps the bracket to them. Off by
+    /// default.
+    pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
     pub spacing_guides: bool,
     pub distance_guides: bool,
+    pub rotation_angle_ticks: bool,
     pub snap_to_last_location: bool,
     pub force_snap_to_grid: bool,
     pub snapping_tolerance: f64,
@@ -269,6 +289,7 @@ pub struct Prefs {
     pub fonts_folder: String,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
@@ -678,6 +699,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            paintbrush_click_draws_dot: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -688,6 +710,7 @@ impl Default for Prefs {
             select_same_tint_percent: false,
             show_home_screen: true,
             use_preview_bounds: false,
+            align_optical_centers: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,
@@ -702,6 +725,7 @@ impl Default for Prefs {
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
+            trim_inner_stroke_lobes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
@@ -718,6 +742,7 @@ impl Default for Prefs {
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
+            select_newly_drawn_objects: true,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
@@ -773,10 +798,12 @@ impl Default for Prefs {
             transform_tools_guides: true,
             construction_guides: true,
             construction_angles: s(vectorcraft_tools::guides::DEFAULT_CONSTRUCTION_ANGLES),
+            type_path_angle_ticks: false,
             anchor_path_labels: true,
             measurement_labels: true,
             spacing_guides: true,
             distance_guides: true,
+            rotation_angle_ticks: false,
             snap_to_last_location: false,
             force_snap_to_grid: true,
             snapping_tolerance: 4.0,
@@ -788,6 +815,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             plugins_folder: String::new(),
+            show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
             scratch_secondary: s("None"),

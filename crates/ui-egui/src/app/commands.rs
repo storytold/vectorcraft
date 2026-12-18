@@ -20,12 +20,19 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
 /// template and Revert replies list import and color-policy warnings. Link updates and paste commands list
 /// image and swatch warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width
-/// Tab Titles setting.
+/// Tab Titles setting. Direct saves include warnings from the save and any omitted draft.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
         id,
-        "cut.export" | "document.open" | "file.newFromTemplate" | "file.newProfiles.applyDefaults" | "file.revert" | "links.update" | "prefs.import"
+        "cut.export"
+            | "document.open"
+            | "document.save"
+            | "file.newFromTemplate"
+            | "file.newProfiles.applyDefaults"
+            | "file.revert"
+            | "links.update"
+            | "prefs.import"
     ) || id.starts_with("edit.paste")
     {
         warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
@@ -98,6 +105,50 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
         let reply = json!({"results": [preview_result, result]});
         assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.to_vec(), id)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn command_status_warning_stays_english_until_drawn() {
+    use crate::i18n::{self, Lang, LangExt};
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let warning = "no document";
+    let german = Lang::from_code("de").unwrap();
+    i18n::set_current(german);
+    let translated = i18n::tr(german, warning);
+    assert_ne!(translated, warning);
+    app.set_command_warning("object.expand", "object.expand", &[warning]);
+    assert_eq!(app.ui.status, warning);
+    assert_eq!(i18n::msg(&app.ui.status), translated);
+    i18n::set_current(Lang::EN);
+    assert_eq!(i18n::msg(&app.ui.status), warning);
+}
+
+#[cfg(test)]
+#[test]
+fn svg_source_direct_save_status_preserves_a_newer_message() {
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let before = app.ui.status_sets;
+    app.status("Recording limit reached");
+    let reply = serde_json::json!({"path":"drawing.vectorcraft","format":"vectorcraft","bytes":1});
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, "Recording limit reached");
+}
+
+#[cfg(test)]
+#[test]
+fn svg_source_direct_save_status_shows_the_reply_warning() {
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let mut reply = serde_json::json!({"path":"drawing.vectorcraft","format":"vectorcraft","bytes":1,"warning":"Preview warning"});
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, "Preview warning");
+
+    reply["warnings"] = serde_json::json!(["Save warning"]);
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, "Preview warning; Save warning");
 }
 
 #[cfg(test)]
@@ -278,10 +329,19 @@ impl VectorcraftApp {
         crate::prefs_dialog::apply_prefs_resets(self);
         let guard = crate::addons::dialogs::artboard_deletion_guard(self);
         let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
+        let saving_draft = (id == "file.save" || fileio::SaveMode::of(id).is_some())
+            && self.session.active().is_some_and(|doc| self.ui.svg_source_editor.dirty_for(doc.uid));
+        let status_sets = self.ui.status_sets;
         // A tool interaction can change the stops between commands, and this command may change them again.
         panels::tabs::retire_replaced_pick(self);
-        let result = self.run_now(id, params, for_download);
+        let result = self.run_now(id, params, for_download, saving_draft);
         panels::tabs::retire_replaced_pick(self);
+        if saving_draft
+            && (id == "document.save" || self.ui.status_sets == status_sets)
+            && let Err(e) = &result
+        {
+            self.set_command_error(id, e);
+        }
         panels::gradient::retire_selected_location_scrub(self);
         self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
@@ -359,12 +419,11 @@ impl VectorcraftApp {
     }
 
     /// [`Self::run_command`]'s work.
-    fn run_now(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
+    fn run_now(&mut self, id: &str, params: Value, for_download: bool, saving_draft: bool) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
-        // In debug builds the app's own calls are held to the params descriptions too (#1442): a
-        // panel passing a key its command doesn't read shows up in the tests. Saved steps aren't
-        // checked ([`Self::replay`]).
-        if cfg!(debug_assertions)
+        // Save validates its parameters before it can apply a draft. In debug builds, validate
+        // the app's other calls here too (#1442). Saved steps keep their historical keys.
+        if (cfg!(debug_assertions) || saving_draft)
             && !self.session.replaying()
             && let Err(e) = menus::check_params(&self.session, id, &params)
         {
@@ -471,9 +530,26 @@ impl VectorcraftApp {
             self.set_command_error(id, &e);
             return Err(e);
         }
+        let draft_note = if id == "document.save" {
+            let note =
+                panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
+                    .map_err(|error| error.to_string())?;
+            if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
+                self.set_command_error(id, &e);
+                return Err(e);
+            }
+            note
+        } else {
+            None
+        };
         let spot_base = panels::color_guide::before_command(self);
         let plugins_before = dialogs::plugin::before_command();
-        let r = self.execute_engine_command(id, &params, for_download);
+        let status_sets = self.ui.status_sets;
+        let mut r = self.execute_engine_command(id, &params, for_download);
+        let omitted_draft = draft_note.is_some();
+        if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
+            io::prepend_save_note(reply, note);
+        }
         if r.is_ok()
             && let Some(op) = completed_pathfinder_operation(id, &params)
         {
@@ -532,9 +608,7 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
-                if let Some((warnings, source_id)) = command_status_warning(id, &params, v) {
-                    self.set_command_warning(id, source_id, &warnings);
-                }
+                self.report_command_reply_status(id, &params, v, status_sets, omitted_draft);
             }
         }
         // The message the Copy or Cut leaves is the one its clipboard formats' notes may replace.
@@ -542,6 +616,34 @@ impl VectorcraftApp {
             self.clipboard_publishing.ran_with_status(&self.ui);
         }
         r
+    }
+
+    fn report_command_reply_status(&mut self, id: &str, params: &Value, reply: &Value, status_sets: u64, omitted_draft: bool) {
+        let saved = id == "document.save" && reply["bytes"].is_u64();
+        if saved
+            && reply["format"] != "template"
+            && let Some(path) = reply["path"].as_str().filter(|path| !path.is_empty())
+        {
+            // A recording can report its own status while the save is completing.
+            if self.ui.status_sets != status_sets {
+                return;
+            }
+            // The command warning also reports a singular warning alongside the save's notes.
+            if !reply["warning"].is_string() {
+                io::report_saved(self, path, reply);
+                self.ui.svg_source_save_warning = omitted_draft.then(|| (self.ui.status.clone(), self.ui.status_sets));
+                return;
+            }
+        }
+        if let Some((warnings, source_id)) = command_status_warning(id, params, reply) {
+            self.set_command_warning(id, source_id, &warnings);
+            if saved {
+                self.ui.svg_source_save_warning = omitted_draft.then(|| (self.ui.status.clone(), self.ui.status_sets));
+            }
+        } else if saved {
+            let left = self.ui.svg_source_save_warning.take();
+            io::clear_notes_left(self, left);
+        }
     }
 
     /// After a Copy or Cut `id` that ran, or a script run to its end (`reply` without `running`)
@@ -773,6 +875,7 @@ impl VectorcraftApp {
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
         self.ui.status_command_warnings = None;
+        self.ui.status_print_parts = None;
         self.ui.status_reveal_error = None;
         self.ui.status_sets = self.ui.status_sets.wrapping_add(1);
     }

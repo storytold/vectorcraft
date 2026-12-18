@@ -32,6 +32,7 @@ mod drops;
 mod fill;
 mod grid;
 mod guides;
+mod hide_grid;
 mod home;
 pub(crate) mod marks;
 mod outline;
@@ -109,11 +110,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // passes the tool host gives it in.
     let ended = crate::panels::image_trace::refresh_ignore_sampler(app);
     app.ui.trace_pick_stale = (ended || app.ui.trace_pick_stale) && ui.input(|i| i.pointer.primary_pressed());
-    // A release ends the Image Trace panel's eye-button hold, also when the panel is no longer
-    // drawn, so a later press elsewhere does not show the source image.
-    if app.ui.trace_hold_source.is_some() && !ui.input(|i| i.pointer.any_down()) {
-        app.ui.trace_hold_source = None;
-    }
+    end_released_trace_hold(app, ui.ctx());
     app.clear_stale_home();
     // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
@@ -138,6 +135,17 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     show_document(app, ui, win, BodyKind::Live);
+}
+
+/// End the Image Trace panel's eye-button hold once the primary button is up, also when the panel
+/// is no longer drawn, so a later press elsewhere does not show the source image. The button is
+/// read in the window the hold started in ([`crate::state::UiState::trace_hold_viewport`]): a
+/// floating panel's window has a pointer of its own, which the main window does not see. The
+/// document area calls it every frame, tiled and floating documents included.
+pub(crate) fn end_released_trace_hold(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.ui.trace_hold_source.is_some() && !ctx.input_for(app.ui.trace_hold_viewport, |i| i.pointer.primary_down()) {
+        app.ui.trace_hold_source = None;
+    }
 }
 
 /// What the body of one pass hands back to the host.
@@ -219,6 +227,10 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let host_caps_lock = craft::ui::runtime::lock_keys::caps_lock(ui.ctx());
     app.follow_caps_lock(host_caps_lock);
     app.canvas.theme_handle_side = Some(Env::of(ui).tokens.tokens().size.handle.md);
+    // Measured on a rect larger than any strip, so that a small pane does not shorten them.
+    let roomy = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0e4, 1.0e4));
+    let clear = clear_of_scroll_bars(app, ui, roomy);
+    app.canvas.scroll_bar_strips = (roomy.right() - clear.right(), roomy.bottom() - clear.bottom());
     // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
@@ -555,6 +567,7 @@ fn show_body(
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
             if let Some(view_info) = overlays_at {
                 tool_adapter::show_overlays(app, ui, space, view_info);
+                hide_grid::show(app, ui, space, win, view_info);
             }
             out.reply = Some(reply);
             if let Some(editor) = editor {

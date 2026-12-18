@@ -940,6 +940,42 @@ fn document_command_status_translates_each_import_warning() {
     assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &summary));
 }
 
+/// A print receipt and the warnings after it are translated one by one: the receipt's own
+/// placeholder does not take in the warnings.
+#[test]
+fn print_receipt_status_translates_the_receipt_apart_from_its_warnings() {
+    use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let receipt = "Sent to Office";
+    let fonts = "fonts not copied: Example Sans";
+    let linked = "1 linked image output as its preview: its source is missing, unreadable, or has changed (relink or update it)";
+    assert_eq!(crate::i18n::message(de, receipt), "An Office gesendet");
+    assert_ne!(crate::i18n::message(de, fonts), fonts, "fixture must have a translated warning");
+    // The warnings each status shows after the receipt, in order.
+    let cases = [
+        (vec![fonts], vec![fonts]),
+        (vec![linked, STROKE_OUTLINE_LOBES], vec![linked, STROKE_OUTLINE_LOBES]),
+        (vec![STROKE_OUTLINE_LOBES, fonts], vec![STROKE_OUTLINE_LOBES]),
+        (vec![fonts, STROKE_OUTLINE_LOBES], vec![fonts, STROKE_OUTLINE_LOBES]),
+    ];
+    for (warnings, shown) in cases {
+        let german = std::iter::once(receipt).chain(shown).map(|part| crate::i18n::message(de, part)).collect::<Vec<_>>().join(" — ");
+        crate::print::show_printed(&mut app, receipt.into(), warnings.iter().map(|w| (*w).to_string()).collect());
+        let english = app.ui.status.clone();
+        crate::i18n::set_current(de);
+        assert_eq!(super::status_bar::status_message(&app), german, "{warnings:?}");
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(super::status_bar::status_message(&app), english, "{warnings:?}");
+    }
+    // Another message with the same text is translated whole.
+    let english = app.ui.status.clone();
+    app.status(&english);
+    crate::i18n::set_current(de);
+    assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &english));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+}
+
 /// The status message of a failed script run shows text the script threw as it is, even when it
 /// reads like one of the app's own errors, and translates the words around it; the app's own error
 /// is translated. Both a run that ends in one call and a run the frames take to its end show it.
@@ -1018,6 +1054,24 @@ fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
     assert!(hover.contains(&format!("• {shown}")), "{hover}");
     app.status("Saved");
     assert!(app.ui.status_reveal_error.is_none());
+}
+
+#[test]
+fn svg_source_warning_free_direct_save_is_shown_in_the_current_language() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("translated-save-status");
+    let path = dir.join("drawing with spaces.vectorcraft");
+    let previous = crate::i18n::current();
+    let french = crate::i18n::Lang::from_code("fr").expect("French is bundled");
+    crate::i18n::set_current(french);
+    let result = app.run("document.save", json!({"path": path, "pdfCompatible": false})).unwrap();
+    let shown = super::status_bar::status_message(&app);
+    crate::i18n::set_current(previous);
+
+    assert!(crate::io::notes_of(&result).is_empty());
+    assert!(app.ui.status_notes.is_none());
+    assert_eq!(shown, format!("{} enregistré", path.display()));
 }
 
 #[test]
@@ -1946,6 +2000,54 @@ fn isolation_shown(app: crate::VectorcraftApp) -> Shown {
 fn isolation_bar_surface(bar: &mut Shown) -> egui::Pos2 {
     let path = bar.named("Isolation path");
     egui::pos2(path.rect.right() - 8.0, path.center().y)
+}
+
+/// An empty part of the isolation bar owns the click even when the document canvas is underneath.
+#[test]
+fn empty_isolation_bar_exits_without_clicking_through_to_the_canvas() {
+    use vectorcraft_doc::NodeId;
+
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 420})).unwrap();
+    let art = app.run("shape.rectangle", json!({"x": 90, "y": 130, "width": 170, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    let clip = app.run("shape.rectangle", json!({"x": 105, "y": 140, "width": 130, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [art, clip]})).unwrap();
+    let group = app.run("object.clippingMask.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    app.run("select.set", json!({"ids": [art]})).unwrap();
+
+    let mut shown = Shown::new(app, egui::vec2(1200.0, 700.0), crate::VectorcraftApp::canvas_area);
+    shown.settle();
+    let canvas = shown.app().canvas_view().unwrap();
+    // Inside the artboard, above and to the right of the clip group and clear of the scroll bars.
+    let empty_canvas = canvas.to_screen(craft_geom::Point::new(350.0, 65.0));
+    assert!(canvas.rect.shrink(16.0).contains(empty_canvas), "the blank document point must be in the canvas interior");
+    {
+        let app = shown.app();
+        let doc = app.session.active().unwrap();
+        assert_eq!((doc.isolation, doc.selection.objects.as_slice()), (Some(NodeId(group)), [NodeId(art)].as_slice()));
+    }
+
+    shown.click_at(empty_canvas);
+    {
+        let app = shown.app();
+        let doc = app.session.active().unwrap();
+        assert_eq!(doc.isolation, Some(NodeId(group)));
+        assert!(doc.selection.objects.is_empty(), "a blank click on the canvas deselects");
+    }
+
+    shown.app().run("select.set", json!({"ids": [art]})).unwrap();
+    shown.settle();
+    let path = shown.named("Isolation path");
+    // The short crumbs are at the start of a row that fills the bar. Click its empty middle.
+    let empty_bar = path.center();
+    assert!(canvas.rect.contains(empty_bar) && empty_canvas.y > path.rect.bottom(), "the bar overlays the canvas above the blank point");
+    shown.click_at(empty_bar);
+    let app = shown.app();
+    let doc = app.session.active().unwrap();
+    assert_eq!(doc.isolation, None, "the bar exits isolation in the full canvas");
+    assert_eq!(doc.selection.objects, vec![NodeId(group)], "leaving selects the clipping group");
 }
 
 /// The names of the isolation bar's controls in the latest frame that screen readers read with `role`, sorted.
@@ -3523,6 +3625,59 @@ fn the_vertical_alignment_buttons_leave_the_control_bar_before_opacity_and_style
     }
 }
 
+/// While the Character and Paragraph groups, or area type's vertical alignment buttons, show for selected type, the
+/// inline fields leave the Control bar before them and before the Align buttons: every width that shows one of the
+/// fields shows those controls, the reference point leaves before X and Y, and X and Y leave before Width, Height and
+/// the lock. With those groups off, selected point type keeps the ordinary order, the Align buttons leaving first.
+#[test]
+fn the_inline_fields_leave_the_control_bar_before_the_type_groups() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let point = app.run("text.create", json!({"x": 10, "y": 180, "text": "Hi"})).unwrap()["id"].clone();
+    let area = json!({"x": 10, "y": 10, "text": "Hi", "area": {"width": 100, "height": 120}});
+    let area = app.run("text.create", area).unwrap()["id"].clone();
+    let mut bar = control_shown(app);
+    let [x, y, w, h] = BAR_FIELDS;
+    let fields = ["Reference point", x, y, w, "Maintain aspect ratio", h];
+    let align = "Horizontal Align Left";
+    let cases: [(&str, &serde_json::Value, [bool; 2], &[&str]); 4] = [
+        ("point type", &point, [true, true], &["Character:", "Paragraph:", "Align left", "Align right", align]),
+        ("point type with only Character", &point, [true, false], &["Character:", align]),
+        ("point type with only Paragraph", &point, [false, true], &["Paragraph:", "Align left", align]),
+        ("area type with only vertical alignment", &area, [false, false], &["Align Top", "Align Bottom", align]),
+    ];
+    let set_type_groups = |bar: &mut Shown, [character, paragraph]: [bool; 2]| {
+        for (group, visible) in [("character", character), ("paragraph", paragraph)] {
+            bar.app().run("window.control.options", json!({ "group": group, "visible": visible })).unwrap();
+        }
+    };
+    for (case, text, type_groups, kept) in cases {
+        set_type_groups(&mut bar, type_groups);
+        bar.app().run("select.set", json!({ "ids": [text] })).unwrap();
+        let names: Vec<&str> = kept.iter().copied().chain(fields).collect();
+        let k = kept.len();
+        let seen = control_bar_widths(&mut bar, &names);
+        assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{case}: a wide bar shows {names:?}");
+        for s in &seen {
+            let (kept_shown, field_shown) = (&s[..k], &s[k..]);
+            assert!(!field_shown.contains(&true) || !kept_shown.contains(&false), "{case}: the fields show only with {kept:?}: {s:?}");
+            assert!(!field_shown[0] || field_shown[1] && field_shown[2], "{case}: the reference point leaves before X and Y: {s:?}");
+            assert!(!field_shown[1] || field_shown[3..].iter().all(|shown| *shown), "{case}: X and Y leave before the size: {s:?}");
+        }
+        assert!(seen.iter().any(|s| !s[..k].contains(&false) && !s[k..].contains(&true)), "{case}: some width shows {kept:?} without the fields");
+        assert!(seen.iter().any(|s| s[k + 1] && !s[k]), "{case}: some width shows X and Y without the reference point");
+        assert!(seen.iter().any(|s| s[k + 3] && !s[k + 1]), "{case}: some width shows the size without X and Y");
+    }
+
+    set_type_groups(&mut bar, [false, false]);
+    bar.app().run("select.set", json!({ "ids": [point] })).unwrap();
+    let seen = control_bar_widths(&mut bar, &[align, w, h]);
+    assert!(seen.iter().any(|s| s[0]), "without the type groups: a wide bar shows the Align buttons");
+    assert!(seen.iter().all(|s| !s[0] || s[1] && s[2]), "without the type groups: the Align buttons leave before Width and Height");
+    assert!(seen.iter().any(|s| s[1] && !s[0]), "without the type groups: some width shows the size without the Align buttons");
+}
+
 /// The names of the bar's X, Y, W and H fields, in their order.
 const BAR_FIELDS: [&str; 4] = ["X position", "Y position", "Width", "Height"];
 
@@ -4930,7 +5085,7 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
     let fonts = |faces: &[EmbeddedFace]| {
         let semibold = Family::named(SEMIBOLD).weight(600);
-        UiFonts::new(&I18nScripts).craft_faces(vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
+        UiFonts::new(&I18nScripts).craft_faces(&vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
     };
     fonts(&[TAB]).install(bar.fixture.ctx());
     let read = |bar: &mut Shown| -> Vec<f32> {

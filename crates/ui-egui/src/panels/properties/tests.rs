@@ -227,6 +227,80 @@ fn several_paths_offer_group_clipping_mask_and_unite() {
     assert!(panel.shows("Group") && !panel.shows("Unite"), "path and type");
 }
 
+/// #6333: the Unite Quick Action is the Pathfinder panel's Shape Mode. A click unites the paths;
+/// Alt-click makes a compound shape; the Compound Shapes setting swaps the two; selected members of
+/// a compound shape take Add.
+#[test]
+fn the_unite_quick_action_makes_a_compound_shape_on_alt_click() {
+    let two_squares = || {
+        let mut app = new_app();
+        let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0));
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        Panel::new(app, quick_action_buttons)
+    };
+    let top = |panel: &Panel| {
+        let app = panel.app();
+        let top = app.session.active().unwrap().doc.layers[0].children().unwrap();
+        (top.len(), top.iter().filter(|n| n.is_compound_shape()).count())
+    };
+    let mut panel = two_squares();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 0), "a click unites into one path");
+
+    let mut panel = two_squares();
+    panel.click_with("Unite", Modifiers::ALT);
+    assert_eq!(top(&panel), (1, 1), "Alt-click makes a compound shape");
+
+    // Both members selected and set to Minus Front: Unite gives them Add, keeping the shape.
+    let members: Vec<_> = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().children().unwrap().iter().map(|n| n.id.0).collect()
+    };
+    panel.app().run("select.set", json!({"ids": members})).unwrap();
+    panel.app().run("object.compoundShape.setMode", json!({"mode": vectorcraft_doc::ShapeMode::Subtract.name()})).unwrap();
+    panel.frame();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 1), "the compound shape is kept");
+    assert_eq!(
+        vectorcraft_engine::cmd::selected_member_modes(&panel.app().session),
+        [vectorcraft_doc::ShapeMode::Add, vectorcraft_doc::ShapeMode::Add],
+        "the members take Add"
+    );
+
+    // With the Compound Shapes setting on, click and Alt-click swap.
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 1), "with the setting on, a click makes a compound shape");
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.click_with("Unite", Modifiers::ALT);
+    assert_eq!(top(&panel), (1, 0), "with the setting on, Alt-click is permanent");
+
+    // Removed from the row, Unite in the More Quick Actions menu follows the setting too.
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.app().run("ui.quickActions.remove", json!({"command": "object.pathfinder.unite"})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Unite"));
+    panel.click("More Quick Actions");
+    panel.click_menu_item("Unite");
+    panel.frame();
+    assert_eq!(top(&panel), (1, 1), "with the setting on, the menu's Unite makes a compound shape");
+
+    // The menu's Unite reads Alt from the click: an Alt released in the same frame, after the click, still counts.
+    let mut panel = two_squares();
+    panel.app().run("ui.quickActions.remove", json!({"command": "object.pathfinder.unite"})).unwrap();
+    panel.frame();
+    panel.click("More Quick Actions");
+    let at = panel.menu_item_center("Unite");
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true), button(false)]);
+    panel.frame();
+    assert_eq!(top(&panel), (1, 1), "Alt-click on the menu's Unite makes a compound shape when Alt is up by the frame's end");
+}
+
 /// One selected clip group has Edit Clipping Path and Edit Contents at the top of the panel,
 /// above the Transform section and before every other section, and they select its clipping path
 /// or its clipped art; one that clips nothing has Edit Clipping Path alone. A plain group, or a
@@ -3751,6 +3825,97 @@ fn a_liquify_draft_uses_only_the_current_plain_number_before_canvas_press() {
                 let expression = if key == "intensity" { 0.13 } else { 13.0 };
                 assert_eq!(panel.app().session.tool_options_of(tool)[key].as_f64(), Some(expression), "{label} commits the expression");
             }
+        }
+    }
+}
+
+/// A focused field retains its press-ready number while clipped, including when the caret moves. Input that may
+/// edit the clipped text clears the value that a canvas press can use.
+#[test]
+fn a_liquify_draft_scrolled_out_of_view_keeps_its_plain_number() {
+    enum Input {
+        Text(&'static str),
+        Key(Key),
+        Undo,
+        SelectAllAndType(&'static str),
+        Paste,
+        Cut,
+        ImeCommit,
+    }
+    let cases = [
+        (None, Some(0.73)),
+        (Some(Input::Key(Key::ArrowLeft)), Some(0.73)),
+        (Some(Input::Key(Key::F13)), Some(0.73)),
+        (Some(Input::Undo), None),
+        (Some(Input::Text("+1")), None),
+        (Some(Input::Text("x")), None),
+        (Some(Input::Text("0")), None),
+        (Some(Input::Key(Key::Backspace)), None),
+        (Some(Input::SelectAllAndType("1+1")), None),
+        (Some(Input::Paste), None),
+        (Some(Input::Cut), None),
+        (Some(Input::ImeCommit), None),
+    ];
+    for (more, expected) in cases {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let before = app.session.tool_options_of("scallop")["intensity"].as_f64();
+        let clipped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clip = std::rc::Rc::clone(&clipped);
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if clip.get() {
+                ui.set_clip_rect(egui::Rect::NOTHING);
+            }
+            show(app, ui);
+        });
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        clipped.set(true);
+        panel.frame();
+        let expression = matches!(more, Some(Input::Paste | Input::ImeCommit));
+        let what = match more {
+            None => "nothing".to_owned(),
+            Some(Input::Text(text)) => {
+                panel.type_text(text);
+                format!("{text:?} typed")
+            }
+            Some(Input::Key(key)) => {
+                panel.key(key, Modifiers::NONE);
+                format!("{key:?} pressed")
+            }
+            Some(Input::Undo) => {
+                panel.key(Key::Z, Modifiers::COMMAND);
+                "undo".to_owned()
+            }
+            Some(Input::SelectAllAndType(text)) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(text);
+                format!("{text:?} typed over the text")
+            }
+            Some(Input::Paste) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Paste("40+2".into())]);
+                "paste".to_owned()
+            }
+            Some(Input::Cut) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Cut]);
+                "cut".to_owned()
+            }
+            Some(Input::ImeCommit) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Ime(egui::ImeEvent::Commit("40+2".into()))]);
+                "IME commit".to_owned()
+            }
+        };
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        let wanted = expected.or(before);
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), wanted, "out of view: {what}");
+        if expression {
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.42), "committed after {what}");
         }
     }
 }
