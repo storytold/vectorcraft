@@ -75,6 +75,10 @@ pub(crate) struct Studio {
     /// The last measured dialog width needed by the body's widest row.
     #[serde(skip)]
     min_dialog_width: f32,
+    /// Where the dialog opened and the last measured size that shows the whole body. The dialog keeps that top left
+    /// and takes that size until the user resizes it; a dialog the user moved grows from where it was put.
+    #[serde(skip)]
+    fit_dialog_rect: Option<egui::Rect>,
     #[serde(skip)]
     error: String,
     #[serde(skip)]
@@ -1140,6 +1144,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     // A tool window: Tab and Shift+Tab move on past its first and last controls to the rest of the window.
     let width = s.min_dialog_width;
+    let fit_rect = s.fit_dialog_rect;
     let dialog = Dialog::new(tr("Create Font").to_owned())
         .modeless()
         .resizable(true)
@@ -1149,6 +1154,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             overlay.focus(focus).min_size(egui::vec2(width, 0.)).fit_saved_layer_size_to_room(true)
         })
         .opened(Bind::bound(&mut open));
+    // A section opened or closed after the dialog opened resizes the dialog to the body from the same top left, or from
+    // where the user moved it, until the user resizes it.
+    let dialog = match fit_rect {
+        Some(rect) => dialog.first_place(rect.min, egui::Align2::LEFT_TOP).overlay(|overlay| overlay.size(rect.size())),
+        None => dialog,
+    };
     let mut body = |ui: &mut egui::Ui| {
         ui.push_id(uid, |ui| {
             if st.is_some() {
@@ -1636,6 +1647,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     };
     // The body scrolls inside the dialog, so a control that takes the focus scrolls into view.
     let mut measured_width = width;
+    let mut measured_rect = fit_rect;
     dialog.show(ui, |ui, _| {
         // The scroll view ends where the dialog shows its body, so a control scrolled into the view is in sight.
         let shown = (ui.clip_rect().bottom() - ui.max_rect().top()).max(0.);
@@ -1647,17 +1659,30 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             let scrollbar = if scroll.content_size.y > scroll.inner_rect.height() { ui.spacing().scroll.allocated_width() } else { 0. };
             let viewport_width = body_width - scrollbar;
             let content_width = scroll.content_size.x;
+            let layer = ui.ctx().memory(|memory| memory.area_rect(ui.layer_id().id));
             // Keep the previous floor unless the content exceeds the offered width by more than a pixel.
             if content_width - viewport_width > 1. / ui.pixels_per_point()
-                && let Some(layer) = ui.ctx().memory(|memory| memory.area_rect(ui.layer_id().id))
+                && let Some(layer) = layer
             {
                 let chrome = (layer.width() - body_width).max(0.);
                 measured_width = content_width + chrome + scrollbar;
+            }
+            // The height that shows the whole body: the layer's chrome around the scroll view and the body's height.
+            if let Some(layer) = layer {
+                let height = layer.height() - scroll.inner_rect.height() + scroll.content_size.y;
+                let size = egui::vec2(layer.width(), height);
+                if fit_rect.is_none_or(|fit| (fit.size() - size).abs().max_elem() > 0.5) {
+                    measured_rect = Some(egui::Rect::from_min_size(fit_rect.map_or(layer.min, |fit| fit.min), size));
+                }
             }
         }
     });
     if measured_width != width {
         s.min_dialog_width = measured_width;
+        ctx.request_repaint();
+    }
+    if measured_rect != fit_rect {
+        s.fit_dialog_rect = measured_rect;
         ctx.request_repaint();
     }
     if add.is_some() || jump.is_some() {
@@ -2545,6 +2570,8 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.));
         panel.click("Assign glyph artboards");
+        panel.advance(1.);
+        panel.frame();
         assert!(!panel.enabled("Assign characters"), "no characters entered");
         let notice = "Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.";
         assert!(!panel.shows(notice));
@@ -2577,6 +2604,7 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.));
         panel.click("Assign glyph artboards");
+        panel.advance(1.);
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             studio.assign_characters = "XY".into();
         }
