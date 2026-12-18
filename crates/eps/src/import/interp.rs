@@ -1858,14 +1858,19 @@ mod dictionary_accounting_tests {
         let d = interp.user.clone();
         let key = Key::name("accounting-test");
         let Key::Name(name) = &key else { panic!("the accounting key is a name") };
-        let name_charge = name.len() + 6 * std::mem::size_of::<usize>();
         let before = interp.allocated;
         let capacity_before = d.borrow().capacity();
+        let name_set_capacity_before = interp.charged_name_ptrs.capacity();
+        let name_vec_capacity_before = interp.charged_names.capacity();
 
         interp.insert(&d, key.clone(), Some(Obj::Int(1))).unwrap();
         let after_insert = interp.allocated;
         let capacity_after = d.borrow().capacity();
         let raw_growth = dict_raw_buckets(capacity_after) - dict_raw_buckets(capacity_before);
+        let name_charge = name.len()
+            + 2 * std::mem::size_of::<usize>()
+            + name_tracker_set_bytes(interp.charged_name_ptrs.capacity()).saturating_sub(name_tracker_set_bytes(name_set_capacity_before))
+            + interp.charged_names.capacity().saturating_sub(name_vec_capacity_before).saturating_mul(std::mem::size_of::<Rc<str>>());
         assert_eq!(after_insert - before, name_charge + raw_growth * dict_bucket_bytes());
 
         interp.insert(&d, key.clone(), Some(Obj::Int(2))).unwrap();
@@ -2033,10 +2038,15 @@ mod dictionary_accounting_tests {
         let dict = new_dict();
         let before = interp.allocated;
         let capacity_before = dict.borrow().capacity();
+        let name_set_capacity_before = interp.charged_name_ptrs.capacity();
+        let name_vec_capacity_before = interp.charged_names.capacity();
         interp.insert(&dict, key.clone(), Some(Obj::Int(1))).unwrap();
         let after_insert = interp.allocated;
         let capacity_after = dict.borrow().capacity();
-        let name_charge = "retained-dictionary-key".len() + 6 * std::mem::size_of::<usize>();
+        let name_charge = "retained-dictionary-key".len()
+            + 2 * std::mem::size_of::<usize>()
+            + name_tracker_set_bytes(interp.charged_name_ptrs.capacity()).saturating_sub(name_tracker_set_bytes(name_set_capacity_before))
+            + interp.charged_names.capacity().saturating_sub(name_vec_capacity_before).saturating_mul(std::mem::size_of::<Rc<str>>());
         let bucket_charge = (dict_raw_buckets(capacity_after) - dict_raw_buckets(capacity_before)) * dict_bucket_bytes();
 
         assert_eq!(after_insert - before, name_charge + bucket_charge);
