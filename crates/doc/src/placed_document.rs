@@ -1508,30 +1508,27 @@ mod tests {
 
     #[test]
     fn public_cached_read_and_art_use_an_active_evicted_read() {
+        set_loader(stub_loader);
         let p = placed("active-evicted-art-read");
-        let bytes = Arc::new(b"held-active-art".to_vec());
-        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
-        let art = Node::path(
-            NodeId(70),
-            craft_geom::shapes::rectangle(frame),
-            crate::Appearance::basic(
-                vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)),
-                vectorcraft_color::Paint::None,
-                0.0,
-            ),
-        );
-        prime(&p, bytes.clone(), (Document::new(40.0, 20.0), art, frame));
-        // This Arc models a prepared document's strong ownership without changing other global
-        // cache entries. The local Cache test above covers actual bounded LRU eviction.
-        let held = read_cached_file(&p, &bytes).expect("the prepared owner holds the exact read");
+        let bytes = Arc::new(b"prepared-read-owner".to_vec());
+        let mut source = Document::new(100.0, 100.0);
+        source.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.as_ref().clone()));
+        let node = Node::new(NodeId(71), NodeKind::PlacedDocument(Box::new(p.clone())));
+        let layer = source.layers[0].id;
+        source.insert(Some(layer), 0, node.clone()).unwrap();
+        let prepared = source.with_placed_art().into_owned();
+        let held = prepared.mounted_placement(&p).expect("with_placed_art retains the loaded read").clone();
+        assert!(Arc::ptr_eq(&held, prepared.mounted_placement(&p).unwrap()), "the prepared output owns the same read Arc");
+        let prepared_bytes = &prepared.images.get(&p.key).expect("prepared placement bytes").bytes;
+        assert!(Arc::ptr_eq(prepared_bytes, &held.bytes), "the retained read is bound to the prepared source bytes");
         cache().entries.remove(&(p.key.clone(), false));
 
-        let node = Node::new(NodeId(71), NodeKind::PlacedDocument(Box::new(p.clone())));
         assert!(!cache().entries.contains_key(&(p.key.clone(), false)), "the strong global entry was evicted");
         assert!(Arc::ptr_eq(&read_cached(&p).unwrap(), &held), "public cached read resolves the active evicted read");
         assert!(!p.art(&node).is_empty(), "placed art remains available from its active owner");
-        cache().remove(&p.key, false);
-        assert!(read_cached(&p).is_none(), "explicit removal prevents weak resurrection");
+        drop(held);
+        drop(prepared);
+        assert!(read_cached(&p).is_none(), "the weak lookup expires after the prepared owner drops");
     }
 
     #[test]
@@ -2045,7 +2042,7 @@ mod tests {
         prepared.visit_placed(|n, p| {
             let bytes = &prepared.images.get(&p.key).expect("placed file bytes").bytes;
             scoped_reads += usize::from(prepared_read(p, Some(bytes)).is_some());
-            empty += usize::from(p.art_in(n, Some(&prepared)).is_empty());
+            empty += usize::from(p.art(n).is_empty());
         });
         assert_eq!(scoped_reads, n, "the render scope retains every read beyond the global LRU count target");
         assert_eq!(empty, 0, "every file of the document is kept read");
