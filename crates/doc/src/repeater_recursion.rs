@@ -76,29 +76,33 @@ pub(crate) fn checked_recursion_tiles(bounds: Rect, spec: RecursionSpec, mut sam
     }
     let columns = ((size.width / spec.max_size).ceil() as usize).max(1);
     let rows = ((size.height / spec.max_size).ceil() as usize).max(1);
-    if columns.saturating_mul(rows) > MAX_REPEATER_CELLS {
+    // Rounded box edges can leave boxes empty, so each axis keeps only its boxes with positive
+    // size, and only the leaf count below limits their product.
+    if columns > MAX_REPEATER_CELLS || rows > MAX_REPEATER_CELLS {
         return None;
     }
+    let column_boxes = axis_boxes(bounds.x0, bounds.x1, columns, spec.max_size);
+    let row_boxes = axis_boxes(bounds.y0, bounds.y1, rows, spec.max_size);
     // A box splits along each axis on its own, so the partition samples the product of the two
     // axes' leaf counts. Count them with the partition's own coordinates before sampling.
-    let column_leaves = axis_leaves(bounds.x0, bounds.x1, columns, spec);
-    let row_leaves = axis_leaves(bounds.y0, bounds.y1, rows, spec);
+    let column_leaves = axis_leaves(&column_boxes, spec.min_size);
+    let row_leaves = axis_leaves(&row_boxes, spec.min_size);
     if column_leaves.saturating_mul(row_leaves) > MAX_REPEATER_CELLS {
         return None;
     }
     let tolerance = spec.tolerance.clamp(0.0, 1.0);
     let mut tiles = Vec::new();
-    for row in 0..rows {
-        let (y0, y1) = box_edges(bounds.y0, bounds.y1, row, rows, spec.max_size);
-        for column in 0..columns {
-            let (x0, x1) = box_edges(bounds.x0, bounds.x1, column, columns, spec.max_size);
-            if x1 <= x0 || y1 <= y0 {
-                continue;
-            }
+    for &(y0, y1) in &row_boxes {
+        for &(x0, x1) in &column_boxes {
             merge_tiles(Rect::new(x0, y0, x1, y1), spec.min_size, tolerance, &mut sample, &mut tiles);
         }
     }
     Some(tiles)
+}
+
+/// The edges of the `count` boxes along one axis that have positive size, in order.
+fn axis_boxes(start: f64, end: f64, count: usize, step: f64) -> Vec<(f64, f64)> {
+    (0..count).map(|index| box_edges(start, end, index, count, step)).filter(|(low, high)| high > low).collect()
 }
 
 /// The edges of box `index` of `count` `step`-sized boxes from `start`; the last box ends at `end`.
@@ -110,13 +114,10 @@ fn box_edges(start: f64, end: f64, index: usize, count: usize, step: f64) -> (f6
 
 /// The number of intervals the partition splits one axis into, counted with the same edges,
 /// midpoints and split test as [`merge_tiles`]. Counting stops once it passes the work limit.
-fn axis_leaves(start: f64, end: f64, count: usize, spec: RecursionSpec) -> usize {
+fn axis_leaves(boxes: &[(f64, f64)], min_size: f64) -> usize {
     let mut leaves = 0;
-    for index in 0..count {
-        let (low, high) = box_edges(start, end, index, count, spec.max_size);
-        if high > low {
-            interval_leaves(low, high, spec.min_size, &mut leaves);
-        }
+    for &(low, high) in boxes {
+        interval_leaves(low, high, min_size, &mut leaves);
         if leaves > MAX_REPEATER_CELLS {
             break;
         }
@@ -273,6 +274,18 @@ mod tests {
             .is_empty()
         );
         assert_eq!(calls, 0, "a partition past the limit does not sample");
+    }
+
+    #[test]
+    fn empty_trailing_boxes_do_not_count_toward_the_work_limit() {
+        // Nominally 11 by 9,091 boxes, but the rounded edges leave the eleventh column empty,
+        // so the partition samples 10 by 9,091 tiles, within the limit.
+        let (width, height, size) = (525.8507813422805, 478024.6527792, 52.58507813422804);
+        let bounds = Rect::new(-width / 2.0, -height / 2.0, width / 2.0, height / 2.0);
+        let spec = RecursionSpec { min_size: size, max_size: size, tolerance: 0.0 };
+        let tiles = recursion_tiles(bounds, spec, |_| 0.5);
+        assert!(!tiles.is_empty(), "a partition within the limit is laid out");
+        assert!(tiles.iter().all(|tile| tile.bounds.width() > 0.0 && tile.bounds.height() > 0.0));
     }
 
     #[test]

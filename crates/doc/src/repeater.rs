@@ -978,7 +978,7 @@ fn recursion_instances(
         if grid.recursion_options.sample_colors {
             color = Some(grid.backdrop.sample.as_ref().map_or([255; 3], |sample| sample.color(center)));
         }
-        let fit = |extent: f64, size: f64| if size > 1e-9 { extent / size } else { f64::INFINITY };
+        let fit = |extent: f64, size: f64| if size > 0.0 { extent / size } else { f64::INFINITY };
         let fit = fit(tile.bounds.width(), source.width()).min(fit(tile.bounds.height(), source.height()));
         let transform = Affine::translate(center.to_vec2())
             * Affine::rotate(rotation)

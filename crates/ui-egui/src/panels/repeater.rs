@@ -337,7 +337,7 @@ fn selected_template(app: &VectorcraftApp) -> Option<u64> {
     let state = app.session.active()?;
     let mut groups = state.selection.objects.iter().filter(|id| {
         matches!(state.doc.node(**id).map(|node| &node.kind), Some(vectorcraft_doc::NodeKind::Group { children, .. })
-            if children.iter().any(|child| child.visible && vectorcraft_doc::repeater_template::template_name(child).is_some()))
+            if children.iter().any(|child| child.visible && !child.is_clipping_path() && vectorcraft_doc::repeater_template::template_name(child).is_some()))
     });
     let group = groups.next()?;
     groups.next().is_none().then_some(group.0)

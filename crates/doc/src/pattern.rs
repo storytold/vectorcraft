@@ -1681,7 +1681,11 @@ impl RepeatSpec {
         // Each unclipped Template copy is a fitted box: measure the boxes in a frame one at a time.
         let footprints = |frame: Affine| {
             let sources = template.as_ref()?;
-            instances.iter().filter_map(|instance| sources.footprint(instance)).map(|(m, b)| (frame * m).transform_rect_bbox(b)).reduce(|a, b| a.union(b))
+            instances
+                .iter()
+                .filter_map(|instance| sources.footprint(instance))
+                .map(|(m, b)| (frame * m).transform_rect_bbox(b))
+                .reduce(|a, b| a.union(b))
         };
         let bounds = if refused {
             self.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0)
@@ -2806,6 +2810,20 @@ mod tests {
         assert!(!has_copy(100.0, true), "the fitted art falls outside the fill");
         assert!(has_copy(200.0, true), "the enlarged art reaches the fill");
         assert!(!has_copy(200.0, false), "the placement center is outside the fill");
+    }
+
+    #[test]
+    fn recursion_fits_a_tiny_positive_source() {
+        let mut repeater = RepeatSpec::repeater(vec![sq(0.0, 0.0, 5e-10)], sq(0.0, 0.0, 10.0));
+        let RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Recursion;
+        grid.recursion_options.min_size = 10.0;
+        grid.recursion_options.max_size = 10.0;
+        assert!(repeater.repeater_fit_valid(), "a source with positive size fits its tile");
+        let copies = repeater.transforms(None);
+        assert_eq!(copies.len(), 1);
+        let fitted = copies[0].transform_rect_bbox(Rect::new(0.0, 0.0, 5e-10, 5e-10));
+        assert!((fitted.width() - 10.0).abs() < 1e-6, "{fitted:?}");
     }
 
     #[test]

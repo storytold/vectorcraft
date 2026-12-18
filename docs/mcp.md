@@ -10385,9 +10385,10 @@ already placed are kept. Shapes with limited space may keep fewer copies than re
 advances the seed as one undoable change. Saving with the same seed retains the layout.
 
 Shapes (`geometry: "shapes"`) places copies along concentric outlines. `shapeOptions` selects a circle, a rectangle,
-or a single closed `boundary` guide. `radius` sets the first outline's radius or half-size in points, with zero selecting
-it automatically. `ringSpacing` sets the signed distance between outlines. Use a positive distance to grow the outlines,
-or a negative distance to shrink them. `rings` limits the number of outlines, with zero fitting them automatically.
+or the closed `boundary` guide. A boundary with several closed contours, such as a compound path, takes one outline
+that follows all of them; more outlines need a boundary with one contour. `radius` sets the first outline's radius or
+half-size in points, with zero selecting it automatically. `ringSpacing` sets the signed distance between outlines.
+Use a positive distance to grow the outlines, or a negative distance to shrink them. `rings` limits the number of outlines, with zero fitting them automatically.
 `pathOptions` controls copy spacing, placement and scale along the outlines. Inward outlines omit collapsed parts.
 A Boundary guide whose lobes cancel in signed area can use its original outline, but additional offsets require a winding direction.
 
