@@ -614,7 +614,8 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
 /// The dots of the selection: point type's origin, the centre of each object that shows it, and the key anchor.
 pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     let mut out = Dots { grow: grow(&app.session.prefs), ..Dots::default() };
-    if hidden(app) || (!app.ui.view.object_centers && too_big(app, st)) {
+    let over_budget = too_big(app, st);
+    if hidden(app) || (!app.ui.view.object_centers && over_budget) {
         return out;
     }
     let symbols = st.doc.symbol_boxes();
@@ -643,6 +644,9 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
         }
     }
     drop(add);
+    if over_budget {
+        return out;
+    }
     for id in &st.selection.objects {
         let Some(node) = st.doc.node(*id) else { continue };
         if let NodeKind::Text(tx) = &node.kind

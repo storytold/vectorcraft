@@ -293,6 +293,23 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
 }
 
+#[test]
+fn global_centers_do_not_restore_selection_origins_over_the_mark_budget() {
+    let mut app = blank();
+    let n = OVERLAY_MAX_ANCHORS + 10;
+    let points = (0..n).map(|i| format!("L{} {}", 20.0 + 360.0 * i as f64 / n as f64, 100 + (i % 2) * 50)).collect::<String>();
+    let huge = id_of(&app.run("path.create", json!({"d": format!("M20 20 {points} Z")})).unwrap());
+    app.run("attributes.set", json!({"ids": [huge.0], "showCenter": true})).unwrap();
+    let point_text = id_of(&app.run("text.create", json!({"x": 260, "y": 180, "text": "Origin", "size": 16})).unwrap());
+    app.run("select.set", json!({"ids": [huge.0, point_text.0]})).unwrap();
+    app.ui.view.object_centers = true;
+
+    let dots = dots(&app, app.session.active().unwrap());
+    assert_eq!(dots.centers.len(), 1, "global center traversal keeps its own bounded center marks");
+    assert!(dots.origins.is_empty(), "the over-budget selection still suppresses ordinary text-origin marks");
+    assert!(dots.key_anchor.is_none(), "the over-budget selection still suppresses key-anchor marks");
+}
+
 /// Anchors and handles cost far more to draw than outlines: a selection with too many points for them keeps its
 /// outlines but marks no anchors, under the Direct Selection tool too (#10697).
 #[test]
