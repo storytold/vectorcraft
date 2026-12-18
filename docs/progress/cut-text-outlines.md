@@ -1,0 +1,1 @@
+Cut preview, dry run, export and Send now trace editable text in place, including the holes in letters, ruby and text decorations. The document stays editable. The job warns when it skips colour glyphs or inline graphics.

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 craft-plotter = { workspace = true }
 vectorcraft-doc = { workspace = true }
+vectorcraft-text = { workspace = true }
 craft-geom = { workspace = true }
 kurbo = { workspace = true }
 thiserror = { workspace = true }

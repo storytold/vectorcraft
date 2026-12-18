@@ -2,14 +2,14 @@
 
 use std::collections::HashSet;
 
-use craft_geom::BezPath;
+use craft_geom::{BezPath, PathData};
 use kurbo::common::solve_quadratic;
 use kurbo::{CubicBez, ParamCurve, PathEl, Point, QuadBez};
 use vectorcraft_doc::{Node, NodeKind};
 
 use crate::Error;
 
-const TYPE: &str = "type is left out: create outlines to cut it";
+const TEXT_ART: &str = "colour glyphs and inline graphics are left out: only text outlines are cut";
 const IMAGES: &str = "placed images are left out: a cutter traces only lines";
 const CLIPPED: &str = "clipping masks are not applied: the art they clip is cut whole, and the clipping path is cut too";
 const MASKS: &str = "opacity masks are not applied: the art they mask is cut whole";
@@ -41,7 +41,7 @@ pub fn ignored_appearance(n: &Node) -> impl Iterator<Item = &'static str> {
     .flatten()
 }
 
-/// The lines of the visible paths among `nodes` and inside them (groups, compound paths, layers),
+/// The lines of the visible paths and text outlines among `nodes` and inside them (groups, compound paths, layers),
 /// in paint order, each curve flattened to straight moves no further than `tolerance_pt` from it.
 /// Each node is visited only where first reached, even if also named in `nodes`.
 /// Guides, hidden objects and objects of other kinds are left out; [`Design::warnings`] names the
@@ -58,6 +58,17 @@ pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
     let mut stack: Vec<&Node> = nodes.iter().rev().copied().collect();
     let mut visited = HashSet::new();
     let mut bez = BezPath::new();
+    let mut trace = |path: &PathData, design: &mut Design| -> Result<(), Error> {
+        for sub in &path.subpaths {
+            bez.truncate(0);
+            sub.to_bezpath_into(&mut bez);
+            for line in flatten(&bez, tolerance_pt, craft_plotter::MAX_POINTS - points)? {
+                points = points.saturating_add(line.len());
+                design.paths.push(line);
+            }
+        }
+        Ok(())
+    };
     while let Some(n) = stack.pop() {
         if !n.visible || !visited.insert(std::ptr::from_ref(n)) {
             continue;
@@ -67,21 +78,40 @@ pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
         }
         match &n.kind {
             NodeKind::Path { path, guide: false, .. } => {
-                for sub in &path.subpaths {
-                    bez.truncate(0);
-                    sub.to_bezpath_into(&mut bez);
-                    for line in flatten(&bez, tolerance_pt, craft_plotter::MAX_POINTS - points)? {
-                        points = points.saturating_add(line.len());
-                        design.paths.push(line);
-                    }
-                }
+                trace(path, &mut design)?;
             }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
                 stack.extend(children.iter().rev().map(|c| &**c));
             }
             NodeKind::Compound { children, .. } | NodeKind::Intertwine { children } => stack.extend(children.iter().rev().map(|c| &**c)),
-            NodeKind::Text(_) => warn(TYPE, &mut design),
+            NodeKind::Text(t) => {
+                // Only a painted frame is artwork. A bare baseline or text box is a layout aid.
+                if let Some(frame) = n.type_path_shape()
+                    && let Some(path) = frame.path_data()
+                {
+                    for warning in ignored_appearance(&frame) {
+                        warn(warning, &mut design);
+                    }
+                    trace(path, &mut design)?;
+                }
+                let db = vectorcraft_text::FontDb::global();
+                let layout = vectorcraft_text::layout(db, t);
+                if layout.overflow {
+                    warn("overflow text is left out: only visible characters are cut", &mut design);
+                }
+                if !layout.inlines.is_empty() || layout.glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some()) {
+                    warn(TEXT_ART, &mut design);
+                }
+                // Follow Create Outlines in document space, once per contour regardless of paint.
+                let mut outline = |bp: &BezPath| trace(&PathData::from_bezpath(bp).transformed(t.xf), &mut design);
+                for glyph in layout.glyphs.iter().chain(&layout.ruby) {
+                    outline(&glyph.outline)?;
+                }
+                for (_, bar) in vectorcraft_text::decorations(&layout, db, t) {
+                    outline(&bar)?;
+                }
+            }
             NodeKind::Image(_) => warn(IMAGES, &mut design),
             NodeKind::SymbolInstance { .. }
             | NodeKind::Blend { .. }
