@@ -2,8 +2,8 @@ use super::document::slot_of;
 use super::ops::{paints_apart, path_rule};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, PendingEnvelope};
 use super::{
-    AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
-    Reader, V, obj,
+    AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, Knockout, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
+    Rc, Reader, V, obj,
 };
 use vectorcraft_doc::TextWrap;
 
@@ -582,7 +582,7 @@ impl<'a> Reader<'a> {
         let Kind::Obj(mut o) = kind else { return Ok(()) };
         obj::close(&mut o, &mut self.stack, base);
         self.obj_hidden = hidden;
-        // Art made inside a dictionary (type's paths, a mask's art) isn't kept, and doesn't end what
+        // Art made inside a dictionary (type's paths, a mask's art) isn't kept here, and doesn't end what
         // follows the object the dictionary is about: a mesh's state comes after its mask.
         self.gs = gs;
         self.pending_unread_fill = pending_unread_fill;
@@ -1076,6 +1076,57 @@ impl Reader<'_> {
         }
         let (drawn, scale) = (drawn.id, self.space_scale());
         self.typed_envelopes.push(crate::import::ai::envelope::TypedEnvelope { obj: p.obj, before: p.before, inner: p.inner, drawn, scale });
+    }
+}
+
+impl Reader<'_> {
+    /// Each painted frame of a text object goes right behind the object, as a path: a text object
+    /// has no paint for its frame. Type that clips its group draws nothing, its frame included.
+    pub(super) fn add_painted_frames(&mut self) {
+        let mut frames = std::mem::take(&mut self.painted_frames);
+        for slot in self.type_clips.values() {
+            frames.remove(slot);
+        }
+        if !frames.is_empty() {
+            let mut layers = std::mem::take(&mut self.doc.layers);
+            self.frames_behind(&mut layers, &mut frames);
+            self.doc.layers = layers;
+        }
+    }
+
+    /// [`Self::add_painted_frames`] for the text slots in `nodes` and their groups.
+    fn frames_behind(&mut self, nodes: &mut Vec<Arc<Node>>, frames: &mut HashMap<NodeId, Arc<Node>>) {
+        for mut n in std::mem::take(nodes) {
+            if let Some(mut frame) = frames.remove(&n.id) {
+                let path = Arc::make_mut(&mut frame);
+                let state = |n: &Node| (n.opacity, n.blend, n.knockout_shape);
+                let see_through = n.isolate || state(&n) != (1.0, BlendMode::Normal, false);
+                if see_through && state(path) == state(&n) {
+                    // The object's transparency is that of its frame and its type together.
+                    let slot = Arc::make_mut(&mut n);
+                    let mut group = Node::group(self.doc.alloc_id(), vec![]);
+                    (group.visible, group.locked) = (slot.visible, slot.locked);
+                    (group.opacity, group.blend, group.knockout_shape) = state(slot);
+                    (group.isolate, group.knockout) = (slot.isolate, slot.knockout);
+                    for member in [path, &mut *slot] {
+                        (member.opacity, member.blend, member.knockout_shape) = (1.0, BlendMode::Normal, false);
+                        (member.isolate, member.knockout) = (false, Knockout::Neutral);
+                        (member.visible, member.locked) = (true, false);
+                    }
+                    group.kind = NodeKind::Group { children: vec![frame, n], clip: false };
+                    n = Arc::new(group);
+                } else {
+                    (path.visible, path.locked) = (n.visible, n.locked);
+                    nodes.push(frame);
+                }
+            } else if !matches!(n.kind, NodeKind::Compound { .. })
+                && n.children().is_some_and(|c| !c.is_empty())
+                && let Some(children) = Arc::make_mut(&mut n).children_mut()
+            {
+                self.frames_behind(children, frames);
+            }
+            nodes.push(n);
+        }
     }
 }
 

@@ -89,6 +89,15 @@ pub(crate) struct GState {
     pub(super) show_center: Option<bool>,
 }
 
+impl GState {
+    /// Take the fill, the stroke, its attributes and the fill rule of `from`.
+    pub(super) fn take_paint(&mut self, from: &Self) {
+        (self.fill, self.stroke, self.dash) = (from.fill.clone(), from.stroke.clone(), from.dash.clone());
+        (self.width, self.cap, self.join, self.miter, self.rule) = (from.width, from.cap, from.join, from.miter, from.rule);
+        (self.overprint_fill, self.overprint_stroke) = (from.overprint_fill, from.overprint_stroke);
+    }
+}
+
 impl Default for GState {
     fn default() -> Self {
         let black = Paint::solid(vectorcraft_color::Color::BLACK);

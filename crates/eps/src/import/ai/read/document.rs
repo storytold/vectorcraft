@@ -1457,6 +1457,7 @@ impl<'a> Reader<'a> {
         self.check_symbols();
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        self.add_painted_frames();
         super::on_path::apply(&mut self.doc, &self.on_path);
         if super::assets::apply(&mut self.doc, &self.assets) {
             self.warn(super::assets::CUT);
