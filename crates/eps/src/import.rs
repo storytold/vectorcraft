@@ -325,7 +325,10 @@ pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncod
 
 /// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]).
 fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, String> {
-    let mut r = read_names(bytes, editing_data, trust, names, ai_file)?;
+    let read = read_names(bytes, editing_data, trust, names, ai_file);
+    // The PostScript reader can fall back to the page or preview when the editing data fails.
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    let mut r = read?;
     r.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut r.document));
     let (carried, missing) = missing_fonts(&r.document);
     for (note, families) in [(CARRIED_FONTS_NOTE, carried), (MISSING_FONTS_NOTE, missing)] {
@@ -384,6 +387,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     {
         return Ok(Imported { document, warnings, preview: false });
     }
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let [llx, lly, urx, ury] = dsc.bbox.unwrap_or(LETTER);
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
     let mut doc = Document::new(frame.width(), frame.height());
@@ -400,7 +404,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     }
     let drew = !out.drawn.is_empty();
     let why = match (&result, drew) {
-        (Ok(()), true) if editing_data => return Ok(native::layered(ps, finish(out), page, trust, dsc.illustrator, ai_file, names)),
+        (Ok(()), true) if editing_data => return native::layered(ps, finish(out), page, trust, dsc.illustrator, ai_file, names),
         (Ok(()), true) => return Ok(finish(out)),
         (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         (Err(e), _) => reason(e, fault.as_ref()),
@@ -413,6 +417,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
         Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
         None => why,
     };
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Imported { document: p.document, warnings, preview: true });
@@ -443,6 +448,7 @@ fn finish(mut out: Out) -> Imported {
     let kept = std::mem::take(&mut out.file_glyphs).keep(&mut out.doc.images);
     file_fonts::keep_file_fonts(&mut children, &kept, &out.doc.images);
     let mut layer = Node::layer(out.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
+    layer.extras_mut().auto_layer_name = Some(1);
     if let Some(c) = layer.children_mut() {
         *c = children;
     }

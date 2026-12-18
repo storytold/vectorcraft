@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Repeat"],
             None,
-            "{} release the selected repeats back to their source art → {ids}",
+            "{ids?: Repeat ids (default: selection)} release the repeats back to their source art → {ids}",
             has_repeat,
             repeat_release
         ),
@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{} replace the selected repeats by groups of their instances → {ids}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
             has_repeat,
             repeat_expand
         ),
@@ -992,6 +992,15 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Repeat ----------
 
+/// A compound assembles paths from direct members and cannot draw a Repeat. Wrapping uses
+/// the last root's parent, which must be checked before removing any members.
+pub(super) fn check_repeat_parent(doc: &Document, roots: &[NodeId], command: &str) -> Result<()> {
+    if roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+        return Err(bad(command, "a Repeat cannot be placed inside a compound path"));
+    }
+    Ok(())
+}
+
 /// Make a repeat from the selection, or switch the selected repeat's kind.
 fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn(Vec<Arc<Node>>) -> RepeatSpec) -> Result<Value> {
     let existing = selected_repeats(s);
@@ -1015,6 +1024,7 @@ fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn
     if roots.is_empty() {
         return Err(EngineError::Other("select the art to repeat".into()));
     }
+    check_repeat_parent(&s.doc()?.doc, &roots, cmd)?;
     let id = s.edit(label, |d, sel| {
         let id = d.alloc_id();
         d.wrap(&roots, |nodes| Node::new(id, NodeKind::Repeat(make(nodes))))?;
@@ -1062,8 +1072,8 @@ fn repeat_mirror(s: &mut Session, p: &Value) -> Result<Value> {
     make_repeat(s, p, "object.repeat.mirror", "Mirror Repeat", |src| RepeatSpec::mirror(src, angle, offset))
 }
 
-fn repeat_release(s: &mut Session, _: &Value) -> Result<Value> {
-    let reps = selected_repeats(s);
+fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
+    let reps = repeat_targets(s, p, "object.repeat.release")?;
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &reps);
@@ -1080,63 +1090,172 @@ fn repeat_release(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-fn fix_ids(d: &mut Document, n: &mut Node) {
+fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>) {
     if n.id == NodeId(0) {
         n.id = d.alloc_id();
+        mark_placed_sample(n, placed);
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            fix_ids(d, Arc::make_mut(c));
+            fix_ids(d, Arc::make_mut(c), placed);
         }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        fix_ids(d, Arc::make_mut(&mut mask.art), placed);
     }
 }
 
-fn repeat_expand(s: &mut Session, _: &Value) -> Result<Value> {
-    let reps = selected_repeats(s);
-    let ids = s.edit("Expand Repeat", |d, sel| {
+fn mark_placed_sample(node: &Node, placed: &mut HashSet<NodeId>) {
+    if matches!(&node.kind, NodeKind::Repeat(r) if matches!(&r.kind, RepeatKind::Repeater(g) if g.backdrop.sample.is_some())) {
+        placed.insert(node.id);
+    }
+}
+
+fn mark_materialized_samples(art: &Node, placed: &mut HashSet<NodeId>) {
+    walk_with_masks(art, &mut |node| mark_placed_sample(node, placed));
+}
+
+fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
+    let mut ids = super::ids_param(p, "ids", command)?.unwrap_or_else(|| selected_repeats(s));
+    if ids.is_empty() {
+        return Err(bad(command, "select a Repeat"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    let doc = &s.doc()?.doc;
+    let editable = doc.editable();
+    for id in &ids {
+        if !doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Repeat(_))) {
+            return Err(bad(command, "each target must be a Repeat"));
+        }
+        if !editable(*id) {
+            return Err(bad(command, "each target must be editable"));
+        }
+        if doc.ancestry(*id).is_some_and(|ancestors| ancestors.iter().any(|a| a != id && seen.contains(a))) {
+            return Err(bad(command, "Repeat targets must not contain one another"));
+        }
+    }
+    Ok(ids)
+}
+
+fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
+    let reps = repeat_targets(s, p, "object.repeat.expand")?;
+    let linked = s.edit_with_placed_backdrops("Expand Repeat", |d, sel, placed| {
+        let mut work = RepeatExpansion::new(placed);
         for r in &reps {
-            expand_repeat(d, *r)?;
+            work.replace(d, *r, false)?;
         }
         sel.set(reps.iter().copied());
-        Ok(reps.clone())
+        Ok(work.linked_sampled_symbols)
     })?;
-    Ok(ids_json(&ids))
+    let mut reply = ids_json(&reps);
+    report_linked_sampled_symbols(&mut reply, &linked);
+    Ok(reply)
 }
 
-/// Repeat `r` replaced by a group of its instances, keeping its id and place; every generated
-/// instance node gets a fresh id.
-fn expand_repeat(d: &mut Document, r: NodeId) -> Result<()> {
-    let Some(n) = d.node(r).cloned() else { return Ok(()) };
-    let hooks = vectorcraft_doc::live::Hooks { symbols: Some(d), ..Default::default() };
-    let mut g = vectorcraft_doc::live::expanded_group_hooks(&n, hooks);
-    if let Some(ch) = g.children_mut() {
-        for c in ch.iter_mut() {
-            fix_ids(d, Arc::make_mut(c));
+pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
+    if !ids.is_empty() {
+        reply["linkedSampledSymbols"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+        reply["warning"] = json!("Sampled symbol copies in perspective or with visible fill or stroke effects remain linked.");
+    }
+}
+
+struct RepeatExpansion<'a> {
+    placed: &'a mut HashSet<NodeId>,
+    copies_left: usize,
+    symbols_left: u64,
+    linked_sampled_symbols: Vec<NodeId>,
+}
+
+impl<'a> RepeatExpansion<'a> {
+    fn new(placed: &'a mut HashSet<NodeId>) -> Self {
+        Self {
+            placed,
+            copies_left: vectorcraft_doc::live::MAX_GENERATED,
+            symbols_left: super::brushsym::MAX_EXPAND_NODES as u64,
+            linked_sampled_symbols: Vec::new(),
         }
     }
-    let (par, idx, _) = d.position(r).ok_or(EngineError::NoNode(r))?;
-    d.remove(r)?;
-    d.insert(par, idx, g)?;
-    Ok(())
-}
 
-/// Object › Expand: every repeat in the subtrees of `roots` becomes a group of its instances
-/// ([`expand_repeat`]), inner ones first so an outer repeat repeats plain art. Returns how many.
-pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId]) -> Result<usize> {
-    let mut reps = vec![];
-    for r in roots {
-        if let Some(n) = d.node(*r) {
-            n.walk(&mut |c| {
-                if pattern::is_repeat(c) {
-                    reps.push(c.id);
+    /// Install the completed subtree at the original Repeat's ID and position.
+    fn replace(&mut self, d: &mut Document, id: NodeId, nested: bool) -> Result<()> {
+        let Some(n) = d.node(id).cloned() else { return Ok(()) };
+        let mut art = self.copies(d, &n)?;
+        self.finish_copies(d, &mut art, nested, 0)?;
+        let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+        d.remove(id)?;
+        d.insert(parent, index, art)?;
+        Ok(())
+    }
+
+    fn copies(&mut self, d: &mut Document, n: &Node) -> Result<Node> {
+        let hooks = vectorcraft_doc::live::Hooks { symbols: Some(d), ..Default::default() };
+        let (mut group, _) = vectorcraft_doc::live::expanded_group_charged(n, hooks, &mut self.copies_left)
+            .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
+        for child in group.children_mut().into_iter().flatten() {
+            fix_ids(d, Arc::make_mut(child), self.placed);
+        }
+        Ok(group)
+    }
+
+    // Lay out live Repeats before touching their sources. Repeat Expand leaves a
+    // nested Repeat live, including the sampled paint on its source instances.
+    fn finish_copies(&mut self, d: &mut Document, art: &mut Node, nested: bool, depth: usize) -> Result<()> {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH {
+            return Err(EngineError::Other(crate::TOO_DEEP.into()));
+        }
+        let placed_depth = super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)?;
+        if placed_depth != depth {
+            // Materializing a sampled symbol assigns IDs to artwork that fix_ids could not see.
+            mark_materialized_samples(art, self.placed);
+        }
+        if matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {
+            self.linked_sampled_symbols.push(art.id);
+        }
+        // The replacement group keeps the outer Repeat's existing mask.
+        if (depth != 0 || placed_depth != depth)
+            && let Some(mask) = &art.extras().mask
+        {
+            walk_with_masks(&mask.art, &mut |node| {
+                if super::brushsym::sampled_instance_stays_linked(node) {
+                    self.linked_sampled_symbols.push(node.id);
                 }
             });
         }
+        if pattern::is_repeat(art) {
+            if !nested {
+                return Ok(());
+            }
+            *art = self.copies(d, art)?;
+        }
+        for child in art.children_mut().into_iter().flatten() {
+            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1)?;
+        }
+        Ok(())
     }
-    for r in reps.iter().rev() {
-        expand_repeat(d, *r)?;
+}
+
+/// Object › Expand: replace all Repeats below the selected roots with their placed copies.
+/// Return the sampled instances that stay linked.
+pub(super) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut HashSet<NodeId>) -> Result<Vec<NodeId>> {
+    fn gather(n: &Node, out: &mut Vec<NodeId>) {
+        if pattern::is_repeat(n) {
+            out.push(n.id);
+        } else if let Some(children) = n.children() {
+            for child in children {
+                gather(child, out);
+            }
+        }
     }
-    Ok(reps.len())
+    let mut reps = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        gather(n, &mut reps);
+    }
+    let mut work = RepeatExpansion::new(placed);
+    for id in reps {
+        work.replace(d, id, true)?;
+    }
+    Ok(work.linked_sampled_symbols)
 }
 
 fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1229,4 +1348,348 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+    use craft_geom::{Affine, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::node::OpacityMask;
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    fn sampled_instance(doc: &mut Document) -> Node {
+        let art = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0),
+        );
+        doc.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+        let mut inst = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+        inst.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        inst
+    }
+
+    #[test]
+    fn sampled_symbol_isolation_survives_repeat_expansion() {
+        let mut doc = Document::new(100.0, 100.0);
+        let base = sampled_instance(&mut doc);
+        for isolate in [true, false] {
+            let mut inst = base.clone();
+            inst.isolate = isolate;
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0).unwrap();
+            assert_eq!(inst.isolate, isolate);
+            assert_eq!(matches!(inst.kind, NodeKind::Group { .. }), isolate);
+        }
+    }
+
+    #[test]
+    fn expand_repeater_keeps_sampled_fill_effects_linked() {
+        check_sampled_row_effect("object.repeat.expand", true, false);
+    }
+
+    #[test]
+    fn expand_repeater_keeps_sampled_stroke_effects_linked() {
+        check_sampled_row_effect("object.repeat.expand", false, false);
+    }
+
+    #[test]
+    fn object_expand_keeps_sampled_fill_effects_linked() {
+        check_sampled_row_effect("object.expand", true, false);
+    }
+
+    #[test]
+    fn object_expand_keeps_sampled_stroke_effects_linked() {
+        check_sampled_row_effect("object.expand", false, false);
+    }
+
+    #[test]
+    fn object_expand_reports_sampled_symbols_in_transform_copies() {
+        check_sampled_row_effect("object.expand", true, true);
+    }
+
+    fn check_sampled_row_effect(command: &str, fill: bool, transform_copies: bool) {
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, StrokeLayer};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let effect = Effect { id: "path.offsetPath".into(), params: json!({"offset":2}), visible: true };
+        let backdrop = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let id = s
+            .edit("Add sampled Repeater", |doc, sel| {
+                let mut instance = sampled_instance(doc);
+                instance.extras_mut().repeater_color = None;
+                let source = [Some(true), Some(false), None]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, visibility)| {
+                        let mut inst = instance.clone();
+                        inst.id = doc.alloc_id();
+                        inst.transform(Affine::translate((index as f64 * 20.0, 0.0)), false);
+                        if let Some(visible) = visibility {
+                            let mut effect = effect.clone();
+                            effect.visible = visible;
+                            let mut item = if fill {
+                                AppearanceItem::Fill(FillLayer::new(Paint::None))
+                            } else {
+                                AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 0.0))
+                            };
+                            item.effects_mut().push(effect);
+                            inst.appearance.items.push(item);
+                        }
+                        Arc::new(inst)
+                    })
+                    .collect();
+                let boundary = Arc::new(Node::path(
+                    doc.alloc_id(),
+                    shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 60.0)),
+                    Appearance::basic(backdrop.clone(), Paint::None, 0.0),
+                ));
+                let mut spec = RepeatSpec::repeater(source, boundary);
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("Repeater fixture") };
+                grid.extent_w = 120.0;
+                grid.extent_h = 60.0;
+                grid.space_x = 0.0;
+                grid.space_y = 0.0;
+                grid.fixed_tile_count = true;
+                grid.clipped = false;
+                grid.backdrop.colorizer = BackdropMode::BackdropContent;
+                let id = doc.alloc_id();
+                let layer = doc.default_layer();
+                doc.insert(layer, 0, Node::new(id, NodeKind::Repeat(spec)))?;
+                sel.set([id]);
+                if command == "object.expand" {
+                    // Also trigger the ordinary appearance pass with a separate selected path.
+                    let mut path = doc.symbols[0].art.as_ref().clone();
+                    path.id = doc.alloc_id();
+                    path.appearance.effects.push(effect.clone());
+                    sel.set([id, path.id]);
+                    doc.insert(layer, 1, path)?;
+                }
+                Ok(id)
+            })
+            .unwrap();
+
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("Repeater fixture") };
+        let copies = spec.expand(Some(doc));
+        let [copy] = copies.as_slice() else { panic!("one Repeater cell expected") };
+        let color = copy.children().unwrap()[0].extras().repeater_color.as_deref().unwrap().clone();
+        let [red, green, blue, _] = color.color().unwrap().to_rgba8(1.0);
+        assert!(red > green && red > blue, "the placed copy must sample the red backdrop");
+
+        let root = if transform_copies {
+            s.execute("select.set", &json!({"ids":[id.0]})).unwrap();
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("effect.apply", &json!({"ids":[group], "effect":"distort.transform", "params":{"moveH":150,"copies":1}})).unwrap();
+            NodeId(group)
+        } else {
+            id
+        };
+        let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
+        let reply = s.execute(command, &params).unwrap();
+        let group = s.doc().unwrap().doc.node(root).unwrap();
+        let mut linked = vec![];
+        let mut editable = 0;
+        group.walk(&mut |node| match &node.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                assert_eq!(symbol, "Stamp");
+                assert_eq!(node.extras().repeater_color.as_deref(), Some(&color));
+                assert_eq!(node.appearance.items.len(), 1);
+                let item = &node.appearance.items[0];
+                assert_eq!(item.is_fill(), fill);
+                assert_eq!(item.effects().as_slice(), std::slice::from_ref(&effect));
+                linked.push(node.id.0);
+            }
+            NodeKind::Path { .. } if node.appearance.fill().is_some_and(|item| item.paint == color) => editable += 1,
+            _ => {}
+        });
+        assert!(!linked.is_empty(), "{command} must keep sampled copies with visible row effects linked");
+        assert_eq!(editable, linked.len() * 2, "{command} must expand copies with hidden or absent row effects");
+        if transform_copies {
+            assert!(linked.len() > 1, "the Transform effect must create additional linked copies");
+            let mut reported: Vec<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
+            reported.sort_unstable();
+            linked.sort_unstable();
+            assert_eq!(reported, linked, "{command} must report every final linked instance");
+        } else {
+            assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
+        }
+        assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("fill or stroke effects")), "{command}: {reply}");
+    }
+
+    #[test]
+    fn expand_commands_report_projected_sampled_symbols_in_copied_masks() {
+        for (command, transform_copies) in [("object.repeat.expand", false), ("object.expand", false), ("object.expand", true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let (id, source_id, outer_mask_id, placed_count) = s
+                .edit("Add masked repeat", |doc, sel| {
+                    let mut projected = sampled_instance(doc);
+                    projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
+                        projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
+                        ..Default::default()
+                    }));
+                    assert!(projected.projection().is_some());
+                    let source_id = projected.id;
+                    let mut outer_mask = projected.clone();
+                    outer_mask.id = doc.alloc_id();
+                    let outer_mask_id = outer_mask.id;
+                    let mut path = doc.symbols[0].art.as_ref().clone();
+                    path.id = doc.alloc_id();
+                    path.extras_mut().mask = Some(Box::new(OpacityMask::new(projected, true)));
+                    let spec = RepeatSpec::mirror(vec![Arc::new(path)], 90.0, 0.0);
+                    let copies = spec.expand(Some(doc));
+                    assert!(!copies.is_empty());
+                    for copy in &copies {
+                        let mask = copy.children().unwrap()[0].extras().mask.as_ref().unwrap();
+                        assert!(mask.art.projection().is_some());
+                        assert!(mask.art.extras().repeater_color.is_some());
+                    }
+                    let id = doc.alloc_id();
+                    let mut repeat = Node::new(id, NodeKind::Repeat(spec));
+                    if !transform_copies {
+                        repeat.extras_mut().mask = Some(Box::new(OpacityMask::new(outer_mask, true)));
+                    }
+                    doc.insert(doc.default_layer(), 0, repeat)?;
+                    sel.set([id]);
+                    Ok((id, source_id, outer_mask_id, copies.len()))
+                })
+                .unwrap();
+            let root = if transform_copies {
+                let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+                s.execute("effect.apply", &json!({"ids":[g], "effect":"distort.transform", "params":{"moveH":150,"copies":1}})).unwrap();
+                NodeId(g)
+            } else {
+                id
+            };
+            let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
+            let reply = s.execute(command, &params).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            let expanded = doc.node(root).unwrap();
+            if !transform_copies {
+                assert_eq!(expanded.extras().mask.as_ref().unwrap().art.id, outer_mask_id);
+            }
+            let mut linked = vec![];
+            for child in expanded.children().unwrap() {
+                walk_with_masks(child, &mut |node| {
+                    if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                        assert_ne!(node.id, source_id);
+                        assert!(node.projection().is_some());
+                        linked.push(node.id.0);
+                    }
+                });
+            }
+            assert!(!linked.is_empty(), "{command} must retain the projected mask art");
+            if transform_copies {
+                assert!(linked.len() > placed_count, "the Transform effect must create more sampled mask copies");
+                let ids: HashSet<_> = linked.iter().copied().collect();
+                assert_eq!(ids.len(), linked.len(), "Transform copies must have distinct mask IDs");
+                let reported: HashSet<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
+                assert_eq!(reported, ids, "{command} must report the final mask IDs");
+            } else {
+                assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
+            }
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("perspective")), "{command} answered {reply}");
+        }
+    }
+
+    #[test]
+    fn expand_commands_report_projected_sampled_copies() {
+        for command in ["object.repeat.expand", "object.expand"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let (id, projection) = s
+                .edit("Add projected repeat", |doc, sel| {
+                    let flat = sampled_instance(doc);
+                    let mut projected = flat.clone();
+                    projected.id = doc.alloc_id();
+                    projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
+                        projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
+                        ..Default::default()
+                    }));
+                    let projection = projected.projection().unwrap();
+                    let spec = RepeatSpec::mirror(vec![Arc::new(projected), Arc::new(flat)], 90.0, 0.0);
+                    let id = doc.alloc_id();
+                    doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Repeat(spec)))?;
+                    sel.set([id]);
+                    Ok((id, projection))
+                })
+                .unwrap();
+            let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
+            let reply = s.execute(command, &params).unwrap();
+            assert_eq!(reply["ids"], json!([id.0]));
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("perspective")));
+            let doc = &s.doc().unwrap().doc;
+            let group = doc.node(id).unwrap();
+            let mut linked = vec![];
+            let mut editable = false;
+            let mut original_projection = false;
+            group.walk(&mut |node| {
+                if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                    linked.push(node.id.0);
+                    original_projection |= node.projection() == Some(projection);
+                }
+                editable |= matches!(node.kind, NodeKind::Path { .. });
+            });
+            assert!(!linked.is_empty() && editable && original_projection);
+            assert_eq!(reply["linkedSampledSymbols"], json!(linked));
+        }
+    }
+
+    #[test]
+    fn a_projected_sampled_symbol_keeps_its_projection_when_expanded() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut inst = sampled_instance(&mut doc);
+        let mut projected = inst.clone();
+        projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
+            projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
+            ..Default::default()
+        }));
+        let projection = projected.projection().unwrap();
+        for nested in [false, true] {
+            let mut art = projected.clone();
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut art, nested, 0).unwrap();
+            assert_eq!(art.projection(), Some(projection));
+            assert_eq!(art.extras().repeater_color, projected.extras().repeater_color);
+        }
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0).unwrap();
+        assert!(matches!(inst.kind, NodeKind::Path { .. }));
+    }
+
+    #[test]
+    fn materialized_symbols_preserve_samples_in_their_art_and_masks() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut sampled = || {
+            let path = |id| Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+            let mut spec = RepeatSpec::repeater(vec![path(doc.alloc_id())], path(doc.alloc_id()));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("repeater fixture") };
+            grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            grid.backdrop.sample = BackdropSample::new(1, 1, Affine::scale(10.0), vec![[255, 0, 0]]).map(Arc::new);
+            Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+        };
+        let child = sampled();
+        let mask = sampled();
+        let original = [child.id, mask.id];
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(child)]);
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        doc.symbols.push(Symbol { name: "With mask".into(), art: Arc::new(group), dynamic: false });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "With mask".into(), xf: Affine::translate((20.0, 0.0)) });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+
+        let mut placed = HashSet::new();
+        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0).unwrap();
+        let child = instance.children().unwrap()[0].id;
+        let mask = instance.extras().mask.as_ref().unwrap().art.id;
+        assert!(!original.contains(&child) && !original.contains(&mask));
+        assert_eq!(placed, HashSet::from([child, mask]), "both samples must survive the edit's refresh");
+
+        let before = doc.clone();
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+        let mut doc = Arc::new(doc);
+        let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
+        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, false).unwrap();
+        assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
+    }
 }

@@ -119,7 +119,8 @@ impl RepeaterStyle {
             _ => return None,
         };
         let layout = serde_json::to_value(grid.geometry).unwrap_or_default();
-        if let Some(mut patch) = layout_option(ui, layout.as_str().unwrap_or("grid"), grid.template.is_some(), self.template) {
+        let path = serde_json::to_value(&grid.path_options).unwrap_or_default();
+        if let Some(mut patch) = layout_option(ui, layout.as_str().unwrap_or("grid"), &path, grid.template.is_some(), self.template) {
             patch["ids"] = json!([self.node.0]);
             action = Some(("object.repeater.options", patch));
         }

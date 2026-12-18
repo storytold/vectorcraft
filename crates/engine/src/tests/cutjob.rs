@@ -49,6 +49,23 @@ fn preview_gives_the_cut_in_document_space_and_changes_nothing() {
 }
 
 #[test]
+fn cut_preview_and_output_agree_when_rounding_moves_a_path_past_the_media() {
+    let mut s = session();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": pt(10.06), "height": pt(5.0)})).unwrap());
+    // The rectangle fits the raw 10.06 mm width, but GP-GL's 0.1 mm steps put its right edge at 10.10 mm.
+    let mut params = json!({"ids": [r], "language": "gpgl", "mediaWidth": 10.06, "mediaLength": 10.0});
+    for cmd in ["cut.preview", "cut.dryRun", "cut.export"] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("past the media's width"), "{cmd}: {error}");
+    }
+
+    params["mediaWidth"] = json!(10.1);
+    for cmd in ["cut.preview", "cut.dryRun", "cut.export"] {
+        assert_eq!(s.execute(cmd, &params).unwrap()["pathCount"], 1, "{cmd}");
+    }
+}
+
+#[test]
 fn preview_cuts_repeated_ids_once() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
@@ -125,7 +142,7 @@ fn export_writes_the_program_to_a_file_or_returns_it() {
     assert_eq!(out["warnings"], json!([]));
     let out = s.execute("cut.export", &json!({"ids": [l], "machine": "generic-dmpl"})).unwrap();
     let data = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
-    assert_eq!(data, b";:\nEC1\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
+    assert_eq!(data, b";:\nEC1\nA\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
     assert_eq!(out["language"], "dmpl");
     let listed = s.execute("cut.machines", &json!({})).unwrap();
     let dmpl = listed["languages"].as_array().unwrap().iter().find(|l| l["id"] == "dmpl").unwrap().clone();

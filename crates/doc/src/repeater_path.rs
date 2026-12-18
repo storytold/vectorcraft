@@ -1,8 +1,10 @@
 //! Guides and arc-length positions for path-based Repeaters.
 
 use crate::repeater::MAX_REPEATER_CELLS;
+use crate::repeater_radial::GuideWork;
 use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv, Shape, flatten, segments};
 use craft_geom::{BezPath, PathEl, PathSeg, Point, Vec2};
+use std::borrow::Cow;
 use std::f64::consts::TAU;
 
 const ARC_ACCURACY: f64 = 1e-4;
@@ -43,34 +45,84 @@ pub fn path_placements(path: &BezPath, spacing: PathSpacing, shift: f64, limit: 
 }
 
 /// Offer guide placements to a shared boundary/copy visitor. A false result means the copy
-/// budget is full. An exhausted work budget returns no layout rather than a partial result.
-pub(crate) fn visit_path_guide(
+/// budget is full. `visit` charges each sampled candidate, rejected ones included, so sampling
+/// stops at the work allowance; an exhausted allowance returns no layout rather than a partial one.
+pub(crate) fn visit_path_guide<W: GuideWork>(
     guide: &BezPath,
     spacing: PathSpacing,
     shift: f64,
-    work: &mut usize,
-    mut visit: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
+    work: &mut W,
+    mut visit: impl FnMut(PathPlacement, &mut W) -> Option<bool>,
 ) -> Option<bool> {
-    *work = work.checked_sub(guide.elements().len())?;
-    let limit = *work;
-    let placements = checked_path_placements(guide, spacing, shift, limit)?;
-    let exhausted = placements.len() == limit;
-    for at in placements {
-        if !visit(at, work)? {
-            return Some(false);
-        }
-    }
-    (!exhausted).then_some(true)
+    work.charge(guide.elements().len())?;
+    let mut more = true;
+    visit_path_placements(guide, spacing, shift, |at| {
+        more = visit(at, work)?;
+        Some(more)
+    })?;
+    Some(more)
 }
 
 /// A guide over the path complexity limit must be distinguished from a valid empty guide.
 pub(crate) fn checked_path_placements(path: &BezPath, spacing: PathSpacing, shift: f64, limit: usize) -> Option<Vec<PathPlacement>> {
-    if !shift.is_finite() || !path.is_finite() || path.elements().len() > MAX_GUIDE_POINTS {
-        return None;
+    if limit == 0 {
+        return valid_guide(path, shift).then(Vec::new);
     }
     let mut placed = Vec::new();
+    visit_path_placements(path, spacing, shift, |at| {
+        placed.push(at);
+        Some(placed.len() < limit)
+    })?;
+    Some(placed)
+}
+
+fn valid_guide(path: &BezPath, shift: f64) -> bool {
+    shift.is_finite() && path.is_finite() && path.elements().len() <= MAX_GUIDE_POINTS
+}
+
+/// `path` with a move before each drawing element that directly follows a close. kurbo starts
+/// such an element at the closed subpath's first point without a `MoveTo`, so the guide splits
+/// there as it does at an explicit move.
+fn explicit_starts(path: &BezPath) -> Cow<'_, BezPath> {
+    let elements = path.elements();
+    if !elements.windows(2).any(|pair| matches!(pair, [PathEl::ClosePath, next] if !matches!(next, PathEl::MoveTo(_)))) {
+        return Cow::Borrowed(path);
+    }
+    let mut out = BezPath::new();
+    let mut start = None;
+    let mut after_close = false;
+    for &element in elements {
+        match element {
+            PathEl::MoveTo(at) => start = Some(at),
+            PathEl::ClosePath => {}
+            _ if after_close => {
+                if let Some(at) = start {
+                    out.move_to(at);
+                }
+            }
+            _ => {}
+        }
+        after_close = matches!(element, PathEl::ClosePath);
+        out.push(element);
+    }
+    Cow::Owned(out)
+}
+
+/// Sample the placements one at a time, in the order [`path_placements`] returns them, until
+/// `place` returns `Some(false)` or the guide ends. `None` from `place`, or a guide over the
+/// complexity limit, gives `None`.
+pub(crate) fn visit_path_placements(
+    path: &BezPath,
+    spacing: PathSpacing,
+    shift: f64,
+    mut place: impl FnMut(PathPlacement) -> Option<bool>,
+) -> Option<()> {
+    if !valid_guide(path, shift) {
+        return None;
+    }
+    let path = explicit_starts(path);
     let mut remaining = path.elements();
-    while !remaining.is_empty() && placed.len() < limit {
+    while !remaining.is_empty() {
         let next = remaining.iter().skip(1).position(|el| matches!(el, PathEl::MoveTo(_))).map_or(remaining.len(), |i| i + 1);
         let contour;
         (contour, remaining) = remaining.split_at(next);
@@ -89,44 +141,69 @@ pub(crate) fn checked_path_placements(path: &BezPath, spacing: PathSpacing, shif
         if !(length > MIN_LENGTH && length.is_finite()) {
             continue;
         }
-        let room = limit - placed.len();
-        let mut add = |distance| placed.push(sample(&arc, distance));
+        let mut add = |distance| place(sample(&arc, distance));
         match spacing {
-            PathSpacing::Distance(step) if step.is_finite() && step > MIN_LENGTH => {
-                let inset = if closed { 0.0 } else { (length % step) / 2.0 };
-                let start = shifted_start(inset, shift, step);
-                for i in 0..room {
-                    let distance = start + i as f64 * step;
-                    if distance > length || closed && distance >= length {
+            PathSpacing::Distance(step) if step.is_finite() && step > MIN_LENGTH && closed => {
+                // Shift the unshifted positions around the seam, so Shift never drops a copy.
+                let phase = shift.rem_euclid(length);
+                for i in 0usize.. {
+                    let unshifted = i as f64 * step;
+                    if unshifted >= length {
                         break;
                     }
-                    add(distance);
+                    let distance = unshifted + phase;
+                    if !add(if distance >= length { distance - length } else { distance })? {
+                        return Some(());
+                    }
+                }
+            }
+            PathSpacing::Distance(step) if step.is_finite() && step > MIN_LENGTH => {
+                let start = shifted_start((length % step) / 2.0, shift, step);
+                for i in 0usize.. {
+                    let distance = start + i as f64 * step;
+                    if distance > length {
+                        break;
+                    }
+                    if !add(distance)? {
+                        return Some(());
+                    }
+                }
+            }
+            PathSpacing::Count(count) if count > 0 && closed => {
+                // As for distances: shift every position around the seam, keeping the copy order.
+                let step = length / count as f64;
+                let phase = shift.rem_euclid(length);
+                for i in 0..count {
+                    let distance = i as f64 * step + phase;
+                    if !add(if distance >= length { distance - length } else { distance })? {
+                        return Some(());
+                    }
                 }
             }
             PathSpacing::Count(count) if count > 0 => {
                 let step = length / count as f64;
-                let center = if closed { 0.0 } else { step / 2.0 };
-                let start = shifted_start(center, shift, step);
-                for i in 0..count.min(room) {
-                    add((start + i as f64 * step).min(length));
+                let start = shifted_start(step / 2.0, shift, step);
+                for i in 0..count {
+                    if !add((start + i as f64 * step).min(length))? {
+                        return Some(());
+                    }
                 }
             }
             PathSpacing::Nodes { segment_centers } => {
-                let mut positions = arc.iter().flat_map(|seg| {
+                let positions = arc.iter().flat_map(|seg| {
                     let start = seg.end - seg.length;
                     [Some(start), segment_centers.then_some(start + seg.length / 2.0)].into_iter().flatten()
                 });
-                for distance in positions.by_ref().take(room) {
-                    add(distance);
-                }
-                if !closed && placed.len() < limit {
-                    placed.push(sample(&arc, length));
+                for distance in positions.chain((!closed).then_some(length)) {
+                    if !add(distance)? {
+                        return Some(());
+                    }
                 }
             }
             _ => {}
         }
     }
-    Some(placed)
+    Some(())
 }
 
 fn shifted_start(inset: f64, shift: f64, step: f64) -> f64 {
@@ -135,7 +212,14 @@ fn shifted_start(inset: f64, shift: f64, step: f64) -> f64 {
     if phase >= step - inset { phase - (step - inset) } else { phase + inset }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SAMPLED_PLACEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn sample(arc: &[ArcSegment], distance: f64) -> PathPlacement {
+    #[cfg(test)]
+    SAMPLED_PLACEMENTS.with(|n| n.set(n.get() + 1));
     let index = arc.partition_point(|segment| segment.end <= distance).min(arc.len() - 1);
     let segment = &arc[index];
     let into = (distance - (segment.end - segment.length)).clamp(0.0, segment.length);
@@ -172,7 +256,7 @@ pub fn offset_guide(path: &BezPath, distance: f64) -> BezPath {
     let mut points = Vec::<Point>::new();
     let mut result = BezPath::new();
     let mut overflow = false;
-    flatten(path.iter(), tolerance, |el| {
+    flatten(explicit_starts(path).iter(), tolerance, |el| {
         if overflow {
             return;
         }
@@ -321,6 +405,39 @@ mod tests {
         );
     }
 
+    /// A triangle from (0,0), then a line to (20,0) drawn after the close. With `explicit`, a move
+    /// to (0,0) starts the line; without it, the line starts there with no move.
+    fn triangle_then_line(explicit: bool) -> BezPath {
+        let mut guide = BezPath::new();
+        guide.move_to((0.0, 0.0));
+        guide.line_to((10.0, 0.0));
+        guide.line_to((10.0, 10.0));
+        guide.close_path();
+        if explicit {
+            guide.move_to((0.0, 0.0));
+        }
+        guide.line_to((20.0, 0.0));
+        guide
+    }
+
+    #[test]
+    fn a_line_after_a_close_is_its_own_guide_without_a_move() {
+        let implicit = path_placements(&triangle_then_line(false), PathSpacing::Count(1), 0.0, 100);
+        assert_eq!(implicit, path_placements(&triangle_then_line(true), PathSpacing::Count(1), 0.0, 100));
+        assert_eq!(implicit.len(), 2);
+        assert!(implicit[1].at.distance(Point::new(10.0, 0.0)) < 1e-9, "the open line's copy is at {:?}", implicit[1].at);
+    }
+
+    #[test]
+    fn an_offset_keeps_a_line_drawn_after_a_close_without_a_move() {
+        let implicit = offset_guide(&triangle_then_line(false), 3.0);
+        assert_eq!(implicit, offset_guide(&triangle_then_line(true), 3.0));
+        assert_eq!(
+            &implicit.elements()[implicit.elements().len() - 2..],
+            [PathEl::MoveTo(Point::new(0.0, 3.0)), PathEl::LineTo(Point::new(20.0, 3.0))]
+        );
+    }
+
     #[test]
     fn wave_and_zigzag_reach_the_same_extrema_and_use_different_segments() {
         let smooth = wave_guide(0.0, 100.0, 20.0, 10.0, 1.0, false);
@@ -341,5 +458,40 @@ mod tests {
         assert_eq!(placed.len(), 4);
         assert_ne!(placed.first(), placed.last());
         assert_eq!(path_placements(&guide, PathSpacing::Count(usize::MAX), 0.0, 4).len(), 4);
+    }
+
+    #[test]
+    fn a_shift_on_a_closed_guide_wraps_copies_around_the_seam() {
+        // A 25 pt perimeter: unshifted copies at 0, 10 and 20 pt; an 8 pt shift puts the third at 3 pt.
+        let mut guide = BezPath::new();
+        guide.move_to((0.0, 0.0));
+        guide.line_to((10.0, 0.0));
+        guide.line_to((10.0, 2.5));
+        guide.line_to((0.0, 2.5));
+        guide.close_path();
+        let at = |shift: f64| path_placements(&guide, PathSpacing::Distance(10.0), shift, 200).iter().map(|p| p.at).collect::<Vec<_>>();
+        assert_eq!(at(0.0).len(), 3);
+        let shifted = at(8.0);
+        assert_eq!(shifted.len(), 3, "{shifted:?}");
+        for (got, want) in shifted.iter().zip([Point::new(8.0, 0.0), Point::new(4.5, 2.5), Point::new(3.0, 0.0)]) {
+            assert!(got.distance(want) < 1e-6, "{shifted:?}");
+        }
+        // A shift of a whole perimeter places the copies where no shift does, with none doubled at the seam.
+        let whole = at(25.0);
+        assert_eq!(whole.len(), 3);
+        for (got, want) in whole.iter().zip(at(0.0)) {
+            assert!(got.distance(want) < 1e-6, "{whole:?}");
+        }
+    }
+
+    #[test]
+    fn a_shift_on_a_closed_fixed_count_guide_keeps_the_copy_order() {
+        // A 100 pt perimeter with four copies: a 30 pt shift starts at 30 pt and wraps the last to 5 pt.
+        let guide = Rect::new(0.0, 0.0, 25.0, 25.0).to_path(0.01);
+        let at = path_placements(&guide, PathSpacing::Count(4), 30.0, 10).iter().map(|p| p.at).collect::<Vec<_>>();
+        assert_eq!(at.len(), 4);
+        for (got, want) in at.iter().zip([Point::new(25.0, 5.0), Point::new(20.0, 25.0), Point::new(0.0, 20.0), Point::new(5.0, 0.0)]) {
+            assert!(got.distance(want) < 1e-6, "{at:?}");
+        }
     }
 }

@@ -1,9 +1,10 @@
 use super::extras::Extras;
 use super::ids::{LayerColor, NodeId};
 use super::kind::NodeKind;
-use super::live_shape::{Scaling, moves_only};
+use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
+use craft_geom::Vec2;
 
 impl Node {
     pub fn new(id: NodeId, kind: NodeKind) -> Self {
@@ -28,6 +29,46 @@ impl Node {
         let mut n = Self::new(id, NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false });
         n.appearance = appearance.into();
         n
+    }
+
+    /// The type path of type `self` as the path object it draws as, behind the characters: its
+    /// frame or path in document space, with the type path's own fills and strokes
+    /// ([`crate::TextObject::type_path_appearance`]) and this node's id. None for anything else,
+    /// for type in perspective, and for a type path without stored paint.
+    pub fn type_path_shape(&self) -> Option<Node> {
+        let NodeKind::Text(t) = &self.kind else { return None };
+        if self.extras().perspective.is_some() {
+            return None;
+        }
+        let ap = t.type_path_appearance()?;
+        let mut frame = Node::path(self.id, t.type_path_outline()?, ap.clone());
+        if let Some(paths) = &self.extras().mounted_stroke_path {
+            frame.extras_mut().mounted_stroke_path = Some(paths.clone());
+        }
+        Some(frame)
+    }
+
+    /// Separate drawable type-path artwork from the characters for export preparation.
+    /// The enclosing group owns the source identity, effects and transparency. Frame effects
+    /// enclose only the path.
+    pub fn separate_type_path(&self) -> Option<Node> {
+        let frame = self.type_path_shape()?;
+        let mut text = self.clone();
+        let NodeKind::Text(t) = &mut text.kind else { return None };
+        t.type_path_paint = None;
+        text.name = None;
+        text.opacity = 1.0;
+        text.blend = BlendMode::Normal;
+        text.isolate = false;
+        text.appearance.effects.clear();
+        text.extras_mut().mask = None;
+        text.extras_mut().attrs = None;
+        let mut group = self.clone();
+        group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
+        // The frame and characters still composite as one element inside a knockout group.
+        group.knockout = Knockout::Off;
+        group.appearance = Appearance { effects: self.appearance.effects.clone(), ..Default::default() }.into();
+        Some(group)
     }
 
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
@@ -371,8 +412,8 @@ impl Node {
         self.geometric(None)
     }
 
-    /// [`Node::geometric_bounds`] with each symbol instance measured as its transform applied to
-    /// its symbol's art box from `symbols`. An instance is measured as the square when its symbol
+    /// [`Node::geometric_bounds`] with each symbol instance measured by its artwork from `symbols`.
+    /// An instance is measured as the square when its symbol
     /// is missing, when its symbol or a symbol nested in its art holds an instance of itself, and
     /// when symbols nest 32 deep in its art.
     pub fn geometric_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
@@ -426,8 +467,12 @@ impl Node {
             }
             NodeKind::Image(im) => Some(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, im.width as f64, im.height as f64))),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
-                self.projected(Some(xf.transform_rect_bbox(art)))
+                let bounds = symbols.and_then(|s| s.placed_geometric(symbol, *xf)).unwrap_or_else(|| {
+                    // At the work limit this is an estimate of rebuilt live layouts.
+                    let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
+                    xf.transform_rect_bbox(art)
+                });
+                self.projected(Some(bounds))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
@@ -436,7 +481,8 @@ impl Node {
             // boxes to fit each named source by its own artwork.
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
-                Some(symbols) if r.template_layout() => r.template_bounds(symbols),
+                Some(symbols) if r.template_layout() => r.template_bounds(symbols, Affine::IDENTITY, 0.0),
+                Some(symbols) if symbols.measures_exact_geometry() => r.bounds_in_frame(symbols, Affine::IDENTITY, false),
                 Some(symbols) => r.copies_bounds(|| union(r.repeated()), symbols),
             },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
@@ -474,62 +520,66 @@ impl Node {
     /// in [`Node::reach_bounds_with`]. In boxes made by [`SymbolBoxes::with_brush_art`], the box of
     /// an instance whose art holds brushed strokes grows by as far as their brush art can paint. In
     /// boxes made by [`SymbolBoxes::without_art_strokes`], an instance is measured as its art's
-    /// geometric box placed by its transform, grown by its own strokes.
+    /// geometric box placed by its transform, grown by its own strokes. With
+    /// [`SymbolBoxes::with_exact_geometry`], these boxes follow oblique and rebuilt outlines.
+    /// At the work limit, the rectangle is an estimate and can miss edges of rebuilt artwork.
     pub fn visual_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         self.visual(Some(symbols))
     }
 
     /// A box round a group or layer without a clipping path, from boxes round its
-    /// [`Node::editing_children`], grown by the farthest its own strokes can reach from any path
+    /// [`Node::editing_children`], grown by the farthest its own paint can reach from any path
     /// ([`Appearance::outset`]): for boxes measured where the members' shapes are not at hand.
-    /// [`Node::visual_of_measured_members`] measures the strokes along the members.
+    /// [`Node::visual_of_measured_members`] measures the paint along the members.
     pub fn visual_of_members(&self, members: impl Iterator<Item = Option<Rect>>) -> Option<Rect> {
-        // The container's own strokes paint around its members.
+        // The container's own paints draw around its members.
         let o = self.appearance.outset();
         members.fold(None, craft_geom::union_opt).map(|b| b.inflate(o, o))
     }
 
     /// The visual box of a group or layer without a clipping path, from its
     /// [`Node::editing_children`] paired with their visual boxes: for a walk that measures the
-    /// members as well. The container's own strokes are measured along the shape of each member
-    /// path and compound path, at any depth in its groups; they paint nothing round images, symbol
-    /// instances, guides and hidden members, and grow the box of any other member by the farthest
-    /// they can reach ([`Appearance::outset`]), measured with `symbols` as in
+    /// members as well. The container's own paint is measured along the shape of each member
+    /// path and compound path, at any depth in its groups. It paints nothing around images, symbol
+    /// instances, guides and hidden members. Other members' boxes grow by the farthest the paint
+    /// can reach ([`Appearance::outset`]), measured with `symbols` as in
     /// [`Node::visual_bounds_with`].
     pub fn visual_of_measured_members<'a>(
         &self,
         members: impl Iterator<Item = (&'a Node, Option<Rect>)>,
         symbols: Option<&SymbolBoxes>,
     ) -> Option<Rect> {
-        let stroked = self.appearance.painted_strokes().next().is_some();
+        let draws = self.appearance.fill_outset() > 0.0 || self.appearance.painted_strokes().next().is_some();
         members.fold(None, |acc, (c, b)| {
-            let own = if stroked { c.strokes_of_container(&self.appearance, Some(b), symbols) } else { None };
+            let own = if draws { c.paints_of_container(&self.appearance, Some(b), symbols) } else { None };
             craft_geom::union_opt(craft_geom::union_opt(acc, b), own)
         })
     }
 
-    /// The box the strokes of `appearance`, the appearance of a group or layer that holds this
+    /// The box the paints of `appearance`, the appearance of a group or layer that holds this
     /// object, paint along it, measured with `symbols` as in [`Node::visual_bounds_with`]: the box
     /// [`Node::visual_of_measured_members`] takes in for this member besides its own visual box.
     pub fn painted_by_container(&self, appearance: &Appearance, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-        appearance.painted_strokes().next()?;
-        self.strokes_of_container(appearance, None, symbols)
+        if appearance.fill_outset() == 0.0 {
+            appearance.painted_strokes().next()?;
+        }
+        self.paints_of_container(appearance, None, symbols)
     }
 
-    /// The box the strokes of `appearance`, a container's, paint along this member, whose visual
+    /// The box the paints of `appearance`, a container's, paint along this member, whose visual
     /// box is `measured` when known: along the shape of a path or compound path, as it measures its
-    /// own strokes ([`Appearance::stroked_bounds`]); along the members of a group or layer without
+    /// own paint ([`Appearance::stroked_bounds`]); along the members of a group or layer without
     /// a clipping path that is not a compound shape; nothing for a hidden member, a guide, an image
-    /// or a symbol instance, which the strokes do not paint; and the member's visual box grown by
-    /// the farthest the strokes can reach ([`Appearance::outset`]) for anything else.
-    fn strokes_of_container(&self, appearance: &Appearance, measured: Option<Option<Rect>>, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    /// or a symbol instance, which the container paint does not cover; and the member's visual box grown by
+    /// the farthest the paint can reach ([`Appearance::outset`]) for anything else.
+    fn paints_of_container(&self, appearance: &Appearance, measured: Option<Option<Rect>>, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         if !self.visible || self.is_guide() {
             return None;
         }
         match &self.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(appearance, symbols),
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => {
-                self.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.strokes_of_container(appearance, None, symbols)))
+                self.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.paints_of_container(appearance, None, symbols)))
             }
             NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
             _ => {
@@ -539,7 +589,7 @@ impl Node {
         }
     }
 
-    /// The visual box of this path or compound path painted with the strokes of `appearance`,
+    /// The visual box of this path or compound path painted with `appearance`,
     /// measured along its shape ([`Appearance::stroked_bounds`]).
     fn stroked_by(&self, appearance: &Appearance, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         // A lone anchor is drawn only as the dot of a round or projecting cap on a closed subpath.
@@ -553,7 +603,7 @@ impl Node {
     /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
     /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
     /// the box all of its visible members' boxes share; `None` when they share none.
-    fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    pub(crate) fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         if !matches!(self.kind, NodeKind::Group { clip: false, .. }) || !self.extras().clip_intersect {
             return self.geometric(symbols);
         }
@@ -569,8 +619,18 @@ impl Node {
         })
     }
 
+    /// Returns the character stroke margins by axis, or zero for objects other than type.
+    /// Projected type uses the margins of its strokes as drawn through the projection.
+    pub fn char_stroke_outsets(&self) -> Vec2 {
+        let NodeKind::Text(t) = &self.kind else { return Vec2::ZERO };
+        match self.projection() {
+            Some(h) => t.projected_char_stroke_outsets(&h),
+            None => t.char_stroke_outsets(),
+        }
+    }
+
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
-    /// given.
+    /// given. Type path strokes contribute only outside perspective, where the type path draws.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         match &self.kind {
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
@@ -588,20 +648,32 @@ impl Node {
             }
             NodeKind::Blend { children, spec } => {
                 let b = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols)));
-                let o = crate::live::max_outset(children, symbols);
+                let mut o = crate::live::max_outset(children, symbols);
+                // A key that is a single point takes the strokes of the object it pairs with, so the
+                // steps next to it, and those placed on the spine, draw those strokes past it.
+                let b = children.windows(2).fold(b, |acc, w| match w {
+                    [x, y] => {
+                        o = o.max(crate::blend::point_pair_pad(x, y, symbols));
+                        craft_geom::union_opt(acc, crate::blend::point_pair_reach(x, y, symbols))
+                    }
+                    _ => acc,
+                });
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
             NodeKind::Envelope { content, .. } => {
                 let o = crate::live::max_outset(content, symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
+            NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
                 let o = crate::live::max_outset(r.repeated(), symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let b = match symbols.and_then(|s| Some((s, s.art(symbol)?))) {
+                let art = symbols.and_then(|s| Some((s, s.art(symbol)?)));
+                let rebuilt = art.and_then(|(s, art)| s.rebuilt_visual(symbol, *xf, art));
+                let b = rebuilt.unwrap_or_else(|| match art {
                     Some((s, art)) if !s.art_strokes() => xf.transform_rect_bbox(art.geometric),
                     // A symbol drawn at other than its natural size goes through its 9-slice guides.
                     Some((s, art)) if moves_only(*xf) && s.document().symbol_slice_map_of(symbol, art.geometric, *xf).is_none() => {
@@ -609,7 +681,9 @@ impl Node {
                     }
                     Some((s, art)) => {
                         let placed = xf.transform_rect_bbox(art.geometric);
-                        match s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf)) {
+                        let visual =
+                            (!s.geometric_work_limit_hit()).then(|| s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf))).flatten();
+                        match visual {
                             Some(v) => v.union(placed),
                             // Art placed through 9-slice guides can draw outside `placed`.
                             None => s
@@ -620,14 +694,19 @@ impl Node {
                         }
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
-                };
+                });
                 let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.brush_pad(symbol));
                 self.projected(Some(b)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
-                // The characters' strokes paint around the glyphs.
-                let o = self.appearance.outset().max(t.char_stroke_outset());
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                // Character paint can extend past the glyphs. The type path has its own paint.
+                // Projected type draws as outlines in document space, where contour distances
+                // keep their length instead of scaling with the type.
+                let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
+                let char_outset = if self.projection().is_some() { t.outlined_char_paint_outset() } else { t.char_fill_paint_outset() };
+                let object_outset = self.appearance.outset().max(path_outset).max(char_outset);
+                let chars = self.char_stroke_outsets();
+                self.geometric(symbols).map(|b| b.inflate(object_outset.max(chars.x), object_outset.max(chars.y)))
             }
             // An image is measured by its frame, without its own fills and strokes.
             NodeKind::Image(_) => self.geometric(symbols),
@@ -643,6 +722,14 @@ impl Node {
     /// only, see [`Scaling`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<Scaling>) {
         self.transform_scaled(a, &scaling.into());
+    }
+
+    /// Keep the Global Edit grid frame with an affine geometry change.
+    pub fn transform_mesh_grid(&mut self, a: Affine) {
+        if let Some((id, frame)) = self.extras().mesh_grid {
+            let frame = a.with_translation(Vec2::ZERO) * frame;
+            self.extras_mut().mesh_grid = (frame.is_finite() && frame.inverse().is_finite()).then_some((id, frame));
+        }
     }
 
     /// The path of the child an Objects on Path group's objects are attached to.
@@ -670,7 +757,32 @@ impl Node {
         }
     }
 
+    /// Whether this node uses a port frame for its path geometry.
+    fn uses_port_frame(&self) -> bool {
+        matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && matches!(self.live_shape(), None | Some(LiveShape::Path { .. } | LiveShape::Line { .. }))
+    }
+
+    fn transform_port_frame(&mut self, a: Affine) {
+        let [xx, yx, xy, yy, _, _] = a.as_coeffs();
+        if !self.uses_port_frame() || (self.extras().port_frame.is_none() && (xx, yx, xy, yy) == (1.0, 0.0, 0.0, 1.0)) {
+            return;
+        }
+        let frame = self.extras().port_frame.unwrap_or_else(|| crate::orient::OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO }.to_doc());
+        let [xx, yx, xy, yy, _, _] = (a * frame).as_coeffs();
+        let next = Affine::new([xx, yx, xy, yy, 0.0, 0.0]);
+        let mut delta = self.extras().port_segment_delta;
+        if delta.is_none() && (a.determinant() == 0.0 || !next.inverse().is_finite()) {
+            delta = crate::connector::port_segment_delta(self, frame);
+        }
+        let mut extras = self.extras_mut();
+        extras.port_frame = Some(next);
+        extras.port_segment_delta = delta;
+    }
+
+    /// Transform geometry and paint, including type path paint, with the requested scaling policy.
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
+        self.transform_port_frame(a);
         self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.
         let on_path_before = self.on_path_data().cloned();
@@ -727,6 +839,7 @@ impl Node {
                 }
             }
             NodeKind::Text(t) => {
+                t.transform_type_path_paint(a, sc);
                 t.transform(a);
                 // Character strokes scale with the type: undo that when strokes keep their weight.
                 if sc.keep_type_strokes
@@ -767,7 +880,10 @@ impl Node {
                     EnvelopeKind::Warp { .. } => {}
                 }
             }
-            NodeKind::Mesh(m) => m.transform(a),
+            NodeKind::Mesh(m) => {
+                m.transform(a);
+                self.transform_mesh_grid(a);
+            }
             NodeKind::Repeat(r) => r.transform(a, *sc),
             // A ruler guide stays where it is when the art around it (its layer) is transformed:
             // the guide commands move it.
@@ -894,10 +1010,10 @@ impl Node {
     /// The paint behind the Fill (or Stroke) proxy, the map from its space to the document and
     /// the box (in that space) an unplaced gradient fits. `item` (the Appearance panel's active
     /// item) stands in for the topmost fill or stroke when it is of the proxy's kind. Otherwise
-    /// type objects paint their runs (the first run speaks for all) in text space, fitted to the
-    /// layout bounds; everything else paints its fill or stroke in the document, fitted to the
-    /// geometric bounds. Strokes fit the box grown by half their weight. A colorized image shows
-    /// its colorize paint as its fill.
+    /// type objects use the first nonempty run (or their insertion style if empty) in text space,
+    /// fitted to the layout bounds. Everything else paints its fill or stroke in the document,
+    /// fitted to the geometric bounds. Strokes fit the box grown by half their weight. A colorized
+    /// image shows its colorize paint as its fill.
     pub fn proxy_paint(&self, stroke: bool, item: Option<usize>) -> Option<(&vectorcraft_color::Paint, Affine, Rect)> {
         let item = self.appearance.item_of_kind(item, !stroke);
         if item.is_none()
@@ -909,7 +1025,7 @@ impl Node {
         if item.is_none()
             && let NodeKind::Text(t) = &self.kind
         {
-            let st = &t.runs.first()?.style;
+            let st = t.proxy_style()?;
             let b = t.local_bounds();
             return Some(if stroke { (&st.stroke, t.xf, crate::appearance::stroke_paint_bounds(b, st.stroke_width)) } else { (&st.fill, t.xf, b) });
         }
@@ -935,7 +1051,7 @@ impl Node {
         if item.is_none()
             && let NodeKind::Text(t) = &self.kind
         {
-            let st = &t.runs.first()?.style;
+            let st = t.proxy_style()?;
             return Some(if stroke { &st.stroke } else { &st.fill });
         }
         if stroke { self.appearance.stroke_at(item).map(|s| &s.paint) } else { self.appearance.fill_at(item).map(|f| &f.paint) }
@@ -1107,14 +1223,29 @@ impl Node {
     pub fn set_clips(&mut self, on: bool) {
         if let NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } = &mut self.kind {
             *clip = on;
-            // Keep kind-specific marks consistent with native-file deserialization.
-            let overlap = !on && matches!(self.kind, NodeKind::Group { .. });
-            let wrapper = on && matches!(self.kind, NodeKind::Group { .. });
-            if self.extras().clip_intersect && !overlap {
-                self.extras_mut().clip_intersect = false;
-            }
-            if self.extras().clip_wrapper && !wrapper {
-                self.extras_mut().clip_wrapper = false;
+            self.drop_marks_of_other_kinds();
+        }
+    }
+
+    /// Clear the marks that only another kind of node holds: [`crate::NodeExtras::clip_intersect`]
+    /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
+    /// a clip group, and [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`]
+    /// off one that is not an image. The native reader clears the same marks by kind, and also
+    /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
+    pub fn drop_marks_of_other_kinds(&mut self) {
+        let plain_group = matches!(self.kind, NodeKind::Group { clip: false, .. });
+        let clip_group = matches!(self.kind, NodeKind::Group { clip: true, .. });
+        let image = matches!(self.kind, NodeKind::Image(_));
+        let e = self.extras();
+        let stray =
+            (e.clip_intersect && !plain_group) || (e.clip_wrapper && !clip_group) || (!image && (e.image_quad.is_some() || e.embedded_profile));
+        if stray {
+            let mut e = self.extras_mut();
+            e.clip_intersect &= plain_group;
+            e.clip_wrapper &= clip_group;
+            if !image {
+                e.image_quad = None;
+                e.embedded_profile = false;
             }
         }
     }
@@ -1128,6 +1259,9 @@ impl Node {
 
     /// [`Self::blends_through`], with `inner` answering it for the children (e.g. from a cache).
     pub fn blends_through_with(&self, inner: &mut dyn FnMut(&Arc<Node>) -> bool) -> bool {
+        if self.type_path_shape().is_some_and(|shape| shape.blends_through()) {
+            return true;
+        }
         match self.children() {
             Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => Self::children_blend(ch, inner),
             _ => self.appearance.items.iter().any(|i| i.visible() && i.blend() != BlendMode::Normal),
@@ -1234,6 +1368,7 @@ impl Node {
         let see_through = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
         let effects = |fx: &[crate::Effect]| fx.iter().any(|e| e.visible);
         self.opacity < 1.0
+            || self.type_path_shape().is_some_and(|shape| shape.shows_transparency_with(colorize))
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
             || matches!(&self.kind, NodeKind::Mesh(m) if m.points.iter().any(|p| p.opacity < 1.0))
@@ -1251,6 +1386,43 @@ impl Node {
                 })
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
+    }
+}
+
+/// Transform support shared by whole-object transforms and area-frame resizing.
+impl crate::TextObject {
+    /// Transform this type's type path paint by `a` before changing its geometry. What `sc` scales
+    /// scales as on a path, and gradients move with the type path,
+    /// pinned to the original geometry and stroke bounds before scaling the appearance when refitting
+    /// would not follow `a`. SVG filter origins move with the type path.
+    pub fn transform_type_path_paint(&mut self, a: Affine, sc: &Scaling) {
+        if self.type_path_paint.is_none() {
+            return;
+        }
+        let k = Scaling::factor(a);
+        // The frame's bounds are measured only when a gradient is pinned to them.
+        let pin = !keeps_gradient_fit(a)
+            && !(sc.keep_fit_when_flat && flattens(a))
+            && self.type_path_paint.as_deref().is_some_and(|ap| ap.gradients().next().is_some());
+        let frame = if pin { self.type_path_outline().and_then(|p| p.bounds()) } else { None };
+        let Some(ap) = self.type_path_paint.as_deref_mut() else { return };
+        if let Some(b) = frame {
+            ap.pin_gradients(b);
+        }
+        if let Some(k) = k
+            && sc.strokes
+        {
+            ap.scale_strokes(k);
+            if let Some(f) = sc.effects {
+                ap.scale_effects(k, f);
+            }
+        }
+        if ap.gradients().next().is_some() {
+            ap.transform_gradients(a);
+        }
+        if ap.has_svg_filter() {
+            ap.transform_svg_filters(a);
+        }
     }
 }
 

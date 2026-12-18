@@ -1,11 +1,11 @@
 //! Repeater command refusals, boundary roles, and atomic option updates.
 
-use std::sync::Arc;
-
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeId, NodeKind, RepeatKind, SymbolRegistration};
-use vectorcraft_engine::{Prefs, Session};
+use std::sync::Arc;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, SymbolRegistration};
+use vectorcraft_engine::{Prefs, Session, UiRequest, ViewInfo};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -229,6 +229,87 @@ fn style_distorted_switch_applies_boundary_effects_to_the_repeated_art() {
 }
 
 #[test]
+fn repeat_commands_refuse_explicit_targets_on_locked_artboards() {
+    for command in ["object.repeat.expand", "object.repeat.release"] {
+        let mut s = session();
+        shapes(&mut s);
+        let target = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        select(&mut s, &[]);
+        {
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.artboards[0].rect = craft_geom::Rect::new(-500.0, -500.0, 500.0, 500.0);
+            d.artboards[0].locked = true;
+            assert!(d.on_locked_artboard(target));
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        assert!(s.execute(command, &json!({"ids":[target.0]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), steps);
+
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].locked = false;
+        select(&mut s, &[]);
+        s.execute(command, &json!({"ids":[target.0]})).unwrap();
+    }
+}
+
+#[test]
+fn make_chooses_the_default_boundary_from_paths_even_with_larger_grouped_art() {
+    let mut s = session();
+    let large = rect(&mut s, 0.0, 0.0, 80.0, 80.0);
+    let boundary = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    select(&mut s, &[large]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let id = id_of(&s.execute("object.repeater.make", &json!({"ids": [group.0, large.0, boundary.0]})).unwrap());
+    let node = s.doc().unwrap().doc.node(id).unwrap();
+    let NodeKind::Repeat(spec) = &node.kind else { panic!("a Repeat") };
+    assert_eq!(spec.source.iter().map(|node| node.id).collect::<Vec<_>>(), [group, boundary]);
+    assert_eq!(info(&mut s)["boundary"], json!(boundary.0));
+}
+
+#[test]
+fn make_chooses_the_backmost_compound_boundary_when_areas_tie() {
+    let mut s = session();
+    let outer = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let hole = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    select(&mut s, &[outer, hole]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let top = rect(&mut s, 50.0, 0.0, 40.0, 40.0);
+    s.execute("object.repeater.make", &json!({"ids": [top.0, compound.0]})).unwrap();
+    assert_eq!(info(&mut s)["boundary"], json!(compound.0));
+}
+
+#[test]
+fn make_refuses_a_default_boundary_when_only_groups_are_selected() {
+    let mut s = session();
+    for size in [40.0, 80.0] {
+        let path = rect(&mut s, 0.0, 0.0, size, size);
+        select(&mut s, &[path]);
+        s.execute("object.group", &json!({})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let error = s.execute("object.repeater.make", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("path or compound path"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn make_excludes_a_larger_guide_path_from_the_default_boundary() {
+    let mut s = session();
+    let guide = rect(&mut s, 0.0, 0.0, 90.0, 90.0);
+    select(&mut s, &[guide]);
+    assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], json!(1));
+    let boundary = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let art = rect(&mut s, 15.0, 15.0, 20.0, 20.0);
+
+    s.execute("object.repeater.make", &json!({"ids": [art.0, guide.0, boundary.0]})).unwrap();
+    assert_eq!(info(&mut s)["boundary"], json!(boundary.0));
+}
+
+#[test]
 fn repeater_review_duplicate_ids_change_one_repeater_once() {
     let mut s = session();
     shapes(&mut s);
@@ -417,6 +498,122 @@ fn style_geometry_apply_records_resolved_style_and_preset() {
     }
 }
 
+fn render(s: &Session) -> vectorcraft_render::Rendered {
+    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, Affine::IDENTITY, &Default::default())
+}
+
+#[test]
+fn arrange_top_source_is_noop() {
+    let mut s = session();
+    let (boundary, lower) = shapes(&mut s);
+    let source = rect(&mut s, 0.0, 0.0, 8.0, 8.0);
+    select(&mut s, &[boundary, lower, source]);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    for ids in [vec![source], vec![source, boundary], vec![boundary]] {
+        select(&mut s, &ids);
+        s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), steps);
+    }
+    select(&mut s, &[lower]);
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
+#[test]
+fn make_rejects_compound_parent() {
+    let mut s = session();
+    let (boundary, source) = shapes(&mut s);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    assert!(s.execute("object.repeater.make", &json!({"ids": [source.0, boundary.0], "boundary": boundary.0})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+    let compound = s.doc().unwrap().selection.objects[0];
+    let source = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+    s.execute("object.repeater.make", &json!({"ids": [source.0, compound.0], "boundary": compound.0})).unwrap();
+}
+
+#[test]
+fn nested_options_are_atomic() {
+    let mut s = session();
+    shapes(&mut s);
+    let inner = id_of(
+        &s.execute("object.repeater.make", &json!({"extentW":100,"extentH":100,"spaceX":0,"spaceY":0,"fixedTileCount":true,"content":0})).unwrap(),
+    );
+    let boundary = rect(&mut s, 0.0, 0.0, 200.0, 200.0);
+    let outer = id_of(&s.execute("object.repeater.make", &json!({"ids":[inner.0,boundary.0],"boundary":boundary.0})).unwrap());
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    assert!(s.execute("object.repeater.options", &json!({"ids":[outer.0,inner.0],"clipped":false})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+    s.execute("object.repeater.options", &json!({"ids":[outer.0,inner.0],"content":50})).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    let doc = &s.doc().unwrap().doc;
+    for id in [outer, inner] {
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("expected a Repeater at {id:?}") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("expected a Repeater grid at {id:?}") };
+        assert_eq!(grid.content, 50.0, "{id:?}");
+    }
+}
+
+#[test]
+fn footer_targets_one_repeat() {
+    for command in ["object.repeat.expand", "object.repeat.release"] {
+        let mut s = session();
+        let (boundary_a, source_a) = shapes(&mut s);
+        let a = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        let (boundary_b, source_b) = shapes(&mut s);
+        let b = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        select(&mut s, &[a, b]);
+        let parent = s.doc().unwrap().doc.position(a).unwrap().0;
+        let assert_art = |s: &Session, repeat, boundary, source| {
+            let doc = &s.doc().unwrap().doc;
+            if command == "object.repeat.expand" {
+                assert!(matches!(&doc.node(repeat).unwrap().kind, NodeKind::Group { children, .. } if !children.is_empty()));
+            } else {
+                for id in [boundary, source] {
+                    assert_eq!(doc.position(id).unwrap().0, parent);
+                }
+                assert!(doc.node(repeat).is_none());
+            }
+        };
+        let steps = undo_steps(&s);
+        assert!(s.execute(command, &json!({"ids":[]})).is_err());
+        assert_eq!(undo_steps(&s), steps);
+        assert!(s.execute(command, &json!({"ids":"invalid"})).is_err());
+        let before_b = s.doc().unwrap().doc.node(b).unwrap().clone();
+        let before = s.doc().unwrap().doc.clone();
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(a).unwrap().kind else { panic!() };
+        let child = spec.source[0].id;
+        assert!(s.execute(command, &json!({"ids":[child.0]})).is_err());
+        assert!(s.execute(command, &json!({"ids":[u64::MAX]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.execute(command, &json!({"ids":[a.0, a.0]})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(b), Some(&before_b));
+        assert_art(&s, a, boundary_a, source_a);
+        s.execute("edit.undo", &json!({})).unwrap();
+        select(&mut s, &[a, b]);
+        s.execute(command, &json!({})).unwrap();
+        assert_art(&s, a, boundary_a, source_a);
+        assert_art(&s, b, boundary_b, source_b);
+    }
+    let mut s = session();
+    shapes(&mut s);
+    let inner = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let boundary = rect(&mut s, 0.0, 0.0, 200.0, 200.0);
+    let outer = id_of(&s.execute("object.repeater.make", &json!({"ids":[inner.0,boundary.0],"boundary":boundary.0})).unwrap());
+    let before = s.doc().unwrap().doc.clone();
+    for command in ["object.repeat.expand", "object.repeat.release"] {
+        assert!(s.execute(command, &json!({"ids":[outer.0,inner.0]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
 #[test]
 fn style_source_edits_protect_locked_and_hidden_sources() {
     let mut s = session();
@@ -454,4 +651,1387 @@ fn style_source_edits_protect_locked_and_hidden_sources() {
     })
     .unwrap();
     s.execute("object.repeater.editSources", &json!({"id":id,"action":"remove","source":source.0})).unwrap();
+}
+
+#[test]
+fn tool_returns_to_lender() {
+    let mut s = session();
+    let view = ViewInfo::default();
+    s.select_tool("pen", view).unwrap();
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(cmd), view).unwrap();
+    assert_ne!(s.tool_id(), "pen", "the press lends a selection mode");
+    s.execute("object.repeater.tool", &json!({})).unwrap();
+    let back = s.tool_key(vectorcraft_tools::ToolKey::Escape, vectorcraft_tools::Mods::default(), view).unwrap();
+    assert_eq!(back, [UiRequest::SwitchTool("pen".into())]);
+    // Choosing Repeater while it lends selection must retain its earlier return destination.
+    s.execute("object.repeater.tool", &json!({})).unwrap();
+    s.drop_tool_press(view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(cmd), view).unwrap();
+    assert_ne!(s.tool_id(), vectorcraft_tools::repeater::ID);
+    s.execute("object.repeater.tool", &json!({})).unwrap();
+    let back = s.tool_key(vectorcraft_tools::ToolKey::Escape, vectorcraft_tools::Mods::default(), view).unwrap();
+    assert_eq!(back, [UiRequest::SwitchTool("pen".into())]);
+}
+
+#[test]
+fn backdrop_covers_fractional_last_row() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 10.35);
+    s.execute("paint.setFill", &json!({"ids":[boundary.0],"color":"#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[boundary.0],"none":true})).unwrap();
+    let source = rect(&mut s, 200.0, 0.0, 1.0, 1.0);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"ids":[source.0,boundary.0],"boundary":boundary.0,"extentW":100,"extentH":0.345,"spaceX":0,"spaceY":0,"fixedTileCount":true,"clipped":false,"colorizer":"backdropContent"})).unwrap());
+    let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!() };
+    let copies = spec.expand(Some(&s.doc().unwrap().doc));
+    assert_eq!(copies.len(), 30, "all fractional rows must exist");
+    let fill = copies.last().unwrap().children().unwrap()[0].appearance.fill_paint();
+    let vectorcraft_doc::color::Paint::Solid { color, .. } = fill else { panic!() };
+    assert!(color.to_rgba8(1.0)[0] < 10, "last row must not read outside as white");
+}
+
+#[test]
+fn definition_refreshes_wrap_after_backdrop() {
+    let mut s = session();
+    let text =
+        id_of(&s.execute("text.create", &json!({"x":0,"y":0,"text":"word ".repeat(200),"size":12,"area":{"width":100,"height":100}})).unwrap());
+    let tile = rect(&mut s, 200.0, 200.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids":[tile.0],"color":"#ffffff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[tile.0],"none":true})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids":[tile.0],"name":"WrapTone","edit":false})).unwrap();
+    let (boundary, source) = shapes(&mut s);
+    s.execute("paint.setFill", &json!({"ids":[boundary.0],"swatch":"WrapTone"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[boundary.0],"none":true})).unwrap();
+    select(&mut s, &[boundary, source]);
+    let r = id_of(&s.execute("object.repeater.make", &json!({"extentW":100,"extentH":100,"spaceX":0,"spaceY":0,"fixedTileCount":true,"clipped":false,"scaling":"backdropContent","scaleMin":20,"scaleMax":100})).unwrap());
+    select(&mut s, &[r]);
+    s.execute("object.textWrap.make", &json!({"offset":0})).unwrap();
+    let wrap = |s: &Session| {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(text).unwrap().kind else { panic!() };
+        t.wrap.clone()
+    };
+    let before = wrap(&s);
+    assert!(!before.is_empty());
+    s.execute("paint.setFill", &json!({"ids":[tile.0],"color":"#000000"})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"ids":[tile.0],"name":"WrapTone"})).unwrap();
+    assert_ne!(wrap(&s), before);
+}
+
+#[test]
+fn symbol_color_bypasses_reuse_and_survives_export() {
+    use vectorcraft_doc::color::{Color, Paint};
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.edit("Gradient symbol", |d, _| {
+        let mut art = d.node(id).unwrap().clone();
+        art.id = d.alloc_id();
+        art.appearance.set_fill(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()))));
+        art.appearance.set_stroke(Paint::None);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Sampled".into(), art: Arc::new(art), dynamic: false });
+        *d.node_mut(id).unwrap() = Node::new(id, NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
+        Ok(())
+    })
+    .unwrap();
+    let mut renderer = vectorcraft_render::Renderer::new();
+    let ordinary = renderer.render(&s.doc().unwrap().doc, 100, 100, Affine::IDENTITY, &Default::default());
+    s.edit("Generated color", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+        Ok(())
+    })
+    .unwrap();
+    let colored = renderer.render(&s.doc().unwrap().doc, 100, 100, Affine::IDENTITY, &Default::default());
+    let red = |pixel: [u8; 4]| pixel[0] > 220 && pixel[1] < 40 && pixel[2] < 40 && pixel[3] > 235;
+    assert!(!red(ordinary.pixel(50, 50)));
+    assert!(red(colored.pixel(50, 50)), "a generated color must not reuse ordinary gradient art");
+    for format in ["svg", "pdf"] {
+        let data = s.execute("document.export", &json!({"format":format,"preserveEditing":false})).unwrap()["dataBase64"].clone();
+        let mut reopened = Session::new();
+        reopened.execute("document.open", &json!({"name":format!("sample.{format}"),"dataBase64":data})).unwrap();
+        assert!(red(render(&reopened).pixel(50, 50)), "{format} must retain the generated paint");
+    }
+    s.edit("Clear generated color", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().repeater_color = None;
+        Ok(())
+    })
+    .unwrap();
+    let restored = renderer.render(&s.doc().unwrap().doc, 100, 100, Affine::IDENTITY, &Default::default());
+    assert_eq!(restored.pixels, ordinary.pixels, "generated colors must not change the symbol definition or ordinary cache");
+}
+
+#[test]
+fn repeat_makers_reject_compound_destinations_atomically() {
+    for command in ["object.repeat.radial", "object.repeat.grid", "object.repeat.mirror"] {
+        let mut s = session();
+        let (boundary, source) = shapes(&mut s);
+        s.execute("object.compoundPath.make", &json!({})).unwrap();
+        let compound = s.doc().unwrap().selection.objects[0];
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        assert!(s.execute(command, &json!({"ids":[u64::MAX]})).is_err());
+        assert!(s.execute(command, &json!({"ids":[source.0,boundary.0]})).is_err(), "{command}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), steps);
+        let id = id_of(&s.execute(command, &json!({"ids":[compound.0]})).unwrap());
+        let doc = &s.doc().unwrap().doc;
+        assert!(matches!(doc.node(id).unwrap().kind, NodeKind::Repeat(_)));
+        assert!(doc.node(id).unwrap().geometric_bounds().is_some());
+    }
+}
+
+#[test]
+fn generated_symbol_color_survives_materialization() {
+    use vectorcraft_doc::color::{Color, Paint};
+    for command in ["symbol.breakLink", "object.expand", "symbol.delete", "effect.expandAppearance"] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let color = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        s.edit("Generated symbol copy", |d, _| {
+            let mut art = d.node(id).unwrap().clone();
+            art.id = d.alloc_id();
+            art.appearance.set_fill(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()))));
+            art.appearance.set_stroke(Paint::None);
+            let art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Sampled".into(), art: Arc::new(art), dynamic: false });
+            let inst = d.node_mut(id).unwrap();
+            *inst = Node::new(id, NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
+            inst.extras_mut().repeater_color = Some(Box::new(color.clone()));
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s, &[id]);
+        if command == "effect.expandAppearance" {
+            s.execute("effect.apply", &json!({"ids":[id.0],"item":null,"effect":"path.offsetPath","params":{"offset":1}})).unwrap();
+        }
+        let params = if command == "symbol.delete" { json!({"name":"Sampled"}) } else { json!({}) };
+        s.execute(command, &params).unwrap();
+        let mut fills = vec![];
+        for layer in &s.doc().unwrap().doc.layers {
+            layer.walk(&mut |n| {
+                assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "{command} must materialize the instance");
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    fills.push(n.appearance.fill_paint());
+                }
+            });
+        }
+        assert!(!fills.is_empty(), "{command}");
+        assert!(fills.iter().all(|p| p == &color), "{command}: {fills:?}");
+    }
+}
+
+#[test]
+fn expanded_colored_symbols_have_editable_paints() {
+    use vectorcraft_doc::color::{Color, Paint};
+    for dynamic in [false, true] {
+        for command in ["object.repeat.expand", "object.expand"] {
+            let mut s = session();
+            let (boundary, source) = shapes(&mut s);
+            s.execute("paint.setFill", &json!({"ids":[boundary.0],"color":"#ff0000"})).unwrap();
+            s.edit("Symbol source", |d, _| {
+                let mut art = d.node(source).unwrap().clone();
+                art.id = d.alloc_id();
+                art.appearance.set_fill(Paint::solid(Color::BLACK));
+                art.appearance.set_stroke(Paint::None);
+                if dynamic {
+                    art.appearance.set_fill(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()))));
+                    d.symbols.push(vectorcraft_doc::Symbol { name: "Inner".into(), art: Arc::new(art), dynamic });
+                    art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+                    art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                }
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Editable".into(), art: Arc::new(art), dynamic });
+                *d.node_mut(source).unwrap() = Node::new(source, NodeKind::SymbolInstance { symbol: "Editable".into(), xf: Affine::IDENTITY });
+                Ok(())
+            })
+            .unwrap();
+            let id = id_of(&s.execute("object.repeater.make", &json!({"ids":[source.0,boundary.0],"boundary":boundary.0,"extentW":100,"extentH":100,"spaceX":0,"spaceY":0,"fixedTileCount":true,"clipped":false,"colorizer":"backdropContent"})).unwrap());
+            select(&mut s, &[id]);
+            let before = s.doc().unwrap().doc.clone();
+            let before_pixels = render(&s).pixels;
+            s.execute(command, &json!({})).unwrap();
+            let mut paths = vec![];
+            s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+                assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "{command}: sampled symbols must become editable art");
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    paths.push(n.id);
+                    let color = n.appearance.fill_paint().color().unwrap().to_rgba8(1.0);
+                    assert!(color[0] > 220 && color[1] < 40 && color[2] < 40);
+                }
+            });
+            assert!(!paths.is_empty());
+            assert_eq!(render(&s).pixels, before_pixels, "expansion must preserve the sampled appearance");
+            let expanded = s.doc().unwrap().doc.clone();
+            let ids: Vec<_> = paths.iter().map(|id| id.0).collect();
+            s.execute("paint.setFill", &json!({"ids":ids,"color":"#00ff00"})).unwrap();
+            assert_ne!(render(&s).pixels, before_pixels, "explicit fill edits must change the artwork");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, expanded);
+            s.execute("paint.setStroke", &json!({"ids":ids,"color":"#0000ff"})).unwrap();
+            assert_ne!(render(&s).pixels, before_pixels, "explicit stroke edits must change the artwork");
+            assert_eq!(s.doc().unwrap().doc.symbols, before.symbols, "copy edits leave the definitions alone");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "undo restores the live Repeater and its symbol link");
+        }
+    }
+}
+
+#[test]
+fn object_expand_keeps_the_inner_repeaters_sampled_color() {
+    let mut s = session();
+    let source = rect(&mut s, 4.0, 4.0, 8.0, 8.0);
+    let inner = rect(&mut s, 0.0, 0.0, 16.0, 16.0);
+    let outer = rect(&mut s, 0.0, 0.0, 32.0, 32.0);
+    s.execute("paint.setStroke", &json!({"ids":[source.0, inner.0, outer.0], "none":true})).unwrap();
+    let mut art = source;
+    for (boundary, size, color) in [(inner, 16, "#0000ff"), (outer, 32, "#ff0000")] {
+        s.execute("paint.setFill", &json!({"ids":[boundary.0], "color":color})).unwrap();
+        art = id_of(
+            &s.execute(
+                "object.repeater.make",
+                &json!({
+                    "ids":[art.0, boundary.0], "boundary":boundary.0, "colorizer":"backdropContent",
+                    "extentW":size, "extentH":size, "spaceX":0, "spaceY":0, "fixedTileCount":true, "clipped":false
+                }),
+            )
+            .unwrap(),
+        );
+    }
+    let before = render(&s);
+    let pixel = before.pixel(16, 16);
+    assert!(pixel[2] > 220 && pixel[0] < 50 && pixel[3] > 235);
+    s.execute("object.expand", &json!({"stroke":false,"fill":false})).unwrap();
+    assert_eq!(render(&s).pixels, before.pixels);
+    s.doc().unwrap().doc.node(art).unwrap().walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_))));
+}
+
+fn check_sampled_symbol_grid_spacing(command: &str, shadow: bool) {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    let mut s = session();
+    let source = rect(&mut s, 0.0, 0.0, 8.0, 8.0);
+    s.edit("Place a narrow symbol", |d, _| {
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(-3.0, -8.0, 3.0, 8.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        d.symbols.push(Symbol { name: "Narrow".into(), art: Arc::new(art), dynamic: false });
+        let symbol = d.node_mut(source).unwrap();
+        symbol.kind = NodeKind::SymbolInstance { symbol: "Narrow".into(), xf: Affine::translate((20.0, 20.0)) };
+        if shadow {
+            symbol.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "stylize.dropShadow".into(),
+                params: json!({"x":9,"y":9,"blur":0,"opacity":100,"mode":"normal","color":"#00ff00"}),
+                visible: true,
+            });
+        }
+        Ok(())
+    })
+    .unwrap();
+    let grid = id_of(&s.execute("object.repeat.grid", &json!({"ids":[source.0],"rows":1,"cols":2,"hSpacing":3,"vSpacing":0})).unwrap());
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 60.0);
+    s.execute("paint.setFill", &json!({"ids":[boundary.0],"color":"#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[boundary.0],"none":true})).unwrap();
+    let outer = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids":[grid.0,boundary.0],"boundary":boundary.0,"extentW":80,"extentH":60,"spaceX":0,"spaceY":0,
+                "fixedTileCount":true,"clipped":false,"colorizer":"backdropContent"
+            }),
+        )
+        .unwrap(),
+    );
+    let before = render(&s);
+    assert!(before.pixels.as_chunks::<4>().0.iter().any(|px| px[0] > 220 && px[1] < 40 && px[3] > 235));
+    if shadow {
+        assert!(before.pixels.as_chunks::<4>().0.iter().any(|px| px[1] > 220 && px[0] < 40 && px[3] > 235));
+    }
+    let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
+    s.execute(command, &params).unwrap();
+    let after = render(&s);
+    if shadow && command == "object.expand" {
+        // Object Expand bakes the shadow into an image. Check both painted regions'
+        // overlap while allowing the rasterized shadow's edges to change.
+        let before_pixels = before.pixels.as_chunks::<4>().0;
+        let after_pixels = after.pixels.as_chunks::<4>().0;
+        for (channel, paint) in [(0, "sampled fill"), (1, "shadow")] {
+            let matches = |pixel: &[u8; 4]| pixel[channel] > 220 && pixel[1 - channel] < 40 && pixel[3] > 235;
+            let before_count = before_pixels.iter().filter(|px| matches(px)).count();
+            let after_count = after_pixels.iter().filter(|px| matches(px)).count();
+            let shared = before_pixels.iter().zip(after_pixels).filter(|(a, b)| matches(a) && matches(b)).count();
+            assert!(before_count > 0 && shared * 5 >= before_count.max(after_count) * 4, "{paint} changed location on Object Expand");
+        }
+    } else {
+        assert!(after.pixels == before.pixels, "{command} changed the nested grid's painted spacing");
+    }
+
+    let mut nested = None;
+    s.doc().unwrap().doc.node(outer).unwrap().walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Repeat(_)) {
+            nested = Some(n.id);
+        }
+    });
+    if command == "object.repeat.expand" {
+        let nested = nested.expect("the nested grid stays live");
+        s.execute("object.repeat.expand", &json!({"ids":[nested.0]})).unwrap();
+        assert!(render(&s).pixels == before.pixels, "expanding the remaining grid changed its spacing or sample");
+    } else {
+        assert!(nested.is_none(), "Object Expand expands the nested grid");
+    }
+}
+
+#[test]
+fn sampled_symbols_keep_nested_grid_spacing_on_repeat_expand() {
+    check_sampled_symbol_grid_spacing("object.repeat.expand", false);
+}
+
+#[test]
+fn sampled_symbols_keep_nested_grid_spacing_on_object_expand() {
+    check_sampled_symbol_grid_spacing("object.expand", false);
+}
+
+#[test]
+fn sampled_symbols_keep_instance_shadows_on_repeat_expand() {
+    check_sampled_symbol_grid_spacing("object.repeat.expand", true);
+}
+
+#[test]
+fn sampled_symbols_keep_instance_shadows_on_object_expand() {
+    check_sampled_symbol_grid_spacing("object.expand", true);
+}
+#[test]
+fn object_expand_does_not_look_up_generated_nested_repeats() {
+    let mut s = session();
+    let source = rect(&mut s, 4.0, 4.0, 8.0, 8.0);
+    let inner = id_of(&s.execute("object.repeat.grid", &json!({"ids":[source.0],"rows":1,"cols":2,"hSpacing":0,"vSpacing":0})).unwrap());
+    let middle = id_of(&s.execute("object.repeat.grid", &json!({"ids":[inner.0],"rows":1,"cols":2,"hSpacing":0,"vSpacing":0})).unwrap());
+    let outer = id_of(&s.execute("object.repeat.grid", &json!({"ids":[middle.0],"rows":24,"cols":24,"hSpacing":0,"vSpacing":0})).unwrap());
+    // Each placed middle Repeat creates another batch of IDs, after any cache rebuild for
+    // the previous batch. A single outer generation could be covered by one rebuild.
+    assert!(s.doc().unwrap().doc.node(outer).is_some(), "warm the lookup cache");
+    let before = vectorcraft_doc::tree_walks();
+    s.execute("object.expand", &json!({"stroke":false,"fill":false})).unwrap();
+    let walks = vectorcraft_doc::tree_walks() - before;
+    let doc = &s.doc().unwrap().doc;
+    let mut paths = 0;
+    doc.node(outer).unwrap().walk(&mut |node| {
+        assert!(!matches!(node.kind, NodeKind::Repeat(_)));
+        paths += usize::from(matches!(node.kind, NodeKind::Path { .. }));
+    });
+    assert_eq!(paths, 24 * 24 * 2 * 2);
+    assert!(walks < 24, "expansion made {walks} lookup tree walks for hundreds of fresh copies");
+}
+
+#[test]
+fn repeat_expand_keeps_placed_samples_over_stationary_tiles() {
+    let mut s = session();
+    s.edit("Add lower layer", |d, _| {
+        d.add_layer(Some("Lower"));
+        d.layers.rotate_right(1);
+        Ok(())
+    })
+    .unwrap();
+    let unrelated = rect(&mut s, 90.0, 90.0, 5.0, 5.0);
+    let source = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let boundary = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let red = rect(&mut s, 120.0, 0.0, 10.0, 20.0);
+    let blue = rect(&mut s, 130.0, 0.0, 10.0, 20.0);
+    s.execute("paint.setStroke", &json!({"ids":[source.0, boundary.0, red.0, blue.0], "none":true})).unwrap();
+    for (id, color) in [(red, "#ff0000"), (blue, "#0000ff")] {
+        s.execute("paint.setFill", &json!({"ids":[id.0], "color":color})).unwrap();
+    }
+    s.execute("object.pattern.make", &json!({"ids":[red.0, blue.0], "name":"Stripe", "edit":false})).unwrap();
+    s.execute("paint.setFill", &json!({"ids":[boundary.0], "swatch":"Stripe"})).unwrap();
+    let repeat = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids":[source.0,boundary.0],"boundary":boundary.0,"colorizer":"backdropContent",
+                "extentW":10,"extentH":10,"spaceX":0,"spaceY":0,"fixedTileCount":true,"clipped":false
+            }),
+        )
+        .unwrap(),
+    );
+    let other_source = rect(&mut s, 70.0, 20.0, 10.0, 10.0);
+    let other_boundary = rect(&mut s, 70.0, 20.0, 10.0, 10.0);
+    s.execute("paint.setStroke", &json!({"ids":[other_source.0, other_boundary.0], "none":true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids":[other_boundary.0], "color":"#00ff00"})).unwrap();
+    s.execute(
+        "object.repeater.make",
+        &json!({
+            "ids":[other_source.0,other_boundary.0],"boundary":other_boundary.0,"colorizer":"backdropContent",
+            "extentW":10,"extentH":10,"spaceX":0,"spaceY":0,"fixedTileCount":true,"clipped":false
+        }),
+    )
+    .unwrap();
+    s.execute("object.repeat.grid", &json!({"ids":[repeat.0],"rows":1,"cols":2,"hSpacing":0,"vSpacing":0})).unwrap();
+    let before = render(&s);
+    let p = before.pixel(15, 5);
+    assert!(p[0] > 220 && p[2] < 50 && p[3] > 235, "{p:?}");
+    s.execute("object.repeat.expand", &json!({})).unwrap();
+    assert_eq!(render(&s).pixels, before.pixels);
+    s.execute("text.rescanFonts", &json!({})).unwrap();
+    assert_eq!(render(&s).pixel(15, 5), p, "a font scan preserves the placed stripe sample");
+    s.execute("edit.clear", &json!({"ids":[unrelated.0]})).unwrap();
+    let after_removal = render(&s).pixel(15, 5);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.edit("Remove lower layer", |d, _| {
+        d.layers.remove(0);
+        Ok(())
+    })
+    .unwrap();
+    let after_layer_removal = render(&s).pixel(15, 5);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"ids":[other_boundary.0], "color":"#0000ff"})).unwrap();
+    let after = render(&s);
+    assert_ne!(after.pixel(75, 25), before.pixel(75, 25), "the edited Repeater should resample");
+    assert_eq!(
+        [after_removal, after_layer_removal, after.pixel(15, 5)],
+        [p; 3],
+        "an unrelated deletion or sample change must preserve the placed color"
+    );
+}
+
+#[test]
+fn uncolored_repeat_expansion_keeps_symbol_links() {
+    let mut s = session();
+    let (boundary, source) = shapes(&mut s);
+    s.edit("Uncolored symbol source", |d, _| {
+        let mut art = d.node(source).unwrap().clone();
+        art.id = d.alloc_id();
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Linked".into(), art: Arc::new(art), dynamic: true });
+        *d.node_mut(source).unwrap() = Node::new(source, NodeKind::SymbolInstance { symbol: "Linked".into(), xf: Affine::IDENTITY });
+        Ok(())
+    })
+    .unwrap();
+    let id = id_of(&s.execute("object.repeater.make", &json!({"ids":[source.0,boundary.0],"boundary":boundary.0,"extentW":100,"extentH":100,"spaceX":0,"spaceY":0,"fixedTileCount":true,"clipped":false})).unwrap());
+    select(&mut s, &[id]);
+    s.execute("object.repeat.expand", &json!({})).unwrap();
+    let mut linked = false;
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| linked |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    assert!(linked, "copies without sampled colors stay linked symbols");
+}
+
+#[test]
+fn review_compound_boundary_keeps_its_last_member() {
+    let mut s = session();
+    let (a, b) = shapes(&mut s);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = s.doc().unwrap().selection.objects[0];
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let repeater = id_of(&s.execute("object.repeater.make", &json!({"ids":[art.0, compound.0],"boundary":compound.0})).unwrap());
+    s.execute("edit.clear", &json!({"ids":[b.0],"keepEmpty":true})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    for keep in [true, false] {
+        assert!(s.execute("edit.clear", &json!({"ids":[a.0],"keepEmpty":keep})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+    let mut moved = (*before).clone();
+    assert!(moved.remove(a).is_err());
+    assert!(moved.move_node(a, Some(moved.layers[0].id), 0).is_err());
+    assert_eq!(moved, *before);
+    moved.move_node(a, Some(compound), 0).unwrap();
+    let path = moved.node(a).unwrap().clone();
+    moved.insert_beside(vec![(a, vec![path])], true).unwrap();
+    assert_eq!(moved, *before);
+    s.execute("object.repeat.release", &json!({"ids":[repeater.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids":[a.0],"keepEmpty":true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(compound).unwrap().children().unwrap().is_empty());
+}
+
+#[test]
+fn review_pathfinder_refuses_partial_nonzero_boundary_edits() {
+    let mut s = session();
+    let outer = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let hole = rect(&mut s, 30.0, 30.0, 40.0, 40.0);
+    select(&mut s, &[outer, hole]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let boundary = s.doc().unwrap().selection.objects[0];
+    s.edit("Set boundary winding", |doc, _| {
+        let node = doc.node_mut(boundary).unwrap();
+        let NodeKind::Compound { children, rule } = &mut node.kind else { panic!("compound boundary") };
+        *rule = craft_geom::FillRule::NonZero;
+        let outer = children[0].path_data().unwrap().subpaths[0].clone();
+        let NodeKind::Path { path, .. } = &mut Arc::make_mut(&mut children[1]).kind else { panic!("hole path") };
+        let contains = |hole: &craft_geom::SubPath, point| {
+            let ring = craft_geom::PathData::new(vec![outer.clone(), hole.clone()]);
+            craft_geom::hit::fill_contains(&ring.to_bezpath(), *rule, point)
+        };
+        let center = craft_geom::Point::new(50.0, 50.0);
+        if contains(&path.subpaths[0], center) {
+            path.subpaths[0].reverse();
+        }
+        assert!(!contains(&path.subpaths[0], center));
+        assert!(contains(&path.subpaths[0], craft_geom::Point::new(10.0, 10.0)));
+        Ok(())
+    })
+    .unwrap();
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    s.execute("object.repeater.make", &json!({"ids":[art.0, boundary.0],"boundary":boundary.0})).unwrap();
+    let above = rect(&mut s, 45.0, 45.0, 10.0, 10.0);
+    for ids in [vec![hole, above], vec![hole]] {
+        select(&mut s, &ids);
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        assert!(s.execute("object.pathfinder.unite", &json!({})).is_err(), "partial Pathfinder must preserve the hole");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), steps);
+    }
+    let other = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
+    select(&mut s, &[above, other]);
+    assert!(s.execute("object.pathfinder.unite", &json!({})).is_ok());
+    assert!(s.doc().unwrap().doc.node(hole).is_some());
+}
+
+#[test]
+fn mixed_pathfinder_selection_keeps_even_odd_boundary_members() {
+    let mut s = session();
+    let frame = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let member = rect(&mut s, 30.0, 30.0, 40.0, 40.0);
+    select(&mut s, &[frame, member]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let boundary = s.doc().unwrap().selection.objects[0];
+    s.edit("Use even-odd fill", |doc, _| {
+        let NodeKind::Compound { rule, .. } = &mut doc.node_mut(boundary).unwrap().kind else { panic!("compound") };
+        *rule = craft_geom::FillRule::EvenOdd;
+        Ok(())
+    })
+    .unwrap();
+    let source = rect(&mut s, 110.0, 0.0, 10.0, 10.0);
+    s.execute("object.repeater.make", &json!({"ids":[source.0, boundary.0], "boundary":boundary.0})).unwrap();
+    let outside = rect(&mut s, 45.0, 45.0, 10.0, 10.0);
+    select(&mut s, &[member, outside]);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    assert!(s.execute("object.pathfinder.unite", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+    select(&mut s, &[frame, member]);
+    assert!(s.execute("object.pathfinder.unite", &json!({})).is_ok());
+}
+
+#[test]
+fn pathfinder_unite_uses_the_repeater_boundary_fill_rule() {
+    use craft_geom::{FillRule, PathData, Point, SubPath, hit::fill_contains};
+
+    let mut s = session();
+    let star = rect(&mut s, 10.0, 10.0, 80.0, 80.0);
+    let other = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+    select(&mut s, &[star, other]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let boundary = s.doc().unwrap().selection.objects[0];
+    let center = Point::new(50.0, 50.0);
+    s.edit("Set boundary fill rules", |doc, _| {
+        let NodeKind::Compound { rule, .. } = &mut doc.node_mut(boundary).unwrap().kind else { panic!("expected a compound") };
+        *rule = FillRule::EvenOdd;
+        let NodeKind::Path { path, rule, live, .. } = &mut doc.node_mut(star).unwrap().kind else { panic!("expected a path") };
+        let points = [(50.0, 10.0), (74.0, 82.0), (12.0, 38.0), (88.0, 38.0), (26.0, 82.0)].map(|(x, y)| Point::new(x, y));
+        *path = PathData::single(SubPath::polyline(&points, true));
+        *rule = FillRule::NonZero;
+        *live = None;
+        assert!(fill_contains(&path.to_bezpath(), *rule, center));
+        assert!(!fill_contains(&path.to_bezpath(), FillRule::EvenOdd, center));
+        Ok(())
+    })
+    .unwrap();
+    let source = rect(&mut s, 110.0, 0.0, 10.0, 10.0);
+    s.execute("object.repeater.make", &json!({"ids":[source.0, boundary.0], "boundary":boundary.0})).unwrap();
+
+    select(&mut s, &[star, other]);
+    s.execute("object.pathfinder.unite", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let [member] = doc.node(boundary).unwrap().children().unwrap().as_slice() else { panic!("expected one boundary member") };
+    let result = member.path_data().unwrap().to_bezpath();
+    assert!(!fill_contains(&result, FillRule::EvenOdd, center), "Unite must preserve the hole at the center of the star");
+    assert!(fill_contains(&result, FillRule::EvenOdd, Point::new(50.0, 20.0)), "the star's tip must remain filled");
+}
+
+#[test]
+fn wrapping_into_a_compound_boundary_can_read_a_root_layer() {
+    let mut s = session();
+    let frame = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let member = rect(&mut s, 30.0, 30.0, 40.0, 40.0);
+    select(&mut s, &[frame, member]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let boundary = s.doc().unwrap().selection.objects[0];
+    let source = rect(&mut s, 110.0, 0.0, 10.0, 10.0);
+    s.execute("object.repeater.make", &json!({"ids":[source.0, boundary.0], "boundary":boundary.0})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    doc.remove(member).unwrap();
+    let layer = doc.add_layer(Some("Input"));
+    let before = doc.clone();
+    assert!(doc.wrap(&[layer, frame], |kids| Node::group(layer, kids)).is_err());
+    assert_eq!(doc, before);
+    assert_eq!(
+        doc.wrap(&[layer, frame], |kids| {
+            assert_eq!(kids[0].id, layer);
+            (*kids[1]).clone()
+        })
+        .unwrap(),
+        frame
+    );
+    assert_eq!(doc.parent_of(frame), Some(boundary));
+    assert!(doc.node(layer).is_none());
+}
+
+#[test]
+fn review_pathfinder_replaces_all_members_of_a_compound_boundary() {
+    for (x, y) in [(0.0, 0.0), (125.0, 25.0)] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let b = rect(&mut s, x, y, 10.0, 10.0);
+        select(&mut s, &[a, b]);
+        s.execute("object.compoundPath.make", &json!({})).unwrap();
+        let compound = s.doc().unwrap().selection.objects[0];
+        s.edit("Set boundary winding", |doc, _| {
+            let NodeKind::Compound { rule, .. } = &mut doc.node_mut(compound).unwrap().kind else { panic!("compound") };
+            *rule = craft_geom::FillRule::NonZero;
+            Ok(())
+        })
+        .unwrap();
+        let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+        s.execute("object.repeater.make", &json!({"ids":[art.0, compound.0],"boundary":compound.0})).unwrap();
+
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        let before = doc.clone();
+        assert!(doc.wrap(&[a, b], |children| Node::group(NodeId(999), children)).is_err());
+        assert_eq!(doc, before);
+        assert!(doc.wrap(&[a, b, art], |_| before.node(a).unwrap().clone()).is_err());
+        assert_eq!(doc, before, "a path inserted into a different container cannot keep the boundary");
+
+        select(&mut s, &[a, b]);
+        s.execute("object.pathfinder.unite", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let members = doc.node(compound).unwrap().children().unwrap();
+        let [member] = members.as_slice() else { panic!("Unite must leave one member") };
+        let path = member.path_data().unwrap();
+        assert_eq!(path.bounds(), before.node(compound).unwrap().geometric_bounds());
+        if x > 100.0 {
+            assert_eq!(path.subpaths.len(), 2, "the replacement keeps both disjoint contours");
+        }
+    }
+}
+
+#[test]
+fn repeat_makers_wrap_explicit_or_multiple_repeater_targets() {
+    for command in ["object.repeat.radial", "object.repeat.grid", "object.repeat.mirror"] {
+        let mut s = session();
+        shapes(&mut s);
+        let first = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        let before = s.doc().unwrap().doc.clone();
+        assert!(s.execute(command, &json!({})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+
+        let wrapped = id_of(&s.execute(command, &json!({"ids":[first.0]})).unwrap());
+        assert_eq!(s.doc().unwrap().doc.parent_of(first), Some(wrapped));
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        shapes(&mut s);
+        let second = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        select(&mut s, &[first, second]);
+        let wrapped = id_of(&s.execute(command, &json!({})).unwrap());
+        assert_eq!(s.doc().unwrap().doc.parent_of(first), Some(wrapped));
+        assert_eq!(s.doc().unwrap().doc.parent_of(second), Some(wrapped));
+    }
+}
+
+#[test]
+fn review_inline_bounds_follow_refreshed_backdrop() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::repeater::BackdropMode;
+    use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol};
+    let mut s = session();
+    s.edit("Inline symbol", |d, _| {
+        let square = |id, r| Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let mut r =
+            RepeatSpec::repeater(vec![square(d.alloc_id(), Rect::new(0.0, 0.0, 10.0, 10.0))], square(d.alloc_id(), Rect::new(0.0, 0.0, 100.0, 20.0)));
+        let RepeatKind::Repeater(g) = &mut r.kind else { panic!("grid") };
+        g.clipped = false;
+        g.extent_w = 30.0;
+        g.extent_h = 20.0;
+        g.fixed_tile_count = true;
+        g.backdrop.scaling = BackdropMode::BackdropContent;
+        let art = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(r)));
+        d.symbols.push(Symbol { name: "Inline".into(), dynamic: false, art });
+        Ok(())
+    })
+    .unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x":0,"y":30,"text":"one two three","size":12,"area":{"width":100,"height":60}})).unwrap());
+    s.execute("text.insertInline", &json!({"id":text.0,"at":0,"symbol":"Inline"})).unwrap();
+    let area = id_of(&s.execute("text.create", &json!({"x":0,"y":30,"text":"word ".repeat(12),"size":12,"area":{"width":100,"height":60}})).unwrap());
+    let source = id_of(&s.execute("text.create", &json!({"x":0,"y":38,"text":"X","size":12})).unwrap());
+    s.execute("text.insertInline", &json!({"id":source.0,"at":0,"symbol":"Inline"})).unwrap();
+    s.execute("object.textWrap.make", &json!({"ids":[source.0],"offset":0})).unwrap();
+    s.edit("Store the text wrap stack in a symbol", |d, _| {
+        let area = d.remove(area)?;
+        let source = d.remove(source)?;
+        let art = Arc::new(Node::group(d.alloc_id(), vec![area, source]));
+        d.symbols.push(Symbol { name: "Stored Wrap".into(), dynamic: false, art });
+        Ok(())
+    })
+    .unwrap();
+    let stored_wrap = |d: &vectorcraft_doc::Document| {
+        let stored = &d.symbols.iter().find(|symbol| symbol.name == "Stored Wrap").unwrap().art;
+        let NodeKind::Text(text) = &stored.children().unwrap()[0].kind else { panic!("stored area text") };
+        text.wrap.clone()
+    };
+    let before_wrap = stored_wrap(&s.doc().unwrap().doc);
+    assert!(!before_wrap.is_empty(), "the inline point text wraps the stored area text");
+    let measure = |d: &vectorcraft_doc::Document| {
+        let NodeKind::Text(t) = &d.node(text).unwrap().kind else { panic!("text") };
+        (t.runs.iter().find_map(|r| r.inline.as_ref()).unwrap().bounds, t.cached_bounds)
+    };
+    let before = measure(&s.doc().unwrap().doc);
+    s.edit("Boundary color", |d, _| {
+        let NodeKind::Repeat(r) = &mut Arc::make_mut(&mut d.symbols[0].art).kind else { panic!("repeat") };
+        Arc::make_mut(r.source.last_mut().unwrap()).appearance.set_fill(Paint::solid(Color::WHITE));
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    let after = measure(d);
+    let after_wrap = stored_wrap(d);
+    assert_eq!(after_wrap.len(), before_wrap.len());
+    assert_ne!(after_wrap, before_wrap, "the stored wrap follows the changed inline outline");
+    let mut resolved = (**d).clone();
+    resolved.resolve_inline_art();
+    assert_eq!(after.0, measure(&resolved).0);
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    let NodeKind::Text(t) = &d.node(text).unwrap().kind else { panic!("text") };
+    let (layout, _) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
+    assert_eq!(after.1, Some(layout.bounds));
+
+    let sample = |d: &vectorcraft_doc::Document| {
+        let NodeKind::Repeat(repeat) = &d.symbols[0].art.kind else { panic!("inline repeat") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("inline grid") };
+        grid.backdrop.sample.clone()
+    };
+    let before_scale = sample(d);
+    s.edit("Scale sampled copies without changing the boundary", |doc, _| {
+        let NodeKind::Repeat(repeat) = &mut Arc::make_mut(&mut doc.symbols[0].art).kind else { panic!("inline repeat") };
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("inline grid") };
+        grid.backdrop.scale_min = 200.0;
+        grid.backdrop.scale_max = 200.0;
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(sample(d), before_scale, "the background sample never changes during a scale-only edit");
+    assert_ne!(measure(d).0, after.0, "the inline asset follows the repeated art's new size");
+    assert_ne!(stored_wrap(d), after_wrap, "the same stored wrap follows the new inline size");
+}
+
+fn text_under_a_pattern_scaled_repeater() -> (Session, NodeId, NodeId) {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    let mut s = session();
+    let text = id_of(&s.execute("text.create", &json!({"x":0,"y":0,"text":"word ".repeat(40),"size":12,"area":{"width":100,"height":100}})).unwrap());
+    let art = rect(&mut s, 20.0, 20.0, 10.0, 10.0);
+    let boundary = rect(&mut s, 0.0, 0.0, 70.0, 60.0);
+    s.edit("Pattern boundary", |d, _| {
+        let tile = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+        );
+        d.patterns.push(PatternDef::new("Tone", vec![Arc::new(tile)]));
+        d.node_mut(boundary).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tone"));
+        Ok(())
+    })
+    .unwrap();
+    let repeater = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids":[art.0,boundary.0], "boundary":boundary.0, "scaling":"backdropContent", "clipped":false,
+                "extentW":70,"extentH":60,"spaceX":0,"spaceY":0,"fixedTileCount":true
+            }),
+        )
+        .unwrap(),
+    );
+    s.execute("object.textWrap.make", &json!({"ids":[repeater.0]})).unwrap();
+    (s, text, repeater)
+}
+
+fn wrap_of(text: &Node) -> Vec<vectorcraft_doc::text::WrapShape> {
+    let NodeKind::Text(t) = &text.kind else { panic!("area text") };
+    t.wrap.clone()
+}
+
+#[test]
+fn stored_symbols_and_masks_wrap_around_refreshed_repeaters() {
+    for mask in [false, true] {
+        let (mut s, text, repeat) = text_under_a_pattern_scaled_repeater();
+        let owner = rect(&mut s, 120.0, 20.0, 20.0, 20.0);
+        s.edit("Store artwork with Text Wrap", |d, _| {
+            let area = d.remove(text)?;
+            let wrap = d.remove(repeat)?;
+            let art = Node::group(d.alloc_id(), vec![area, wrap]);
+            if mask {
+                d.node_mut(owner).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            } else {
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Wrap".into(), dynamic: false, art: Arc::new(art) });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let shapes = |s: &Session| {
+            let d = &s.doc().unwrap().doc;
+            let art = if mask { &d.node(owner).unwrap().extras().mask.as_ref().unwrap().art } else { &d.symbols[0].art };
+            wrap_of(&art.children().unwrap()[0])
+        };
+        let before = shapes(&s);
+        assert!(!before.is_empty());
+        darken_backdrop_pattern(&mut s);
+        assert_ne!(shapes(&s), before, "stored wrap must follow the sampled bounds");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(shapes(&s), before);
+    }
+}
+
+#[test]
+fn stored_pattern_wrap_retains_shapes_from_other_tile_roots() {
+    use vectorcraft_doc::{PatternDef, TextWrap};
+
+    for grouped in [true, false] {
+        let (mut s, text, repeat) = text_under_a_pattern_scaled_repeater();
+        let upper = rect(&mut s, 10.0, 10.0, 15.0, 15.0);
+        s.edit("Wrap around a separate tile object", |d, _| {
+            d.node_mut(upper).unwrap().extras_mut().wrap = Some(TextWrap::default());
+            Ok(())
+        })
+        .unwrap();
+        let original = wrap_of(s.doc().unwrap().doc.node(text).unwrap());
+        assert_eq!(original.len(), 2, "the repeater and the upper object both contribute a wrap outline");
+        s.edit("Store the multi-object tile", |d, _| {
+            let mut roots = vec![d.remove(text)?, d.remove(repeat)?];
+            if grouped {
+                roots = vec![Arc::new(Node::group(d.alloc_id(), roots))];
+            }
+            roots.push(d.remove(upper)?);
+            d.patterns.push(PatternDef::new("Wrapped Tile", roots));
+            Ok(())
+        })
+        .unwrap();
+        darken_backdrop_pattern(&mut s);
+        let doc = &s.doc().unwrap().doc;
+        let roots = &doc.pattern("Wrapped Tile").unwrap().art;
+        let text = if grouped { &roots[0].children().unwrap()[0] } else { &roots[0] };
+        let after = wrap_of(text);
+        assert_eq!(after.len(), original.len(), "a changed repeater must keep wrap outlines from its tile siblings");
+        assert_ne!(after[0], original[0], "the repeater's outline follows its sampled bounds");
+        assert_eq!(after[1], original[1], "the top object's outline stays in the wrap stack");
+    }
+}
+
+#[test]
+fn backdrop_refresh_skips_layers_already_wrapped() {
+    use craft_geom::{PathData, Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, TextWrap};
+
+    let (mut s, text, _) = text_under_a_pattern_scaled_repeater();
+    let light_wrap = wrap_of(s.doc().unwrap().doc.node(text).unwrap());
+    // Install a separate wrap stack that fits once within the edit's budget.
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let source = d.node(text).unwrap().clone();
+    let mut area = d.reid(&source);
+    if let NodeKind::Text(t) = &mut area.kind {
+        t.runs.clear();
+        t.wrap.clear();
+    }
+    let frame = area.id;
+    let mut frames: Vec<_> = (0..210).map(|_| Arc::new(d.reid(&area))).collect();
+    frames.push(Arc::new(area));
+    let layer = d.add_layer(Some("Complex Wrap"));
+    let outline = shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0));
+    let mut obstacle = Node::path(d.alloc_id(), PathData::new(vec![outline.subpaths[0].clone(); 1000]), Appearance::default_art());
+    let obstacle_id = obstacle.id;
+    obstacle.extras_mut().wrap = Some(TextWrap::default());
+    frames.push(Arc::new(obstacle));
+    let group = Node::group(d.alloc_id(), frames);
+    d.insert(Some(layer), usize::MAX, group).unwrap();
+
+    let steps = undo_steps(&s);
+    s.edit("Change both wrap layers", |d, _| {
+        d.node_mut(obstacle_id).unwrap().extras_mut().wrap = Some(TextWrap { offset: 12.0, invert: false });
+        Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(Paint::solid(Color::BLACK));
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    let complex_wrap = wrap_of(d.node(frame).unwrap());
+    assert_eq!(complex_wrap.len(), 1);
+    assert_eq!(complex_wrap[0].wrap.offset, 12.0);
+    assert_ne!(wrap_of(d.node(text).unwrap()), light_wrap, "the sampled layer still reflows");
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
+#[test]
+fn backdrop_refresh_refuses_excessive_wrap_copying_atomically() {
+    use craft_geom::{PathData, Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, OpacityMask, PatternDef, Symbol, TextWrap};
+
+    for kind in ["symbol", "mask", "pattern", "layer", "edited layer"] {
+        let (mut s, text, repeat) = text_under_a_pattern_scaled_repeater();
+        let owner = rect(&mut s, 120.0, 20.0, 20.0, 20.0);
+        // Install a document fixture directly so setup does not reflow the expensive artwork.
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut area = d.remove(text).unwrap();
+        if let NodeKind::Text(t) = &mut Arc::make_mut(&mut area).kind {
+            t.runs.clear();
+            t.wrap.clear();
+        }
+        let mut frames: Vec<_> = (0..401).map(|_| Arc::new(d.reid(&area))).collect();
+        let mut outline = shapes::rectangle(Rect::new(300.0, 300.0, 310.0, 310.0));
+        let subpath = outline.subpaths.pop().unwrap();
+        let mut wrap = Node::path(d.alloc_id(), PathData::new(vec![subpath; 1000]), Appearance::default_art());
+        wrap.extras_mut().wrap = Some(TextWrap::default());
+        frames.push(Arc::new(wrap));
+        let repeater = d.remove(repeat).unwrap();
+        let NodeKind::Repeat(spec) = &repeater.kind else { panic!("expected a Repeater") };
+        let boundary = spec.boundary().unwrap().id;
+        frames.push(repeater);
+        let art = Node::group(d.alloc_id(), frames);
+        match kind {
+            "symbol" => d.symbols.push(Symbol { name: "Complex Wrap".into(), dynamic: false, art: Arc::new(art) }),
+            "mask" => d.node_mut(owner).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true))),
+            "pattern" => {
+                let NodeKind::Group { children, .. } = art.kind else { panic!("expected tile roots") };
+                d.patterns.push(PatternDef::new("Complex Wrap", children));
+            }
+            _ => {
+                d.insert(d.default_layer(), usize::MAX, art).unwrap();
+            }
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let steps = undo_steps(&s);
+        let result = s.edit("Change wrap layer or pattern", |d, sel| {
+            if kind == "edited layer" {
+                // This changes the layer but leaves the sampled pixels unchanged. Only
+                // the first wrap pass can object to the amount of work.
+                d.node_mut(boundary).unwrap().name = Some("Renamed boundary".into());
+            } else {
+                Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(Paint::solid(Color::BLACK));
+            }
+            sel.set([owner]);
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("exceeds the wrap work limit"), "{kind}");
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{kind}");
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+fn darken_backdrop_pattern(s: &mut Session) {
+    use vectorcraft_doc::color::{Color, Paint};
+    s.edit("Darken pattern", |d, _| {
+        Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(Paint::solid(Color::BLACK));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_connector_follows_a_symbols_resampled_repeater_in_the_same_edit() {
+    let (mut s, _, repeater) = text_under_a_pattern_scaled_repeater();
+    let instance = s
+        .edit("Place sampled symbol", |d, _| {
+            let art = d.remove(repeater)?;
+            let symbol = String::from("Sampled");
+            d.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), dynamic: false, art });
+            let node = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+            Ok(d.insert(d.default_layer(), usize::MAX, node)?)
+        })
+        .unwrap();
+    let connector = id_of(&s.execute("connector.create", &json!({"start":{"object":instance.0,"port":"right"},"end":[95.0,80.0]})).unwrap());
+    let point_at_port = |s: &mut Session| {
+        let bounds = s.doc().unwrap().doc.bounds_of(&[instance], false).unwrap();
+        let endpoint = s.execute("connector.get", &json!({"id":connector.0})).unwrap()["points"][0].clone();
+        assert_eq!(endpoint, json!([bounds.x1, bounds.center().y]));
+        bounds.x1
+    };
+    let original = point_at_port(&mut s);
+    let undo = undo_steps(&s);
+    darken_backdrop_pattern(&mut s);
+    assert!(point_at_port(&mut s) > original, "darker cells enlarged the symbol");
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(point_at_port(&mut s), original);
+}
+
+#[test]
+fn symbol_edit_writes_resampled_connector_route_in_definition_space() {
+    use vectorcraft_doc::Symbol;
+
+    let (mut s, _, repeater) = text_under_a_pattern_scaled_repeater();
+    let nested = s
+        .edit("Place nested symbol", |doc, _| {
+            let art = doc.remove(repeater)?;
+            doc.symbols.push(Symbol { name: "Nested Repeat".into(), dynamic: false, art });
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Nested Repeat".into(), xf: Affine::IDENTITY });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?)
+        })
+        .unwrap();
+    let wire = id_of(&s.execute("connector.create", &json!({"start":{"object":nested.0,"port":"right"},"end":[95.0,80.0]})).unwrap());
+    let xf = Affine::translate((18.0, 7.0)) * Affine::rotate(0.2);
+    let outer = s
+        .edit("Store the connector and its target together", |doc, _| {
+            let children = vec![doc.remove(nested)?, doc.remove(wire)?];
+            let art = Arc::new(Node::group(doc.alloc_id(), children));
+            doc.symbols.push(Symbol { name: "Wired Repeat".into(), dynamic: false, art });
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wired Repeat".into(), xf });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?)
+        })
+        .unwrap();
+    s.execute("symbol.edit", &json!({"id":outer.0})).unwrap();
+
+    let start = |node: &Node| node.path_data().unwrap().subpaths[0].anchors[0].p;
+    let endpoints = |session: &Session| {
+        let doc = &session.doc().unwrap().doc;
+        let stored = doc.symbols.iter().find(|sym| sym.name == "Wired Repeat").unwrap();
+        let layer = doc.node(doc.symbol_edit.as_ref().unwrap().layer).unwrap();
+        (start(&stored.art.children().unwrap()[1]), start(&layer.children().unwrap()[1]))
+    };
+    let (old, _) = endpoints(&s);
+    darken_backdrop_pattern(&mut s);
+    let (stored, edited) = endpoints(&s);
+    assert_ne!(old, stored, "the stored connector must follow the larger symbol");
+    assert!((xf * stored).distance(edited) < 1e-8, "the stored route uses definition coordinates");
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let placed = doc.place_symbol_art("Wired Repeat", &doc.symbols[1].art, xf).unwrap();
+    let children = placed.children().unwrap();
+    assert!(start(&children[1]).distance(edited) < 1e-8);
+    assert_eq!(children[1].extras().connector.unwrap().start.unwrap().object, children[0].id);
+}
+
+#[test]
+fn opening_rotated_symbol_edit_keeps_the_definition_and_history() {
+    use vectorcraft_doc::repeater::BackdropSample;
+    use vectorcraft_doc::{RepeatKind, Symbol};
+
+    let (mut s, _, repeater) = text_under_a_pattern_scaled_repeater();
+    darken_backdrop_pattern(&mut s);
+    let xf = Affine::translate((40.0, 10.0)) * Affine::rotate(0.35);
+    let instance = s
+        .edit("Place rotated symbol", |d, _| {
+            let art = d.remove(repeater)?;
+            d.symbols.push(Symbol { name: "Rotated".into(), dynamic: false, art });
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Rotated".into(), xf });
+            Ok(d.insert(d.default_layer(), usize::MAX, instance)?)
+        })
+        .unwrap();
+    fn sample(art: &Node) -> &BackdropSample {
+        let NodeKind::Repeat(spec) = &art.kind else { panic!("Repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("Repeater grid") };
+        grid.backdrop.sample.as_deref().unwrap()
+    }
+    let definition = s.doc().unwrap().doc.symbols[0].art.clone();
+    let mut transformed = (*definition).clone();
+    transformed.transform(xf, false);
+    let undo = undo_steps(&s);
+    s.execute("symbol.edit", &json!({"id":instance.0})).unwrap();
+    {
+        let doc = &s.doc().unwrap().doc;
+        let edit = doc.symbol_edit.as_ref().unwrap();
+        let layer = doc.node(edit.layer).unwrap();
+        assert_ne!(sample(&layer.children().unwrap()[0]), sample(&transformed), "the transformed editing copy is resampled");
+        assert!(Arc::ptr_eq(&doc.symbols[0].art, &definition), "opening the editor preserves the shared definition");
+        assert!(!edit.changed);
+    }
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc.symbols[0].art, &definition));
+    assert_eq!(undo_steps(&s), undo, "exiting an untouched editor removes the entry step");
+}
+
+#[test]
+fn editing_a_rotated_symbol_keeps_its_definition_space_backdrop() {
+    use vectorcraft_doc::{RepeatKind, Symbol};
+
+    let (mut s, _, repeater) = text_under_a_pattern_scaled_repeater();
+    let instance = s
+        .edit("Place rotated symbol", |d, _| {
+            let art = d.remove(repeater)?;
+            d.symbols.push(Symbol { name: "Rotated".into(), dynamic: false, art });
+            let xf = Affine::translate((43.0, 11.0)) * Affine::rotate(0.35);
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Rotated".into(), xf });
+            Ok(d.insert(d.default_layer(), usize::MAX, instance)?)
+        })
+        .unwrap();
+    let mut reference = session();
+    reference.doc_mut().unwrap().doc = s.doc().unwrap().doc.clone();
+    s.execute("symbol.edit", &json!({"id":instance.0})).unwrap();
+    darken_backdrop_pattern(&mut s);
+    darken_backdrop_pattern(&mut reference);
+    let sample = |art: &Node| {
+        let NodeKind::Repeat(spec) = &art.kind else { panic!("Repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("Repeater grid") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    let expected = sample(&reference.doc().unwrap().doc.symbols[0].art);
+    assert!(sample(&s.doc().unwrap().doc.symbols[0].art) == expected, "the shared sample matches a refresh outside the editor");
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert!(sample(&s.doc().unwrap().doc.symbols[0].art) == expected);
+}
+
+#[test]
+fn symbol_editing_keeps_wrap_from_a_refreshed_repeater() {
+    let (mut s, text, repeater) = text_under_a_pattern_scaled_repeater();
+    s.edit("Store wrapped text as a symbol", |d, _| {
+        let id = d.alloc_id();
+        let text = d.remove(text)?;
+        let repeat = d.remove(repeater)?;
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Wrap".into(), dynamic: false, art: Arc::new(Node::group(id, vec![text, repeat])) });
+        Ok(())
+    })
+    .unwrap();
+
+    let edited_wrap = |d: &vectorcraft_doc::Document| wrap_of(&d.node(d.symbol_edit.as_ref().unwrap().layer).unwrap().children().unwrap()[0]);
+    let stored_wrap = |d: &vectorcraft_doc::Document| wrap_of(&d.symbols[0].art.children().unwrap()[0]);
+    s.execute("symbol.edit", &json!({"name":"Wrap"})).unwrap();
+    let small = edited_wrap(&s.doc().unwrap().doc);
+    assert!(!small.is_empty());
+    darken_backdrop_pattern(&mut s);
+    let large = edited_wrap(&s.doc().unwrap().doc);
+    assert_ne!(small, large, "the pattern changes how much space the Repeater occupies");
+    assert_eq!(stored_wrap(&s.doc().unwrap().doc), large);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(stored_wrap(&s.doc().unwrap().doc), large);
+}
+
+#[test]
+fn rotated_symbol_keeps_wrap_in_definition_space() {
+    use vectorcraft_doc::text::{WrapShape, wrap_outline};
+
+    let (mut s, text, repeater) = text_under_a_pattern_scaled_repeater();
+    let instance = s
+        .edit("Place rotated wrap symbol", |d, _| {
+            let text = d.remove(text)?;
+            let repeat = d.remove(repeater)?;
+            let art = Arc::new(Node::group(d.alloc_id(), vec![text, repeat]));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Wrap".into(), dynamic: false, art });
+            let xf = Affine::translate((40.0, 10.0)) * Affine::rotate(0.35);
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wrap".into(), xf });
+            Ok(d.insert(d.default_layer(), usize::MAX, instance)?)
+        })
+        .unwrap();
+    s.execute("symbol.edit", &json!({"id":instance.0})).unwrap();
+    let before = wrap_of(&s.doc().unwrap().doc.symbols[0].art.children().unwrap()[0]);
+    darken_backdrop_pattern(&mut s);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+
+    let children = s.doc().unwrap().doc.symbols[0].art.children().unwrap();
+    let NodeKind::Text(text) = &children[0].kind else { panic!("area text") };
+    let mut path = wrap_outline(&children[1]);
+    path.transform(text.xf.inverse());
+    let expected = vec![WrapShape { path, wrap: children[1].extras().wrap.unwrap() }];
+    assert_ne!(expected, before, "the definition-space outline changes");
+    assert!(text.wrap == expected, "the shared text wraps around the definition-space outline");
+}
+
+#[test]
+fn symbol_wrap_writeback_resamples_pattern_boundaries() {
+    use craft_geom::Rect;
+    use vectorcraft_doc::{PatternDef, RepeatKind, Symbol};
+
+    let (mut s, text, repeater) = text_under_a_pattern_scaled_repeater();
+    s.edit("Store wrapped text in a pattern's symbol", |d, _| {
+        let text = d.remove(text)?;
+        let repeat = d.remove(repeater)?;
+        let group = Node::group(d.alloc_id(), vec![text, repeat]);
+        d.symbols.push(Symbol { name: "Wrap".into(), dynamic: false, art: Arc::new(group) });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wrap".into(), xf: Affine::IDENTITY });
+        let mut pattern = PatternDef::new("Wrapped text", vec![Arc::new(instance)]);
+        pattern.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        d.patterns.push(pattern);
+        Ok(())
+    })
+    .unwrap();
+    let art = rect(&mut s, 0.0, 0.0, 8.0, 8.0);
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.edit("Use the wrapped text as a boundary paint", |d, _| {
+        d.node_mut(boundary).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Wrapped text"));
+        Ok(())
+    })
+    .unwrap();
+    let dependent = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids":[art.0,boundary.0], "boundary":boundary.0, "colorizer":"backdropContent"
+            }),
+        )
+        .unwrap(),
+    );
+    let sample = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(dependent).unwrap().kind else { panic!("Repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("Repeater grid") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    s.execute("symbol.edit", &json!({"name":"Wrap"})).unwrap();
+    let before = sample(&s);
+    darken_backdrop_pattern(&mut s);
+    let committed = sample(&s);
+    let mut reference = session();
+    reference.doc_mut().unwrap().doc = s.doc().unwrap().doc.clone();
+    // Repaint the boundary against the committed symbol layout with no further layout edit.
+    reference
+        .edit("Resample boundary", |d, _| {
+            let NodeKind::Repeat(spec) = &mut d.node_mut(dependent).unwrap().kind else { panic!("Repeater") };
+            let boundary = spec.source.last_mut().unwrap();
+            *boundary = Arc::new((**boundary).clone());
+            Ok(())
+        })
+        .unwrap();
+    let expected = sample(&reference);
+    assert!(expected != before, "the text layout changes what the pattern paints");
+    assert!(committed == expected, "the same edit must sample the final symbol text");
+}
+
+#[test]
+fn mask_editing_keeps_wrap_from_a_refreshed_repeater() {
+    let (mut s, text, repeater) = text_under_a_pattern_scaled_repeater();
+    let object = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.edit("Store wrapped text in an opacity mask", |d, _| {
+        let id = d.alloc_id();
+        let text = d.remove(text)?;
+        let repeat = d.remove(repeater)?;
+        let mask = vectorcraft_doc::node::OpacityMask::new(Node::group(id, vec![text, repeat]), true);
+        d.node_mut(object).unwrap().extras_mut().mask = Some(Box::new(mask));
+        Ok(())
+    })
+    .unwrap();
+    let stored_wrap = |d: &vectorcraft_doc::Document| wrap_of(&d.node(object).unwrap().extras().mask.as_ref().unwrap().art.children().unwrap()[0]);
+    s.execute("transparency.editOpacityMask", &json!({"id":object.0})).unwrap();
+    let edited_wrap = |d: &vectorcraft_doc::Document| {
+        let layer = d.node(d.mask_edit.unwrap().layer).unwrap();
+        wrap_of(&layer.children().unwrap()[0].children().unwrap()[0])
+    };
+    let small = edited_wrap(&s.doc().unwrap().doc);
+    assert!(!small.is_empty());
+    darken_backdrop_pattern(&mut s);
+    let large = edited_wrap(&s.doc().unwrap().doc);
+    assert_ne!(small, large, "the pattern changes how much space the Repeater occupies");
+    assert_eq!(stored_wrap(&s.doc().unwrap().doc), large);
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    assert_eq!(stored_wrap(&s.doc().unwrap().doc), large);
+}
+
+#[test]
+fn mask_wrap_writeback_resamples_its_repeater_boundary() {
+    use vectorcraft_doc::RepeatKind;
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::node::OpacityMask;
+
+    let (mut s, text, inner) = text_under_a_pattern_scaled_repeater();
+    let art = rect(&mut s, 0.0, 0.0, 8.0, 8.0);
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let outer = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids":[art.0,boundary.0], "boundary":boundary.0, "colorizer":"backdropContent"
+            }),
+        )
+        .unwrap(),
+    );
+    s.edit("Use wrapped text in the boundary mask", |d, _| {
+        let mut text = d.remove(text)?;
+        vectorcraft_doc::node::whiten(Arc::make_mut(&mut text));
+        let inner = d.remove(inner)?;
+        let mask = OpacityMask::new(Node::group(d.alloc_id(), vec![text, inner]), true);
+        let boundary = d.node_mut(boundary).unwrap();
+        boundary.appearance.set_fill(Paint::solid(Color::BLACK));
+        boundary.extras_mut().mask = Some(Box::new(mask));
+        Ok(())
+    })
+    .unwrap();
+    let sample = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(outer).unwrap().kind else { panic!("outer Repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("Repeater grid") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    s.execute("transparency.editOpacityMask", &json!({"id":boundary.0})).unwrap();
+    let before = sample(&s);
+    darken_backdrop_pattern(&mut s);
+    let committed = sample(&s);
+
+    let mut reference = session();
+    reference.doc_mut().unwrap().doc = s.doc().unwrap().doc.clone();
+    reference
+        .edit("Resample the final mask", |d, _| {
+            let boundary = d.node_mut(boundary).unwrap();
+            boundary.appearance.set_fill(Paint::solid(Color::BLACK));
+            Ok(())
+        })
+        .unwrap();
+    let expected = sample(&reference);
+    assert!(expected != before, "the wrapped mask changes the boundary paint");
+    assert!(committed == expected, "the same edit must sample the final mask text");
+}
+
+#[test]
+fn assigning_a_profile_resamples_cmyk_backdrop_under_the_new_profile() {
+    use vectorcraft_doc::Appearance;
+    use vectorcraft_doc::color::{Color, Paint, cms};
+
+    let mut s = session();
+    let (boundary, _) = shapes(&mut s);
+    let ink = Color::cmyk(0.8, 0.15, 0.4, 0.1);
+    let initial = cms::for_document(None, Some(cms::FOGRA51_CMYK));
+    let assigned = cms::for_document(None, Some(cms::FOGRA52_CMYK));
+    let rgb = |profile| {
+        cms::with_active(profile, || {
+            let [r, g, b, _] = ink.to_rgba8(1.0);
+            [r, g, b]
+        })
+    };
+    let previous = rgb(initial.clone());
+    let expected = rgb(assigned);
+    assert_ne!(previous, expected, "the profile assignment must change the boundary's display RGB");
+
+    s.execute("edit.assignProfile", &json!({"cmyk":cms::FOGRA51_CMYK})).unwrap();
+    s.edit("CMYK boundary", |d, _| {
+        d.node_mut(boundary).unwrap().appearance = Appearance::basic(Paint::solid(ink), Paint::None, 0.0).into();
+        Ok(())
+    })
+    .unwrap();
+    let repeat = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({"colorizer":"backdropContent","clipped":false,"extentW":100,"extentH":100,"spaceX":0,"spaceY":0,"fixedTileCount":true}),
+        )
+        .unwrap(),
+    );
+    let sampled = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(repeat).unwrap().kind else { panic!("repeat") };
+        let copies = spec.expand(None);
+        let [copy] = copies.as_slice() else { panic!("one copy samples the boundary's center") };
+        copy.children().unwrap()[0].appearance.fill_paint().color().unwrap()
+    };
+    let lab = |rgb: [u8; 3]| {
+        let lab = cms::lab::srgb_to_lab(rgb.map(|v| f32::from(v) / 255.0));
+        Color::lab(lab.l, lab.a, lab.b)
+    };
+    assert_eq!(sampled(&s), lab(previous));
+    cms::with_active(initial, || {
+        assert!(s.execute("edit.assignProfile", &json!({"cmyk":"missing"})).is_err());
+        assert_eq!(sampled(&s), lab(previous));
+        s.execute("edit.assignProfile", &json!({"cmyk":cms::FOGRA52_CMYK})).unwrap();
+        assert_eq!(sampled(&s), lab(expected));
+        assert_eq!(ink.to_rgba8(1.0)[..3], previous, "sampling must restore the caller's color context");
+    });
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(sampled(&s), lab(previous));
 }

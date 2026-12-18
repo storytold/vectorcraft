@@ -152,8 +152,9 @@ impl LivePreview {
                 return Err(error.to_string());
             }
         };
-        if let Some(warning) = answer.get("warning").and_then(Value::as_str) {
-            app.status(warning.to_string());
+        let warnings = crate::panels::primary_warnings(&answer);
+        if !warnings.is_empty() {
+            app.status_with_command_warnings(&warnings);
         }
         crate::plugin_runs::show_notice(app, cmd, &answer);
         Ok(Value::Null)

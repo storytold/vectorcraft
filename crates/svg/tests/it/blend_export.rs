@@ -248,6 +248,50 @@ fn imported_paths(svg: &str) -> usize {
     paths
 }
 
+#[test]
+fn a_masked_symbol_spans_the_output_of_its_deepest_written_child() {
+    let mut d = Document::new(100.0, 60.0);
+    let mut art = rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), [255, 0, 0]);
+    art.appearance.effects.push(drop_shadow());
+    // The top instance plus eight nested ones reaches the SVG writer's depth limit.
+    for depth in 0..9 {
+        let symbol = format!("Nested {depth}");
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: symbol.clone(), art: art.into() });
+        art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+    }
+    let mut group = Node::group(d.alloc_id(), vec![art.into()]);
+    let mask = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 50.0), [255; 3]);
+    group.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    add(&mut d, group);
+
+    let svg = export(&d, &ExportOptions::default());
+    assert!(svg.contains("<feGaussianBlur "), "the deepest effect is written");
+    assert!(spanning_rects(&svg).0, "the mask spans that effect's bounds");
+}
+
+#[test]
+fn a_masked_group_spans_effects_of_differently_painted_nested_symbols() {
+    let mut d = Document::new(100.0, 60.0);
+    let mut square = rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), [255, 0, 0]);
+    square.appearance.items[0].effects_mut().push(drop_shadow());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: square.into() });
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Holder".into(), art: nested.into() });
+    let copies = [Paint::solid(Color::lab(40.0, 20.0, 0.0)), Paint::None].map(|paint| {
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: craft_geom::Affine::IDENTITY });
+        n.extras_mut().repeater_color = Some(Box::new(paint));
+        std::sync::Arc::new(n)
+    });
+    let mut group = Node::group(d.alloc_id(), copies.into());
+    let mask = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 50.0), [255; 3]);
+    group.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    add(&mut d, group);
+
+    let svg = export(&d, &ExportOptions::default());
+    assert!(svg.contains("<feGaussianBlur "), "the Lab-painted copy draws its effect");
+    assert!(spanning_rects(&svg).0, "the mask spans that effect's bounds: {svg}");
+}
+
 /// A masked group whose content holds a raster effect (a drop shadow, blur, glow or feather, which
 /// paint past the shapes) starts with a hidden, unpainted rectangle over the mask's region, so that
 /// a reader that draws a masked group only inside the box of its shapes still draws it. Art without
@@ -380,6 +424,38 @@ fn a_masked_group_spans_its_region_when_its_art_paints_past_its_shapes() {
         let svg = export(&d, &ExportOptions::default());
         let want = shadowed || path_shadowed;
         assert_eq!(svg.contains("visibility=\"hidden\""), want, "type {shadowed}, path {path_shadowed}:\n{svg}");
+    }
+}
+
+/// A masked group holding area type spans its mask's region when the filled type path has a
+/// visible stack or fill-row raster effect. Hidden effects do not add a spanning rectangle.
+#[test]
+fn a_masked_group_spans_its_region_for_type_path_raster_effects() {
+    for id in ["stylize.dropShadow", "blur.gaussian"] {
+        for row in [false, true] {
+            for visible in [false, true] {
+                let mut d = Document::new(100.0, 60.0);
+                let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+                t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)) };
+                let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+                let fx = vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({"x": 5, "y": 10, "blur": 3, "radius": 3}), visible };
+                if row {
+                    ap.items[0].effects_mut().push(fx);
+                } else {
+                    ap.effects.push(fx);
+                }
+                t.type_path_paint = Some(Box::new(ap));
+                let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                assert!(text.appearance.items.is_empty() && text.appearance.effects.is_empty());
+                let mut group = Node::group(d.alloc_id(), vec![text.into()]);
+                let art = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 60.0), [255, 255, 255]);
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+                add(&mut d, group);
+                let svg = export(&d, &ExportOptions::default());
+                assert_eq!(spanning_rects(&svg), (visible, visible), "{id}, row {row}, visible {visible}:\n{svg}");
+                assert_eq!(svg.contains("<filter "), visible, "{id}, row {row}, visible {visible}:\n{svg}");
+            }
+        }
     }
 }
 

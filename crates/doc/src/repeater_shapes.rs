@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
 use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_guide};
+use crate::repeater_radial::GuideWork;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,14 +49,14 @@ impl RepeaterShapes {
         self.ring_spacing = self.ring_spacing.signum() * (self.ring_spacing.abs() * amount).clamp(0.001, 1e6);
     }
 
-    pub(crate) fn visit(
+    pub(crate) fn visit<W: GuideWork>(
         &self,
         boundary: &BezPath,
         bounds: Rect,
         spacing: PathSpacing,
         shift: f64,
-        work: &mut usize,
-        mut place: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
+        work: &mut W,
+        mut place: impl FnMut(PathPlacement, &mut W) -> Option<bool>,
     ) -> Option<()> {
         let limit = bounds.width().min(bounds.height()) / 2.0;
         let extent = if self.radius > 0.0 {
@@ -87,9 +88,15 @@ impl RepeaterShapes {
 /// A single original ring does not require a winding sign; offsets do.
 /// An invalid guide or excessive work returns `None`.
 pub fn shape_guides(guide: &BezPath, spacing: f64, count: usize) -> Option<Vec<BezPath>> {
+    let elements = guide.elements();
+    // The original ring keeps every closed contour; offsets need a single one.
+    let contours = elements.iter().filter(|element| matches!(element, PathEl::MoveTo(_))).count();
+    let all_closed = elements.windows(2).all(|pair| !matches!(pair[1], PathEl::MoveTo(_)) || matches!(pair[0], PathEl::ClosePath));
     if !(spacing.is_finite() && spacing != 0.0 && guide.is_finite())
-        || !matches!(guide.elements().last(), Some(PathEl::ClosePath))
-        || guide.elements().iter().filter(|element| matches!(element, PathEl::MoveTo(_))).count() != 1
+        || !matches!(elements.last(), Some(PathEl::ClosePath))
+        || contours == 0
+        || !all_closed
+        || (contours > 1 && count > 1)
     {
         return None;
     }
@@ -157,6 +164,19 @@ mod tests {
         open.move_to((0.0, 0.0));
         open.line_to((20.0, 20.0));
         assert!(shape_guides(&open, 3.0, 1).is_none());
+    }
+
+    #[test]
+    fn a_single_ring_keeps_every_closed_contour_of_a_compound_guide() {
+        let mut donut = Rect::new(0.0, 0.0, 40.0, 40.0).to_path(0.1);
+        donut.extend(Rect::new(10.0, 10.0, 30.0, 30.0).to_path(0.1));
+        assert_eq!(shape_guides(&donut, 3.0, 1).unwrap(), vec![donut.clone()]);
+        assert!(shape_guides(&donut, 3.0, 2).is_none(), "offsets still need a single contour");
+        let mut unclosed = Rect::new(0.0, 0.0, 40.0, 40.0).to_path(0.1);
+        unclosed.move_to((50.0, 50.0));
+        unclosed.line_to((60.0, 50.0));
+        unclosed.extend(Rect::new(10.0, 10.0, 30.0, 30.0).to_path(0.1));
+        assert!(shape_guides(&unclosed, 3.0, 1).is_none(), "every contour must be closed");
     }
 
     #[test]

@@ -121,6 +121,34 @@ fn template_repeater_uses_one_matching_source_per_area_and_survives_reopen() {
 }
 
 #[test]
+fn template_areas_leave_out_compound_clipping_paths() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let source = rect(&mut s, 105.0, 0.0, 10.0, 10.0);
+    name(&mut s, source, "Tile");
+    let area = rect(&mut s, 150.0, 0.0, 10.0, 10.0);
+    name(&mut s, area, "Tile");
+    let outer = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let inner = rect(&mut s, 220.0, 20.0, 20.0, 20.0);
+    let clip = id_of(&s.execute("object.compoundPath.make", &json!({"ids": [outer.0, inner.0]})).unwrap());
+    name(&mut s, clip, "Clip");
+    // The compound, on top, becomes the group's clipping path.
+    let template = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [area.0, clip.0]})).unwrap());
+    let document = &s.doc().unwrap().doc;
+    let Some(NodeKind::Group { children, clip: true }) = document.node(template).map(|n| &n.kind) else { panic!("a clip group") };
+    assert!(children.iter().any(|child| matches!(child.kind, NodeKind::Compound { .. }) && child.is_clipping_path()));
+    s.execute(
+        "object.repeater.make",
+        &json!({
+            "ids": [boundary.0, source.0, template.0],
+            "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(info(&mut s)["templateAreas"], 1, "a compound clipping path is not an area, as a plain one is not");
+}
+
+#[test]
 fn template_uses_actual_symbol_area_dimensions_and_rejects_unplaceable_sources() {
     let mut s = session();
     let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);

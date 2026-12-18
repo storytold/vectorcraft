@@ -51,28 +51,73 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
 /// Text the face cannot draw is shown as the generic sample, not as glyphs from another font.
 #[test]
 fn samples_show_the_text_in_the_family_or_a_generic_sample() {
-    // PLAN: assumed `craft::ui::testing::Fixture` (`new(|ui| ..)`, `settle()`, `texts() -> Vec<String>`) and
-    // `craft::ui::runtime::Env::of(ui)`; `ContentPainterCx::new(painter, env, ink)` is public (content.rs:43).
-    use craft::ui::primitives::ContentPainterCx;
-    use craft::ui::runtime::env::Env;
-    use craft::ui::style::SurfaceKind;
+    use craft::behavior::keyed;
+    use craft::ui::contract::ShowCollection as _;
+    use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
     use craft::ui::testing::Fixture;
+
     let mut fixture = Fixture::new(|ui| {
-        let env = Env::of(ui);
-        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
-        let at = ui.max_rect();
-        let (top, bottom) = (
-            egui::Rect::from_min_size(at.min, egui::vec2(160.0, 24.0)),
-            egui::Rect::from_min_size(at.min + egui::vec2(0.0, 40.0), egui::vec2(160.0, 24.0)),
-        );
-        // Japanese text in a Latin font, and the generic sample itself.
-        crate::font_menu::paint_family_sample(&cx, top, "Source Serif 4", "Regular", Some("雅楽"), false);
-        crate::font_menu::paint_family_sample(&cx, bottom, "Source Serif 4", "Regular", None, false);
+        let requests = [(0, Some("雅楽")), (1, None)];
+        let source = keyed(&requests, |(index, _)| *index);
+        List::<usize>::new("Example Font List").show_items(ui, &source, &mut |index, row| {
+            let text = requests.get(*index).and_then(|(_, text)| *text);
+            let text = crate::font_menu::covered_sample(row, "Source Serif 4", "Regular", text);
+            ListRow::new(format!("Row {index}")).thumb_aspect(ThumbSize::Medium, ThumbAspect::new(8, 1), move |cx, rect| {
+                crate::font_menu::paint_family_sample(cx, rect, "Source Serif 4", "Regular", text, false);
+            })
+        });
     });
+    let info = craft::host::AppInfo { id: "font-sample-test", name: "Font Sample Test", version: "1" };
+    fixture.host(std::sync::Arc::new(craft::host::Host::builder(info).jobs(std::sync::Arc::new(craft::host::InlineJobs)).build()));
     fixture.settle();
     let texts = fixture.texts();
     assert!(!texts.iter().any(|t| t.text == "雅楽"), "no glyphs from another font: {texts:?}");
     assert_eq!(texts.iter().filter(|t| t.text == "Sample").count(), 2, "both runs are the generic sample: {texts:?}");
+}
+
+/// A variable face whose axis tag starts with a space (` wgh`, against the OpenType tag rules) draws its sample at its
+/// own coordinates on that axis: the font lists draw each family's sample as they open, and such a tag closed the app
+/// (#12440). The Bold instance's sample is wider than the Regular one's, since the face widens `l` towards its heaviest
+/// weight.
+#[test]
+fn a_sample_draws_in_a_face_whose_axis_tag_starts_with_a_space() {
+    use craft::ui::primitives::ContentPainterCx;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::SurfaceKind;
+    use craft::ui::testing::Fixture;
+    use vectorcraft_text::test_fonts::{SPACE_AXIS_TAG_FAMILY, space_axis_tag_font};
+
+    if !crate::testing::in_own_process("tests::font_menu::a_sample_draws_in_a_face_whose_axis_tag_starts_with_a_space") {
+        return;
+    }
+    let db = FontDb::global();
+    db.add_font(space_axis_tag_font().expect("the test font builds"));
+    let bold = db.face(SPACE_AXIS_TAG_FAMILY, "Bold").expect("the Bold instance is listed");
+    assert_eq!(bold.variations(), [(*b" wgh", 700.0)], "the sample's face is set on the axis with the odd tag");
+    assert!(db.face(SPACE_AXIS_TAG_FAMILY, "Regular").expect("the Regular face").variations().is_empty(), "Regular is the default");
+    let rows = [
+        egui::Rect::from_min_size(egui::pos2(10.0, 60.0), egui::vec2(300.0, 24.0)),
+        egui::Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(300.0, 24.0)),
+    ];
+    let mut fixture = Fixture::new(move |ui| {
+        let env = Env::of(ui);
+        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
+        crate::font_menu::paint_family_sample(&cx, rows[0], SPACE_AXIS_TAG_FAMILY, "Regular", None, false);
+        crate::font_menu::paint_family_sample(&cx, rows[1], SPACE_AXIS_TAG_FAMILY, "Bold", None, false);
+    });
+    fixture.settle();
+    let samples: Vec<(f32, egui::Rect)> = fixture
+        .frame_clipped_shapes()
+        .into_iter()
+        .filter_map(|(_, shape)| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "Sample" => Some((text.pos.y, text.galley.mesh_bounds)),
+            _ => None,
+        })
+        .collect();
+    let [(regular_y, regular), (bold_y, bold)] = samples[..] else { panic!("both rows draw the sample: {samples:?}") };
+    assert!(regular_y < bold_y, "the Regular sample is in the first row: {samples:?}");
+    assert!(regular.is_positive() && bold.is_positive(), "the samples are drawn with glyphs: {samples:?}");
+    assert!(bold.width() > regular.width(), "the Bold sample is drawn at 700 on ` wgh`: {samples:?}");
 }
 
 /// A face whose line box sits far from its glyphs (an ascent of 0.8 em over a descent of 3.2 em, so the baseline is near
@@ -266,12 +311,53 @@ fn a_preview_left_open_by_a_menu_that_is_gone_is_undone() {
     let steps = app.session.active().unwrap().history.undo.len();
     apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert!(app.session.in_interaction());
-    let previewer = app.font_preview_owner.expect("the app records who previews");
+    let previewer = app.font_preview_owner.expect("the app records who previews").widget;
     end_previews(&mut app, &[previewer]);
     assert!(!app.session.in_interaction(), "the picker is gone: the preview is undone");
     assert_eq!((font_of(&app, id).as_str(), app.session.active().unwrap().history.undo.len()), ("Inter", steps));
     // With nothing previewed it does nothing.
     end_previews(&mut app, &[previewer]);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+}
+
+#[test]
+fn picker_events_leave_a_preview_that_replaced_a_font_hover_open() {
+    for event in ["leave row", "remove picker", "hover another row"] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let id = selected_inter(&mut app);
+        let picker = owner();
+        apply_preview(&mut app, picker, Preview::Shows("Source Serif 4".into()), None);
+        assert_eq!(font_of(&app, id), "Source Serif 4");
+        app.session.preview("text.setRangeStyle", &json!({"id": id, "font": "Source Sans 3"})).unwrap();
+        assert_eq!(font_of(&app, id), "Source Sans 3");
+
+        match event {
+            "leave row" => apply_preview(&mut app, picker, Preview::Ended, None),
+            "remove picker" => end_previews(&mut app, &[picker]),
+            _ => apply_preview(&mut app, picker, Preview::Shows("Source Serif 4".into()), None),
+        }
+        assert!(app.session.in_interaction(), "{event}: the replacement interaction is still open");
+        assert_eq!(font_of(&app, id), "Source Sans 3", "{event}: the replacement is still visible");
+        assert!(app.font_preview_owner.is_none(), "{event}: the stale picker is released");
+        app.session.cancel_interaction().unwrap();
+        assert_eq!(font_of(&app, id), "Inter");
+    }
+}
+
+#[test]
+fn leaving_a_row_closes_the_interaction_after_a_failed_font_hover() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let picker = owner();
+    let steps = app.session.active().unwrap().history.undo.len();
+    apply_preview(&mut app, picker, Preview::Shows("Source Serif 4".into()), None);
+    assert_eq!(font_of(&app, id), "Source Serif 4");
+
+    crate::font_menu::apply_style_preview(&mut app, picker, Preview::Shows(json!({})));
+    assert!(app.ui.status.contains("nothing to change"));
+    assert_eq!(font_of(&app, id), "Inter", "the failed row restores the starting font");
+    apply_preview(&mut app, picker, Preview::Ended, None);
+    assert!(!app.session.in_interaction(), "the picker still owns the empty interaction");
     assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
 }
 

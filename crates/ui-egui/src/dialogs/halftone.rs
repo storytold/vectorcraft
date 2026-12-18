@@ -4,9 +4,10 @@
 //! last OK that applied, Keep Original and the values of hidden rows included, until the app
 //! quits; Cancel keeps nothing.
 //!
-//! Fields: `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`, `screening`, `minDot`, `keepOriginal` (the
-//! command's parameters). The live effect's dialog shows the same rows but Keep Original, and adds
-//! Dot Color from Art ([`screen_params`]).
+//! Fields: `style`, `shape`, `frequency`, `angle`, `mode`, the CMYK inks' `<ink>Visible` and
+//! `<ink>Angle`, `color`, `invert`, `clip`, `screening`, `minDot`, `spread`, `seed`, `keepOriginal`
+//! (the command's parameters). The live effect's dialog shows the same rows but Keep Original,
+//! and adds Dot Color from Art ([`screen_params`]).
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
@@ -15,9 +16,10 @@ use craft::ui::runtime::env::{Label, UnitKind};
 use craft::ui::runtime::memory::{Lifetime, SaveKey};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
-use vectorcraft_effects::addons::halftone::{MIN_DOT_DEFAULT, MIN_DOT_RANGE};
+use vectorcraft_effects::addons::halftone::{INKS, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, ink_keys};
 
 use super::form::{fields_of, json_of};
+use super::halftone_pictures;
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
@@ -52,7 +54,13 @@ pub(crate) fn remember(ctx: &egui::Context, key: &SaveKey, live: bool, fields: &
 /// The command's defaults: the dialog's fields the first time it opens. After an OK that applied,
 /// it opens with that OK's values until the app quits.
 pub fn fields() -> Value {
-    json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT, "keepOriginal": false})
+    let mut fields = json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT, "spread": SPREAD_DEFAULT, "seed": 0, "keepOriginal": false});
+    for &(id, _, angle) in &INKS {
+        let (angle_key, visible_key) = ink_keys(id);
+        fields[angle_key] = json!(angle);
+        fields[visible_key] = json!(true);
+    }
+    fields
 }
 
 /// The Style picker's choices, their ids and labels: Custom, then the effect's named styles
@@ -62,16 +70,29 @@ fn styles() -> Vec<(&'static str, &'static str)> {
 }
 
 /// The Screening picker's choices, their ids and labels.
-const SCREENINGS: [(&str, &str); 2] = [("am", "AM"), ("hybrid", "Hybrid")];
+const SCREENINGS: [(&str, &str); 3] = [("am", "AM"), ("hybrid", "Hybrid"), ("scattered", "Scattered")];
 
-/// Spells a stored `style` and `screening` as their pickers' ids, matched in any letter case as
+/// Spells a stored `style`, `screening` and `mode` as their pickers' ids, matched in any letter case as
 /// the effect reads them, so the pickers show them selected, the rows that depend on them show,
-/// and the choice ids stay the ones the dialog accepts.
+/// and the choice ids stay the ones the dialog accepts. A stored CMYK effect with every ink hidden
+/// draws all four inks, so its Show rows are all turned on.
 pub(crate) fn canonical_choices(values: &mut serde_json::Map<String, Value>) {
-    for (key, ids) in [("style", styles().into_iter().map(|(id, _)| id).collect::<Vec<_>>()), ("screening", SCREENINGS.map(|(id, _)| id).to_vec())] {
+    let choices = [
+        ("style", styles().into_iter().map(|(id, _)| id).collect::<Vec<_>>()),
+        ("screening", SCREENINGS.map(|(id, _)| id).to_vec()),
+        ("mode", vec!["mono", "cmyk"]),
+    ];
+    for (key, ids) in choices {
         let Some(stored) = values.get(key).and_then(Value::as_str) else { continue };
         if let Some(id) = ids.into_iter().find(|id| id.eq_ignore_ascii_case(stored)) {
             values.insert(key.into(), json!(id));
+        }
+    }
+    let shows: Vec<String> = INKS.iter().map(|(ink, ..)| ink_keys(ink).1).collect();
+    let cmyk = values.get("mode").and_then(Value::as_str) == Some("cmyk");
+    if cmyk && shows.iter().all(|key| values.get(key).and_then(Value::as_bool) == Some(false)) {
+        for key in shows {
+            values.insert(key, json!(true));
         }
     }
 }
@@ -83,9 +104,10 @@ pub(super) fn options<I: AsRef<str>>(list: &[(I, &str)]) -> Vec<(String, Label)>
 
 /// The rows Object › Vector Halftone and the live effect (Effect › Color Effects › Vector
 /// Halftone…, `live`) share: the dot shape, the screen frequency and angle, mono or CMYK screens,
-/// the dot colour (or, with the effect's `fromArt`, the art's), Invert and Clip to Art. Object ›
-/// Vector Halftone adds Keep Original. The Color row depends on two values, so the rows are built
-/// from `fields`.
+/// the dot colour (or, with the effect's `fromArt`, the art's), Invert, Clip to Art, and Screening
+/// with its own settings. Scattered screening uses no style, shape or angle, so those rows are left
+/// out with it. Object › Vector Halftone adds Keep Original. The Color row depends on two values, so
+/// the rows are built from `fields`.
 pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
     let shapes = [
         ("circle", "Circle"),
@@ -98,16 +120,23 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("merging", "Merging"),
     ];
     let styles = styles();
-    let custom = !named_style(fields);
-    let mut rows = vec![Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into())))];
+    let scattered = scattered(fields);
+    let custom = !scattered && !named_style(fields);
+    let mut rows = vec![];
+    if !scattered {
+        let style = Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into())));
+        rows.push(halftone_pictures::with_styles(style, fields));
+    }
     if custom {
-        rows.push(Param::new("shape", tl!("Shape"), ParamKind::choice(options(&shapes), Some("circle".into()))));
+        let shape = Param::new("shape", tl!("Shape"), ParamKind::choice(options(&shapes), Some("circle".into())));
+        rows.push(halftone_pictures::with_shapes(shape, fields));
     }
     rows.push(Param::new("frequency", tl!("Frequency"), ParamKind::range(1.0, 150.0, 20.0, SliderScale::Linear)).unit(UnitKind::LinesPerInch));
     if custom {
         rows.push(Param::new("angle", tl!("Angle"), ParamKind::range(-90.0, 90.0, 45.0, SliderScale::Linear)).unit(UnitKind::Degrees));
     }
     rows.push(Param::new("mode", tl!("Screens"), ParamKind::choice(options(&[("mono", "Mono"), ("cmyk", "CMYK")]), Some("mono".into()))));
+    rows.extend(ink_params(scattered));
     if live {
         rows.push(Param::new("fromArt", tl!("Dot Color from Art"), ParamKind::bool(false)).visible_when("mode", "mono"));
     }
@@ -128,8 +157,40 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         .unit(UnitKind::Percent)
         .visible_when("screening", "hybrid"),
     );
+    rows.push(
+        Param::new("spread", tl!("Spread"), ParamKind::range(*SPREAD_RANGE.start(), *SPREAD_RANGE.end(), SPREAD_DEFAULT, SliderScale::Linear))
+            .decimals(0)
+            .unit(UnitKind::Percent)
+            .visible_when("screening", "scattered"),
+    );
+    let last_seed = i64::try_from(MAX_SEED).unwrap_or(i64::MAX);
+    rows.push(Param::new("seed", tl!("Seed"), ParamKind::int(Some(0), Some(last_seed), 0)).visible_when("screening", "scattered"));
     if !live {
         rows.push(Param::new("keepOriginal", tl!("Keep Original"), ParamKind::bool(false)));
+    }
+    rows
+}
+
+/// The CMYK inks' rows, shown with CMYK screens: whether each ink shows, and its angle from the
+/// screen angle, which Scattered screening leaves out as it leaves out Angle.
+fn ink_params(scattered: bool) -> Vec<Param> {
+    let mut rows = vec![];
+    for &(id, _, angle) in &INKS {
+        let (angle_key, visible_key) = ink_keys(id);
+        let (show, turn) = match id {
+            "cyan" => (tl!("Show Cyan"), tl!("Cyan Angle")),
+            "magenta" => (tl!("Show Magenta"), tl!("Magenta Angle")),
+            "yellow" => (tl!("Show Yellow"), tl!("Yellow Angle")),
+            _ => (tl!("Show Black"), tl!("Black Angle")),
+        };
+        rows.push(Param::new(visible_key, show, ParamKind::bool(true)).visible_when("mode", "cmyk"));
+        if !scattered {
+            rows.push(
+                Param::new(angle_key, turn, ParamKind::range(-180.0, 180.0, angle, SliderScale::Linear))
+                    .unit(UnitKind::Degrees)
+                    .visible_when("mode", "cmyk"),
+            );
+        }
     }
     rows
 }
@@ -203,6 +264,11 @@ pub(crate) fn command_params(fields: &DialogFields) -> serde_json::Map<String, V
         params.remove("angle");
     }
     params
+}
+
+/// Whether the stored screening is Scattered, in any letter case as the effect reads it.
+fn scattered(fields: &DialogFields) -> bool {
+    fields.text("screening").is_some_and(|s| s.eq_ignore_ascii_case("scattered"))
 }
 
 /// Whether the stored style is a named one, which sets the shape and the angle; Custom, no style
@@ -532,6 +598,115 @@ mod tests {
         let f = fields_of(&screen_params(true, &DialogFields::new()), &values);
         assert_eq!(f.text("screening"), Some("hybrid"));
         assert!(screen_params(true, &f).iter().any(|p| p.key == "minDot" && p.visible(&f)));
+    }
+
+    /// Scattered screening shows Spread and Seed in place of Style, Shape and Angle in both dialogs,
+    /// in any letter case of a stored value, and OK sends its settings; back on AM, the rows return.
+    #[test]
+    fn scattered_screening_shows_its_own_settings() {
+        for (screening, scattered) in [("am", false), ("scattered", true), ("SCATTERED", true)] {
+            let mut values = fields();
+            values["screening"] = json!(screening);
+            values["spread"] = json!(80);
+            values["seed"] = json!(7);
+            let mut values = values.as_object().unwrap().clone();
+            canonical_choices(&mut values);
+            let f = fields_of(&screen_params(false, &DialogFields::new()), &values);
+            for live in [false, true] {
+                let rows = screen_params(live, &f);
+                let shown = |key: &str| rows.iter().any(|p| p.key == key && p.visible(&f));
+                for key in ["spread", "seed"] {
+                    assert_eq!(shown(key), scattered, "{key}, {screening}, live={live}");
+                }
+                for key in ["style", "shape", "angle"] {
+                    assert_eq!(shown(key), !scattered, "{key}, {screening}, live={live}");
+                }
+                assert!(shown("frequency") && shown("screening"), "{screening}, live={live}");
+            }
+            let sent = command_params(&f);
+            assert_eq!((sent["spread"].as_f64(), sent["seed"].as_u64()), (Some(80.0), Some(7)), "{sent:?}");
+        }
+    }
+
+    /// With CMYK screens both dialogs show each ink's Show and Angle rows, Scattered leaves the
+    /// angles out, and OK sends them; Mono hides them.
+    #[test]
+    fn cmyk_screens_show_each_inks_rows() {
+        let keys = ["cyanVisible", "cyanAngle", "magentaVisible", "magentaAngle", "yellowVisible", "yellowAngle", "blackVisible", "blackAngle"];
+        for (mode, screening) in [("mono", "am"), ("cmyk", "am"), ("cmyk", "scattered")] {
+            let mut values = fields();
+            values["mode"] = json!(mode);
+            values["screening"] = json!(screening);
+            values["magentaAngle"] = json!(12);
+            values["yellowVisible"] = json!(false);
+            let f = fields_of(&screen_params(false, &DialogFields::new()), values.as_object().unwrap());
+            for live in [false, true] {
+                let rows = screen_params(live, &f);
+                for key in keys {
+                    let want = mode == "cmyk" && !(screening == "scattered" && key.ends_with("Angle"));
+                    assert_eq!(rows.iter().any(|p| p.key == key && p.visible(&f)), want, "{key}, {mode}, {screening}, live={live}");
+                }
+            }
+            if mode == "cmyk" && screening == "am" {
+                let sent = command_params(&f);
+                assert_eq!((sent["magentaAngle"].as_f64(), sent["yellowVisible"].as_bool()), (Some(12.0), Some(false)), "{sent:?}");
+            }
+        }
+        // A stored mode in another letter case, which the effect reads as CMYK, shows the ink rows.
+        let mut values = fields().as_object().unwrap().clone();
+        values.insert("mode".into(), json!("CmYk"));
+        canonical_choices(&mut values);
+        let f = fields_of(&screen_params(true, &DialogFields::new()), &values);
+        assert_eq!(f.text("mode"), Some("cmyk"));
+        assert!(screen_params(true, &f).iter().any(|p| p.key == "cyanVisible" && p.visible(&f)));
+        // A stored CMYK effect with every ink hidden draws all four, so every Show row is on; with
+        // one ink shown, or with Mono screens, the stored values stay.
+        let shows = ["cyanVisible", "magentaVisible", "yellowVisible", "blackVisible"];
+        for (mode, shown, want) in [("CMYK", None, true), ("cmyk", Some("blackVisible"), false), ("mono", None, false)] {
+            let mut values = fields().as_object().unwrap().clone();
+            values.insert("mode".into(), json!(mode));
+            for key in shows {
+                values.insert(key.into(), json!(shown == Some(key)));
+            }
+            canonical_choices(&mut values);
+            for key in shows {
+                assert_eq!(values[key].as_bool(), Some(want || shown == Some(key)), "{key}, {mode}");
+            }
+        }
+    }
+
+    /// Hiding an ink in the open dialog previews without its dots, and OK keeps them as one undo
+    /// step.
+    #[test]
+    fn hiding_an_ink_previews_and_applies_it() {
+        let (mut panel, _dir) = open_on_a_saved_drawing("halftone-inks");
+        let undo = undo_steps(&panel);
+        set(&mut panel, "mode", json!("cmyk"));
+        let all = doc(&panel);
+        set(&mut panel, "blackVisible", json!(false));
+        assert_ne!(doc(&panel), all, "the preview leaves out the black dots");
+        panel.click("OK");
+        panel.frame();
+        assert!(panel.app().effect_dialogs.halftone.is_none(), "OK applies");
+        assert_eq!(undo_steps(&panel), undo + 1);
+    }
+
+    /// Picking Scattered in the open dialog previews scattered dots, and OK keeps them as one undo
+    /// step.
+    #[test]
+    fn picking_scattered_previews_and_applies_it() {
+        let (mut panel, _dir) = open_on_a_saved_drawing("halftone-scattered");
+        let undo = undo_steps(&panel);
+        let am = doc(&panel);
+        set(&mut panel, "screening", json!("scattered"));
+        let preview = doc(&panel);
+        assert_ne!(preview, am, "the preview changes");
+        set(&mut panel, "seed", json!(3));
+        assert_ne!(doc(&panel), preview, "the seed moves the dots");
+        panel.click("OK");
+        panel.frame();
+        assert!(panel.app().effect_dialogs.halftone.is_none(), "OK applies");
+        assert_eq!(undo_steps(&panel), undo + 1);
     }
 
     /// The open dialog's values.
