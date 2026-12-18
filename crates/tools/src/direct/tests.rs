@@ -2602,6 +2602,41 @@ fn escape_cancels_a_corner_widget_or_bracket_drag() {
 }
 
 #[test]
+fn a_press_on_a_turned_blend_key_selects_its_drawn_segment() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, BlendOrientation, BlendSpacing, BlendSpec, Document};
+
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let (blend, first, last) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let bar = |id, y: f64| {
+        let path = polyline(&[(70.0, y - 10.0), (130.0, y - 10.0), (130.0, y + 10.0), (70.0, y + 10.0)], true);
+        Arc::new(Node::path(id, path, Appearance::default_art()))
+    };
+    let spec = BlendSpec {
+        spacing: BlendSpacing::Steps(1),
+        orientation: BlendOrientation::AlignToPath,
+        spine: Some(polyline(&[(100.0, 100.0), (100.0, 300.0)], false)),
+        ..Default::default()
+    };
+    let blend = Node::new(blend, NodeKind::Blend { children: vec![bar(first, 100.0), bar(last, 300.0)], spec: Box::new(spec) });
+    let drawn = vectorcraft_doc::live::expand_live(&blend);
+    let drawn_path = drawn[0].path_data().unwrap();
+    let short_side = 1;
+    let end = drawn_path.subpaths[0].segment(short_side);
+    let at = end.p0.lerp(end.p3, 0.5);
+    d.insert(Some(layer), 0, blend).unwrap();
+
+    let stored = d.node(first).unwrap().path_data().unwrap();
+    let (_, nearest, ..) = stored.nearest(at).unwrap();
+    assert!(matches!(nearest, 0 | 2), "the canvas point is nearest a stored long side");
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let actions = DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert_eq!(actions, vec![Action::Exec("select.segments".into(), json!({"id": first.0, "segments": [[0, short_side]]}))]);
+}
+
+#[test]
 fn dragging_a_curved_segment_reshapes_it_and_a_straight_one_moves_its_anchors() {
     let (d, arch) = arch_doc();
     let s = Selection::default();

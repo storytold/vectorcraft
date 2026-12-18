@@ -4028,13 +4028,14 @@ mod tests {
         let red = solid_rect(&mut d, Rect::new(50.0, 95.0, 150.0, 105.0), Color::rgb(1.0, 0.0, 0.0));
         let blue = solid_rect(&mut d, Rect::new(150.0, 195.0, 250.0, 205.0), Color::rgb(0.0, 0.0, 1.0));
         let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation: BlendOrientation::AlignToPath, ..Default::default() };
-        let id = d.alloc_id();
+        let (id, red_id) = (d.alloc_id(), red.id);
         let blend = Node::new(id, NodeKind::Blend { children: vec![std::sync::Arc::new(red), std::sync::Arc::new(blue)], spec: Box::new(spec) });
         d.insert(Some(l), usize::MAX, blend).unwrap();
         let (s, p) = (Selection::default(), paint());
         let at = Point::new(70.0, 66.0);
         assert!(d.node(id).unwrap().geometric_bounds().is_some_and(|b| !b.contains(at)));
-        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(id));
+        // The turned key is hit where it is drawn, inside the blend.
+        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| (h.leaf, h.top_object(None))), Some((red_id, id)));
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#ff0000".into()));
         // Where the turned key leaves the point empty, the click passes the blend by.
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), Point::new(60.0, 90.0)).map(|c| c.to_hex()), Some("#00ff00".into()));

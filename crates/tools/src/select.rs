@@ -46,7 +46,7 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at};
+use vectorcraft_doc::hit::{Hit, HitKind, compound_part_hit, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at};
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
@@ -2461,7 +2461,7 @@ fn under_pointer(cx: &ToolContext, p: Point) -> Vec<(NodeId, bool)> {
     leaves_at(cx.doc, p, cx.selection_hit_options())
         .into_iter()
         .map(|h| {
-            let part = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol));
+            let part = compound_part_hit(cx.doc, h.leaf, p, tol);
             let picked = h.ancestry.iter().copied().chain(std::iter::once(h.leaf)).chain(part).any(|id| cx.selection.contains(id));
             (part.unwrap_or(h.leaf), picked)
         })

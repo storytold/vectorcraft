@@ -70,9 +70,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use craft_geom::{Anchor, BezPath, PathData, PathSeg, Point, Rect, Shape, Vec2};
+use craft_geom::{Affine, Anchor, BezPath, PathData, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view};
+use vectorcraft_doc::hit::{
+    Hit, HitKind, compound_part_hit, drawn_transform, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view,
+};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
 
 use crate::bbox::move_delta;
@@ -762,7 +764,7 @@ pub(crate) fn above(cx: &ToolContext, p: Point, id: NodeId, other: NodeId) -> bo
 }
 
 fn anchor_in_fill(cx: &ToolContext, id: NodeId, p: Point, tol: f64, fill: &Hit) -> bool {
-    id == fill.leaf || fill.ancestry.contains(&id) || cx.doc.node(fill.leaf).and_then(|n| compound_part_at(n, p, tol)) == Some(id)
+    id == fill.leaf || fill.ancestry.contains(&id) || compound_part_hit(cx.doc, fill.leaf, p, tol) == Some(id)
 }
 
 /// Is `p` on a point of a selected object that Direct Selection edits: a gradient mesh point, a
@@ -1083,11 +1085,11 @@ impl SegmentEdit {
             return None;
         }
         let tol = cx.pick_tol();
-        let id = cx.doc.node(h.leaf).and_then(|node| compound_part_at(node, p, tol)).unwrap_or(h.leaf);
+        let id = compound_part_hit(cx.doc, h.leaf, p, tol).unwrap_or(h.leaf);
         if !cx.doc.is_editable(id) || !matches!(cx.doc.node(id)?.kind, NodeKind::Path { .. }) {
             return None;
         }
-        let (_, subpath, segment, _) = crate::draw2::segment_in(cx, [id], p, tol)?;
+        let (_, subpath, segment, _) = crate::draw2::segment_in(cx, [id], stored_path_point(cx, id, p), tol)?;
         // Straight edges keep the existing Shift+Alt selection gesture.
         let sp = cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?;
         if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
@@ -1184,9 +1186,16 @@ fn has_multiple_selected_anchors(cx: &ToolContext) -> bool {
     false
 }
 
+/// The canvas point `p` in the stored coordinates of the hit path.
+fn stored_path_point(cx: &ToolContext, id: NodeId, p: Point) -> Point {
+    let m = drawn_transform(cx.doc, id);
+    if m == Affine::IDENTITY { p } else { m.inverse() * p }
+}
+
 /// The segment of path `id` nearest to `p`, where the hit test found its stroke.
 fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
     let pd = cx.doc.node(id)?.path_data()?;
+    let p = stored_path_point(cx, id, p);
     let (si, seg, t, ..) = pd.nearest(p)?;
     let sp = pd.subpaths.get(si)?;
     let n = sp.anchors.len();
@@ -1212,11 +1221,11 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
         return None;
     }
     let h = hit_test(cx.doc, p, cx.selection_hit_options()).filter(|h| matches!(h.kind, HitKind::Stroke | HitKind::Outline))?;
-    let id = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).unwrap_or(h.leaf);
+    let id = compound_part_hit(cx.doc, h.leaf, p, tol).unwrap_or(h.leaf);
     if !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
         return None;
     }
-    let (id, si, seg, t) = crate::draw2::segment_in(cx, [id], p, tol)?;
+    let (id, si, seg, t) = crate::draw2::segment_in(cx, [id], stored_path_point(cx, id, p), tol)?;
     Some(Action::Exec("path.insertAnchor".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "selectAnchor": true})))
 }
 
@@ -1800,7 +1809,7 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
     if lone_anchor_near(cx, p, tol, hit) {
         return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
     }
-    hit.and_then(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).or(Some(h.leaf))).and_then(at)
+    hit.and_then(|h| compound_part_hit(cx.doc, h.leaf, p, tol).or(Some(h.leaf))).and_then(at)
 }
 
 fn anchor_occluding_fill(cx: &ToolContext, hit: &Hit) -> bool {
@@ -2102,7 +2111,7 @@ impl DirectSelectionTool {
             return vec![];
         };
         // A compound path's paths are picked one at a time, below the compound path (#2441).
-        if let Some(part) = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)) {
+        if let Some(part) = compound_part_hit(cx.doc, h.leaf, p, tol) {
             h.ancestry.push(part);
             h.leaf = part;
         }
@@ -2234,7 +2243,7 @@ impl DirectSelectionTool {
         vec![Action::Exec("select.toggle".into(), json!({"id": id.0}))]
     }
     fn press_object(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64, mut h: vectorcraft_doc::hit::Hit) -> Vec<Action> {
-        if let Some(part) = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)) {
+        if let Some(part) = compound_part_hit(cx.doc, h.leaf, p, tol) {
             h.ancestry.push(part);
             h.leaf = part;
         }
