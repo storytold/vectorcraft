@@ -763,7 +763,10 @@ fn home_hides_floating_tools_and_restores_their_placement() {
     let home = h.main_frame(vec![]);
     assert!(!home.viewport_output.contains_key(&tools));
     assert!(home.viewport_output.contains_key(&swatches));
-    assert!(crate::control::screenshot_viewport(&h.app, &json!({"viewport": "tools"})).is_err());
+    assert!(matches!(
+        crate::control::screenshot_viewport(&h.app, &json!({"viewport": "tools"})),
+        Err(message) if message.contains("the `tools` window is hidden")
+    ));
     assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
     let saved = toml::to_string(&crate::settings::from_app(&h.app)).unwrap();
     h.host.borrow_mut().windows.remove(&tools);
