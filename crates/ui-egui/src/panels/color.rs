@@ -605,18 +605,19 @@ fn mode_changes(app: &VectorcraftApp, tgt: &Target, mode: ColorPanelMode) -> boo
 /// Invert (`invert`) or Complement, as the panel menu's items do: a gradient stop or freeform point
 /// is recolored in place, and a solid color or a "?" proxy goes through `paint.invert` or
 /// `paint.complement` (each selected object keeps its color model). Without a color or a "?"
-/// proxy nothing changes. With `behind` (Alt held) the command recolors the inactive proxy instead.
-fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) {
+/// proxy nothing changes. With `behind` (Alt held) the command recolors the inactive proxy instead. Returns the
+/// recolor's error, as with no document open.
+fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) -> Result<(), String> {
     let (cmd, f): (&str, fn(&Color) -> Color) =
         if invert { ("paint.invert", Color::invert_keep_model) } else { ("paint.complement", Color::complement_keep_model) };
     if behind {
-        super::run_or_report(app, cmd, json!({ "stroke": app.session.fill_active }));
-        return;
+        return app.run(cmd, json!({ "stroke": app.session.fill_active })).map(drop);
     }
     match (tgt, tgt.color()) {
-        (Target::Stop { .. } | Target::Point { .. }, Some(c)) => apply(app, tgt, f(&c), Live::Released, false),
-        (_, color) if color.is_some() || mixed_now(app) => super::run_or_report(app, cmd, json!({})),
-        _ => {}
+        (Target::Stop { .. } | Target::Point { .. }, Some(c)) => try_apply(app, tgt, f(&c), Live::Released, false),
+        // With no document open the command gives its error, whatever the proxy shows.
+        (_, color) if color.is_some() || mixed_now(app) || app.session.active().is_none() => app.run(cmd, json!({})).map(drop),
+        _ => Ok(()),
     }
 }
 
@@ -662,8 +663,10 @@ fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: 
         let cmd = super::proxy_cmd(app, which != active);
         super::run_or_report(app, cmd, json!({"none": true}));
     }
-    if let Some(r) = out.recolor {
-        recolor(app, tgt, r.invert, r.other);
+    if let Some(r) = out.recolor
+        && let Err(e) = recolor(app, tgt, r.invert, r.other)
+    {
+        app.status(e);
     }
     if let Some(pair) = &out.pair {
         proxy_events(app, pair);
@@ -816,8 +819,8 @@ fn carry_out(app: &mut VectorcraftApp, tgt: &Target, action: ColorPanelAction) -
                 ctx.copy_text(text);
             }
         }
-        ColorPanelAction::Invert => recolor(app, tgt, true, false),
-        ColorPanelAction::Complement => recolor(app, tgt, false, false),
+        ColorPanelAction::Invert => recolor(app, tgt, true, false)?,
+        ColorPanelAction::Complement => recolor(app, tgt, false, false)?,
         ColorPanelAction::NewSwatch => {
             if app.session.active().is_none() {
                 return Err(tl!("No document").into());

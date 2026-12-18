@@ -592,7 +592,7 @@ fn color_panel_events_run_their_commands() {
     assert_eq!(crate::panels::color_guide::base_color(&app).to_hex(), "#ff0000");
     // A recolour click: Invert on the selected stop.
     let tgt = target_now(&app);
-    recolor(&mut app, &tgt, true, false);
+    recolor(&mut app, &tgt, true, false).unwrap();
     assert_eq!(stop_hexes(&app), ["#ffffff", "#00ffff"]);
     // A mode change converts the colour.
     app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
@@ -1136,10 +1136,18 @@ fn with_no_document_the_color_panel_is_dimmed() {
     panel.frame();
     assert!(!panel.enabled("Fill"), "no document: the Fill well is dimmed");
     assert_eq!(recolors(&panel.app()), [false, false], "no document: Invert and Complement are off");
+    let invert = CommandRef::from(ColorPanelCommand::Invert).id;
+    let refused = panel.app().run(&invert, json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.ends_with("no document open")), "no document: Invert gives an error, {refused:?}");
     panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
     panel.frame();
     assert!(panel.enabled("Fill"), "a document: the Fill well takes input");
     assert_eq!(recolors(&panel.app()), [true, true], "a document: Invert and Complement are on");
+    // A None fill left behind by the last document closed gives the same error.
+    panel.app().run("paint.setFill", json!({"none": true})).unwrap();
+    panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+    let refused = panel.app().run(&invert, json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.ends_with("no document open")), "a None fill: Invert gives an error, {refused:?}");
 }
 
 /// A color the panel can't apply, as with no document open, does not become the Color Guide's base, and its error
