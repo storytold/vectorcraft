@@ -123,7 +123,7 @@ jobs:
       - name: Delete the old rolling entries before the save
         uses: storytold/craft-common-actions/actions/cache-prune@main
         with:
-          clear-rolling-on-save: '^gate / build \(ubuntu-'
+          clear-rolling-on-save: '^gate / build \((ubuntu-|artcraft-k8s-main\))'
           # The rolling family of the gate's `build` job: its keys without the profile hash and the
           # run and attempt numbers.
           rolling-family: v2-rust-gate-crates-Linux-x64
