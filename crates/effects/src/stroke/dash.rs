@@ -26,6 +26,12 @@ const MIN_RUN: f64 = 1e-6;
 /// Arc-length tolerance of the generator.
 const EPS: f64 = 1e-9;
 
+#[cfg(test)]
+thread_local! {
+    /// How many pattern entries [`dash_kept`] has walked on this thread, for the tests.
+    pub(crate) static ENTRIES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A zero-length dash: where it sits and the path's direction there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dot {
@@ -99,8 +105,9 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     if plans.iter().map(|p| p.periods).sum::<f64>() * pat.len() as f64 > MAX_DASHES {
         return None;
     }
+    // A subpath that crosses no entry costs nothing here; the walk below counts the entries it does cross.
     let restarts = |p: &Plan| p.restart.iter().filter(|r| **r).count() as f64;
-    if plans.iter().map(|p| (p.periods.ceil().max(1.0) + restarts(p)) * pat.len() as f64).sum::<f64>() > MAX_STEPS {
+    if plans.iter().map(|p| (p.periods + restarts(p)) * pat.len() as f64).sum::<f64>() > MAX_STEPS {
         return None;
     }
     // Where an exact pattern starts: `offset` into it.
@@ -116,7 +123,9 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     // so entries that fit down to nothing can't keep a subpath looping.
     let mut budget = MAX_STEPS as usize;
     for (sub_ix, plan) in plans.iter().enumerate() {
-        if !dash_subpath(&mut out, plan, &pat, phase, keep, &mut budget) {
+        // The walk budget counts entries crossed; this counts what they produce, so a pattern of
+        // many dots can't grow the output past the limit on dashes.
+        if !dash_subpath(&mut out, plan, &pat, phase, keep, &mut budget) || (out.spans.len() + out.dots.len()) as f64 > MAX_DASHES {
             return None;
         }
         out.span_sub.resize(out.spans.len(), sub_ix);
@@ -281,7 +290,15 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
             }
             let Some(rest) = budget.checked_sub(1) else { return false };
             *budget = rest;
+            #[cfg(test)]
+            ENTRIES_WALKED.with(|n| n.set(n.get() + 1));
             cuts += 1;
+            // The output limit is met as it grows, not after the subpath: its entries can be millions.
+            // A closed subpath gives back one dot or dash at most after the walk (its start dot reached
+            // again, or its first and last dash joined), so it may hold one more here than the check after it allows.
+            if out.spans.len() + out.dots.len() + dashes.len() > MAX_DASHES as usize + usize::from(plan.closed) {
+                return false;
+            }
             s = end;
             ph.ix = (ph.ix + 1) % pat.len();
             ph.rem = pat[ph.ix] * k;

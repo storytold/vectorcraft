@@ -3171,3 +3171,47 @@ fn the_isometric_presets_foreshorten_every_axis_equally() {
         }
     }
 }
+
+#[test]
+fn the_fills_of_one_object_share_the_allowance_of_paint_copies() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let fill = |stops: usize| {
+        let stops = (0..stops).map(|i| GradientStop::new(i as f32 / stops as f32, RED)).collect();
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut item = AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
+        item.effects_mut().push(fx(EXTRUDE, json!({})));
+        item
+    };
+    let with = |items: Vec<AppearanceItem>| {
+        let mut n = square_node();
+        n.appearance = Appearance { items, ..Default::default() }.into();
+        n
+    };
+    let solid_faces = |n: &Node| solid_art(n).map(|a| a.children().unwrap().iter().map(|s| s.children().unwrap().len()).sum::<usize>());
+    let faces = solid_faces(&with(vec![fill(1)])).expect("one solid");
+    // Each fill alone takes 60% of the allowance, so two of them together pass it.
+    let stops = crate::revolve::MAX_PAINT_COPIES * 6 / 10 / (faces * 2) / std::mem::size_of::<GradientStop>();
+    assert!(solid_faces(&with(vec![fill(stops)])).is_some());
+    assert_eq!(solid_faces(&with(vec![fill(stops), fill(stops)])), None, "past the allowance the source draws");
+}
+
+#[test]
+fn a_classic_extrudes_mask_copy_counts_toward_the_allowance_of_paint_copies() {
+    let mut n = square_node();
+    n.appearance = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(RED)))], ..Default::default() }.into();
+    let fx = fx(CLASSIC_EXTRUDE, json!({}));
+    let (path, rule) = profile(&n).unwrap();
+    let shapes = vec![Profile { path, rule, items: solid_paint_sources(&n).1, opacity: 1.0, scopes: vec![] }];
+    let mut one = 0usize;
+    crate::revolve::paint_copies_add(&mut one, 1, &Paint::solid(RED));
+    let built_from = |start: usize| {
+        let mut used = start;
+        surfaces_for(None, &n, &fx, &shapes, false, &mut used).map(|_| used - start)
+    };
+    let used = built_from(0).expect("drawn as a solid");
+    // Two copies per facet (fill and seam stroke) and the coverage mask's one.
+    assert_eq!(used / one % 2, 1, "the mask copy is counted");
+    let max = crate::revolve::MAX_PAINT_COPIES;
+    assert!(built_from(max - used).is_some(), "room for every copy");
+    assert!(built_from(max - used + one).is_none(), "room for the facets' copies but not the mask's: the source draws");
+}
