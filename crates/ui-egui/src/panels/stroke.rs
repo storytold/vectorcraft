@@ -658,10 +658,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
     let lang = app.ui_language();
     let translated = crate::i18n::tr(lang, "Miter Limit");
-    // With no document open `stroke.set` can't run, and the panel's controls are dimmed.
     let group = |app: &mut VectorcraftApp, ui: &mut Ui| {
-        let enabled = crate::menus::control_enabled(app, "stroke.set");
-        FieldGroup::new(tl!("Stroke Options")).enabled(enabled).show(ui, |ui, _| rows(app, ui));
+        FieldGroup::new(tl!("Stroke Options")).show(ui, |ui, _| rows(app, ui));
     };
     if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
         with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(word, translated))), |ui| group(app, ui));
@@ -698,13 +696,22 @@ fn remember_gesture<T>(gesture: &mut FieldGesture, target: &EditTarget, events: 
     }
 }
 
-/// The rows of [`show`].
+/// Draws `f` dimmed unless `on`.
+fn dimmed<R>(ui: &mut Ui, on: bool, f: impl FnOnce(&mut Ui) -> R) -> R {
+    if on { f(ui) } else { craft::ui::runtime::env::with_env(ui, |env| env.enabled = Some(false), f) }
+}
+
+/// The rows of [`show`]. With no document open `stroke.set` can't run, and every control but the Profile menu, whose
+/// saved profiles can still be renamed and reordered, is dimmed. A profile picked from it then shows the error in the
+/// status line.
 fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = crate::menus::control_enabled(app, "stroke.set");
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
     let mut target = edit_target(app, ui.ctx());
-    if let Some(out) = weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight, &target).inner {
+    let weight_out = dimmed(ui, on, |ui| weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight, &target).inner);
+    if let Some(out) = weight_out {
         apply_weight(app, &out, WeightTarget::Shown);
         target = edit_target(app, ui.ctx());
     }
@@ -722,19 +729,19 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         .mixed(&mixed_of(&mixed))
         .host_labels(true)
         .edit_target(&editor_target);
-    let output = editor.show(ui);
+    let output = dimmed(ui, on, |ui| editor.show(ui));
     if let (Some(new), Some(field)) = (output.events.landed(), output.field) {
         apply_style(app, &style, new.clone(), field);
         target = edit_target(app, ui.ctx());
     }
     remember_gesture(&mut app.ui.stroke_panel.editor_gesture, &editor_target, &output.events, target.clone());
     Divider::horizontal().show(ui);
-    arrow_rows(app, ui, st.as_ref(), target);
+    dimmed(ui, on, |ui| arrow_rows(app, ui, st.as_ref(), target));
     Divider::horizontal().show(ui);
     Field::new(tl!("Profile")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             profile_select(app, ui);
-            flip_buttons(app, ui, st.as_ref());
+            dimmed(ui, on, |ui| flip_buttons(app, ui, st.as_ref()));
         });
     });
 }
@@ -1169,8 +1176,15 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         .enabled(brushed != Some(false))
         .tooltip(tip)
         .show(ui);
-    // A cancel puts back what the gesture changed instead of applying the empty id, which names no profile.
-    apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
+    // A cancel puts back what the gesture changed instead of applying the empty id, which names no profile. With no
+    // document open the list stays on for renaming and reordering: browsing it previews nothing, and only a confirmed
+    // pick runs, to report why it can't apply.
+    if crate::menus::control_enabled(app, "stroke.set") {
+        apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
+    } else if let Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) = out.edit.events.ended() {
+        let id = after.clone();
+        set(app, json!({"profile": id}));
+    }
     if let Some(action) = out.action {
         apply_profile_action(app, action);
     }
@@ -1817,13 +1831,22 @@ mod tests {
         Panel::new(app, show).frame();
     }
 
-    /// With no document open `stroke.set` can't run, so the panel's Weight field is dimmed; a new document turns it on.
+    /// With no document open `stroke.set` can't run, so the panel's Weight field and Flip Along are dimmed while the
+    /// Profile menu stays on, browsing it previews nothing and a pick from it reports the error; a new document, and Home over it, turn them on.
     #[test]
     fn with_no_document_the_stroke_panel_is_dimmed() {
         let role = craft::ui::contract::Role::SPIN_BUTTON;
         let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), show);
         panel.frame();
         assert!(!panel.enabled_role("Weight", role), "no document: the Weight field is dimmed");
+        assert!(!panel.enabled("Flip Along"), "no document: Flip Along is dimmed");
+        assert!(panel.enabled("Profile"), "no document: saved profiles can still be renamed and reordered");
+        panel.click(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(panel.app().ui.status, "", "no document: browsing the list previews nothing");
+        panel.click(tl!("Lens"));
+        assert!(panel.app().ui.status.ends_with("no document open"), "no document: a picked profile reports why, {}", panel.app().ui.status);
         panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
         panel.frame();
         assert!(panel.enabled_role("Weight", role), "a document: the Weight field takes input");
