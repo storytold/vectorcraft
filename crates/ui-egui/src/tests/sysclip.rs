@@ -1607,3 +1607,18 @@ fn on_the_web_a_picture_the_host_read_from_a_paste_pastes() {
     app.paste_from_host(&ctx, Flavour { mime: SVG, data: svg.as_bytes().to_vec() }, egui::Modifiers::COMMAND);
     assert!(matches!(pasted(&app)[0].kind, NodeKind::Path { .. }));
 }
+
+#[test]
+fn on_the_web_a_paste_under_the_home_screen_leaves_the_covered_document_alone() {
+    let mut app = web_app();
+    run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+    run(&mut app, "app.home", json!({}));
+    let ctx = crate::testing::ui_context();
+    app.paste_from_host(&ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND);
+    assert_eq!(count(&app), 0, "nothing is pasted into the covered document");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    // Back on the document, the same paste goes in.
+    app.ui.home = None;
+    app.paste_from_host(&ctx, Flavour { mime: PNG, data: blue_png() }, egui::Modifiers::COMMAND);
+    assert_eq!(count(&app), 1);
+}

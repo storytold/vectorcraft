@@ -1052,10 +1052,10 @@ fn select_written_stop(app: &mut VectorcraftApp, select: Option<usize>, phase: L
 /// paint becomes that gradient). It runs `paint.setFill` or `paint.setStroke`, so characters
 /// selected with the Type tool take it alone and an unpainted stroke gets its 1 pt weight. With
 /// nothing selected it sets the default. Cmd/Ctrl-click on the Gradient Fill box or on the Tools
-/// panel's Gradient button runs it.
+/// panel's Gradient button runs it. An error goes to the status line.
 pub(crate) fn reset_to_linear_white_black(app: &mut VectorcraftApp) {
     let cmd = if app.session.fill_active { "paint.setFill" } else { "paint.setStroke" };
-    app.run(cmd, json!({ "gradient": { "kind": "linear", "stops": stops_json(&Gradient::default().stops) } })).ok();
+    super::run_or_report(app, cmd, json!({ "gradient": { "kind": "linear", "stops": stops_json(&Gradient::default().stops) } }));
 }
 
 /// Save the gradient as a swatch; its stops keep their color models.

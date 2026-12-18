@@ -192,6 +192,10 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     let memoized = listed && !tests::shown_directly();
     #[cfg(not(test))]
     let memoized = listed;
+    // Outside the MemoView: a replayed frame still shows the panel.
+    if id == "appearance" {
+        panels::appearance::put_popups_away_if_hidden(app, ui);
+    }
     // A moving Properties panel must draw live geometry. Avoid recording a body it cannot replay in this pass.
     // Once the geometry stops, its changed generation keys the next recorded body.
     let properties_moving = memoized
@@ -202,8 +206,10 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     if memoized && !properties_moving && id == "properties" {
         panels::properties::prepare_memo(app);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let recheck = matches!(id, "character" | "properties").then(|| crate::font_menu::recently_added_recheck(app)).flatten();
     let inputs = (memoized && !properties_moving).then(|| BodyInputs::of(app, ui.ctx(), id));
-    let mut props = BodyProps { app, id, inputs };
+    let mut props = BodyProps { app: &mut *app, id, inputs };
     if properties_moving {
         // Properties owns its scroll view. Use the MemoView's child scope to preserve field IDs and scroll state.
         let _ = Lazy::new(("panel-body", id), 0.0).show(ui, |ui| body(&mut props, ui));
@@ -221,6 +227,17 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
         tests::count_live_properties_capture();
     }
     let _ = MemoView::new(("panel-body", id), props, body).shown_out_of_view().show(ui);
+    // A replayed body does not read the Recently Added fonts again. Draw a pass when the list the body last read may
+    // change, which changes the body's key ([`inputs::panel`]). Draw one at once when that instant passed after the
+    // reading taken before this pass, or when the body cached a list whose instant has already passed.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "character" | "properties") {
+        match crate::font_menu::recently_added_recheck(app) {
+            Some((at, false)) => ui.ctx().request_repaint_after(at.duration_since(std::time::SystemTime::now()).unwrap_or_default()),
+            Some((at, true)) if recheck != Some((at, true)) => ui.ctx().request_repaint(),
+            _ => {}
+        }
+    }
 }
 
 /// What a panel body shows: the app, read through [`BodyInputs`].
@@ -277,7 +294,7 @@ struct BodyInputs {
     /// While a gesture previews its edit (a scrubbed field, a drag on the canvas) or a tool computes its edit,
     /// [`Live::EveryPass`]: a preview can change what new art takes without a command, so the bodies run in every pass
     /// until it ends. For a panel with a [`DragShows`] while the active tool drags on the canvas, what
-    /// [`DragShows::live`] gives instead.
+    /// [`DragShows::live`] gives instead, and for another panel while the Type tool's typing is open, [`Live::Typing`].
     live: Live,
     /// The fonts and hyphenation exceptions ([`vectorcraft_text::layout_inputs`]).
     fonts: u64,
@@ -300,6 +317,8 @@ impl BodyInputs {
             Live::EveryPass
         } else if let Some(shows) = shows {
             shows.live(app, ctx)
+        } else if !waiting && typing(app) {
+            Live::Typing
         } else if in_interaction || waiting || (DRAG_MEMOIZED.contains(&id) && app.session.active().is_some_and(|st| st.undo_group.is_some())) {
             Live::EveryPass
         } else {
@@ -336,11 +355,21 @@ impl BodyInputs {
     }
 }
 
+/// Whether the active document's interaction is the Type tool's typing. Each typed character moves the document's
+/// revision, which the bodies' [`BodyInputs`] hold, and the caret moves the Type tool's options, so a panel without a
+/// [`DragShows`] runs again on each key and replays in the passes between keys.
+fn typing(app: &VectorcraftApp) -> bool {
+    app.session.interaction_joined_by_tool() && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.label == "Typing")
+}
+
 /// When a panel body runs again besides its other [`BodyInputs`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Live {
     /// Only when another input changes.
     Idle,
+    /// While the Type tool's typing is open ([`typing`]), for a panel without a [`DragShows`]: only when another input
+    /// changes, as [`Live::Idle`], with a key of its own so that the typing beginning or ending runs the body.
+    Typing,
     /// In every pass. The key takes the pass number and is marked as changing in every pass, so the containers in the
     /// body measure as they do in a body shown directly instead of measuring afresh in each pass.
     EveryPass,
@@ -352,6 +381,7 @@ impl MemoProps for Live {
     fn key(&self, key: &mut MemoKey) {
         match *self {
             Live::Idle => key.feed_hash(&0u8),
+            Live::Typing => key.feed_hash(&1u8),
             Live::EveryPass => key.changes_every_pass(),
             Live::Drag(style, shown) => key.feed_hash(&(2u8, style, shown)),
         }
@@ -712,12 +742,7 @@ mod tests {
 
     fn panel_with_paint(id: &'static str, record: bool) -> Panel {
         SHOWN.with(|s| *s.borrow_mut() = id);
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the
-        // bodies' inputs hold that generation: wait for it, or an idle frame that it ends in runs the body.
-        vectorcraft_text::FontDb::global().family_list();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        let app = properties_app();
         let mut panel = if record { Panel::recording(app, draw) } else { Panel::new(app, draw) };
         panel.frame();
         panel.frame();
@@ -1913,6 +1938,32 @@ mod tests {
         }
     }
 
+    /// When a thumbnail job finishes, it requests a frame. The Layers thumbnail store gains a picture after the job runs,
+    /// the panel settles, and the next frame replays the body.
+    #[test]
+    fn settled_layers_panel_replays_after_a_thumbnail_job_lands() {
+        let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+        SHOWN.with(|s| *s.borrow_mut() = "layers");
+        let mut panel = Panel::new(properties_app_with_jobs(jobs.clone()), draw);
+        jobs.run_all();
+        finish_requested_frames(&mut panel, "layers");
+        assert_eq!(jobs.waiting(), 0, "no job waits before the edit");
+        let uid = panel.app().session.active().map(|st| st.uid).expect("a document is open");
+        let picture_bytes = |panel: &Panel| crate::panels::layers::layer_thumbnails(panel.ctx(), uid).cache().statistics(panel.ctx()).bytes;
+        let before = picture_bytes(&panel);
+        let d: String = std::iter::once("M 0 0".to_owned()).chain((1..=2_100).map(|i| format!(" L {} {}", i % 190, (i * 7) % 190))).collect();
+        panel.app().run("path.create", json!({ "d": d })).unwrap();
+        runs_in(&mut panel, 12);
+        assert!(jobs.waiting() > 0, "a Layers thumbnail of the long path is queued as a job");
+        assert!(runs_in(&mut panel, 1) > 0, "the body runs while its thumbnail waits");
+        assert!(!panel.next_frame_asked(), "the panel asks for no frame while the job waits");
+        jobs.run_all();
+        assert!(panel.next_frame_asked(), "the job's end asks for the frame that shows its picture");
+        finish_requested_frames(&mut panel, "layers");
+        assert!(picture_bytes(&panel) > before, "the Layers thumbnail store gains a picture after the job runs");
+        assert_eq!(runs_in(&mut panel, 1), 0, "the settled Layers frame replays after the thumbnail job's picture lands");
+    }
+
     #[test]
     fn settled_geometry_panel_replay_preserves_clipped_shapes() {
         // Use panels whose content has no asynchronously produced thumbnail texture.
@@ -2028,5 +2079,298 @@ mod tests {
         let mut counted = t.clone();
         counted.list_count += 1;
         assert_ne!(key(&counted), key(&t), "a list count changes the key");
+    }
+
+    /// Creates a document with a rectangle selected, after the installed fonts' scan ends. The jobs queued through its
+    /// host run on the calling thread.
+    fn properties_app() -> VectorcraftApp {
+        // A body that waits for a job's picture (a Layers row thumbnail made on a lane) runs in every pass until the
+        // picture lands, and asks for no pass while it waits. On a worker thread, how many passes that takes depends
+        // on the machine's load, so a pass meant to replay could run the body. Inline jobs finish in the pass that
+        // queues them, and their wake asks for the pass that applies the picture.
+        properties_app_with_jobs(std::sync::Arc::new(craft::host::InlineJobs))
+    }
+
+    /// [`properties_app`] with its background jobs run by `jobs`.
+    fn properties_app_with_jobs(jobs: std::sync::Arc<dyn craft::host::Jobs>) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the
+        // bodies' inputs hold that generation: wait for it, or an idle frame that it ends in runs the body.
+        vectorcraft_text::FontDb::global().family_list();
+        app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs).build());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        app
+    }
+
+    /// What the Properties panel shows of the app that can change without a command runs it again within three frames
+    /// without input after it changes, and the frames after replay it.
+    #[test]
+    fn what_the_properties_panel_reads_without_a_command_runs_it() {
+        type Change = fn(&mut VectorcraftApp);
+        let changes: [(&str, Change); 30] = [
+            ("the reference point", |app| app.ui.transform_panel.reference_point = 0),
+            ("the Align To choice", |app| app.ui.align_to = crate::panels::align::AlignTo::Artboard),
+            ("the distribute spacing", |app| app.ui.align_spacing = 12.0),
+            ("the rulers", |app| app.ui.view.rulers = !app.ui.view.rulers),
+            ("Snap to Grid", |app| app.ui.view.snap_to_grid = !app.ui.view.snap_to_grid),
+            ("Smart Guides", |app| app.ui.view.smart_guides = !app.ui.view.smart_guides),
+            ("the open panel flyout", |app| app.ui.open_panel = Some("color".into())),
+            ("the Quick Actions arranged", |app| {
+                app.ui.quick_actions.insert("path".into(), vec!["object.lock".into()]);
+            }),
+            ("the active artboard's ruler origin", |app| {
+                let before = app.ruler_origin();
+                let artboard = app.view().unwrap().artboard;
+                // Update the stored offset directly so the document revision stays fixed.
+                let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+                let id = doc.artboards[artboard].id;
+                doc.artboard_ruler_origins.insert(id, craft_geom::Vec2::new(12.0, 18.0));
+                assert_ne!(app.ruler_origin(), before, "the ruler origin moves");
+            }),
+            ("the saved tracing presets", |app| {
+                let before = app.session.trace_presets_revision();
+                let mut prefs = app.session.prefs.clone();
+                prefs.trace_presets.push(vectorcraft_engine::cmd::TracePreset { name: "Proof Trace".into(), params: Default::default() });
+                app.session.apply_prefs(prefs);
+                assert_ne!(app.session.trace_presets_revision(), before);
+            }),
+            ("the stroke unit", |app| app.session.prefs.units_stroke = "millimeters".into()),
+            ("numbers without units", |app| {
+                let points = app.session.prefs.numbers_without_units_are_points;
+                app.session.prefs.numbers_without_units_are_points = !points;
+            }),
+            ("the keyboard increment", |app| app.session.prefs.keyboard_increment = 3.0),
+            ("Scale Corners", |app| app.session.prefs.scale_corners = !app.session.prefs.scale_corners),
+            ("Scale Strokes & Effects", |app| app.session.prefs.scale_strokes = !app.session.prefs.scale_strokes),
+            ("new art with basic appearance", |app| app.session.prefs.new_art_basic = !app.session.prefs.new_art_basic),
+            ("Use Preview Bounds", |app| app.session.prefs.use_preview_bounds = !app.session.prefs.use_preview_bounds),
+            ("Measure Type by Glyph Bounds", |app| app.session.prefs.type_glyph_bounds = !app.session.prefs.type_glyph_bounds),
+            ("Trim Inner Stroke Lobes", |app| {
+                app.session.prefs.trim_inner_stroke_lobes = !app.session.prefs.trim_inner_stroke_lobes;
+            }),
+            ("Constrain Proportions", |app| app.session.prefs.constrain_proportions = !app.session.prefs.constrain_proportions),
+            ("Use Registration Point for Symbol", |app| {
+                app.session.prefs.use_registration_point_for_symbol = !app.session.prefs.use_registration_point_for_symbol;
+            }),
+            ("Show Contour Gradient", |app| app.session.prefs.show_contour_gradient = !app.session.prefs.show_contour_gradient),
+            ("the East Asian Type unit", |app| app.session.prefs.units_asian_type = "ha".into()),
+            ("the font preview size", |app| app.session.prefs.font_preview_size = "large".into()),
+            ("the recent font limit", |app| app.session.prefs.recent_fonts_count += 1),
+            ("the saved artboard presets", |app| {
+                app.session
+                    .prefs
+                    .new_doc_presets
+                    .push(vectorcraft_engine::cmd::newdoc::DocSettings { name: "Custom Size".into(), ..Default::default() });
+            }),
+            ("the Global Edit settings", |app| app.session.global_edit_options.appearance = !app.session.global_edit_options.appearance),
+            ("the interface direction", |app| app.session.prefs.ui_direction = "rtl".into()),
+            ("the favorite fonts", |app| app.ui.favorite_fonts.push("Test Family".into())),
+            ("the font filters", |app| app.ui.font_filters.variable = !app.ui.font_filters.variable),
+        ];
+        let next = std::rc::Rc::new(Cell::<Option<(&str, Change)>>::new(None));
+        let before_draw = next.clone();
+        let mut panel = Panel::showing(properties_app(), move |app, ui| {
+            if let Some((what, change)) = before_draw.take() {
+                let revision = app.session.active().unwrap().revision;
+                let commands = app.run_count;
+                change(app);
+                assert_eq!(app.run_count, commands, "{what} changes without an app command");
+                assert_eq!(app.session.active().unwrap().revision, revision, "{what} leaves the document revision unchanged");
+            }
+            // The renderer publishes trimming process-wide. This panel uses its own preference.
+            let trim = app.session.prefs.trim_inner_stroke_lobes;
+            vectorcraft_render::effects::stroke::with_trim_inner_lobes(trim, || super::panel_body(app, ui, "properties"));
+        });
+        runs_in(&mut panel, 5);
+        let mut missed = Vec::new();
+        for (what, change) in changes {
+            panel.advance(1.0);
+            runs_in(&mut panel, 3);
+            assert_eq!(runs_in(&mut panel, 3), 0, "idle frames replay the Properties panel before {what} changes");
+            next.set(Some((what, change)));
+            if runs_in(&mut panel, 3) == 0 {
+                missed.push(what);
+            }
+        }
+        assert!(missed.is_empty(), "changed without a command, these replay a stale Properties panel: {missed:?}");
+        panel.advance(1.0);
+        runs_in(&mut panel, 3);
+        assert_eq!(runs_in(&mut panel, 5), 0, "the frames after replay it");
+    }
+
+    /// A saved artboard preset added without a command, with the active artboard's size, names the artboard's size in
+    /// the Artboard tool's Preset menu button in the frames after without input.
+    #[test]
+    fn a_saved_artboard_preset_added_without_a_command_shows_in_the_properties_panel() {
+        let mut app = properties_app();
+        app.select_tool("artboard");
+        let save = std::rc::Rc::new(Cell::new(false));
+        let before_draw = save.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if before_draw.replace(false) {
+                let preset =
+                    vectorcraft_engine::cmd::newdoc::DocSettings { name: "Square Board".into(), width: 200.0, height: 200.0, ..Default::default() };
+                app.session.prefs.new_doc_presets.push(preset);
+            }
+            super::panel_body(app, ui, "properties");
+        });
+        runs_in(&mut panel, 5);
+        assert!(panel.shows("Custom"), "the artboard matches no preset");
+        assert_eq!(runs_in(&mut panel, 1), 0, "idle frames replay Properties");
+        save.set(true);
+        runs_in(&mut panel, 3);
+        assert!(panel.shows("Square Board"), "the Preset menu button names the saved preset");
+    }
+
+    /// A replayed Properties panel still asks for a repaint when the Recently Added font filter's list expires.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replaying_properties_requests_a_repaint_by_the_recently_added_font_deadline() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, SystemTime};
+
+        let mut app = properties_app();
+        let fonts = vectorcraft_text::FontDb::global();
+        let now = SystemTime::now();
+        let until_deadline = Duration::from_secs(3600);
+        app.ui.font_filters.sets.push("recently-added".into());
+        app.canvas.recently_added = Some((fonts.generation(), now, Arc::from(vec!["Test Family".into()]), Some(now + until_deadline)));
+        let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));
+        panel.advance(1.0);
+        runs_in(&mut panel, 5);
+
+        let requested = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&requested);
+        panel.ctx().set_repaint_observer(move |request| {
+            // The long delay distinguishes the font deadline from immediate and animation repaints.
+            if request.viewport_id == egui::ViewportId::ROOT && (until_deadline / 2..=until_deadline).contains(&request.delay) {
+                observed.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(runs_in(&mut panel, 1), 0, "the observed frame only replays Properties");
+        assert!(requested.load(Ordering::Relaxed), "the replay requests a repaint by the font deadline");
+    }
+
+    /// Properties runs without input when the Recently Added font filter's list is due for a recheck.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_recently_added_deadline_passing_runs_properties() {
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime};
+
+        let mut app = properties_app();
+        let fonts = vectorcraft_text::FontDb::global();
+        let now = SystemTime::now();
+        app.ui.font_filters.sets.push("recently-added".into());
+        app.canvas.recently_added = Some((fonts.generation(), now, Arc::from(vec!["Test Family".into()]), Some(now + Duration::from_secs(3600))));
+        let pass_deadline = std::rc::Rc::new(Cell::new(false));
+        let before_draw = pass_deadline.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if before_draw.replace(false) {
+                let (_, asked_at, _, recheck) = app.canvas.recently_added.as_mut().expect("the Recently Added list is cached");
+                *recheck = Some(*asked_at - Duration::from_secs(1));
+            }
+            super::panel_body(app, ui, "properties");
+        });
+        runs_in(&mut panel, 5);
+        assert_eq!(runs_in(&mut panel, 1), 0, "idle frames replay Properties");
+        pass_deadline.set(true);
+        assert!(runs_in(&mut panel, 1) > 0, "a passed Recently Added deadline runs Properties");
+    }
+
+    /// Panel `id` over a document with type in it selected, the Type tool editing the type with the caret at its end,
+    /// after its first frames.
+    fn typing_panel(id: &'static str) -> Panel {
+        let mut panel = panel(id);
+        {
+            let mut app = panel.app();
+            let text = app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+            let text = text["id"].as_u64().expect("text.create answers the new type's id");
+            app.run("select.set", json!({"ids": [text]})).unwrap();
+            app.select_tool("type");
+            app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+        }
+        runs_in(&mut panel, 12);
+        if id == "glyphs" {
+            finish_requested_frames(&mut panel, id);
+        }
+        panel
+    }
+
+    /// Types `text` with the Type tool, as a key typed on the canvas does.
+    fn type_into_canvas(panel: &mut Panel, text: &str) {
+        let mut app = panel.app();
+        let view = app.view_info();
+        app.session.tool_text(text, view).unwrap();
+    }
+
+    /// The texts of the body shown in the last frame, in the order they are drawn.
+    fn shown(panel: &Panel) -> Vec<String> {
+        panel.texts().into_iter().map(|(text, _)| text).collect()
+    }
+
+    /// The texts a frame that runs the body directly, outside its `MemoView`, shows.
+    fn shown_by_a_direct_run(panel: &mut Panel) -> Vec<String> {
+        DIRECT.with(|d| d.set(true));
+        panel.frame();
+        DIRECT.with(|d| d.set(false));
+        shown(panel)
+    }
+
+    /// The memoized panels that follow no reading of a drag of the active tool ([`super::DragShows`]).
+    fn panels_without_drag_readings() -> impl Iterator<Item = &'static str> {
+        super::MEMOIZED.into_iter().filter(|id| super::DragShows::of(id).is_none())
+    }
+
+    /// While the Type tool's typing is open, a memoized panel without a [`super::DragShows`] (Document Info, Glyphs,
+    /// Separations Preview and the others) runs once for each typed character and replays in the frames between
+    /// characters, where it ran in every frame before. After each character it shows what a body run directly shows.
+    #[test]
+    fn typing_replays_the_panels_without_drag_readings_between_characters() {
+        for id in panels_without_drag_readings() {
+            let mut panel = typing_panel(id);
+            let (mut on_keys, mut between_keys) = (0, 0);
+            for _ in 0..10 {
+                type_into_canvas(&mut panel, "x");
+                on_keys += runs_in(&mut panel, 1);
+                if id == "glyphs" {
+                    // The Glyphs grid draws its glyph pictures in batches, in frames it asks for.
+                    finish_requested_frames(&mut panel, id);
+                }
+                between_keys += runs_in(&mut panel, 3);
+                assert_eq!(shown(&panel), shown_by_a_direct_run(&mut panel), "the {id} body shows the typed text's document");
+                runs_in(&mut panel, 1);
+            }
+            assert_eq!(panel.app().session.active().and_then(|d| d.interaction.as_ref()).map(|it| it.label.clone()).as_deref(), Some("Typing"));
+            eprintln!("perf panel={id} typed=10 runs_on_keys={on_keys} runs_between_keys={between_keys}");
+            assert_eq!(on_keys, 10, "each typed character runs {id}");
+            assert_eq!(between_keys, 0, "frames between typed characters replay {id}");
+        }
+    }
+
+    /// Text typed into selected type runs the panels without a [`super::DragShows`] (the CSS Properties panel shows the
+    /// type's new width, the Glyphs panel the glyph at the caret), and so does the typing's end: each then shows what a
+    /// body run directly shows, and the frames after replay it.
+    #[test]
+    fn the_typing_and_its_end_run_the_panels_without_drag_readings() {
+        for id in panels_without_drag_readings() {
+            let mut panel = typing_panel(id);
+            let before = shown(&panel);
+            type_into_canvas(&mut panel, "Wide text");
+            assert!(runs_in(&mut panel, 1) > 0, "the typed text runs {id}");
+            if matches!(id, "cssProperties" | "glyphs") {
+                assert_ne!(shown(&panel), before, "{id} shows the typed text: the type's CSS width, the glyph at the caret");
+            }
+            assert_eq!(shown(&panel), shown_by_a_direct_run(&mut panel), "the {id} body shows the typed text");
+            runs_in(&mut panel, 4);
+            panel.app().session.commit_interaction().unwrap();
+            assert!(!panel.app().session.in_interaction(), "the typing ended");
+            assert!(runs_in(&mut panel, 1) > 0, "the typing's end runs {id}");
+            assert_eq!(shown(&panel), shown_by_a_direct_run(&mut panel), "the {id} body shows the document after the typing");
+            runs_in(&mut panel, 4);
+            assert_eq!(runs_in(&mut panel, 4), 0, "the frames after the typing replay {id}");
+        }
     }
 }

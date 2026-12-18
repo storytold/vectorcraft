@@ -495,6 +495,7 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     let (full, linked) = super::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let rendered = vectorcraft_render::Renderer::new().render(&full, iw, ih, view, &opts);
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
@@ -503,6 +504,9 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     // in another one), and linked files drawn from their previews.
     let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
     if let Some(w) = super::rasterfx::undecoded_warning(failed) {
+        warnings.push(w.into());
+    }
+    if let Some(w) = super::rasterfx::rasterize_band_warning(band_fallbacks) {
         warnings.push(w.into());
     }
     if let Some(w) = super::fonts::substitution_warning(&full) {

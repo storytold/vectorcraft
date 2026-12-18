@@ -700,6 +700,9 @@ impl Renderer {
         let pm = self.finish(&mut mctx, self.raster);
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
         if incomplete {
+            if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
+                self.rasterize_band = Some(crate::RasterizeBand::Rejected);
+            }
             return None;
         }
         Some(pm.data().iter().map(|p| mask_value(p.r, p.g, p.b, p.a, m.clip, m.invert)).collect())
@@ -1067,6 +1070,8 @@ impl Renderer {
                         let source = original.as_ref().map(crate::frame::SourceArt::new);
                         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
                         self.draw_placed_art(ctx, &frame, &art, kept);
+                    } else {
+                        self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
                     }
                 }
             }

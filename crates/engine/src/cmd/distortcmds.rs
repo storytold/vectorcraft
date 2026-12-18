@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Point",
             [],
             None,
-            "{id, t: 0..1 (fraction along the width profile), left, right: side widths in pt, index?: width point to edit or move, adjustAdjoining?: bool (the nearest points either side change their widths in proportion, using the sampled widths for a new point), outIndex?, outLeft, outRight: the outgoing half of the discontinuous point whose incoming half is index, single?: \"incoming\" | \"outgoing\"} → {index}. Without index a point already at t is replaced; a point moved onto another one's t joins it as a discontinuous point (on the side it came from), so the width steps there. With outIndex both halves change in one step and keep their place (t must be theirs); adjustAdjoining then changes the nearest point before from the incoming half and the nearest point after from the outgoing half. single keeps only that half's widths, leaving one continuous point. Creates a uniform profile first if needed. On a stroke whose subpaths are all closed, a width set on either of the matching points at t 0 and 1 sets both. A new point at t 0 or 1 also sets both when they match. When editing a matched seam, adjustAdjoining adjusts each adjoining point once. When editing one adjoining point, adjustAdjoining adjusts the matched seam once. Non-finite width factors are an error.",
+            "{id, t: 0..1 (fraction along the width profile), left, right: side widths in pt, index?: width point to edit or move, adjustAdjoining?: bool (the nearest points either side change their widths in proportion, using the sampled widths for a new point), outIndex?, outLeft, outRight: the outgoing half of the discontinuous point whose incoming half is index, single?: \"incoming\" | \"outgoing\", select?: bool (default false; when true and the stroke changed, select the edited path or compound path if it is not already covered by the selection)} → {index}. Without index a point already at t is replaced; a point moved onto another one's t joins it as a discontinuous point (on the side it came from), so the width steps there. With outIndex both halves change in one step and keep their place (t must be theirs); adjustAdjoining then changes the nearest point before from the incoming half and the nearest point after from the outgoing half. single keeps only that half's widths, leaving one continuous point. Creates a uniform profile first if needed. On a stroke whose subpaths are all closed, a width set on either of the matching points at t 0 and 1 sets both. A new point at t 0 or 1 also sets both when they match. When editing a matched seam, adjustAdjoining adjusts each adjoining point once. When editing one adjoining point, adjustAdjoining adjusts the matched seam once. Non-finite width factors are an error.",
             has_doc,
             width_point_set
         ),
@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Width Point",
             [],
             None,
-            "{id, index | indices: [..]} remove width points (removing the last one leaves a uniform stroke). On a stroke whose subpaths are all closed, removing the point at t 0 or 1 while their widths match sets both to the stroke's weight",
+            "{id, index | indices: [..], select?: bool (default false; when true and the stroke changed, select the edited path or compound path if not already covered by the selection)} remove width points (removing the last one leaves a uniform stroke). On a stroke whose subpaths are all closed, removing the point at t 0 or 1 while their widths match sets both to the stroke's weight",
             has_doc,
             width_point_remove
         ),
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Width Point",
             [],
             None,
-            "{id, index: the width point to copy, t: 0..1 where the copy goes} → {index} (Alt-drag with the Width tool). Landing on another point makes a discontinuous point, as a stroke.widthPoint.set move does",
+            "{id, index: the width point to copy, t: 0..1 where the copy goes, select?: bool (default false; when true and the stroke changed, select the edited path or compound path if not already covered by the selection)} → {index} (Alt-drag with the Width tool). Landing on another point makes a discontinuous point, as a stroke.widthPoint.set move does",
             has_doc,
             width_point_copy
         ),
@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Profile",
             [],
             None,
-            "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform} Selected type paths without ids or id edit their active or top stroke row; explicit item and aligned parameters are not accepted.",
+            "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform, select?: bool (default false; when true and strokes changed, select the changed paths or compound paths if any is not already covered by the selection)} Selected type paths without ids or id edit their active or top stroke row; explicit item and aligned parameters are not accepted.",
             has_doc,
             width_profile_set
         ),
@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Profile Start",
             [],
             None,
-            "{id, start: 0..1 (fraction along closed subpaths where the width profile starts; wraps modulo 1)} → {start}. Moves where the stroke's width profile starts along every closed subpath of a path or compound path (at least one closed subpath required; open subpaths ignore it and keep 0).",
+            "{id, start: 0..1 (fraction along closed subpaths where the width profile starts; wraps modulo 1), select?: bool (default false; when true and the stroke changed, select the edited path or compound path if not already covered by the selection)} → {start}. Moves where the stroke's width profile starts along every closed subpath of a path or compound path (at least one closed subpath required; open subpaths ignore it and keep 0).",
             has_doc,
             width_profile_set_start
         ),
@@ -390,6 +390,27 @@ fn matched_seam(prof: &WidthProfile, closed: bool) -> Option<(f64, f64)> {
     WidthProfile::matched_seam(&prof.points).filter(|_| closed)
 }
 
+/// Run `f` on a copy of the document and commit it as one undo step (`label`) only when `f`
+/// reports changes. When `select` is set and the edited stroke's owner is not already covered by
+/// `sel`, select it inside the same edit step so Cancel and Undo restore the prior selection.
+fn edit_width(s: &mut Session, label: &str, id: NodeId, select: bool, f: impl FnOnce(&mut Document) -> Result<usize>) -> Result<usize> {
+    let mut d = (*s.doc()?.doc).clone();
+    let n = f(&mut d)?;
+    if n > 0 {
+        s.edit(label, |doc, sel| {
+            *doc = d;
+            if select {
+                let owner = stroke_owner(doc, id);
+                if !sel.contains_object(doc, owner) {
+                    sel.set([owner]);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(n)
+}
+
 fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthPoint.set";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -399,6 +420,7 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "left/right must be non-negative widths"));
     }
     let adjust = switch_or(p, "adjustAdjoining", false, C)?;
+    let select = switch_or(p, "select", false, C)?;
     let single = match text_param(p, "single", C)? {
         None => None,
         Some(side @ ("incoming" | "outgoing")) => Some(side == "outgoing"),
@@ -421,7 +443,7 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
     // When the profile comes out as it was, within a rounding error (1e-9), the document and its undo
     // history stay as they are.
     let mut pos = 0;
-    super::overprint::edit_counted(s, "Width Point", |d| {
+    edit_width(s, "Width Point", id, select, |d| {
         let closed = closed_stroke(d, stroke_owner(d, id));
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
@@ -510,10 +532,11 @@ fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthPoint.copy";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let t = f64_req(p, "t", C)?.clamp(0.0, 1.0);
+    let select = switch_or(p, "select", false, C)?;
     // When the profile comes out as it was (the copy replaces a side of a discontinuous point that has
     // its widths already), the document and its undo history stay as they are.
     let mut pos = 0;
-    super::overprint::edit_counted(s, "Copy Width Point", |d| {
+    edit_width(s, "Copy Width Point", id, select, |d| {
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
         if st.profile.is_none() {
@@ -532,6 +555,7 @@ fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
 fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthPoint.remove";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let select = switch_or(p, "select", false, C)?;
     let indices = match (p.get("indices"), p.get("index")) {
         (Some(a), _) => point_indices(a),
         (None, Some(i)) => point_indices(&json!([i])),
@@ -543,7 +567,7 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
     indices.dedup();
     // When nothing changes (a seam point deleted that already has the stroke's weight), the document
     // and its undo history stay as they are.
-    super::overprint::edit_counted(s, "Delete Width Point", |d| {
+    edit_width(s, "Delete Width Point", id, select, |d| {
         let closed = closed_stroke(d, stroke_owner(d, id));
         let st = stroke_mut(d, id)?;
         let before = st.profile.clone();
@@ -585,6 +609,7 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// type paths unless non-null object targets are given. Unchanged strokes record no undo step.
 fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthProfile.set";
+    let select = switch_or(p, "select", false, C)?;
     let profile = match p.get("points") {
         None => return Err(bad(C, "missing points")),
         Some(Value::Null) => None,
@@ -630,16 +655,23 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
     }) {
         return ok();
     }
-    s.edit("Width Profile", |d, _| {
+    s.edit("Width Profile", |d, sel| {
+        let mut changed = vec![];
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
-            if let Some(st) = n.appearance.stroke_mut() {
+            if let Some(st) = n.appearance.stroke_mut()
+                && (st.profile != profile || (profile.is_none() && st.profile_start_norm() != 0.0))
+            {
                 let had_profile = st.profile.is_some();
                 st.profile = profile.clone();
                 if !had_profile || st.profile.is_none() {
                     st.profile_start = 0.0;
                 }
+                changed.push(*id);
             }
+        }
+        if select && !changed.is_empty() && changed.iter().any(|id| !sel.contains_object(d, *id)) {
+            sel.set(changed.iter().copied());
         }
         Ok(())
     })?;
@@ -653,8 +685,9 @@ fn width_profile_set_start(s: &mut Session, p: &Value) -> Result<Value> {
     if !raw.is_finite() {
         return Err(bad(C, "`start` must be a finite number"));
     }
+    let select = switch_or(p, "select", false, C)?;
     let start = normalize_profile_start(raw);
-    super::overprint::edit_counted(s, "Width Profile Start", |d| {
+    edit_width(s, "Width Profile Start", id, select, |d| {
         let owner = stroke_owner(d, id);
         if !has_closed_subpath(d, owner) {
             return Err(bad(C, "path must have a closed subpath"));
