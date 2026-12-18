@@ -310,6 +310,38 @@ fn gltf_and_usda_write_each_parts_roughness_and_metallic() {
     assert_eq!(o.lines().filter(|line| line.starts_with("usemtl ")).collect::<Vec<_>>(), ["usemtl Material_1", "usemtl Material_1"]);
 }
 
+/// An export keeps the symbol readers of the last effect's faces only, however many lists of
+/// graphics its parts carry, and a list read again keeps its reader.
+#[test]
+fn texture_reads_keep_the_readers_used_last() {
+    let doc = Document::new(612.0, 792.0);
+    let list = |x: f64| MeshGraphics {
+        face: vectorcraft_render::effects::PlanarFace::Front,
+        graphics: vec![MappedGraphic {
+            symbol: "Mark".into(),
+            face: vectorcraft_render::effects::PlanarFace::Front,
+            x,
+            y: 0.0,
+            scale: 100.0,
+            rotation: 0.0,
+        }],
+        center: craft_geom::Point::ZERO,
+        art: vec![],
+        opacity: 1.0,
+        object: 1.0,
+    };
+    let mut reads = TextureReads::default();
+    let kept = |reads: &TextureReads<'_>| reads.readers.iter().map(|(l, _)| l.first().map_or(-1.0, |g| g.x)).collect::<Vec<_>>();
+    for x in [1.0, 2.0, 3.0, 1.0] {
+        reads.reader(&doc, &list(x));
+    }
+    assert_eq!(kept(&reads), [2.0, 3.0, 1.0], "a list read again is used last");
+    for x in 4..1000 {
+        reads.reader(&doc, &list(f64::from(x)));
+    }
+    assert_eq!(kept(&reads), [997.0, 998.0, 999.0], "only the readers used last are kept");
+}
+
 /// Parts in the default material write what they wrote before materials existed.
 #[test]
 fn the_default_material_writes_the_earlier_factors() {

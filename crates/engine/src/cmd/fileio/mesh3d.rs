@@ -508,7 +508,8 @@ fn usda(stem: &str, scene: &Scene) -> String {
 /// over the bounds of the art points of its corners, `size` pixels along the longer side. Parts with
 /// the same color, face, graphics and bounds share one picture. `pixels` counts the pixels drawn so
 /// far, and every call of one export shares it: an error when it passes [`MAX_TEXTURE_PIXELS`].
-/// The pictures read their symbols through `reads`, which every call of one export shares too.
+/// The pictures read their symbols through `reads`, which every call of one export shares too
+/// ([`TextureReads`]).
 pub(crate) fn textures<'a>(
     doc: &'a Document,
     parts: &[SolidMesh],
@@ -574,25 +575,37 @@ pub fn draws_textures(doc: &Document, parts: &[SolidMesh]) -> bool {
     })
 }
 
+/// The readers [`TextureReads`] keeps: one for each face (front, back and side) of the 3D effect
+/// whose parts are being drawn.
+const KEPT_READERS: usize = 3;
+
 /// The symbol reads of one export's texture pictures: one reader for each list of graphics on a
 /// face, so the parts that list's effect draws read each symbol once within one work limit, as the
-/// canvas reads them for the effect.
+/// canvas reads them for the effect. An effect's parts come one after another, and only the
+/// [`KEPT_READERS`] readers used last are kept, with the art they read: the art read for earlier
+/// effects is dropped, so the export holds at most that many effects' art however many it draws.
 #[derive(Default)]
 pub(crate) struct TextureReads<'a> {
+    /// The readers, the one used last at the end.
     readers: Vec<(Vec<MappedGraphic>, SymbolArt<'a>)>,
 }
 
 impl<'a> TextureReads<'a> {
-    /// The reader of `g`'s list of graphics, made the first time that list is read.
+    /// The reader of `g`'s list of graphics, made when that list is not among the readers kept;
+    /// making one drops the reader used longest ago when [`KEPT_READERS`] are kept already.
     fn reader(&mut self, doc: &'a Document, g: &MeshGraphics) -> &mut SymbolArt<'a> {
-        let k = match self.readers.iter().position(|(list, _)| *list == g.graphics) {
-            Some(k) => k,
+        let reader = match self.readers.iter().position(|(list, _)| *list == g.graphics) {
+            Some(k) => self.readers.remove(k),
             None => {
-                self.readers.push((g.graphics.clone(), SymbolArt::new(Some(doc))));
-                self.readers.len() - 1
+                if self.readers.len() >= KEPT_READERS {
+                    self.readers.remove(0);
+                }
+                (g.graphics.clone(), SymbolArt::new(Some(doc)))
             }
         };
-        &mut self.readers[k].1
+        self.readers.push(reader);
+        let last = self.readers.len() - 1;
+        &mut self.readers[last].1
     }
 }
 
