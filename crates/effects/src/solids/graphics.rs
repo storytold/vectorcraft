@@ -24,7 +24,7 @@
 //! graphics with the back.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
 
 /// The effect parameter that holds the graphics.
@@ -288,19 +288,24 @@ struct Piece {
     blend: BlendMode,
 }
 
-/// Cached symbol reads for one effect evaluation. All reads share a work budget, and a read
-/// that exhausts it leaves later uncached reads without capacity.
-pub(crate) struct SymbolArt<'a> {
+/// Cached symbol reads for one effect evaluation, or for the texture pictures of one 3D export
+/// ([`mesh_graphics_art`]). All reads share a work budget, and a read that exhausts it leaves later
+/// uncached reads without capacity.
+pub struct SymbolArt<'a> {
     doc: Option<&'a Document>,
     /// Work charged by successful and failed reads, capped at [`MAX_WORK`].
     work: usize,
     read: HashMap<&'a str, Result<Arc<Vec<Piece>>, String>>,
+    /// The art boxes that 9-slice guides cut, measured once for all reads.
+    boxes: Option<SymbolBoxes<'a>>,
+    /// The symbols whose art `boxes` may measure, already charged to `work`.
+    measured: HashSet<String>,
 }
 
 impl<'a> SymbolArt<'a> {
     /// Start an evaluation with the document that supplies its symbols, if available.
-    pub(crate) fn new(doc: Option<&'a Document>) -> Self {
-        Self { doc, work: 0, read: HashMap::new() }
+    pub fn new(doc: Option<&'a Document>) -> Self {
+        Self { doc, work: 0, read: HashMap::new(), boxes: doc.map(|d| d.symbol_boxes().quick()), measured: HashSet::new() }
     }
 
     /// The document used to resolve the effect's graphics.
@@ -313,10 +318,11 @@ impl<'a> SymbolArt<'a> {
         if let Some(read) = self.read.get(name) {
             return Some(read.clone());
         }
-        let doc = self.doc?;
+        let (doc, boxes) = (self.doc?, self.boxes.as_ref()?);
         let symbol = doc.symbols.iter().find(|s| s.name == name)?;
         // Keep the work spent even when the read fails. Exceeding the limit exhausts the budget.
-        let read = pieces_of(doc, symbol, &mut self.work).map(Arc::new);
+        let mut reading = Reading { work: &mut self.work, boxes, measured: &mut self.measured };
+        let read = pieces_in(doc, symbol, &mut reading).map(Arc::new);
         self.read.insert(symbol.name.as_str(), read.clone());
         Some(read)
     }
@@ -327,12 +333,14 @@ impl<'a> SymbolArt<'a> {
 /// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden objects, guides, clipping paths and images are left out, and clipping
 /// groups draw their art unclipped.
 ///
-/// `work` counts the objects visited so far, hidden ones included, the members of each compound
-/// path, and for each symbol instance the objects of the symbol's art, counted before that art is
-/// copied, plus the estimated objects created by 9-slice placement. Callers that read several
+/// The work of `cx` counts the objects visited so far, hidden ones included, the members of each
+/// compound path, and for each symbol instance the objects of the symbol's art, counted before that
+/// art is copied, plus the estimated objects created by 9-slice placement. The first instance of a
+/// symbol with 9-slice guides also counts the objects of every symbol art its guides are measured
+/// from, hidden ones included, once for all reads that share `cx`'s boxes. Callers that read several
 /// graphics share the count. Exceeding [`MAX_WORK`] exhausts the budget and returns an error,
 /// whether or not the art paints anything.
-fn pieces_of(doc: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Piece>, String> {
+fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Result<Vec<Piece>, String> {
     fn spend(work: &mut usize, steps: u64) -> Result<(), String> {
         let total = u64::try_from(*work).unwrap_or(u64::MAX).saturating_add(steps);
         match usize::try_from(total) {
@@ -346,32 +354,53 @@ fn pieces_of(doc: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Pi
             }
         }
     }
-    /// Counts the objects of `art` with its opacity masks' art, including ruler guides,
-    /// stopping as soon as the count passes what is left of [`MAX_WORK`].
-    fn spend_on_art(work: &mut usize, art: &Node) -> Result<(), String> {
-        fn count_within(art: &Node, room: u64) -> Option<u64> {
-            let mut count = 0u64;
-            let flow = art.try_walk(&mut |c| {
-                count += 1;
-                if count > room {
-                    return ControlFlow::Break(());
+    /// The objects of `art` with its opacity masks' art, including ruler guides, giving `placed`
+    /// the symbol of each instance among them outside unlinked masks, whose art the guides do not
+    /// measure or place. `None` as soon as the count passes `room`.
+    fn count_within(art: &Node, room: u64, placed: &mut dyn FnMut(&str)) -> Option<u64> {
+        let mut count = 0u64;
+        let flow = art.try_walk(&mut |c| {
+            count += 1;
+            if count > room {
+                return ControlFlow::Break(());
+            }
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+                placed(symbol);
+            }
+            if let Some(m) = &c.extras().mask {
+                let mut skip = |_: &str| {};
+                let placed: &mut dyn FnMut(&str) = if m.linked { &mut *placed } else { &mut skip };
+                match count_within(&m.art, room.saturating_sub(count), placed) {
+                    Some(k) => count += k,
+                    None => return ControlFlow::Break(()),
                 }
-                if let Some(m) = &c.extras().mask {
-                    match count_within(&m.art, room.saturating_sub(count)) {
-                        Some(k) => count += k,
-                        None => return ControlFlow::Break(()),
-                    }
-                }
-                ControlFlow::Continue(())
-            });
-            flow.is_continue().then_some(count)
-        }
+            }
+            ControlFlow::Continue(())
+        });
+        flow.is_continue().then_some(count)
+    }
+    /// Counts the objects of `art` as [`count_within`] does, stopping as soon as the count passes
+    /// what is left of [`MAX_WORK`].
+    fn spend_on_art(work: &mut usize, art: &Node, placed: &mut dyn FnMut(&str)) -> Result<(), String> {
         let room = u64::try_from(MAX_WORK.saturating_sub(*work)).unwrap_or(u64::MAX);
-        let Some(count) = count_within(art, room) else {
+        let Some(count) = count_within(art, room, placed) else {
             *work = MAX_WORK;
             return Err(TOO_MANY_OBJECTS.into());
         };
         spend(work, count)
+    }
+    /// Counts the art that `cx`'s boxes measure to cut symbol `name` at its 9-slice guides: its own
+    /// art and the art of every symbol it places at any depth, each symbol once for all reads.
+    fn spend_on_boxes(name: &str, cx: &mut Reading<'_, '_>) -> Result<(), String> {
+        let mut todo = vec![name.to_owned()];
+        while let Some(name) = todo.pop() {
+            if !cx.measured.insert(name.clone()) {
+                continue;
+            }
+            let Some(s) = cx.boxes.symbol(&name) else { continue };
+            spend_on_art(cx.work, &s.art, &mut |placed| todo.push(placed.to_owned()))?;
+        }
+        Ok(())
     }
     fn walk(
         doc: &Document,
@@ -380,9 +409,9 @@ fn pieces_of(doc: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Pi
         xf: Affine,
         (depth, level): (usize, usize),
         out: &mut Vec<Piece>,
-        work: &mut usize,
+        cx: &mut Reading<'_, '_>,
     ) -> Result<(), String> {
-        spend(work, 1)?;
+        spend(cx.work, 1)?;
         if !n.visible || n.is_guide() {
             return Ok(());
         }
@@ -393,7 +422,7 @@ fn pieces_of(doc: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Pi
         let shape = match &n.kind {
             NodeKind::Path { path, rule, clipping: false, .. } => Some((path.clone(), *rule)),
             NodeKind::Compound { children, rule } => {
-                spend(work, u64::try_from(children.len()).unwrap_or(u64::MAX))?;
+                spend(cx.work, u64::try_from(children.len()).unwrap_or(u64::MAX))?;
                 Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
             }
             NodeKind::Text(_) => {
@@ -401,7 +430,7 @@ fn pieces_of(doc: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Pi
                     // The outlines take the type's place, with its opacity.
                     outlined.visible = true;
                     outlined.opacity = n.opacity;
-                    walk(doc, &outlined, outer, xf, (depth, level + 1), out, work)?;
+                    walk(doc, &outlined, outer, xf, (depth, level + 1), out, cx)?;
                 }
                 None
             }
@@ -413,25 +442,28 @@ fn pieces_of(doc: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Pi
                     // The instance shows its own changes to a dynamic symbol's art, and a symbol
                     // with 9-slice guides is placed through them, as the canvas draws it. The
                     // pieces are not clipped, so paths that cross a guide are cut at it. The
-                    // symbol's objects are charged before its art is copied, and the placement
-                    // estimate is charged before the guides place the art.
-                    spend_on_art(work, &s.art)?;
+                    // symbol's objects are charged before its art is copied, the art its guides
+                    // are measured from before it is measured, and the placement estimate before
+                    // the guides place the art. Every read shares one set of measured boxes. The
+                    // estimate is within [`MAX_WORK`], below the most objects a placement makes.
+                    spend_on_art(cx.work, &s.art, &mut |_| {})?;
+                    if doc.symbol_nine_slice(symbol).is_some() {
+                        spend_on_boxes(symbol, cx)?;
+                    }
                     let art = vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n);
-                    if let Some(slices) = doc.symbol_slice_map(symbol, *at) {
-                        spend(work, slices.most_placed_unclipped(&art, doc))?;
-                        let Some(placed) = doc.place_symbol_art_unclipped(symbol, &art, *at) else {
-                            return Err(TOO_MANY_OBJECTS.into());
-                        };
-                        walk(doc, &placed, opacity, xf, (depth + 1, level + 1), out, work)?;
+                    if let Some(slices) = cx.boxes.slice_map(symbol, *at).map(|m| m.unclipped()) {
+                        spend(cx.work, slices.most_placed_with(&art, cx.boxes))?;
+                        let placed = slices.place_with(&art, cx.boxes);
+                        walk(doc, &placed, opacity, xf, (depth + 1, level + 1), out, cx)?;
                     } else {
-                        walk(doc, &art, opacity, xf * *at, (depth + 1, level + 1), out, work)?;
+                        walk(doc, &art, opacity, xf * *at, (depth + 1, level + 1), out, cx)?;
                     }
                 }
                 None
             }
             _ => {
                 for c in n.children().into_iter().flatten() {
-                    walk(doc, c, opacity, xf, (depth, level + 1), out, work)?;
+                    walk(doc, c, opacity, xf, (depth, level + 1), out, cx)?;
                 }
                 None
             }
@@ -466,8 +498,17 @@ fn pieces_of(doc: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Pi
         Ok(())
     }
     let mut out = vec![];
-    walk(doc, &symbol.art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out, work)?;
+    walk(doc, &symbol.art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out, cx)?;
     Ok(out)
+}
+
+/// The state [`pieces_in`] reads a symbol's art with: the work charged so far, the boxes that
+/// 9-slice guides are measured with, and the symbols whose art those boxes may measure that are
+/// already charged.
+struct Reading<'r, 'a> {
+    work: &'r mut usize,
+    boxes: &'r SymbolBoxes<'a>,
+    measured: &'r mut HashSet<String>,
 }
 
 /// `path` through `map`: exactly for an affine map, otherwise with each curve cut into
@@ -697,14 +738,14 @@ impl MeshGraphics {
 
 /// The art `graphics` draws on its face, flat in the art's plane, unshaded and unclipped: each
 /// graphic's fills and stroke outlines at its place ([`MappedGraphic`]), back to front, as one
-/// group of objects with id `id`. A graphic whose symbol `doc` does not have, or whose art is past
-/// the limits of [`pieces_of`], is left out, as the canvas leaves it out. The graphics share
-/// one work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws
-/// more than [`MAX_ELEMENTS`] path elements together.
-pub fn mesh_graphics_art(doc: &Document, id: NodeId, graphics: &MeshGraphics) -> Result<Option<Node>, String> {
+/// group of objects with id `id`. A graphic whose symbol the document of `symbols` does not have,
+/// or whose art is past the limits of [`pieces_in`], is left out, as the canvas leaves it out.
+/// Every call that shares `symbols` (the pictures of one export) reads each symbol once, within one
+/// work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws more than
+/// [`MAX_ELEMENTS`] path elements together.
+pub fn mesh_graphics_art(symbols: &mut SymbolArt<'_>, id: NodeId, graphics: &MeshGraphics) -> Result<Option<Node>, String> {
     let mut children = vec![];
     let mut elements = 0usize;
-    let mut symbols = SymbolArt::new(Some(doc));
     for g in graphics.graphics.iter().filter(|g| g.face == graphics.face) {
         let Some(Ok(pieces)) = symbols.pieces(&g.symbol) else { continue };
         let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { continue };
@@ -750,7 +791,7 @@ struct Unrolled {
 /// The areas of `graphics` on `face` (the front, for Revolve's side; Extrude & Bevel's side;
 /// Inflate's front or back) placed on the unrolled side surface, or in the art's plane about the
 /// center of the object's bounds, cut into straight pieces. A graphic with a missing symbol,
-/// or whose art is past the limits of [`pieces_of`], is left out. `None` when the pieces
+/// or whose art is past the limits of [`pieces_in`], is left out. `None` when the pieces
 /// take more than [`MAX_ELEMENTS`] points together.
 fn unrolled(symbols: &mut SymbolArt<'_>, graphics: &[MappedGraphic], face: PlanarFace) -> Option<Vec<Unrolled>> {
     let mut pieces = vec![];

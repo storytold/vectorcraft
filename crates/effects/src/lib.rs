@@ -121,7 +121,7 @@ pub use solids::{
     validate_three_d_in, validate_three_d_params, view_options, with_graphic,
 };
 pub use solids::{
-    GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, appearance_graphic_symbols, exports_three_d, graphic_fitting_scale,
+    GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, SymbolArt, appearance_graphic_symbols, exports_three_d, graphic_fitting_scale,
     graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol,
 };
 pub use solids::{

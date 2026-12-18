@@ -29,7 +29,7 @@ use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_render::effects::{MeshGraphics, SolidMesh};
+use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, SolidMesh, SymbolArt};
 
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
 pub const FORMATS_3D: [&str; 4] = ["usda", "usdz", "gltf", "obj"];
@@ -508,7 +508,14 @@ fn usda(stem: &str, scene: &Scene) -> String {
 /// over the bounds of the art points of its corners, `size` pixels along the longer side. Parts with
 /// the same color, face, graphics and bounds share one picture. `pixels` counts the pixels drawn so
 /// far, and every call of one export shares it: an error when it passes [`MAX_TEXTURE_PIXELS`].
-pub(crate) fn textures(doc: &Document, parts: &[SolidMesh], size: u32, pixels: &mut u64) -> Result<Vec<Option<Texture>>, String> {
+/// The pictures read their symbols through `reads`, which every call of one export shares too.
+pub(crate) fn textures<'a>(
+    doc: &'a Document,
+    parts: &[SolidMesh],
+    size: u32,
+    pixels: &mut u64,
+    reads: &mut TextureReads<'a>,
+) -> Result<Vec<Option<Texture>>, String> {
     let mut renderer: Option<vectorcraft_render::Renderer> = None;
     // Each picture drawn: the part it was drawn for, its bounds, and the PNG with its opacity map
     // (`None`: nothing drawn).
@@ -530,7 +537,7 @@ pub(crate) fn textures(doc: &Document, parts: &[SolidMesh], size: u32, pixels: &
         let png = match drawn.iter().find(same) {
             Some((_, _, png)) => png.clone(),
             None => {
-                let png = match vectorcraft_render::effects::mesh_graphics_art(doc, NodeId(0), g)? {
+                let png = match vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g)? {
                     None => None,
                     Some(art) => {
                         *pixels = pixels.saturating_add(u64::from(w) * u64::from(h));
@@ -556,13 +563,37 @@ pub(crate) fn textures(doc: &Document, parts: &[SolidMesh], size: u32, pixels: &
 }
 
 /// Does [`textures`] draw a picture for one of `parts`: a part with graphics whose corners span an
-/// area and whose graphics draw something? Nothing is rendered.
+/// area and whose graphics draw something? Nothing is rendered, and the parts read their symbols as
+/// [`textures`] reads them.
 pub fn draws_textures(doc: &Document, parts: &[SolidMesh]) -> bool {
+    let mut reads = TextureReads::default();
     parts.iter().any(|p| {
-        p.graphics
-            .as_ref()
-            .is_some_and(|g| texture_frame(g).is_some() && matches!(vectorcraft_render::effects::mesh_graphics_art(doc, NodeId(0), g), Ok(Some(_))))
+        p.graphics.as_ref().is_some_and(|g| {
+            texture_frame(g).is_some() && matches!(vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g), Ok(Some(_)))
+        })
     })
+}
+
+/// The symbol reads of one export's texture pictures: one reader for each list of graphics on a
+/// face, so the parts that list's effect draws read each symbol once within one work limit, as the
+/// canvas reads them for the effect.
+#[derive(Default)]
+pub(crate) struct TextureReads<'a> {
+    readers: Vec<(Vec<MappedGraphic>, SymbolArt<'a>)>,
+}
+
+impl<'a> TextureReads<'a> {
+    /// The reader of `g`'s list of graphics, made the first time that list is read.
+    fn reader(&mut self, doc: &'a Document, g: &MeshGraphics) -> &mut SymbolArt<'a> {
+        let k = match self.readers.iter().position(|(list, _)| *list == g.graphics) {
+            Some(k) => k,
+            None => {
+                self.readers.push((g.graphics.clone(), SymbolArt::new(Some(doc))));
+                self.readers.len() - 1
+            }
+        };
+        &mut self.readers[k].1
+    }
 }
 
 /// The part of the art's plane a picture of `g` covers: the bounds of its corners' art points, when
