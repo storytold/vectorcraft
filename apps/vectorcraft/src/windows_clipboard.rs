@@ -140,4 +140,16 @@ mod tests {
         remove_key_receipts(&mut receipts, &[1]);
         assert_eq!(receipts.iter().map(|offer| offer.as_ref().map(|offer| offer.sequence)).collect::<Vec<_>>(), [None, Some(12)]);
     }
+
+    #[test]
+    fn successive_app_filters_remove_receipts_by_sorted_original_event_slots() {
+        let receipt = |sequence| Some(ClipboardStamp { sequence, owner: Some(1), formats: None });
+        let mut receipts = vec![receipt(10), receipt(11), receipt(12), receipt(13)];
+
+        // The input capture removed a non-key at original slot 1; layout text then removed
+        // compacted slot 1, remapped to original slot 2. The app reports both original slots.
+        remove_key_receipts(&mut receipts, &[1, 2]);
+
+        assert_eq!(receipts.iter().map(|offer| offer.as_ref().map(|offer| offer.sequence)).collect::<Vec<_>>(), [Some(10), Some(13)]);
+    }
 }
