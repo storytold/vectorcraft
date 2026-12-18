@@ -79,14 +79,25 @@ fn box_of(c: &Node, b: Option<Rect>) -> Rect {
 
 impl Renderer {
     /// What is kept about the members of `n`, a group or layer being drawn. `None` when it has few,
-    /// and for art that is not measured before it is drawn, such as the art of a symbol.
+    /// for art that is not measured before it is drawn, such as the art of a symbol, and for the
+    /// layer whose boxes [`Renderer::flat_layer_bounds`] keeps ([`Self::keeps_flat_boxes`]).
     pub(crate) fn members_of(&mut self, n: &Node) -> Option<Rc<Members>> {
         many(n)?;
+        if self.keeps_flat_boxes(n) {
+            return None;
+        }
         let stamp = self.stamp;
         let e = self.geom.get_mut(&geom_key(n)).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n))?;
         let members = e.members.get_or_insert_with(|| Rc::new(Members::new(stamp)));
         members.drawn.set(stamp);
         Some(members.clone())
+    }
+
+    /// Whether `n` is the layer whose member boxes [`Renderer::flat_layer_bounds`] keeps: the only
+    /// layer of the document, of plain paths. It keeps no [`Members`] as well, so that a layer keeps
+    /// one list of boxes; a frame that cannot draw it through those boxes looks at every member.
+    pub(super) fn keeps_flat_boxes(&self, n: &Node) -> bool {
+        self.flat_layer_bounds.as_ref().is_some_and(|b| b.children.is_some() && std::ptr::eq(b.layer.as_ptr(), n))
     }
 
     /// [`Self::members_of`] with the boxes of the members. Those that were not measured with `n`

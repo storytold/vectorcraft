@@ -177,7 +177,7 @@ impl Renderer {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
                 // An Image Trace object's hidden source image shows in some of its views.
                 let source = a.extras().trace.is_some().then(|| children.first()).flatten();
-                members = many(a).map(|_| Rc::new(Members::new(self.stamp)));
+                members = many(a).filter(|_| !self.keeps_flat_boxes(a)).map(|_| Rc::new(Members::new(self.stamp)));
                 let mut acc = self.measure_members(symbols, children, source, members.as_deref(), patch)?;
                 // A group with a Pathfinder effect also takes in the effect's result, which can draw past
                 // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
@@ -194,12 +194,17 @@ impl Renderer {
                     }
                 }
                 if collect_flat {
-                    // The boxes of the members ([`Members`]) when every member is a visible plain path.
-                    let boxes = members
+                    // When every member is a visible plain path, the boxes measured for [`Members`] go
+                    // to the flat layer instead, which keeps no `Members` ([`Self::keeps_flat_boxes`]).
+                    let boxes: Option<Arc<[Rect]>> = members
                         .as_deref()
                         .map(Members::boxes)
-                        .filter(|b| b.iter().all(kurbo::Rect::is_finite) && children.iter().all(|c| flat_layer_path(c)));
-                    self.flat_layer_bounds = Some(FlatLayerBounds { layer: Arc::downgrade(a), children: boxes.map(Arc::from) });
+                        .filter(|b| b.iter().all(kurbo::Rect::is_finite) && children.iter().all(|c| flat_layer_path(c)))
+                        .map(Arc::from);
+                    if boxes.is_some() {
+                        members = None;
+                    }
+                    self.flat_layer_bounds = Some(FlatLayerBounds { layer: Arc::downgrade(a), children: boxes });
                 }
                 acc
             }
@@ -280,7 +285,8 @@ impl Renderer {
         for c in items.iter().filter(|c| c.visible) {
             let _mode = enter_layer(c);
             // Members use cached bounds; generated pieces stay outside the geometry cache.
-            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch, None) } else { brush_fx::cull_bounds(symbols, c) };
+            let b =
+                if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch, None) } else { brush_fx::cull_bounds(symbols, c) };
             acc = craft_geom::union_opt(acc, b);
             if patch.is_some_and(Frame::patch_rejected) {
                 return None;
