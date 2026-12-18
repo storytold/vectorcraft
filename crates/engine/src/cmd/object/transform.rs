@@ -230,7 +230,7 @@ fn apply_transform_moving_guides(
     // this preview marker, explicit-ID commands, copies, anchor edits and selections without a key
     // retain the established single-matrix path.
     let has_selected_anchors = objects && !copy && !s.doc()?.selection.anchors.is_empty();
-    let each_key = s.prefs.transform_key_object_each
+    let each_key = (s.replaying() || label == "Transform Again" || s.prefs.transform_key_object_each)
         && bool_or(p, "keyObjectEach", false)
         && objects
         && p.get("ids").is_none_or(Value::is_null)
@@ -394,6 +394,11 @@ fn apply_transform_moving_guides(
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
+        // Preserve the mode for Transform Again. Its stored option is an authored result, while a
+        // fresh preview still requires the live preference at its tool entry point.
+        if bool_or(p, "keyObjectEach", false) {
+            options["keyObjectEach"] = json!(true);
+        }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
             options["guideBox"] = json!(turn_box);

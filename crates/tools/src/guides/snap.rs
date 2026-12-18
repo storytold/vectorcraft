@@ -190,10 +190,22 @@ impl PointSnap {
     /// [`Self::scaling`] for the selection's bounding box: with Smart Guides and Use Preview
     /// Bounds on, the selection's geometric bounds are the edges that line up.
     pub fn scaling_selection(cx: &ToolContext) -> Self {
+        Self::scaling_selection_for(cx, &cx.selection.objects)
+    }
+
+    /// Selection-tool box scaling uses key-object edges only when the matching transform mode is active.
+    /// Other scaling callers keep full-selection snapping.
+    pub fn scaling_key_selection(cx: &ToolContext) -> Self {
+        let ids =
+            if crate::select::key_object_each_enabled(cx) { vec![cx.selection.key.expect("checked above")] } else { cx.selection.objects.clone() };
+        Self::scaling_selection_for(cx, &ids)
+    }
+
+    fn scaling_selection_for(cx: &ToolContext, ids: &[NodeId]) -> Self {
         let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
         if snap.targets.is_some() && cx.smart_guides && cx.preview_bounds {
             let geometric = vectorcraft_effects::preview::Measure { preview: false, ..cx.bounds_measure() };
-            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &cx.selection.objects, geometric);
+            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(cx.doc, ids, geometric);
         }
         snap
     }

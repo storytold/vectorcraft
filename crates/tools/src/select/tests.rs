@@ -29,6 +29,13 @@ fn selection_box_drag_uses_the_key_object_box_only_when_enabled() {
             snap_to_grid: false,
             ..cx(&d, &selection, &p)
         };
+        assert_eq!(selection_box(&c).unwrap().rect, Rect::new(0.0, 0.0, 400.0, 400.0));
+        if enabled {
+            assert_eq!(shown_transform_box(&c).unwrap().rect, Rect::new(0.0, 0.0, 200.0, 200.0));
+            assert_eq!(shown_box(&c).unwrap().rect, selection_box(&c).unwrap().rect, "shape-widget bounds stay full-selection");
+        } else {
+            assert_eq!(shown_transform_box(&c), shown_box(&c));
+        }
         assert!(crate::select::bbox_handle_at(&c, handle), "enabled={enabled}");
         let mut tool = SelectionTool::default();
         assert_eq!(tool.pointer(&c, &ev(PointerKind::Down, handle.x, handle.y)), vec![Action::Begin("Scale".into())]);

@@ -894,6 +894,11 @@ pub(crate) fn lone_anchors(cx: &ToolContext, read: impl FnOnce() -> std::sync::A
 /// anchor selected, so Cmd/Ctrl lending the Selection tool doesn't scale it by hidden handles (#4980).
 /// The shape tools press it too (#5477).
 pub(crate) fn shown_box(cx: &ToolContext) -> Option<OrientedBox> {
+    (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| selection_box(cx)).flatten()
+}
+
+/// The key-aware box used by the Selection tool's drawn and hit-tested transform handles.
+pub(crate) fn shown_transform_box(cx: &ToolContext) -> Option<OrientedBox> {
     (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| transform_selection_box(cx)).flatten()
 }
 
@@ -1409,12 +1414,12 @@ fn shear_strip(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<Handle> {
 /// Whether the current selection's bounding-box handle is under `p`, using the same geometry as
 /// the Selection tool's press handling.
 pub fn bbox_handle_at(cx: &ToolContext, p: Point) -> bool {
-    shown_box(cx).is_some_and(|b| matches!(box_hit(cx, &b, p), Some(BoxHit::Handle(_))))
+    shown_transform_box(cx).is_some_and(|b| matches!(box_hit(cx, &b, p), Some(BoxHit::Handle(_))))
 }
 
 /// Where the shown bounding box's handles are, in document points: the places [`bbox_handle_at`] answers around.
 pub fn bbox_handle_points(cx: &ToolContext) -> Vec<Point> {
-    shown_box(cx).map(|b| crate::bbox::Handle::ALL.map(|h| b.to_doc() * h.pos(b.rect)).to_vec()).unwrap_or_default()
+    shown_transform_box(cx).map(|b| crate::bbox::Handle::ALL.map(|h| b.to_doc() * h.pos(b.rect)).to_vec()).unwrap_or_default()
 }
 
 /// How near (screen points) the pointer must come to an object's centre or anchor for Smart Guides
@@ -2293,7 +2298,7 @@ impl Tool for SelectionTool {
         if typewidget::over_widget(cx, p) {
             return Cursor::TypeWidget;
         }
-        let bx = shown_box(cx);
+        let bx = shown_transform_box(cx);
         if let Some(bx) = bx {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(h)) => return handle_cursor(h, bx.angle - cx.view_angle()),
@@ -2402,7 +2407,7 @@ impl SelectionTool {
     }
 
     fn press_shear_edge(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
-        let bx = shown_box(cx)?;
+        let bx = shown_transform_box(cx)?;
         let handle = shear_edge(cx, &bx, ev.pos, ev.mods)?;
         self.last_backquote = false;
         self.last_box_alt = false;
@@ -2481,7 +2486,7 @@ pub fn selects_behind_at(cx: &ToolContext, p: Point) -> bool {
     // there is lent.
     let live = vectorcraft_doc::hit::live_inputs();
     let behind = painted_bounds(cx).is_some_and(|b| b.inflate(tol, tol).contains(p))
-        && !shown_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some())
+        && !shown_transform_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some())
         && {
             let stack = under_pointer(cx, p);
             stack.len() > 1 && lowest_selected(&stack).is_some()
@@ -2855,7 +2860,7 @@ impl SelectionTool {
             self.state = State::Idle;
             return Some(vec![]);
         }
-        if let Some(bx) = shown_box(cx) {
+        if let Some(bx) = shown_transform_box(cx) {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(handle)) => {
                     let is_area = |id: &NodeId| cx.doc.node(*id).is_some_and(is_area_type);
@@ -2865,7 +2870,7 @@ impl SelectionTool {
                     // What the handle moves snaps as a dragged point does: to pixels or the
                     // grid, else with Smart Guides to the other objects, else with Snap to
                     // Point to their anchors; the ruler guides with Snap to Point.
-                    self.targets = Some(PointSnap::scaling_selection(cx));
+                    self.targets = Some(PointSnap::scaling_key_selection(cx));
                     self.last_backquote = false;
                     self.last_box_pos = None;
                     self.state = State::Scaling { handle, bx, areas };

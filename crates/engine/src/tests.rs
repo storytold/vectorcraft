@@ -312,6 +312,14 @@ fn key_object_transform_each_is_opt_in_and_keeps_each_objects_center() {
     assert_eq!(((off_b.x0 + off_b.x1) / 2.0, (off_b.y0 + off_b.y1) / 2.0), (10.0, 50.0));
     assert_eq!(bounds(&off, a).width(), 20.0);
 
+    // A replayed tool record carries the mode it authored even if the live preference later changed.
+    let (mut replay, _, replay_b) = make();
+    replay.set_replaying(true);
+    replay.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
+    replay.set_replaying(false);
+    let replayed = bounds(&replay, replay_b);
+    assert_eq!(((replayed.x0 + replayed.x1) / 2.0, (replayed.y0 + replayed.y1) / 2.0), (50.0, 10.0));
+
     let (mut on, a, b) = make();
     on.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": true})).unwrap();
     on.execute("object.transform", &json!({"matrix": [0, 1, -1, 0, 20, 0], "keyObjectEach": true})).unwrap();
@@ -397,6 +405,14 @@ fn named_transform_commands_keep_explicit_origins_while_tool_previews_use_key_ce
     let bounds = preview.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
     assert_eq!(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0), (50.0, 10.0));
     preview.commit_interaction().unwrap();
+
+    // Transform Again retains the committed preview's per-object mode after the preference changes.
+    let repeat = preview.doc().unwrap().last_transform.clone().unwrap();
+    assert!(matches!(repeat, LastTransform::Matrix(_, ref options) if options["keyObjectEach"] == true));
+    preview.execute("prefs.set", &json!({"key": "transformKeyObjectEach", "value": false})).unwrap();
+    preview.execute("object.transformAgain", &json!({})).unwrap();
+    let repeated = preview.doc().unwrap().doc.bounds_of(&[b], false).unwrap();
+    assert_eq!(((repeated.x0 + repeated.x1) / 2.0, (repeated.y0 + repeated.y1) / 2.0), (50.0, 10.0));
 
     // A direct-selected anchor keeps the established shared-matrix behavior.
     let (mut anchors, a, b) = make(true);

@@ -67,7 +67,7 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
     }
     let least = if bool_or(params, "clampPreview", true) { 1e-4 } else { 0.0 };
     let ids = selected_roots_to_transform(s)?;
-    let fit_ids = if s.prefs.transform_key_object_each
+    let fit_ids = if (s.replaying() || s.prefs.transform_key_object_each)
         && bool_or(params, "keyObjectEach", false)
         && !bool_or(params, "copy", false)
         && ids.len() > 1
