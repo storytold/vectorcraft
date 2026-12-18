@@ -568,6 +568,21 @@ fn a_copy_on_offer_that_doesnt_decode_with_nothing_else_fails_the_paste() {
     assert_eq!(app.session.clipboard, copied);
 }
 
+/// A craft-objects copy with nothing VectorCraft can paste gives way to the SVG beside it, read off
+/// the UI thread and at once.
+#[test]
+fn a_craft_objects_copy_with_nothing_to_paste_gives_way_to_the_svg() {
+    let (mut app, board) = app();
+    let empty = InternalClipboard::default().to_objects_bundle().unwrap();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+    copy_elsewhere(&board, vec![(OBJECTS, empty), (SVG, svg.as_bytes().to_vec())]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("read off the UI thread");
+    let (Ok(Some(SystemPaste::Flavour(f))), _) = make() else { panic!("not the SVG") };
+    assert_eq!(f.mime, SVG);
+    app.adopt_system_clipboard().unwrap();
+    assert!(app.session.clipboard.has_art(), "at once");
+}
+
 #[test]
 fn a_craft_objects_paste_names_what_it_dropped_in_the_status_bar() {
     let (mut app, board) = app();
@@ -600,7 +615,9 @@ fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_re
 
 #[test]
 fn craft_objects_paste_before_svg_and_give_way_to_it_when_they_dont_decode() {
-    let objects = InternalClipboard::default().to_objects_bundle().unwrap();
+    let (mut source, _) = app();
+    copy_rect(&mut source);
+    let objects = source.session.clipboard.to_objects_bundle().unwrap();
     for (bundle, from_objects) in [(objects, true), (b"not a bundle".to_vec(), false)] {
         let (mut app, board) = app();
         copy_elsewhere(&board, vec![(OBJECTS, bundle), (SVG, closed_paths_svg().into_bytes())]);

@@ -146,16 +146,21 @@ impl Clipboard {
 
     /// The clipboard a copy of type `mime` (one of [`COPIES`](super::COPIES)) holds, and what the
     /// paste drops or replaces (nothing for VectorCraft's own copy). An error when `bytes` don't
-    /// decode within the format's limits: the paste then takes the next type on offer.
+    /// decode within the format's limits, or hold no objects or artboards this app can paste: the
+    /// paste then takes the next type on offer.
     pub fn from_copy(mime: &str, bytes: &[u8]) -> Result<(Self, Report)> {
-        match mime {
-            PRIVATE => Self::from_private(bytes).map(|clip| (clip, Report::default())),
+        let (clip, report) = match mime {
+            PRIVATE => (Self::from_private(bytes)?, Report::default()),
             OBJECTS => {
                 let decoded = craft_objects::bundle::decode(bytes, &craft_objects::Limits::default()).map_err(|e| bad(CMD, e.to_string()))?;
-                Ok(objects::from_objects(decoded))
+                objects::from_objects(decoded)
             }
-            _ => Err(bad(CMD, format!("`{mime}` is not a copy"))),
+            _ => return Err(bad(CMD, format!("`{mime}` is not a copy"))),
+        };
+        if !clip.has_art() {
+            return Err(bad(CMD, format!("the `{mime}` copy holds nothing to paste")));
         }
+        Ok((clip, report))
     }
 }
 
@@ -220,5 +225,15 @@ mod tests {
         newer[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&(VERSION + 1).to_le_bytes());
         assert!(Clipboard::from_private(&newer).is_err());
         assert!(Clipboard::from_private(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// A copy that decodes to nothing pastable is refused, so the paste takes the next type on offer.
+    #[test]
+    fn a_copy_with_nothing_to_paste_is_refused() {
+        let empty = craft_objects::Payload::new(craft_objects::model::Generator { app: "Test".into(), version: "1".into() });
+        let bytes = craft_objects::bundle::encode(&empty).unwrap();
+        assert!(Clipboard::from_copy(OBJECTS, &bytes).is_err());
+        assert!(Clipboard::from_copy(PRIVATE, &Clipboard::default().to_private()).is_err());
+        assert!(Clipboard::from_copy(OBJECTS, &copy().to_objects_bundle().unwrap()).is_ok());
     }
 }
