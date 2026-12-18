@@ -19,7 +19,8 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 /// flattener, PDF, print, perspective grid and export presets files are imported, a shortcut set another
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
 /// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
-/// a document opened now (its `warnings` say what didn't come in as it was), else null.
+/// a document opened now (its `warnings` say what didn't come in as it was), `{dialog}` for a
+/// document waiting for its profile question ([`open_document`]), else null.
 pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) -> Result<Value, String> {
     open_bytes_with(app, name, bytes, path, &Value::Null)
 }
@@ -175,11 +176,12 @@ pub(crate) fn open_document_then(
     dialogs::profile_mismatch::open_or_ask_then(app, file, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
-/// Did [`open_bytes`] answer `r` from [`open_document`], which puts the file on the recent files
-/// itself as the document opens (at once, or once its profile question is answered)? Every other
-/// kind of file [`open_bytes`] opens answers null, and its caller puts it there.
-pub(crate) fn notes_recent_itself(r: &Value) -> bool {
-    !r.is_null()
+/// Does a caller of [`open_bytes`] that opens a path named `name` put it on the recent files
+/// itself? Only for a file that opens as no document ([`opens_as`]). A document opened from a path
+/// is put there as it opens ([`open_document`]): at once, once its profile question is answered,
+/// or once its import options are confirmed, and not when they are canceled.
+pub(crate) fn caller_notes_recent(name: &str) -> bool {
+    opens_as(name).is_some()
 }
 
 /// A document just opened (`r`: `document.open`'s result): the views follow, the status bar says
@@ -812,7 +814,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // a drag acts on the active document, its tab comes to the front once that ends
     // ([`crate::opening::poll`]), as a file that finishes opening then does. A file asked for
     // again meanwhile waits once, last in line, under the spelling and roots it was asked for
-    // last, so the file asked for last comes forward last and goes to the top of Open Recent.
+    // last, so it comes forward after the files asked for before it.
     let canonical = std::fs::canonicalize(path).ok();
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
     if document_index_for_path(app, path, canonical.as_deref()).is_some() && !crate::opening::may_switch(app) {
@@ -864,20 +866,20 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
             return Ok(Value::Null);
         }
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
-        // several layers or with slices asks first, as at once.
+        // several layers or with slices asks first, as at once. It goes on the recent files once
+        // its options are confirmed and it opens.
         if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
             || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
         {
-            note_recent(app, path);
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
         return Ok(crate::opening::start_with(app, path, bytes, params));
     }
     let r = open_bytes_with(app, path, &bytes, Some(path.to_string()), p)?;
-    if !notes_recent_itself(&r) {
+    if caller_notes_recent(path) {
         note_recent(app, path);
     }
     Ok(r)

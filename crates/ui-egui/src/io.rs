@@ -32,8 +32,8 @@ pub use open::{
 };
 #[cfg(test)]
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes};
+pub(crate) use open::{caller_notes_recent, open_document_then};
 pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
-pub(crate) use open::{notes_recent_itself, open_document_then};
 #[cfg(test)]
 pub(crate) use save::FILE_TYPES;
 pub(crate) use save::save_current;

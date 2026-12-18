@@ -724,6 +724,47 @@ fn a_document_opened_at_once_is_noted_once() {
     crate::place::drop_files(&mut app, vec![(crate::place::DropTarget::Open, ("drawing.svg".into(), Some(path.clone()), svg.to_vec()))]);
     assert_eq!(app.session.documents().len(), 1);
     assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "a drop");
+    // A dropped file that opens as no document is noted by the drop.
+    let script = d.join("check.jsx").to_string_lossy().to_string();
+    std::fs::write(&script, "alert('hi');\n").unwrap();
+    crate::io::RECENT_NOTES.set(0);
+    crate::place::drop_files(
+        &mut app,
+        vec![(crate::place::DropTarget::Open, ("check.jsx".into(), Some(script.clone()), b"alert('hi');\n".to_vec()))],
+    );
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.first()), (1, Some(&script)), "a dropped script");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A file whose import options are asked first goes on Open Recent once, when its options are
+/// confirmed and it opens, and not at all when they are canceled.
+#[test]
+fn a_file_asking_import_options_is_noted_once_it_opens() {
+    use crate::tests::picks::{answer_dialog, cancel_dialog, open_dialogs};
+    let d = std::env::temp_dir().join(format!("vc-noted-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("notes.txt").to_string_lossy().to_string();
+    std::fs::write(&path, "one two").unwrap();
+    for confirm in [false, true] {
+        let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::io::RECENT_NOTES.set(0);
+        crate::io::open_file(&mut app, &path, false).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let options = open_dialogs(&app).pop().expect("Text Import Options is asked").id;
+        assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.len()), (0, 0), "not noted while its options are asked");
+        if confirm {
+            answer_dialog(&mut app, options, &[], true);
+            assert_eq!(app.session.documents().len(), 1);
+            assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "confirmed");
+        } else {
+            cancel_dialog(&mut app, options);
+            assert_eq!(app.session.documents().len(), 0);
+            assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.len()), (0, 0), "canceled");
+        }
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -836,5 +877,36 @@ fn a_queued_reopen_keeps_the_roots_it_was_asked_in() {
     close_prompt(&mut app, &ctx);
     crate::opening::poll(&mut app);
     assert_eq!(app.session.documents().len(), 1, "the file outside the roots is not opened");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A document asked for again while a dialog is open comes to the front in the roots it was asked
+/// for in last: asked for first without roots and then confined to a folder, and closed meanwhile
+/// and swapped for a link to a file outside that folder, it is not read.
+#[cfg(unix)]
+#[test]
+fn a_queued_reopen_asked_for_again_takes_the_later_roots() {
+    use vectorcraft_engine::file_access;
+    let (mut app, d, _) = saved_and_another("requeued-roots");
+    let (inside, outside) = (d.join("inside"), d.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let path = inside.join("doc.vectorcraft").to_string_lossy().to_string();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    assert_eq!(crate::io::open_reporting(&mut app, &path).unwrap(), serde_json::Value::Null);
+    let roots = file_access::AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
+    assert_eq!(file_access::confine(roots.as_ref(), || crate::io::open_reporting(&mut app, &path)).unwrap(), serde_json::Value::Null);
+    assert_eq!(app.opening.activate.len(), 1, "asked for once more, it waits once");
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    let away = outside.join("doc.vectorcraft");
+    std::fs::rename(&path, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &path).unwrap();
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.documents().len(), 1, "the later request's roots apply, so the file outside them is not opened");
     let _ = std::fs::remove_dir_all(d);
 }
