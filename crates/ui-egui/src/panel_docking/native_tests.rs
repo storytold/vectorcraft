@@ -1493,3 +1493,60 @@ fn a_native_window_the_os_moves_while_its_panel_shows_the_next_library_stays_put
     let recorded = window.native.as_ref().and_then(|place| place.position());
     assert_eq!(recorded, Some(moved.min.into()), "the workspace records where the OS moved it");
 }
+
+/// A palette closed by the OS in the pass that the OS also reports it moved keeps the moved
+/// placement as the place it reopens at.
+#[test]
+fn a_palette_closed_as_it_moves_remembers_the_move() {
+    let mut h = Harness::new();
+    let panel = "swatches";
+    let viewport = h.float(panel);
+    h.frames(3);
+    let start = h.host.borrow().windows[&viewport].rect;
+    let before = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(before, Some(start.min.into()), "the open palette's record holds where it is");
+    let moved = start.translate(start.size());
+    {
+        let mut host = h.host.borrow_mut();
+        let window = host.windows.get_mut(&viewport).unwrap();
+        window.rect = moved;
+        window.close_requested = true;
+    }
+    h.frame(vec![]);
+
+    assert!(floating_window(layout_of(&h.app.ui), panel).is_none(), "the platform close takes the palette off the desktop");
+    let saved = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(saved, Some(moved.min.into()), "the record holds the place the OS reported in the closing pass");
+}
+
+/// Discover's Escape request saves the native placement reported in the same pass.
+#[test]
+fn a_palette_that_requests_close_as_it_moves_remembers_the_move() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let panel = crate::panels::discover::ID;
+    let viewport = h.float(panel);
+    let search = h.host.borrow().windows[&viewport]
+        .nodes
+        .iter()
+        .find(|(name, _)| name == "Search")
+        .map(|(_, rect)| rect.center())
+        .expect("Discover has a search field");
+    for events in [vec![Event::PointerMoved(search)], vec![button(search, true)], vec![button(search, false)]] {
+        frame_in(&mut h, viewport, events);
+    }
+    h.key_in(viewport, Key::P);
+    assert_eq!(h.app.ui.discover.query, "p", "typing in the native search field updates Discover's query");
+    let start = h.host.borrow().windows[&viewport].rect;
+    let before = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(before, Some(start.min.into()), "the open palette's record holds its starting position");
+
+    let moved = start.translate(start.size());
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().rect = moved;
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame_in(&mut h, viewport, vec![escape]);
+
+    assert!(floating_window(layout_of(&h.app.ui), panel).is_none(), "Escape in Discover's search field closes the palette in the same frame");
+    let saved = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(saved, Some(moved.min.into()), "the record holds the position the OS reported in the closing pass");
+}
