@@ -81,13 +81,14 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject, work_limit: usize) -> Option<Vec<Ru
     let mut by_byte: Vec<usize> = (0..cx.out.glyphs.len()).collect();
     by_byte.sort_by_key(|&i| byte_of(i));
     let longest = cx.out.glyphs.iter().map(|g| g.len.max(1)).max().unwrap_or(1);
-    let mut style_bytes = std::collections::HashMap::new();
+    let mut style_work = std::collections::HashMap::new();
     let owned_style_bytes = |i: usize, reading_chars: usize| {
         cx.out.glyphs.get(i).map_or(0, |glyph| {
             let style = cx.set_style_at(glyph.byte);
             let key = style as *const _ as usize;
-            let bytes = *style_bytes.entry(key).or_insert_with(|| char_style_heap_bytes(style));
-            let composite = style.file_font_id.is_none() && cx.db.composite_font(&style.font_family).is_some();
+            let (bytes, composite) = *style_work.entry(key).or_insert_with(|| {
+                (char_style_heap_bytes(style), style.file_font_id.is_none() && cx.db.composite_font(&style.font_family).is_some())
+            });
             ruby_style_work(bytes, composite, reading_chars)
         })
     };
@@ -219,7 +220,8 @@ fn ruby_reading_split(reading_len: usize, done: usize, total: usize) -> usize {
 }
 
 fn ruby_style_work(style_bytes: usize, composite: bool, reading_chars: usize) -> usize {
-    style_bytes.saturating_mul(if composite { reading_chars.max(1) } else { 1 })
+    let copies = if composite { 1usize.saturating_add(reading_chars) } else { 1 };
+    style_bytes.saturating_mul(copies)
 }
 
 fn collect_ruby_pieces_for_span(
@@ -613,8 +615,8 @@ mod resource_budget_tests {
     #[test]
     fn ruby_style_budget_allows_for_bounded_composite_run_copies() {
         assert_eq!(ruby_style_work(5, false, 3), 5, "ordinary style is one owned copy per piece");
-        assert_eq!(ruby_style_work(5, true, 3), 15, "a composite may split into at most one run per reading character");
-        assert_eq!(ruby_style_work(5, true, 0), 5, "an empty reading still charges one bounded style copy");
+        assert_eq!(ruby_style_work(5, true, 3), 20, "the piece keeps one style while a composite may split into one run per reading character");
+        assert_eq!(ruby_style_work(5, true, 0), 5, "the piece retains one bounded style copy");
         assert_eq!(ruby_style_work(usize::MAX, true, 2), usize::MAX, "style accounting saturates");
     }
 }
