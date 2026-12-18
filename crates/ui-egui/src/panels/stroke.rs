@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 mod profile_picker;
 use profile_picker::{ProfileAction, ProfileActions, ProfileOption, ProfileSample, ProfileSelect};
 
-use craft::behavior::{Codec, ColumnWidth, EditEvent, GestureId, IconId, Mixed, NumberCodec};
+use craft::behavior::{CancelReason, Codec, ColumnWidth, EditEvent, GestureId, IconId, Mixed, NumberCodec};
 use craft::draw::ui::stroke::{self as draw, StrokeEditor, StrokeField, StrokeSections};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
@@ -1116,6 +1116,14 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
 /// row, which removes the profiles, while one has a profile. A profile no row shows is named on the closed face
 /// (its row's name, or Custom for an unsaved one) without being added to the list.
 pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // Closing the last document under a running gesture closes its edit scope and keeps the previewed defaults, as a
+    // document change does, even when the picker sends no cancel.
+    if app.session.active().is_none()
+        && let Some(gesture) = app.ui.stroke_panel.select_gesture.take_if(|gesture| gesture.select == "profile")
+    {
+        let cancel = EditEvent::<()>::cancel(gesture.id, CancelReason::HostChanged, None);
+        apply_event(app, &cancel, &EditPath::Scope, &mut |_, _, _| {});
+    }
     let shown = current_stroke(app);
     let cur = shown.as_ref().and_then(|s| s.profile.as_ref());
     // While the select's gesture runs, the list, tooltip and enabled flag stay as the gesture found them, also while it
@@ -1853,5 +1861,41 @@ mod tests {
         panel.app().run("app.home", json!({})).unwrap();
         panel.frame();
         assert!(panel.enabled_role("Weight", role), "Home over a document: the Weight field takes input");
+    }
+
+    /// Closing the last document during a Uniform preview ends the gesture even though the picker still shows Uniform.
+    /// After a new document opens, an arrow key in the list still open does not resume the old gesture, and a preview
+    /// it makes runs in its own edit scope.
+    #[test]
+    fn closing_the_last_document_ends_a_keyboard_profile_preview() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("stroke.set", json!({"profile": "lens"})).unwrap();
+        let before = app.session.new_art_stroke().profile;
+        let mut panel = Panel::new(app, show);
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.key(egui::Key::ArrowUp, egui::Modifiers::NONE);
+        let preview = panel.app().session.new_art_stroke().profile;
+        assert_ne!(preview, before, "the key previews a different default profile");
+        assert!(preview.is_none(), "the preview matches the Uniform value shown without a document");
+        assert!(select_running(&panel.app(), "profile"), "the preview has an open scope");
+        let id = panel.app().ui.stroke_panel.select_gesture.as_ref().unwrap().id;
+
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        panel.frame();
+        assert!(!select_running(&panel.app(), "profile"), "the preview no longer runs");
+        assert!(panel.app().ui.stroke_panel.select_gesture.is_none(), "the gesture is cleared");
+        assert!(!panel.app().edit_scopes.contains_key(&id), "the gesture's edit scope is closed");
+        assert_eq!(panel.app().session.new_art_stroke().profile, preview, "the document change keeps the previewed default");
+
+        panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        panel.frame();
+        assert!(panel.shows(tl!("Lens")), "the profile list is still open");
+        let was = panel.app().session.paint.clone();
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        let previewed = panel.app().session.paint != was;
+        assert!(!previewed || select_running(&panel.app(), "profile"), "a preview in the new document runs in its own edit scope");
+        assert!(panel.app().ui.stroke_panel.select_gesture.as_ref().is_none_or(|gesture| gesture.id != id), "the old gesture does not resume");
     }
 }
