@@ -1,0 +1,50 @@
+#!/bin/sh
+# The AppImage's entry point, in the stable and the Nightly AppImage alike.
+#
+# A leading `--cli`, or a symlink to the AppImage named `vectorcraft-cli` (the runtime passes the
+# name it was started by in ARGV0), starts the bundled `usr/bin/vectorcraft-cli` with the remaining
+# arguments. Everything else starts `usr/bin/vectorcraft` unchanged: the GUI in a stable AppImage,
+# and in a Nightly AppImage the Nightly launcher (`nightly-launch.sh`) beside `vectorcraft-bin`.
+# A Nightly CLI keeps a VECTORCRAFT_CONFIG_DIR the caller set, and otherwise uses the Nightly
+# profile folder, as the deb/rpm's `vectorcraft-nightly-cli` does.
+set -eu
+
+# The runtime starts AppRun by its path; cd and pwd are shell builtins, so no PATH lookup is needed.
+self="$0"
+case "$self" in
+  */*) ;;
+  # Started from PATH: the program that ran is the one to look beside.
+  *) self="$(command -v -- "$self")" ;;
+esac
+here="$(CDPATH='' cd -- "${self%/*}/" && pwd)"
+
+start_cli() {
+  cli="$here/usr/bin/vectorcraft-cli"
+  if [ ! -x "$cli" ] || [ -d "$cli" ]; then
+    echo 'VectorCraft: the command-line tool is missing from this AppImage' >&2
+    exit 2
+  fi
+  if [ -e "$here/usr/bin/vectorcraft-bin" ] && [ -z "${VECTORCRAFT_CONFIG_DIR+x}" ]; then
+    profile_base="${XDG_DATA_HOME:-${HOME:?HOME is required}/.local/share}"
+    export VECTORCRAFT_CONFIG_DIR="$profile_base/vectorcraft-nightly"
+    # Mark the override so AppRun can clear it when the CLI starts the GUI.
+    export VECTORCRAFT_APPRUN_CONFIG_DIR="$VECTORCRAFT_CONFIG_DIR"
+  fi
+  exec "$cli" "$@"
+}
+
+if [ "${1:-}" = --cli ]; then
+  shift
+  start_cli "$@"
+fi
+case "${ARGV0:-}" in
+  vectorcraft-cli | */vectorcraft-cli) start_cli "$@" ;;
+esac
+# Clear the CLI-only override before starting the GUI.
+if [ "${VECTORCRAFT_APPRUN_CONFIG_DIR+x}" ]; then
+  if [ "${VECTORCRAFT_CONFIG_DIR-}" = "$VECTORCRAFT_APPRUN_CONFIG_DIR" ]; then
+    unset VECTORCRAFT_CONFIG_DIR
+  fi
+  unset VECTORCRAFT_APPRUN_CONFIG_DIR
+fi
+exec "$here/usr/bin/vectorcraft" "$@"
