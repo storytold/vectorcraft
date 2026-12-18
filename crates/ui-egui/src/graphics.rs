@@ -115,6 +115,7 @@ impl VectorcraftApp {
         if self.context == tag {
             return;
         }
+        ctx.add_plugin(crate::menus::model::MenuInputPass);
         if self.context != 0 {
             // These questions belong to the adopted context's dialog host. Its replacement
             // cannot deliver their answers: cancel them before file polling can wait on them.

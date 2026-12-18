@@ -147,7 +147,7 @@ pub fn open(app: &mut VectorcraftApp, at: Option<Point>) -> Value {
 /// The selected flares that can be edited (ids) and the first one's settings as the dialog shows
 /// them: its rings' path length and direction from its center to its end point, where the flare is
 /// drawn now.
-fn selected_flares(app: &VectorcraftApp) -> Option<(Vec<u64>, Map<String, Value>)> {
+pub(crate) fn selected_flares(app: &VectorcraftApp) -> Option<(Vec<u64>, Map<String, Value>)> {
     let st = app.session.doc().ok()?;
     let flares: Vec<_> = st
         .selection
