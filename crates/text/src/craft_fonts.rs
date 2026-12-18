@@ -210,20 +210,33 @@ mod tests {
             assert!(name.ends_with(".ttf") || name.ends_with(".otf"), "{}", w.url);
             assert!(w.integrity.starts_with("sha256-") && w.integrity.len() == "sha256-".len() + 44, "{}", w.integrity);
         }
-        // The fallbacks the first frame may need: Noto Sans Arabic, Noto Sans Thai and Noto Sans
-        // Georgian, where the checkout has them.
+        // Document fallbacks fetched before opening Hangul text: NanumGothic for Korean, plus Noto
+        // Sans Arabic, Thai and Georgian for their first-frame needs, where the checkout has them.
         let startup: Vec<_> = WEB_FONTS.iter().filter(|w| w.startup).map(|w| w.family).collect();
-        let expected: Vec<_> =
-            ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
+        let expected: Vec<_> = ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian", "NanumGothic"]
+            .into_iter()
+            .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
+            .collect();
         assert_eq!(startup, expected);
-        // Korean, Devanagari, Gujarati, Lao and Hebrew faces are fetched only on demand, never at startup or in
-        // the background queue every session runs.
+        // Devanagari, Gujarati, Lao and Hebrew faces stay on demand, never at startup or in the
+        // background queue every session runs.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
-        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew"]
+        let expected: Vec<_> = ["Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew"]
             .into_iter()
             .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
             .collect();
         assert_eq!(demand, expected);
         assert!(WEB_FONTS.iter().all(|w| !(w.startup && w.demand)));
+    }
+
+    /// Moving NanumGothic to startup keeps it available to the Korean interface's served font stack.
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn korean_startup_fallback_remains_served_to_the_interface() {
+        if !WEB_FONTS.iter().any(|w| w.family == "NanumGothic" && w.startup) {
+            eprintln!("skipped: built without the listed NanumGothic face");
+            return;
+        }
+        assert!(SERVED_FONTS.iter().any(|f| f.family == "NanumGothic"), "Korean interface still uses the served face");
     }
 }

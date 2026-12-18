@@ -8,7 +8,8 @@
 startup | Noto Sans Arabic | Regular
 startup | Noto Sans Thai | Regular
 startup | Noto Sans Georgian | Regular
-demand | NanumGothic | Regular
+# The web has no system fonts; load the Korean document fallback before documents open.
+startup | NanumGothic | Regular
 demand | Noto Sans Devanagari | Regular
 demand | Noto Sans Gujarati | Regular
 demand | Noto Sans Lao | Regular

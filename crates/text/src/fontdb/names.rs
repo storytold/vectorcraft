@@ -36,7 +36,7 @@ pub const THAI_FAMILIES: &[&str] = &[
 ];
 
 /// The families tried first for character `c`, in a script whose text only fonts made for it set
-/// well (Thai, Lao, Khmer, Myanmar, Devanagari); none for other characters.
+/// well (Thai, Lao, Khmer, Myanmar, Devanagari, Hangul); none for other characters.
 pub(super) fn script_families(c: char) -> &'static [&'static str] {
     use unicode_script::{Script, UnicodeScript};
     match c.script() {
@@ -54,6 +54,9 @@ pub(super) fn script_families(c: char) -> &'static [&'static str] {
             "Mangal",
         ],
         Script::Gujarati => &["Gujarati Sangam MN", "GujaratiMT", "Nirmala UI", "Shruti", "Noto Sans Gujarati", "Noto Sans Gujarati UI"],
+        // The web has no installed fonts. NanumGothic is loaded before app startup there, while
+        // native builds first try their platform's Korean faces.
+        Script::Hangul => &["Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR", "NanumGothic"],
         _ => &[],
     }
 }
@@ -170,6 +173,14 @@ mod tests {
     fn gujarati_prefers_fonts_made_for_it() {
         assert_eq!(script_families('ગ').first(), Some(&"Gujarati Sangam MN"));
         assert!(script_families('ગ').contains(&"Nirmala UI"));
+    }
+
+    /// Hangul uses a Korean face first, including NanumGothic which the web loads before documents open.
+    #[test]
+    fn hangul_prefers_korean_faces() {
+        assert_eq!(script_families('한'), ["Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR", "NanumGothic"]);
+        assert!(script_families('a').is_empty());
+        assert!(script_families('漢').is_empty(), "the Hangul preference does not widen to Han");
     }
 
     #[test]
