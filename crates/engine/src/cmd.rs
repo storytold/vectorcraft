@@ -96,7 +96,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
-mod repeater;
+pub(crate) mod repeater;
 pub mod scripts;
 pub(crate) mod select;
 pub(crate) mod shaper;

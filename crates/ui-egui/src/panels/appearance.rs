@@ -198,6 +198,8 @@ pub(crate) struct AppearancePanel {
     pub(crate) popup_row: Option<RowKey>,
     /// The fill/stroke row whose swatch shows the document's swatches.
     pub(crate) swatches_for: Option<RowKey>,
+    /// The frame the panel was last shown in: a gap means it was hidden since.
+    shown_in: Option<u64>,
     /// Reveal the current swatch on the next opening, without pinning subsequent scrolling.
     reveal_swatch: bool,
     /// The row whose context menu the list last asked for.
@@ -206,6 +208,28 @@ pub(crate) struct AppearancePanel {
     pub(crate) other_resolution: Option<OtherResolution>,
     /// The text and document that opened the Characters row's swatches.
     characters_swatch_target: Option<Painted>,
+}
+
+impl AppearancePanel {
+    /// The browser and the specific paint target its swatch popover edits.
+    pub(crate) fn memo_inputs(&self) -> impl PartialEq + Send + Sync + use<> {
+        (
+            self.owner,
+            (self.selection.items.clone(), self.selection.lead, self.selection.anchor),
+            self.open.clone(),
+            self.hide_thumb,
+            self.popup_row,
+            self.swatches_for,
+            self.menu,
+            self.other_resolution.clone(),
+            self.characters_swatch_target,
+        )
+    }
+
+    /// A targeted Swatches popover must process reveal, input and close.
+    pub(crate) fn memo_pending(&self, ctx: &egui::Context) -> bool {
+        self.swatches_for.is_some() || self.popup_row.is_some() || craft::ui::runtime::drag::active::<ListDrag<RowKey>>(ctx).is_some()
+    }
 }
 
 /// A Rasterize effect whose inline editor has Other picked as its Resolution. The effect stores a
@@ -1644,6 +1668,19 @@ fn open_row_popup(app: &mut VectorcraftApp, id: &str, row: RowKey) {
 fn close_row_popup(app: &mut VectorcraftApp) {
     app.ui.transient_panel = None;
     app.ui.appearance_panel.popup_row = None;
+}
+
+/// A panel that was hidden shows again without the popovers it had open. A sizing pass alone leaves them: it shares
+/// its frame, or follows the last one, with the passes that draw the rows. Run in every frame the panel is on screen,
+/// outside its memoized body, which a frame may replay without running.
+pub(crate) fn put_popups_away_if_hidden(app: &mut VectorcraftApp, ui: &Ui) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    if app.ui.appearance_panel.shown_in.replace(frame).is_some_and(|last| last.saturating_add(1) < frame) {
+        app.ui.appearance_panel.swatches_for = None;
+        if app.ui.appearance_panel.popup_row.is_some() {
+            close_row_popup(app);
+        }
+    }
 }
 
 /// The popover a row's link opened: its panel beside the panel body `body` (before it, else after

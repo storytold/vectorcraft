@@ -88,6 +88,119 @@ fn canvas_accessibility_exposes_an_angled_ruler_guide() {
 }
 
 #[test]
+fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let visible =
+        |app: &VectorcraftApp| vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&app.session.active().unwrap().doc).visible;
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes
+    };
+    let button = |nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>| {
+        nodes.into_iter().find(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Hide Grid"))
+    };
+    let request = |action, target_node| {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action,
+            target_node,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, vec![]);
+    let (id, node) = button(frame(&mut app, vec![])).expect("the Hide Grid button is in the accessibility tree");
+    assert!(node.supports_action(egui::accesskit::Action::Click) && node.supports_action(egui::accesskit::Action::Focus));
+    // A screen reader's click hides the grid, and the hidden grid has no button.
+    frame(&mut app, vec![request(egui::accesskit::Action::Click, id)]);
+    assert!(!visible(&app));
+    assert!(button(frame(&mut app, vec![])).is_none());
+    // With the keyboard: the button takes the focus and Enter hides the grid.
+    app.run("perspective.grid.show", json!({"visible": true})).unwrap();
+    let (id, _) = button(frame(&mut app, vec![])).expect("the button is back with the grid");
+    frame(&mut app, vec![request(egui::accesskit::Action::Focus, id)]);
+    assert!(ctx.memory(|m| m.has_focus(super::hide_grid::button_id(crate::doc_windows::current(&app).unwrap()))));
+    assert!(visible(&app), "focusing the button does not press it");
+    let nodes = frame(&mut app, vec![enter(true)]);
+    assert!(nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Status
+        && node.live() == Some(egui::accesskit::Live::Polite)
+        && node.label().is_some_and(|label| label.contains("Perspective grid hidden."))));
+    frame(&mut app, vec![enter(false)]);
+    assert!(!visible(&app));
+    // The button goes with the grid, and the canvas has the focus again.
+    assert!(ctx.memory(|m| m.has_focus(super::canvas_id(crate::doc_windows::current(&app).unwrap()))));
+    // Without the widget there is no button.
+    app.run("perspective.grid.show", json!({"visible": true})).unwrap();
+    app.run("perspective.widget.options", json!({"show": false})).unwrap();
+    frame(&mut app, vec![]);
+    assert!(button(frame(&mut app, vec![])).is_none());
+}
+
+#[test]
+fn the_perspective_hide_grid_button_takes_no_press_under_a_modal_window() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let visible =
+        |app: &VectorcraftApp| vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&app.session.active().unwrap().doc).visible;
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default()
+    };
+    let button = |nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>| {
+        nodes.into_iter().find(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Hide Grid"))
+    };
+    frame(&mut app, vec![]);
+    let (id, _) = button(frame(&mut app, vec![])).expect("the Hide Grid button is in the accessibility tree");
+    let click = || {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_node: id,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    // Under the Command Palette.
+    app.ui.palette_open = true;
+    let (_, node) = button(frame(&mut app, vec![])).expect("the button stays in the tree under the palette");
+    assert!(node.is_disabled() && !node.supports_action(egui::accesskit::Action::Click));
+    frame(&mut app, vec![click()]);
+    assert!(visible(&app), "a screen reader's click under the Command Palette leaves the grid shown");
+    app.ui.palette_open = false;
+    // Under Preferences.
+    crate::prefs_dialog::open(&mut app, None);
+    frame(&mut app, vec![]);
+    assert!(crate::panel_docking::modal_window_up(&app));
+    frame(&mut app, vec![click()]);
+    assert!(visible(&app), "a screen reader's click under Preferences leaves the grid shown");
+}
+
+#[test]
+fn hide_gradient_annotator_keeps_the_perspective_widget_and_its_hide_grid_button() {
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    app.select_tool("gradient");
+    app.ui.view.gradient_annotator = false;
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), ..Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    let view = app.view_info();
+    assert!(view.screen.is_some());
+    // The canvas draws the widget and the button whose presses the session still takes with the Gradient tool.
+    let shown = super::tool_adapter::session_overlays(&mut app, view);
+    let is_button = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { color: [0xff, 0xff, 0xff, 200], .. });
+    assert!(shown.iter().any(is_button), "{shown:?}");
+    assert_eq!(shown, app.session.grid_overlays(view));
+}
+
+#[test]
 fn canvas_accessibility_describes_selection_and_announces_committed_changes() {
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
@@ -830,6 +943,27 @@ fn a_release_ends_the_image_trace_hold_without_the_panel() {
     frame(&mut app, &ctx, vec![press(true)]);
     assert_eq!(app.ui.trace_hold_source, None, "a later press does not show the source image");
     frame(&mut app, &ctx, vec![press(false)]);
+}
+
+/// A secondary button still down does not keep the eye-button hold past the primary button's
+/// release. The passes run only the hold's release check: a secondary press on the canvas opens
+/// its menu, which takes the pointer.
+#[test]
+fn a_secondary_button_down_does_not_keep_the_image_trace_hold() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = egui::Context::default();
+    let at = pos2(400.0, 300.0);
+    let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+    let pass = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| end_released_trace_hold(app, ui.ctx())).drop_without_applying_deltas();
+    };
+    pass(&mut app, vec![egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, true), button(egui::PointerButton::Secondary, true)]);
+    app.ui.trace_hold_source = Some(std::sync::Arc::new(vec![vectorcraft_doc::NodeId(1)]));
+    pass(&mut app, vec![]);
+    assert!(app.ui.trace_hold_source.is_some(), "held while the primary button is down");
+    pass(&mut app, vec![button(egui::PointerButton::Primary, false)]);
+    assert_eq!(app.ui.trace_hold_source, None, "the primary release ends the hold while the secondary button is down");
 }
 
 /// The canvas decides which tool's marks and widgets to show for the pointer where it is in the same frame: once a
@@ -5879,20 +6013,37 @@ fn plain(app: &VectorcraftApp, id: u64) -> String {
     }
 }
 
-/// While the Type tool edits text, a click in the text and an arrow key, which move the caret without an edit, build
-/// the menus' states again: the type rows read the caret's range.
+/// While the Type tool edits text, keys typed at a caret, Backspace and caret moves inside text of one style leave the
+/// menus as they are: what the rows read from the text stays the same. A caret move into text of another style, a
+/// selected range and a press that moves the caret there build the menus' states again, and the rows show the new state.
 #[test]
-fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
+fn keys_in_edited_text_rebuild_the_menus_only_when_the_rows_read_a_change() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The menus' key holds the process's plug-in revision and font generation: another test's plug-in or font, or the
+    // end of the installed-font scan, would build them again.
+    if !crate::testing::in_own_process("canvas::tests::keys_in_edited_text_rebuild_the_menus_only_when_the_rows_read_a_change") {
+        return;
+    }
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     let ctx = crate::testing::ui_context();
     let id = start_typing(&mut app, &ctx);
     typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
     typing_frame(&mut app, &ctx, vec![]);
-    let at = app.canvas_view().unwrap().to_screen(Point::new(101.0, 100.0));
-    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    let left = |pressed| Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    // "bc" underlined, the caret after it: typed characters take the underline.
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
+    app.run("ui.character.toggle", json!({"key": "underline"})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 3, "end": 3}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let underline = CommandRef::with_params("ui.character.toggle", json!({"key": "underline"}));
+    let underlined = |app: &VectorcraftApp| app.menus.states.get(&underline).and_then(CommandState::is_checked);
+    assert_eq!(underlined(&app), Some(true), "the caret takes the underline");
+    let key = |key, pressed, modifiers| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let tapped = |k| vec![vec![key(k, true, egui::Modifiers::NONE)], vec![key(k, false, egui::Modifiers::NONE)]];
     let rebuilds = |app: &mut VectorcraftApp, steps: Vec<Vec<Event>>| {
         let before = app.menus.rebuilds;
         for events in steps {
@@ -5900,15 +6051,146 @@ fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
         }
         app.menus.rebuilds - before
     };
-    let click = || vec![vec![Event::PointerMoved(at), button(true)], vec![button(false)]];
-    // The first click puts the caret there; the second leaves the document's revision as it is.
-    rebuilds(&mut app, click());
+    // A real key sends its press with the character, then its release.
+    let typed: Vec<Vec<Event>> = (0..20)
+        .flat_map(|_| {
+            [vec![key(egui::Key::X, true, egui::Modifiers::NONE), Event::Text("x".into())], vec![key(egui::Key::X, false, egui::Modifiers::NONE)]]
+        })
+        .collect();
+    assert_eq!(rebuilds(&mut app, typed), 0, "20 characters typed at a caret");
+    let backspaces: Vec<Vec<Event>> = (0..10).flat_map(|_| tapped(egui::Key::Backspace)).collect();
+    assert_eq!(rebuilds(&mut app, backspaces), 0, "10 Backspaces at a caret");
+    assert_eq!(plain(&app, id), format!("abc{}", "x".repeat(10)));
+    // The first caret move ends the typing session, an undo step of its own; the next ones move the caret alone.
+    let undo = |app: &VectorcraftApp| app.session.active().map(|d| d.history.undo.len());
+    let steps = undo(&app);
+    assert_eq!(rebuilds(&mut app, tapped(egui::Key::ArrowLeft)), 1, "the typing session ends");
+    assert_eq!(undo(&app), steps.map(|n| n + 1), "the typing is one undo step");
+    let lefts: Vec<Vec<Event>> = (0..5).flat_map(|_| tapped(egui::Key::ArrowLeft)).collect();
+    assert_eq!(rebuilds(&mut app, lefts), 0, "5 caret moves inside underlined text");
+    assert_eq!(app.session.tool_options()["caret"], json!(7));
+    assert_eq!(underlined(&app), Some(true));
+    // Home moves the caret before "a", which has no underline.
+    assert_eq!(rebuilds(&mut app, tapped(egui::Key::Home)), 1, "a caret move into text of another style");
+    assert_eq!(underlined(&app), Some(false), "the row follows the caret's style");
+    // A click at the caret leaves what the rows read as it is.
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let revision = app.session.active().map(|d| d.revision);
-    assert!(rebuilds(&mut app, click()) > 0, "a click in the text");
+    assert_eq!(rebuilds(&mut app, vec![vec![Event::PointerMoved(at), button(true)], vec![button(false)]]), 0, "a click at the caret");
     assert_eq!(app.session.active().map(|d| d.revision), revision, "the click changes no revision");
-    assert!(rebuilds(&mut app, vec![vec![left(true)], vec![left(false)]]) > 0, "an arrow key in the text");
-    assert_eq!(plain(&app, id), "abc", "neither edits the text");
+    // Shift+Right selects "a": the range comes, and each Shift+Right that grows it reads the new range.
+    let shift_right =
+        vec![vec![key(egui::Key::ArrowRight, true, egui::Modifiers::SHIFT)], vec![key(egui::Key::ArrowRight, false, egui::Modifiers::SHIFT)]];
+    assert_eq!(rebuilds(&mut app, shift_right.clone()), 1, "a selected range");
+    assert_eq!(rebuilds(&mut app, shift_right), 1, "a grown range");
+    assert_eq!(app.session.tool_options()["end"], json!(2));
+    // A press inside the underlined text moves the caret there before the release comes.
+    let inside = app.canvas_view().unwrap().to_screen(Point::new(140.0, 100.0));
+    let press = |pressed| Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    assert_eq!(rebuilds(&mut app, vec![vec![Event::PointerMoved(inside), press(true)]]), 1, "a press in underlined text");
+    rebuilds(&mut app, vec![vec![press(false)]]);
+    assert_eq!(underlined(&app), Some(true));
     assert!(app.session.tool_wants_text(), "editing goes on");
+}
+
+/// With Show East Asian Options on, the Glyphs panel menu's glyph form rows read all the text of the edited object at a
+/// caret: a Delete that leaves the caret's style as it was but changes the forms the text has builds the menus again.
+#[test]
+fn a_delete_that_changes_the_glyph_forms_of_edited_text_rebuilds_the_menus() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    app.session.prefs.show_east_asian_options = true;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    // "a" in Traditional Forms, the caret after it: "bc" keep the default forms.
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+    app.run("ui.glyphs.glyphForm", json!({"form": "traditional"})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let traditional = CommandRef::with_params("ui.glyphs.glyphForm", json!({"form": "traditional"}));
+    let checked = |app: &VectorcraftApp| app.menus.states.get(&traditional).and_then(CommandState::is_checked);
+    assert_eq!(checked(&app), Some(false), "not all of the text is in Traditional Forms");
+    let delete = |pressed| Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let before = app.menus.rebuilds;
+    for _ in 0..2 {
+        typing_frame(&mut app, &ctx, vec![delete(true)]);
+        typing_frame(&mut app, &ctx, vec![delete(false)]);
+    }
+    assert_eq!(plain(&app, id), "a");
+    assert!(app.menus.rebuilds > before, "the forms of the text changed");
+    assert_eq!(checked(&app), Some(true), "all of the text is in Traditional Forms");
+}
+
+/// At a caret, the Character panel menu's Superscript row checks all the text of the edited object: a Delete that
+/// leaves the caret's style as it was but takes away the last character in another position builds the menus again.
+#[test]
+fn a_delete_that_changes_the_styles_of_edited_text_rebuilds_the_menus() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::CommandState;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    // "a" in superscript, the caret after it: "bc" keep the normal position.
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+    app.run("type.superscript", json!({})).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let superscript = CommandRef::with_params("type.superscript", serde_json::Value::Null);
+    let checked = |app: &VectorcraftApp| app.menus.states.get(&superscript).and_then(CommandState::is_checked);
+    assert_eq!(checked(&app), Some(false), "not all of the text is superscript");
+    let delete = |pressed| Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let before = app.menus.rebuilds;
+    for _ in 0..2 {
+        typing_frame(&mut app, &ctx, vec![delete(true)]);
+        typing_frame(&mut app, &ctx, vec![delete(false)]);
+    }
+    assert_eq!(plain(&app, id), "a");
+    assert!(app.menus.rebuilds > before, "the styles of the text changed");
+    assert_eq!(checked(&app), Some(true), "all of the text is superscript");
+}
+
+/// The first Backspace in the edited text of a saved document gives it unsaved changes: File › Save turns on at that
+/// key, though the caret's style and the menus' revision stay as they were.
+#[test]
+fn a_key_that_leaves_unsaved_changes_in_edited_text_turns_save_on() {
+    use craft::keymap::CommandRef;
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let st = app.session.active_mut().unwrap();
+    st.path = Some("saved.vectorcraft".into());
+    st.mark_saved();
+    // A caret move ends the typing session; the document is saved as it stands.
+    let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::End, true)]);
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::End, false)]);
+    app.session.active_mut().unwrap().mark_saved();
+    typing_frame(&mut app, &ctx, vec![]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let save = CommandRef::new("file.save");
+    let enabled = |app: &VectorcraftApp| app.menus.states.get(&save).map(|s| s.is_enabled());
+    assert_eq!(enabled(&app), Some(false), "a saved document");
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::Backspace, true)]);
+    typing_frame(&mut app, &ctx, vec![key(egui::Key::Backspace, false)]);
+    assert_eq!(plain(&app, id), "ab");
+    assert!(app.session.active().is_some_and(|d| d.is_dirty()), "the deleted character is an unsaved change");
+    assert_eq!(enabled(&app), Some(true), "Save turns on");
 }
 
 /// Starts editing new point type with the Type tool; returns its id.

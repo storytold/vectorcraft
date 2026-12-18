@@ -193,7 +193,7 @@ fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The checks of the snapping menu's rows: the View menu's snapping toggles and the snapping preferences.
-#[derive(Clone, Copy, MemoProps)]
+#[derive(Clone, Copy, PartialEq, MemoProps)]
 pub(super) struct SnapChecks {
     /// View › Smart Guides.
     pub(super) smart_guides: bool,
@@ -708,6 +708,68 @@ fn document_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     if preferences {
         app.run("edit.preferences", json!({})).ok();
     }
+}
+
+/// The Control slot's current inputs for ordinary path and document controls. Delegated
+/// image, text, add-on and special editing controls can own state outside these inputs.
+pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    use crate::dock::inputs;
+
+    let placement = control_bar_placement(&app.ui);
+    let groups = &app.ui.control_bar_hidden_groups;
+    let Some(st) = app.session.active() else {
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone())));
+    };
+    let session = &app.session;
+    let tool = session.tool_id();
+    if !matches!(tool, "selection" | "directSelection" | "circle" | "selectByPath")
+        || session.tool_editing()
+        || session.tool_waiting()
+        || !app.placing.pending.is_empty()
+        || st.doc.pattern_edit.is_some()
+        || st.doc.mask_edit.is_some()
+        || st.doc.symbol_edit.is_some()
+        || st.isolation.is_some()
+    {
+        return None;
+    }
+    match st.selection.objects.as_slice() {
+        [] => {}
+        [id] if st.doc.node(*id).is_some_and(|node| matches!(node.kind, NodeKind::Path { .. }) && !crate::panels::image_trace::is_trace(node)) => {}
+        _ => return None,
+    }
+    // Keep the slot's scope while an ordinary field is editing. A fresh version on each
+    // active pass lets it continue processing the gesture and its preview in that scope.
+    let editing = session.in_interaction()
+        || session.tool_busy()
+        || st.undo_group.is_some()
+        || !app.edit_scopes.is_empty()
+        || !app.edit_previews.is_empty()
+        || app.ui.paint_popover.is_some()
+        || crate::panels::transform::memo_pending(app, ctx);
+    let live = editing.then(|| ctx.cumulative_pass_nr());
+    // This group owns a pass-scoped style popover and reads a private thumbnail preview
+    // choice. Keep it live along with its Global Edit Options close handling.
+    if !st.selection.objects.is_empty() && group_on(app, "graphicStyle") {
+        return None;
+    }
+    Some(inputs::generation(
+        ctx,
+        "control-slot",
+        (
+            (st.uid, st.revision, st.reverts),
+            (placement, groups.clone(), ctx.input(|input| input.modifiers)),
+            (tool, inputs::tool_options(app, ctx), session.select_similar),
+            inputs::editing(app, ctx),
+            inputs::alignment(app),
+            inputs::transform(app),
+            SnapChecks::of(app),
+            inputs::selection(app, ctx),
+            (inputs::stroke_profiles(app), session.fill_active),
+            (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
+            (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
+        ),
+    ))
 }
 
 /// The Control bar (Window → Control), context-sensitive: the shell's options slot shows it docked to the top

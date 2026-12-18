@@ -91,6 +91,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Save as PDF…", "file.export.pdf"),
                 c("Save for Office Documents…", "document.exportForOffice"),
                 c("Revert", "file.revert"),
+                c("Save Changes to File Automatically", "file.saveToFileAutomatically"),
                 Sep,
                 c("Place…", "file.place"),
                 Sep,

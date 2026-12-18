@@ -31,8 +31,8 @@ mod paint;
 mod text;
 mod variables;
 
-use nodes::SymbolDef;
 pub(crate) use nodes::{MASK_FLAGS, Reuse};
+use nodes::{SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 use text::FontUse;
@@ -198,6 +198,7 @@ fn write(
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
         symbols: HashMap::new(),
+        symbol_has_placements: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
         symbol_nodes: 0,
@@ -448,8 +449,10 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
-    /// What each symbol's instances can share, by symbol name (see [`Writer::symbol_use`]).
-    symbols: HashMap<String, SymbolDef>,
+    /// What each symbol's instances can share, by name, sampled Lab paint and applicable depth.
+    symbols: HashMap<SymbolKey, SymbolDef>,
+    /// Whether a sampled definition can write another symbol and is therefore depth-sensitive.
+    symbol_has_placements: HashMap<String, bool>,
     /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time
     /// independent of how many symbols the document holds.
     symbol_lookup: vectorcraft_doc::SymbolBoxes<'a>,

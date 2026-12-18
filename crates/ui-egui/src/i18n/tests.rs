@@ -3355,3 +3355,19 @@ fn swedish_script_ui_errors_keep_control_names() {
     assert_eq!(message(swedish, "step"), "step");
     assert_ne!(tr(swedish, "step"), "step");
 }
+
+#[test]
+fn preserved_eps_layers_warning_translates_its_reason() {
+    let fr = lang("fr");
+    let warning = "the file's layers weren't read (its editing data is for a 600 × 400 pt page, not the file's 100 × 100 pt page): it comes in as its page, on a layer above its layers, which come in empty";
+    let shown = message(fr, warning);
+    assert!(
+        shown.contains("les calques du fichier n’ont pas été lus")
+            && shown.contains("ses données de modification")
+            && shown.contains("600 × 400")
+            && shown.contains("100 × 100")
+            && shown.contains("qui restent vides"),
+        "{shown}"
+    );
+    assert_eq!(message(Lang::EN, warning), warning);
+}

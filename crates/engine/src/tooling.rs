@@ -741,6 +741,7 @@ impl Session {
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
+            select_width_edited_paths: self.prefs.select_width_edited_paths,
             selection_tolerance: self.prefs.selection_tolerance,
             marquee_mode: match self.prefs.marquee_selection.as_str() {
                 "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
@@ -754,6 +755,7 @@ impl Session {
             type_path_only: self.prefs.type_selection_by_path_only,
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
+            paintbrush_click_dot: self.prefs.paintbrush_click_draws_dot,
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
@@ -1761,6 +1763,15 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
+    /// The perspective grid's overlays: the grid, and the Plane Switching Widget with its Hide Grid
+    /// button while the widget shows (the start of [`Self::overlays`]).
+    pub fn grid_overlays(&self, view: ViewInfo) -> Vec<Overlay> {
+        let Some(d) = self.active() else { return vec![] };
+        let w = self.prefs.perspective_widget;
+        let place = w.show.then_some(WidgetPlace { screen: view.screen.as_ref(), corner: w.position });
+        vectorcraft_tools::distort::perspective::grid_overlays_in(&d.doc, 1.0 / view.zoom.max(1e-9), place)
+    }
+
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();
@@ -1779,11 +1790,7 @@ impl Session {
             v.extend(d.overlays());
         }
         let deferred_preview = self.unapplied_interaction_preview();
-        if let Some(d) = self.active() {
-            let w = self.prefs.perspective_widget;
-            let place = w.show.then_some(WidgetPlace { screen: view.screen.as_ref(), corner: w.position });
-            v.splice(0..0, vectorcraft_tools::distort::perspective::grid_overlays_in(&d.doc, 1.0 / view.zoom.max(1e-9), place));
-        }
+        v.splice(0..0, self.grid_overlays(view));
         // Global Edit: the objects edited with the selected one are highlighted; before it starts,
         // with the Selection tool, the objects it would take (none with Highlight Similar Objects off).
         let ge_on = self.active().is_some_and(|d| d.global_edit.is_some());
@@ -2249,9 +2256,12 @@ impl Session {
     /// in place of the one kept before it, and the kept preview is applied before any other action.
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
+        // A preview of these actions failed: the tool's later status messages, and the clearing of
+        // one, describe a drawing that did not happen, so they are not applied.
+        let mut failed = false;
         for a in acts {
             if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held)) {
-                self.run_preview(&cmd, &p, &mut ui);
+                failed |= !self.run_preview(&cmd, &p, &mut ui);
             }
             match a {
                 Action::Begin(label) => {
@@ -2317,7 +2327,7 @@ impl Session {
                     }
                     // This preview replaces a held preview of the same command.
                     self.sampled_preview = None;
-                    self.run_preview(&cmd, &p, &mut ui);
+                    failed |= !self.run_preview(&cmd, &p, &mut ui);
                 }
                 // The drag is over: the dabs of a Liquify stroke have no further use.
                 Action::Commit => {
@@ -2335,6 +2345,7 @@ impl Session {
                             }
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
+                                failed = true;
                                 self.cancel_interaction()?;
                                 continue;
                             }
@@ -2390,14 +2401,16 @@ impl Session {
                 Action::Dialog(k, p) => ui.push(UiRequest::Dialog(k, p)),
                 Action::Panel(panel) => ui.push(UiRequest::Panel(panel)),
                 Action::SwitchTool(t) => ui.push(UiRequest::SwitchTool(t)),
-                Action::Status(msg) => ui.push(UiRequest::Status(msg)),
+                Action::Status(msg) if !failed => ui.push(UiRequest::Status(msg)),
+                Action::Status(_) => {}
                 Action::Reselect(before) => {
                     let st = self.doc()?;
                     let uid = st.uid;
                     let selection = before.into_selection(&st.doc);
                     self.restore_tool_selection(uid, selection)?;
                 }
-                Action::ClearStatus(msg) => ui.push(UiRequest::ClearStatus(msg)),
+                Action::ClearStatus(msg) if !failed => ui.push(UiRequest::ClearStatus(msg)),
+                Action::ClearStatus(_) => {}
                 Action::Notify(what) => {
                     let view = self.last_view;
                     self.with_tool_cx(view, |t, cx| t.notify(cx, &what));
@@ -2428,8 +2441,8 @@ impl Session {
     }
 
     /// Applies the tool's preview of `cmd` with `p`. Its warning goes to `ui` once; a failed preview
-    /// is logged and leaves the interaction open.
-    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) {
+    /// is logged and leaves the interaction open. Returns whether the preview applied.
+    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) -> bool {
         self.clear_deferred_overlay_cache();
         match self.preview(cmd, p) {
             Ok(v) => {
@@ -2438,8 +2451,12 @@ impl Session {
                 {
                     ui.push(UiRequest::Status(w.to_string()));
                 }
+                true
             }
-            Err(e) => log::warn!("preview {cmd}: {e}"),
+            Err(e) => {
+                log::warn!("preview {cmd}: {e}");
+                false
+            }
         }
     }
 

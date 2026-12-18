@@ -46,7 +46,10 @@ pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
     TabAlign, TabStop,
 };
-pub use wrap::{resolve_wrap, wrap_copy_units, wrap_outline, wrap_source_objects, wrap_sources, wrap_work};
+pub use wrap::{
+    changed_wrap_copy_units, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units,
+    wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
+};
 
 /// A text object. `runs` split into paragraphs at `\n`.
 ///

@@ -5,13 +5,19 @@ use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Kep
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key,
-    pan_margin, shade_filter, shadow_filter, silhouette,
+    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
+    doc_raster_ppi, effect_paint, effect_rgb, frame_banded_pixel_budget, image_size, linear_key, note_band_work_fallback, pan_margin,
+    rasterize_band_fallbacks, shade_filter, shadow_filter, silhouette,
 };
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
     blend_mode, effects, fill_rule, peniko,
 };
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SHADOW_PIXEL_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
+}
 
 /// The cache slots of placement `k` of a path's Rasterize image ([`Renderer::draw_staged`]) start
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
@@ -26,6 +32,10 @@ thread_local! {
 
     /// How many path effects' painted bounds are measured again in the drawing stage.
     static SHAPE_BOUNDS_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// A token cancelled when the next silhouette starts to draw ([`note_silhouette`]).
+    pub(super) static CANCEL_AT_SILHOUETTE: std::cell::RefCell<Option<vectorcraft_doc::cancel::CancelToken>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`SILHOUETTES`] of this thread.
@@ -55,10 +65,13 @@ fn keeps_painted_bounds(n: &Node) -> bool {
         && !effects::has_solid(n)
 }
 
-/// Adds one to [`SILHOUETTES`].
+/// Adds one to [`SILHOUETTES`], and cancels [`CANCEL_AT_SILHOUETTE`]'s token.
 #[cfg(test)]
 fn note_silhouette() {
     SILHOUETTES.set(SILHOUETTES.get().saturating_add(1));
+    if let Some(token) = CANCEL_AT_SILHOUETTE.take() {
+        token.cancel();
+    }
 }
 
 impl Renderer {
@@ -102,10 +115,14 @@ impl Renderer {
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         let inputs = self.raster_inputs(f, n, reads);
+        let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
+        let band_pixels_left = frame_banded_pixel_budget().saturating_sub(self.banded_pixels);
         let exact = |e: &ShadowEntry| {
             e.linear == linear
                 && e.node.is(n)
                 && e.inputs == inputs
+                && e.band_request == band_request
+                && e.banded_pixels <= band_pixels_left
                 && (interacting || !e.moved)
                 && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
         };
@@ -113,7 +130,7 @@ impl Renderer {
             self.move_shadow(f, n, key, fx, reach + Vec2::new(dx, dy), owner, &inputs, paint);
         }
         let hit = self.shadows.get_mut(&key).filter(|e| exact(e));
-        let (image, x, y, scale, moved, cropped, showed_still) = match hit {
+        let (image, x, y, scale, moved, cropped, showed_still, band_work_fallback) = match hit {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
@@ -122,11 +139,13 @@ impl Renderer {
                 if e.lobe_fallback {
                     note_lobe_fallback();
                 }
+                add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
+                self.banded_pixels += e.banded_pixels;
                 if e.image_left_out {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)), false)
+                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)), false, false)
             }
             None => {
                 // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -147,23 +166,33 @@ impl Renderer {
                 };
                 // A glow too large for the budget is made coarser, where its blur hides the coarser grid: the filter
                 // layer the caller falls back to can't make its silhouette solid.
-                let full = region(whole, matches!(fx, RasterFx::OuterGlow { .. }), 4.0e6).filter(|_| over.is_none());
+                #[cfg(test)]
+                let budget = SHADOW_PIXEL_BUDGET.get();
+                #[cfg(not(test))]
+                let budget = PIXEL_BUDGET;
+                let full = region(whole, matches!(fx, RasterFx::OuterGlow { .. }), 4.0e6_f64.min(budget)).filter(|_| over.is_none());
                 // Else it is cropped to what can show in the view, within the budget of the filter
                 // layer it would otherwise be drawn through, and made coarser in the same way. Made
                 // again at this zoom and rotation (after a pan), it covers a margin around the view
                 // too, so that later pans within the margin draw it.
+                // A draw that can plan bands uses the same crop whether the cache is warm or cold.
                 let ((x0, y0, w, h, scale), cropped) = match full {
                     Some(r) => (r, None),
                     None => {
                         let m = spread + around / f.px;
-                        let again = self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
-                        let e = if again { pan_margin((screen.width(), screen.height()), m, PIXEL_BUDGET, 8192.0) } else { 0.0 };
+                        let again = band_request.is_none() && self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
+                        let e = if again { pan_margin((screen.width(), screen.height()), m, budget, 8192.0) } else { 0.0 };
                         let room = over.map_or(screen.inflate(e, e), |o| screen.inflate(e, e).intersect(o));
                         let r = whole.intersect(room.inflate(m, m));
                         if r.width() <= 0.0 || r.height() <= 0.0 {
                             return None;
                         }
-                        (region(r, true, PIXEL_BUDGET)?, Some(room))
+                        let (x0, y0, w, h, scale) = region(r, true, budget)?;
+                        // The padded crop can fit at a different scale in another band.
+                        if self.rejects_reduced_band_effect(1.0 / scale) {
+                            return None;
+                        }
+                        ((x0, y0, w, h, scale), Some(room))
                     }
                 };
                 // During a drag, a larger shadow on a multithreaded context is filtered within the
@@ -186,12 +215,16 @@ impl Renderer {
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
                 let decoded = crate::paint::decode_failures();
+                let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
                 let stills = crate::pattern::stills_in_draft();
+                let work_fallbacks = band_work_fallbacks();
                 #[cfg(test)]
                 note_silhouette();
+                let banded_pixels_before = self.banded_pixels;
                 let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
+                let banded_pixels = self.banded_pixels - banded_pixels_before;
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
                 // what later drafts draw: its shadow is not kept for later frames.
                 let showed_still = crate::pattern::stills_in_draft() != stills;
@@ -258,19 +291,28 @@ impl Renderer {
                     moved,
                     failed,
                     lobe_fallback,
+                    rasterize_band_fallbacks: rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                    band_request,
+                    banded_pixels,
                     image_left_out,
                     contour_fallbacks,
                     stamp,
                 };
-                if !showed_still {
+                let band_work_fallback = band_work_fallbacks() != work_fallbacks;
+                // A cancelled export drew part of the silhouette: it is not kept for later frames.
+                if !vectorcraft_doc::cancel::is_cancelled()
+                    && !showed_still
+                    && !band_work_fallback
+                    && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
+                {
                     self.shadows.insert(key, entry);
                     self.trim_fx_rasters(FX_RASTER_BUDGET);
                 }
-                (image, x0, y0, scale, moved, cropped, showed_still)
+                (image, x0, y0, scale, moved, cropped, showed_still, band_work_fallback)
             }
         };
         self.stats.view_sized += usize::from(cropped.is_some() || scale != 1.0);
-        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped, showed_still })
+        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped, showed_still, band_work_fallback })
     }
 
     /// Draw shadow raster `s` through `to`, from the view the raster was made for to the one `ctx`
@@ -279,6 +321,7 @@ impl Renderer {
     /// sampler is exact.
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
         crate::pattern::note_still_in_draft(s.showed_still);
+        note_band_work_fallback(s.band_work_fallback);
         let (w, h) = (s.image.width() as f64, s.image.height() as f64);
         let at = to * s.at;
         ctx.set_transform(at);
@@ -740,6 +783,9 @@ impl Renderer {
         let mut used = self.symbol_nodes;
         let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
         self.symbol_nodes = used;
+        if !room {
+            self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
+        }
         room
     }
 
@@ -1185,6 +1231,9 @@ impl Renderer {
                 let view = (screen, around, over);
                 content.cache.and_then(|slot| self.shadow_raster(f, content.node, slot + i, fx, stacked, owner.as_ref(), view, &mut art))
             };
+            if matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected | crate::RasterizeBand::WorkDenied)) {
+                return;
+            }
             stacked = match fx {
                 RasterFx::DropShadow { dx, dy, blur, .. } => stacked.union((stacked + Vec2::new(*dx, *dy)).inflate(blur * 1.5, blur * 1.5)),
                 _ => stacked.inflate(fx.outset(stacked), fx.outset(stacked)),

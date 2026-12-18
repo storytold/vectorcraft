@@ -34,6 +34,12 @@ fn selection_summary(s: &Selection) -> SelectionSummary {
     (counts, ends, s.symbol_part.is_some())
 }
 
+/// Font settings and glyph assignments that changed nothing are not journaled.
+fn unchanged_font_settings(id: &str, r: &Value) -> bool {
+    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs") && r.get("changed").and_then(Value::as_bool) == Some(false))
+        || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty))
+}
+
 impl Session {
     /// Run a command callback and keep warnings from every preview it settles or restores.
     pub(crate) fn command_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
@@ -109,8 +115,13 @@ impl Session {
         self.execute_with(id, params, cmd::run_spec)
     }
 
-    /// Run a resolved preview with the same validation, guards and journal as its command.
-    pub(super) fn execute_with(&mut self, id: &str, params: &Value, run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>) -> Result<Value> {
+    /// Run a command with a supplied implementation under its usual validation, guards and journal.
+    pub(crate) fn execute_with(
+        &mut self,
+        id: &str,
+        params: &Value,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+    ) -> Result<Value> {
         self.execute_with_preview(id, params, run_spec, None)
     }
 
@@ -124,7 +135,7 @@ impl Session {
         &mut self,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         // Plug-ins still loading on other threads ([`Session::load_plugins_in_background`]) are
@@ -188,7 +199,7 @@ impl Session {
         &mut self,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
@@ -248,7 +259,7 @@ impl Session {
         spec: &'static CommandSpec,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         // A key the command's params description doesn't name is a parameter error (#1442), before
@@ -445,7 +456,7 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        let unchanged_settings = unchanged_font_settings(id, &r);
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
@@ -586,11 +597,14 @@ impl Session {
     }
 
     /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
+    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now, and without the
+    /// preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
             .iter()
+            // An action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+            .filter(|(id, p)| !(id == "command.batch" && p.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
@@ -640,6 +654,7 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // So does a noted `editing`: the frame Select All selected in the text being edited.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -652,7 +667,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
