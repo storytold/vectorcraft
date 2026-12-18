@@ -1136,6 +1136,7 @@ fn balanced_composer_evens_out_the_line_lengths() {
             assert_eq!(balanced.len(), every.len(), "as many lines: {balanced:?}");
             assert_eq!(balanced.concat().replace(' ', ""), every.concat().replace(' ', ""), "nothing is lost");
             assert!(spread(&balanced) < spread(&every), "{width}: {balanced:?} against {every:?}");
+            assert_eq!(l.lines.len(), balanced.len());
             assert!(l.lines.iter().all(|line| line.x1 - line.x0 <= width + 1e-6), "every line fits");
         }
     }

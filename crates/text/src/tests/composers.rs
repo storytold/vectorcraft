@@ -49,6 +49,7 @@ fn standard_composers_set_indic_text_glyph_by_glyph() {
         let devanagari = drawn(&db, DEVANAGARI, composer);
         assert_eq!(ids(devanagari.clone()), plain, "{composer:?} Devanagari");
         assert_eq!(ids(drawn(&db, GUJARATI, composer)), plain, "{composer:?} Gujarati");
+        assert_eq!(devanagari.len(), plain.len());
         assert!(devanagari.iter().all(|&(_, len)| len == 3), "each glyph is one character's own cluster: {devanagari:?}");
     }
 }

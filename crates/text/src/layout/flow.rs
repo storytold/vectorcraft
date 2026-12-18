@@ -130,37 +130,25 @@ fn compose_para(
     let cands = candidates(cx.text, sg, para.hyphenate.then_some(&para.hyphenation), kinsoku);
     let justify_last = para.justify == Justify::JustifyAll;
     let hyphen_limit = usize::try_from(para.hyphenation.hyphen_limit).unwrap_or(usize::MAX);
+    let balance = ragged && composer.is_balanced();
+    let params = |tolerance| Params { justify_last, ragged, tolerance, uniform_from, hyphen_limit, balance };
+    // First look for breaks that keep every line within its range (ragged: at most one rag zone,
+    // a sixth of the width, left on each line; justified: the Justification options' Minimum and
+    // Maximum), then accept any lines that fit, the loosest scored worst. Justified text used to
+    // stop at four times its stretch and fall back to the single-line composer; the documented
+    // default range (word spacing up to 133%) is narrow enough that most paragraphs would.
+    // Balanced lines leave more than a rag zone on each line by design: they need only the second.
+    let tolerances: &[f64] = if balance { &[f64::INFINITY] } else { &[1.0, f64::INFINITY] };
     // A line's last character is set narrower, as the line loop sets it.
     let end_credit = |end: usize| end.checked_sub(1).and_then(|k| line_end.get(k)).copied().unwrap_or(0.0);
-    let mirror = shaped && mirrors_indents(para, rtl, cx.vertical);
-    let breaks = |balance: bool| {
-        let params = |tolerance| Params { justify_last, ragged, tolerance, uniform_from, hyphen_limit, balance };
-        // First look for breaks that keep every line within its range (ragged: at most one rag
-        // zone, a sixth of the width, left on each line; justified: the Justification options'
-        // Minimum and Maximum), then accept any lines that fit, the loosest scored worst.
-        // Justified text used to stop at four times its stretch and fall back to the single-line
-        // composer; the documented default range (word spacing up to 133%) is narrow enough that
-        // most paragraphs would. Balanced lines leave more than a rag zone on each line by design:
-        // they need only the second.
-        let tolerances: &[f64] = if balance { &[f64::INFINITY] } else { &[1.0, f64::INFINITY] };
-        if shaped {
-            // Both passes share the placements tried and one search budget.
-            let mut measure = super::shaped::Shaped::new(sg, line_end, para, &start_credit, continued, mirror, pen);
-            let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, flex, p);
-            return tolerances.iter().find_map(|&tolerance| pass(&params(tolerance)));
-        }
-        tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, flex, &params(tolerance)))
-    };
-    let every_line = breaks(false);
-    if !(ragged && composer.is_balanced()) {
-        return every_line;
+    if shaped {
+        // Both passes share the placements tried and one search budget.
+        let mirror = mirrors_indents(para, rtl, cx.vertical);
+        let mut measure = super::shaped::Shaped::new(sg, line_end, para, &start_credit, continued, mirror, pen);
+        let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, flex, p);
+        return tolerances.iter().find_map(|&tolerance| pass(&params(tolerance)));
     }
-    // Balanced lines come in as many lines as Every-line sets. Where the lines differ in width
-    // (area type in a shape), evening them out can take one more: Every-line's breaks stay then.
-    match (breaks(true), every_line) {
-        (Some(balanced), Some(every_line)) if balanced.len() == every_line.len() => Some(balanced),
-        (_, every_line) => every_line,
-    }
+    tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, flex, &params(tolerance)))
 }
 
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers
