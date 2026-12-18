@@ -377,6 +377,24 @@ fn has_private_use(o: &[Arc<Node>]) -> bool {
     o.iter().any(|n| plain_text(n).chars().any(private_use))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PageTextDisposition {
+    Made,
+    Hidden,
+    Spare,
+}
+
+fn page_text_disposition(object: &[Arc<Node>], matches_made: impl FnOnce() -> bool, matches_hidden: impl FnOnce() -> bool) -> PageTextDisposition {
+    let has_private_use = has_private_use(object);
+    if !has_private_use && matches_made() {
+        PageTextDisposition::Made
+    } else if !has_private_use && matches_hidden() {
+        PageTextDisposition::Hidden
+    } else {
+        PageTextDisposition::Spare
+    }
+}
+
 /// The words of the page's text object `o` (see [`word_pieces`]), each as its [`spelling`], the
 /// empty ones left out.
 fn object_words(o: &[Arc<Node>]) -> Vec<String> {
@@ -649,19 +667,23 @@ pub(super) fn plan(
             None => {
                 // What lies where made type draws, with its words, is that type as the page draws it
                 // (in another font, maybe, and in any script).
-                let theirs = covered(object, &content, |_| true)
-                    && !has_private_use(object)
-                    && has_made_words(object, &content, &spelled, &mut checks).unwrap_or_else(|| {
-                        unchecked = true;
-                        true
-                    });
-                let hidden = !theirs
-                    && !has_private_use(object)
-                    && hidden_type(object, &mut checks).unwrap_or_else(|| {
-                        unchecked = true;
-                        false
-                    });
-                if !theirs && !hidden {
+                let disposition = page_text_disposition(
+                    object,
+                    || {
+                        covered(object, &content, |_| true)
+                            && has_made_words(object, &content, &spelled, &mut checks).unwrap_or_else(|| {
+                                unchecked = true;
+                                true
+                            })
+                    },
+                    || {
+                        hidden_type(object, &mut checks).unwrap_or_else(|| {
+                            unchecked = true;
+                            false
+                        })
+                    },
+                );
+                if disposition == PageTextDisposition::Spare {
                     spare.push(object.clone());
                 }
             }
@@ -844,20 +866,35 @@ mod tests {
     }
 
     #[test]
-    fn mixed_private_use_page_word_is_not_discarded_as_made_type() {
+    fn mixed_private_use_page_word_reaches_spare_disposition() {
         let everywhere = Rect::new(-1e4, -1e4, 1e4, 1e4);
         let content = vec![Content::Made(Box::new(text(1, "Quality")), Some(everywhere), false)];
         let spelled = vec!["quality".to_owned()];
         let object = vec![Arc::new(text(2, "Qual\u{E028}y"))];
         let mut checks = WordChecks::new();
+        let mut made_checked = false;
+        let mut hidden_checked = false;
 
         assert!(has_made_words(&object, &content, &spelled, &mut checks).unwrap());
-        assert!(has_private_use(&object));
-        let theirs =
-            covered(&object, &content, |_| true) && !has_private_use(&object) && has_made_words(&object, &content, &spelled, &mut checks).unwrap();
-        let hidden = !theirs && !has_private_use(&object);
-        assert!(!theirs);
-        assert!(!hidden, "unmatched private-use page text must reach spare accounting");
+        let disposition = page_text_disposition(
+            &object,
+            || {
+                made_checked = true;
+                true
+            },
+            || {
+                hidden_checked = true;
+                true
+            },
+        );
+        assert_eq!(disposition, PageTextDisposition::Spare);
+        assert!(!made_checked && !hidden_checked);
+
+        let ordinary = vec![Arc::new(text(3, "Quality"))];
+        let disposition = page_text_disposition(&ordinary, || true, || false);
+        assert_eq!(disposition, PageTextDisposition::Made);
+        let disposition = page_text_disposition(&ordinary, || false, || true);
+        assert_eq!(disposition, PageTextDisposition::Hidden);
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is
