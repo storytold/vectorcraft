@@ -1076,7 +1076,9 @@ fn apply_recent_lookups(app: &mut VectorcraftApp, lookups: RecentLookups) {
         } else if !above.iter().filter(cached).any(|q| keyed.get(q) != Some(&r)) {
             ui.recent_looked_up.insert(p.clone());
             ui.recent_keys.insert(p, r);
-        } else if !ui.recent_pending.contains_key(&p) {
+        } else if !ui.recent_pending.get(&p).is_some_and(|n| n[1] > 0 || !unconfined) {
+            // As in `note_recent`, a lookup still running covers this one unless it runs under
+            // automation roots and this one does not.
             again.push(p);
         }
     }

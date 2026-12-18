@@ -871,6 +871,43 @@ fn note_recent_checks_a_confined_clients_later_open_under_its_roots() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// An open by the person at the keyboard that ends before a confined client's lookup of the same
+/// entry still has a new lookup check a match noted after it started.
+#[test]
+fn note_recent_checks_again_while_only_a_confined_lookup_runs() {
+    let (mut app, _, base) = confined("recent-legacy-mixed");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    for d in ["outside/x", "outside/other"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let inside = s(base.join("in/a.svg"));
+    let (target, other) = (s(base.join("outside/a.svg")), s(base.join("outside/other/a.svg")));
+    std::fs::copy(&inside, &target).unwrap();
+    std::fs::copy(&inside, &other).unwrap();
+    let alias = s(base.join("in").join("..").join("outside").join("a.svg"));
+    let opened = s(base.join("outside").join("x").join("..").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    crate::io::note_recent(&mut app, &other);
+    crate::io::note_recent(&mut app, &opened);
+    let mut jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "a confined lookup and one without roots");
+    // The lookup without roots ends first.
+    jobs.remove(1)();
+    crate::background::poll(&mut app);
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 1, "a new lookup checks the later open");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [opened, other, inside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `ui.inspect` leaves out the paths outside the read root that the person's work put in it: files
 /// still opening, recent files, a library panel's file and folder preferences, saved and in the
 /// Preferences dialog.
