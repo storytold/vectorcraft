@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end?} → {ids, end?}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused)} → {ids, end?}",
             has_selection,
             change_case
         ),
@@ -211,9 +211,15 @@ fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &
         let mut changed = 0;
         let mut st = S::default();
         f(before, 0, &mut st);
+        // Rewriting runs leaves the threads and the kinds of type as they are. The first object
+        // follows none, so only the stories of the others are looked up.
+        let links = match ids {
+            [_, rest @ ..] if !rest.is_empty() => super::threads::story_links(d, rest),
+            _ => Default::default(),
+        };
         let mut last: Option<NodeId> = None;
         for id in ids {
-            let follows = last.is_none_or(|l| d.story_of(*id).windows(2).any(|w| w == [l, *id]));
+            let follows = last.is_none_or(|l| links.contains(&(l, *id)));
             last = Some(*id);
             if !follows {
                 st = S::default();
@@ -285,7 +291,13 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
                     f.runs.iter().filter(|r| r.inline.is_none()).for_each(|r| before.push_str(&r.text));
                 }
             }
-            Some(range.bytes(t))
+            let (a, b) = range.bytes(t);
+            // An offset inside a character would change that character only in part.
+            let text: String = t.runs.iter().map(|r| r.text.as_str()).collect();
+            if !text.is_char_boundary(a) || !text.is_char_boundary(b) {
+                return Err(bad(C, "`start` and `end` must not fall inside a character"));
+            }
+            Some((a, b))
         }
     };
     // The first call reads `before`, which only sets the state.

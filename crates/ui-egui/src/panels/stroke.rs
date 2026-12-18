@@ -75,6 +75,12 @@ pub(crate) struct StrokePanel {
     pub brushed: Option<(BrushedKey, Option<bool>)>,
     /// The running gesture of a Stroke panel select.
     pub select_gesture: Option<SelectGesture>,
+    /// A Profile list gesture runs that no document's edit scope holds: the last document closed under it, or it began
+    /// with no document open.
+    profile_orphaned: bool,
+    /// The key of the Profile select. A document opened after [`Self::profile_orphaned`] changes it, which closes the
+    /// list and drops the gesture.
+    profile_generation: u64,
     /// The editor gesture's starting target and targeting state.
     editor_gesture: FieldGesture,
     /// The arrow scale gesture's starting target and targeting state.
@@ -1123,6 +1129,14 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         let cancel = EditEvent::<()>::cancel(gesture.id, CancelReason::HostChanged, None);
         apply_event(app, &cancel, &EditPath::Scope, &mut |_, _, _| {});
+        app.ui.stroke_panel.profile_orphaned = true;
+    }
+    let on = crate::menus::control_enabled(app, "stroke.set");
+    // The picker keeps that gesture running, so a document opened under it, or under one begun with no document open,
+    // draws the select under a new key, which closes the list and drops the gesture: it previews and picks nothing in
+    // the new document.
+    if on && std::mem::take(&mut app.ui.stroke_panel.profile_orphaned) {
+        app.ui.stroke_panel.profile_generation += 1;
     }
     let shown = current_stroke(app);
     let cur = shown.as_ref().and_then(|s| s.profile.as_ref());
@@ -1183,15 +1197,23 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Brushed strokes with a profile still open the list, to its Uniform row.
         .enabled(brushed != Some(false))
         .tooltip(tip)
+        .id_salt(("stroke-profile", app.ui.stroke_panel.profile_generation))
         .show(ui);
     // A cancel puts back what the gesture changed instead of applying the empty id, which names no profile. With no
     // document open the list stays on for renaming and reordering: browsing it previews nothing, and only a confirmed
     // pick runs, to report why it can't apply.
-    if crate::menus::control_enabled(app, "stroke.set") {
+    if on {
         apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
-    } else if let Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) = out.edit.events.ended() {
-        let id = after.clone();
-        set(app, json!({"profile": id}));
+    } else {
+        // A gesture the list runs with no document open is not applied, so a document opened under it resets the
+        // select as well.
+        if let Some(event) = out.edit.events.last() {
+            app.ui.stroke_panel.profile_orphaned = matches!(event, EditEvent::Begin { .. } | EditEvent::Update { .. });
+        }
+        if let Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) = out.edit.events.ended() {
+            let id = after.clone();
+            set(app, json!({"profile": id}));
+        }
     }
     if let Some(action) = out.action {
         apply_profile_action(app, action);
@@ -1864,8 +1886,8 @@ mod tests {
     }
 
     /// Closing the last document during a Uniform preview ends the gesture even though the picker still shows Uniform.
-    /// After a new document opens, an arrow key in the list still open does not resume the old gesture, and a preview
-    /// it makes runs in its own edit scope.
+    /// A new document opened under the list closes it without changing its defaults and the old gesture does not resume;
+    /// a preview in a list opened again runs in its own edit scope, and Escape puts its defaults back.
     #[test]
     fn closing_the_last_document_ends_a_keyboard_profile_preview() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -1890,12 +1912,43 @@ mod tests {
         assert_eq!(panel.app().session.new_art_stroke().profile, preview, "the document change keeps the previewed default");
 
         panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        panel.frame();
-        assert!(panel.shows(tl!("Lens")), "the profile list is still open");
         let was = panel.app().session.paint.clone();
-        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-        let previewed = panel.app().session.paint != was;
-        assert!(!previewed || select_running(&panel.app(), "profile"), "a preview in the new document runs in its own edit scope");
+        panel.frame();
+        assert_eq!(panel.app().session.paint, was, "the new document's first frame leaves its defaults as they were");
+        assert!(!panel.shows_role(tl!("Lens"), craft::ui::contract::Role::LIST_BOX_OPTION), "the new document closes the profile list");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(panel.app().session.paint, was, "Escape leaves the new document's defaults as they were");
         assert!(panel.app().ui.stroke_panel.select_gesture.as_ref().is_none_or(|gesture| gesture.id != id), "the old gesture does not resume");
+
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_ne!(panel.app().session.paint, was, "the key previews a profile in the new document");
+        assert!(select_running(&panel.app(), "profile"), "the preview runs in its own edit scope");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(panel.app().session.paint, was, "Escape puts back the defaults the preview changed");
+    }
+
+    /// A Profile list browsed with no document open runs a gesture that nothing applies, so a document opened under it
+    /// draws the select under a new key; the new document's defaults stay as they were, Escape included.
+    #[test]
+    fn a_profile_list_browsed_with_no_document_previews_nothing_in_a_new_one() {
+        let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), show);
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert!(panel.shows_role(tl!("Lens"), craft::ui::contract::Role::LIST_BOX_OPTION), "the profile list is open");
+        assert!(panel.app().ui.stroke_panel.profile_orphaned, "the browsing gesture runs with no document to hold it");
+        let key = panel.app().ui.stroke_panel.profile_generation;
+
+        panel.app().session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let was = panel.app().session.paint.clone();
+        panel.frame();
+        assert_ne!(panel.app().ui.stroke_panel.profile_generation, key, "the new document draws the select under a new key");
+        assert!(!panel.shows_role(tl!("Lens"), craft::ui::contract::Role::LIST_BOX_OPTION), "the new document closes the profile list");
+        assert_eq!(panel.app().session.paint, was, "the new document's first frame leaves its defaults as they were");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(panel.app().session.paint, was, "the new document's defaults are as they were");
+        assert!(!select_running(&panel.app(), "profile"), "no profile gesture runs in the new document");
     }
 }
