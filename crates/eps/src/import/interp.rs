@@ -1573,21 +1573,32 @@ impl<'a> Interp<'a> {
         }
         let before = d.capacity();
         d.try_reserve(1).map_err(|_| PsError::Limit("the program uses too much memory"))?;
-        let buckets = d.capacity().saturating_sub(before);
+        let buckets = dict_raw_buckets(d.capacity()).saturating_sub(dict_raw_buckets(before));
         self.alloc(buckets.saturating_mul(dict_bucket_bytes()))
     }
 
     /// Account a freshly built map and its shared mutable handle.
     pub(crate) fn account_new_dict(&mut self, d: &Dict) -> Res {
-        self.alloc(dict_handle_bytes().saturating_add(d.capacity().saturating_mul(dict_bucket_bytes())))
+        let mut bytes = dict_handle_bytes().saturating_add(dict_raw_buckets(d.capacity()).saturating_mul(dict_bucket_bytes()));
+        let mut charged_names = HashSet::new();
+        for key in d.keys() {
+            if let Key::Name(name) = key {
+                let ptr = Rc::as_ptr(name) as *const () as usize;
+                if charged_names.insert(ptr) {
+                    bytes = bytes.saturating_add(name.len()).saturating_add(2 * std::mem::size_of::<usize>());
+                }
+            }
+        }
+        self.alloc(bytes)
     }
 
     /// Precharge a cloned map plus one possible inserted key before its allocation occurs.
     pub(crate) fn account_dict_clone_with_entry(&mut self, d: &Dict) -> Res {
         let growth_bound = d.len().saturating_add(1).checked_next_power_of_two().unwrap_or(usize::MAX).saturating_mul(4);
         let bytes = dict_handle_bytes()
-            .saturating_add(d.capacity().saturating_mul(dict_bucket_bytes()))
-            .saturating_add(growth_bound.saturating_mul(dict_bucket_bytes()));
+            .saturating_add(dict_raw_buckets(d.capacity()).saturating_mul(dict_bucket_bytes()))
+            .saturating_add(growth_bound.saturating_mul(dict_bucket_bytes()))
+            .saturating_add("VCMatrix".len() + 2 * std::mem::size_of::<usize>());
         self.alloc(bytes)
     }
 
@@ -1694,6 +1705,11 @@ fn dict_bucket_bytes() -> usize {
     std::mem::size_of::<(Key, Obj)>().saturating_add(1)
 }
 
+/// HashMap reports usable entries, which can be fewer than the allocated raw buckets.
+fn dict_raw_buckets(capacity: usize) -> usize {
+    capacity.saturating_mul(8).saturating_add(6) / 7
+}
+
 #[cfg(test)]
 mod dictionary_accounting_tests {
     use super::*;
@@ -1710,8 +1726,9 @@ mod dictionary_accounting_tests {
 
         interp.insert(&d, key.clone(), Some(Obj::Int(1))).unwrap();
         let after_insert = interp.allocated;
-        let capacity_growth = d.borrow().capacity() - capacity_before;
-        assert_eq!(after_insert - before, capacity_growth * (std::mem::size_of::<(Key, Obj)>() + 1));
+        let capacity_after = d.borrow().capacity();
+        let raw_growth = dict_raw_buckets(capacity_after) - dict_raw_buckets(capacity_before);
+        assert_eq!(after_insert - before, raw_growth * dict_bucket_bytes());
 
         interp.insert(&d, key.clone(), Some(Obj::Int(2))).unwrap();
         assert_eq!(interp.allocated, after_insert);
@@ -1822,7 +1839,7 @@ mod dictionary_accounting_tests {
         let mut literal = Dict::new();
         interp.reserve_dict_entry(&mut literal, &key).unwrap();
 
-        assert_eq!(interp.allocated - after_scan, literal.capacity() * dict_bucket_bytes());
+        assert_eq!(interp.allocated - after_scan, dict_raw_buckets(literal.capacity()) * dict_bucket_bytes());
     }
 }
 
