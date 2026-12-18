@@ -1079,6 +1079,11 @@ impl Document {
         }
         let mut d = self.clone();
         let incomplete = d.mount_placements(placements.into_iter().map(|p| (p, None)), None, nested_read_limit, nested_inspection_limit);
+        // Keep the reads with this prepared document for later rendering. The global cache is a
+        // bounded cross-document LRU and cannot be the only owner of a large exact render's set.
+        let prepared: BTreeMap<_, _> =
+            d.placed_reads.files.iter().filter_map(|(key, read)| read.as_ref().map(|read| (key.clone(), read.clone()))).collect();
+        Arc::make_mut(&mut d.prepared_placed).extend(prepared);
         // Keep the reads recently used for callers that still expand through the global cache.
         {
             let mut cache = cache();
@@ -1834,8 +1839,15 @@ mod tests {
             d.insert(Some(layer), i, Node::new(NodeId(100 + i as u64), NodeKind::PlacedDocument(Box::new(placed(&key))))).unwrap();
         }
         let prepared = d.with_placed_art();
+        let _scope = prepared.use_prepared_placed_reads();
         let mut empty = 0;
-        prepared.visit_placed(|n, p| empty += usize::from(p.art_in(n, Some(&prepared)).is_empty()));
+        let mut scoped_reads = 0;
+        prepared.visit_placed(|n, p| {
+            let bytes = &prepared.images.get(&p.key).expect("placed file bytes").bytes;
+            scoped_reads += usize::from(prepared_read(p, Some(bytes)).is_some());
+            empty += usize::from(p.art_in(n, Some(&prepared)).is_empty());
+        });
+        assert_eq!(scoped_reads, n, "the render scope retains every read beyond the global LRU count target");
         assert_eq!(empty, 0, "every file of the document is kept read");
     }
 
