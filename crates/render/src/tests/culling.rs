@@ -243,3 +243,24 @@ fn new_symbol_art_brings_an_instance_in_a_large_group_into_view() {
     d.symbols[0].art = art[1].clone();
     assert_eq!(r.render(&d, 40, 40, Affine::IDENTITY, &RenderOptions::default()).pixel(20, 20)[3], 255);
 }
+
+/// The only layer of a document, of plain paths, whose boxes the renderer keeps for a flat layer
+/// (`flat_layer_bounds`) keeps no member boxes as well: not in the frames drawn through those boxes,
+/// nor in those that cannot use them (a hidden id, Outline view), which look at every member.
+#[test]
+fn a_flat_layer_keeps_one_box_list_in_every_view() {
+    let d = layer(2_100);
+    let mut hidden = RenderOptions::default();
+    // An id no object has: the same art, drawn without the flat layer's boxes.
+    hidden.hidden.insert(vectorcraft_doc::NodeId(u64::MAX));
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    let mut r = Renderer::new();
+    for (what, opts) in [("Preview", RenderOptions::default()), ("a hidden id", hidden), ("Outline view", outline)] {
+        for _ in 0..3 {
+            r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+            let flat = r.flat_layer_bounds.as_ref().is_some_and(|b| b.children.is_some());
+            let members = r.geom.values().any(|e| Arc::ptr_eq(&e.node, &d.layers[0]) && e.members.is_some());
+            assert!(flat && !members, "{what}: boxes of the flat layer {flat}, member boxes {members}");
+        }
+    }
+}
