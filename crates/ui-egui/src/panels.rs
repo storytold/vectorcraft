@@ -817,16 +817,17 @@ pub(crate) fn alt_held(ui: &Ui) -> bool {
 }
 
 /// Apply a clicked colour, swatch or None (`params`: `{color}`, `{swatch}` or `{none}`) to the
-/// active proxy, or with Alt held to the inactive one, which stays behind.
+/// active proxy, or with Alt held to the inactive one, which stays behind. An error goes to the status line.
 pub(crate) fn apply_click(app: &mut VectorcraftApp, ui: &Ui, mut params: Value) {
     let alt = alt_held(ui);
     params["focus"] = json!(!alt);
-    app.run(proxy_cmd(app, alt), params).ok();
+    run_or_report(app, proxy_cmd(app, alt), params);
 }
 
-/// Runs command `id` with `params` for a click on a proxy, showing its error in the status line: an engine command
-/// shows its own, and a UI command such as `ui.colorPicker` does not.
-fn run_or_report(app: &mut VectorcraftApp, id: &str, params: Value) {
+/// Runs command `id` with `params` for a click or drop on a paint control, showing any error it returns in the status
+/// line, including the errors no status line shows otherwise: a UI command's, such as `ui.colorPicker`'s, and the
+/// refusal while a plug-in run holds the documents.
+pub(crate) fn run_or_report(app: &mut VectorcraftApp, id: &str, params: Value) {
     if let Err(e) = app.run(id, params) {
         app.status(e);
     }
@@ -1331,7 +1332,7 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
     }
     if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
         let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
-        app.run(cmd, params).ok();
+        run_or_report(app, cmd, params);
     }
 }
 
@@ -1841,9 +1842,9 @@ pub(crate) fn color_key() -> u64 {
 mod tests {
     use super::*;
 
-    /// With no document open the proxy's controls are dimmed, and the Color Picker a well's double click still asks
-    /// for shows its error in the status line instead of dropping it; with a document they are on and the commands
-    /// run.
+    /// With no document open the proxy's controls are dimmed. A proxy command that fails, here the `ui.colorPicker`
+    /// that a well's double click runs, shows its error in the status line. With a document the controls are on and
+    /// the commands run.
     #[test]
     fn with_no_document_the_proxy_is_dimmed_and_reports_its_errors() {
         let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());

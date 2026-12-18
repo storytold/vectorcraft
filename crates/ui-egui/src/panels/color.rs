@@ -32,7 +32,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, Paint};
 
-use super::{Live, active_paint, color_json, live_run, proxy_events, try_live_run};
+use super::{Live, active_paint, color_json, proxy_events, try_live_run};
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_event};
 
@@ -516,17 +516,23 @@ fn choose(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind:
     }
 }
 
+/// [`apply_tint`] a tint chosen with the T slider; once the drag ends, the tinted swatch also becomes the Color
+/// Guide's base color. A tint that fails, as with no document open, does not become the base.
+fn choose_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) {
+    if apply_tint(app, tgt, tint, t, phase).is_ok() && phase == Live::Released {
+        super::color_guide::choose_linked_base(app, tint.base.tinted(t), Some((tint.swatch.clone(), t)));
+    }
+}
+
 /// Set the target's tint of its swatch to `t` (0..1), keeping the link (the T slider).
-fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) {
+fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) -> Result<(), String> {
     match tgt {
-        Target::Stop { paint: Paint::Gradient(_), index, .. } => {
-            let _ = recolor_stop(app, *index, |app| {
-                super::gradient::edit_stop(app, *index, json!({"swatch": tint.swatch, "tint": t * 100.0}), false, None, phase)
-            });
-        }
+        Target::Stop { paint: Paint::Gradient(_), index, .. } => recolor_stop(app, *index, |app| {
+            super::gradient::edit_stop(app, *index, json!({"swatch": tint.swatch, "tint": t * 100.0}), false, None, phase)
+        }),
         _ => {
             let cmd = super::proxy_cmd(app, false);
-            live_run(app, "Color", cmd, json!({"swatch": tint.swatch, "tint": t * 100.0}), phase);
+            try_live_run(app, "Color", cmd, json!({"swatch": tint.swatch, "tint": t * 100.0}), phase)
         }
     }
 }
@@ -604,14 +610,12 @@ fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) {
     let (cmd, f): (&str, fn(&Color) -> Color) =
         if invert { ("paint.invert", Color::invert_keep_model) } else { ("paint.complement", Color::complement_keep_model) };
     if behind {
-        app.run(cmd, json!({ "stroke": app.session.fill_active })).ok();
+        super::run_or_report(app, cmd, json!({ "stroke": app.session.fill_active }));
         return;
     }
     match (tgt, tgt.color()) {
         (Target::Stop { .. } | Target::Point { .. }, Some(c)) => apply(app, tgt, f(&c), Live::Released, false),
-        (_, color) if color.is_some() || mixed_now(app) => {
-            app.run(cmd, json!({})).ok();
-        }
+        (_, color) if color.is_some() || mixed_now(app) => super::run_or_report(app, cmd, json!({})),
         _ => {}
     }
 }
@@ -651,16 +655,12 @@ fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: 
     }
     if let (Some(event), Some(tint)) = (&out.tint, tgt.tint()) {
         apply_event(app, event, &EditPath::Preview, &mut |app, percent: &f32, phase| {
-            let t = (percent / 100.0).clamp(0.0, 1.0);
-            if phase == Live::Released {
-                super::color_guide::choose_linked_base(app, tint.base.tinted(t), Some((tint.swatch.clone(), t)));
-            }
-            apply_tint(app, tgt, tint, t, phase);
+            choose_tint(app, tgt, tint, (percent / 100.0).clamp(0.0, 1.0), phase);
         });
     }
     if let Some(which) = out.none {
         let cmd = super::proxy_cmd(app, which != active);
-        app.run(cmd, json!({"none": true})).ok();
+        super::run_or_report(app, cmd, json!({"none": true}));
     }
     if let Some(r) = out.recolor {
         recolor(app, tgt, r.invert, r.other);
@@ -865,8 +865,13 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let rows = shown(app, &tgt);
     for place in [Place::Panel, Place::Popup] {
         for (command, state) in ColorPanelMenu::states(LAYOUT, &place.settings(&app.ui), &rows, has_color) {
-            let state =
-                if command == ColorPanelCommand::NewSwatch && !crate::menus::enabled(app, "swatch.new") { state.enabled(false) } else { state };
+            // With no document open Invert and Complement have nothing to paint.
+            let off = match command {
+                ColorPanelCommand::NewSwatch => !crate::menus::enabled(app, "swatch.new"),
+                ColorPanelCommand::Invert | ColorPanelCommand::Complement => !super::paint_controls_enabled(app),
+                _ => false,
+            };
+            let state = if off { state.enabled(false) } else { state };
             states.set(place.command(command), state);
         }
     }

@@ -615,7 +615,7 @@ fn a_global_colour_shows_the_tint_row_and_the_t_row_sets_its_tint() {
     let tgt = target_now(&app);
     assert!(matches!(shown(&app, &tgt), ColorPanelShown::Tint(_)), "a swatch-linked colour shows Tint");
     let tint = tgt.tint().expect("the tint");
-    apply_tint(&mut app, &tgt, tint, 0.4, Live::Released);
+    apply_tint(&mut app, &tgt, tint, 0.4, Live::Released).unwrap();
     let Paint::Solid { swatch, tint, .. } = crate::panels::current_paints(&app).0 else { panic!("still solid") };
     assert_eq!(swatch.as_deref(), Some("Ink"), "the link stays");
     assert!((tint - 0.4).abs() < 1e-3, "{tint}");
@@ -1121,16 +1121,25 @@ fn a_cmyk_percent_typed_with_decimals_keeps_two() {
     }
 }
 
-/// With no document open the panel has nothing to paint, so its Fill well is dimmed; a new document turns it on.
+/// With no document open the panel has nothing to paint, so its Fill well and its menu's Invert and Complement are
+/// dimmed; a new document turns them on.
 #[test]
 fn with_no_document_the_color_panel_is_dimmed() {
     use crate::tests::panel_harness::Panel;
+    let recolors = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        menu_states(app, &mut states);
+        [ColorPanelCommand::Invert, ColorPanelCommand::Complement]
+            .map(|command| states.get(&CommandRef::from(command)).is_some_and(|state| state.is_enabled()))
+    };
     let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
     panel.frame();
     assert!(!panel.enabled("Fill"), "no document: the Fill well is dimmed");
+    assert_eq!(recolors(&panel.app()), [false, false], "no document: Invert and Complement are off");
     panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
     panel.frame();
     assert!(panel.enabled("Fill"), "a document: the Fill well takes input");
+    assert_eq!(recolors(&panel.app()), [true, true], "a document: Invert and Complement are on");
 }
 
 /// A color the panel can't apply, as with no document open, does not become the Color Guide's base, and its error
@@ -1145,4 +1154,22 @@ fn a_pick_that_fails_leaves_the_color_guide_base() {
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     choose(&mut app, &Target::Paint(Some(Color::BLACK), None), red, Live::Released, false);
     assert_eq!(app.ui.color_guide_base, Some(red), "the applied pick is the base");
+}
+
+/// A tint the panel can't apply, once its document has closed, does not become the Color Guide's base; in a
+/// document the same tint does.
+#[test]
+fn a_tint_that_fails_leaves_the_color_guide_base() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    let tgt = target_now(&app);
+    let tint = tgt.tint().expect("the tint");
+    app.ui.color_guide_base = None;
+    choose_tint(&mut app, &tgt, tint, 0.4, Live::Released);
+    assert!(app.ui.color_guide_base.is_some(), "the applied tint is the base");
+    app.ui.color_guide_base = None;
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    choose_tint(&mut app, &tgt, tint, 0.3, Live::Released);
+    assert_eq!(app.ui.color_guide_base, None, "the failed tint is not the base");
 }

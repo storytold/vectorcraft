@@ -174,7 +174,9 @@ fn with_no_document_the_picker_does_not_open() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.ui_ctx = Some(crate::testing::ui_context());
     assert!(!crate::menus::enabled(&app, "ui.colorPicker"));
-    assert_eq!(app.run("ui.colorPicker", json!({})), Err("no document open".to_string()));
+    for params in [json!({}), json!({"color": "#00ff00", "stroke": true})] {
+        assert_eq!(app.run("ui.colorPicker", params.clone()), Err("no document open".to_string()), "{params}");
+    }
     assert!(app.color_dialogs.pickers.is_empty(), "no picker opens");
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     assert!(crate::menus::enabled(&app, "ui.colorPicker"));

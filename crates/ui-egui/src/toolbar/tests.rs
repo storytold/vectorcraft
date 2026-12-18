@@ -2024,7 +2024,16 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let ctx = reader();
     app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
-    let paint = ["Swap Fill and Stroke", "Default Fill and Stroke", "Color (, or Shift+,)", "None (/)", "Draw Behind (Shift+D)"];
+    let paint = [
+        "Fill",
+        "Swap Fill and Stroke",
+        "Default Fill and Stroke",
+        "Color (, or Shift+,)",
+        "Gradient (. or Shift+.)",
+        "None (/)",
+        "Draw Normal (Shift+D)",
+        "Draw Behind (Shift+D)",
+    ];
     let disabled =
         |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
     let nodes = settled(&mut app, &ctx, 0.0, TALL);

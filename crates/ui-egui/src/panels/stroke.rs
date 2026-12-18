@@ -208,12 +208,12 @@ fn arrow_key(a: Option<&Arrowhead>) -> String {
 }
 
 /// Apply Stroke panel options (`stroke.set` params): while the Type tool edits text, to the
-/// selected characters' stroke.
+/// selected characters' stroke. An error goes to the status line.
 fn set(app: &mut VectorcraftApp, p: Value) {
     if character::text_editing(app).is_some() {
         character::range_style(app, json!({ "strokeOptions": p }));
     } else {
-        app.run("stroke.set", p).ok();
+        super::run_or_report(app, "stroke.set", p);
     }
 }
 
@@ -772,7 +772,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
             }
             let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(st.is_some()).show(ui);
             if swap.clicked() {
-                app.run("stroke.setAdvanced", json!({"swapArrows": true})).ok();
+                super::run_or_report(app, "stroke.setAdvanced", json!({"swapArrows": true}));
                 updated = true;
             }
         });
@@ -795,7 +795,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
         app.ui.stroke_panel.scale_linked = *on;
     }
     if let Some([a, b]) = out.as_ref().and_then(|out| out.edit.events.landed()).map(|p| (*p).map(|m| m.same().copied().flatten())) {
-        app.run("stroke.setAdvanced", json!({"arrowScale": [a.unwrap_or(scale.0), b.unwrap_or(scale.1)]})).ok();
+        super::run_or_report(app, "stroke.setAdvanced", json!({"arrowScale": [a.unwrap_or(scale.0), b.unwrap_or(scale.1)]}));
         updated = true;
     }
     if let Some(out) = &out {
@@ -823,7 +823,7 @@ fn flip_buttons(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>)
     // profile along the path, while the horizontal-line icon flips it across the path.
     for (icon, label, way) in [("flip-vertical-2", tl!("Flip Along"), "along"), ("flip-horizontal-2", tl!("Flip Across"), "across")] {
         if IconButton::new(IconId::new(icon)).label(label).enabled(can_flip).show(ui).clicked() {
-            app.run("stroke.setAdvanced", json!({"flipProfile": way})).ok();
+            super::run_or_report(app, "stroke.setAdvanced", json!({"flipProfile": way}));
         }
     }
 }
