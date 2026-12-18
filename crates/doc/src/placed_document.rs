@@ -576,6 +576,55 @@ pub struct ReadDocument {
     pub art: Arc<Node>,
     /// The file's resources and setup (no layers: the art is `art`).
     pub doc: Arc<Document>,
+    /// Changes the read revision when this registered read's final owner releases it.
+    drop_revision: DropRevision,
+}
+
+struct DropRevision {
+    registered: std::sync::atomic::AtomicBool,
+    revision: &'static std::sync::atomic::AtomicU64,
+}
+
+impl DropRevision {
+    fn for_revision(revision: &'static std::sync::atomic::AtomicU64) -> Self {
+        Self { registered: std::sync::atomic::AtomicBool::new(false), revision }
+    }
+
+    fn arm(&self) {
+        self.registered.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Default for DropRevision {
+    fn default() -> Self {
+        Self::for_revision(&READS)
+    }
+}
+
+impl Clone for DropRevision {
+    fn clone(&self) -> Self {
+        Self::for_revision(self.revision)
+    }
+}
+
+impl std::fmt::Debug for DropRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropRevision").field("registered", &self.registered.load(std::sync::atomic::Ordering::Relaxed)).finish()
+    }
+}
+
+impl PartialEq for DropRevision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Drop for DropRevision {
+    fn drop(&mut self) {
+        if self.registered.load(std::sync::atomic::Ordering::Acquire) {
+            self.revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 type PreparedReads = Arc<BTreeMap<String, Arc<ReadDocument>>>;
@@ -605,7 +654,15 @@ impl Document {
     /// Keep this read with the output document. Its source bytes and resolved child art stay
     /// together even when another instance of the same file is read elsewhere.
     pub fn keep_placed_read(&mut self, p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {
-        let read = ReadDocument { key: p.key.clone(), preview: false, bytes, frame, art: Arc::new(art), doc: Arc::new(doc) };
+        let read = ReadDocument {
+            key: p.key.clone(),
+            preview: false,
+            bytes,
+            frame,
+            art: Arc::new(art),
+            doc: Arc::new(doc),
+            drop_revision: DropRevision::default(),
+        };
         Arc::make_mut(&mut self.prepared_placed).insert(p.key.clone(), Arc::new(read));
     }
 
@@ -762,6 +819,7 @@ impl Cache {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         let key = (e.key.clone(), e.preview);
+        e.drop_revision.arm();
         self.insertions_since_prune = self.insertions_since_prune.saturating_add(1);
         if self.insertions_since_prune == 64 {
             self.active_reads.retain(|_, read| read.strong_count() > 0);
@@ -879,7 +937,15 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     }
     let loader = LOADER.get()?;
     let (doc, art, frame) = loader(p, bytes)?;
-    let e = Arc::new(ReadDocument { key: p.key.clone(), preview: false, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
+    let e = Arc::new(ReadDocument {
+        key: p.key.clone(),
+        preview: false,
+        bytes: bytes.clone(),
+        frame,
+        art: Arc::new(art),
+        doc: Arc::new(doc),
+        drop_revision: DropRevision::default(),
+    });
     crate::cancel::check().ok()?;
     let cost = retained_cost(&e);
     let mut cache = cache();
@@ -910,7 +976,15 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     let xf = Affine::scale_non_uniform(frame.width() / w as f64, frame.height() / h as f64);
     let im = ImageObject { key: "preview".into(), width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
     let art = Node::new(art_id(), NodeKind::Group { children: vec![Arc::new(Node::new(art_id(), NodeKind::Image(Box::new(im))))], clip: false });
-    let e = Arc::new(ReadDocument { key: p.key.clone(), preview: true, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
+    let e = Arc::new(ReadDocument {
+        key: p.key.clone(),
+        preview: true,
+        bytes: bytes.clone(),
+        frame,
+        art: Arc::new(art),
+        doc: Arc::new(doc),
+        drop_revision: DropRevision::default(),
+    });
     crate::cancel::check().ok()?;
     let cost = retained_cost(&e);
     let mut cache = cache();
@@ -974,7 +1048,15 @@ pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
 /// drawing it doesn't read it again.
 pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {
-    let read = Arc::new(ReadDocument { key: p.key.clone(), preview: false, bytes, frame, art: Arc::new(art), doc: Arc::new(doc) });
+    let read = Arc::new(ReadDocument {
+        key: p.key.clone(),
+        preview: false,
+        bytes,
+        frame,
+        art: Arc::new(art),
+        doc: Arc::new(doc),
+        drop_revision: DropRevision::default(),
+    });
     let cost = retained_cost(&read);
     cache().insert(read, cost);
 }
@@ -1320,6 +1402,7 @@ mod tests {
             frame: Rect::new(0.0, 0.0, 1.0, 1.0),
             art: Arc::new(Node::group(NodeId(0), vec![])),
             doc: Arc::new(Document::new(1.0, 1.0)),
+            drop_revision: DropRevision::default(),
         })
     }
 
@@ -1384,6 +1467,27 @@ mod tests {
     }
 
     #[test]
+    fn final_active_read_drop_advances_its_revision_without_global_cache_access() {
+        static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut cache = Cache::default();
+        let mut held = (*cache_entry("revision-held", 1)).clone();
+        held.drop_revision = DropRevision::for_revision(&REVISION);
+        let held = Arc::new(held);
+        let bytes = held.bytes.clone();
+        let pressure = cache_entry("revision-pressure", 1);
+        let limit = retained_cost(&held).max(retained_cost(&pressure));
+        cache.insert_with_limits(held.clone(), 10, 10, limit);
+        cache.insert_with_limits(pressure, 10, 10, limit);
+        assert!(!cache.entries.contains_key(&("revision-held".into(), false)));
+        assert!(cache.get("revision-held", false, Some(&bytes)).is_some());
+        assert_eq!(REVISION.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        drop(held);
+        assert!(cache.get("revision-held", false, Some(&bytes)).is_none());
+        assert_eq!(REVISION.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn active_weak_lookup_preserves_newest_byte_generation_and_preview_identity() {
         let mut cache = Cache::default();
         let old = cache_entry("same-key", 1);
@@ -1440,6 +1544,7 @@ mod tests {
             frame: Rect::new(0.0, 0.0, 1.0, 1.0),
             art: Arc::new(Node::group(NodeId(0), vec![])),
             doc: Arc::new(doc.clone()),
+            drop_revision: DropRevision::default(),
         };
         let mut masked_doc = doc;
         let masked_id = masked_doc.alloc_id();
@@ -1464,6 +1569,7 @@ mod tests {
             frame: Rect::new(0.0, 0.0, 1.0, 1.0),
             art: Arc::new(Node::group(NodeId(0), vec![])),
             doc: Arc::new(doc.clone()),
+            drop_revision: DropRevision::default(),
         };
         doc.graph_designs.push(crate::GraphDesign { name: "Marker".into(), art: art.clone() });
         let graph = ReadDocument { doc: Arc::new(doc.clone()), ..base.clone() };
@@ -1718,6 +1824,7 @@ mod tests {
             frame: Rect::new(0.0, 0.0, 100.0, 100.0),
             art: art.clone(),
             doc: Arc::new(source),
+            drop_revision: DropRevision::default(),
         });
         let mut doc = Document::new(100.0, 100.0);
         Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
