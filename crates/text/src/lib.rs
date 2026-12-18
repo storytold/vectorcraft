@@ -430,6 +430,9 @@ pub struct TextLayout {
     /// True if area text did not fit its frame (the red overflow "+" marker), or on-path text ran
     /// past the end of the path.
     pub overflow: bool,
+    /// True if Ruby annotations were omitted because their layout work exceeded the safety bound.
+    /// The base text and stored annotations remain available.
+    pub ruby_omitted: bool,
     /// True for type on a path (glyphs have individual `angle`s).
     pub on_path: bool,
     /// Area type: the frame cells text flowed into (one per row/column).
@@ -463,6 +466,7 @@ impl Default for TextLayout {
             bounds: Rect::ZERO,
             run_ink_bounds: Vec::new(),
             overflow: false,
+            ruby_omitted: false,
             on_path: false,
             frames: Vec::new(),
             fit_scale: 1.0,

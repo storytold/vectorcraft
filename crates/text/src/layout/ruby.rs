@@ -6,6 +6,11 @@ use super::{Affine, CharStyle, Ctx, EPS, Point, PositionedGlyph, RubyAlign, Ruby
 /// would be trimmed, split and shaped. This keeps malformed overlapping annotations from
 /// multiplying layout work while leaving the base text intact.
 const MAX_RUBY_LAYOUT_WORK: usize = 200_000;
+const RUBY_LAYOUT_WORK_PER_BASE_GLYPH: usize = 1_024;
+
+pub(super) fn work_limit_for_base_glyphs(glyphs: usize) -> usize {
+    MAX_RUBY_LAYOUT_WORK.saturating_add(glyphs.saturating_mul(RUBY_LAYOUT_WORK_PER_BASE_GLYPH))
+}
 
 /// Ruby (furigana): lays each reading out over its base text in line space, grows the line's
 /// ascent/descent so the ruby fits, and moves the lines after it on in the block direction.
@@ -16,7 +21,7 @@ const MAX_RUBY_LAYOUT_WORK: usize = 200_000;
 /// A reading over a line break is split between the lines, by the base characters' share of it.
 /// A reading wider than its base hangs over the neighbours (`overhang`), or is squeezed to the
 /// base's width. Type on a path is left out (it has no above/below).
-pub(super) fn ruby_layout(cx: &mut Ctx<'_>, t: &TextObject) {
+pub(super) fn ruby_layout(cx: &mut Ctx<'_>, t: &TextObject, work_limit: usize) {
     let line_count = cx.out.lines.len();
     if line_count == 0 || cx.out.glyphs.is_empty() {
         return;
@@ -24,7 +29,10 @@ pub(super) fn ruby_layout(cx: &mut Ctx<'_>, t: &TextObject) {
     let base_baselines = cx.out.lines.iter().map(|line| line.baseline).collect::<Vec<_>>();
     let old_ascent = cx.out.lines.iter().map(|line| line.ascent).collect::<Vec<_>>();
     let old_descent = cx.out.lines.iter().map(|line| line.descent).collect::<Vec<_>>();
-    let pieces = ruby_pieces(cx, t);
+    let Some(pieces) = ruby_pieces(cx, t, work_limit) else {
+        cx.out.ruby_omitted = true;
+        return;
+    };
     // Phase A: shape each reading, place it relative to the (unshifted) baseline, and note how
     // far above/below the baseline its ink reaches.
     let placed = place_ruby_pieces(cx, &pieces, &base_baselines, &old_descent);
@@ -60,11 +68,11 @@ struct RubyLayoutRange {
     longest: usize,
 }
 
-fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
+fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject, work_limit: usize) -> Option<Vec<RubyPiece>> {
     use std::collections::BTreeMap;
 
     if t.ruby.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let text_len = cx.text.len();
@@ -84,18 +92,10 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
     let glyph_info = |i: usize| {
         cx.out.glyphs.get(i).map(|glyph| (glyph.byte, glyph.byte.saturating_add(glyph.len.max(1)), glyph.line, cx.out.marker_of(i).is_some()))
     };
-    if !ruby_layout_within_budget(
-        &t.ruby,
-        &by_byte,
-        byte_of,
-        glyph_info,
-        owned_style_bytes,
-        RubyLayoutRange { text_len, longest },
-        MAX_RUBY_LAYOUT_WORK,
-    ) {
+    if !ruby_layout_within_budget(&t.ruby, &by_byte, byte_of, glyph_info, owned_style_bytes, RubyLayoutRange { text_len, longest }, work_limit) {
         // Keep all persisted annotations unchanged and leave the ordinary base layout visible.
         // Returning no pieces also avoids exposing a partially laid-out subset of the readings.
-        return Vec::new();
+        return None;
     }
     let mut pieces = Vec::new();
     for span in &t.ruby {
@@ -124,7 +124,7 @@ fn ruby_pieces(cx: &Ctx<'_>, t: &TextObject) -> Vec<RubyPiece> {
         }
         collect_ruby_pieces_for_span(cx, span, start, total, &by_line, &mut pieces);
     }
-    pieces
+    Some(pieces)
 }
 
 fn char_style_heap_bytes(style: &vectorcraft_doc::text::CharStyle) -> usize {

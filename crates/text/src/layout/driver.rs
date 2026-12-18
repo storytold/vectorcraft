@@ -1,7 +1,7 @@
 use super::flow::flow;
 use super::on_path::on_path;
 use super::region::Region;
-use super::ruby::ruby_layout;
+use super::ruby::{ruby_layout, work_limit_for_base_glyphs};
 use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds};
 use super::{
     Affine, BezPath, CharStyle, Ctx, FontDb, LayoutOptions, OtFeatures, Point, Rect, Shape, TextKind, TextLayout, TextObject, VerticalAlign,
@@ -243,6 +243,15 @@ struct MeasuredLayout {
 }
 
 fn layout_with_measurement(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> MeasuredLayout {
+    layout_with_measurement_and_ruby_limit(db, t, opts, None)
+}
+
+#[cfg(test)]
+pub(crate) fn layout_with_ruby_work_limit(db: &FontDb, t: &TextObject, opts: &LayoutOptions, limit: usize) -> TextLayout {
+    layout_with_measurement_and_ruby_limit(db, t, opts, Some(limit)).layout
+}
+
+fn layout_with_measurement_and_ruby_limit(db: &FontDb, t: &TextObject, opts: &LayoutOptions, ruby_work_limit: Option<usize>) -> MeasuredLayout {
     #[cfg(any(test, feature = "test-fonts"))]
     crate::test_fonts::count_layout();
     // The sizes the fits step and limit are the ones the Character panel shows (`shown`), whatever
@@ -589,7 +598,8 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
     // lines into columns, so the same pass puts it above (right in vertical type) and widens the
     // lines it sits on. Type on a path has no above/below; its ruby is left out for now.
     if !is_on_path && !t.ruby.is_empty() {
-        ruby_layout(&mut cx, t);
+        let work_limit = ruby_work_limit.unwrap_or_else(|| work_limit_for_base_glyphs(cx.out.glyphs.len()));
+        ruby_layout(&mut cx, t, work_limit);
     }
     if vertical && !is_on_path {
         // Glyph origins, outlines and transforms to text space (lines stay in line space).
