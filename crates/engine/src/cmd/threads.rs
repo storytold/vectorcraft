@@ -82,7 +82,7 @@ fn has_thread_selection(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// The text object `id` when it can be a frame of a thread: area type or type on a path.
-fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
+pub(crate) fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
     match d.node(id).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point) => Some(t),
         _ => None,
