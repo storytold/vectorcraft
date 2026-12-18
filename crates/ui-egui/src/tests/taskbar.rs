@@ -820,6 +820,39 @@ fn opt_in_task_bar_tracks_selected_text_range_across_lines() {
 }
 
 #[test]
+fn opt_in_task_bar_tracks_a_soft_return_at_the_forward_caret() {
+    let mut app = app();
+    let text = "first\u{2028}second";
+    let id = app.run("text.create", json!({"x": 60, "y": 80, "text": text, "size": 20})).unwrap()["id"].as_u64().unwrap();
+    select(&mut app, &[id]);
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.ui.task_bar_follows_text_selection = true;
+
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
+    let first_line = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    let after_soft_return = "first\u{2028}".len();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": after_soft_return}));
+    let next_line = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    assert!(next_line.center().y > first_line.center().y, "the active caret after U+2028 anchors on the following line");
+}
+
+#[test]
+fn opt_in_task_bar_uses_line_identity_with_tight_explicit_leading() {
+    let mut app = app();
+    let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "first\nsecond", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setStyle", json!({"ids": [id], "leading": 2})).unwrap();
+    select(&mut app, &[id]);
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.ui.task_bar_follows_text_selection = true;
+
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
+    let first_line = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 11}));
+    let second_line = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    assert!(second_line.center().y > first_line.center().y, "laid-out line identity remains distinct with overlapping line quads");
+}
+
+#[test]
 fn opt_in_task_bar_keeps_a_curved_path_selection_whole_as_the_caret_moves() {
     let mut app = app();
     let id = path_type(&mut app, true);
