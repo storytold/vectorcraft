@@ -793,6 +793,29 @@ fn type_offers_its_actions_and_font_controls() {
     check(rows);
 }
 
+#[test]
+fn opt_in_task_bar_tracks_selected_text_range_across_lines() {
+    let mut app = app();
+    let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "first word\nsecond word", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    select(&mut app, &[id]);
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
+    assert!(!app.ui.task_bar_follows_text_selection, "the opt-in is off by default");
+    app.ui.task_bar_follows_text_selection = true;
+    let first = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    let selection_before = app.session.active().unwrap().selection.clone();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 10}));
+    let second = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    assert_ne!(first.center().x, second.center().x, "moving the selected word in the same object moves the bar");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 22}));
+    let multiline = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    assert!(multiline.center().y > second.center().y, "a selection ending on the next line moves the anchor down");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 22, "caret": 6}));
+    let reversed = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
+    assert!((reversed.center().y - second.center().y).abs() < 1.0, "a reversed multiline range follows its active end");
+    assert_eq!(app.session.active().unwrap().selection, selection_before, "following text does not replace object selection");
+}
+
 /// The objects the shape tools' bar is tried with.
 struct Scene {
     rect: u64,

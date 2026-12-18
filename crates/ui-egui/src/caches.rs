@@ -307,6 +307,8 @@ pub struct CanvasCache {
     /// The selected characters' outlines on the page for the alternates row: (document uid,
     /// revision, text object, range) to the quads and whether they are cut.
     pub character_quads: Option<CharacterQuadsCache>,
+    /// The Contextual Task Bar's selected-text anchor, cached separately so multiline range and active-end geometry do not evict each other.
+    pub task_bar_text_anchor: Option<((u64, u64, NodeId, usize, usize, usize), Vec<Point>)>,
     /// The Tabs panel's guide line, for (document uid, text object, paragraph, revision): layout is
     /// too slow to run on every frame of a stop's drag.
     pub tabs_guide_axis: Option<TabsGuideAxisCache>,

@@ -170,6 +170,48 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
         let shown = board.filter(|b| egui::Rect::from_points(&view.quad(*b)).intersects(view.rect));
         return shown.map_or_else(|| vec![view.to_doc(view.rect.center())], corners);
     }
+    if !on_artboards
+        && app.ui.task_bar_follows_text_selection
+        && let Some((id, start, end)) = crate::panels::character::text_editing_shown(app).filter(|(_, start, end)| end > start)
+        && let Some(st) = app.session.active()
+    {
+        let caret = app.session.tool_options().get("caret").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(end);
+        let key = (st.uid, st.revision, id, start, end, caret);
+        let points = if let Some((cached, points)) = &app.canvas.task_bar_text_anchor
+            && *cached == key
+        {
+            points.clone()
+        } else {
+            let points = super::alternates_bar::character_quads(app, id, (start, end))
+                .and_then(|(quads, vertical)| {
+                    let positions: Vec<_> = quads.iter().map(|q| if vertical { q[0].x } else { q[0].y }).collect();
+                    let spans_lines = positions.iter().any(|p| positions.first().is_some_and(|first| (p - first).abs() > 0.5));
+                    let chosen = if spans_lines {
+                        let range = if caret >= end { end.saturating_sub(1)..end } else { caret..(caret + 1).min(end) };
+                        super::alternates_bar::character_quads(app, id, (range.start, range.end))
+                            .map(|(qs, _)| qs)
+                            .filter(|qs| !qs.is_empty())
+                            .unwrap_or(quads)
+                    } else {
+                        quads
+                    };
+                    (!chosen.is_empty()).then(|| chosen.into_iter().flatten().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            app.canvas.task_bar_text_anchor = Some((key, points.clone()));
+            points
+        };
+        if !points.is_empty() {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for p in points {
+                x0 = x0.min(p.x);
+                y0 = y0.min(p.y);
+                x1 = x1.max(p.x);
+                y1 = y1.max(p.y);
+            }
+            return corners(Rect::new(x0, y0, x1, y1));
+        }
+    }
     let bounds = if on_artboards { picked_artboards_bounds(app) } else { app.selection_bounds() };
     bounds.map(corners).unwrap_or_default()
 }
