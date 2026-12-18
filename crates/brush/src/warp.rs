@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
-use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, StrokeLayer};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
-use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
+use crate::{ArtBrush, ArtScale, BrushSymbolBudget, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
 
 /// Longest mapped segment (points in document space).
 const MAX_SEG: f64 = 1.5;
@@ -44,6 +44,7 @@ struct Warp<'a> {
     width_scale: f64,
     breaks: &'a [f64],
     source_origin: Vec2,
+    raster: bool,
 }
 
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
@@ -52,8 +53,8 @@ struct Warp<'a> {
 /// chords would take, the path is flattened with `flat_tol` (art space) and subdivided so no chord
 /// is longer than `max_du` along x, as it always was. Both routes also split the art where it
 /// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
-/// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
-/// dropped. The art of a linked opacity mask bends with the object it masks.
+/// Stroke widths scale by `width_scale`. Text and symbol instances are dropped. Images
+/// are included only for the pattern's start/end tiles. Linked opacity masks bend with their art.
 fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
     let mut out = n.clone();
     out.appearance.scale_strokes(warp.width_scale);
@@ -76,6 +77,31 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
                 return None;
             }
             *children = kids;
+        }
+        NodeKind::Image(im) if warp.raster => {
+            let im = (**im).clone();
+            let corners = n.image_corners()?;
+            let mut edge = Node::path(n.id, PathData::single(SubPath::polyline(&corners, true)), Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut edge.kind {
+                *clipping = true;
+            }
+            // Mesh pieces overlap at their edges. Clip the result to the bent
+            // image frame, as the distorted-image renderer does.
+            let edge = warp_node(&edge, f, Warp { raster: false, ..warp })?;
+            // The mesh helper retains image resources, color masks and profile
+            // information. It does not itself charge the shared generation budget.
+            const CELLS: usize = 10;
+            // Include the mesh root, mapped edge and outer clipping group.
+            if !vectorcraft_doc::live::charge_generated(vectorcraft_doc::live::mesh_warp_cost(CELLS).saturating_add(3)) {
+                return None;
+            }
+            let pixelated = n.extras().pixelated;
+            out = vectorcraft_doc::live::mesh_warp_image(&out, &im, f, CELLS, pixelated, false);
+            if out.children().is_none_or(Vec::is_empty) {
+                return None;
+            }
+            map_mask(&mut out, |art| warp_node(art, f, warp));
+            return Some(Node::new(n.id, NodeKind::Group { children: vec![Arc::new(edge), Arc::new(out)], clip: true }));
         }
         _ => return None,
     }
@@ -351,6 +377,157 @@ fn oriented_pattern_corner(pb: &PatternBrush, outer: bool) -> Option<(Node, Rect
     oriented_tile(art.as_ref()?, frame, pb.flip_along, pb.flip_across)
 }
 
+/// Expand instances with the same overrides, slice placement and accounting
+/// used for brush art elsewhere. Keep each instance's group appearance and
+/// linked mask around the placed definition.
+fn resolve_tile(n: &Node, doc: &Document, budget: &mut BrushSymbolBudget<'_>, stack: &mut Vec<String>) -> Option<Node> {
+    // Hidden artwork cannot contribute to the tile. In particular, a hidden
+    // missing instance must not make its visible siblings unavailable.
+    if !n.visible || n.opacity <= 0.0 {
+        return Some(n.clone());
+    }
+    let mut out = n.clone();
+    if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+        if stack.len() >= budget.depth_limit || stack.contains(symbol) {
+            budget.left_out = true;
+            return None;
+        }
+        let source = &doc.symbols.iter().find(|s| s.name == *symbol)?.art;
+        let map = doc.symbol_slice_map(symbol, *xf);
+        let most = map.as_ref().map_or_else(|| source.count() as u64, |m| m.most_placed(source, doc));
+        let generated = map.as_ref().map_or_else(|| source.count_with_masks() as u64, |m| m.most_placed(source, doc));
+        if budget.used.saturating_add(most) > budget.limit
+            || generated > vectorcraft_doc::MAX_SYMBOL_NODES
+            || !vectorcraft_doc::live::charge_generated(generated as usize)
+        {
+            budget.left_out = true;
+            return None;
+        }
+        let mut art = vectorcraft_doc::charge_symbol_art(budget.used, most, || {
+            let art = vectorcraft_doc::symbol_overrides::instance_art(source, n);
+            let art = match map {
+                Some(map) => map.place(&art, doc),
+                None => {
+                    let mut art = art;
+                    art.transform(*xf, false);
+                    art
+                }
+            };
+            let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
+            (art, count)
+        })?;
+        art.visible = true;
+        stack.push(symbol.clone());
+        let art = resolve_tile(&art, doc, budget, stack);
+        stack.pop();
+        out.kind = NodeKind::Group { children: vec![Arc::new(art?)], clip: false };
+    } else {
+        // Ordinary groups and layers can retain their drawable siblings when
+        // a linked child is unavailable. Preserve clipping and other compound
+        // structure atomically so a missing mask cannot expose artwork.
+        let independent = matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. });
+        if let Some(children) = out.children_mut() {
+            if independent {
+                *children = children
+                    .iter()
+                    .filter(|child| child.visible && child.opacity > 0.0)
+                    .filter_map(|child| resolve_tile(child, doc, budget, stack).map(Arc::new))
+                    .collect();
+                if children.is_empty() {
+                    return None;
+                }
+            } else {
+                for child in children {
+                    *child = Arc::new(resolve_tile(child, doc, budget, stack)?);
+                }
+            }
+        }
+    }
+    if let Some(mask) = n.extras().mask.as_ref().filter(|m| m.linked) {
+        let art = resolve_tile(&mask.art, doc, budget, stack)?;
+        map_mask(&mut out, |_| Some(art));
+    }
+    Some(out)
+}
+
+/// Optional tiles are prepared only when a track asks for them. Their writer
+/// charge is committed only when a tile is placed, and only once per prepared
+/// tile. Generation work itself is still charged while resolving instances.
+struct PatternTiles<'a, 'b, 'c> {
+    brush: &'a PatternBrush,
+    doc: &'a Document,
+    budget: &'b mut BrushSymbolBudget<'c>,
+    slots: [Option<((Node, Rect), u64, bool)>; 4],
+    tried: [bool; 4],
+}
+
+impl<'a, 'b, 'c> PatternTiles<'a, 'b, 'c> {
+    const OUTER: usize = 0;
+    const INNER: usize = 1;
+    const START: usize = 2;
+    const END: usize = 3;
+
+    fn new(brush: &'a PatternBrush, doc: &'a Document, budget: &'b mut BrushSymbolBudget<'c>) -> Self {
+        Self { brush, doc, budget, slots: std::array::from_fn(|_| None), tried: [false; 4] }
+    }
+
+    fn prepare(&mut self, index: usize) -> bool {
+        if self.tried[index] {
+            return self.slots[index].is_some();
+        }
+        self.tried[index] = true;
+        let (art, frame) = match index {
+            Self::OUTER => (&self.brush.outer_corner, self.brush.outer_corner_frame),
+            Self::INNER => (&self.brush.inner_corner, self.brush.inner_corner_frame),
+            Self::START => (&self.brush.start, self.brush.start_frame),
+            Self::END => (&self.brush.end, self.brush.end_frame),
+            _ => unreachable!(),
+        };
+        let Some(art) = art else { return false };
+        let mut linked = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| linked |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        let mut used = *self.budget.used;
+        let before = used;
+        let art = if linked {
+            if !art.visible || art.opacity <= 0.0 {
+                return false;
+            }
+            let mut scratch = BrushSymbolBudget { used: &mut used, limit: self.budget.limit, depth_limit: self.budget.depth_limit, left_out: false };
+            let art = resolve_tile(art, self.doc, &mut scratch, &mut Vec::new());
+            self.budget.left_out |= scratch.left_out;
+            let Some(art) = art else { return false };
+            if index >= Self::START && prepared_with_images(&art, 1.0, true).is_none() {
+                return false;
+            }
+            art
+        } else {
+            art.clone()
+        };
+        let Some((art, bounds)) = oriented_tile(&art, frame, self.brush.flip_along, self.brush.flip_across) else { return false };
+        self.slots[index] = Some(((art, bounds), used - before, false));
+        true
+    }
+
+    fn place(&mut self, index: usize) -> bool {
+        let Some((_, cost, charged)) = self.slots[index].as_ref() else { return false };
+        let (cost, charged) = (*cost, *charged);
+        if !charged {
+            if self.budget.used.saturating_add(cost) > self.budget.limit {
+                self.budget.left_out = true;
+                self.slots[index] = None;
+                return false;
+            }
+            *self.budget.used += cost;
+            self.slots[index].as_mut().unwrap().2 = true;
+        }
+        true
+    }
+
+    fn get(&self, index: usize) -> Option<&(Node, Rect)> {
+        self.slots[index].as_ref().map(|(tile, _, _)| tile)
+    }
+}
+
 /// Returns whether the renderer can orient the artwork in the brush's direction.
 pub fn art_brush_placeable(a: &ArtBrush) -> bool {
     oriented(&a.art, a.direction, a.flip_along, a.flip_across).is_some()
@@ -482,14 +659,34 @@ fn affine_fit(f: &dyn Fn(Point) -> Point, b: Rect, tol: f64) -> Option<Affine> {
 /// path, an empty path or a group left with no children is dropped, and strokes are scaled by
 /// `width_scale` at every level rather than by the transform's own factor, the art of linked
 /// opacity masks included.
-fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
-    let mut out = prepared(n, width_scale)?;
+fn affine_node_with_images(n: &Node, a: Affine, width_scale: f64, images: bool) -> Option<Node> {
+    let mut out = prepared_with_images(n, width_scale, images)?;
+    if images {
+        // Affine images do not go through the mesh helper. Charge each
+        // emitted image against the same shared generation allowance.
+        let mut stack = vec![&out];
+        let (mut seen, mut count) = (0usize, 0usize);
+        while let Some(node) = stack.pop() {
+            seen += 1;
+            if seen > MAX_WALK {
+                return None;
+            }
+            count += usize::from(matches!(node.kind, NodeKind::Image(_)));
+            stack.extend(node.children().into_iter().flatten().map(Arc::as_ref));
+            if let Some(mask) = &node.extras().mask {
+                stack.push(&mask.art);
+            }
+        }
+        if !vectorcraft_doc::live::charge_generated(count) {
+            return None;
+        }
+    }
     out.transform(a, false);
     Some(out)
 }
 
-/// The part of [`affine_node`] that mirrors [`warp_node`]'s walk, before the single transform.
-fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
+/// The part of affine placement that mirrors [`warp_node`]'s walk, before the single transform.
+fn prepared_with_images(n: &Node, width_scale: f64, images: bool) -> Option<Node> {
     let mut out = n.clone();
     out.appearance.scale_strokes(width_scale);
     match &mut out.kind {
@@ -500,20 +697,25 @@ fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
-            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale)).map(Arc::new).collect();
+            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared_with_images(c, width_scale, images)).map(Arc::new).collect();
             if kids.is_empty() {
                 return None;
             }
             *children = kids;
         }
+        NodeKind::Image(_) if images => {}
         _ => return None,
     }
-    map_mask(&mut out, |art| prepared(art, width_scale));
+    map_mask(&mut out, |art| prepared_with_images(art, width_scale, images));
     Some(out)
 }
 
 /// Bend `art` (already oriented, bounds `b`) along `t` using `along` and cross scale `cross`.
 fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<Node> {
+    bend_with_images(t, art, b, along, cross, false)
+}
+
+fn bend_with_images(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, images: bool) -> Option<Node> {
     let cy = b.center().y;
     let x0 = b.x0;
     let f = move |p: Point| t.map(along.at(p.x - x0), (p.y - cy) * cross);
@@ -531,7 +733,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
         && t.is_straight(s_lo, s_hi)
         && let Some(a) = affine_fit(&f, b, flat_tol.max(1e-9))
     {
-        return affine_node(art, a, cross.abs());
+        return affine_node_with_images(art, a, cross.abs(), images);
     }
     warp_node(
         art,
@@ -543,6 +745,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             width_scale: cross.abs(),
             breaks: &[],
             source_origin: t.source_origin,
+            raster: images,
         },
     )
 }
@@ -552,6 +755,19 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
 /// lengths (in order) of the recorded pen samples `widen` runs in a straight line between; the art
 /// is split where `widen` turns at one by more than the bent outline's tolerance ([`pen_breaks`]).
 fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, widen: &dyn Fn(f64) -> f64, marks: &[f64]) -> Option<Node> {
+    bend_widened_with_images(t, art, b, along, cross, widen, marks, false)
+}
+
+fn bend_widened_with_images(
+    t: &Track,
+    art: &Node,
+    b: Rect,
+    along: AlongMap,
+    cross: f64,
+    widen: &dyn Fn(f64) -> f64,
+    marks: &[f64],
+    images: bool,
+) -> Option<Node> {
     let cy = b.center().y;
     let x0 = b.x0;
     let f = move |p: Point| {
@@ -578,6 +794,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             width_scale: cross.abs(),
             breaks: &breaks,
             source_origin: t.source_origin,
+            raster: images,
         },
     )
 }
@@ -878,7 +1095,7 @@ fn tile_on(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, cross: f64) -> Opti
 /// in a straight line), else `k` at the middle of the span across all of it ([`tile_on`]), as it
 /// is too when the scale is the same at both ends of the span, at every sample within it and, at
 /// a closed track's start within it, on both sides of the start.
-fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64) -> f64, marks: Option<&[f64]>) -> Option<Node> {
+fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64) -> f64, marks: Option<&[f64]>, images: bool) -> Option<Node> {
     let mid = k((s0 + s1) / 2.0);
     // Only the samples within the span are looked at.
     let within = |marks: &[f64]| {
@@ -893,9 +1110,9 @@ fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64)
     let ends = || !seam || (k(0.0) == mid && k(l) == mid);
     let even = |marks: &[f64]| k(s0) == mid && k(s1) == mid && within(marks) && ends();
     if mid <= 0.0 || marks.is_none_or(even) {
-        return tile_on(t, tile, s0, s1, mid);
+        return bend_with_images(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, images);
     }
-    bend_widened(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, &|s| k(s) / mid, marks.unwrap_or_default())
+    bend_widened_with_images(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, &|s| k(s) / mid, marks.unwrap_or_default(), images)
 }
 
 /// The most side tiles a run of a pattern brush places.
@@ -1112,7 +1329,7 @@ fn varied_side_tiles(
     let mut s0 = a + lead;
     for &(w, g) in &tiles {
         let w = w * stretch;
-        out.take(tile_scaled(t, side, s0, s0 + w, k, Some(marks)));
+        out.take(tile_scaled(t, side, s0, s0 + w, k, Some(marks), false));
         if out.full() {
             break;
         }
@@ -1191,7 +1408,11 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
     let warp = |f: &dyn Fn(Point) -> Point| {
-        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin: t.source_origin })
+        warp_node(
+            art,
+            f,
+            Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin: t.source_origin, raster: false },
+        )
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
@@ -1280,20 +1501,22 @@ fn masked(n: Node, quad: &[Point], p: Point, towards: Vec2) -> Option<Node> {
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
 /// middle, and each corner tile at the scale at its corner.
-pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2) -> Vec<Node> {
+pub(crate) fn pattern(
+    pb: &PatternBrush,
+    doc: &Document,
+    budget: &mut BrushSymbolBudget<'_>,
+    bp: &BezPath,
+    weight: f64,
+    stroke: &StrokeLayer,
+    origin: Vec2,
+) -> Vec<Node> {
     let orient = |n: &Node, frame| oriented_tile(n, frame, pb.flip_along, pb.flip_across);
     let Some(side) = orient(&pb.side, pb.side_frame) else { return vec![] };
     let scale_at = |p: f64| pattern_scale_at(pb, weight, p);
     let (k, varies) = pattern_scale(pb, weight, stroke);
-    let outer = oriented_pattern_corner(pb, true);
-    let inner = oriented_pattern_corner(pb, false);
-    let start = pb.start.as_ref().and_then(|n| orient(n, pb.start_frame));
-    let end = pb.end.as_ref().and_then(|n| orient(n, pb.end_frame));
+    let mut tiles = PatternTiles::new(pb, doc, budget);
     let tw = side.1.width() * k;
     let gap = tw * pb.spacing.max(0.0) / 100.0;
-    // Each kind of corner takes its own art, else its source, else the other kind's art.
-    let outer_tile = outer.as_ref().map(Corner::Art).or(pb.outer_source.map(Corner::Source));
-    let inner_tile = inner.as_ref().map(Corner::Art).or(pb.inner_source.map(Corner::Source));
     let mut out = Budget::default();
     for t in tracks_at(bp, TRACK_TOL, origin) {
         if out.full() {
@@ -1344,8 +1567,21 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let kc = ks(at);
             let (a, b) = t.in_out(i);
             // Turning towards the left normal puts the tile's +y side on the inside.
-            let tile =
-                if turns_inside(a, b) { inner_tile.or(outer.as_ref().map(Corner::Art)) } else { outer_tile.or(inner.as_ref().map(Corner::Art)) };
+            // Each kind takes its own art, else its source, else the other kind's art.
+            let (primary, secondary, source) = if turns_inside(a, b) {
+                (PatternTiles::INNER, PatternTiles::OUTER, pb.inner_source)
+            } else {
+                (PatternTiles::OUTER, PatternTiles::INNER, pb.outer_source)
+            };
+            let tile = if tiles.prepare(primary) && tiles.place(primary) {
+                tiles.get(primary).map(Corner::Art)
+            } else if let Some(source) = source {
+                Some(Corner::Source(source))
+            } else if tiles.prepare(secondary) && tiles.place(secondary) {
+                tiles.get(secondary).map(Corner::Art)
+            } else {
+                None
+            };
             let (art, bb) = match tile {
                 Some(Corner::Art(tile)) => tile,
                 Some(Corner::Source(source)) => {
@@ -1403,26 +1639,28 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             }
             a += trim(ca);
             b -= trim(cb);
-            if !t.closed
-                && ri == 0
-                && let Some(st) = &start
-            {
+            if !t.closed && ri == 0 && tiles.prepare(PatternTiles::START) {
+                let st = tiles.get(PatternTiles::START).unwrap();
                 // As long as the scale at its middle.
                 let breaks: Option<Vec<f64>> = marks.as_ref().map(|m| m.iter().map(|&m| 2.0 * (m - a)).collect());
                 let w = end_tile_length(st.1.width(), b - a, &|w| ks(a + w / 2.0), breaks.as_deref());
-                if b - a > w {
-                    out.take(tile_scaled(&t, st, a, a + w, &ks, marks.as_deref()));
+                if b - a > w
+                    && let Some(piece) = tile_scaled(&t, st, a, a + w, &ks, marks.as_deref(), true)
+                    && tiles.place(PatternTiles::START)
+                {
+                    out.take(Some(piece));
                     a += w;
                 }
             }
-            if !t.closed
-                && ri + 1 == nruns
-                && let Some(en) = &end
-            {
+            if !out.full() && !t.closed && ri + 1 == nruns && tiles.prepare(PatternTiles::END) {
+                let en = tiles.get(PatternTiles::END).unwrap();
                 let breaks: Option<Vec<f64>> = marks.as_ref().map(|m| m.iter().map(|&m| 2.0 * (b - m)).collect());
                 let w = end_tile_length(en.1.width(), b - a, &|w| ks(b - w / 2.0), breaks.as_deref());
-                if b - a > w {
-                    out.take(tile_scaled(&t, en, b - w, b, &ks, marks.as_deref()));
+                if b - a > w
+                    && let Some(piece) = tile_scaled(&t, en, b - w, b, &ks, marks.as_deref(), true)
+                    && tiles.place(PatternTiles::END)
+                {
+                    out.take(Some(piece));
                     b -= w;
                 }
             }
@@ -1671,7 +1909,7 @@ mod tests {
             let out = warp_node(
                 &tile,
                 &counted,
-                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO },
+                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO, raster: false },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
             match (i, &out) {

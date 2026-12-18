@@ -387,6 +387,87 @@ mod tests {
         assert!(cache.stroke(&st).is_none());
     }
 
+    fn raster_ends_document() -> Document {
+        use vectorcraft_brush::{Brush, BrushKind, Colorization, PatternBrush};
+        use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+        let mut d = doc_with_line(Some("Image ends"), 1.0);
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("red-tile".into(), ImageBlob::png(png));
+        let tile = Node::new(
+            d.alloc_id(),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "red-tile".into(),
+                width: 4,
+                height: 4,
+                xf: Affine::translate((0.0, -4.0)) * Affine::scale_non_uniform(5.0, 2.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        let side = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, -2.0, 10.0, 2.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        vectorcraft_brush::store(
+            &mut d,
+            &[Brush {
+                name: "Image ends".into(),
+                kind: BrushKind::Pattern(PatternBrush {
+                    side,
+                    start: Some(tile.clone()),
+                    end: Some(tile),
+                    colorization: Colorization::None,
+                    ..Default::default()
+                }),
+            }],
+        );
+        d
+    }
+
+    #[test]
+    fn pattern_raster_ends_paint_from_document_resources() {
+        let d = raster_ends_document();
+        let mut renderer = Renderer::new();
+        let painted = render(&mut renderer, &d);
+        for x in [30, 170] {
+            let p = painted.pixel(x, 50);
+            assert!(p[0] > 200 && p[1] < 50 && p[2] < 50, "image end at {x}: {p:?}");
+            assert_eq!(painted.pixel(x, 56), [255, 255, 255, 255]);
+        }
+        assert!(dark(painted.pixel(100, 50)), "side remains black");
+        assert_eq!(render(&mut renderer, &d).pixels, painted.pixels, "cached rendering retains the image ends");
+    }
+
+    #[test]
+    fn curved_pattern_raster_ends_paint_the_mapped_image_frames() {
+        use craft_geom::{BezPath, PathData};
+        use vectorcraft_doc::NodeKind;
+
+        let mut d = raster_ends_document();
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut curve = BezPath::new();
+        curve.move_to((20.0, 65.0));
+        curve.curve_to((60.0, 5.0), (140.0, 5.0), (180.0, 65.0));
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("a stroked path") };
+        *path = PathData::from_bezpath(&curve);
+        let mut renderer = Renderer::new();
+        let painted = render(&mut renderer, &d);
+        // These points lie inside the first and last 20-point spans of the curve.
+        for x in [28, 172] {
+            let p = painted.pixel(x, 54);
+            assert!(p[0] > 200 && p[1] < 50 && p[2] < 50, "mapped image at {x}: {p:?}");
+            assert_eq!(painted.pixel(x, 70), [255, 255, 255, 255], "outside the mapped frame");
+        }
+        assert!(dark(painted.pixel(100, 20)), "the side remains a vector tile");
+        assert_eq!(render(&mut renderer, &d).pixels, painted.pixels);
+    }
+
     #[test]
     fn calligraphic_brush_paints_wider_than_the_stroke() {
         let mut r = Renderer::new();

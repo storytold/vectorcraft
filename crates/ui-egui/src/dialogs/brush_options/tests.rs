@@ -1082,6 +1082,171 @@ fn pattern_options_preview_and_save_borrowed_corner_before_clearing_source() {
 }
 
 #[test]
+fn pattern_options_use_selected_art_in_each_optional_tile_without_changing_the_drawing() {
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 24, "height": 8})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let art = app.run("brush.selectionArt", json!({})).unwrap()["art"].clone();
+    let node_id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    let selected_node = app.session.active().unwrap().doc.node(node_id).cloned();
+    let original = app.run("brush.get", json!({"name": "Chain"})).unwrap();
+    for (key, slot) in [("outerCornerTile", "outer_corner"), ("innerCornerTile", "inner_corner"), ("startTile", "start"), ("endTile", "end")] {
+        open(&mut app, "Chain");
+        let selected = brush_art_options::selection_choice(&fields_of(&app)).unwrap();
+        set(&mut app, json!({key: selected}));
+        let preview = brush_art_options::edited_def(&fields_of(&app));
+        assert_eq!(preview[slot], art);
+        assert_eq!(preview["side"], original["side"]);
+        let doc = app.session.active().unwrap().doc.clone();
+        let undo = app.session.active().unwrap().history.undo.len();
+        cancel(&mut app);
+        assert_eq!(app.session.active().unwrap().doc, doc);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+
+        open(&mut app, "Chain");
+        let selected = brush_art_options::selection_choice(&fields_of(&app)).unwrap();
+        set(&mut app, json!({key: selected}));
+        confirm(&mut app).unwrap();
+        let saved = app.run("brush.get", json!({"name": "Chain"})).unwrap();
+        assert_eq!(saved[slot], art);
+        assert_eq!(saved["side"], original["side"]);
+        assert_eq!(app.session.active().unwrap().doc.node(node_id).cloned(), selected_node);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, doc);
+    }
+}
+
+#[test]
+fn pattern_options_do_not_offer_unusable_selection_and_keep_borrowed_corner_when_other_is_replaced() {
+    let mut app = app();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    open(&mut app, "Chain");
+    assert!(json(&fields_of(&app), "__selectionArt").is_none());
+    cancel(&mut app);
+
+    let line = app.run("shape.line", json!({"x1": 10, "y1": 0, "x2": 10, "y2": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [line]})).unwrap();
+    open(&mut app, "Chain");
+    assert!(json(&fields_of(&app), "__selectionArt").is_none(), "a zero-width selection cannot make a tile");
+    cancel(&mut app);
+
+    let chain = app.run("brush.get", json!({"name": "Chain"})).unwrap();
+    app.run(
+        "brush.new",
+        json!({"type": "pattern", "name": "Borrow Selection", "params": {
+            "side": chain["side"], "outer_corner": chain["outer_corner"]
+        }}),
+    )
+    .unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 5})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    open(&mut app, "Borrow Selection");
+    let selected = brush_art_options::selection_choice(&fields_of(&app)).unwrap();
+    set(&mut app, json!({"outerCornerTile": selected, "innerCornerTile": "original"}));
+    let preview = brush_art_options::edited_def(&fields_of(&app));
+    assert_eq!(preview["inner_corner"], chain["outer_corner"]);
+    confirm(&mut app).unwrap();
+    let saved = app.run("brush.get", json!({"name": "Borrow Selection"})).unwrap();
+    assert_eq!(saved["inner_corner"], chain["outer_corner"]);
+    assert_eq!(saved["outer_corner"], preview["outer_corner"]);
+}
+
+#[test]
+fn pattern_options_preserve_bare_swatch_names_with_or_without_selected_art() {
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, PatternDef};
+
+    let mut app = app();
+    app.session
+        .edit("Patterns", |doc, _| {
+            for name in ["selection", "__selectedArtwork"] {
+                let art = Node::path(
+                    doc.alloc_id(),
+                    craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
+                    vectorcraft_doc::Appearance::default_art(),
+                );
+                doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new(name, vec![Arc::new(art)]) });
+            }
+            Ok(())
+        })
+        .unwrap();
+    for has_selection in [false, true] {
+        if has_selection {
+            let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 5})).unwrap()["id"].clone();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+        } else {
+            app.run("select.set", json!({"ids": []})).unwrap();
+        }
+        for choice in ["selection", "pattern:selection", "__selectedArtwork"] {
+            open(&mut app, "Diamonds");
+            let selected = brush_art_options::selection_choice(&fields_of(&app));
+            assert_eq!(selected.as_deref(), has_selection.then_some("__selectedArtwork_"));
+            set(&mut app, json!({"outerCornerTile": choice}));
+            let preview = brush_art_options::edited_def(&fields_of(&app));
+            let name = choice.strip_prefix("pattern:").unwrap_or(choice);
+            assert_eq!(preview["outer_corner_swatch"], name);
+            confirm(&mut app).unwrap();
+            assert_eq!(app.run("brush.get", json!({"name": "Diamonds"})).unwrap()["outer_corner_swatch"], name);
+        }
+    }
+}
+
+#[test]
+fn pattern_options_preview_and_reopen_selected_nested_symbol_in_optional_tiles() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Symbol};
+
+    let mut app = app();
+    let mut instance = NodeId(0);
+    app.session
+        .edit("Symbols", |doc, _| {
+            let inner = Node::path(
+                doc.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 12.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(inner), dynamic: false });
+            let outer = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+            doc.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+            instance = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, Node::new(instance, NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY }))?;
+            Ok(())
+        })
+        .unwrap();
+    app.run("select.set", json!({"ids": [instance.0]})).unwrap();
+    let art = app.run("brush.selectionArt", json!({})).unwrap()["art"].clone();
+    open(&mut app, "Chain");
+    let selected = brush_art_options::selection_choice(&fields_of(&app)).unwrap();
+    set(&mut app, json!({"outerCornerTile": selected, "innerCornerTile": selected, "startTile": selected, "endTile": selected}));
+    let preview = brush_art_options::edited_def(&fields_of(&app));
+    for slot in ["outer_corner", "inner_corner", "start", "end"] {
+        assert_eq!(preview[slot], art);
+    }
+    let node: Node = serde_json::from_value(art.clone()).unwrap();
+    let snapshot = app.session.active().unwrap().doc.clone();
+    let preview_doc = brush_art_options::tile_doc(&node, Some(&snapshot), 152.0, 88.0).unwrap();
+    assert_eq!(preview_doc.symbols.len(), 2);
+    let image = crate::graphics::doc_image([152, 88], |_, _| Some(preview_doc)).unwrap();
+    let empty = crate::graphics::doc_image([152, 88], |w, h| Some(Document::new(w, h))).unwrap();
+    assert_ne!(image.pixels, empty.pixels, "nested symbol art must paint in the tile preview");
+    confirm(&mut app).unwrap();
+    let saved = app.run("brush.get", json!({"name": "Chain"})).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    let reopened: Document = serde_json::from_value(serde_json::to_value(doc).unwrap()).unwrap();
+    let reopened_brush = vectorcraft_brush::find(&reopened, "Chain").unwrap();
+    let reopened_def = serde_json::to_value(reopened_brush).unwrap();
+    for slot in ["outer_corner", "inner_corner", "start", "end"] {
+        assert_eq!(saved[slot], art);
+        assert_eq!(reopened_def[slot], art);
+        assert!(brush_art_options::tile_doc(&node, Some(&reopened), 152.0, 88.0).is_some());
+    }
+}
+
+#[test]
 fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
     use craft_geom::Rect;
     use std::sync::Arc;
@@ -1116,7 +1281,7 @@ fn pattern_options_selects_swatches_with_reserved_names() {
     use vectorcraft_doc::{Node, PatternDef};
 
     let mut app = app();
-    let names = ["none", "original", "autoCentered", "autoBetween", "autoSliced", "autoOverlap"];
+    let names = ["none", "original", "selection", "autoCentered", "autoBetween", "autoSliced", "autoOverlap"];
     app.session
         .edit("Patterns", |doc, _| {
             for name in names {
@@ -1155,6 +1320,10 @@ fn pattern_options_selects_swatches_with_reserved_names() {
         assert_eq!(saved[format!("{art}_swatch")], name);
         assert_eq!(saved[format!("{art}_frame")], json!(Rect::new(0.0, 0.0, 10.0, 4.0)));
     }
+    open(&mut app, "Diamonds");
+    set(&mut app, json!({"endTile": "pattern:selection"}));
+    confirm(&mut app).unwrap();
+    assert_eq!(app.run("brush.get", json!({"name": "Diamonds"})).unwrap()["end_swatch"], "selection");
 }
 
 /// OK leaves the corner fields of a corner tile the menus were not set to as they were: a corner
@@ -1212,7 +1381,7 @@ fn select(app: &mut VectorcraftApp, ids: &[u64]) {
 
 /// The keys of the rows Options of Selected Object shows for brush type `ty`.
 fn object_keys(ty: &str) -> Vec<String> {
-    brush_art_options::rows(ty, true).into_iter().map(|row| row.key).collect()
+    brush_art_options::rows(ty, true, None).into_iter().map(|row| row.key).collect()
 }
 
 #[test]

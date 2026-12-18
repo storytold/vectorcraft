@@ -948,6 +948,307 @@ fn pattern_without_end_tile_runs_side_to_path_end() {
 }
 
 #[test]
+fn pattern_symbol_tiles_are_resolved_before_straight_and_bent_strokes() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let art = rect_art(20.0, 8.0);
+    doc.symbols.push(Symbol { name: "Leaf".into(), art: std::sync::Arc::new(art.clone()), dynamic: false });
+    let instance = |name: &str| Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    doc.symbols.push(Symbol { name: "Nested".into(), art: std::sync::Arc::new(instance("Leaf")), dynamic: false });
+    let plain = Brush {
+        name: "p".into(),
+        kind: BrushKind::Pattern(PatternBrush { side: rect_art(20.0, 4.0), start: Some(art.clone()), end: Some(art), ..Default::default() }),
+    };
+    let linked = Brush {
+        name: "p".into(),
+        kind: BrushKind::Pattern(PatternBrush {
+            side: rect_art(20.0, 4.0),
+            start: Some(instance("Nested")),
+            end: Some(instance("Nested")),
+            ..Default::default()
+        }),
+    };
+    let mut curved = BezPath::new();
+    curved.move_to((0.0, 0.0));
+    curved.curve_to((40.0, 60.0), (80.0, 60.0), (120.0, 0.0));
+    for path in [line(0.0, 0.0, 120.0, 0.0), curved] {
+        let expected = stroke_pieces(&doc, &plain, &path, &stroke(1.0));
+        let actual = stroke_pieces(&doc, &linked, &path, &stroke(1.0));
+        assert!(expected.len() > 2);
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(&expected) {
+            let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
+            assert!(near(a.x0, b.x0, 1e-6) && near(a.x1, b.x1, 1e-6) && near(a.y0, b.y0, 1e-6) && near(a.y1, b.y1, 1e-6), "{a:?} vs {b:?}");
+        }
+        let geometry = |pieces: &[Node]| pieces.iter().map(Node::geometric_bounds).collect::<Vec<_>>();
+        for omit_start in [false, true] {
+            let mut omitted = linked.clone();
+            let BrushKind::Pattern(p) = &mut omitted.kind else { unreachable!() };
+            if omit_start {
+                p.start = None
+            } else {
+                p.end = None
+            };
+            let without = stroke_pieces(&doc, &omitted, &path, &stroke(1.0));
+            assert_ne!(
+                geometry(&actual),
+                geometry(&without),
+                "the {} tile must change the painted geometry",
+                if omit_start { "start" } else { "end" }
+            );
+        }
+    }
+    let BrushKind::Pattern(p) = &linked.kind else { unreachable!() };
+    assert!(matches!(p.start.as_ref().unwrap().kind, NodeKind::SymbolInstance { .. }), "stored references remain linked");
+}
+
+#[test]
+fn raster_pattern_ends_follow_straight_and_curved_tracks() {
+    let image = Node::new(
+        NodeId(0),
+        NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "tile-image".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::translate(Vec2::new(0.0, -4.0)) * Affine::scale_non_uniform(5.0, 2.0),
+            link: Some(vectorcraft_doc::LinkInfo::new("/art/tile.png")),
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    let doc = Document::new(100.0, 100.0);
+    let mut raster = pattern_brush(PatternFit::Stretch, false);
+    let BrushKind::Pattern(p) = &mut raster.kind else { unreachable!() };
+    p.start = Some(image.clone());
+    p.end = Some(image);
+    let mut plain = raster.clone();
+    let BrushKind::Pattern(p) = &mut plain.kind else { unreachable!() };
+    p.start = Some(rect_art(20.0, 8.0));
+    p.end = Some(rect_art(20.0, 8.0));
+    let mut curved = BezPath::new();
+    curved.move_to((0.0, 0.0));
+    curved.curve_to((40.0, 60.0), (80.0, 60.0), (120.0, 0.0));
+    let images = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |child| {
+            if let NodeKind::Image(im) = &child.kind {
+                assert_eq!(im.key, "tile-image");
+                assert!(im.link.is_some());
+                count += 1;
+            }
+        });
+        count
+    };
+    for path in [line(0.0, 0.0, 120.0, 0.0), curved] {
+        let actual = stroke_pieces(&doc, &raster, &path, &stroke(1.0));
+        let expected = stroke_pieces(&doc, &plain, &path, &stroke(1.0));
+        assert!(actual.len() > 2 && expected.len() > 2);
+        for i in 0..2 {
+            assert!(images(&actual[i]) > 0, "both end tiles contain image art");
+            let (a, b) = (actual[i].geometric_bounds().unwrap(), expected[i].geometric_bounds().unwrap());
+            assert!(near(a.x0, b.x0, 0.1) && near(a.x1, b.x1, 0.1) && near(a.y0, b.y0, 0.1) && near(a.y1, b.y1, 0.1), "{a:?} vs {b:?}");
+            let reopened: Node = serde_json::from_value(serde_json::to_value(&actual[i]).unwrap()).unwrap();
+            assert_eq!(images(&reopened), images(&actual[i]));
+        }
+        assert!(actual[2..].iter().all(|n| images(n) == 0), "side tiles remain unchanged");
+    }
+    let mut pressure = scaled_pattern(PatternFit::Stretch, false, 50.0, Some(Variation::Pressure), Some(300.0));
+    let BrushKind::Pattern(r) = &raster.kind else { unreachable!() };
+    let BrushKind::Pattern(p) = &mut pressure.kind else { unreachable!() };
+    (p.start, p.end) = (r.start.clone(), r.end.clone());
+    let ramp = pressed(vec![(0.0, 0.0), (1.0, 1.0)]);
+    let pieces = stroke_pieces(&doc, &pressure, &line(0.0, 0.0, 200.0, 0.0), &ramp);
+    assert!(images(&pieces[0]) > 0 && images(&pieces[1]) > 0, "variable-width ends retain image art");
+    assert!(pieces[0].geometric_bounds().unwrap().height() < pieces[1].geometric_bounds().unwrap().height());
+    vectorcraft_doc::live::with_generation_budget(0, || {
+        let pieces = stroke_pieces(&doc, &raster, &line(0.0, 0.0, 120.0, 0.0), &stroke(1.0));
+        assert!(pieces.iter().all(|n| images(n) == 0), "affine images respect the shared generation limit");
+    });
+}
+
+#[test]
+fn unused_pattern_tiles_do_not_spend_the_next_strokes_symbol_budget() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(100.0, 100.0);
+    doc.symbols.push(Symbol { name: "Tile".into(), art: std::sync::Arc::new(rect_art(20.0, 8.0)), dynamic: false });
+    doc.symbols.push(Symbol { name: "TooWide".into(), art: std::sync::Arc::new(rect_art(200.0, 8.0)), dynamic: false });
+    let instance = |name: &str| Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let mut first = pattern_brush(PatternFit::Stretch, false);
+    let BrushKind::Pattern(p) = &mut first.kind else { unreachable!() };
+    p.start = Some(instance("Tile"));
+    p.end = Some(instance("Tile"));
+    let mut second = first.clone();
+    let BrushKind::Pattern(p) = &mut second.kind else { unreachable!() };
+    p.end = None;
+    let closed = shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)).to_bezpath();
+    let open = line(0.0, 0.0, 100.0, 0.0);
+    vectorcraft_doc::live::with_generation_budget(1, || {
+        let mut used = 0;
+        let mut budget = BrushSymbolBudget::new(&mut used, 1);
+        let draw = |brush: &Brush, path: &BezPath, budget: &mut BrushSymbolBudget<'_>| {
+            drawing_pieces_with_budget(&doc, brush, path, &stroke(1.0), None, (Vec2::ZERO, None), budget).0
+        };
+        assert!(!draw(&first, &closed, &mut budget).is_empty());
+        assert_eq!(*budget.used, 0, "closed strokes do not place start or end tiles");
+        assert!(!draw(&second, &open, &mut budget).is_empty());
+        assert_eq!(*budget.used, 1, "the following visible symbol still fits both budgets");
+        assert!(!budget.left_out);
+    });
+
+    let BrushKind::Pattern(p) = &mut first.kind else { unreachable!() };
+    p.start = Some(instance("TooWide"));
+    p.end = None;
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, 2);
+    drawing_pieces_with_budget(&doc, &first, &open, &stroke(1.0), None, (Vec2::ZERO, None), &mut budget);
+    assert_eq!(*budget.used, 0, "a tile too long for the run is not placed");
+    drawing_pieces_with_budget(&doc, &second, &open, &stroke(1.0), None, (Vec2::ZERO, None), &mut budget);
+    assert_eq!(*budget.used, 1);
+}
+
+#[test]
+fn pattern_symbols_use_mounted_brush_resources() {
+    use vectorcraft_doc::placed_document::{PageBox, prime};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, Symbol};
+
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut host = Document::new(100.0, 100.0);
+    let mut source = host.clone();
+    let art = rect_art(20.0, 8.0);
+    source.symbols.push(Symbol { name: "Tile".into(), art: std::sync::Arc::new(art.clone()), dynamic: false });
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Tile".into(), xf: Affine::IDENTITY });
+    let brush = Brush {
+        name: "Pattern".into(),
+        kind: BrushKind::Pattern(PatternBrush {
+            side: rect_art(20.0, 4.0),
+            start: Some(instance.clone()),
+            end: Some(instance),
+            ..Default::default()
+        }),
+    };
+    store(&mut source, &[brush]);
+    let placement = PlacedDocument {
+        link: LinkInfo::new("mounted-pattern.vectorcraft"),
+        key: "pattern-source".into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![4, 2]);
+    prime(&placement, blob.bytes.clone(), (source, Node::group(NodeId(0), vec![]), frame));
+    host.images.insert(placement.key.clone(), blob);
+    scope_placed_brushes(&mut host);
+    host.mount_placed_resources([placement.clone()]);
+    let mut s = stroke(1.0);
+    s.brush = Some("Pattern".into());
+    s.brush_placement = Some(std::sync::Arc::from(placement.key.as_str()));
+    let mounted = BrushLookup::default().stroke(&host, &s).unwrap();
+    let plain = Brush {
+        name: "Pattern".into(),
+        kind: BrushKind::Pattern(PatternBrush { side: rect_art(20.0, 4.0), start: Some(art.clone()), end: Some(art), ..Default::default() }),
+    };
+    let path = line(0.0, 0.0, 120.0, 0.0);
+    let expected = stroke_pieces(&host, &plain, &path, &stroke(1.0));
+    let bounds_of = |pieces: &[Node]| pieces.iter().map(Node::geometric_bounds).collect::<Vec<_>>();
+    assert!(!expected.is_empty());
+    assert_eq!(bounds_of(&stroke_pieces(&host, &mounted, &path, &s)), bounds_of(&expected), "the brush references the mounted host namespace");
+    host.symbols.clear();
+    let missing = stroke_pieces(&host, &mounted, &path, &s);
+    let mut side_only = plain;
+    let BrushKind::Pattern(p) = &mut side_only.kind else { unreachable!() };
+    p.start = None;
+    p.end = None;
+    assert_eq!(missing, stroke_pieces(&host, &side_only, &path, &stroke(1.0)), "missing mounted symbols leave the side tiles");
+}
+
+#[test]
+fn pattern_symbol_groups_keep_visible_art_when_a_child_is_missing() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let art = rect_art(20.0, 8.0);
+    let instance = |name: &str| Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let mut hidden = instance("Missing");
+    hidden.visible = false;
+    let group = Node::group(NodeId(0), vec![art.clone(), hidden, instance("Missing")]);
+    doc.symbols.push(Symbol { name: "Group".into(), art: std::sync::Arc::new(group), dynamic: false });
+    let mut plain = pattern_brush(PatternFit::Stretch, false);
+    let mut linked = plain.clone();
+    let BrushKind::Pattern(p) = &mut plain.kind else { unreachable!() };
+    p.start = Some(art.clone());
+    p.outer_corner = Some(art);
+    let BrushKind::Pattern(p) = &mut linked.kind else { unreachable!() };
+    p.start = Some(instance("Group"));
+    p.outer_corner = Some(instance("Group"));
+    let mut path = line(0.0, 0.0, 60.0, 0.0);
+    path.line_to((60.0, -60.0));
+    let expected = stroke_pieces(&doc, &plain, &path, &stroke(1.0));
+    let actual = stroke_pieces(&doc, &linked, &path, &stroke(1.0));
+    assert!(!expected.is_empty());
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(&expected) {
+        assert_eq!(a.geometric_bounds(), b.geometric_bounds());
+    }
+}
+
+#[test]
+fn pattern_symbol_corners_keep_their_stamped_art_bounds() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let art = rect_art(6.0, 4.0);
+    doc.symbols.push(Symbol { name: "Corner".into(), art: std::sync::Arc::new(art.clone()), dynamic: false });
+    let mut plain = pattern_brush(PatternFit::Stretch, false);
+    let mut linked = plain.clone();
+    let BrushKind::Pattern(p) = &mut plain.kind else { unreachable!() };
+    p.outer_corner = Some(art.clone());
+    p.inner_corner = Some(art);
+    let BrushKind::Pattern(p) = &mut linked.kind else { unreachable!() };
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Corner".into(), xf: Affine::IDENTITY });
+    p.outer_corner = Some(instance.clone());
+    p.inner_corner = Some(instance);
+    let mut path = line(0.0, 0.0, 60.0, 0.0);
+    path.line_to((60.0, 60.0));
+    let expected = stroke_pieces(&doc, &plain, &path, &stroke(1.0));
+    let actual = stroke_pieces(&doc, &linked, &path, &stroke(1.0));
+    assert!(!expected.is_empty());
+    assert_eq!(actual.len(), expected.len());
+    let (a, b) = (bounds(&actual), bounds(&expected));
+    assert!(near(a.x0, b.x0, 1e-6) && near(a.x1, b.x1, 1e-6) && near(a.y0, b.y0, 1e-6) && near(a.y1, b.y1, 1e-6));
+}
+
+#[test]
+fn unavailable_pattern_symbols_do_not_reserve_end_or_corner_space() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let instance = |name: &str| Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    doc.symbols.push(Symbol { name: "Cycle".into(), art: std::sync::Arc::new(instance("Cycle")), dynamic: false });
+    doc.symbols.push(Symbol { name: "Empty".into(), art: std::sync::Arc::new(Node::group(NodeId(0), vec![])), dynamic: false });
+    let mut path = line(0.0, 0.0, 60.0, 0.0);
+    path.line_to((60.0, 60.0));
+    let plain = pattern_brush(PatternFit::Stretch, false);
+    let mut linked = plain.clone();
+    let BrushKind::Pattern(p) = &mut linked.kind else { unreachable!() };
+    p.outer_corner = Some(instance("Missing"));
+    p.inner_corner = Some(instance("Cycle"));
+    let expected = stroke_pieces(&doc, &plain, &path, &stroke(1.0));
+    assert!(!expected.is_empty());
+    for name in ["Missing", "Cycle", "Empty"] {
+        let BrushKind::Pattern(p) = &mut linked.kind else { unreachable!() };
+        p.start = Some(instance(name));
+        p.end = Some(instance(name));
+        let actual = stroke_pieces(&doc, &linked, &path, &stroke(1.0));
+        assert_eq!(actual, expected, "unavailable {name} tiles leave the side tiles on the full track");
+    }
+}
+
+#[test]
 fn pattern_corner_sources_round_trip_and_stay_out_of_brushes_without_them() {
     let saved = serde_json::to_value(pattern_brush(PatternFit::Stretch, true)).unwrap();
     assert!(saved.get("outer_source").is_none() && saved.get("inner_source").is_none(), "{saved}");
