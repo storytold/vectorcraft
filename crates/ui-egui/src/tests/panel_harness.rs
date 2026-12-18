@@ -99,6 +99,11 @@ impl Panel {
         self.app.borrow_mut()
     }
 
+    /// The cursor the latest frame asked the platform for.
+    pub(crate) fn cursor(&self) -> egui::CursorIcon {
+        self.fixture.cursor_icon()
+    }
+
     /// The egui context of the fixture.
     pub(crate) fn ctx(&self) -> &egui::Context {
         self.fixture.ctx()
@@ -464,6 +469,12 @@ impl Panel {
         self
     }
 
+    /// Draws the panel in a window of exactly `size` from the next frame on, smaller than 800 by 600 points too.
+    pub(crate) fn exact_window(&mut self, size: Vec2) -> &mut Self {
+        self.fixture.window(size);
+        self
+    }
+
     /// Two clicks on the control named `name`, close enough in time to be a double click.
     pub(crate) fn double_click(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -729,6 +740,16 @@ impl Panel {
     /// The description of the control named `name` (a list row's trailing texts).
     pub(crate) fn description(&self, name: &str) -> Option<String> {
         self.fixture.tree().description_of(self.look(name).node).map(str::to_owned)
+    }
+
+    /// The automation key (AccessKit author id) of the control named `name`.
+    pub(crate) fn automation_key(&self, name: &str) -> Option<String> {
+        self.fixture.tree().key_of(self.look(name).node).map(str::to_owned)
+    }
+
+    /// How many reported controls of the latest frame carry the automation key `key`.
+    pub(crate) fn count_keyed(&self, key: &str) -> usize {
+        self.fixture.tree().find_key(key).len()
     }
 
     /// The value texts of the latest frame's controls, in tree order.

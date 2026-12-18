@@ -192,6 +192,10 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     let memoized = listed && !tests::shown_directly();
     #[cfg(not(test))]
     let memoized = listed;
+    // Outside the MemoView: a replayed frame still shows the panel.
+    if id == "appearance" {
+        panels::appearance::put_popups_away_if_hidden(app, ui);
+    }
     // A moving Properties panel must draw live geometry. Avoid recording a body it cannot replay in this pass.
     // Once the geometry stops, its changed generation keys the next recorded body.
     let properties_moving = memoized
