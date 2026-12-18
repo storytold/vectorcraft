@@ -124,7 +124,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let before = s.doc()?.history.step().0;
     let extending = extend == Some(before) && s.extend_newest_undo_step();
-    let ids = s.edit(&label, |doc, _| apply(doc, &ops));
+    let ids = s.edit(&label, |doc, _| apply(doc, &mut ops));
     if extending {
         s.end_extended_undo_step();
     }
@@ -251,8 +251,14 @@ fn slot(value: &Value, inserts: usize, what: &str) -> Result<Slot> {
 }
 
 /// Applies `ops` to `doc`. Returns the new ids of the inserts.
-fn apply(doc: &mut Document, ops: &Ops) -> Result<Vec<u64>> {
+fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<u64>> {
     let locked = (!ops.edit_locked).then(|| Locked::of(doc));
+    // Tags from the client get ids of their own, as a file's do:
+    let sent = ops.inserts.iter_mut().map(|(_, _, node)| node).chain(ops.replaces.iter_mut().map(|(node, _)| node));
+    let sent = sent.chain(ops.symbols.iter_mut().map(|(_, art)| art)).chain(ops.patterns.iter_mut().flat_map(|p| p.art.iter_mut().flatten()));
+    for node in sent {
+        doc.tidy_tags_of(node);
+    }
     // Images, patterns and symbols first, so the objects can use the new ones:
     for image in &ops.images {
         doc.images.entry(image.content_key()).or_insert_with(|| image.clone());
@@ -267,6 +273,11 @@ fn apply(doc: &mut Document, ops: &Ops) -> Result<Vec<u64>> {
     // Before the inserts, so a container sent with its children keeps the new ones put in it.
     for (node, keep) in &ops.replaces {
         replace(doc, node.clone(), *keep)?;
+    }
+    // A replaced object keeps the ids of its opacity-mask art, which may be taken: those get new
+    // ones, as a file's do. Inserts, symbols and patterns get new ids anyway.
+    if ops.replaces.iter().any(|(node, _)| holds_mask_art(node)) {
+        doc.fix_next_id();
     }
     // New objects get new ids and go in at once, an order list then puts them in their place.
     let mut fresh = Vec::with_capacity(ops.inserts.len());
@@ -720,8 +731,18 @@ fn rect(v: &Value) -> Option<Rect> {
     ([x, y, x1, y1].iter().all(|n| n.is_finite()) && x1 > x && y1 > y).then(|| Rect::new(x, y, x1, y1))
 }
 
+/// An object from the client, its values kept within their ranges as a file's are.
 fn parse_node(json: Value, key: &str) -> Result<Node> {
-    serde_json::from_value(json).map_err(|e| bad(CMD, format!("{key}: {e}")))
+    let mut node: Node = serde_json::from_value(json).map_err(|e| bad(CMD, format!("{key}: {e}")))?;
+    node.keep_values_in_range();
+    Ok(node)
+}
+
+/// Whether `node` or anything it holds has opacity-mask art.
+fn holds_mask_art(node: &Node) -> bool {
+    let mut found = false;
+    node.walk(&mut |n| found |= n.extras().mask.is_some());
+    found
 }
 
 /// The key a container kind keeps its children under, from the kind's JSON.

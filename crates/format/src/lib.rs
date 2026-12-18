@@ -688,9 +688,11 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
-    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
-    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
-    doc.keep_type_values_in_range();
+    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents, paragraph
+    // spacing and tab stops, its ruby ranges, and the superscript, subscript and small caps
+    // proportions of the type, the graph labels and the character styles, each within its range
+    // (after the depth limit: the walk recurses).
+    doc.keep_values_in_range();
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
@@ -701,17 +703,11 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     });
     doc.dimensions = dimensions;
     doc.connectors = connectors;
-    // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
-    doc.fix_ruby();
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
     // (after the depth limit too).
     doc.tidy_tags();
     // Untrusted: the raster effects resolution, within 1 to 2400 ppi (72 when it isn't finite).
     doc.raster_effects_ppi = Some(doc.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0);
-    // Untrusted: the superscript, subscript and small caps proportions of the type, the graph
-    // labels and the character styles, within the ranges `document.setup` takes (after the depth
-    // limit: the walk recurses).
-    doc.keep_scripts_in_range();
     // The conversions above bring an older document to today's version.
     doc.version = doc.version.max(vectorcraft_doc::FORMAT_VERSION);
     let profiles = f
