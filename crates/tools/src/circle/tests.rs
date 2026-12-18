@@ -937,7 +937,14 @@ fn tangent_to_start_path_constrains_only_a_path_start() {
     assert_eq!(t.options()["tangentToStartPath"], json!(false));
     assert_eq!(drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default()), circle(&[(100.0, 100.0), (130.0, 180.0)]));
     t.set_option("tangentToStartPath", &json!(true));
-    assert_eq!(drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default()), circle(&[(100.0, 100.0), (100.0, 180.0)]));
+    let acts = drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default());
+    let [Action::Exec(command, params)] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!(command, "shape.circleThroughPoints");
+    for (point, expected) in params["points"].as_array().unwrap().iter().zip([Point::new(100.0, 100.0), Point::new(100.0, 180.0)]) {
+        let actual = Point::new(point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+        assert!(actual.distance(expected) < 1e-9, "{actual:?} != {expected:?}");
+    }
+    assert_eq!(params["points"].as_array().unwrap().len(), 2);
     assert_eq!(drag(&mut t, &cx, (100.0, 300.0), &[(130.0, 380.0)], Mods::default()), circle(&[(100.0, 300.0), (130.0, 380.0)]));
     t.set_option("fromCenter", &json!(true));
     let centered = drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default());
