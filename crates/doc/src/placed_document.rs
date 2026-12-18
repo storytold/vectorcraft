@@ -557,6 +557,9 @@ const CACHE_SIZE: usize = 64;
 /// Past [`CACHE_SIZE`], the most bytes of files kept read (their own sizes, standing for what
 /// reading them holds).
 const CACHE_BYTES: usize = 256 << 20;
+/// Estimated retained parsed state, separate from source bytes because a small file can expand
+/// into many nodes and resources.
+const CACHE_RETAINED_COST: usize = 512 << 20;
 
 /// A placed document's file read: the art it shows, ready to draw with its own resources.
 #[derive(Clone, Debug, PartialEq)]
@@ -691,6 +694,7 @@ impl std::fmt::Debug for PlacedReads {
 
 struct Entry {
     e: Arc<ReadDocument>,
+    retained_cost: usize,
     used: u64,
 }
 
@@ -731,21 +735,31 @@ impl Cache {
     }
 
     fn insert(&mut self, e: Arc<ReadDocument>) {
-        READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.clock += 1;
-        self.entries.insert((e.key.clone(), e.preview), Entry { e, used: self.clock });
-        self.trim(CACHE_SIZE, CACHE_BYTES);
+        self.insert_with_limits(e, CACHE_SIZE, CACHE_BYTES, CACHE_RETAINED_COST);
     }
 
-    /// Keep each limit independently bounded. Input bytes are a proxy for parsed-art memory,
-    /// while the entry cap also bounds many tiny files whose decoded documents are larger than
-    /// their source bytes.
-    fn trim(&mut self, max_entries: usize, max_bytes: usize) {
-        let mut total: usize = self.entries.values().map(|x| x.e.bytes.len()).sum();
-        while self.entries.len() > max_entries || total > max_bytes {
+    fn insert_with_limits(&mut self, e: Arc<ReadDocument>, max_entries: usize, max_bytes: usize, max_retained_cost: usize) {
+        READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.clock += 1;
+        let key = (e.key.clone(), e.preview);
+        let retained_cost = retained_cost(&e);
+        if e.bytes.len() > max_bytes || retained_cost > max_retained_cost {
+            self.entries.remove(&key);
+            return;
+        }
+        self.entries.insert(key, Entry { e, retained_cost, used: self.clock });
+        self.trim(max_entries, max_bytes, max_retained_cost);
+    }
+
+    /// Keep each limit independently bounded. Retained cost is an estimate of the parsed graph.
+    fn trim(&mut self, max_entries: usize, max_bytes: usize, max_retained_cost: usize) {
+        let mut total = self.entries.values().fold(0usize, |n, x| n.saturating_add(x.e.bytes.len()));
+        let mut retained = self.entries.values().fold(0usize, |n, x| n.saturating_add(x.retained_cost));
+        while self.entries.len() > max_entries || total > max_bytes || retained > max_retained_cost {
             let Some(k) = self.entries.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()) else { break };
             if let Some(x) = self.entries.remove(&k) {
                 total = total.saturating_sub(x.e.bytes.len());
+                retained = retained.saturating_sub(x.retained_cost);
             }
         }
     }
@@ -756,6 +770,34 @@ impl Cache {
             READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// Estimate retained parsed state from existing node/resource accounting. Shared allocations may
+/// be charged more than once. This bounds cache admission conservatively without claiming an
+/// allocator-exact resident-size measurement.
+fn retained_cost(read: &ReadDocument) -> usize {
+    let node_cost = std::mem::size_of::<Node>().saturating_add(256);
+    let mut nodes = read.art.count_with_masks().saturating_add(read.doc.node_count());
+    for symbol in &read.doc.symbols {
+        nodes = nodes.saturating_add(symbol.art.count_with_masks());
+    }
+    for pattern in &read.doc.patterns {
+        nodes = nodes.saturating_add(pattern.art.iter().fold(0usize, |n, art| n.saturating_add(art.count_with_masks())));
+    }
+    let resource_bytes = read.doc.images.values().fold(0usize, |n, image| n.saturating_add(image.bytes.len()));
+    let table_bytes = read
+        .doc
+        .symbols
+        .iter()
+        .fold(0usize, |n, symbol| n.saturating_add(symbol.name.len()))
+        .saturating_add(read.doc.patterns.iter().fold(0usize, |n, pattern| n.saturating_add(pattern.name.len())))
+        .saturating_add(read.doc.images.iter().fold(0usize, |n, (key, image)| n.saturating_add(key.len()).saturating_add(image.mime.len())));
+    std::mem::size_of::<ReadDocument>()
+        .saturating_add(std::mem::size_of::<Document>())
+        .saturating_add(read.bytes.len())
+        .saturating_add(resource_bytes)
+        .saturating_add(table_bytes)
+        .saturating_add(nodes.saturating_mul(node_cost))
 }
 
 /// `p`'s file (`bytes`) read, from the cache when it was read already: what the renderer draws a
@@ -1207,23 +1249,30 @@ mod tests {
     fn cache_evicts_for_each_limit_and_keeps_live_readers_valid() {
         let mut cache = Cache::default();
         let first = cache_entry("first", 1);
-        cache.insert(first.clone());
+        cache.insert_with_limits(first.clone(), 3, 10, usize::MAX);
         for i in 0..3 {
-            cache.insert(cache_entry(&format!("tiny{i}"), 1));
+            cache.insert_with_limits(cache_entry(&format!("tiny{i}"), 1), 3, 10, usize::MAX);
         }
-        cache.trim(3, 10);
         assert_eq!(cache.entries.len(), 3);
         assert!(!cache.entries.contains_key(&("first".into(), false)));
         assert_eq!(first.key, "first", "eviction leaves active Arc readers valid");
 
         let mut byte_limited = Cache::default();
         let older = cache_entry("older", 4);
-        byte_limited.insert(older.clone());
-        byte_limited.insert(cache_entry("newer", 1));
-        byte_limited.trim(10, 4);
+        byte_limited.insert_with_limits(older.clone(), 10, 4, usize::MAX);
+        byte_limited.insert_with_limits(cache_entry("newer", 1), 10, 4, usize::MAX);
         assert_eq!(byte_limited.entries.len(), 1);
         assert!(byte_limited.entries.contains_key(&("newer".into(), false)));
         assert_eq!(older.key, "older", "byte eviction leaves active Arc readers valid");
+
+        let mut parsed_limited = Cache::default();
+        let small = cache_entry("small", 1);
+        let cost = retained_cost(&small);
+        parsed_limited.insert_with_limits(small.clone(), 10, 10, cost);
+        parsed_limited.insert_with_limits(cache_entry("too-large", 1), 10, 10, cost - 1);
+        assert_eq!(parsed_limited.entries.len(), 1, "an oversized parsed entry bypasses cache");
+        assert!(parsed_limited.entries.contains_key(&("small".into(), false)));
+        assert_eq!(small.key, "small", "uncached reads remain valid for active readers");
     }
 
     fn placed(key: &str) -> PlacedDocument {
