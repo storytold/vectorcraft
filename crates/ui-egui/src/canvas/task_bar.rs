@@ -15,8 +15,8 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use craft_geom::{Point, Rect};
-use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::{Ui, VectorcraftApp, json};
 
