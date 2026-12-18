@@ -131,6 +131,7 @@ impl Interp<'_> {
             CurrentHsbColor => self.push_hsb_color()?,
             CurrentColorRendering => {
                 let d = crate::import::obj::Dict::from([(Key::name("ColorRenderingType"), Obj::Int(1))]);
+                self.account_new_dict(&d)?;
                 self.push(Obj::dict(d))?;
             }
             FindColorRendering => {
@@ -314,6 +315,7 @@ impl Interp<'_> {
                 d.insert(Key::name("Frequency"), Obj::Real(60.0));
                 d.insert(Key::name("Angle"), Obj::Real(45.0));
                 d.insert(Key::name("SpotFunction"), Obj::proc(vec![]));
+                self.account_new_dict(&d)?;
                 self.push(Obj::dict(d))?;
             }
             FindEncoding => {
@@ -326,6 +328,7 @@ impl Interp<'_> {
                 let mut d = crate::import::obj::Dict::new();
                 let f = self.out.frame;
                 d.insert(Key::name("PageSize"), Obj::array(vec![Obj::Real(f.width()), Obj::Real(f.height())]));
+                self.account_new_dict(&d)?;
                 self.push(Obj::dict(d))?;
             }
             // The cache and stack sizes programs read (they `get` them without asking first).
@@ -336,6 +339,7 @@ impl Interp<'_> {
                     &["MaxFontCache", "MaxFormCache", "MaxPatternCache", "MaxUPathCache", "MaxScreenStorage", "MaxDisplayList"]
                 };
                 let d: crate::import::obj::Dict = keys.iter().map(|k| (Key::name(k), Obj::Int(1 << 20))).collect();
+                self.account_new_dict(&d)?;
                 self.push(Obj::dict(d))?;
             }
             ShowPage => return Err(PsError::Quit),

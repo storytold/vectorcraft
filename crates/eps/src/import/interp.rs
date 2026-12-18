@@ -862,8 +862,11 @@ impl<'a> Interp<'a> {
                 let mut d = Dict::new();
                 for pair in items.chunks(2) {
                     let [k, v] = pair else { return ps_err("rangecheck", ">>") };
-                    d.insert(k.key().ok_or(PsError::Ps("typecheck", ">>".into()))?, v.clone());
+                    let key = k.key().ok_or(PsError::Ps("typecheck", ">>".into()))?;
+                    self.reserve_dict_entry(&mut d, &key)?;
+                    d.insert(key, v.clone());
                 }
+                self.account_new_dict(&d)?;
                 self.push(Obj::dict(d))?;
             }
             ClearToMark => {
@@ -1358,6 +1361,7 @@ impl<'a> Interp<'a> {
             }
             CurrentDevParams => {
                 self.pop()?;
+                self.alloc(dict_handle_bytes())?;
                 self.push(Obj::dict(Dict::new()))?;
             }
             _ => self.graphics_op(op)?,
@@ -1512,27 +1516,8 @@ impl<'a> Interp<'a> {
     /// Put `v` under `k` in `d` (`None`: remove it), within [`MAX_ALLOC`] entries; while a `save`
     /// is open the old value is kept for `restore`.
     pub fn insert(&mut self, d: &DictRef, k: Key, v: Option<Obj>) -> Res {
-        // Charge the actual HashMap capacity increase before inserting. This includes both bucket
-        // storage and its control bytes. Reserve can allocate, so failure is mapped to the
-        // interpreter's bounded-memory error. Replacements/removals retain existing semantics.
         if v.is_some() {
-            let (capacity_before, contains) = {
-                let dm = d.borrow();
-                (dm.capacity(), dm.contains_key(&k))
-            };
-            if !contains {
-                if d.borrow().len() >= MAX_ALLOC {
-                    return Err(PsError::Limit("a dictionary grew too large"));
-                }
-                let capacity_after = {
-                    let mut dm = d.borrow_mut();
-                    dm.try_reserve(1).map_err(|_| PsError::Limit("the program uses too much memory"))?;
-                    dm.capacity()
-                };
-                let buckets = capacity_after.saturating_sub(capacity_before);
-                let per_bucket = std::mem::size_of::<(Key, Obj)>().saturating_add(1);
-                self.alloc(buckets.saturating_mul(per_bucket))?;
-            }
+            self.reserve_dict_entry(&mut d.borrow_mut(), &k)?;
         }
         let old = {
             let mut dm = d.borrow_mut();
@@ -1549,6 +1534,33 @@ impl<'a> Interp<'a> {
             self.journal.push((d.clone(), k, old));
         }
         Ok(())
+    }
+
+    /// Preflight and account a dictionary's actual capacity growth before inserting a new key.
+    pub(crate) fn reserve_dict_entry(&mut self, d: &mut Dict, k: &Key) -> Res {
+        if d.contains_key(k) {
+            return Ok(());
+        }
+        if d.len() >= MAX_ALLOC {
+            return Err(PsError::Limit("a dictionary grew too large"));
+        }
+        let next_len = d.len().saturating_add(1);
+        // Bound HashMap growth before calling `try_reserve`, which can allocate. This generous
+        // power-of-two envelope is used only for admission; charge the exact realized capacity.
+        let reserve_bound = next_len.checked_next_power_of_two().unwrap_or(usize::MAX).saturating_mul(4);
+        let max_bytes = reserve_bound.saturating_mul(dict_bucket_bytes());
+        if self.allocated.saturating_add(max_bytes) > MAX_MEMORY {
+            return Err(PsError::Limit("the program uses too much memory"));
+        }
+        let before = d.capacity();
+        d.try_reserve(1).map_err(|_| PsError::Limit("the program uses too much memory"))?;
+        let buckets = d.capacity().saturating_sub(before);
+        self.alloc(buckets.saturating_mul(dict_bucket_bytes()))
+    }
+
+    /// Account a freshly built map and its shared mutable handle.
+    pub(crate) fn account_new_dict(&mut self, d: &Dict) -> Res {
+        self.alloc(dict_handle_bytes().saturating_add(d.capacity().saturating_mul(dict_bucket_bytes())))
     }
 
     // ---------- resources ----------
@@ -1645,6 +1657,10 @@ fn dict_handle_bytes() -> usize {
     std::mem::size_of::<Dict>().saturating_add(std::mem::size_of::<Rc<RefCell<Dict>>>()).saturating_add(std::mem::size_of::<RefCell<Dict>>())
 }
 
+fn dict_bucket_bytes() -> usize {
+    std::mem::size_of::<(Key, Obj)>().saturating_add(1)
+}
+
 #[cfg(test)]
 mod dictionary_accounting_tests {
     use super::*;
@@ -1684,6 +1700,39 @@ mod dictionary_accounting_tests {
 
         assert!(matches!(interp.insert(&d, key.clone(), Some(Obj::Int(1))), Err(PsError::Limit(_))));
         assert!(!d.borrow().contains_key(&key));
+    }
+
+    #[test]
+    fn literal_dictionary_duplicate_keys_keep_last_value_and_charge_only_growth() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let mut literal = Dict::new();
+        let key = Key::name("duplicate");
+
+        interp.reserve_dict_entry(&mut literal, &key).unwrap();
+        literal.insert(key.clone(), Obj::Int(1));
+        let charged = interp.allocated;
+        interp.reserve_dict_entry(&mut literal, &key).unwrap();
+        literal.insert(key.clone(), Obj::Int(2));
+
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal.get(&key), Some(&Obj::Int(2)));
+        assert_eq!(interp.allocated, charged);
+        interp.account_new_dict(&literal).unwrap();
+    }
+
+    #[test]
+    fn literal_dictionary_budget_is_checked_before_reserving_capacity() {
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let out = Out::new(doc, Affine::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut interp = Interp::new(b"", GState::default(), out);
+        let mut literal = Dict::new();
+        interp.allocated = MAX_MEMORY - 1;
+
+        assert!(matches!(interp.reserve_dict_entry(&mut literal, &Key::name("budget")), Err(PsError::Limit(_))));
+        assert_eq!(literal.capacity(), 0);
+        assert!(literal.is_empty());
     }
 }
 
