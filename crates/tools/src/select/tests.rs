@@ -33,7 +33,8 @@ fn shift_rotation_step_uses_half_central_angle_for_equal_sided_live_polygons() {
         let (doc, id) = live_polygon(sides, craft_geom::Affine::IDENTITY);
         let mut selection = Selection::default();
         selection.set([id]);
-        let context = cx(&doc, &selection, &paint());
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
         assert_eq!(polygon_shift_rotation_step(&context), step, "{sides} sides");
     }
 }
@@ -43,13 +44,14 @@ fn shift_rotates_a_selected_hexagon_by_its_shape_specific_step() {
     let (doc, id) = live_polygon(6, craft_geom::Affine::IDENTITY);
     let mut selection = Selection::default();
     selection.set([id]);
-    let context = cx(&doc, &selection, &paint());
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
     let bbox = shown_box(&context).unwrap();
     let start = bbox.to_doc() * craft_geom::Point::new(bbox.rect.x0 - 8.0, bbox.rect.y0 - 8.0);
     assert!(rotate_zone(&context, &bbox, start).is_some(), "the test press enters the selection rotate zone");
     let center = rotate_pivot(&context, &bbox);
     let angle = 16.0_f64.to_radians();
-    let target = center + (craft_geom::Affine::rotate(angle) * (start - center));
+    let target = center + (craft_geom::Affine::rotate(angle) * (start - center).to_point()).to_vec2();
     let shift = Mods { shift: true, ..Mods::default() };
     let mut tool = SelectionTool::default();
     tool.pointer(&context, &ev(PointerKind::Down, start.x, start.y).with_mods(shift));
