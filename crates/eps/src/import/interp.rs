@@ -1183,9 +1183,9 @@ impl<'a> Interp<'a> {
             Search | AnchorSearch => self.search_string(op)?,
             NewDict => {
                 self.pop_count()?;
-                // Even an empty dictionary has interpreter-owned storage. Entries are charged as
-                // they are added below, so the PostScript capacity hint is not charged here.
-                self.alloc(std::mem::size_of::<Dict>())?;
+                // Charge the map and shared handle. The operand is a capacity hint; actual map
+                // capacity is charged as it grows in `insert`.
+                self.alloc(dict_handle_bytes())?;
                 self.push(Obj::dict(Default::default()))?;
             }
             Begin => {
@@ -1512,12 +1512,27 @@ impl<'a> Interp<'a> {
     /// Put `v` under `k` in `d` (`None`: remove it), within [`MAX_ALLOC`] entries; while a `save`
     /// is open the old value is kept for `restore`.
     pub fn insert(&mut self, d: &DictRef, k: Key, v: Option<Obj>) -> Res {
-        // Charge a conservative key/value pair only when the dictionary actually grows. Do this
-        // before mutation so a memory-limit error leaves the dictionary unchanged. Replacements
-        // and removals do not grow storage and retain their existing save/restore behavior.
-        let grows = v.is_some() && !d.borrow().contains_key(&k);
-        if grows {
-            self.alloc(std::mem::size_of::<(Key, Obj)>())?;
+        // Charge the actual HashMap capacity increase before inserting. This includes both bucket
+        // storage and its control bytes. Reserve can allocate, so failure is mapped to the
+        // interpreter's bounded-memory error. Replacements/removals retain existing semantics.
+        if v.is_some() {
+            let (capacity_before, contains) = {
+                let dm = d.borrow();
+                (dm.capacity(), dm.contains_key(&k))
+            };
+            if !contains {
+                if d.borrow().len() >= MAX_ALLOC {
+                    return Err(PsError::Limit("a dictionary grew too large"));
+                }
+                let capacity_after = {
+                    let mut dm = d.borrow_mut();
+                    dm.try_reserve(1).map_err(|_| PsError::Limit("the program uses too much memory"))?;
+                    dm.capacity()
+                };
+                let buckets = capacity_after.saturating_sub(capacity_before);
+                let per_bucket = std::mem::size_of::<(Key, Obj)>().saturating_add(1);
+                self.alloc(buckets.saturating_mul(per_bucket))?;
+            }
         }
         let old = {
             let mut dm = d.borrow_mut();
@@ -1625,6 +1640,11 @@ impl<'a> Interp<'a> {
     }
 }
 
+/// Approximate the heap storage of an empty dictionary and its shared mutable handle.
+fn dict_handle_bytes() -> usize {
+    std::mem::size_of::<Dict>().saturating_add(std::mem::size_of::<Rc<RefCell<Dict>>>()).saturating_add(std::mem::size_of::<RefCell<Dict>>())
+}
+
 #[cfg(test)]
 mod dictionary_accounting_tests {
     use super::*;
@@ -1637,10 +1657,12 @@ mod dictionary_accounting_tests {
         let d = interp.user.clone();
         let key = Key::name("accounting-test");
         let before = interp.allocated;
+        let capacity_before = d.borrow().capacity();
 
         interp.insert(&d, key.clone(), Some(Obj::Int(1))).unwrap();
         let after_insert = interp.allocated;
-        assert_eq!(after_insert - before, std::mem::size_of::<(Key, Obj)>());
+        let capacity_growth = d.borrow().capacity() - capacity_before;
+        assert_eq!(after_insert - before, capacity_growth * (std::mem::size_of::<(Key, Obj)>() + 1));
 
         interp.insert(&d, key.clone(), Some(Obj::Int(2))).unwrap();
         assert_eq!(interp.allocated, after_insert);
