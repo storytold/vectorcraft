@@ -190,6 +190,7 @@ impl VectorcraftApp {
                 escaped_press: false,
                 press_selection: None,
                 pressed_at: None,
+                pointer_presses_at: None,
                 keys_at: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
@@ -979,6 +980,9 @@ impl VectorcraftApp {
         for t in self.session.take_toasts() {
             toast::post(&ctx, &WindowKey::main(), Toast::new(t.message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
         }
+        // The menus classify this pass's clicks and keys now, after the canvas marked its own: a rerun's pass gets no
+        // events, so a release read only after the frame would be lost.
+        menus::model::last_press(self, &ctx);
         menus::native::sync(self, &ctx);
         // A palette event whose start failed tries again after this pass's input.
         crate::script_palettes::clear_failed_start(self, &ctx);
