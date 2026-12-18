@@ -1028,7 +1028,7 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// The root values the preferences give every frame: the theme, the interface scale (UI Scaling
 /// over the display's `native_ppp`), Show Tool Tips, the zoom stops (100% at `print` screen points
 /// to an inch, [`crate::state::print_ppi`]) and which drags scrub a value (Scrub Numeric Fields: the
-/// side label only, or nothing).
+/// side label only, or nothing) and the decimals of an ink percent (Show CMYK and Gray Percents as Whole Numbers).
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
@@ -1050,8 +1050,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
     root.values.set(RulerStrip::Slim);
     // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for
-    // an ink percent: the Color panel's, the Color Picker's CMYK fields and the gradient stop pop-up's.
-    root.values.set(InkDecimals::Hundredths);
+    // an ink percent: the Color panel's, the Color Picker's CMYK fields and the gradient stop pop-up's. With Show CMYK
+    // and Gray Percents as Whole Numbers on, they show and take whole percents ("75").
+    root.values.set(if prefs.whole_ink_percents { InkDecimals::Whole } else { InkDecimals::Hundredths });
     // Push buttons that ask for no look are filled tiles with no edge at rest, as production's were.
     root.values.set(PushButtonLook::Filled);
     // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight: the
