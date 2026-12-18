@@ -44,6 +44,34 @@ fn info(file: &str) -> Value {
     serde_json::from_str(&ok(&["info", file])).unwrap()
 }
 
+#[test]
+fn convert_compresses_native_files_on_request() {
+    let svg = tmp("compress.svg");
+    std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"><rect width="80" height="50"/></svg>"#).unwrap();
+    let plain = tmp("compress-plain.vectorcraft");
+    ok(&["convert", &svg, &plain]);
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    assert!(!plain_bytes.starts_with(b"\x1f\x8b"));
+
+    let expected = info(&plain);
+    for (extension, name) in [("vectorcraft", "compress"), ("drawcraft", "compress-legacy")] {
+        let output = tmp(&format!("{name}.{extension}"));
+        ok(&["convert", &svg, &output, "--compress"]);
+        let bytes = std::fs::read(&output).unwrap();
+        assert!(bytes.starts_with(b"\x1f\x8b"));
+        assert!(bytes.len() < plain_bytes.len());
+        let reopened = info(&output);
+        assert_eq!(reopened["artboards"], expected["artboards"]);
+        assert_eq!(reopened["kinds"], expected["kinds"]);
+    }
+
+    let pdf = tmp("compress-invalid.pdf");
+    let rejected = Command::new(crate::bin()).args(["convert", &svg, &pdf, "--compress"]).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--compress requires native VectorCraft output"));
+    assert!(!std::path::Path::new(&pdf).exists());
+}
+
 /// #3627: `convert` to PDF omits the embedded native document unless asked.
 #[test]
 fn convert_pdf_omits_editing_data_unless_preserve_editing() {

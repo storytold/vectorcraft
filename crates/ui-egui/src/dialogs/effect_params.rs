@@ -53,6 +53,13 @@ pub(super) const GLASS: &str = "distort.glass";
 pub(super) const TEXTURIZER: &str = "texture.texturizer";
 /// The Rough Pastels effect (Effect › Artistic › Rough Pastels…).
 pub(super) const ROUGH_PASTELS: &str = "artistic.roughPastels";
+
+/// Does effect `id` have Load Texture…? Its `texturePath` row is the dialog's and no parameter of the effect: any other
+/// effect's `texturePath` (a plug-in's) is a parameter like its others.
+pub(crate) fn loads_texture(id: &str) -> bool {
+    matches!(id, GLASS | TEXTURIZER | ROUGH_PASTELS)
+}
+
 /// The Transform effect (Effect › Distort & Transform › Transform…).
 pub(super) const TRANSFORM: &str = "distort.transform";
 /// Scribble (Effect › Stylize › Scribble…).

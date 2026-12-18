@@ -534,15 +534,18 @@ pub(crate) fn asking_to_print(app: &VectorcraftApp) -> bool {
     with_host(app, |host, _| host.is_open::<ScriptPrint>()).unwrap_or(false)
 }
 
-/// Whether a dialog is open or waits to open: a script's dialog opens only over nothing. A
-/// script's palettes ([`crate::script_palettes`]) stay open beside the documents and are not
-/// counted.
+/// Whether a dialog or popup is open or a dialog waits to open: a script's dialog opens only over
+/// nothing. A script's palettes ([`crate::script_palettes`]) stay open beside the documents and a
+/// panel in an icon column's flyout shows beside them ([`VectorcraftApp::dialog_has_keys`]), so
+/// neither is counted.
 pub(crate) fn busy(app: &VectorcraftApp) -> bool {
-    let other = |host: &mut DialogHost| {
-        let open = host.open_dialogs();
-        !host.is_empty() && (open.is_empty() || open.iter().any(|d| d.key.as_deref() != Some(crate::script_palettes::KIND)))
-    };
-    app.any_dialog_open() || with_host(app, |host, _| other(host)).unwrap_or(false)
+    app.dialog_has_keys() || with_host(app, |host, _| other_than_palettes(host)).unwrap_or(false)
+}
+
+/// Whether a dialog other than a script's palettes is open, or a dialog waits to open while none is.
+fn other_than_palettes(host: &DialogHost) -> bool {
+    let open = host.open_dialogs();
+    !host.is_empty() && (open.is_empty() || open.iter().any(|d| d.key.as_deref() != Some(crate::script_palettes::KIND)))
 }
 
 /// Whether the run's question can open now: over nothing, or over the script's ScriptUI dialog
@@ -1055,11 +1058,12 @@ pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
 
 /// Opens the question before the jobs a script prepared for a printer are sent, once the run has
 /// ended, no question or popup is open and nothing is being typed: while a text field or text on the
-/// canvas has the keyboard it waits, and a later poll opens it.
+/// canvas has the keyboard it waits, and a later poll opens it. A script's palettes stay open beside
+/// the question.
 pub(crate) fn ask_print(app: &mut VectorcraftApp) {
     // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
     let between_runs = app.session.script_name().is_none();
-    let blocked = app.asking_dialog_open() || with_host(app, |host, _| !host.is_empty()).unwrap_or(false);
+    let blocked = app.asking_dialog_open() || with_host(app, |host, _| other_than_palettes(host)).unwrap_or(false);
     if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
         return;
     }
@@ -1122,9 +1126,10 @@ impl StackDialog for ScriptPrint {
         if wait > 0.0 {
             ui.ctx().request_repaint_after_secs(wait as f32);
         }
-        // Print pressed with Enter is refused and leaves the question open.
+        // Print pressed with Enter is refused and leaves the question open. As an answer that closes the question
+        // and is not the default, Print stands before Cancel on every OS, so the first Tab reaches it everywhere.
         let buttons = [
-            FooterButton::new(tl!("Print"), DialogRole::Other).enabled(wait <= 0.0).stays_open(enter),
+            FooterButton::new(tl!("Print"), DialogRole::Alternate).enabled(wait <= 0.0).stays_open(enter),
             FooterButton::new(tl!("Cancel"), DialogRole::Cancel),
         ];
         let jobs = &self.jobs;

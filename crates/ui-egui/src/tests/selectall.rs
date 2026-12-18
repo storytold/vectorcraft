@@ -540,6 +540,131 @@ fn copy_then_cut_with_text_selected_in_another_window_copy_and_cut_the_art() {
     assert_eq!(objects(&a), 1, "Cut cut the selected object a frame later");
 }
 
+/// When Home covers the document and another window has selected label text, Copy in the main window
+/// leaves the pending artwork write alone. The main window has no selected label text to copy.
+#[test]
+fn copy_under_home_preserves_a_pending_write_when_no_label_copies() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    super::sysclip::copy_rect(&mut a.app);
+    a.app.run("app.home", json!({})).unwrap();
+    a.frame(vec![]);
+    assert!(crate::menus::hidden_by_home(&a.app, "edit.copy"));
+    select_label_text_in_another_window(&mut a);
+    // The key stage reads the main window's previous focus record. Give that window a pass to
+    // record the child window's label selection so it leaves the Copy event for the labels.
+    a.frame(vec![]);
+    assert!(a.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false));
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is pending before the chord");
+
+    let (copy, after) = clipboard_chord(&mut a, Event::Copy);
+    assert!(copied(&copy).is_empty());
+    assert!(copied(&after).is_empty());
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is still pending");
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert_eq!(super::sysclip::writes(&board), 1, "the earlier copy reached the clipboard");
+}
+
+#[test]
+fn cut_left_to_labels_is_dropped_if_home_opens_before_the_next_pass() {
+    let mut a = App::new();
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    select_label_text_in_another_window(&mut a);
+    a.frame(vec![]);
+    let st = a.app.session.active().unwrap();
+    let doc = st.doc.clone();
+    let undo = st.history.undo.len();
+    assert_eq!(a.selected(), 1);
+
+    let cut = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Cut]);
+    assert!(copied(&cut).is_empty());
+    assert!(std::sync::Arc::ptr_eq(&doc, &a.app.session.active().unwrap().doc), "Cut waits for the next pass");
+    a.app.run("app.home", json!({})).unwrap();
+    let after = a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let st = a.app.session.active().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&doc, &st.doc), "the queued Cut leaves the covered document intact");
+    assert_eq!(st.history.undo.len(), undo);
+    assert!(copied(&after).is_empty());
+    assert!(a.app.ui.home.is_some());
+}
+
+/// A Copy left to the labels of another window keeps an earlier copy's pending write until it copies something: when
+/// Home opens before it runs and holds it back, the earlier copy still reaches the clipboard.
+#[test]
+fn copy_held_back_by_home_before_the_next_pass_keeps_a_pending_write() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    super::sysclip::copy_rect(&mut a.app);
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    a.frame(vec![]);
+    select_label_text_in_another_window(&mut a);
+    a.frame(vec![]);
+    assert!(a.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false));
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is pending before the chord");
+
+    let copy = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Copy]);
+    assert!(copied(&copy).is_empty(), "no label of the main window copies");
+    a.app.run("app.home", json!({})).unwrap();
+    let after = a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    assert!(copied(&after).is_empty(), "the Home screen holds the Copy back");
+    assert!(a.app.clipboard_publishing.is_pending(), "the earlier copy is still pending");
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert_eq!(super::sysclip::writes(&board), 1, "the earlier copy reached the clipboard");
+}
+
+/// A Copy left to the labels of another window that does not run because another document became active keeps the
+/// pending write of a copy made in that document before the next pass.
+#[test]
+fn copy_left_to_labels_that_does_not_run_keeps_a_newer_pending_write() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    a.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    a.frame(vec![]);
+    select_label_text_in_another_window(&mut a);
+    a.frame(vec![]);
+    assert!(a.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false));
+
+    let copy = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Copy]);
+    assert!(copied(&copy).is_empty(), "no label of the main window copies");
+    a.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    super::sysclip::copy_rect(&mut a.app);
+    assert!(a.app.clipboard_publishing.is_pending(), "the copy in the new document is pending");
+    a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    assert!(a.app.clipboard_publishing.is_pending(), "the Copy left to the labels does not run and keeps the newer copy");
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert_eq!(super::sysclip::writes(&board), 1, "the newer copy reached the clipboard");
+}
+
+#[test]
+fn label_copy_under_home_supersedes_a_pending_artwork_write() {
+    let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+    let mut a = App::bare(app);
+    super::sysclip::copy_rect(&mut a.app);
+    a.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    a.app.run("app.home", json!({})).unwrap();
+    let out = show_document_info(&mut a);
+    let length = "120 pt";
+    select_label_text(&mut a, &out, length);
+    assert!(crate::menus::hidden_by_home(&a.app, "edit.copy"));
+    assert!(a.app.clipboard_publishing.is_pending());
+
+    let copy = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Copy]);
+    assert_eq!(copied(&copy), [length]);
+    // Publish the label output as the window host would before the next pass.
+    super::sysclip::copy_elsewhere(&board, vec![(vectorcraft_engine::cmd::clipboard::TEXT, length.as_bytes().to_vec())]);
+    a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let pending = a.app.clipboard_publishing.is_pending();
+    drop(hold);
+    crate::background::wait_all(&mut a.app);
+    assert!(!pending, "the label copy cancels the earlier write");
+    assert_eq!(super::sysclip::writes(&board), 0);
+    assert_eq!(a.app.system_clipboard_text().as_deref(), Some(length));
+}
+
 /// #8432: with text selected in another window's label, a Cut that runs a pass later cuts the
 /// object selected when it was pressed, not the objects a Select All in the same frame selected.
 /// The objects Select All selected stay selected after it.

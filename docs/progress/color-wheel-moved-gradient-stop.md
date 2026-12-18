@@ -1,0 +1,1 @@
+While a Location scrub in the Gradient panel moves a stop past its neighbor, the Color Wheel's Opacity row, hex field and document colors edit that moved stop on every update. A hex value that ends the preview keeps the edited stop selected.

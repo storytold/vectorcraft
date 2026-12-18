@@ -880,3 +880,40 @@ fn deselecting_type_of_many_runs_reads_the_objects_left() {
     let weights = read() - before;
     assert!(weights <= 100, "read or took out {weights} stroke weights");
 }
+
+#[test]
+fn toggling_objects_with_selected_characters_reuses_the_stroke_weight_tally() {
+    let mut s = session(3, |d, k| match k {
+        0 => {
+            let style = vectorcraft_doc::CharStyle {
+                stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                stroke_width: 1.0,
+                ..Default::default()
+            };
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 15.0), "Text", style);
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+        }
+        1 => Node::group(d.alloc_id(), (0..128).map(|i| Arc::new(square(d, i))).collect()),
+        _ => {
+            let mut extra = square(d, k);
+            extra.appearance.stroke_mut().unwrap().width = 5.0;
+            extra
+        }
+    });
+    let ids = layer(&s, 0);
+    s.execute("select.set", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    s.select_tool("type", Default::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": ids[0].0, "anchor": 0, "caret": 1}));
+    assert!(s.proxy_text_selection().is_some());
+    let paths_read = || crate::cmd::ENCLOSURE_NODES_READ.with(std::cell::Cell::get);
+    let weights_read = || crate::cmd::WEIGHTS_READ.with(std::cell::Cell::get);
+    let (paths_before, weights_before) = (paths_read(), weights_read());
+    for expected in [3.0, 1.0, 3.0, 1.0] {
+        s.paint.stroke_width = 3.0;
+        s.execute("select.toggle", &json!({"id": ids[2].0})).unwrap();
+        assert!(s.proxy_text_selection().is_some());
+        assert_eq!(s.paint.stroke_width, expected);
+    }
+    assert_eq!(paths_read(), paths_before, "toggling one square should not walk the selected group's paths");
+    assert_eq!(weights_read() - weights_before, 4, "only the toggled square's weight should be read each time");
+}

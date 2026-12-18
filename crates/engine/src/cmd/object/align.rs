@@ -1,22 +1,36 @@
-use super::transform::transform_patterns;
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, check_numbers, check_switches,
     effects, has_multi, ok, selected_roots, str_param,
 };
+use super::{optical_center, transform::transform_patterns};
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
-    /// The bounds of `ids` the Transform panel and the bounding box measure: with Use Preview
+    /// The bounds of `ids` square to the page, as the Transform panel measures them: with Use Preview
     /// Bounds on, visual bounds as drawn (strokes and geometry effects included, see
     /// [`effects::preview`]), else geometric bounds; with Measure Type by Glyph Bounds on, point
     /// type by the ink of its glyphs ([`Session::bounds_measure`]).
     pub fn transform_bounds(&self, ids: &[NodeId]) -> Option<Rect> {
-        effects::preview::bounds_of_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
+        effects::preview::page_bounds_readout_with(&self.doc().ok()?.doc, ids, self.bounds_measure()).map(|readout| readout.rect)
     }
     /// [`Session::transform_bounds`] square to the objects' own angle (their rotated bounding
     /// box, see [`Document::oriented_bounds`]).
     pub fn transform_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
+    }
+    /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info.
+    /// With Direct Selection, the bounds include the selected anchors and any objects selected whole.
+    /// Returns `None` when the selection has no bounds.
+    pub fn selection_page_bounds(&self) -> Option<Rect> {
+        self.selection_page_readout().map(|readout| readout.rect)
+    }
+
+    /// The page bounds and whether the work limit for transformed geometry or preview effects leaves an approximate readout.
+    pub fn selection_page_readout(&self) -> Option<effects::preview::PageBoundsReadout> {
+        let st = self.active()?;
+        let measure = self.bounds_measure();
+        effects::preview::anchor_page_readout_with(&st.selection, &st.doc, measure)
+            .or_else(|| effects::preview::page_bounds_readout_with(&st.doc, &st.selection.objects, measure))
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds
@@ -44,9 +58,9 @@ impl Measure {
         }
         ids.iter().filter_map(|id| self.of(d, *id)).reduce(|a, b| a.union(b))
     }
-    /// The bounds of `id`: with Align to Glyph Bounds on for its kind of type, its glyphs' ink
-    /// (with the characters' strokes when measuring visual bounds). Type on a path, and type that
-    /// draws nothing, is measured as before.
+    /// The bounds of `id`. Align to Glyph Bounds takes precedence for point or area type with
+    /// ink when enabled for its kind. It measures the original glyph ink, including the
+    /// characters' stroke outset in preview mode. Otherwise use preview or geometric bounds.
     fn of(self, d: &Document, id: NodeId) -> Option<Rect> {
         if let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind)
             && match t.kind {
@@ -57,7 +71,7 @@ impl Measure {
             && let Some(ink) = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).ink_bounds()
         {
             let r = t.xf.transform_rect_bbox(ink);
-            return Some(if self.preview { r.inflate(t.char_stroke_outset(), t.char_stroke_outset()) } else { r });
+            return Some(if self.preview { r.inflate(t.char_paint_outset(), t.char_paint_outset()) } else { r });
         }
         effects::preview::bounds_of(d, &[id], self.preview)
     }
@@ -74,9 +88,9 @@ fn measure(s: &Session, p: &Value, cmd: &str) -> Result<Measure> {
 }
 
 /// Param `key` of the Align commands, Shear, Unlock All, Show All, a warp's `orientation` and `text.setFormat`'s lists: one
-/// of `values`, or `None` when it is missing or null. Any other value is an error that lists `values`.
+/// of `values`, or `None` when it is missing. Any other value is an error that lists `values`.
 pub(crate) fn choice<'a>(p: &'a Value, cmd: &str, key: &str, values: &[&str]) -> Result<Option<&'a str>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     match v.as_str() {
         Some(s) if values.contains(&s) => Ok(Some(s)),
         _ => Err(bad(cmd, format!("`{key}` must be one of {}", values.join(", ")))),
@@ -89,12 +103,9 @@ fn direction<'a>(p: &'a Value, cmd: &str) -> Result<(Option<&'a str>, Option<&'a
 }
 
 /// `spacing` of `object.distribute` and `object.distributeSpacing`: a finite number, or `None`
-/// when it is missing or null. Any other value is an error.
+/// when it is missing. Any other value is an error.
 fn spacing(p: &Value, cmd: &str) -> Result<Option<f64>> {
-    p.get("spacing")
-        .filter(|v| !v.is_null())
-        .map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number")))
-        .transpose()
+    crate::cmd::given(p, "spacing").map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number"))).transpose()
 }
 
 /// `ids` with their bounds, measured by `m`.
@@ -115,10 +126,16 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     if moves.iter().all(|(_, dv)| dv.x.abs() <= 1e-9 && dv.y.abs() <= 1e-9) && guides.is_empty() {
         return ok();
     }
-    s.edit(label, |d, _| {
+    s.edit_with_mesh_transforms(label, |d, _, record| {
+        // This includes a selected key object, whose position is already fixed.
+        for &id in ids {
+            record(id, Affine::IDENTITY, sc);
+        }
         for (id, dv) in moves {
             if let Some(n) = d.node_mut(*id) {
-                n.transform(Affine::translate(*dv), sc);
+                let xf = Affine::translate(*dv);
+                n.transform(xf, sc);
+                record(*id, xf, sc);
                 super::pixelgrid::keep_pixel_aligned(n, sc);
             }
             super::pixelgrid::keep_compound_aligned(d, *id, sc);
@@ -131,17 +148,34 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     ok()
 }
 
-/// What `object.align` aligns to: `to`, else the key object (or key guide) when there is one,
+/// A surviving key keeps whole selected paths in point editing, whatever the reference target.
+fn has_selected_points(st: &crate::DocState) -> bool {
+    !st.selection.anchors.is_empty() || st.selection.key_anchor_point(&st.doc).is_some()
+}
+
+/// What `object.align` aligns to: `to`, else the key object, anchor or guide when there is one,
 /// else the selection.
 fn align_to<'a>(s: &Session, p: &'a Value) -> Option<&'a str> {
     str_param(p, "to").or_else(|| s.doc().ok()?.selection.has_key().then_some("key"))
 }
 
+/// An error when `cmd` would line the objects up on the key guide (aligning to the key with one
+/// set) and that guide is angled: it gives no vertical or horizontal line to line them up on.
+fn check_key_guide(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    let st = s.doc()?;
+    let angled = st.selection.key_guide.and_then(|i| st.doc.ruler_guide(i)).is_some_and(|g| g.slant().is_some());
+    if angled && matches!(align_to(s, p), Some("key" | "auto")) {
+        return Err(bad(cmd, "the key guide is angled; make a vertical or horizontal guide the key"));
+    }
+    Ok(())
+}
+
 /// The key guide `object.align` lines the objects up on (aligning to the key with one set,
-/// [`vectorcraft_doc::Selection::key_guide`]): its position, and whether it is vertical.
+/// [`vectorcraft_doc::Selection::key_guide`]): its position, and whether it is vertical. An angled
+/// key guide gives none.
 fn key_guide(s: &Session, p: &Value) -> Option<(f64, bool)> {
     let st = s.doc().ok()?;
-    let g = st.doc.ruler_guide(st.selection.key_guide?)?;
+    let g = st.doc.ruler_guide(st.selection.key_guide?).filter(|g| g.slant().is_none())?;
     (align_to(s, p) == Some("key")).then_some((g.pos, g.vertical))
 }
 
@@ -162,7 +196,7 @@ fn align_reference(s: &Session, p: &Value, ids: &[NodeId], m: Measure, own: Opti
 /// Bounds of the selected ruler guides (each guide is a zero-thickness line), for Align to
 /// Selection when no objects are selected.
 fn selected_guides_bounds(st: &crate::DocState) -> Option<Rect> {
-    st.selection.guides.iter().filter_map(|&i| st.doc.ruler_guide(i)).fold(None, |acc: Option<Rect>, g| {
+    st.selection.guides.iter().filter_map(|&i| st.doc.ruler_guide(i).filter(|g| g.slant().is_none())).fold(None, |acc: Option<Rect>, g| {
         let r = if g.vertical { Rect::new(g.pos, 0.0, g.pos, 0.0) } else { Rect::new(0.0, g.pos, 0.0, g.pos) };
         Some(acc.map(|a| a.union(r)).unwrap_or(r))
     })
@@ -224,6 +258,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     if h.is_none() && v.is_none() {
         return Err(bad("object.align", "give horizontal or vertical"));
     }
+    check_key_guide(s, p, "object.align")?;
     // Resolve only the explicit automatic target at this step, without changing the caller's
     // parameters or selection. The existing reference/anchor/guide paths receive a concrete target.
     let automatic_params = if to == Some("auto") {
@@ -244,45 +279,76 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let p = automatic_params.as_ref().unwrap_or(p);
-    // Anchor points selected with Direct Selection align themselves, as in Illustrator (#1180).
-    if !s.doc()?.selection.anchors.is_empty() {
-        return align_anchors(s, p, &ids, (h, v));
+    // Direct-selected points, or whole paths with a preserved key anchor, align as points.
+    if has_selected_points(s.doc()?) {
+        return align_anchors(s, p, &ids, m, (h, v));
     }
     let (r, along_x, along_y) = align_reference(s, p, &ids, m, None)?;
     let (h, v) = (h.filter(|_| along_x), v.filter(|_| along_y));
-    let key = key_root(s, &ids);
-    let moves: Vec<(NodeId, Vec2)> = {
-        let d = &s.doc()?.doc;
-        items_bounds(d, &ids, m)
+    let to = align_to(s, p);
+    let key = (to == Some("key")).then(|| key_root(s, &ids)).flatten();
+    let optical = s.prefs.align_optical_centers && (h == Some("center") || v == Some("center"));
+    let (moves, center) = {
+        let st = s.doc()?;
+        let items = items_bounds(&st.doc, &ids, m);
+        let brushes = optical_center::BrushCoverage::default();
+        let optical_at = |id| st.doc.node(id).and_then(|n| optical_center::of(&st.doc, n, m.preview, &brushes));
+        let measured = optical.then(|| items.iter().map(|&(id, _)| if Some(id) == key { None } else { optical_at(id) }).collect::<Vec<_>>());
+        let center = match (&measured, to) {
+            (Some(_), Some("key")) if key_guide(s, p).is_none() => st.selection.key.and_then(optical_at).map(|(center, _)| center),
+            (Some(measured), None | Some("selection")) => selection_optical_center(&items, measured, r.center()),
+            _ => None,
+        }
+        .unwrap_or_else(|| r.center());
+        let moves: Vec<_> = items
             .into_iter()
-            .filter(|(id, _)| Some(*id) != key || align_to(s, p) != Some("key"))
-            .map(|(id, b)| {
+            .enumerate()
+            .filter(|(_, (id, _))| Some(*id) != key)
+            .map(|(i, (id, b))| {
+                let at = measured.as_ref().and_then(|m| m[i]).map_or_else(|| b.center(), |(at, _)| at);
                 let dx = match h {
                     Some("left") => r.x0 - b.x0,
-                    Some("center") => r.center().x - b.center().x,
+                    Some("center") => center.x - at.x,
                     Some("right") => r.x1 - b.x1,
                     _ => 0.0,
                 };
                 let dy = match v {
                     Some("top") => r.y0 - b.y0,
-                    Some("center") => r.center().y - b.center().y,
+                    Some("center") => center.y - at.y,
                     Some("bottom") => r.y1 - b.y1,
                     _ => 0.0,
                 };
                 (id, Vec2::new(dx, dy))
             })
-            .collect()
+            .collect();
+        (moves, center)
     };
-    let guides = guide_moves(s, p, r, h, v)?;
+    let guides = guide_moves(s, p, r, center, h, v)?;
     apply_moves(s, "Align", p, &ids, &moves, &guides)
 }
 
-/// The selected ruler guides that Align moves, and where: a vertical guide goes to the left edge,
-/// centre or right edge of `r` that `h` names, a horizontal one to the top, centre or bottom that
-/// `v` names. Align to the key object (or key guide) moves them too, and the key guide stays put.
+/// The selection center weights each object by its outline area, or by its fallback rectangle.
+/// A selection without any supported outline uses the usual center of its collective bounds.
+fn selection_optical_center(items: &[(NodeId, Rect)], measured: &[Option<(Point, f64)>], origin: Point) -> Option<Point> {
+    if measured.iter().all(Option::is_none) {
+        return None;
+    }
+    let (mut area, mut offset) = (0.0, Vec2::ZERO);
+    for ((_, bounds), mass) in items.iter().zip(measured) {
+        let (center, weight) = mass.unwrap_or_else(|| (bounds.center(), bounds.area()));
+        offset += (center - origin) * weight;
+        area += weight;
+    }
+    let center = origin + offset / area;
+    center.is_finite().then_some(center)
+}
+
+/// The selected ruler guides that Align moves, and where. Vertical guides follow `h` to an edge
+/// of `r` or to `center.x`. Horizontal guides follow `v` to an edge or to `center.y`.
+/// Align to the key object (or key guide) moves them too, and the key guide stays put.
 /// Align to the artboard moves them (#3463). Align to the selection moves them when only guides are
 /// selected; with objects in the selection they stay put.
-fn guide_moves(s: &Session, p: &Value, r: Rect, h: Option<&str>, v: Option<&str>) -> Result<Vec<(NodeId, f64)>> {
+fn guide_moves(s: &Session, p: &Value, r: Rect, center: Point, h: Option<&str>, v: Option<&str>) -> Result<Vec<(NodeId, f64)>> {
     let st = s.doc()?;
     let to = align_to(s, p);
     let move_guides = match to {
@@ -295,10 +361,10 @@ fn guide_moves(s: &Session, p: &Value, r: Rect, h: Option<&str>, v: Option<&str>
     }
     let at = |vertical: bool| match (vertical, h, v) {
         (true, Some("left"), _) => Some(r.x0),
-        (true, Some("center"), _) => Some(r.center().x),
+        (true, Some("center"), _) => Some(center.x),
         (true, Some("right"), _) => Some(r.x1),
         (false, _, Some("top")) => Some(r.y0),
-        (false, _, Some("center")) => Some(r.center().y),
+        (false, _, Some("center")) => Some(center.y),
         (false, _, Some("bottom")) => Some(r.y1),
         _ => None,
     };
@@ -308,7 +374,7 @@ fn guide_moves(s: &Session, p: &Value, r: Rect, h: Option<&str>, v: Option<&str>
         .guides
         .iter()
         .filter(|&&i| !skip_key || Some(i) != st.selection.key_guide)
-        .filter_map(|&i| Some((i, at(st.doc.ruler_guide(i)?.vertical)?)))
+        .filter_map(|&i| Some((i, at(st.doc.ruler_guide(i).filter(|g| g.slant().is_none())?.vertical)?)))
         .collect())
 }
 
@@ -325,11 +391,40 @@ fn key_anchor_point(s: &Session, p: &Value) -> Option<Point> {
     st.selection.key_anchor_point(&st.doc)
 }
 
+/// The key object, or the selected group or compound path that contains it, when Align and
+/// Distribute act on the selected anchor points and keep it in place: when they align to the key
+/// ([`align_to`]), or with the spacing of a Distribute command (`spaced`).
+fn key_object(s: &Session, p: &Value, spaced: bool) -> Option<NodeId> {
+    if key_anchor_point(s, p).is_some() {
+        return None;
+    }
+    let st = s.doc().ok()?;
+    let ancestry = st.doc.ancestry(st.selection.key?)?;
+    let kept = ancestry.into_iter().find(|id| st.selection.contains(*id) && st.doc.node(*id).is_some_and(|n| !n.is_layer()))?;
+    (spaced || align_to(s, p) == Some("key")).then_some(kept)
+}
+
+/// The selected anchor points of the paths that are not `key` ([`key_object`]) or inside it, so
+/// that it keeps its place and its shape.
+fn anchors_beside_key(s: &Session, key: Option<NodeId>) -> Result<crate::cmd::path::AnchorTargets> {
+    let mut targets = crate::cmd::path::anchor_targets(s)?;
+    if let Some(n) = key.and_then(|k| s.doc().ok()?.doc.node(k)) {
+        let mut inside = std::collections::HashSet::new();
+        n.walk(&mut |c| {
+            inside.insert(c.id);
+        });
+        targets.retain(|(id, _)| !inside.contains(id));
+    }
+    Ok(targets)
+}
+
 /// [`align`] of the selected anchor points (whole paths among them give all theirs): each point
-/// moves to the edge or centre of the points' bounds, of the artboard with Align To Artboard, or to
-/// the key anchor when aligning to it.
-fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], (h, v): (Option<&str>, Option<&str>)) -> Result<Value> {
-    let targets = crate::cmd::path::anchor_targets(s)?;
+/// moves to the edge or centre of the points' bounds, of the artboard with Align To Artboard, or of
+/// the key object (measured by `m`) or to the key anchor when aligning to it. The key object's own
+/// points stay where they are. Pixel snapping can move a key anchor on a newly straight segment.
+fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v): (Option<&str>, Option<&str>)) -> Result<Value> {
+    let key = key_object(s, p, false);
+    let targets = anchors_beside_key(s, key)?;
     let d = &s.doc()?.doc;
     let pts: Vec<Point> = targets
         .iter()
@@ -338,10 +433,13 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], (h, v): (Option<&st
     let Some(bounds) = pts.iter().skip(1).fold(pts.first().map(|q| Rect::from_points(*q, *q)), |b, q| b.map(|b| b.union_pt(*q))) else {
         return ok();
     };
-    // Aligning to the key, the points go to the key anchor, which stays where it is. Without one,
-    // a key object aligns them to their bounds as Selection does (a key guide lines them up on it).
-    let own = key_anchor_point(s, p).map_or(bounds, |k| Rect::from_points(k, k));
-    let (r, along_x, along_y) = align_reference(s, p, ids, Measure::default(), Some(own))?;
+    // Aligning to the key, the points go to the key object or the key anchor, which stays where it
+    // is (a key guide lines them up on it).
+    let (m, own) = match key {
+        Some(_) => (m, None),
+        None => (Measure::default(), Some(key_anchor_point(s, p).map_or(bounds, |k| Rect::from_points(k, k)))),
+    };
+    let (r, along_x, along_y) = align_reference(s, p, ids, m, own)?;
     let (h, v) = (h.filter(|_| along_x), v.filter(|_| along_y));
     let target = |q: Point| {
         let x = match h {
@@ -366,6 +464,12 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], (h, v): (Option<&st
     }
     s.edit("Align", |d, _| {
         for (id, refs) in &targets {
+            let unchanged = d.node(*id).and_then(|n| n.path_data()).is_some_and(|path| {
+                refs.iter().all(|&(si, ai)| path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none_or(|a| target(a.p) == a.p))
+            });
+            if unchanged {
+                continue;
+            }
             let path = crate::cmd::path::path_mut(d, *id)?;
             for &(si, ai) in refs {
                 if let Some(a) = path.anchor_mut(si, ai) {
@@ -382,11 +486,7 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], (h, v): (Option<&st
 /// Distribute needs two or more objects and ruler guides, or anchor points selected with Direct
 /// Selection (they may all be on one path).
 pub(super) fn can_distribute(s: &Session) -> std::result::Result<(), String> {
-    if s.active().is_some_and(|st| !st.selection.anchors.is_empty() || st.selection.len() + st.selection.guides.len() >= 2) {
-        Ok(())
-    } else {
-        has_multi(s)
-    }
+    if s.active().is_some_and(|st| has_selected_points(st) || st.selection.len() + st.selection.guides.len() >= 2) { Ok(()) } else { has_multi(s) }
 }
 
 /// What Distribute and Distribute Spacing space: a selected object, or a selected ruler guide
@@ -404,7 +504,7 @@ fn spaced_items(s: &Session, ids: &[NodeId], m: Measure, horiz: bool) -> Result<
     let st = s.doc()?;
     let objects = items_bounds(&st.doc, ids, m).into_iter().map(|(id, r)| (Spaced::Object(id), r));
     let guides = st.selection.guides.iter().filter_map(|&i| {
-        let g = st.doc.ruler_guide(i).filter(|g| g.vertical == horiz)?;
+        let g = st.doc.ruler_guide(i).filter(|g| g.vertical == horiz && g.slant().is_none())?;
         Some((Spaced::Guide(i), Rect::new(g.pos, g.pos, g.pos, g.pos)))
     });
     Ok(objects.chain(guides).collect())
@@ -413,12 +513,12 @@ fn spaced_items(s: &Session, ids: &[NodeId], m: Measure, horiz: bool) -> Result<
 /// The index in `items` of what Distribute and Distribute Spacing keep in place with a spacing:
 /// the selected root that is the key object or contains it ([`key_root`]), or the key guide when
 /// aligning to the key (#2143).
-fn spaced_key(s: &Session, p: &Value, ids: &[NodeId], items: &[(Spaced, Rect)]) -> Option<usize> {
+fn spaced_key(s: &Session, p: &Value, ids: &[NodeId], mut items: impl Iterator<Item = Spaced>) -> Option<usize> {
     let key = match key_root(s, ids) {
         Some(id) => Spaced::Object(id),
         None => key_guide(s, p).and(s.doc().ok()?.selection.key_guide).map(Spaced::Guide)?,
     };
-    items.iter().position(|(it, _)| *it == key)
+    items.position(|it| it == key)
 }
 
 /// Whether the key is a guide along the axis (a horizontal guide for a horizontal distribution),
@@ -443,40 +543,110 @@ fn apply_spaced(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], horiz: 
     apply_moves(s, label, p, ids, &moves, &guides)
 }
 
+/// What Distribute and Distribute Spacing of the selected anchor points keep in place.
+#[derive(Clone, Copy)]
+enum AnchorsKey {
+    /// The key anchor: a point of a path.
+    Point(NodeId, (usize, usize)),
+    /// The key object, with its start and size along the axis when spacing is given.
+    Object(NodeId, Option<(f64, f64)>),
+}
+
+/// The key of [`distribute_anchors`]: the key object ([`key_object`]) or the key anchor. With
+/// `spacing`, `span` gives the key object's start and size along the axis from its bounds (measured
+/// by `m`), and a key object with no bounds is an error.
+fn anchors_key(s: &Session, p: &Value, spacing: Option<f64>, m: Measure, span: impl Fn(&Rect) -> (f64, f64)) -> Result<Option<AnchorsKey>> {
+    let Some(id) = key_object(s, p, spacing.is_some()) else {
+        return Ok(key_anchor(s, p).map(|(id, r)| AnchorsKey::Point(id, r)));
+    };
+    let geometry = if spacing.is_some() {
+        let bounds = m.of(&s.doc()?.doc, id).ok_or(EngineError::NoNode(id))?;
+        Some(span(&bounds))
+    } else {
+        None
+    };
+    Ok(Some(AnchorsKey::Object(id, geometry)))
+}
+
+/// What [`distribute_anchors`] spaces along its axis: a selected anchor point, or the key object
+/// (no `anchor`). `at` is where it starts.
+struct Spot {
+    anchor: Option<(NodeId, (usize, usize))>,
+    at: f64,
+    size: f64,
+}
+
 /// [`distribute`] and [`distribute_spacing`] of the selected anchor points (whole paths among them
 /// give all theirs): the points between the first and the last along the axis are spaced evenly,
-/// or `gap` apart from the first. With a gap and a key anchor `key` among them, the key anchor stays
-/// where it is and the others are placed `gap` apart outward from it, in their order along the
-/// axis. A point has no size, so every Distribute option of an axis gives the same result.
-fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64>, key: Option<(NodeId, (usize, usize))>) -> Result<Value> {
-    let targets = crate::cmd::path::anchor_targets(s)?;
+/// or `gap` apart from the first. Without a gap, a key anchor fixes its rank in that evenly
+/// spaced sequence: the step is the original span divided by the number of intervals.
+/// With a gap and a `key`, the key stays where it is and the points
+/// are placed in their original order along the axis, stepping outward for a positive gap and
+/// across the reference for a negative gap. A key object's own points
+/// stay where they are when it is the `key`, and the other points are spaced without them. A point
+/// has no size; the chosen edge or center matters only with a key object and a gap.
+fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64>, key: Option<AnchorsKey>) -> Result<Value> {
+    let targets = anchors_beside_key(s, key.and_then(|k| if let AnchorsKey::Object(id, ..) = k { Some(id) } else { None }))?;
     let d = &s.doc()?.doc;
     let along = |q: Point| if horiz { q.x } else { q.y };
-    let mut pts: Vec<(NodeId, usize, usize, f64)> = targets
+    let mut items: Vec<Spot> = targets
         .iter()
         .flat_map(|(id, refs)| {
-            refs.iter().filter_map(move |&(si, ai)| Some((*id, si, ai, along(d.node(*id)?.path_data()?.subpaths.get(si)?.anchors.get(ai)?.p))))
+            refs.iter().filter_map(move |&(si, ai)| {
+                let at = along(d.node(*id)?.path_data()?.subpaths.get(si)?.anchors.get(ai)?.p);
+                Some(Spot { anchor: Some((*id, (si, ai))), at, size: 0.0 })
+            })
         })
         .collect();
-    pts.sort_by(|a, b| a.3.total_cmp(&b.3));
-    let (Some(first), Some(last)) = (pts.first().map(|q| q.3), pts.last().map(|q| q.3)) else {
+    let mut fixed = None;
+    match key {
+        Some(AnchorsKey::Object(_, Some((at, size)))) => items.push(Spot { anchor: None, at, size }),
+        Some(AnchorsKey::Point(id, r)) => fixed = Some((id, r)),
+        _ => {}
+    }
+    items.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let (Some(first), Some(last)) = (items.first().map(|q| q.at), items.last().map(|q| q.at)) else {
         return ok();
     };
+    let n = items.len();
     // Two points are the ends already; with a gap the second is placed from the first.
-    if pts.len() < if gap.is_some() { 2 } else { 3 } {
+    if n < if gap.is_some() { 2 } else { 3 } {
         return ok();
     }
-    let step = gap.unwrap_or((last - first) / (pts.len() - 1) as f64);
-    // The point the spacing starts from: the key anchor with a gap, else the first point.
-    let (from, at_from) =
-        gap.and(key).and_then(|(kid, (ksi, kai))| pts.iter().position(|q| (q.0, q.1, q.2) == (kid, ksi, kai))).map_or((0, first), |k| (k, pts[k].3));
-    let moves: Vec<(NodeId, usize, usize, f64)> =
-        pts.iter().enumerate().map(|(i, &(id, si, ai, at))| (id, si, ai, at_from + step * (i as f64 - from as f64) - at)).collect();
+    // With a key anchor, its rank fixes the sequence origin, with or without a gap.
+    let starts: Vec<f64> = match gap {
+        None => {
+            let step = (last - first) / (n - 1) as f64;
+            let origin = fixed.and_then(|key| items.iter().position(|q| q.anchor == Some(key))).map_or(first, |i| items[i].at - step * i as f64);
+            (0..n).map(|i| origin + step * i as f64).collect()
+        }
+        Some(gap) => {
+            let from = items.iter().position(|q| q.anchor.is_none() || q.anchor == fixed).unwrap_or(0);
+            let mut starts: Vec<f64> = items.iter().map(|q| q.at).collect();
+            for i in from + 1..n {
+                starts[i] = starts[i - 1] + items[i - 1].size + gap;
+            }
+            for i in (0..from).rev() {
+                starts[i] = starts[i + 1] - gap - items[i].size;
+            }
+            starts
+        }
+    };
+    // Excluding the fixed point also avoids a small delta from subtracting and adding its rank offset.
+    let moves: Vec<(NodeId, usize, usize, f64)> = items
+        .iter()
+        .zip(starts)
+        .filter(|(q, _)| q.anchor != fixed)
+        .filter_map(|(q, to)| q.anchor.map(|(id, (si, ai))| (id, si, ai, to - q.at)))
+        .collect();
     if moves.iter().all(|m| m.3.abs() <= 1e-9) {
         return ok();
     }
     s.edit(label, |d, _| {
         for &(id, si, ai, delta) in &moves {
+            if delta == 0.0 {
+                continue;
+            }
             if let Some(a) = crate::cmd::path::path_mut(d, id)?.anchor_mut(si, ai) {
                 a.translate(if horiz { Vec2::new(delta, 0.0) } else { Vec2::new(0.0, delta) });
             }
@@ -505,16 +675,9 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     let m = measure(s, p, "object.distribute")?;
     let board = distribute_to(s, p, &ids, m, "object.distribute")?;
     let spacing = spacing(p, "object.distribute")?;
-    // Anchor points selected with Direct Selection are distributed themselves, as Align aligns them;
-    // with a key anchor, a spacing places them from it.
-    if !s.doc()?.selection.anchors.is_empty() {
-        let key = key_anchor(s, p);
-        return match direction(p, "object.distribute")? {
-            (None, None) => Err(bad("object.distribute", "give horizontal or vertical")),
-            (h, _) => distribute_anchors(s, "Distribute", h.is_some(), spacing.filter(|_| key.is_some()), key),
-        };
-    }
-    let (horiz, key): (bool, fn(&Rect, bool) -> f64) = match direction(p, "object.distribute")? {
+    let (h, v) = direction(p, "object.distribute")?;
+    let optical = s.prefs.align_optical_centers && h.or(v) == Some("center");
+    let (horiz, key): (bool, fn(&Rect, bool) -> f64) = match (h, v) {
         (Some(h), _) => (
             true,
             match h {
@@ -533,10 +696,33 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
         ),
         _ => return Err(bad("object.distribute", "give horizontal or vertical")),
     };
+    // Anchor points selected with Direct Selection are distributed themselves, as Align aligns them;
+    // with a key object or a key anchor, a spacing places them from it.
+    if has_selected_points(s.doc()?) {
+        let fixed = anchors_key(s, p, spacing, m, |r| (key(r, horiz), 0.0))?;
+        return distribute_anchors(s, "Distribute", horiz, spacing.filter(|_| fixed.is_some()), fixed);
+    }
+    if spacing.is_some() {
+        check_key_guide(s, p, "object.distribute")?;
+    }
     // The selected guides across the axis are spaced with the objects (#1597). A guide has no
     // size, so its left edge, center and right edge are all its line.
-    let mut items = spaced_items(s, &ids, m, horiz)?;
-    items.sort_by(|a, b| key(&a.1, horiz).total_cmp(&key(&b.1, horiz)));
+    let doc = &s.doc()?.doc;
+    let brushes = optical_center::BrushCoverage::default();
+    let mut items: Vec<_> = spaced_items(s, &ids, m, horiz)?
+        .into_iter()
+        .map(|(item, bounds)| {
+            let pos = match item {
+                Spaced::Object(id) if optical => doc
+                    .node(id)
+                    .and_then(|n| optical_center::of(doc, n, m.preview, &brushes))
+                    .map(|(center, _)| if horiz { center.x } else { center.y }),
+                _ => None,
+            };
+            (item, bounds, pos.unwrap_or_else(|| key(&bounds, horiz)))
+        })
+        .collect();
+    items.sort_by(|a, b| a.2.total_cmp(&b.2));
     let n = items.len();
     if spacing.is_some() && key_guide_along(s, p, horiz) {
         return ok();
@@ -545,31 +731,31 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     // guide stays where it is, and the lines are placed `spacing` apart, outward from its line, in
     // their order. Without a key the spacing is not used. `from_key` is the key's index in
     // `items` and the spacing.
-    let from_key = spacing.zip(spaced_key(s, p, &ids, &items)).map(|(g, k)| (k, g));
+    let from_key = spacing.zip(spaced_key(s, p, &ids, items.iter().map(|i| i.0))).map(|(g, k)| (k, g));
     // Two items are enough on an artboard, where they go to its edges, and when they are spaced
     // from a key.
     if n < 2 || (n < 3 && board.is_none() && from_key.is_none()) {
         return ok();
     }
-    let (first_box, last_box) = (&items[0].1, &items[n - 1].1);
+    let ((_, first_box, first), (_, last_box, last)) = (items[0], items[n - 1]);
     // `first` and `last` are the lines that the first and last items end on. Without an artboard
     // the first and last items stay where they are. On an artboard the first item moves until
     // its left (top) edge is on the artboard's left (top) edge, and the last item moves until its
     // right (bottom) edge is on the artboard's right (bottom) edge.
     let (first, last) = match board {
-        Some(r) if horiz => (key(first_box, horiz) + r.x0 - first_box.x0, key(last_box, horiz) + r.x1 - last_box.x1),
-        Some(r) => (key(first_box, horiz) + r.y0 - first_box.y0, key(last_box, horiz) + r.y1 - last_box.y1),
-        None => (key(first_box, horiz), key(last_box, horiz)),
+        Some(r) if horiz => (first + r.x0 - first_box.x0, last + r.x1 - last_box.x1),
+        Some(r) => (first + r.y0 - first_box.y0, last + r.y1 - last_box.y1),
+        None => (first, last),
     };
     let deltas: Vec<(Spaced, f64)> = items
         .iter()
         .enumerate()
-        .map(|(i, (it, r))| {
+        .map(|(i, (it, _, pos))| {
             let target = match from_key {
-                Some((k, g)) => key(&items[k].1, horiz) + g * (i as f64 - k as f64),
+                Some((k, g)) => items[k].2 + g * (i as f64 - k as f64),
                 None => first + (last - first) * i as f64 / (n - 1) as f64,
             };
-            (*it, target - key(r, horiz))
+            (*it, target - pos)
         })
         .collect();
     apply_spaced(s, "Distribute", p, &ids, horiz, &deltas)
@@ -583,9 +769,12 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let m = measure(s, p, "object.distributeSpacing")?;
     let board = distribute_to(s, p, &ids, m, "object.distributeSpacing")?;
     let spacing = spacing(p, "object.distributeSpacing")?;
-    if !s.doc()?.selection.anchors.is_empty() {
-        let key = key_anchor(s, p);
+    if has_selected_points(s.doc()?) {
+        let key = anchors_key(s, p, spacing, m, |r| if horiz { (r.x0, r.width()) } else { (r.y0, r.height()) })?;
         return distribute_anchors(s, "Distribute Spacing", horiz, spacing, key);
+    }
+    if spacing.is_some() {
+        check_key_guide(s, p, "object.distributeSpacing")?;
     }
     // The selected guides across the axis are spaced with the objects, as items with no size (#1597).
     let mut items = spaced_items(s, &ids, m, horiz)?;
@@ -621,7 +810,7 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // With a spacing the key stays where it is: the key object, with the compound path or
     // selected group it is in, or the key guide (#2143). The others are spaced from it.
-    let fixed = spacing.and_then(|_| spaced_key(s, p, &ids, &items)).and_then(|k| deltas.get(k)).map_or(0.0, |k| k.1);
+    let fixed = spacing.and_then(|_| spaced_key(s, p, &ids, items.iter().map(|i| i.0))).and_then(|k| deltas.get(k)).map_or(0.0, |k| k.1);
     let deltas: Vec<(Spaced, f64)> = deltas.into_iter().map(|(it, d)| (it, d - fixed)).collect();
     apply_spaced(s, "Distribute Spacing", p, &ids, horiz, &deltas)
 }

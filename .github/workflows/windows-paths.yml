@@ -1,0 +1,46 @@
+name: Windows file paths
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/engine/Cargo.toml"
+      - "crates/engine/src/file_access.rs"
+      - "crates/engine/src/script/**"
+      - "crates/engine/src/cmd/links.rs"
+      - "crates/engine/src/cmd/findfiles/**"
+      - "crates/engine/src/cmd/fileio/access.rs"
+      - "crates/engine/src/tests/links.rs"
+      - "crates/engine/src/tests/link_paths.rs"
+      - "crates/engine/src/tests/script_*.rs"
+      - ".github/workflows/windows-paths.yml"
+permissions:
+  contents: read
+# A newer push to a PR branch cancels its older run.
+concurrency:
+  group: windows-paths-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  # vectorcraft-engine's tests on Windows, through the suite's shared gate, for pull requests that
+  # change how the engine reads, compares or grants file paths (script file access, links, the
+  # Links folder, folder search). ci.yml runs these tests on Linux only, where a `\\?\` prefix, a
+  # drive letter's case or a mix of `\` and `/` never occurs.
+  #
+  # Pull requests can restore shared dependency caches. The gate saves no cache entry for a
+  # pull request, so this workflow adds no cache entry of its own.
+  windows:
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2022"]'
+      timeout-minutes: 150
+      # As in ci.yml: test binaries without debug info or symbols, and workspace crates without
+      # line tables. A panic still names its file and line.
+      dev-strip: true
+      dev-debug: "0"
+      # Same craft-fonts commit as ci.yml.
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      tools: ""
+      targets: ""
+      command: |
+        cargo test --locked -p vectorcraft-engine --lib

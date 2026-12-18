@@ -59,7 +59,15 @@ pub(super) fn build(g: &Grid, dist: &[f32]) -> Option<Graph> {
     build_with_limits(g, dist, MAX_NODES, MAX_BRANCHES)
 }
 
+pub(super) fn build_watched(g: &Grid, dist: &[f32], cancelled: &mut impl FnMut() -> bool) -> Option<Graph> {
+    build_with_limits_watched(g, dist, MAX_NODES, MAX_BRANCHES, cancelled)
+}
+
 fn build_with_limits(g: &Grid, dist: &[f32], max_nodes: usize, max_branches: usize) -> Option<Graph> {
+    build_with_limits_watched(g, dist, max_nodes, max_branches, &mut || false)
+}
+
+fn build_with_limits_watched(g: &Grid, dist: &[f32], max_nodes: usize, max_branches: usize, cancelled: &mut impl FnMut() -> bool) -> Option<Graph> {
     let n = super::crop_size(g.w, g.h)?;
     if g.on.len() != n
         || dist.len() != n
@@ -69,19 +77,22 @@ fn build_with_limits(g: &Grid, dist: &[f32], max_nodes: usize, max_branches: usi
         return None;
     }
     let degree: Vec<u8> = (0..n).map(|i| if g.on.get(i) == Some(&true) { g.degree(i) as u8 } else { 0 }).collect();
-    let (node_of, mut graph) = build_nodes(g, dist, &degree, max_nodes)?;
+    let (node_of, mut graph) = build_nodes(g, dist, &degree, max_nodes, cancelled)?;
     let mut visited = vec![false; n];
-    add_node_branches(g, dist, &node_of, &mut graph, &mut visited, max_branches)?;
-    add_ring_branches(g, dist, &degree, &node_of, &mut graph, &mut visited, max_branches)?;
+    add_node_branches(g, dist, &node_of, &mut graph, &mut visited, max_branches, cancelled)?;
+    add_ring_branches(g, dist, &degree, &node_of, &mut graph, &mut visited, (max_branches, cancelled))?;
     Some(graph)
 }
 
-fn build_nodes(g: &Grid, dist: &[f32], degree: &[u8], max_nodes: usize) -> Option<(Vec<usize>, Graph)> {
+fn build_nodes(g: &Grid, dist: &[f32], degree: &[u8], max_nodes: usize, cancelled: &mut impl FnMut() -> bool) -> Option<(Vec<usize>, Graph)> {
     let dval = |i: usize| f64::from(dist.get(i).copied().unwrap_or(0.0)).sqrt();
     let mut node_of = vec![usize::MAX; g.on.len()];
     let mut graph = Graph::default();
     // Ends on their own; touching junction pixels together, deepest pixel first on ties.
     for i in g.interior() {
+        if i % g.w == 1 && cancelled() {
+            return None;
+        }
         let pixel_degree = *degree.get(i)?;
         if g.on.get(i) != Some(&true) || pixel_degree == 2 || *node_of.get(i)? != usize::MAX {
             continue;
@@ -99,6 +110,9 @@ fn build_nodes(g: &Grid, dist: &[f32], degree: &[u8], max_nodes: usize) -> Optio
         if pixel_degree > 2 {
             let mut cursor = 0;
             while let Some(&pixel) = members.get(cursor) {
+                if cursor % 256 == 0 && cancelled() {
+                    return None;
+                }
                 cursor += 1;
                 for neighbour in g.neighbours(pixel) {
                     if *node_of.get(neighbour)? == usize::MAX && *degree.get(neighbour)? > 2 {
@@ -114,11 +128,22 @@ fn build_nodes(g: &Grid, dist: &[f32], degree: &[u8], max_nodes: usize) -> Optio
     Some((node_of, graph))
 }
 
-fn add_node_branches(g: &Grid, dist: &[f32], node_of: &[usize], graph: &mut Graph, visited: &mut [bool], max_branches: usize) -> Option<()> {
+fn add_node_branches(
+    g: &Grid,
+    dist: &[f32],
+    node_of: &[usize],
+    graph: &mut Graph,
+    visited: &mut [bool],
+    max_branches: usize,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Option<()> {
     let dval = |i: usize| f64::from(dist.get(i).copied().unwrap_or(0.0)).sqrt();
     let mut seen_edge = BTreeSet::new();
     let n = visited.len();
     for pixel in g.interior() {
+        if pixel % g.w == 1 && cancelled() {
+            return None;
+        }
         let node = *node_of.get(pixel)?;
         if node == usize::MAX {
             continue;
@@ -149,6 +174,9 @@ fn add_node_branches(g: &Grid, dist: &[f32], node_of: &[usize], graph: &mut Grap
             let (mut previous, mut current) = (pixel, neighbour);
             let mut guard = n;
             while *node_of.get(current)? == usize::MAX && guard > 0 {
+                if guard.is_multiple_of(256) && cancelled() {
+                    return None;
+                }
                 guard -= 1;
                 *visited.get_mut(current)? = true;
                 pixels.push(current);
@@ -185,11 +213,15 @@ fn add_ring_branches(
     node_of: &[usize],
     graph: &mut Graph,
     visited: &mut [bool],
-    max_branches: usize,
+    watched: (usize, &mut impl FnMut() -> bool),
 ) -> Option<()> {
+    let (max_branches, cancelled) = watched;
     let dval = |i: usize| f64::from(dist.get(i).copied().unwrap_or(0.0)).sqrt();
     let n = visited.len();
     for start in g.interior() {
+        if start % g.w == 1 && cancelled() {
+            return None;
+        }
         if g.on.get(start) != Some(&true) || degree.get(start) != Some(&2) || *visited.get(start)? || *node_of.get(start)? != usize::MAX {
             continue;
         }
@@ -198,6 +230,9 @@ fn add_ring_branches(
         let mut closed = false;
         let mut guard = n;
         while guard > 0 {
+            if guard.is_multiple_of(256) && cancelled() {
+                return None;
+            }
             guard -= 1;
             *visited.get_mut(current)? = true;
             pixels.push(current);
@@ -239,11 +274,18 @@ impl Graph {
     /// Removes spurs, drops tiny self-loops, merges junctions whose discs overlap and joins runs
     /// through nodes left with two of them; repeated until nothing changes (at most 32 rounds).
     pub(super) fn simplify(&mut self, stroke_width: f64) -> Option<()> {
+        self.simplify_watched(stroke_width, &mut || false)
+    }
+
+    pub(super) fn simplify_watched(&mut self, stroke_width: f64, cancelled: &mut impl FnMut() -> bool) -> Option<()> {
         if !stroke_width.is_finite() || stroke_width <= 0.0 || self.nodes.len() > MAX_NODES || self.branches.len() > MAX_BRANCHES {
             return None;
         }
         let (spur_min, spur_k) = (2.0, 0.5);
         for _ in 0..32 {
+            if cancelled() {
+                return None;
+            }
             let mut changed = self.prune(spur_min, spur_k, stroke_width)?;
             changed |= self.merge_junctions()?;
             changed |= self.join_through()?;
@@ -426,7 +468,9 @@ impl Graph {
                 .copied()
                 .filter(|&(i, k)| slots.get(i).and_then(Option::as_ref).is_some_and(|b| b.ends.get(k) == Some(&Some(node))))
                 .collect();
-            let &[(i, ki), (j, kj)] = at.as_slice() else { continue };
+            let &[(i, ki), (j, kj)] = at.as_slice() else {
+                continue;
+            };
             changed = true;
             if i == j {
                 if let Some(b) = slots.get_mut(i).and_then(Option::as_mut) {

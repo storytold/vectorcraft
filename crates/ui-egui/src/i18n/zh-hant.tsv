@@ -395,6 +395,7 @@ font-technology	Variable	可變
 	Changes made since it was last saved will be lost.	自上次儲存後所做的變更將會遺失。
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	變更這些設定會改變點陣效果在匯出、平面化或展開時的外觀。
 	Channel	色版
+	Channels	色版
 	Character	字元
 	Character / Paragraph	字元／段落
 	Character Alignment	字元對齊

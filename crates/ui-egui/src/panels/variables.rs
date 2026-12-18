@@ -17,7 +17,7 @@ use craft::host::PickRequest;
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnEvent, ColumnSort, ColumnSpec, PopupKind, Props as _, SelectMode, Show as _, ShowCollection as _,
+    Bind, CollectionEvent, ColumnEvent, ColumnSort, ColumnSpec, PopupKind, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _,
     ShowContainer as _, Trigger, Validity,
 };
 use craft::ui::display::{Divider, Icon, Shade, Text};
@@ -435,7 +435,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let doc_uid = st.uid;
     let reverts = st.reverts;
     let (mut acts, mut pressed) = (Vec::new(), None);
-    Stack::new().fill().footer(|ui, _| pressed = footer(ui, &states)).show(ui, |ui, _| {
+    // The body scrolls above the footer, which stays pinned, so the footer covers none of the body in a short group.
+    Stack::new().fill().scroll(Scroll::vertical()).footer(|ui, _| pressed = footer(ui, &states)).show(ui, |ui, _| {
         data_set_bar(ui, &rows.sets, (doc_uid, reverts), &mut acts);
         variable_table(ui, &rows.vars, sort, &states, doc_uid, &mut acts);
         Text::new(tl!("Data Sets")).role(TypeRole::Heading).show(ui);
@@ -516,7 +517,7 @@ fn data_set_bar(ui: &mut Ui, sets: &[SetRow], doc: (u64, u64), acts: &mut Vec<Ac
 /// A click highlights the row and selects what it drives; a double click opens Variable Options.
 fn variable_table(ui: &mut Ui, vars: &[VarRow], sort: VariableSort, states: &RowStates, doc_uid: u64, acts: &mut Vec<Act>) {
     let columns = vec![
-        ColumnSpec::new(TYPE, tl!("Type"), ColumnWidth::Controls(1.0)).icon(IconId::new("arrow-up-down")).tip(tl!("Type")).sortable(),
+        ColumnSpec::new(TYPE, tl!("Type"), ColumnWidth::Content).icon(IconId::new("arrow-up-down")).tip(tl!("Type")).sortable(),
         ColumnSpec::new(NAME, tl!("Variables"), ColumnWidth::fill(1.0)).sortable(),
         ColumnSpec::new(OBJECT, tl!("Objects"), ColumnWidth::fill(1.0)).sortable(),
     ];
@@ -1722,5 +1723,65 @@ mod tests {
             assert!(open.fields.as_ref().is_some_and(|f| f.get(field).is_some()), "{cmd}: no `{field}` field");
             app.dialogs().expect("the window's dialog host").with(|host| host.cancel_by_id(&ctx, open.id));
         }
+    }
+
+    /// The Type column's header shows its whole word, with room for its sort mark, in a panel as
+    /// narrow as an icon-column flyout.
+    #[test]
+    fn the_type_column_header_shows_its_whole_word() {
+        use crate::tests::panel_harness::Panel;
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.run("variable.define", json!({"name": "Caption", "kind": "text"})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(310.0, 300.0));
+        panel.frame();
+        panel.frame();
+        let header = tl!("Type");
+        let drawn = panel.painted(header);
+        assert_eq!(drawn.len(), 1, "the header is drawn: {:?}", panel.texts());
+        assert!(!panel.elided(header), "the header shows its whole word at {:?}", drawn[0]);
+        panel.click_at(drawn[0].center());
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.app().session.doc().unwrap().variables_sort.by, VariableSortKey::Type, "the click sorts by type");
+        assert!(!panel.elided(header), "the sorted header shows its whole word beside its sort mark");
+    }
+
+    /// In a group shorter than its content, the body scrolls above the pinned footer: what the body draws shows only
+    /// above the footer's first row, and the wheel brings the Data Sets heading into view there.
+    /// Rendering the tall and short panels and driving wheel input requires several frames.
+    #[test]
+    fn a_short_panel_scrolls_its_body_above_the_footer() {
+        use crate::tests::panel_harness::Panel;
+        let mut panel = Panel::new(app_with_data(), show);
+        let heading = tl!("Data Sets");
+        let whole = |panel: &Panel| {
+            panel.painted(heading).into_iter().zip(panel.painted_clips(heading)).any(|(rect, clip)| clip.expand(0.5).contains_rect(rect))
+        };
+        assert!(whole(&panel), "a tall panel shows the heading without scrolling");
+        panel.room(egui::vec2(300.0, 100.0));
+        panel.frame();
+        panel.frame();
+        let footer_top = panel.rect(tl!("Make Text Dynamic")).top();
+        // The part of each run of the heading its clip lets through, and whether all of it is above the footer.
+        let seen = |panel: &Panel| -> Vec<egui::Rect> {
+            panel.painted(heading).into_iter().zip(panel.painted_clips(heading)).map(|(rect, clip)| rect.intersect(clip)).collect()
+        };
+        let clear = |shown: &[egui::Rect]| shown.iter().all(|r| !r.is_positive() || r.bottom() <= footer_top + 0.5);
+        let before = seen(&panel);
+        assert!(clear(&before), "the heading shows past the footer's top at {footer_top}: {before:?}");
+        assert!(!whole(&panel), "the short body needs scrolling to show the whole heading");
+        let body = egui::pos2(150.0, (footer_top / 2.0).max(1.0));
+        for _ in 0..20 {
+            if whole(&panel) {
+                break;
+            }
+            panel.scroll_at(body, -10.0);
+        }
+        let after = seen(&panel);
+        assert!(whole(&panel), "the wheel brings the whole heading into view: {after:?} with {:?}", panel.texts());
+        assert!(clear(&after), "the scrolled heading shows above the footer's top at {footer_top}: {after:?}");
+        assert!((panel.rect(tl!("Make Text Dynamic")).top() - footer_top).abs() < 0.5, "scrolling the body keeps the footer pinned");
     }
 }

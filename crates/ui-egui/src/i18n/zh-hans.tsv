@@ -381,6 +381,7 @@ antiAlias	Sharp	锐利
 	Changes made since it was last saved will be lost.	自上次存储后所做的更改将会丢失。
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	更改这些设置会改变栅格效果在导出、拼合或扩展时的外观。
 	Channel	色版
+	Channels	通道
 	Character	字符
 	Character Alignment	字符对齐
 	Character / Paragraph	字符/段落
