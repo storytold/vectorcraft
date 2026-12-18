@@ -34,7 +34,8 @@ pub struct LoadOptions {
     pub grays: Grays,
     /// What a PDF's text becomes.
     pub text_as: TextAs,
-    /// Convert unavailable fonts with embedded glyph programs to outlines during PDF import.
+    /// Convert unavailable fonts with embedded glyph programs to outlines during PDF import,
+    /// importing its pages instead of restoring preserved editing data.
     pub outline_missing_fonts: bool,
     /// What a PDF's text becomes when the params give no `textAs` (`textAsDefault`): it applies to a
     /// PDF the reader opens that carries neither an editor's copy of its art nor a VectorCraft

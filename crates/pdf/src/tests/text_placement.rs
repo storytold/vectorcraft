@@ -148,6 +148,18 @@ fn page(content: &str, entries: &str) -> Vec<u8> {
     sized_page_with_type3_basefont(300.0, 200.0, content, entries, None)
 }
 
+/// A same-length PDF name change keeps the fixture's cross-reference offsets valid.
+fn replace_pdf_name(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut out = bytes.to_vec();
+    for i in 0..=out.len().saturating_sub(from.len()) {
+        if out[i..].starts_with(from) {
+            out[i..i + from.len()].copy_from_slice(to);
+        }
+    }
+    out
+}
+
 fn page_with_named_type3(content: &str, entries: &str, basefont: &str) -> Vec<u8> {
     sized_page_with_type3_basefont(300.0, 200.0, content, entries, Some(basefont))
 }
@@ -556,6 +568,20 @@ fn type3_invisible_with_to_unicode_imports_as_searchable_text() {
         assert!(r.style.fill.is_none(), "Invisible text has no fill: {:?}", r.style.fill);
         assert!(!r.style.has_stroke(), "Invisible text has no stroke");
     }
+}
+
+/// Selective outlining leaves invisible embedded outline glyphs as searchable text.
+#[test]
+fn invisible_missing_outline_font_remains_searchable_when_selective_outlining_is_enabled() {
+    let bytes = page("BT /F1 20 Tf 3 Tr 20 50 Td (ab) Tj ET", "");
+    let missing = replace_pdf_name(bytes.as_slice(), b"SourceSans3-Regular", b"VctestFonts-Regular");
+    let d =
+        import_with_report(&missing, &ImportOptions { text_as: TextAs::Text, outline_missing_fonts: true, ..Default::default() }).unwrap().document;
+    let t = texts(&d);
+    assert_eq!(t.len(), 1, "invisible outline glyphs remain searchable text");
+    assert_eq!(t[0].plain_text(), "ab");
+    assert!(t[0].runs.iter().all(|r| r.style.fill.is_none() && !r.style.has_stroke()), "invisible glyphs remain unpainted");
+    assert!(contours(&d).is_empty(), "invisible glyphs draw no outlines");
 }
 
 /// Type 3 text with ActualText replacement honors authored text or suppression.

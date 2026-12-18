@@ -1148,6 +1148,10 @@ fn a_pdf_saved_with_the_editing_data_opens_from_it() {
     let r = open(&mut s, "art.pdf", &file, json!({})).unwrap();
     assert_eq!((&r["format"], &r["warnings"]), (&json!("pdf"), &json!([])), "{r}");
     check_sample(&s);
+    // An explicit page-import choice bypasses the preserved document, as textAs: outlines does.
+    let r = open(&mut s, "art.pdf", &file, json!({"outlineMissingFonts": true})).unwrap();
+    assert_eq!(r["restored"], false, "the explicit conversion option imports the PDF pages: {r}");
+    assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art"], "the saved editing copy is not restored");
     // Without it: the PDF part.
     let r = open(&mut s, "art.pdf", &file, json!({"editingData": false})).unwrap();
     let layers = &s.doc().unwrap().doc.layers;

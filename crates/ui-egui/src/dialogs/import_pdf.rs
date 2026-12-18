@@ -626,6 +626,10 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
 
 /// [`offer`]; `password_only` asks only for the password (Place with Show Import Options off).
 fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>, password_only: bool) -> bool {
+    // Leave invalid command values for `file.place` to reject, as it does for `textAs`.
+    if place.is_some_and(|p| p.get("outlineMissingFonts").is_some_and(|v| !v.is_null() && v.as_bool().is_none())) {
+        return false;
+    }
     let Some(format) = fileio::detect(name, bytes).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait")) else {
         return false;
     };
@@ -692,7 +696,11 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         {
             state.text_as = text_as_of(id);
         }
-        let taken: &[&str] = if given.is_some() { &["page", "crop", "password", "textAs"] } else { &["page", "crop", "password"] };
+        let taken: &[&str] = if given.is_some() {
+            &["page", "crop", "password", "textAs", "outlineMissingFonts"]
+        } else {
+            &["page", "crop", "password", "outlineMissingFonts"]
+        };
         let mut rest = other_place_params(p, taken);
         // Asked only for the password: a `page` and `crop` given are placed as given, for `file.place` to check.
         if password_only {
@@ -703,6 +711,12 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
             }
         }
         state.place = Some(rest);
+    }
+    // A linked place shows the source PDF's text, so its effective mode is Editable even when the
+    // preference defaults embedded places to Outlines. This lets the user choose selective
+    // missing-font conversion, which embeds the page instead of keeping it linked.
+    if state.places_linked() {
+        state.text_as = TextAs::Text;
     }
     let cancel_batch_available = state.place.is_none() && !app.opening.queued.is_empty();
     dialogs.with(|host| host.open(ImportPdfDialog::new(state, cancel_batch_available)));
@@ -818,8 +832,8 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);
         }
+        p["outlineMissingFonts"] = json!(s.outline_missing_fonts);
         if s.outline_missing_fonts {
-            p["outlineMissingFonts"] = json!(true);
             if p.get("link").and_then(Value::as_bool) != Some(false) {
                 p["link"] = json!(false);
             }

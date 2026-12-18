@@ -351,8 +351,10 @@ pub fn form_content_of(bytes: &[u8]) -> usize {
 /// carries keeps its look until it is edited; the rest shows in the fallback font.
 fn warn_missing_fonts(b: &mut Builder, doc: &Document) {
     let mut bound = std::collections::HashSet::new();
+    let mut live = std::collections::HashSet::new();
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
+            live.extend(t.runs.iter().map(|r| r.style.family.clone()));
             for font in t.file_fonts_in_use() {
                 if t.file_fonts.as_ref().and_then(|fonts| fonts.face(&font.key)).is_some() {
                     bound.insert(font.family.clone());
@@ -360,7 +362,8 @@ fn warn_missing_fonts(b: &mut Builder, doc: &Document) {
             }
         }
     });
-    let (carried, missing): (Vec<String>, Vec<String>) = std::mem::take(&mut b.missing_fonts).into_iter().partition(|family| bound.contains(family));
+    let (carried, missing): (Vec<String>, Vec<String>) =
+        std::mem::take(&mut b.missing_fonts).into_iter().filter(|family| live.contains(family)).partition(|family| bound.contains(family));
     if !carried.is_empty() {
         b.warn(&format!(
             "fonts that aren't available show as the file draws them, in the fonts it carries, until their text is edited (then in the fallback font): {}",

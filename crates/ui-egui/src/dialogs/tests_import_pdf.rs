@@ -623,6 +623,37 @@ fn missing_font_outlines_are_an_import_choice_and_unembedded_fonts_keep_substitu
     assert_eq!(type_objects(&app), 2, "the PDF has no embedded glyph program to convert");
 }
 
+#[test]
+fn linked_pdf_place_can_choose_selective_outlines_and_clearing_the_choice_keeps_the_link() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-selective-linked-fonts");
+    let path = dir.join("two.pdf").to_string_lossy().into_owned();
+    let bytes = text_pages(2);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut app = app();
+    set_pdf_text(&mut app, "outlines");
+
+    assert!(import_pdf::offer(&mut app, &path, &bytes, Some(path.clone()), Some(&json!({"link": true}))));
+    assert_eq!(field(&app, "textAs"), "text", "linked pages display the source text in their effective mode");
+    assert_eq!(field(&app, "linksOn"), true);
+    set(&mut app, "outlineMissingFonts", json!(true));
+    assert_eq!(field(&app, "linksOn"), false, "selective conversion embeds the page");
+    confirm(&mut app).unwrap();
+    assert_eq!(placed_pages(&app).last(), Some(&false), "the selected conversion reaches the import path");
+
+    // A stale true value from the caller is replaced by the user's unchecked choice.
+    assert!(import_pdf::offer(&mut app, &path, &bytes, Some(path.clone()), Some(&json!({"link": true, "outlineMissingFonts": true}))));
+    set(&mut app, "textAs", json!("text"));
+    set(&mut app, "outlineMissingFonts", json!(false));
+    confirm(&mut app).unwrap();
+    assert_eq!(placed_pages(&app).last(), Some(&true), "clearing the option preserves linked placement");
+
+    assert!(
+        !import_pdf::offer(&mut app, &path, &bytes, Some(path.clone()), Some(&json!({"link": true, "outlineMissingFonts": "invalid"}))),
+        "invalid command values are left for command validation"
+    );
+    assert!(!is_open(&app));
+}
+
 /// Off the UI thread, OK keeps the Text choice once the file has been read and opens. A read that fails is
 /// reported, and the Import PDF Text As preference stays as it was.
 #[test]

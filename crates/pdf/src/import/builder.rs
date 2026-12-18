@@ -1632,6 +1632,7 @@ impl<'p> Builder<'p> {
         // What the glyph is drawn with as an outline, should its line be kept so.
         let drawn = paint.clone().map(|p| (p, stroke.cloned()));
         let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, scale));
+        let has_paint = paint.is_some();
         let look = Look {
             font: key,
             family: info.family,
@@ -1647,7 +1648,7 @@ impl<'p> Builder<'p> {
         // The interpreter already has the embedded glyph program here. Keep those glyphs as
         // outlines only when the named font has no installed match. Returning false lets the
         // device retain this glyph's actual outline, as it does for TextAs::Outlines.
-        if self.outline_missing_fonts && !authored && self.missing_embedded_font(key, o, &look) {
+        if self.outline_missing_fonts && !authored && has_paint && self.missing_embedded_font(key, o, &look) {
             return false;
         }
         if authored {

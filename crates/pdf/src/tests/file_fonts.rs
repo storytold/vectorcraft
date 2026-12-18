@@ -206,6 +206,7 @@ fn missing_embedded_fonts_can_be_outlined_without_outlining_installed_fonts() {
     assert!(texts(&outlined.document).is_empty(), "the unavailable embedded font is converted at import");
     assert!(!outlined.document.images.values().any(|b| b.mime == FILE_FONT_MIME), "outlined glyphs do not retain an editable embedded font");
     assert_eq!(glyph_ink(db, &outlined.document), glyph_ink(db, &reference.document), "the file's embedded outlines are preserved");
+    assert!(!outlined.warnings.iter().any(|w| w.contains("Source Serif 9")), "outlined glyphs do not use a fallback font: {:?}", outlined.warnings);
 
     let installed =
         import_with_report(&page_pdf(SOURCE_SERIF.to_vec()), &ImportOptions { outline_missing_fonts: true, ..Default::default() }).unwrap();

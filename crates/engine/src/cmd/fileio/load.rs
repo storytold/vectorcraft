@@ -337,6 +337,7 @@ fn reads_layers_alone(opts: &LoadOptions) -> bool {
         && !opts.explicit_crop_box
         && opts.crop == vectorcraft_pdf::CropTo::Crop
         && opts.text_as != vectorcraft_pdf::TextAs::Outlines
+        && !opts.outline_missing_fonts
 }
 
 /// The editor's own copy of its art that `opened` carries, decoded ([`decoded_copy`]), when `opts`
@@ -590,7 +591,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             };
             text_as = opts.text_as;
             // Restore the preserved document when opening all pages at their original size.
-            let restore_native = opts.pages.is_none() && opts.native && !opts.explicit_crop_box;
+            let restore_native = opts.pages.is_none() && opts.native && !opts.explicit_crop_box && !opts.outline_missing_fonts;
             let native = restore_native.then(|| opened.as_ref().ok().and_then(|o| o.editing())).flatten();
             let fallback_to_pages =
                 format.id == "pdf" && restore_native && (native.is_some() || opened.as_ref().is_ok_and(vectorcraft_pdf::Opened::has_editing_file));
