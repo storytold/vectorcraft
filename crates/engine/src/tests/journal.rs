@@ -452,17 +452,20 @@ fn gradient_action_keeps_a_selected_text_frame_target_without_pinning_plain_edit
     assert_eq!(after_rejected_stop, after_stop_replay, "a refused stop edit leaves the selected frame unchanged");
 
     // Match the existing known-valid area-frame attachment fixture and the default left plane.
-    let projected =
-        s.execute("text.create", &json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"})).unwrap()["id"]
-            .as_u64()
-            .unwrap();
-    s.execute("select.typePath", &json!({"ids": [projected]})).unwrap();
-    assert!(s.doc().unwrap().selection.is_type_paths(), "the area frame is initially a selectable type path");
-    s.execute("perspective.attach", &json!({"ids": [projected], "plane": "left"})).unwrap();
-    assert!(s.doc().unwrap().doc.node(NodeId(projected)).unwrap().extras().perspective.is_some());
-    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(projected)]);
-    assert!(s.doc().unwrap().selection.type_paths.is_empty(), "attachment converts it to ordinary object selection");
-    assert!(s.execute(&action[0].0, &action[0].1).is_err(), "perspective-attached text is not a selectable type-path target");
+    let mut perspective = Session::new();
+    perspective.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let projected = perspective
+        .execute("text.create", &json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"}))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    perspective.execute("select.typePath", &json!({"ids": [projected]})).unwrap();
+    assert!(perspective.doc().unwrap().selection.is_type_paths(), "the area frame is initially a selectable type path");
+    perspective.execute("perspective.attach", &json!({"plane": "left"})).unwrap();
+    assert!(perspective.doc().unwrap().doc.node(NodeId(projected)).unwrap().extras().perspective.is_some());
+    assert_eq!(perspective.doc().unwrap().selection.objects, [NodeId(projected)]);
+    assert!(perspective.doc().unwrap().selection.type_paths.is_empty(), "attachment converts it to ordinary object selection");
+    assert!(perspective.execute(&action[0].0, &action[0].1).is_err(), "perspective-attached text is not a selectable type-path target");
 
     // Ordinary object selection does not acquire a sticky frame target.
     s.execute("select.set", &json!({"ids": [frame]})).unwrap();
