@@ -4,7 +4,8 @@
 //! bounding-box scale (Shift proportional, Alt from center; Snap to Grid, Snap to Pixel, Smart
 //! Guides and Snap to Point snap what the handle moves; a Cmd/Ctrl pressed during a move or a scale
 //! suspends its snapping until it is let go, while one held since the press does not) and rotate
-//! (outside corners, Shift 45°; Alt down at the release rotates a copy and leaves the original, as
+//! (outside corners, Shift in half-central-angle steps for equal-sided live polygons and 45°
+//! otherwise; Alt down at the release rotates a copy and leaves the original, as
 //! an Alt-drag move does),
 //! shear (outside a straight edge, Alt around the center),
 //! drag a live rectangle's or polygon's corner widget to round its corners (Alt-click cycles their kind,
@@ -50,7 +51,7 @@ use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, 
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
-use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
+use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked_with_step, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
@@ -959,6 +960,25 @@ pub fn single_shape_center(doc: &vectorcraft_doc::Document, selection: &vectorcr
         return None;
     }
     doc.node(*id)?.live_shape()?.center().filter(|c| c.x.is_finite() && c.y.is_finite())
+}
+
+/// The Shift step for a selection of equal-sided live polygons. The 30° hexagon example in #9197
+/// defines a half-central-angle step (`180° / sides`); other or mixed selections keep 45°.
+fn polygon_shift_rotation_step(cx: &ToolContext) -> f64 {
+    if cx.selection.objects.is_empty() || !cx.selection.anchors.is_empty() || !cx.selection.guides.is_empty() {
+        return 45.0;
+    }
+    let mut selected_sides = None;
+    for id in &cx.selection.objects {
+        let Some(node) = cx.doc.node(*id) else { return 45.0 };
+        let Some(shape) = node.live_shape() else { return 45.0 };
+        let vectorcraft_doc::LiveShape::Polygon { sides, .. } = shape else { return 45.0 };
+        if !shape.polygon_sides_equal() || *sides < 3 || selected_sides.is_some_and(|selected| selected != *sides) {
+            return 45.0;
+        }
+        selected_sides = Some(*sides);
+    }
+    selected_sides.map_or(45.0, |sides| 180.0 / f64::from(sides))
 }
 
 /// The smallest reach (screen points, along each screen axis) from a bounding-box handle's centre
@@ -1988,7 +2008,8 @@ impl Tool for SelectionTool {
                 self.last_box_pos = Some(p);
                 self.last_box_alt = m.alt;
                 let ticks = if self.cmd.suspends_snapping(m) { TickSnap::NONE } else { TickSnap::rotation(cx) };
-                let (a, deg) = rotate_for_drag_ticked(center, start, p, m.shift, ticks);
+                let step = m.shift.then(|| polygon_shift_rotation_step(cx));
+                let (a, deg) = rotate_for_drag_ticked_with_step(center, start, p, step, ticks);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
                 self.guides = rotation_ticks(cx, center, start, p);
                 let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
