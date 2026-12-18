@@ -118,8 +118,8 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 }
 
 /// The script tags of the interface's faces: the embedded craft-fonts faces, and on the web the
-/// faces the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
-/// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
+/// faces the interface font stack serves (`SERVED_FONTS`; the `startup`, `demand`, and
+/// `background+interface` lines of `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
 /// whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
     configured_face_scripts(true, &vectorcraft_text::CRAFT_FONTS, served_faces())

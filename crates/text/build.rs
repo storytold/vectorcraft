@@ -275,11 +275,12 @@ fn web_font_entries(dir: &Path) -> Result<WebFontEntries, String> {
         }
         let _ = writeln!(
             out,
-            "    WebFont {{ family: {:?}, style: {:?}, startup: {}, demand: {}, scripts: &[{}], url: {:?}, integrity: {:?} }},",
+            "    WebFont {{ family: {:?}, style: {:?}, startup: {}, demand: {}, interface: {}, scripts: &[{}], url: {:?}, integrity: {:?} }},",
             e.family,
             e.style,
             e.startup,
             e.demand,
+            e.interface,
             scripts.join(", "),
             web_fonts::url(sha, file),
             integrity,

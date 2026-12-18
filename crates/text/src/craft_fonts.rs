@@ -54,6 +54,8 @@ pub struct WebFont {
     /// Fetched only by the interface font stack, when its text needs one of the face's scripts
     /// ([`SERVED_FONTS`]). With neither this nor `startup`, fetched in the background.
     pub demand: bool,
+    /// Included in the web interface stack, even when loaded in the background for documents.
+    pub interface: bool,
     /// ISO 15924 scripts the face is for (its craft-fonts manifest row), e.g. `"Hang"`.
     pub scripts: &'static [&'static str],
     /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`. The interface
@@ -203,7 +205,7 @@ mod tests {
             .collect();
         assert_eq!(WEB_FONTS.len(), listed.len());
         for (l, w) in listed.iter().zip(WEB_FONTS) {
-            assert_eq!((l.family, l.style, l.startup, l.demand), (w.family, w.style, w.startup, w.demand));
+            assert_eq!((l.family, l.style, l.startup, l.demand, l.interface), (w.family, w.style, w.startup, w.demand, w.interface));
             let face = CRAFT_FONTS.iter().find(|f| f.family == w.family && f.style == w.style);
             assert_eq!(face.map(|f| f.scripts), Some(w.scripts), "{} {}: the manifest's scripts", w.family, w.style);
             let dir = w.url.strip_prefix("fonts/").and_then(|r| r.split_once('/')).unwrap().0;
@@ -220,6 +222,7 @@ mod tests {
         if CRAFT_FONTS.iter().any(|f| f.family == "NanumGothic" && f.style == "Regular") {
             let korean = korean.expect("the listed Korean face remains served");
             assert!(!korean.startup && !korean.demand, "Korean fallback loads in the background");
+            assert!(korean.interface, "the Korean interface can request the background face");
         }
         // Devanagari, Gujarati, Lao and Hebrew faces stay on demand, never at startup or in the
         // background queue every session runs.
