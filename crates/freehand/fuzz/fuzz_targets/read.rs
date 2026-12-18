@@ -13,5 +13,6 @@ fuzz_target!(|bytes: &[u8]| {
 
 pub(crate) fn exercise(bytes: &[u8]) {
     let _ = vectorcraft_freehand::is_freehand(bytes);
+    let _ = vectorcraft_freehand::has_drawing_structure(bytes);
     let _ = vectorcraft_freehand::read(bytes, vectorcraft_freehand::Limits::default());
 }

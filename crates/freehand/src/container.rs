@@ -178,13 +178,12 @@ fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-fn read_dict(c: &mut Cur<'_>, version: u16, limits: &Limits) -> Result<HashMap<u16, Rc<str>>, Error> {
+fn visit_dict(c: &mut Cur<'_>, version: u16, limits: &Limits, mut visit: impl FnMut(u16, &[u8])) -> Result<(), Error> {
     let count = usize::from(c.u16()?);
     let _gap = c.u16()?;
     if count > limits.max_dict {
         return Err("the FreeHand file claims a dictionary larger than can be read".into());
     }
-    let mut names = HashMap::new();
     for _ in 0..count {
         let id = c.u16()?;
         if version <= 8 {
@@ -196,10 +195,57 @@ fn read_dict(c: &mut Cur<'_>, version: u16, limits: &Limits) -> Result<HashMap<u
             let _ = c.cstr(limits.max_string)?;
             let _ = c.cstr(limits.max_string)?;
         }
-        let text = String::from_utf8_lossy(name).into_owned();
-        names.entry(id).or_insert_with(|| Rc::from(text));
+        visit(id, name);
     }
-    Ok(names)
+    Ok(())
+}
+
+/// Tie-break a competing picture signature without inflating the stream or building
+/// the document. Check the supported block, dictionary and nonempty record list.
+/// During acquisition a block extending past the input limit must still stop
+/// the read even if the dictionary is beyond the available prefix.
+pub fn has_drawing_structure(bytes: &[u8]) -> bool {
+    let Some((start, len)) = locate(bytes) else { return false };
+    let Some(file) = bytes.get(start..) else { return false };
+    let Some(Class::Supported(version)) = classify(file) else { return false };
+    let Some(length) = file.get(8..12).and_then(|b| b.try_into().ok()) else { return false };
+    let offset = u32::from_be_bytes(length) as usize;
+    let limits = Limits::default();
+    if offset <= 12 {
+        return false;
+    }
+    if bytes.len() > limits.max_input && (len > file.len() || offset >= file.len()) {
+        return true;
+    }
+    // As in open(), the declared chunk must be present. The dictionary can
+    // follow the data block, so read from the same suffix as the importer.
+    if len > file.len() || offset > limits.max_input {
+        return false;
+    }
+    let Some(tail) = file.get(offset..) else { return false };
+    let mut tail = Cur::phased(tail, Phase::Dict);
+    // One bit per possible u16 type id, independent of the claimed counts.
+    let mut named = [0u64; 1024];
+    let bit = |id: u16| (usize::from(id) / 64, 1u64 << (id % 64));
+    let remember = |id, name: &[u8]| {
+        if !name.is_empty() {
+            let (word, mask) = bit(id);
+            named[word] |= mask;
+        }
+    };
+    if visit_dict(&mut tail, version, &limits, remember).is_err() {
+        return false;
+    }
+    let Ok(count) = tail.u32() else { return false };
+    if !(1..=limits.max_records.min(tail.remaining() / 2)).contains(&(count as usize)) {
+        return false;
+    }
+    (0..count).all(|_| {
+        tail.u16().is_ok_and(|id| {
+            let (word, mask) = bit(id);
+            named[word] & mask != 0
+        })
+    })
 }
 
 pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
@@ -256,7 +302,10 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     }
     let tail_bytes = file.get(data_len..).ok_or_else(|| Error::new("the FreeHand file is cut off in the dictionary"))?;
     let mut tail = Cur::phased(tail_bytes, Phase::Dict);
-    let dict = read_dict(&mut tail, version, limits)?;
+    let mut dict: HashMap<u16, Rc<str>> = HashMap::new();
+    visit_dict(&mut tail, version, limits, |id, name| {
+        dict.entry(id).or_insert_with(|| Rc::from(String::from_utf8_lossy(name).into_owned()));
+    })?;
     tail.set_phase(Phase::List);
     let rec_count = usize::try_from(tail.u32()?).map_err(|_| Error::new("the FreeHand file claims more records than can be read"))?;
     if rec_count > limits.max_records {

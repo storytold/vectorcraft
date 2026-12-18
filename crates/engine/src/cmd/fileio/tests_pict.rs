@@ -24,6 +24,35 @@ fn picture() -> Vec<u8> {
 }
 
 #[test]
+fn a_wrapped_drawing_wins_only_while_readable() {
+    // The first Macintosh chunk contains a complete PICT. The second holds the drawing.
+    for version in 8..=11 {
+        let mut bytes = picture();
+        let size = u32::try_from(bytes.len() - 9).unwrap();
+        bytes[..5].copy_from_slice(&[0x1c, 0, 1, 0x80, 4]);
+        bytes[5..9].copy_from_slice(&size.to_be_bytes());
+        let drawing = vectorcraft_freehand::synth::demo_at(version);
+        bytes.extend([0x1c, 8, 10, 0x80, 4]);
+        bytes.extend(u32::try_from(drawing.len()).unwrap().to_be_bytes());
+        let start = bytes.len();
+        bytes.extend(drawing);
+        assert!(vectorcraft_metafile::is_pict(&bytes));
+        assert_eq!(load("drawing.pct", &bytes).unwrap().format.id, "freehand");
+
+        // Keep the dictionary and record list intact. Damage only the first record
+        // (its length in FH8, the zlib header in later versions).
+        bytes[start + 12..start + 16].fill(0xff);
+        assert!(vectorcraft_freehand::read(&bytes, vectorcraft_freehand::Limits::default()).is_err());
+        let mut s = Session::new();
+        let p = json!({"name": "picture.fh11", "dataBase64": b64(&bytes)});
+        for cmd in ["document.open", "file.place.info", "file.place"] {
+            let result = s.execute(cmd, &p).unwrap();
+            assert_eq!(result["format"], "pict", "{cmd} after FH{version}");
+        }
+    }
+}
+
+#[test]
 fn document_open_reads_a_picture() {
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({"name": "logo.pct", "dataBase64": b64(&picture())})).unwrap();

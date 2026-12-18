@@ -486,7 +486,7 @@ fn load_into(
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
-    let (mut doc, warnings) = if format.id == "hpgl" {
+    let (mut doc, warnings, format) = if format.id == "hpgl" {
         // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
         // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
         // places it.
@@ -495,7 +495,7 @@ fn load_into(
             None => hpgl_placed(p, board, cmd)?,
         };
         let i = vectorcraft_cad::hpgl::import_to_place(&src.bytes, placed).map_err(|e| bad(cmd, e))?;
-        (i.document, i.warnings)
+        (i.document, i.warnings, format)
     } else {
         // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
         // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
@@ -518,7 +518,7 @@ fn load_into(
             l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
             super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
         }
-        (l.doc, l.warnings)
+        (l.doc, l.warnings, l.format)
     };
     doc.drop_edit_modes();
     // Native editing data stores the page fill as metadata, rather than a layer object.

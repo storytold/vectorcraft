@@ -170,6 +170,45 @@ fn svg_product_names_do_not_select_the_freehand_reader() {
 }
 
 #[test]
+fn pict_frames_survive_freehand_signatures_in_application_data_or_frame_coordinates() {
+    let signatures: &[&[u8]] = &[
+        b"acf3",
+        b"FHD2",
+        b"FH31",
+        b"ALDUS LZW",
+        b"AGD0",
+        b"AGD1",
+        b"AGD2",
+        b"AGD3",
+        b"AGD4",
+        b"AGD5",
+        b"AGD6",
+        b"\x1c\x08\x0a\x00\x04AGD6",
+        b"\x1c\x08\x0a\x80\x04\xff\xff\xff\xffAGD3",
+        b"AGD3\0\0\0\0\0\0\0\x0c",
+        b"AGD6\0\0\0\0\xff\xff\xff\xff",
+    ];
+    for version in [vec![0x11, 0x01], vec![0, 0x11, 2, 0xff, 0x0c, 0]] {
+        let mut frame = vec![0, 0, 0, 0, 0, 0, 0, 100, 0, 100];
+        frame.extend(version);
+        for &signature in signatures {
+            let mut pict = vec![0; 512];
+            pict[..signature.len()].copy_from_slice(signature);
+            pict.extend(&frame);
+            assert!(vectorcraft_freehand::has_header(&pict));
+            for name in ["picture.pct", "renamed.bin", "drawing.fh11", "template.ft11"] {
+                assert_eq!(detect(name, &pict).unwrap().id, "pict", "{signature:?} in {name}");
+            }
+        }
+        // A bare frame's size and top coordinate can themselves spell AGD6.
+        frame[..4].copy_from_slice(b"AGD6");
+        frame[6..8].copy_from_slice(&18000i16.to_be_bytes());
+        assert!(vectorcraft_metafile::is_pict(&frame));
+        assert_eq!(detect("bare.fh11", &frame).unwrap().id, "pict");
+    }
+}
+
+#[test]
 fn freehand_data_does_not_select_the_positional_pict_reader() {
     for version in [vec![0x11, 0x01], vec![0, 0x11, 2, 0xff, 0x0c, 0]] {
         let mut picture = vec![0, 0, 0, 0, 0, 0, 0, 100, 0, 100];

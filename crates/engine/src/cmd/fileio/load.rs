@@ -171,9 +171,9 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if let Some(f) = craft_image_codecs::detect(bytes).and_then(image_format) {
         return Some(f);
     }
-    // A PICT application prefix can look like SVG or mention FreeHand, and a FreeHand Data record can
-    // contain a PICT frame. Only a structural FreeHand signature outranks that frame.
-    if vectorcraft_metafile::is_pict(bytes) && !vectorcraft_freehand::has_header(bytes) {
+    // PICT application data can contain any signature. A FreeHand Data record
+    // can itself hold a picture, so check the surrounding container first.
+    if vectorcraft_metafile::is_pict(bytes) && !vectorcraft_freehand::has_drawing_structure(bytes) {
         return format("pict");
     }
     if clipboard::looks_like_svg(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])) {
@@ -510,7 +510,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
     let fonts_generation = crate::cmd::fonts::generation();
-    let format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
+    let mut format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
         Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
     })?;
@@ -772,7 +772,23 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             (image_doc(&title, img)?, note.into_iter().collect(), false)
         }
         "freehand" => {
-            let (doc, warnings) = super::freehand::import(bytes)?;
+            // Only decoding can settle a collision with a plausible but unreadable
+            // FreeHand stream. Keep the original error if neither reader succeeds.
+            let (doc, warnings) = match super::freehand::import(bytes) {
+                Ok(drawing) => drawing,
+                Err(error) => {
+                    if bytes.len() <= super::freehand_input_limit()
+                        && vectorcraft_metafile::is_pict(bytes)
+                        && let Some(pict) = super::format("pict")
+                        && let Ok(picture) = super::metafile::import_pict(bytes)
+                    {
+                        format = pict;
+                        picture
+                    } else {
+                        return Err(error);
+                    }
+                }
+            };
             (doc, warnings, false)
         }
         _ if format.raster => (raster_doc(&title, bytes)?, vec![], false),

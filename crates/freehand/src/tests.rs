@@ -294,6 +294,20 @@ fn a_wrapped_header_is_visible_before_the_whole_chunk_arrives() {
 }
 
 #[test]
+fn picture_tie_break_requires_complete_records_with_known_type_ids() {
+    for version in 8..=11 {
+        let mut file = synth::demo_at(version);
+        assert!(has_drawing_structure(&file));
+        for cut in 0..file.len() {
+            assert!(!has_drawing_structure(&file[..cut]), "FH{version} cut at {cut}");
+        }
+        let end = file.len();
+        file[end - 2..].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(!has_drawing_structure(&file));
+    }
+}
+
+#[test]
 fn structural_damage_is_a_short_error() {
     assert_eq!(message(&b"AGD4\x00\x00\x00\x00\x00\x00\x00\x64junk"[..]), "the FreeHand file's data block runs past the end of the file");
 
