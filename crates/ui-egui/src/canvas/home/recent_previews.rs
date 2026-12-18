@@ -163,9 +163,14 @@ impl ThumbSource<ThumbKey> for RecentPreviews {
                 if !allowed() || FileStamp::at(&path) != Some(stamp) {
                     return Ok(LoadedPicture::Blank);
                 }
-                let picture = vectorcraft_quicklook::read_file(&path, MAX_FILE).and_then(|bytes| vectorcraft_quicklook::thumbnail(&bytes, side, side));
+                let picture =
+                    vectorcraft_quicklook::read_file(&path, MAX_FILE).and_then(|bytes| vectorcraft_quicklook::thumbnail(&bytes, side, side));
                 let Ok(picture) = picture else { return Ok(LoadedPicture::Blank) };
-                if cancel.is_cancelled() || !allowed() || FileStamp::at(&path) != Some(stamp) || !picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
+                if cancel.is_cancelled()
+                    || !allowed()
+                    || FileStamp::at(&path) != Some(stamp)
+                    || !picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0)
+                {
                     return Ok(LoadedPicture::Blank);
                 }
                 Ok(LoadedPicture::Image(egui::ColorImage::from_rgba_unmultiplied([picture.width as usize, picture.height as usize], &picture.rgba)))
