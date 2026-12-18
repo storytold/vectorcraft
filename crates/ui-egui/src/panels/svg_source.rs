@@ -43,9 +43,18 @@ impl Editor {
         }
     }
 
+    fn draft_for(&self, uid: u64) -> Option<&Draft> {
+        if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) }
+    }
+
     pub(crate) fn dirty_for(&self, uid: u64) -> bool {
-        let draft = if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) };
-        draft.is_some_and(Draft::dirty)
+        self.draft_for(uid).is_some_and(Draft::dirty)
+    }
+
+    /// Whether document `uid` has a draft that has not been tried yet. A draft whose last apply
+    /// failed is not pending: it waits for the next edit in the panel or a save the user asks for.
+    pub(crate) fn pending_for(&self, uid: u64) -> bool {
+        self.draft_for(uid).is_some_and(|draft| draft.try_at.is_some() && draft.draft != draft.source)
     }
 
     fn show_document(&mut self, uid: u64, documents: &[vectorcraft_engine::DocState]) {

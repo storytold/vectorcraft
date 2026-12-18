@@ -372,6 +372,104 @@ fn a_refused_write_is_reported_once_and_the_document_is_skipped_until_file_save(
     assert!(std::fs::read(&path).map(|b| b == before).unwrap_or(true), "the file is as it was");
 }
 
+/// A new document with one open path, saved as `name` in `d`, with nothing left unsaved.
+fn saved_clean(d: &std::path::Path, name: &str) -> (String, VectorcraftApp) {
+    let path = d.join(name).to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    app.run("file.saveAs", json!({"path": path, "options": {}})).unwrap();
+    background::wait_all(&mut app);
+    let _ = io::save::wait_for_contents(&app);
+    assert!(!dirty(&app), "the document starts with nothing unsaved");
+    (path, app)
+}
+
+#[test]
+fn a_pending_svg_source_draft_is_saved_while_the_panel_is_hidden() {
+    let d = dir("svg-draft");
+    let (path, mut app) = saved_clean(&d, "a.vectorcraft");
+    let before = std::fs::read(&path).unwrap();
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    app.ui.status.clear();
+    tick(&mut app, 60.0);
+    let clean = (std::fs::read(&path).unwrap() == before, app.ui.status.starts_with("Saved"));
+    // The draft is typed and the panel is closed before it is applied: nothing draws it again.
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    let uid = app.session.active().unwrap().uid;
+    tick(&mut app, 120.0);
+    let after = std::fs::read(&path).unwrap();
+    let saved = vectorcraft_format::load(&after).map(|doc| vectorcraft_svg::source::project(&doc).source);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(clean, (true, false), "a document with nothing unsaved is not saved");
+    assert!(saved.unwrap().contains("L70 10"), "the file holds the draft's geometry");
+    assert!(!app.ui.svg_source_editor.dirty_for(uid), "the draft was applied");
+    assert!(!dirty(&app), "the document has nothing unsaved once saved");
+}
+
+#[test]
+fn an_svg_source_draft_that_fails_to_apply_writes_nothing_and_is_not_tried_again() {
+    let d = dir("svg-draft-failed");
+    let (path, mut app) = saved_clean(&d, "a.vectorcraft");
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| format!("{source}<unfinished"));
+    let uid = app.session.active().unwrap().uid;
+    let before = std::fs::read(&path).unwrap();
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    app.ui.status.clear();
+    tick(&mut app, 60.0);
+    let failed = (app.ui.svg_source_editor.dirty_for(uid), app.ui.svg_source_editor.pending_for(uid));
+    let first = app.ui.status.clone();
+    app.ui.status = "before the next round".into();
+    tick(&mut app, 120.0);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(failed, (true, false), "the draft's apply failed: the panel keeps it, and it is no longer pending");
+    assert!(!first.starts_with("Saved"), "no automatic save ran: {first}");
+    assert!(!first.contains("SVG Source draft"), "no automatic save reported the draft: {first}");
+    assert_eq!(app.ui.status, "before the next round", "the next round did not try the draft again");
+    assert_eq!(after, before, "the file is as it was");
+    assert!(!dirty(&app), "the document still has nothing unsaved");
+}
+
+#[test]
+fn an_automatic_save_of_other_changes_tries_a_failed_svg_source_draft_as_file_save_does() {
+    let d = dir("svg-draft-other-changes");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let line = app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    app.run("file.saveAs", json!({"path": path, "options": {}})).unwrap();
+    background::wait_all(&mut app);
+    let _ = io::save::wait_for_contents(&app);
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    let uid = app.session.active().unwrap().uid;
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    // The line is locked: the draft's apply fails, and the lock is saved without it.
+    app.run("object.lock", json!({"ids": [line["id"]]})).unwrap();
+    tick(&mut app, 60.0);
+    let failed = (app.ui.svg_source_editor.dirty_for(uid), app.ui.svg_source_editor.pending_for(uid), dirty(&app));
+    // With nothing else changed, the failed draft does not start a round.
+    app.ui.status.clear();
+    tick(&mut app, 120.0);
+    let idle = app.ui.status.is_empty();
+    // The unlock is a change of its own: its save tries the draft again, as File › Save does.
+    app.run("object.unlockAll", json!({})).unwrap();
+    tick(&mut app, 180.0);
+    let saved = vectorcraft_format::load(&std::fs::read(&path).unwrap()).map(|doc| vectorcraft_svg::source::project(&doc).source);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(failed, (true, false, false), "the first round saved the lock and kept the failed draft");
+    assert!(idle, "no round ran for the failed draft alone: {}", app.ui.status);
+    assert!(saved.unwrap().contains("L70 10"), "the save of the unlock applied the draft");
+    assert!(!app.ui.svg_source_editor.dirty_for(uid), "the draft was applied");
+    assert!(!dirty(&app), "the unlock and the draft were saved");
+}
+
 #[test]
 fn a_mail_attachments_temporary_copy_is_left_for_file_save() {
     assert!(!craft::dialogs::save::is_mail_temp_copy(std::path::Path::new("/home/a/b.vectorcraft")));

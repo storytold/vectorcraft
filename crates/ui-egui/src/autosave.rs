@@ -207,12 +207,14 @@ fn is_mail_temp_copy(_path: &str) -> bool {
 }
 
 /// Whether the document in front has unsaved changes and a file it can be saved to without
-/// asking where or how.
+/// asking where or how. An SVG Source draft that has not been tried yet counts as a change, even
+/// while the panel is hidden ([`save_front`]); a draft whose apply failed does not count, so it
+/// does not start a save each round.
 /// A mail attachment's temporary copy is left for File › Save, which asks where to save it, and
 /// so is a document whose automatic save to the same file was refused.
 fn saves_quietly(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| {
-        st.is_dirty()
+        (st.is_dirty() || app.ui.svg_source_editor.pending_for(st.uid))
             && st.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p) && !app.autosave.refused.iter().any(|(u, f)| *u == st.uid && f == p))
             && st.format == NATIVE
             && !st.converted
@@ -221,12 +223,24 @@ fn saves_quietly(app: &VectorcraftApp) -> bool {
 }
 
 /// Saves the document in front as File → Save does, when [`saves_quietly`] allows it → whether a
-/// save started. A failure is shown in the status bar; the next round tries again.
+/// save started. A failure is shown in the status bar; the next round tries again. When a pending
+/// SVG Source draft is the document's only unsaved change, it is applied first, as the panel
+/// applies it: when it fails or changes nothing, nothing is compared or written, and the panel
+/// keeps the draft and its error. Otherwise the save applies the draft as File → Save does, once
+/// the file has been compared.
 pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
     if !saves_quietly(app) {
         return false;
     }
     let (uid, title) = app.session.active().map(|st| (st.uid, st.title())).unwrap_or_default();
+    if !app.session.active().is_some_and(|st| st.is_dirty()) {
+        // `saves_quietly` allowed the save for the pending draft alone. Nothing to validate: the
+        // save that follows is File → Save's in-place one, which `saves_quietly` has checked.
+        let _ = crate::panels::svg_source::flush_for_save(app, |_| Ok(()));
+        if !app.session.active().is_some_and(|st| st.is_dirty()) {
+            return false;
+        }
+    }
     app.autosave.saving.retain(|u| *u != uid);
     app.autosave.saving.push(uid);
     app.autosave.starting = true;
