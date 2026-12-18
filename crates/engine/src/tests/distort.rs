@@ -208,7 +208,7 @@ fn width_commands_that_change_nothing_record_no_undo_step() {
 
 /// Width Point refuses an `adjustAdjoining` given as text or as another value that is not true or
 /// false, for a new point and for a point given by its index: the profile and the undo history stay
-/// as they were. Null is read as the key left out, and the points either side keep their widths.
+/// as they were; so does a null. Left out, the points either side keep their widths.
 #[test]
 fn width_point_set_refuses_adjust_adjoining_given_as_text() {
     let mut s = session();
@@ -222,7 +222,10 @@ fn width_point_set_refuses_adjust_adjoining_given_as_text() {
         refuses_non_boolean(&mut s, "stroke.widthPoint.set", &moved, "adjustAdjoining");
         assert_eq!((profile(&s, id), undo_len(&s)), before, "{v}");
     }
-    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "left": 4, "right": 4, "adjustAdjoining": null})).unwrap();
+    let null = json!({"id": id.0, "t": 0.25, "left": 4, "right": 4, "adjustAdjoining": null});
+    refuses_non_boolean(&mut s, "stroke.widthPoint.set", &null, "adjustAdjoining");
+    assert_eq!((profile(&s, id), undo_len(&s)), before);
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "left": 4, "right": 4})).unwrap();
     assert_eq!(profile(&s, id).unwrap(), vec![(0.0, 1.0, 1.0), (0.25, 0.8, 0.8), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)]);
 }
 
@@ -330,8 +333,7 @@ fn refuses_non_number(s: &mut Session, cmd: &str, p: &serde_json::Value, key: &s
 
 /// Liquify refuses a brush size, angle, intensity, detail, simplify, rate, complexity or wrinkle
 /// amount given as text or as another value that is not a number, with the tool that uses the key and
-/// with one that does not: the path and the undo history stay as they were. Null is read as the key
-/// left out.
+/// with one that does not: the path and the undo history stay as they were; so does a null.
 #[test]
 fn liquify_refuses_a_number_given_as_text() {
     let mut s = session();
@@ -364,7 +366,11 @@ fn liquify_refuses_a_number_given_as_text() {
     }
     let mut p = warp_params();
     p["diameter"] = json!(null);
-    p["intensity"] = json!(null);
+    refuses_non_number(&mut s, "object.liquify", &p, "diameter");
+    assert_eq!((path(&s, a), undo_len(&s)), before, "{p}");
+    let mut p = warp_params();
+    p.as_object_mut().unwrap().remove("diameter");
+    p.as_object_mut().unwrap().remove("intensity");
     assert_eq!(s.execute("object.liquify", &p).unwrap()["ids"], json!([a.0]));
     assert_eq!(undo_len(&s), before.1 + 1);
 }
@@ -388,7 +394,7 @@ fn liquify_that_reshapes_no_path_records_no_undo_step() {
 
 /// Liquify refuses a `usePressure`, `simplifyOn`, `affectAnchors`, `affectIn` or `affectOut` given as
 /// text or as another value that is not true or false, whichever tool it is given with: the path and
-/// the undo history stay as they were. Null is read as the key left out.
+/// the undo history stay as they were; so does a null.
 #[test]
 fn liquify_refuses_a_boolean_given_as_text() {
     let mut s = session();
@@ -407,7 +413,8 @@ fn liquify_refuses_a_boolean_given_as_text() {
     assert_eq!((path(&s, a), undo_len(&s)), before, "nothing changed");
     let mut p = warp_params();
     p["usePressure"] = json!(null);
-    p["simplifyOn"] = json!(null);
+    refuses_non_boolean(&mut s, "object.liquify", &p, "usePressure");
+    let p = warp_params();
     assert_eq!(s.execute("object.liquify", &p).unwrap()["ids"], json!([a.0]));
     assert_eq!(undo_len(&s), before.1 + 1);
 }
@@ -443,7 +450,7 @@ fn puppet_warp_satisfies_pins_and_keeps_area() {
 
 /// Puppet Warp and Puppet Warp Pins refuse an `expand` given as text or as another value that is not
 /// a number, and Puppet Warp refuses an angle that is not a number or null, such as "90": the art and
-/// the undo history stay as they were. A null `expand` is read as the key left out.
+/// the undo history stay as they were; so does a null `expand`.
 #[test]
 fn puppet_warp_refuses_a_number_given_as_text() {
     let mut s = session();
@@ -456,6 +463,7 @@ fn puppet_warp_refuses_a_number_given_as_text() {
     };
     refuses_non_number(&mut s, "object.puppetWarp", &with("expand", json!("5")), "expand");
     refuses_non_number(&mut s, "object.puppetWarp", &with("expand", json!([5])), "expand");
+    refuses_non_number(&mut s, "object.puppetWarp", &with("expand", json!(null)), "expand");
     refuses_non_number(&mut s, "object.puppetWarp.pins", &json!({"id": a.0, "expand": "5"}), "expand");
     for angles in [json!(["90", null]), json!([null, true])] {
         let r = s.execute("object.puppetWarp", &with("angles", angles.clone()));
@@ -463,7 +471,7 @@ fn puppet_warp_refuses_a_number_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{angles}: {r:?}");
     }
     assert_eq!((path(&s, a), undo_len(&s)), before);
-    s.execute("object.puppetWarp", &with("expand", json!(null))).unwrap();
+    s.execute("object.puppetWarp", &json!({"id": a.0, "pins": [[120, 150], [380, 150]], "moved": [[120, 150], [370, 90]]})).unwrap();
     assert_eq!(undo_len(&s), before.1 + 1);
 }
 
@@ -527,18 +535,20 @@ fn puppet_warp_that_moves_nothing_records_no_undo_step() {
 }
 
 /// Puppet Warp refuses a `rest` given as text or as another value that is not true or false: the art
-/// and the undo history stay as they were. Null is read as the key left out.
+/// and the undo history stay as they were; so does a null.
 #[test]
 fn puppet_warp_refuses_rest_given_as_text() {
     let mut s = session();
     let a = rect(&mut s, 100.0, 100.0, 300.0, 100.0);
     let before = (path(&s, a), undo_len(&s));
     let warp = |rest| json!({"id": a.0, "pins": [[120, 150], [250, 150], [380, 150]], "moved": [[120, 150], [250, 150], [370, 90]], "rest": rest});
-    for v in not_booleans() {
+    for v in not_booleans().into_iter().chain([json!(null)]) {
         refuses_non_boolean(&mut s, "object.puppetWarp", &warp(v), "rest");
     }
     assert_eq!((path(&s, a), undo_len(&s)), before, "nothing changed");
-    s.execute("object.puppetWarp", &warp(json!(null))).unwrap();
+    let mut p = warp(json!(false));
+    p.as_object_mut().unwrap().remove("rest");
+    s.execute("object.puppetWarp", &p).unwrap();
     assert_eq!(undo_len(&s), before.1 + 1);
     assert!(path(&s, a).bounds().unwrap().y0 < 80.0);
 }
@@ -823,8 +833,7 @@ fn rectangle_tool_draws_in_perspective_on_the_active_plane() {
 }
 
 /// Draw in Perspective refuses a `snap` given as text or as another value that is not true or false
-/// before it draws: no shape is made and the undo history stays as it was. Null is read as the key
-/// left out.
+/// before it draws, null included: no shape is made and the undo history stays as it was.
 #[test]
 fn perspective_draw_refuses_snap_given_as_text() {
     let mut s = session();
@@ -832,11 +841,11 @@ fn perspective_draw_refuses_snap_given_as_text() {
     s.execute("perspective.plane.set", &json!({"plane": "left"})).unwrap();
     let before = (history(&s), s.doc().unwrap().selection.objects.clone());
     let draw = |snap| json!({"command": "shape.rectangle", "params": {"x": 300, "y": 320, "width": 50, "height": 80}, "snap": snap});
-    for v in not_booleans() {
+    for v in not_booleans().into_iter().chain([json!(null)]) {
         refuses_non_boolean(&mut s, "perspective.draw", &draw(v), "snap");
     }
     assert_eq!((history(&s), s.doc().unwrap().selection.objects.clone()), before, "nothing drawn");
-    let r = s.execute("perspective.draw", &draw(json!(null))).unwrap();
+    let r = s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": {"x": 300, "y": 320, "width": 50, "height": 80}})).unwrap();
     assert_eq!((r["plane"].clone(), history(&s).0), (json!("left"), before.0.0 + 1));
 }
 
@@ -875,7 +884,7 @@ fn perspective_move_attaches_loose_objects_to_the_given_plane() {
 /// Transform in Perspective refuses a `depth`, Nudge in Perspective refuses a `dx` or `dy`, and Move Plane
 /// refuses an `offset` or `by` given as text or as another value that is not a number, such as "10". Draw in
 /// Perspective refuses an `at` that is not two numbers. The object, the grid and the undo history stay as they
-/// were. A null `depth` or `at` is read as the key left out.
+/// were; so does a null `depth`. A null `at` is read as the key left out.
 #[test]
 fn perspective_commands_refuse_a_number_given_as_text() {
     let mut s = session();
@@ -892,6 +901,7 @@ fn perspective_commands_refuse_a_number_given_as_text() {
         ("perspective.plane.move", json!({"plane": "right", "offset": "10"}), "offset"),
         ("perspective.plane.move", json!({"plane": "right", "offset": "10", "by": 5}), "offset"),
         ("perspective.plane.move", json!({"plane": "right", "by": true}), "by"),
+        ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 10, 0], "depth": null}), "depth"),
     ];
     for (c, p, key) in calls {
         refuses_non_number(&mut s, c, &p, key);
@@ -903,7 +913,7 @@ fn perspective_commands_refuse_a_number_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`at` must be [x, y]"), "at {at}: {r:?}");
         assert_eq!((path(&s, a), grid(&s).definition_json(), undo_len(&s)), before, "at {at}");
     }
-    s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 10, 0], "depth": null})).unwrap();
+    s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 10, 0]})).unwrap();
     assert_eq!(undo_len(&s), before.2 + 1);
     s.execute("perspective.draw", &draw(json!(null))).unwrap();
     assert_eq!(undo_len(&s), before.2 + 2);
@@ -947,8 +957,8 @@ fn perspective_grid_commands_that_change_nothing_record_no_undo_step() {
 
 /// Define Perspective Grid refuses a `reproject`, and Show Perspective Grid a `visible`, given as text
 /// or as another value that is not true or false: the grid, the object on it and the undo history
-/// stay as they were. A null `reproject` leaves the object where it is, and a null `visible` toggles
-/// the grid, as the keys left out do.
+/// stay as they were; so does a null `reproject`. Left out, `reproject` leaves the object where it
+/// is, and a null `visible` toggles the grid, as the key left out does.
 #[test]
 fn perspective_grid_commands_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -962,7 +972,9 @@ fn perspective_grid_commands_refuse_a_boolean_given_as_text() {
         refuses_non_boolean(&mut s, "perspective.grid.show", &json!({"visible": v}), "visible");
         assert_eq!(state(&s), before, "{v}");
     }
-    s.execute("perspective.grid.set", &json!({"horizon": 250, "reproject": null})).unwrap();
+    refuses_non_boolean(&mut s, "perspective.grid.set", &json!({"horizon": 250, "reproject": null}), "reproject");
+    assert_eq!(state(&s), before);
+    s.execute("perspective.grid.set", &json!({"horizon": 250})).unwrap();
     assert_eq!((grid(&s).horizon, path(&s, a)), (250.0, before.2));
     assert_eq!(s.execute("perspective.grid.show", &json!({"visible": null})).unwrap(), json!({"visible": !before.1}));
 }
@@ -1029,8 +1041,8 @@ fn perspective_moves_that_move_nothing_record_no_undo_step() {
 
 /// Move in Perspective refuses a `copy`, `perpendicular` or `snap`, Transform in Perspective a `copy`,
 /// and Nudge in Perspective a `big`, `fine` or `copy`, given as text or as another value that is not true or
-/// false: the object stays where it is, nothing is copied, and the undo history stays as it was. Null
-/// is read as the key left out.
+/// false, null included: the object stays where it is, nothing is copied, and the undo history stays
+/// as it was.
 #[test]
 fn perspective_moves_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -1041,7 +1053,7 @@ fn perspective_moves_refuse_a_boolean_given_as_text() {
     let state = |s: &Session| (path(s, a), history(s), s.doc().unwrap().selection.objects.clone());
     let before = state(&s);
     let (from, to) = (json!([480, 410]), json!([500, 420]));
-    for v in not_booleans() {
+    for v in not_booleans().into_iter().chain([json!(null)]) {
         for key in ["copy", "perpendicular", "snap"] {
             refuses_non_boolean(&mut s, "perspective.move", &json!({"from": from, "to": to, key: v}), key);
         }
@@ -1052,9 +1064,9 @@ fn perspective_moves_refuse_a_boolean_given_as_text() {
         assert_eq!(state(&s), before, "{v}");
     }
     let calls = [
-        ("perspective.move", json!({"from": from, "to": to, "copy": null, "perpendicular": null, "snap": null})),
-        ("perspective.transform", json!({"matrix": [1.5, 0, 0, 1.5, 0, 0], "copy": null})),
-        ("perspective.nudge", json!({"dx": 1, "dy": 0, "big": null, "fine": null, "copy": null})),
+        ("perspective.move", json!({"from": from, "to": to})),
+        ("perspective.transform", json!({"matrix": [1.5, 0, 0, 1.5, 0, 0]})),
+        ("perspective.nudge", json!({"dx": 1, "dy": 0})),
     ];
     for (i, (c, p)) in calls.into_iter().enumerate() {
         assert_eq!(s.execute(c, &p).unwrap(), json!({"ids": [a.0]}), "{c} {p}");

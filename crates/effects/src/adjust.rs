@@ -425,7 +425,7 @@ impl ColorVisitor for Live<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         self.map.apply(c)
     }
-    fn image(&mut self, key: &str) -> Option<String> {
+    fn image(&mut self, key: &str, _embedded_profile: bool) -> Option<String> {
         (self.images)(key, self.map)
     }
 }

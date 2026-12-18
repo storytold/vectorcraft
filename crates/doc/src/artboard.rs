@@ -90,6 +90,14 @@ impl Artboard {
 }
 
 impl super::Document {
+    /// The usual rectangle for a new artboard, to the right of the last one.
+    /// Without artboards, the placement uses a US Letter artboard at the origin as its reference.
+    pub fn default_new_artboard_rect(&self) -> Rect {
+        let reference = self.artboards.last().map(|artboard| artboard.rect).unwrap_or(Rect::new(0., 0., 612., 792.));
+        let x = reference.x1 + ARTBOARD_GAP;
+        Rect::new(x, reference.y0, x + reference.width(), reference.y1)
+    }
+
     /// A copy for output with the background colors ([`Artboard::color`]) of the artboards at
     /// `indices` drawn behind all the art: each a rectangle of its artboard filled with its color
     /// (in the color's own model), on a layer of their own (Artboard Fill) below the

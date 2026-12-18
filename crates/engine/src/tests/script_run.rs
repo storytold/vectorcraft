@@ -241,6 +241,35 @@ fn an_error_without_a_place_names_the_script_and_kind() {
 }
 
 #[test]
+fn a_batch_omits_nested_undefined_command_parameters() {
+    let mut s = two_docs();
+    let before = state(&s);
+    let source = "vc.run('command.batch', {commands: [{command: 'object.move', params: {dx: 5, copy: undefined}}]});";
+    assert_eq!(run(&mut s, source).unwrap()["ok"], true);
+    assert_ne!(state(&s)["docs"][1]["art"], before["docs"][1]["art"], "the selected object moved");
+    assert_eq!(objects(&s, 1), 1, "the omitted copy switch does not duplicate it");
+}
+
+#[test]
+fn an_undefined_command_parameter_takes_its_default() {
+    let mut s = two_docs();
+    let before = state(&s);
+    run(&mut s, "vc.run('object.move', {dx: 5, copy: undefined});").unwrap();
+    assert_ne!(state(&s)["docs"][1]["art"], before["docs"][1]["art"], "the selected object moved");
+    assert_eq!(objects(&s, 1), 1, "the omitted copy switch does not duplicate it");
+}
+
+#[test]
+fn a_batch_refuses_nested_explicit_null_command_parameters() {
+    let mut s = two_docs();
+    let before = state(&s);
+    let source = "vc.run('command.batch', {commands: [{command: 'object.move', params: {dx: 5, copy: null}}]});";
+    let error = run(&mut s, source).unwrap_err().to_string();
+    assert!(error.contains("`copy` must be true or false"), "{error}");
+    assert_eq!(state(&s), before, "the refused batch changes nothing");
+}
+
+#[test]
 fn bad_parameters_are_refused_before_anything_runs() {
     let mut s = two_docs();
     let before = state(&s);
@@ -883,8 +912,10 @@ fn a_failed_run_puts_back_the_choices_its_commands_made() {
     assert!(!s.caps_lock);
     assert!(run(&mut s, "vc.run('view.capsLock', {on: true}); throw new Error('x');").is_err());
     assert!(!s.caps_lock, "the Caps Lock state went back");
+    assert!(!s.caps_lock_set, "the failed run's `view.capsLock` call went back with it");
     run(&mut s, "vc.run('view.capsLock', {on: true});").unwrap();
     assert!(s.caps_lock, "a finished run keeps it");
+    assert!(s.caps_lock_set, "a finished run keeps its `view.capsLock` call");
 }
 
 #[test]
@@ -906,6 +937,7 @@ fn a_finished_run_keeps_its_preferences_and_the_ones_the_app_changed_meanwhile()
     while s.script_pump().is_none() {}
     assert_eq!((s.prefs.new_art_basic, s.prefs.keyboard_increment), (!basic, increment + 1.0));
     assert!(s.caps_lock, "the Caps Lock state the app reported during the run stays");
+    assert!(s.caps_lock_set, "the app's `view.capsLock` call during the run stays");
 }
 
 #[test]

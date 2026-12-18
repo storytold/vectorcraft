@@ -671,8 +671,8 @@ fn shared_side(unit: vectorcraft_doc::Unit, sizes: impl Iterator<Item = f64>) ->
 /// transform the dialog has shown so far.
 fn shared_size(app: &VectorcraftApp, unit: vectorcraft_doc::Unit) -> Shared {
     // The objects the command transforms (a compound path's member stands for its compound), each
-    // measured by its own box, rotated with it, as the Transform panel and the Control bar show it:
-    // a rotated circle's axis-aligned bounds run a hair larger than the circle.
+    // measured by its own box, rotated with it (the Transform panel and the Control bar show the
+    // selection's size on the page instead): a rotated circle's axis-aligned bounds run a hair larger than the circle.
     let measure = |doc: &vectorcraft_doc::Document, ids: &[vectorcraft_doc::NodeId]| -> Vec<(f64, f64)> {
         // One symbol cache for all of them: many instances of one symbol measure its art once.
         let symbols = doc.symbol_boxes();

@@ -12,6 +12,34 @@ fn new_session() -> Session {
 }
 
 #[test]
+fn inferred_shapes_keep_selection_only_when_the_outline_stays_equal() {
+    for (command, params) in [
+        ("addon.shapes.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 60})),
+        ("addon.shapes.ellipse", json!({"x": 0, "y": 0, "width": 100, "height": 60})),
+        ("addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60, "sides": 6})),
+        ("addon.shapes.spiral", json!({"cx": 100, "cy": 100, "radius": 60, "turns": 3})),
+    ] {
+        let mut s = new_session();
+        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let old = CustomShape::read(n).unwrap();
+        let mut new = old.clone();
+        match &mut new {
+            CustomShape::Rectangle { xf, .. } | CustomShape::Ellipse { xf, .. } | CustomShape::Polygon { xf, .. } => {
+                *xf = Affine::translate((10.0, 0.0)) * *xf;
+            }
+            CustomShape::Spiral { center, .. } => center.x += 10.0,
+            _ => panic!("{command}"),
+        }
+        assert!(!super::relaid(n, &old, &new), "{command}: a recognized shape keeps its layout");
+        let plain = vectorcraft_doc::Node::path(id, old.to_path(), vectorcraft_doc::Appearance::default_art());
+        assert!(CustomShape::read(&plain).is_none(), "{command}");
+        assert!(super::relaid(&plain, &old, &new), "{command}: inferred anchors have no established layout");
+        assert!(!super::relaid(&plain, &old, &old), "{command}: equal outlines keep their layout");
+    }
+}
+
+#[test]
 fn default_shapes_do_not_alter_standard_documents() {
     let mut s = new_session();
 
@@ -307,18 +335,22 @@ fn polygon_and_star_refuse_counts_that_are_not_whole_numbers_from_3_to_1000() {
     }
     refused(&mut s, "addon.shapes.polygon", json!({"cx": 0.0, "cy": 0.0, "radius": 10.0, "sides": "6"}), "`sides` must be a number");
     refused(&mut s, "addon.shapes.star", json!({"cx": 0.0, "cy": 0.0, "radius1": 10.0, "points": [5]}), "`points` must be a number");
+    refused(&mut s, "addon.shapes.polygon", json!({"cx": 0.0, "cy": 0.0, "radius": 10.0, "sides": null}), "`sides` must be a number");
+    refused(&mut s, "addon.shapes.star", json!({"cx": 0.0, "cy": 0.0, "radius1": 10.0, "points": null}), "`points` must be a number");
 
-    // The ends of the range are taken as given, and an omitted or null count is the default.
-    for (n, want) in [(json!(3), 3), (json!(1000), 1000), (json!(7.0), 7), (json!(null), 6)] {
+    // The ends of the range are taken as given, and an omitted count is the default.
+    for (n, want) in [(json!(3), 3), (json!(1000), 1000), (json!(7.0), 7)] {
         let id = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 0.0, "cy": 0.0, "radius": 10.0, "sides": n}));
         assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides, spoke_ratio: None, .. } if sides == want), "{n}");
     }
     let id = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 0.0, "cy": 0.0, "radius": 10.0}));
     assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides: 6, .. }));
-    for (n, want) in [(json!(3), 3), (json!(1000), 1000), (json!(null), 5)] {
+    for (n, want) in [(json!(3), 3), (json!(1000), 1000)] {
         let id = id_of(&mut s, "addon.shapes.star", json!({"cx": 0.0, "cy": 0.0, "radius1": 10.0, "points": n}));
         assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides, spoke_ratio: Some(_), .. } if sides == want), "{n}");
     }
+    let id = id_of(&mut s, "addon.shapes.star", json!({"cx": 0.0, "cy": 0.0, "radius1": 10.0}));
+    assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides: 5, spoke_ratio: Some(_), .. }));
 }
 
 #[test]

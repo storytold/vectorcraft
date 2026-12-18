@@ -63,8 +63,18 @@ pub(crate) const BRIDGE_TALK: &str = "BridgeTalk";
 pub(crate) const SOCKET: &str = "Socket";
 // https://extendscript.docsforadobe.dev/integrating-external-libraries/externalobject-object/
 pub(crate) const EXTERNAL_OBJECT: &str = "ExternalObject";
+/// These members come from the function itself or `Function.prototype` (ECMA-262 3rd edition, sections
+/// 15.3.4 and 15.3.5.2, and `bind` from the 5th edition).
+pub(crate) const EXTERNAL_CONSTRUCTOR_MEMBERS: &[&str] = &["call", "apply", "bind", "prototype"];
+// The library that defines the XMP objects:
+// https://extendscript.docsforadobe.dev/scripting-xmp/accessing-the-xmp-scripting-api/
+pub(crate) const XMP_LIBRARY: &str = "lib:AdobeXMPScript"; // brand-ok: the library name scripts load
 // https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/
 pub(crate) const XMP: &[&str] = &["XMPMeta", "XMPFile", "XMPUtils", "XMPConst", "XMPDateTime"];
+/// The XMP objects VectorCraft's scripts have (`crates/js/src/xmp_classes.rs`), apart from `XMPFile`.
+pub(crate) const XMP_LANGUAGE: &[&str] = &["XMPMeta", "XMPConst"];
+/// The XMP object that reads and writes files.
+pub(crate) const XMP_FILE: &str = "XMPFile";
 // https://extendscript.docsforadobe.dev/integrating-xml/the-xml-object/
 pub(crate) const XML: &[&str] = &["XML", "XMLList"];
 // The operators a script can define for its own classes:
@@ -250,6 +260,7 @@ features! {
     DynamicCode "dynamicCode" Language,
     E4x "e4x" Language,
     ExternalObject "externalObject" HostOnly,
+    ExternalObjectXmp "externalObject.xmp" Language,
     FileDialog "file.dialog" Files,
     FileExecute "file.execute" Files,
     FileObjects "file.objects" Files,
@@ -271,5 +282,7 @@ features! {
     Socket "socket" HostOnly,
     UnitValue "unitValue" Language,
     Xml "xml" Language,
-    Xmp "xmp" HostOnly,
+    Xmp "xmp" Language,
+    XmpFile "xmp.file" Files,
+    XmpOther "xmp.other" HostOnly,
 }

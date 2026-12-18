@@ -1,5 +1,6 @@
 //! Object literals with computed names, shorthand properties and methods, the `name` and
-//! `length` of functions, and `Object.setPrototypeOf`, proxies included, with [`Options::es2015`].
+//! `length` of functions, and `Object.setPrototypeOf` and `Object.assign`, proxies included,
+//! with [`Options::es2015`].
 
 use proptest::prelude::*;
 
@@ -620,6 +621,160 @@ fn without_the_option_there_is_no_set_prototype_of() {
     for options in [Options::default(), Options { e4x: true, ..Options::default() }] {
         let mut realm = Realm::with_options(options, Limits::default());
         assert_eq!(realm.run("typeof Object.setPrototypeOf"), Ok(JsValue::String("undefined".into())));
+    }
+}
+
+// ---- Object.assign ----
+
+#[test]
+fn assign_copies_own_enumerable_properties_and_returns_the_target() {
+    truth("var t = { a: 0 }; var r = Object.assign(t, { a: 1, b: 2 }, { c: 3 }); r === t && t.a === 1 && t.b === 2 && t.c === 3");
+    // A later source overwrites an earlier one.
+    truth("var t = Object.assign({}, { a: 1 }, { a: 2 }); t.a === 2");
+    truth("var t = {}; Object.assign(t) === t");
+    // Non-enumerable and inherited properties are left out.
+    truth(
+        "var s = Object.create({ inherited: 1 }); Object.defineProperty(s, 'hidden', { value: 2, enumerable: false }); s.own = 3; \
+         var t = Object.assign({}, s); t.own === 3 && !('inherited' in t) && !('hidden' in t)",
+    );
+    // Symbol-keyed properties are copied.
+    truth("var k = Symbol('k'); var s = {}; s[k] = 1; var t = Object.assign({}, s); t[k] === 1");
+    truth("var k = Symbol('k'); var s = {}; Object.defineProperty(s, k, { value: 1, enumerable: false }); !(k in Object.assign({}, s))");
+}
+
+#[test]
+fn assign_reads_keys_in_own_key_order_names_before_symbols() {
+    truth(
+        "var log = []; var k = Symbol('k'); var s = {}; \
+         function at(name) { return { enumerable: true, get: function () { log.push(name); return name; } }; } \
+         Object.defineProperty(s, k, at('sym')); Object.defineProperty(s, 'b', at('b')); \
+         Object.defineProperty(s, '1', at('1')); Object.defineProperty(s, 'a', at('a')); Object.defineProperty(s, '0', at('0')); \
+         Object.assign({}, s); log.join() === '0,1,b,a,sym'",
+    );
+}
+
+#[test]
+fn assign_keeps_own_key_order_after_the_language_option_changes() {
+    for source in ["s", "new Proxy(s, {})"] {
+        let mut realm = es();
+        let setup = "var log = []; var k = Symbol('k'); var s = {}; \
+            function at(name) { return { enumerable: true, get: function () { log.push(name); return name; } }; } \
+            Object.defineProperty(s, k, at('sym')); Object.defineProperty(s, 'b', at('b')); \
+            Object.defineProperty(s, '1', at('1')); Object.defineProperty(s, 'a', at('a')); Object.defineProperty(s, '0', at('0')); true";
+        assert_eq!(realm.run(setup), Ok(JsValue::Bool(true)));
+        let check = format!("log = []; var t = Object.assign({{}}, {source}); log.join() === '0,1,b,a,sym' && t[k] === 'sym'");
+        assert_eq!(realm.run(&check), Ok(JsValue::Bool(true)));
+        realm.set_es2015(false);
+        assert_eq!(realm.run(&check), Ok(JsValue::Bool(true)), "installed assign keeps its key order for {source}");
+        realm.set_es2015(true);
+        assert_eq!(realm.run(&check), Ok(JsValue::Bool(true)));
+    }
+}
+
+#[test]
+fn assign_uses_set_on_the_target_and_get_on_the_source() {
+    // The target's setter runs; no own property is defined in its place.
+    truth(
+        "var got; var t = { set x(v) { got = v; } }; Object.assign(t, { x: 5 }); \
+         got === 5 && Object.getOwnPropertyDescriptor(t, 'x').set !== undefined",
+    );
+    // A setter on the target's prototype runs too.
+    truth("var got; var t = Object.create({ set x(v) { got = v; } }); Object.assign(t, { x: 7 }); got === 7 && !t.hasOwnProperty('x')");
+    // The source's getter runs, and the value it gives is copied as a data property.
+    truth(
+        "var s = { get x() { return 9; } }; var t = Object.assign({}, s); \
+         var d = Object.getOwnPropertyDescriptor(t, 'x'); d.value === 9 && d.writable && d.enumerable && d.configurable",
+    );
+    // A getter that deletes a later property leaves it out.
+    truth("var s = { get a() { delete this.b; return 1; }, b: 2 }; var t = Object.assign({}, s); t.a === 1 && !('b' in t)");
+}
+
+#[test]
+fn assign_skips_undefined_and_null_sources_and_converts_other_primitives() {
+    truth("var t = {}; Object.assign(t, undefined, null, { a: 1 }) === t && t.a === 1");
+    truth("var t = Object.assign({}, 'ab'); t[0] === 'a' && t[1] === 'b' && !('length' in t)");
+    truth("var t = Object.assign({}, 1, true); Object.keys(t).length === 0");
+    truth("var k = Symbol(); var t = Object.assign({}, k); Object.keys(t).length === 0");
+}
+
+#[test]
+fn assign_converts_a_primitive_target_to_an_object() {
+    truth("var r = Object.assign(1, { a: 2 }); typeof r === 'object' && r instanceof Number && r.a === 2 && r.valueOf() === 1");
+    truth("var r = Object.assign('s'); typeof r === 'object' && r instanceof String && r.valueOf() === 's'");
+}
+
+#[test]
+fn assign_throws_for_an_undefined_or_null_target() {
+    for src in ["Object.assign()", "Object.assign(undefined, { a: 1 })", "Object.assign(null)"] {
+        throws(src, "TypeError: cannot convert undefined or null to an object");
+    }
+}
+
+#[test]
+fn assign_throws_when_a_property_cannot_be_set_and_keeps_the_ones_before_it() {
+    throws("Object.assign(Object.freeze({ a: 1 }), { a: 2 })", "TypeError: cannot assign to property 'a': it is read-only");
+    throws("Object.assign(Object.preventExtensions({}), { a: 1 })", "TypeError");
+    throws("Object.assign({ get a() { return 1; } }, { a: 2 })", "TypeError: cannot assign to property 'a': it has only a getter");
+    throws("var k = Symbol('k'); var s = {}; s[k] = 1; var t = {}; Object.defineProperty(t, k, { value: 0 }); Object.assign(t, s)", "TypeError");
+    truth(
+        "var t = {}; Object.defineProperty(t, 'b', { value: 0 }); \
+         try { Object.assign(t, { a: 1, b: 2, c: 3 }); } catch (e) {} t.a === 1 && t.b === 0 && !('c' in t)",
+    );
+    // An exception from a getter stops the copy.
+    throws("Object.assign({}, { get a() { throw new RangeError('stop'); } })", "RangeError: stop");
+}
+
+#[test]
+fn assign_goes_through_proxy_traps() {
+    truth(
+        "var log = []; var s = new Proxy({ a: 1, b: 2 }, { \
+           ownKeys: function (t) { log.push('ownKeys'); return Reflect.ownKeys(t); }, \
+           getOwnPropertyDescriptor: function (t, k) { log.push('gopd:' + k); return Reflect.getOwnPropertyDescriptor(t, k); }, \
+           get: function (t, k) { log.push('get:' + k); return Reflect.get(t, k); } }); \
+         var t = Object.assign({}, s); t.a === 1 && t.b === 2 && log.join() === 'ownKeys,gopd:a,get:a,gopd:b,get:b'",
+    );
+    truth(
+        "var seen = []; var t = new Proxy({}, { set: function (target, k, v, r) { seen.push(k + '=' + v); return Reflect.set(target, k, v, r); } }); \
+         Object.assign(t, { a: 1, b: 2 }) === t && seen.join() === 'a=1,b=2'",
+    );
+    throws("Object.assign(new Proxy({}, { set: function () { return false; } }), { a: 1 })", "TypeError");
+}
+
+#[test]
+fn assign_keeps_values_from_getters_alive_through_collections() {
+    truth_collecting(
+        "var k = Symbol('k'); var s = {}; \
+         Object.defineProperty(s, 'a', { enumerable: true, get: function () { return { v: [1, 2, 3] }; } }); \
+         Object.defineProperty(s, k, { enumerable: true, get: function () { return { w: 'x' + 'y' }; } }); \
+         var t = Object.assign({}, s); t.a.v.join() === '1,2,3' && t[k].w === 'xy'",
+    );
+}
+
+#[test]
+fn assign_has_the_length_and_name_of_a_built_in() {
+    truth(&name_is("Object.assign", "assign"));
+    truth(
+        "var d = Object.getOwnPropertyDescriptor(Object, 'assign'); \
+         d.writable && !d.enumerable && d.configurable && Object.assign.length === 2",
+    );
+}
+
+#[test]
+fn assign_charges_fuel_for_each_key() {
+    let mut realm = es();
+    // Non-enumerable keys are checked and skipped, and each check takes fuel.
+    let setup = "var s = {}; for (var i = 0; i < 5000; i++) Object.defineProperty(s, 'k' + i, { value: i, enumerable: false }); true";
+    assert_eq!(realm.run(setup), Ok(JsValue::Bool(true)));
+    realm.set_limits(Limits { fuel: 1_000, ..Limits::default() });
+    let e = realm.run("Object.assign({}, s); true").unwrap_err();
+    assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Fuel), "{e:?}");
+}
+
+#[test]
+fn without_the_option_there_is_no_assign() {
+    for options in [Options::default(), Options { e4x: true, ..Options::default() }] {
+        let mut realm = Realm::with_options(options, Limits::default());
+        assert_eq!(realm.run("typeof Object.assign"), Ok(JsValue::String("undefined".into())));
     }
 }
 

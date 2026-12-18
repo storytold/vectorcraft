@@ -102,7 +102,7 @@ fn map_graphic(s: &mut Session, p: &Value) -> Result<Value> {
     let targets: Vec<(NodeId, Option<usize>, usize)> = if p.get("index").is_some() {
         let index = index_param(p, "index", C)?;
         let item = item_target(s, p, C)?;
-        effect_targets(s, p, item, index, C)?
+        effect_targets(s, p, item, Some(index), C)?
     } else {
         let mut out = vec![];
         for id in edit_targets(s, p, C)? {
@@ -232,7 +232,7 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
     let targets: Vec<(NodeId, Option<usize>, usize)> = if p.get("index").is_some() {
         let index = index_param(p, "index", C)?;
         let item = item_target(s, p, C)?;
-        effect_targets(s, p, item, index, C)?
+        effect_targets(s, p, item, Some(index), C)?
     } else {
         let mut out = vec![];
         for id in edit_targets(s, p, C)? {

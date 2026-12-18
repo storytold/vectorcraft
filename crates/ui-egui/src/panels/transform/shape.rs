@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use craft::behavior::Mixed;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Bracket, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Bracket, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::pickers::Select;
@@ -35,9 +35,9 @@ enum Quantity {
 /// The side counts Polygon Properties' Sides slider spans; the field beside it takes 3 to 1000.
 const SIDES_SLIDER: RangeInclusive<f64> = 3.0..=20.0;
 
-/// A live rectangle's, polygon's, ellipse's or line's properties (Transform and Properties panels, and for the
-/// first three the Contextual Task Bar). `headed` adds the Rectangle and Polygon Properties headings; an ellipse's
-/// and a line's heading always show. Returns false, drawing nothing, for other live shapes, and for a line unless
+/// A live rectangle's, polygon's, star's, ellipse's or line's properties (Transform and Properties panels, and for
+/// the first four the Contextual Task Bar). `headed` adds the Rectangle, Polygon and Star Properties headings; an
+/// ellipse's and a line's heading always show. Returns false, drawing nothing, for other live shapes, and for a line unless
 /// every selected object is one.
 pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShape, headed: bool) -> bool {
     match live {
@@ -296,13 +296,13 @@ fn star_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape, target: Id
     number_row(app, ui, tl!("Ratio"), live.star_ratio(), Quantity::Ratio, target, |r| json!({ "ratio": r }));
 }
 
-/// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), one number cell wide as the
-/// number fields of its column are.
+/// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), as wide as its widest kind so
+/// each kind's name shows whole.
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, kind: Option<CornerKind>) {
     let entries = corner_entries();
     let mut edit = None;
     Field::new(tl!("Corner")).show(ui, |ui, _| {
-        edit = Some(Select::new(tl!("Corner"), Bind::given(kind.map_or(Mixed::Mixed, Mixed::Same)), &entries).number_cell().show(ui));
+        edit = Some(Select::new(tl!("Corner"), Bind::given(kind.map_or(Mixed::Mixed, Mixed::Same)), &entries).sizing(Sizing::Content).show(ui));
     });
     if let Some(edit) = edit {
         apply_edits(app, &edit, EditPath::Scope, |app, k, _| set_live_shape(app, json!({ "kind": k })));

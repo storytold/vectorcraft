@@ -1,6 +1,7 @@
 //! Glyphs panel: every character the current font maps (its cmap), drawn from the font's own
 //! outlines; Show › Entire Font adds the glyphs no character maps, by glyph id. Double-click
-//! inserts the character at the Type tool's caret (or appends it to the selected text objects).
+//! inserts the character, in the font the panel shows, at the Type tool's caret (or appends it to
+//! the selected text objects).
 //! The character selected with the Type tool is marked in the grid.
 //! The grid, the font pickers, the category list and the zoom are the framework's
 //! [`GlyphsPanel`]; this module is its source ([`VcGlyphs`]) and what its outputs do.
@@ -37,7 +38,7 @@ use craft_geom::{Affine, BezPath, PathEl};
 use egui::{Color32, ColorImage, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, GlyphForm, NodeId, NodeKind};
-use vectorcraft_text::{ContextAlternates, FontDb, FontFace};
+use vectorcraft_text::{ContextAlternates, FontDb, FontFace, FontMatch};
 
 use crate::VectorcraftApp;
 
@@ -276,22 +277,53 @@ fn can_insert(app: &VectorcraftApp) -> bool {
     app.session.tool_wants_text() || super::character::text_style(app).is_some()
 }
 
-/// Insert `ch` at the Type tool's caret, else append it to the selected text; whether it succeeded.
-fn insert(app: &mut VectorcraftApp, ch: char) -> bool {
-    let s = ch.to_string();
+/// The family and style a character of the panel is inserted in: the ones the panel shows. A style
+/// the family picked in the panel lacks is the family's closest one, whose glyphs the panel shows.
+/// A matching text font keeps its requested style so its version and variable axes survive.
+fn inserted_font(app: &VectorcraftApp) -> (String, String) {
+    let (family, style, _) = browsed_face(app);
+    if super::character::text_style(app)
+        .is_some_and(|(own, _)| own.font_family.eq_ignore_ascii_case(&family) && own.font_style.eq_ignore_ascii_case(&style))
+    {
+        return (family, style);
+    }
+    match FontDb::global().resolve(&family, &style) {
+        Some((face, FontMatch::Style)) if app.ui.glyphs_font.is_some() => (family, face.style.clone()),
+        _ => (family, style),
+    }
+}
+
+/// Insert `ch` in the font the panel shows. The character takes its other formatting from the
+/// surrounding text. The return value contains any font warning on success.
+fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
+    if !can_insert(app) {
+        app.ui.status = "Select text or click into text with the Type tool to insert glyphs".into();
+        return None;
+    }
+    let (family, style) = inserted_font(app);
+    let text = ch.to_string();
     if app.session.tool_wants_text() {
-        let v = app.view_info();
-        let r = app.session.tool_text(&s, v);
-        if let Err(e) = &r {
+        let view = app.view_info();
+        app.session.set_tool_option("insertFont", &json!({"family": family, "style": style}));
+        let warning = vectorcraft_engine::Session::text_font_warning(&[vectorcraft_doc::TextRun::new(
+            &text,
+            CharStyle { font_family: family, font_style: style, ..Default::default() },
+        )]);
+        let result = app.session.tool_text(&text, view);
+        app.session.set_tool_option("insertFont", &Value::Null);
+        if let Err(e) = &result {
             app.status(e.to_string());
         }
         app.sync_views();
-        r.is_ok()
-    } else if super::character::text_style(app).is_some() {
-        app.run("type.insert", json!({"text": s})).is_ok()
+        result.ok().map(|_| match warning {
+            Some(warning) => {
+                app.status(warning.clone());
+                json!({"warning": warning})
+            }
+            None => Value::Null,
+        })
     } else {
-        app.ui.status = "Select text or click into text with the Type tool to insert glyphs".into();
-        false
+        app.run("type.insert", json!({"text": text, "font": family, "style": style})).ok()
     }
 }
 
@@ -999,12 +1031,12 @@ fn encoded_tip(face: &FontFace, c: char, gid: u32) -> String {
     }
 }
 
-/// Double-click on character `c` of the grid: insert it, or its letter when it is an Arabic
-/// presentation form ([`base_letter`]), which the status says.
+/// Insert a character from the grid. For an Arabic presentation form, insert its base letter
+/// and report the substitution when there is no font warning.
 fn insert_character(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32) {
     match base_letter(face, c, gid) {
         Some(base) => {
-            if insert(app, base) {
+            if insert(app, base).is_some_and(|reply| reply.get("warning").is_none()) {
                 app.status(crate::i18n::fmt(
                     tl!("Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position."),
                     &[("base", &base.to_string()), ("code", &format!("{:04X}", base as u32))],
@@ -1012,7 +1044,7 @@ fn insert_character(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
             }
         }
         None => {
-            insert(app, c);
+            let _ = insert(app, c);
         }
     }
 }

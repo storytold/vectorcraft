@@ -1,40 +1,52 @@
-//! The X11 CLIPBOARD selection with every format of a Copy at once ([`Owner`]), and reads of the
+//! The X11 CLIPBOARD selection with every format of a Copy at once (`Owner`, on Linux), and reads of the
 //! formats arboard does not read, SVG and PDF among them ([`Reader`]). arboard's X11 backend owns the
-//! selection with one format, the text or else the PNG.
+//! selection with one format, the text or else the PNG. BSD uses only the reader's type query
+//! outside tests.
 //!
 //! The owner answers `TARGETS`, `TIMESTAMP`, `MULTIPLE` and each type it offers, on a connection
 //! and a hidden window of its own, on its own thread. Data larger than one request can carry goes in
 //! pieces (`INCR`, ICCCM section 2.7.2). When the app drops the owner while it still holds the
 //! selection, it asks the clipboard manager to save the formats (`SAVE_TARGETS` on
-//! `CLIPBOARD_MANAGER`) and serves the manager's requests for at most [`HANDOVER_WAIT`].
+//! `CLIPBOARD_MANAGER`) and serves the manager's requests for at most five seconds.
 
+#[cfg(any(target_os = "linux", test))]
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(any(target_os = "linux", test))]
 use std::os::unix::net::UnixStream;
+#[cfg(any(target_os = "linux", test))]
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+#[cfg(any(target_os = "linux", test))]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(any(target_os = "linux", test))]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
-use x11rb::connection::{Connection, RequestConnection};
+use x11rb::connection::Connection;
+#[cfg(any(target_os = "linux", test))]
+use x11rb::connection::RequestConnection;
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property, SELECTION_NOTIFY_EVENT,
-    SelectionNotifyEvent, SelectionRequestEvent, Timestamp, Window, WindowClass,
-};
+use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, Property, Window, WindowClass};
+#[cfg(any(target_os = "linux", test))]
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Timestamp};
 use x11rb::rust_connection::RustConnection;
+#[cfg(any(target_os = "linux", test))]
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 /// How long the owner serves the clipboard manager's requests after asking it to save the formats.
+#[cfg(any(target_os = "linux", test))]
 const HANDOVER_WAIT: Duration = Duration::from_secs(5);
 /// How long a transfer in pieces may go without the app that pastes asking for the next piece.
+#[cfg(any(target_os = "linux", test))]
 const PIECE_WAIT: Duration = Duration::from_secs(10);
 /// The largest piece sent in one request, VectorCraft's own limit: smaller pieces when the server
 /// takes smaller requests.
+#[cfg(any(target_os = "linux", test))]
 const MAX_PIECE: usize = 256 << 10;
 /// The most pairs of a `MULTIPLE` request answered (untrusted data).
+#[cfg(any(target_os = "linux", test))]
 const MAX_PAIRS: usize = 64;
 /// The most targets of another owner's `TARGETS` list kept (untrusted data).
 const MAX_TARGETS: u32 = 256;
@@ -46,11 +58,16 @@ const PASTE_PROPERTY: &[u8] = b"VECTORCRAFT_CLIPBOARD";
 struct Atoms {
     clipboard: Atom,
     targets: Atom,
+    #[cfg(any(target_os = "linux", test))]
     timestamp: Atom,
+    #[cfg(any(target_os = "linux", test))]
     multiple: Atom,
     incr: Atom,
+    #[cfg(any(target_os = "linux", test))]
     atom_pair: Atom,
+    #[cfg(any(target_os = "linux", test))]
     manager: Atom,
+    #[cfg(any(target_os = "linux", test))]
     save_targets: Atom,
     property: Atom,
 }
@@ -65,11 +82,16 @@ impl Atoms {
         Ok(Self {
             clipboard: atom(conn, b"CLIPBOARD")?,
             targets: atom(conn, b"TARGETS")?,
+            #[cfg(any(target_os = "linux", test))]
             timestamp: atom(conn, b"TIMESTAMP")?,
+            #[cfg(any(target_os = "linux", test))]
             multiple: atom(conn, b"MULTIPLE")?,
             incr: atom(conn, b"INCR")?,
+            #[cfg(any(target_os = "linux", test))]
             atom_pair: atom(conn, b"ATOM_PAIR")?,
+            #[cfg(any(target_os = "linux", test))]
             manager: atom(conn, b"CLIPBOARD_MANAGER")?,
+            #[cfg(any(target_os = "linux", test))]
             save_targets: atom(conn, b"SAVE_TARGETS")?,
             property: atom(conn, PASTE_PROPERTY)?,
         })
@@ -133,6 +155,7 @@ fn next_event(conn: &RustConnection, until: Instant) -> Option<Event> {
 }
 
 /// What the owner answers a request for one target with.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reply {
     /// The list of targets.
@@ -151,6 +174,7 @@ enum Reply {
 
 /// What the owner answers a request for `target` with, when it offers `offered` (the atom of each
 /// type with its data's length) and sends at most `piece` bytes in one property.
+#[cfg(any(target_os = "linux", test))]
 fn reply_for(target: Atom, atoms: &Atoms, offered: &[(Atom, usize)], piece: usize) -> Reply {
     if target == atoms.targets {
         return Reply::Targets;
@@ -170,11 +194,13 @@ fn reply_for(target: Atom, atoms: &Atoms, offered: &[(Atom, usize)], piece: usiz
 
 /// Whether server time `a` comes before `b`. The server's millisecond clock wraps after about 49.7
 /// days; as the X protocol compares times, the half of the clock's range after `a` is later than it.
+#[cfg(any(target_os = "linux", test))]
 fn before(a: Timestamp, b: Timestamp) -> bool {
     a != b && b.wrapping_sub(a) < 1 << 31
 }
 
 /// One transfer in pieces to an app that pastes.
+#[cfg(any(target_os = "linux", test))]
 struct Transfer {
     requestor: Window,
     property: Atom,
@@ -188,6 +214,7 @@ struct Transfer {
     asked: Instant,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Transfer {
     /// The next piece, at most `piece` bytes; an empty one after the last, then `None`.
     fn next_piece(&mut self, piece: usize) -> Option<&[u8]> {
@@ -206,17 +233,20 @@ impl Transfer {
 
 /// The largest piece one property change carries on `conn`: [`MAX_PIECE`], or less than the
 /// server's largest request.
+#[cfg(any(target_os = "linux", test))]
 fn piece_size(conn: &RustConnection) -> usize {
     conn.maximum_request_bytes().saturating_sub(1024).clamp(4096, MAX_PIECE)
 }
 
 /// Whether the owner has lost the selection, set once by its thread.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 struct Lost {
     lost: Mutex<bool>,
     changed: Condvar,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Lost {
     fn set(&self) {
         *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -238,6 +268,7 @@ impl Lost {
 /// The CLIPBOARD selection held with a Copy's formats, served on a thread until another app takes
 /// it. Dropping it while it still holds the selection hands the formats to the clipboard manager
 /// first; otherwise the thread finishes the transfers in pieces already started, on its own.
+#[cfg(any(target_os = "linux", test))]
 pub(super) struct Owner {
     lost: Arc<Lost>,
     /// Wakes the thread to stop it.
@@ -247,6 +278,7 @@ pub(super) struct Owner {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Owner {
     /// Takes the CLIPBOARD selection with `types` (each type's name with its data, best first).
     pub(super) fn take(types: Vec<(&'static str, Arc<[u8]>)>) -> Result<Self, String> {
@@ -292,6 +324,7 @@ impl Owner {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for Owner {
     /// Stops the thread. While it hands the formats to the clipboard manager, for at most
     /// [`HANDOVER_WAIT`], this waits for it; a thread that finishes transfers in pieces to apps
@@ -307,6 +340,7 @@ impl Drop for Owner {
 
 /// The server's time now, read from the property change event of an empty append to `window`'s
 /// `property`; `CURRENT_TIME` when the event does not come.
+#[cfg(any(target_os = "linux", test))]
 fn server_time(conn: &RustConnection, window: Window, property: Atom) -> Timestamp {
     let sent = conn.change_property8(PropMode::APPEND, window, property, AtomEnum::STRING, &[]).is_ok() && conn.flush().is_ok();
     let until = Instant::now() + super::loads::LOAD_WAIT;
@@ -322,6 +356,7 @@ fn server_time(conn: &RustConnection, window: Window, property: Atom) -> Timesta
 }
 
 /// The owner's thread: its connection, window and what it offers.
+#[cfg(any(target_os = "linux", test))]
 struct Serving {
     conn: RustConnection,
     window: Window,
@@ -338,6 +373,7 @@ struct Serving {
     tell: SyncSender<bool>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Serving {
     fn run(mut self, woken: UnixStream) {
         let mut handover: Option<Instant> = None;
@@ -522,6 +558,7 @@ impl Serving {
 }
 
 /// Whether the app asked the thread to stop: a byte came, or the other end closed (no byte).
+#[cfg(any(target_os = "linux", test))]
 fn stop_asked(woken: &UnixStream) -> bool {
     let mut byte = [0u8; 1];
     match (&*woken).read(&mut byte) {
@@ -590,6 +627,7 @@ impl Reader {
 
     /// Reads the selection converted to `target`. Returns `None` if the conversion fails, exceeds
     /// `cap` bytes, or does not finish within `wait`.
+    #[cfg(any(target_os = "linux", test))]
     fn convert(&self, target: Atom, cap: usize, wait: Duration) -> Option<(Atom, Vec<u8>)> {
         self.convert_answered(target, cap, wait).ok().flatten()
     }
@@ -660,11 +698,12 @@ impl Reader {
 
     /// The names of the targets the selection's owner offers, waiting `wait` at most; `None` when
     /// nobody owns it or the owner does not answer.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn targets(&self, wait: Duration) -> Option<Vec<String>> {
         self.targets_answered(wait).ok().flatten()
     }
 
-    /// [`Self::targets`], which tells apart an owner that doesn't answer within `wait`, `Err`,
+    /// The names of offered targets, distinguishing an owner that does not answer within `wait`, `Err`,
     /// from no owner, an owner that refuses, and a list of more than [`MAX_TARGETS`], `Ok(None)`.
     pub(super) fn targets_answered(&self, wait: Duration) -> Result<Option<Vec<String>>, Unanswered> {
         let Some((_, value)) = self.convert_answered(self.atoms.targets, MAX_TARGETS as usize * 4, wait)? else { return Ok(None) };
@@ -677,6 +716,7 @@ impl Reader {
 
     /// The selection as the target named `name`, at most `cap` bytes, waiting `wait` at most for the
     /// whole of it.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn read(&self, name: &str, cap: usize, wait: Duration) -> Option<Vec<u8>> {
         let target = atom(&self.conn, name.as_bytes()).ok()?;
         self.convert(target, cap, wait).map(|(_, data)| data)
