@@ -1557,6 +1557,7 @@ fn pin_zoom(overrides: &mut Overrides, snapshot: &Snapshot) -> stored::ZoomPin {
 pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> stored::ZoomPin {
     let active = app.ui.shortcut_sets.active_overrides(&BUILTINS);
     let mut overrides = active.clone();
+    drop_clicks(&mut overrides);
     let snapshot = snapshot();
     let pin = pin_zoom(&mut overrides, &snapshot);
     if pin == stored::ZoomPin::Full {
@@ -1564,6 +1565,56 @@ pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> stored::ZoomPin {
     }
     app.shortcut_overrides = Arc::new(crate::keymap::effect_keys_in(&overrides, &snapshot.effects));
     pin
+}
+
+/// Whether the binding text `text` is on a mouse button.
+fn is_click_text(text: &str) -> bool {
+    Binding::parse(text).is_ok_and(|b| b.trigger.is_click())
+}
+
+/// Removes the mouse-button bindings from a set's entries, which no VectorCraft shortcut runs
+/// from. An entry left with no binding is removed, so its command keeps its defaults, as an entry
+/// whose texts do not parse does. Returns whether anything was removed.
+pub(crate) fn drop_clicks(overrides: &mut Overrides) -> bool {
+    let changed: Vec<(String, Vec<String>)> = overrides
+        .iter()
+        .filter(|(_, texts)| texts.iter().any(|t| is_click_text(t)))
+        .map(|(key, texts)| (key.to_string(), texts.iter().filter(|t| !is_click_text(t)).cloned().collect()))
+        .collect();
+    let any = !changed.is_empty();
+    for (key, texts) in changed {
+        if texts.is_empty() {
+            overrides.remove(&key);
+        } else {
+            overrides.insert(key, texts);
+        }
+    }
+    any
+}
+
+/// [`drop_clicks`] for every user set in `sets`, as the settings load, so the set in use, the
+/// Keyboard Shortcuts dialog and `shortcuts.export` read the same bindings. The set in use stays
+/// in use.
+pub(crate) fn drop_saved_clicks(sets: &mut Profiles) {
+    // Built-in names first, so each name below is one `save_as` stores.
+    sets.reconcile(&BUILTINS);
+    let cleaned: Vec<(String, Overrides)> = sets
+        .sets()
+        .iter()
+        .filter_map(|(name, overrides)| {
+            let mut overrides = overrides.clone();
+            drop_clicks(&mut overrides).then(|| (name.clone(), overrides))
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return;
+    }
+    let active = sets.active_name(&BUILTINS).to_string();
+    for (name, overrides) in cleaned {
+        // `save_as` replaces the stored set of that name and makes it the set in use.
+        let _ = sets.save_as(&name, overrides, &BUILTINS);
+    }
+    let _ = sets.select(&active, &BUILTINS);
 }
 
 /// A chord in VectorCraft's spelling.
@@ -2180,6 +2231,42 @@ mod tests {
         let bytes = serde_json::to_vec(&file).unwrap();
         assert!(import_into_dialog(&mut app, "Mouse.json", &bytes).is_err(), "the dialog's Import… refuses it too");
         assert_eq!(app.shortcuts_dialog.as_ref().map(|open| open.pending_import.is_none()), Some(true));
+    }
+
+    /// A saved set that already binds a mouse button loses that binding when it is used: an entry
+    /// with only mouse buttons goes, so its command keeps its defaults, and other texts stay.
+    #[test]
+    fn a_saved_set_s_mouse_button_bindings_are_dropped_when_it_is_used() {
+        let (mut app, _ctx) = app();
+        let mut overrides = Overrides::new();
+        assert!(overrides.insert(stored_key("edit.undo"), vec!["Shift+MMB".to_string()]));
+        assert!(overrides.insert(stored_key("edit.redo"), vec!["Shift+MMB".to_string(), "F5".to_string()]));
+        let name = app.ui.shortcut_sets.save_as("Mouse", overrides, &BUILTINS).unwrap();
+        app.ui.shortcut_sets.select(&name, &BUILTINS).unwrap();
+        use_active_set(&mut app);
+        assert_eq!(app.shortcut_overrides.get(&stored_key("edit.undo")), None);
+        assert_eq!(app.shortcut_overrides.get(&stored_key("edit.redo")), Some(&["F5".to_string()][..]));
+    }
+
+    /// Loading the settings removes a saved set's mouse-button bindings from the set itself, so the
+    /// Keyboard Shortcuts dialog and `shortcuts.export` do not read them either; the set in use stays.
+    #[test]
+    fn loading_the_settings_drops_mouse_button_bindings_from_saved_sets() {
+        let mut ui = crate::state::UiState::default();
+        let mut mouse = Overrides::new();
+        assert!(mouse.insert(stored_key("edit.undo"), vec!["Shift+MMB".to_string()]));
+        assert!(mouse.insert(stored_key("edit.redo"), vec!["Shift+MMB".to_string(), "F5".to_string()]));
+        ui.shortcut_sets.save_as("Mouse", mouse, &BUILTINS).unwrap();
+        let mut other = Overrides::new();
+        assert!(other.insert(stored_key("edit.redo"), vec!["F6".to_string()]));
+        ui.shortcut_sets.save_as("Other", other.clone(), &BUILTINS).unwrap();
+        let ui = ui.sanitized();
+        let sets = &ui.shortcut_sets;
+        assert_eq!(sets.active_name(&BUILTINS), "Other");
+        let saved = sets.get("Mouse", &BUILTINS).unwrap_or_else(|| panic!("no set Mouse"));
+        assert_eq!(saved.get(&stored_key("edit.undo")), None);
+        assert_eq!(saved.get(&stored_key("edit.redo")), Some(&["F5".to_string()][..]));
+        assert_eq!(sets.get("Other", &BUILTINS), Some(&other));
     }
 
     /// A tool whose default has a modifier takes that default back after it was cleared; other
