@@ -115,8 +115,13 @@ impl Session {
         self.execute_with(id, params, cmd::run_spec)
     }
 
-    /// Run a resolved preview with the same validation, guards and journal as its command.
-    pub(super) fn execute_with(&mut self, id: &str, params: &Value, run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>) -> Result<Value> {
+    /// Run a command with a supplied implementation under its usual validation, guards and journal.
+    pub(crate) fn execute_with(
+        &mut self,
+        id: &str,
+        params: &Value,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+    ) -> Result<Value> {
         self.execute_with_preview(id, params, run_spec, None)
     }
 
@@ -130,7 +135,7 @@ impl Session {
         &mut self,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         // Plug-ins still loading on other threads ([`Session::load_plugins_in_background`]) are
@@ -194,7 +199,7 @@ impl Session {
         &mut self,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
@@ -254,7 +259,7 @@ impl Session {
         spec: &'static CommandSpec,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         // A key the command's params description doesn't name is a parameter error (#1442), before
